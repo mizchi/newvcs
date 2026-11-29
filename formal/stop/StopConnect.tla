@@ -327,7 +327,8 @@ Next ==
   \/ \E l \in L : Edit(l) \/ Other(l)
   \/ Add
   \/ Commit(TRUE) \/ Commit(FALSE)
-  \/ \E die \in Dies : Sync(die) \/ Abort(die)
+  \* "unheard" is a push's: a sync or an undo told to die there is one not killed, already here.
+  \/ \E die \in Dies \ {"unheard"} : Sync(die) \/ Abort(die)
   \/ Push("none") \/ ("unheard" \in Dies /\ Push("unheard"))
 
 Spec == Init /\ [][Next]_vars

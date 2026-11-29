@@ -2,7 +2,7 @@
 //! model's graph, hands each command to `Nv`, which runs it with the nv binary against a local
 //! server, and compares what nv then shows with what the model says it is to show.
 //!
-//!   NV=target/release/nv NV_SERVER=http://localhost:8799 cargo run --release --manifest-path formal/stop/conformance/Cargo.toml [cases]
+//!   NV=target/release/nv NV_SERVER=http://localhost:8799 [CONFIG=StopConnectWide] [SEED=n] cargo run --release --manifest-path formal/stop/conformance/Cargo.toml [cases]
 mod model;
 mod nv;
 
@@ -13,7 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let read = |name: &str| std::fs::read_to_string(dir.join(name));
   let source = flattened(&read("StopCore.tla")?, &read("StopConnect.tla")?);
   let bounds = SafetyBounds { max_states: 5_000_000, max_depth: 400, max_work: 200_000_000_000, max_temporal_nodes: None };
-  let config = read("StopConnect.cfg")?;
+  // The configuration, by name: `StopConnect` when none is given.
+  let name = std::env::var("CONFIG").unwrap_or_else(|_| "StopConnect".into());
+  let config = read(&format!("{name}.cfg"))?;
   // The graph takes minutes to build: kept beside the build, under a hash of what it is built of.
   let mut hash = std::collections::hash_map::DefaultHasher::new();
   std::hash::Hash::hash(&(&source, &config), &mut hash);
