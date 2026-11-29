@@ -88,15 +88,25 @@ what is to be seen: the file on disk, what a commit of the index would hold, `HE
 many commits are not pushed, whether a sync stopped or left a file unsettled, which note is
 left, and the ref.
 
-`conformance/` builds the model's graph with idealis-connect (199 states, 2,428 transitions;
-five minutes, then cached under `conformance/target/`), walks it at random, runs each command
-with nv on a pair of fresh workspaces against a local server, and compares. nv is killed where
-the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
+`conformance/` builds the model's graph with idealis-connect, walks it at random, runs each
+command with nv on a pair of fresh workspaces against a local server, and compares. nv is killed
+where the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
 `undo-noted`, `undo-written`, `undo-head`, and `push-unheard` for a push that landed and was not
-heard back from; `src/limits.rs`).
+heard back from; `src/limits.rs`). The graph is built once and cached under
+`conformance/target/`. idealis-connect takes a graph of 1,024 states and 10,000 transitions at
+most, and building one costs much more than its size says, so each configuration is wide one way:
+
+| Configuration (`CONFIG`) | What it adds | Graph | Built in |
+| --- | --- | --- | --- |
+| `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 247 states, 3,255 transitions | 5 minutes |
+| `StopConnectOthers` | the other writer pushes twice (the ref moves while a command is cut short); killed after a note only | 693 states, 5,832 transitions | under 30 minutes |
+| `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 414 states, 3,029 transitions | about an hour |
+
+Two edits of either line with every kill point was not counted in an hour of checking, nor with
+three kill points in fifty minutes.
 
 ```
-NV=target/release/nv NV_SERVER=http://localhost:8799 SEED=1 \
+NV=target/release/nv NV_SERVER=http://localhost:8799 CONFIG=StopConnectOthers SEED=1 \
   cargo run --release --manifest-path formal/stop/conformance/Cargo.toml -- 48
 ```
 
@@ -161,6 +171,20 @@ What it found, each fixed with a test that fails first, or the model changed whe
 16. The push that found its landing on the ref forgot the note but not where it stood, when
     nothing else had come: `git status` went on saying the commit was not pushed. It now saves
     where the workspace stands, then drops the note.
+
+Widened (`StopConnectOthers`, `StopConnectTwice`), the oracle found nothing more wrong in nv, and
+three things wrong in the model and its driver:
+
+17. A sync killed after its note, the ref moved again, then a sync or a push: nv finishes the
+    arrival from its note and goes on to the ref's tip, as any sync; a push with nothing of its
+    own to send catches up so. The model stopped where the note said: it changed.
+18. The workspace's second edit of a line that a sync had left with both versions: the driver
+    wrote the line on both sides of the markers. A writer writing the line writes it in their
+    place, as the model has it: the driver changed.
+19. A file listed as still to be settled that holds one version again (written by the writer,
+    or back by an undo killed after its files): nv forgets it when asked which files are still
+    to be settled, not when it is written. The driver read nv's list as a file; it now asks as a
+    writer does (`git diff --name-only --diff-filter=U`), and the model shows what nv says then.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
