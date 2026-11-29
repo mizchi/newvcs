@@ -17,6 +17,8 @@ EXTENDS StopCore
 CONSTANTS
   MaxEdits,   \* lines `a` writes, at most
   MaxOthers,  \* commits the other writer pushes, at most
+  EditLines,  \* the lines `a` writes
+  OtherLines, \* the lines the other writer writes
   Dies        \* the points a command may be killed at
 
 VARIABLES
@@ -324,7 +326,8 @@ Push(die) ==
           /\ UNCHANGED <<undoing, edits, others>>
 
 Next ==
-  \/ \E l \in L : Edit(l) \/ Other(l)
+  \/ \E l \in EditLines : Edit(l)
+  \/ \E l \in OtherLines : Other(l)
   \/ Add
   \/ Commit(TRUE) \/ Commit(FALSE)
   \* "unheard" is a push's: a sync or an undo told to die there is one not killed, already here.
