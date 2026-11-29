@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check the model of stopping, completing and undoing with idealis (https://github.com/mizchi/idealis).
 #
-#   formal/stop/check.sh [config]          (Core when none is named)
+#   formal/stop/check.sh [config [choice ...]]   (Core and every choice when none is named)
 #
 # The configuration is run with the design as it is, where nothing may be broken; then once with
 # each choice of the design left out, where an invariant has to be broken, so that each choice is
@@ -17,7 +17,8 @@ tlc() {
     idealis tlc -workers auto -config "$1" MC.tla)
 }
 name="${1:-Core}"
-choices="arrive-note undo-note keep-edits keep-unstaged staged-refuse head-first"
+[ $# -gt 0 ] && shift
+choices="${*:-arrive-note undo-note keep-edits keep-unstaged staged-refuse head-first}"
 cp MC.tla Stop.tla StopCore.tla "$scratch/"
 failed=0
 out="$(tlc "$here/$name.cfg" "$scratch" 2>&1)"

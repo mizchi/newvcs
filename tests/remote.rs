@@ -3119,3 +3119,25 @@ fn two_writers_fresh(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, Strin
   };
   (root, run)
 }
+
+/// Found by the oracle of `formal/stop`: with an arrival cut short (killed after it saved where the
+/// workspace stands, its note left), `git add` staged a file the arrival was still to write.
+#[test]
+fn nothing_is_staged_while_an_arrival_is_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("arrival-cut-short-add");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "NV_DIE_AT=arrive-head $NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/arriving").exists(), "the kill came before the note was removed");
+  let before = run("w2", "$NV git diff --cached").1;
+  let (code, said) = run("w2", "$NV git add a.txt");
+  assert_eq!(code, 128, "{said}");
+  assert_eq!(run("w2", "$NV git diff --cached").1, before);
+  let (code, said) = run("w2", "$NV git pull --rebase");
+  assert!(code == 0 || code == 1, "{said}");
+  assert!(!root.join("w2/.nv/arriving").exists());
+}

@@ -984,6 +984,15 @@ pub fn run(args: &[String]) -> i32 {
     if writes && workspace::undoing(&repo.ws).exists() {
       return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
     }
+    // Nor while an arrival is cut short: its files are half the ref's, and the sync that finishes
+    // it writes them again from what it noted (the oracle of formal/stop: `git add` there staged
+    // a file the arrival was still writing).
+    if writes && workspace::arriving(&repo.ws).exists() {
+      return fatal(
+        128,
+        "fatal: a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then",
+      );
+    }
     Ok(repo)
   };
   let result = permitted(command, &rest).and_then(|()| match command.as_str() {
