@@ -221,13 +221,13 @@ Sync(die) ==
 \* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
 \* with both versions), nothing was committed since and no push is unheard of; with an undo cut
 \* short, it finishes that, from the note.
-UndoTo(command, g, from, die) ==
-  LET written == [ws EXCEPT !.disk = g.disk]
+UndoTo(command, cur, g, from, die) ==
+  LET written == [cur EXCEPT !.disk = g.disk]
       head == g
       note == [goal |-> g, from |-> from]
   IN CASE die = "noted" ->
-            /\ undoing' = note /\ UNCHANGED <<ws, standing>>
-            /\ Done(command, ws, arriving, note)
+            /\ undoing' = note /\ ws' = cur /\ UNCHANGED standing
+            /\ Done(command, cur, arriving, note)
        [] die = "written" ->
             /\ undoing' = note /\ ws' = written /\ UNCHANGED standing
             /\ Done(command, written, arriving, note)
@@ -242,11 +242,13 @@ Abort(die) ==
   LET command == <<"abort", die>>
   IN IF arriving # None THEN Refused(command)
      ELSE IF undoing # None
-     THEN /\ UndoTo(command, undoing.goal, undoing.from, die)
+     \* nv reads which files are still to be settled first, and a file that no longer holds both
+     \* versions is not (the undo wrote some of them back before it was killed).
+     THEN /\ UndoTo(command, [ws EXCEPT !.unsettled = {q \in @ : Marked(ws.disk[q])}], undoing.goal, undoing.from, die)
           /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
      ELSE IF standing = None \/ ws.chain # standing.left \/ unheard > 0 \/ (ws.stop = None /\ ws.unsettled = {})
      THEN Refused(command)
-     ELSE /\ UndoTo(command, [standing.was EXCEPT !.unsettled = {}, !.stop = None], ws, die)
+     ELSE /\ UndoTo(command, ws, [standing.was EXCEPT !.unsettled = {}, !.stop = None], ws, die)
           /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
 
 ---------------------------------------------------------------------------
