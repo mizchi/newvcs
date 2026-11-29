@@ -6,7 +6,7 @@ a kill possible between any two steps of any of these commands. It is the design
 implementation is held to, not a copy of the code: `formal/sync/Sync.tla` follows the code of
 pushing and syncing, and found its bugs; this one is written first, checked until nothing it
 must keep is broken, and then the implementation is made to do what it says, step by step, with
-the same steps run on nv as the test (`conformance/`, to come).
+the same steps run on nv as the test (`conformance/`).
 
 ## What is in it
 
@@ -53,8 +53,71 @@ the same steps run on nv as the test (`conformance/`, to come).
 ## Checking it
 
 ```
-formal/stop/check.sh
+formal/stop/check.sh [config [choice ...]]
 ```
 
-(to come) runs each configuration with the design as it is, where nothing may be broken, and
-once with each choice left out, where the invariant it is for has to be broken.
+runs a configuration (`Core` when none is named) with the design as it is, where nothing may be
+broken, and once with each choice left out (all of them when none is named), where something
+has to be broken: a choice that breaks nothing when it is left out is either not needed or not
+reached by the configuration. It needs `idealis` (a TLA+ checker in Rust); TLC would do as well.
+
+| Configuration | What it covers | States |
+| --- | --- | --- |
+| `Core` | one file, `a` and `b` writing it, two kills | 76,712, 15 minutes |
+| `Staged` | two files, one staged and one not, so that a catching-up unstages; no kills | |
+
+`Core` (80,797 states with `staged-refuse` left out) breaks without `arrive-note` and `undo-note` (`WhatWasOrWhatWasMeant`) and without
+`keep-edits` (`NoWriteLost`), and without `head-first` (`WhatWasOrWhatWasMeant`). With one file nothing is ever unstaged, so `keep-unstaged` and
+`staged-refuse` are for `Staged` to show.
+
+## The model as the test of nv
+
+`StopConnect.tla` is the same design seen from one workspace, as a writer drives it: an edit of
+a line, `git add`, `git commit [-a]`, `git pull --rebase` and `git rebase --abort` killed or not
+at each step the design names, `git push`, and another writer pushing. After each command it says
+what is to be seen: the file on disk, what a commit of the index would hold, `HEAD`'s file, how
+many commits are not pushed, whether a sync stopped or left a file unsettled, which note is
+left, and the ref.
+
+`conformance/` builds the model's graph with idealis-connect (199 states, 2,428 transitions;
+five minutes, then cached under `conformance/target/`), walks it at random, runs each command
+with nv on a pair of fresh workspaces against a local server, and compares. nv is killed where
+the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
+`undo-noted`, `undo-written`, `undo-head`; `src/limits.rs`).
+
+```
+NV=target/release/nv NV_SERVER=http://localhost:8799 SEED=1 \
+  cargo run --release --manifest-path formal/stop/conformance/Cargo.toml -- 48
+```
+
+What it found, each fixed with a test that fails first, or the model changed where nv was right:
+
+1. `git push` with nothing to push caught up with the ref: a command that changes nothing on the
+   ref moved the files. It now says "Everything up-to-date" and leaves them.
+2. A push after a sync killed once it had noted where it goes finished the sync first; the model
+   refused it. nv was right (the note says where to go): the model changed.
+3. A workspace that had never pushed committed, someone else pushed, and its sync was killed once
+   it had noted where it goes. Finishing from the note dropped the workspace's own commit: where
+   the workspace stood on the ref was worked out after the arrival, not before. Lost work.
+4. `git add` was taken while a sync cut short was still to write files, and staged one of them.
+   Writing commands now refuse there.
+5. A sync killed after it had saved where the workspace stands and its index, with only the note
+   left, was finished by nv by removing the note; the model went through its steps again and
+   could be killed in them. nv was right: the model changed, for the sync and for a push.
+6. At a stop, nv counts one commit not pushed (the one the stop completes, kept on the chain
+   without the files held out); the model counted none. The same state, told two ways: the model
+   counts the commit a stop holds. Git shows no commit there until the rebase goes on, which is
+   a difference from Git, not one of this model's.
+7. After a sync that left a file with both versions over an edit not committed (no stop),
+   `git rebase --abort` undid the sync in nv; the model refused, taking only a stop for something
+   to undo. nv's rule is the design's (an undo goes back to what was before the sync, and loses
+   nothing): the model changed.
+8. A sync killed after its note, the file edited by hand, then `git push`: nv finished the sync
+   with the edit merged into what arrived; the model wrote the note's files over it (the design's
+   `keep-edits` records it first, so nothing was lost there either). nv's rule keeps the edit
+   where the writer left it: the model changed to it.
+
+Where the code differs from the model: an arrival unstages the paths the ref changed before it
+writes its note, where the model notes first. A kill between the two leaves those paths
+unstaged with the files as they were, which is the state before the command for every command
+that reads the index after it; the model does not cover it.

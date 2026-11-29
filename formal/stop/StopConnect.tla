@@ -44,7 +44,8 @@ Content(f) == <<f[1].c, f[2].c>>
 Show(result, h, s, ar, un) ==
   [disk |-> Content(s.disk[F]),
    staged |-> Content(IndexTreeIn(h, s)[F]),
-   commits |-> Len(s.chain),
+   \* The commit a stop completes is one: nv keeps it on the chain without the files held out.
+   commits |-> IF s.stop # None /\ s.chain = <<>> THEN 1 ELSE Len(s.chain),
    head |-> Content(HeadTreeIn(h, s)[F]),
    unsettled |-> s.unsettled # {},
    stopped |-> s.stop # None,
@@ -134,11 +135,12 @@ Commit(all) ==
 
 ---------------------------------------------------------------------------
 (* An arrival, cut short at `die`: "noted" (the note written, nothing else), "written" (the files *)
-(* too), "head" (where the workspace stands too, the index not), or "none" (done).               *)
+(* too), "head" (where the workspace stands and the index too: all but the removal of the note), *)
+(* or "none" (done).                                                                            *)
 
 ArriveTo(command, g, from, die) ==
   LET written == [ws EXCEPT !.disk = g.disk]
-      head == [g EXCEPT !.index = ws.index]
+      head == g
       note == [goal |-> g, from |-> from]
   IN CASE die = "noted" ->
             /\ arriving' = note /\ UNCHANGED <<ws, standing, unheard>>
@@ -157,14 +159,35 @@ ArriveTo(command, g, from, die) ==
             /\ unheard' = 0
             /\ Done(command, g, None, undoing)
 
+\* An arrival cut short, finished from its note: where the arrival goes (`g`, from `from`), with
+\* a file written since the kill (neither what the workspace had nor what the arrival writes) the
+\* writer's, merged with what arrives and never written over; one left with both versions and
+\* edited since stays the writer's, still to be settled (nv's rule; the design's keep-edits records
+\* such a file, which this does not need: it is never written over).
+Resumed(g, from) ==
+  LET d == ws.disk
+      edited(p) == ~Same(d[p], from.disk[p]) /\ ~Same(d[p], g.disk[p])
+      m(p) == Merge3(from.disk[p], d[p], g.disk[p])
+  IN [g EXCEPT !.disk = [p \in P |-> IF ~edited(p) THEN g.disk[p]
+                                     ELSE IF p \in g.unsettled THEN d[p] ELSE m(p)],
+               !.unsettled = @ \cup {p \in P : edited(p) /\ p \notin g.unsettled /\ Marked(m(p))}]
+
+\* An arrival cut short once the workspace stood where it went (and the index was written): the
+\* note is all that is left of it, and finishing it is removing that.
+Stood == arriving # None /\ ws.seen = arriving.goal.seen /\ ws.chain = arriving.goal.chain
+
 \* `git pull --rebase`: refused at a stop, over a file with both versions, where the ref changed a
 \* staged path, while an undo is cut short. With an arrival cut short, it finishes that, from the note.
 Sync(die) ==
   LET command == <<"sync", die>>
       p == PlanIn(hist, ws, Tip)
   IN IF undoing # None THEN Refused(command)
+     \* Cut short once it stood where it went: the note is all that is left of it.
+     ELSE IF Stood
+     THEN /\ arriving' = None /\ Done(command, ws, None, undoing)
+          /\ UNCHANGED <<hist, ws, standing, unheard, undoing, edits, others>>
      ELSE IF arriving # None
-     THEN /\ ArriveTo(command, arriving.goal, arriving.from, die)
+     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.from), arriving.from, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
      THEN Refused(command)
@@ -175,11 +198,12 @@ Sync(die) ==
      ELSE /\ ArriveTo(command, AsSnap(p), ws, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
 
-\* `git rebase --abort`: refused but at a stop... (nv: where there is a catching-up to undo and
-\* nothing was committed since); with an undo cut short, it finishes that, from the note.
+\* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
+\* with both versions), nothing was committed since and no push is unheard of; with an undo cut
+\* short, it finishes that, from the note.
 UndoTo(command, g, from, die) ==
   LET written == [ws EXCEPT !.disk = g.disk]
-      head == [g EXCEPT !.index = ws.index]
+      head == g
       note == [goal |-> g, from |-> from]
   IN CASE die = "noted" ->
             /\ undoing' = note /\ UNCHANGED <<ws, standing>>
@@ -200,7 +224,7 @@ Abort(die) ==
      ELSE IF undoing # None
      THEN /\ UndoTo(command, undoing.goal, undoing.from, die)
           /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
-     ELSE IF standing = None \/ ws.chain # standing.left \/ unheard > 0 \/ ws.stop = None
+     ELSE IF standing = None \/ ws.chain # standing.left \/ unheard > 0 \/ (ws.stop = None /\ ws.unsettled = {})
      THEN Refused(command)
      ELSE /\ UndoTo(command, [standing.was EXCEPT !.unsettled = {}, !.stop = None], ws, die)
           /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
@@ -228,8 +252,8 @@ PushFrom(command, die, s0, st0) ==
 
 Push(die) ==
   LET command == <<"push", die>>
-      s0 == IF arriving # None THEN arriving.goal ELSE ws
-      st0 == IF arriving # None THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
+      s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.from) ELSE ws
+      st0 == IF arriving # None /\ ~Stood THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
   IN IF undoing # None THEN Refused(command)
      ELSE IF s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>> \/ s0.seen # Tip
      THEN IF arriving # None
