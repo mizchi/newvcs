@@ -60,12 +60,15 @@ impl Nv {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
   }
 
+  /// A writer writing line `l`: the file as the model has it, with that line `content` in place of
+  /// whatever it held, both versions included, and the other line as it was.
   fn write_line(&self, who: &str, l: usize, content: &str) -> Result<(), String> {
     let file = self.dir(who).join("f");
-    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-    let prefix = format!("L{l}:");
-    let text: String =
-      text.lines().map(|line| if line.starts_with(&prefix) { format!("{prefix}{content}\n") } else { format!("{line}\n") }).collect();
+    let parsed = parse(&std::fs::read_to_string(&file).map_err(|e| e.to_string())?)?;
+    let Value::List(lines) = &parsed else { return Err("not the model's file".into()) };
+    let mut lines = lines.clone();
+    lines[l - 1] = self::content(content)?;
+    let text = lines.iter().enumerate().map(|(i, line)| render(i + 1, line)).collect::<Result<Vec<_>, _>>()?.join("-\n-\n-\n");
     std::fs::write(&file, text).map_err(|e| e.to_string())
   }
 
@@ -123,6 +126,23 @@ fn content(text: &str) -> Result<Value, String> {
   let (who, n) = text.split_at(1);
   let n: u64 = n.parse().map_err(|_| format!("not a content: {text}"))?;
   Ok(Value::List(vec![Value::String(who.into()), Value::Int(n.to_string())]))
+}
+
+/// A line of the model's file as nv writes it: `L1:a1`, or both versions between a sync's markers.
+fn render(l: usize, line: &Value) -> Result<String, String> {
+  let plain = |v: &Value| match v {
+    Value::List(parts) => match &parts[..] {
+      [Value::String(who), Value::Int(n)] => Ok(format!("L{l}:{who}{n}\n")),
+      _ => Err(format!("not a content: {v}")),
+    },
+    _ => Err(format!("not a content: {v}")),
+  };
+  match line {
+    Value::List(parts) if matches!(parts.first(), Some(Value::String(m)) if m == "M") => {
+      Ok(format!("<<<<<<< yours\n{}=======\n{}>>>>>>> theirs\n", plain(&parts[1])?, plain(&parts[2])?))
+    }
+    other => plain(other),
+  }
 }
 
 /// The two lines of the file, a line with both versions as `<<"M", ours, theirs>>`.
