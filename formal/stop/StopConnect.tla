@@ -138,10 +138,10 @@ Commit(all) ==
 (* too), "head" (where the workspace stands and the index too: all but the removal of the note), *)
 (* or "none" (done).                                                                            *)
 
-ArriveTo(command, g, from, heard, die) ==
+ArriveTo(command, g, from, rec, heard, die) ==
   LET written == [ws EXCEPT !.disk = g.disk]
       head == g
-      note == [goal |-> g, from |-> from, heard |-> heard]
+      note == [goal |-> g, from |-> from, rec |-> rec, heard |-> heard]
       \* A push not heard back from is known of once it is found on the ref, and not before.
       un == IF heard THEN 0 ELSE unheard
   IN CASE die = "noted" ->
@@ -174,6 +174,13 @@ Resumed(g, from) ==
                                      ELSE IF p \in g.unsettled THEN d[p] ELSE m(p)],
                !.unsettled = @ \cup {p \in P : edited(p) /\ p \notin g.unsettled /\ Marked(m(p))}]
 
+\* What the workspace has recorded once a resumed arrival took in the files written since the kill
+\* (nv records them first, as its own): the next resume compares with that, not with what it had.
+Recorded(g, from) ==
+  LET d == ws.disk
+      edited(p) == ~Same(d[p], from.disk[p]) /\ ~Same(d[p], g.disk[p]) /\ p \notin g.unsettled
+  IN [from EXCEPT !.disk = [p \in P |-> IF edited(p) THEN d[p] ELSE from.disk[p]]]
+
 \* An arrival cut short once the workspace stood where it went (and the index was written): the
 \* note is all that is left of it, and finishing it is removing that.
 Stood == arriving # None /\ ws.seen = arriving.goal.seen /\ ws.chain = arriving.goal.chain
@@ -191,10 +198,10 @@ Sync(die) ==
           /\ unheard' = IF arriving.heard THEN 0 ELSE unheard
           /\ UNCHANGED <<hist, ws, standing, undoing, edits, others>>
      ELSE IF Stood
-     THEN /\ ArriveTo(command, AsSnap(p), ws, arriving.heard \/ p.count > 0, die)
+     THEN /\ ArriveTo(command, AsSnap(p), ws, ws, arriving.heard \/ p.count > 0, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None
-     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.from), arriving.from, arriving.heard, die)
+     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.rec), arriving.from, Recorded(arriving.goal, arriving.rec), arriving.heard, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
      THEN Refused(command)
@@ -208,7 +215,7 @@ Sync(die) ==
      ELSE IF Tip = ws.seen
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
           /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
-     ELSE /\ ArriveTo(command, AsSnap(p), ws, p.count > 0, die)
+     ELSE /\ ArriveTo(command, AsSnap(p), ws, ws, p.count > 0, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
 
 \* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
@@ -283,7 +290,7 @@ FindOut(command) ==
 
 Push(die) ==
   LET command == <<"push", die>>
-      s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.from) ELSE ws
+      s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.rec) ELSE ws
       st0 == IF arriving # None /\ ~Stood THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
   IN IF undoing # None THEN Refused(command)
      \* After a push not heard back from that landed: where the workspace stands is asked for first.
