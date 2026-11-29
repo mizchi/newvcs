@@ -525,6 +525,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   crate::write_whole(&workspace::unheard(ws), format!("{} {}\n", chain.len(), hex(&last)))?;
   let stated_flag = if stated.is_some() { "&stated=1" } else { "" };
   let (_, answer) = send(http().post(&format!("{url}/push/{name}?after={}&commits={}{stated_flag}", ws.seq, chain.len())), Some(&body))?;
+  crate::limits::die_at("push-unheard");
   let answer = json(&answer)?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);

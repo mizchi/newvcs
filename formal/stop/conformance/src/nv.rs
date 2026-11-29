@@ -200,7 +200,7 @@ impl Driver for Nv {
         self.run("a", die("undo"), &["git", "rebase", "--abort"])?;
       }
       Some("push") => {
-        self.run("a", None, &["git", "push", "-q"])?;
+        self.run("a", word(1).filter(|d| d == "unheard").map(|_| "push-unheard".to_string()), &["git", "push", "-q"])?;
       }
       _ => return Err(format!("not a command of the model: {action}")),
     }
