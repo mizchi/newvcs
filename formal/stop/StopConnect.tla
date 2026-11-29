@@ -187,6 +187,21 @@ Recorded(g, from) ==
 \* note is all that is left of it, and finishing it is removing that.
 Stood == arriving # None /\ ws.seen = arriving.goal.seen /\ ws.chain = arriving.goal.chain
 
+\* An arrival cut short, finished from its note (`s1`, where it went from `from`), and then the
+\* sync that finished it going on to the ref's tip, as any sync, unless the arrival left it where
+\* a sync would refuse (nv: `resume`, then the sync).
+Continue(command, s1, from, heard) ==
+  LET q == PlanIn(hist, s1, Tip)
+      un == IF heard \/ q.count > 0 THEN 0 ELSE unheard
+  IN /\ arriving' = None
+     /\ IF Tip = s1.seen \/ s1.stop # None \/ s1.unsettled # {} \/ q.unstaged # {}
+        THEN /\ ws' = s1 /\ standing' = [was |-> from, left |-> s1.chain]
+             /\ unheard' = IF heard THEN 0 ELSE unheard
+             /\ Done(command, s1, None, undoing)
+        ELSE /\ ws' = AsSnap(q) /\ standing' = [was |-> s1, left |-> q.chain]
+             /\ unheard' = un
+             /\ Done(command, AsSnap(q), None, undoing)
+
 \* `git pull --rebase`: refused at a stop, over a file with both versions, where the ref changed a
 \* staged path, while an undo is cut short. With an arrival cut short, it finishes that, from the note.
 Sync(die) ==
@@ -201,6 +216,9 @@ Sync(die) ==
           /\ UNCHANGED <<hist, ws, standing, undoing, edits, others>>
      ELSE IF Stood
      THEN /\ ArriveTo(command, AsSnap(p), ws, ws, arriving.heard \/ p.count > 0, die)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
+     ELSE IF arriving # None /\ die = "none"
+     THEN /\ Continue(command, Resumed(arriving.goal, arriving.rec), arriving.from, arriving.heard)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None
      THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.rec), arriving.from, Recorded(arriving.goal, arriving.rec), arriving.heard, die)
@@ -316,11 +334,14 @@ Push(die) ==
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>> \/ s0.seen # Tip
      THEN IF arriving # None
-          \* The arrival is finished, and that is all.
-          THEN /\ ws' = s0 /\ standing' = st0 /\ arriving' = None
-               /\ unheard' = IF ~Stood /\ arriving.heard THEN 0 ELSE unheard
-               /\ Done(command, s0, None, undoing)
-               /\ UNCHANGED <<hist, undoing, edits, others>>
+          \* The arrival is finished; with nothing of its own to send, the push catches up as a sync.
+          THEN IF s0.chain = <<>> /\ s0.stop = None /\ s0.unsettled = {}
+               THEN /\ Continue(command, s0, st0.was, ~Stood /\ arriving.heard)
+                    /\ UNCHANGED <<hist, undoing, edits, others>>
+               ELSE /\ ws' = s0 /\ standing' = st0 /\ arriving' = None
+                    /\ unheard' = IF ~Stood /\ arriving.heard THEN 0 ELSE unheard
+                    /\ Done(command, s0, None, undoing)
+                    /\ UNCHANGED <<hist, undoing, edits, others>>
           ELSE Refused(command)
      ELSE /\ PushFrom(command, die, s0, st0)
           /\ UNCHANGED <<undoing, edits, others>>
