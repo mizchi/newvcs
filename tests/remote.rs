@@ -3216,3 +3216,32 @@ fn a_push_after_one_not_heard_back_from_finds_out_first() {
   assert!(text.contains("W1") && text.contains("W2"), "{text}");
   assert!(!run("w1", "$NV git status -sb").1.contains("ahead"));
 }
+
+/// Found by the oracle of `formal/stop`: an undo of a sync killed once it had written the files
+/// back, and then a sync. The sync went ahead, found nothing new on the ref, and on the way forgot
+/// that the file the undo had not finished with was still to be settled. A sync and a push refuse
+/// while an undo is cut short, and change nothing; the undo, run again, finishes.
+#[test]
+fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("sync-while-undoing");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git pull --rebase >/dev/null 2>&1; true");
+  let conflicts = std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap();
+  assert!(conflicts.contains("a.txt"));
+  run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  for command in ["$NV git pull --rebase", "$NV sync .", "$NV git push", "$NV push ."] {
+    let (code, said) = run("w2", &format!("{command} 2>&1"));
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("undo"), "{command}: {said}");
+    assert_eq!(std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap_or_default(), conflicts, "{command}");
+    assert!(root.join("w2/.nv/undoing").exists(), "{command}");
+  }
+  assert_eq!(run("w2", "$NV git rebase --abort").0, 0);
+  assert!(!root.join("w2/.nv/undoing").exists());
+  assert!(run("w2", "cat a.txt").1.contains("W2"));
+}

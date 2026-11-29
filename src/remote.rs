@@ -83,6 +83,13 @@ fn id_of(value: &serde_json::Value) -> Result<Id> {
 /// Nothing is pushed or caught up with while a file still holds both versions from the last
 /// sync: a second sync would forget that it does, and what was pushed next would have the
 /// markers in it.
+fn not_undoing(ws: &Workspace) -> Result<()> {
+  if workspace::undoing(ws).exists() {
+    return Err(workspace::UNDO_CUT_SHORT.to_string());
+  }
+  Ok(())
+}
+
 fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
   let left = workspace::unsettled(ws);
   if left.is_empty() {
@@ -409,6 +416,7 @@ fn union_statement(store: &mut Store, chain: &[Commit]) -> Result<(Option<String
 pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushed> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
+  not_undoing(ws)?;
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   resume(store, ws, &url, author)?;
@@ -667,6 +675,9 @@ pub struct Synced {
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
+  // Nothing moves while an undo is cut short: its files are half what it goes back to (the
+  // oracle of formal/stop: a sync went ahead, and forgot a file still to be settled).
+  not_undoing(ws)?;
   // An arrival a kill cut short is finished first, and where it leaves files with both versions,
   // that is what this sync did.
   if let Some(done) = resume(store, ws, &url, author)?

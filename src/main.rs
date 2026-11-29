@@ -994,6 +994,7 @@ fn run(args: &[String]) -> Result<()> {
         && ws.base.is_some()
         && ws.base == ws.pushed.or(ws.start)
         && !workspace::arriving(&ws).exists()
+        && !workspace::undoing(&ws).exists()
       {
         eprintln!("Everything up-to-date");
         return Ok(());

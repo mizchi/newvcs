@@ -145,6 +145,10 @@ What it found, each fixed with a test that fails first, or the model changed whe
     up; one that had synced sent the push again, and could be killed before hearing once more.
     A push after one not heard back from now asks where the workspace stands first, and knows
     the push landed once it is found on the ref.
+15. An undo of a sync killed once it had written the files back, then a sync: it went ahead,
+    found nothing new on the ref, and on the way forgot that the file the undo had not finished
+    with was still to be settled. A sync and a push now refuse while an undo is cut short, as
+    the design has them, and change nothing.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
