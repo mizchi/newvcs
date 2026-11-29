@@ -1,0 +1,239 @@
+---------------------------- MODULE StopConnect ----------------------------
+(***************************************************************************)
+(* The design of `Stop.tla` as nv commands, for the implementation to be   *)
+(* held to: each step is one command run in one workspace (`a`), or a      *)
+(* commit another writer pushes; `act` is the command, and `obs` what the  *)
+(* workspace and the ref are to be after it. A command may be killed at a  *)
+(* named point (`die`), as `NV_DIE_AT` makes nv kill itself there; the     *)
+(* next command finishes what it left, as `Stop.tla` says. A command that  *)
+(* is refused leaves everything as it was, and says so.                    *)
+(*                                                                         *)
+(* It shares with `Stop.tla` where a catching-up goes (`StopCore.tla`),    *)
+(* and keeps nothing of what that model's invariants follow: it is the     *)
+(* oracle, small enough to be walked whole.                                *)
+(***************************************************************************)
+EXTENDS StopCore
+
+CONSTANTS
+  MaxEdits,   \* lines `a` writes, at most
+  MaxOthers,  \* commits the other writer pushes, at most
+  Dies        \* the points a command may be killed at
+
+VARIABLES
+  hist,      \* the ref
+  ws,        \* `a` on disk: [seen, chain, disk, index, unsettled, stop]
+  standing,  \* what `before-sync` goes back to, or None
+  arriving,  \* the note of an arrival cut short, or None
+  undoing,   \* the note of an undo cut short, or None
+  unheard,   \* commits a push not heard back from carried
+  edits,     \* lines `a` wrote
+  others,    \* commits the other writer pushed
+  act, obs
+
+vars == <<hist, ws, standing, arriving, undoing, unheard, edits, others, act, obs>>
+
+F == CHOOSE p \in P : TRUE
+Tip == Len(hist)
+HeadOf(s) == HeadTreeIn(hist, s)
+Indexed(s) == IndexTreeIn(hist, s)
+
+\* What nv is to show: the file on disk, what a commit of the index would hold, how many commits
+\* are not pushed and what the last holds, whether a file holds both versions, whether the
+\* workspace is at a stop, which note is left, and the file on the ref.
+Content(f) == [l \in L |-> f[l].c]
+Show(result, h, s, ar, un) ==
+  [result |-> result,
+   disk |-> Content(s.disk[F]),
+   staged |-> Content(IndexTreeIn(h, s)[F]),
+   commits |-> Len(s.chain),
+   head |-> Content(HeadTreeIn(h, s)[F]),
+   unsettled |-> s.unsettled # {},
+   stopped |-> s.stop # None,
+   noted |-> IF ar # None THEN "arrive" ELSE IF un # None THEN "undo" ELSE "none",
+   ref |-> Content(h[Len(h)].tree[F])]
+
+Start1 == [seen |-> 1, chain |-> <<>>, disk |-> Start, index |-> Nothing, unsettled |-> {}, stop |-> None]
+
+Init ==
+  /\ hist = <<[key |-> <<"init">>, ch |-> NoCh, tree |-> Start]>>
+  /\ ws = Start1
+  /\ standing = None
+  /\ arriving = None
+  /\ undoing = None
+  /\ unheard = 0
+  /\ edits = 0
+  /\ others = 0
+  /\ act = <<"start">>
+  /\ obs = Show("ok", hist, Start1, None, None)
+
+\* A command refused: nothing changes, and it says so.
+Refused(command) ==
+  /\ act' = command
+  /\ obs' = Show("refused", hist, ws, arriving, undoing)
+  /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
+
+Done(command, s, ar, un) ==
+  /\ act' = command
+  /\ obs' = Show("ok", hist, s, ar, un)
+
+\* The same, where the ref moved to `h`.
+DoneOn(command, h, s, ar, un) ==
+  /\ act' = command
+  /\ obs' = Show("ok", h, s, ar, un)
+
+---------------------------------------------------------------------------
+
+\* A line written by hand. Settled where it no longer holds both versions.
+Edit(l) ==
+  /\ edits < MaxEdits
+  /\ LET n == <<"a", edits + 1>>
+         f == [ws.disk[F] EXCEPT ![l] = [c |-> n, n |-> n]]
+         s == [ws EXCEPT !.disk[F] = f, !.unsettled = IF Marked(f) THEN @ ELSE @ \ {F}]
+     IN /\ ws' = s
+        /\ Done(<<"edit", l>>, s, arriving, undoing)
+  /\ edits' = edits + 1
+  /\ UNCHANGED <<hist, standing, arriving, undoing, unheard, others>>
+
+\* Another writer pushes a commit that changes line `l`, on the tip.
+Other(l) ==
+  /\ others < MaxOthers
+  /\ LET n == <<"b", others + 1>>
+         t == [hist[Tip].tree EXCEPT ![F][l] = [c |-> n, n |-> n]]
+         ch == [p \in {F} |-> t[p]]
+     IN hist' = Append(hist, [key |-> <<"b", others + 1>>, ch |-> ch, tree |-> t])
+  /\ others' = others + 1
+  /\ act' = <<"other", l>>
+  /\ obs' = Show("ok", hist', ws, arriving, undoing)
+  /\ UNCHANGED <<ws, standing, arriving, undoing, unheard, edits>>
+
+Cut == arriving # None \/ undoing # None
+
+\* `git add`.
+Add ==
+  IF Cut THEN Refused(<<"add">>)
+  ELSE LET s == [ws EXCEPT !.index[F] = IF Same(ws.disk[F], HeadOf(ws)[F]) THEN None ELSE ws.disk[F]]
+       IN /\ ws' = s
+          /\ Done(<<"add">>, s, arriving, undoing)
+          /\ UNCHANGED <<hist, standing, arriving, undoing, unheard, edits, others>>
+
+\* `git commit -a` (`all`) or `git commit`. At a stop, it completes the commit the stop held a file out of.
+Commit(all) ==
+  LET t == IF all THEN ws.disk ELSE Indexed(ws)
+      completes == ws.stop # None /\ ws.chain # <<>> /\ ws.chain[Len(ws.chain)].key = ws.stop.key
+      below == IF completes THEN (IF Len(ws.chain) = 1 THEN hist[ws.seen].tree ELSE ws.chain[Len(ws.chain) - 1].tree)
+               ELSE HeadOf(ws)
+      ch == Diff(below, t)
+      key == IF ws.stop # None THEN ws.stop.key ELSE <<"a", edits>>
+      c == [key |-> key, ch |-> ch, tree |-> t]
+      chain2 == IF completes THEN [ws.chain EXCEPT ![Len(ws.chain)] = c] ELSE Append(ws.chain, c)
+      s == [ws EXCEPT !.chain = chain2, !.index = Nothing, !.stop = None]
+  IN IF Cut \/ ws.unsettled # {} \/ DOMAIN ch = {} \/ (\E p \in DOMAIN ch : Marked(ch[p])) \/ (~completes /\ Len(ws.chain) >= 2)
+     THEN Refused(<<"commit", all>>)
+     ELSE /\ ws' = s
+          /\ Done(<<"commit", all>>, s, arriving, undoing)
+          /\ UNCHANGED <<hist, standing, arriving, undoing, unheard, edits, others>>
+
+---------------------------------------------------------------------------
+(* An arrival, cut short at `die`: "noted" (the note written, nothing else), "written" (the files *)
+(* too), "head" (where the workspace stands too, the index not), or "none" (done).               *)
+
+ArriveTo(command, g, from, die) ==
+  LET written == [ws EXCEPT !.disk = g.disk]
+      head == [g EXCEPT !.index = ws.index]
+      note == [goal |-> g, from |-> from]
+  IN CASE die = "noted" ->
+            /\ arriving' = note /\ UNCHANGED <<ws, standing, unheard>>
+            /\ Done(command, ws, note, undoing)
+       [] die = "written" ->
+            /\ arriving' = note /\ ws' = written /\ UNCHANGED <<standing, unheard>>
+            /\ Done(command, written, note, undoing)
+       [] die = "head" ->
+            /\ arriving' = note /\ ws' = head
+            /\ standing' = [was |-> from, left |-> g.chain]
+            /\ unheard' = 0
+            /\ Done(command, head, note, undoing)
+       [] OTHER ->
+            /\ arriving' = None /\ ws' = g
+            /\ standing' = [was |-> from, left |-> g.chain]
+            /\ unheard' = 0
+            /\ Done(command, g, None, undoing)
+
+\* `git pull --rebase`: refused at a stop, over a file with both versions, where the ref changed a
+\* staged path, while an undo is cut short. With an arrival cut short, it finishes that, from the note.
+Sync(die) ==
+  LET command == <<"sync", die>>
+      p == PlanIn(hist, ws, Tip)
+  IN IF undoing # None THEN Refused(command)
+     ELSE IF arriving # None
+     THEN /\ ArriveTo(command, arriving.goal, arriving.from, die)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
+     ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
+     THEN Refused(command)
+     \* Nothing new on the ref: nothing to do, which is no refusal.
+     ELSE IF Tip = ws.seen
+     THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
+          /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
+     ELSE /\ ArriveTo(command, AsSnap(p), ws, die)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
+
+\* `git rebase --abort`: refused but at a stop... (nv: where there is a catching-up to undo and
+\* nothing was committed since); with an undo cut short, it finishes that, from the note.
+UndoTo(command, g, from, die) ==
+  LET written == [ws EXCEPT !.disk = g.disk]
+      head == [g EXCEPT !.index = ws.index]
+      note == [goal |-> g, from |-> from]
+  IN CASE die = "noted" ->
+            /\ undoing' = note /\ UNCHANGED <<ws, standing>>
+            /\ Done(command, ws, arriving, note)
+       [] die = "written" ->
+            /\ undoing' = note /\ ws' = written /\ UNCHANGED standing
+            /\ Done(command, written, arriving, note)
+       [] die = "head" ->
+            /\ undoing' = note /\ ws' = head /\ UNCHANGED standing
+            /\ Done(command, head, arriving, note)
+       [] OTHER ->
+            /\ undoing' = None /\ ws' = g /\ standing' = None
+            /\ Done(command, g, arriving, None)
+
+Abort(die) ==
+  LET command == <<"abort", die>>
+  IN IF arriving # None THEN Refused(command)
+     ELSE IF undoing # None
+     THEN /\ UndoTo(command, undoing.goal, undoing.from, die)
+          /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
+     ELSE IF standing = None \/ ws.chain # standing.left \/ unheard > 0 \/ ws.stop = None
+     THEN Refused(command)
+     ELSE /\ UndoTo(command, [standing.was EXCEPT !.unsettled = {}, !.stop = None], ws, die)
+          /\ UNCHANGED <<hist, arriving, unheard, edits, others>>
+
+---------------------------------------------------------------------------
+
+\* `git push`: refused at a stop, over a file with both versions, while a command is cut short, with
+\* nothing to push, and where the ref moved on (the file is the one path, and the other writer's
+\* commits change it). With "unheard", killed after it landed and before it heard.
+Push(die) ==
+  LET command == <<"push", die>>
+      n == Len(ws.chain)
+      t1 == Apply(hist[Tip].tree, ws.chain[1].ch)
+      c1 == [key |-> ws.chain[1].key, ch |-> ws.chain[1].ch, tree |-> t1]
+      new == IF n = 1 THEN <<c1>> ELSE <<c1, [key |-> ws.chain[2].key, ch |-> ws.chain[2].ch, tree |-> Apply(t1, ws.chain[2].ch)]>>
+  IN IF Cut \/ ws.stop # None \/ ws.unsettled # {} \/ ws.chain = <<>> \/ ws.seen # Tip
+     THEN Refused(command)
+     ELSE /\ hist' = hist \o new
+          /\ IF die = "unheard"
+             THEN /\ unheard' = n /\ standing' = None /\ UNCHANGED ws
+                  /\ DoneOn(command, hist \o new, ws, arriving, undoing)
+             ELSE LET s == [ws EXCEPT !.seen = Tip + n, !.chain = <<>>]
+                  IN /\ ws' = s /\ standing' = None /\ unheard' = 0
+                     /\ DoneOn(command, hist \o new, s, arriving, undoing)
+          /\ UNCHANGED <<arriving, undoing, edits, others>>
+
+Next ==
+  \/ \E l \in L : Edit(l) \/ Other(l)
+  \/ Add
+  \/ Commit(TRUE) \/ Commit(FALSE)
+  \/ \E die \in Dies : Sync(die) \/ Abort(die)
+  \/ Push("none") \/ ("unheard" \in Dies /\ Push("unheard"))
+
+Spec == Init /\ [][Next]_vars
+=============================================================================

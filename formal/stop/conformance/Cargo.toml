@@ -1,0 +1,13 @@
+[package]
+name = "nv-stop-conformance"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The oracle is `formal/stop/StopConnect.tla`, walked by idealis-connect; the implementation is
+# the nv binary, run as a writer runs it, against a local server.
+[dependencies]
+idealis-connect = { path = "/home/user/mizchi/idealis/crates/idealis-connect", features = ["tla"] }
+idealis-core = { path = "/home/user/mizchi/idealis/crates/idealis-core" }
+
+[workspace]
