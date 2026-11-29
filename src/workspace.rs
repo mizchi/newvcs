@@ -2592,6 +2592,9 @@ fn restore_noted(store: &mut Store, ws: &mut Workspace, target: Id, author: &str
     store.flush()?;
     let from = ws.head.map_or("-".to_string(), |id| hex(&id));
     crate::write_whole(&undoing(ws), format!("{} {from}\n", note.trim_end()))?;
+  }
+  // The note there and nothing written yet, whether this undo wrote it or is finishing from it.
+  if undo.is_some() {
     crate::limits::die_at("undo-noted");
   }
   let went_from = if resuming {

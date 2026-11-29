@@ -83,7 +83,8 @@ left, and the ref.
 five minutes, then cached under `conformance/target/`), walks it at random, runs each command
 with nv on a pair of fresh workspaces against a local server, and compares. nv is killed where
 the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
-`undo-noted`, `undo-written`, `undo-head`; `src/limits.rs`).
+`undo-noted`, `undo-written`, `undo-head`, and `push-unheard` for a push that landed and was not
+heard back from; `src/limits.rs`).
 
 ```
 NV=target/release/nv NV_SERVER=http://localhost:8799 SEED=1 \
@@ -116,6 +117,10 @@ What it found, each fixed with a test that fails first, or the model changed whe
    with the edit merged into what arrived; the model wrote the note's files over it (the design's
    `keep-edits` records it first, so nothing was lost there either). nv's rule keeps the edit
    where the writer left it: the model changed to it.
+9. An undo cut short and run again with a kill after its note finished in nv: a resumed undo did
+   not pass its kill point, as it writes no note again. The point is now where the note is there
+   and nothing more is written, whether the undo wrote the note or is finishing from it, as an
+   arrival's already was. A difference of the test, not of what nv does.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
