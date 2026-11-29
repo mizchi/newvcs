@@ -49,7 +49,8 @@ Show(result, h, s, ar, un) ==
    \* The commit a stop completes is one: nv keeps it on the chain without the files held out.
    commits |-> IF s.stop # None /\ s.chain = <<>> THEN 1 ELSE Len(s.chain),
    head |-> Content(HeadTreeIn(h, s)[F]),
-   unsettled |-> s.unsettled # {},
+   \* As nv says when asked: a file listed that no longer holds both versions is settled.
+   unsettled |-> \E q \in s.unsettled : Marked(s.disk[q]),
    stopped |-> s.stop # None,
    noted |-> IF ar # None THEN "arrive" ELSE IF un # None THEN "undo" ELSE "none",
    ref |-> Content(h[Len(h)].tree[F])]
