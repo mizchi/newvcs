@@ -207,25 +207,39 @@ Abort(die) ==
 
 ---------------------------------------------------------------------------
 
-\* `git push`: refused at a stop, over a file with both versions, while a command is cut short, with
-\* nothing to push, and where the ref moved on (the file is the one path, and the other writer's
-\* commits change it). With "unheard", killed after it landed and before it heard.
+\* `git push`: refused at a stop, over a file with both versions, while an undo is cut short, and
+\* where the ref moved on (the file is the one path, and the other writer's commits change it). An
+\* arrival cut short is finished first, from its note, as the next command that moves the workspace
+\* finishes it (nv found this: the model refused, which loses nothing either). With nothing to push,
+\* nothing more is done. With "unheard", killed after it landed and before it heard.
+PushFrom(command, die, s0, st0) ==
+  LET n == Len(s0.chain)
+      t1 == Apply(hist[Tip].tree, s0.chain[1].ch)
+      c1 == [key |-> s0.chain[1].key, ch |-> s0.chain[1].ch, tree |-> t1]
+      new == IF n = 1 THEN <<c1>> ELSE <<c1, [key |-> s0.chain[2].key, ch |-> s0.chain[2].ch, tree |-> Apply(t1, s0.chain[2].ch)]>>
+  IN /\ hist' = hist \o new
+     /\ arriving' = None
+     /\ IF die = "unheard"
+        THEN /\ unheard' = n /\ standing' = None /\ ws' = s0
+             /\ DoneOn(command, hist \o new, s0, None, undoing)
+        ELSE LET s == [s0 EXCEPT !.seen = Tip + n, !.chain = <<>>]
+             IN /\ ws' = s /\ standing' = None /\ unheard' = 0
+                /\ DoneOn(command, hist \o new, s, None, undoing)
+
 Push(die) ==
   LET command == <<"push", die>>
-      n == Len(ws.chain)
-      t1 == Apply(hist[Tip].tree, ws.chain[1].ch)
-      c1 == [key |-> ws.chain[1].key, ch |-> ws.chain[1].ch, tree |-> t1]
-      new == IF n = 1 THEN <<c1>> ELSE <<c1, [key |-> ws.chain[2].key, ch |-> ws.chain[2].ch, tree |-> Apply(t1, ws.chain[2].ch)]>>
-  IN IF Cut \/ ws.stop # None \/ ws.unsettled # {} \/ ws.chain = <<>> \/ ws.seen # Tip
-     THEN Refused(command)
-     ELSE /\ hist' = hist \o new
-          /\ IF die = "unheard"
-             THEN /\ unheard' = n /\ standing' = None /\ UNCHANGED ws
-                  /\ DoneOn(command, hist \o new, ws, arriving, undoing)
-             ELSE LET s == [ws EXCEPT !.seen = Tip + n, !.chain = <<>>]
-                  IN /\ ws' = s /\ standing' = None /\ unheard' = 0
-                     /\ DoneOn(command, hist \o new, s, arriving, undoing)
-          /\ UNCHANGED <<arriving, undoing, edits, others>>
+      s0 == IF arriving # None THEN arriving.goal ELSE ws
+      st0 == IF arriving # None THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
+  IN IF undoing # None THEN Refused(command)
+     ELSE IF s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>> \/ s0.seen # Tip
+     THEN IF arriving # None
+          \* The arrival is finished, and that is all.
+          THEN /\ ws' = s0 /\ standing' = st0 /\ arriving' = None /\ unheard' = 0
+               /\ Done(command, s0, None, undoing)
+               /\ UNCHANGED <<hist, undoing, edits, others>>
+          ELSE Refused(command)
+     ELSE /\ PushFrom(command, die, s0, st0)
+          /\ UNCHANGED <<undoing, edits, others>>
 
 Next ==
   \/ \E l \in L : Edit(l) \/ Other(l)
