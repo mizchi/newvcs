@@ -3194,3 +3194,25 @@ fn an_arrival_finished_twice_merges_an_edit_once() {
   assert!(text.contains("W1") && text.contains("W2"), "{text}");
   assert!(run("w2", "$NV git status --short").1.contains("a.txt"));
 }
+
+/// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then
+/// another writer's push, then a push again. A workspace that had never synced asked where it
+/// stood, found its push on the ref and caught up; one that had synced sent the push again and
+/// could be left not knowing once more. A push after one not heard back from finds out first.
+#[test]
+fn a_push_after_one_not_heard_back_from_finds_out_first() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("push-after-unheard");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  run("w1", "NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(!root.join("w1/.nv/pushing").exists(), "it found out where it stands");
+  let text = run("w1", "cat a.txt").1;
+  assert!(text.contains("W1") && text.contains("W2"), "{text}");
+  assert!(!run("w1", "$NV git status -sb").1.contains("ahead"));
+}

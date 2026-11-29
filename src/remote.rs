@@ -414,7 +414,28 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   resume(store, ws, &url, author)?;
   settled(store, ws)?;
   let mut done = Pushed::default();
+  // The last push was not heard back from, and may have landed: where the workspace stands is
+  // asked for, not taken from what it last heard, so that what landed is not sent again (the
+  // oracle of formal/stop: a workspace that had synced sent it again, and could be killed before
+  // hearing once more; one that had not asked, and caught up).
+  let unheard = workspace::unheard_push(ws);
+  if unheard.is_some() {
+    (ws.pushed, ws.seq) = (None, 0);
+  }
   let known = find_place(store, ws, &url, &name)?;
+  // Found on the ref, it landed: known now.
+  if let (Some((_, last)), true) = (unheard, known) {
+    let mut at = ws.pushed;
+    let mut walked = 0;
+    while let Some(id) = at.filter(|_| walked < 10_000) {
+      if id == last {
+        let _ = std::fs::remove_file(workspace::unheard(ws));
+        break;
+      }
+      at = Commit::load(store, &id)?.parents.first().copied();
+      walked += 1;
+    }
+  }
   // The published commits the ref has not seen, oldest first. A ref that does
   // not exist yet is started by every commit made since the workspace was.
   let until = if known { ws.pushed } else { ws.start };

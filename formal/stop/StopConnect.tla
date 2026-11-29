@@ -263,11 +263,38 @@ PushFrom(command, die, s0, st0) ==
              IN /\ ws' = s /\ standing' = None /\ unheard' = 0
                 /\ DoneOn(command, hist \o new, s, None, undoing)
 
+\* A push not heard back from, of commits the ref has (as they were, or rebased).
+OwnAt == IF ws.chain = <<>> THEN 0 ELSE FirstFrom(SubSeq(hist, ws.seen + 1, Tip), ws.chain[Len(ws.chain)], 1)
+Landed == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} /\ ws.chain # <<>>
+          /\ PlanIn(hist, ws, Tip).count = Len(ws.chain)
+AsIs == OwnAt > 0 /\ \A q \in P : Same(hist[ws.seen + OwnAt].tree[q], ws.chain[Len(ws.chain)].tree[q])
+
+\* The workspace learns where it stands, and catches up from there unless a sync would refuse.
+FindOut(command) ==
+  LET learned == [ws EXCEPT !.seen = ws.seen + OwnAt, !.chain = <<>>]
+      q == PlanIn(hist, learned, Tip)
+  IN /\ unheard' = 0 /\ arriving' = None
+     /\ IF Tip = learned.seen \/ q.unstaged # {}
+        THEN /\ ws' = learned /\ Done(command, learned, None, undoing)
+             /\ UNCHANGED standing
+        ELSE /\ ws' = AsSnap(q) /\ standing' = [was |-> learned, left |-> q.chain]
+             /\ Done(command, AsSnap(q), None, undoing)
+     /\ UNCHANGED <<hist, undoing, edits, others>>
+
 Push(die) ==
   LET command == <<"push", die>>
       s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.from) ELSE ws
       st0 == IF arriving # None /\ ~Stood THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
   IN IF undoing # None THEN Refused(command)
+     \* After a push not heard back from that landed: where the workspace stands is asked for first.
+     \* Found on the ref as it was sent, it is known, and the push catches up as a sync would, with
+     \* nothing left to send; landed rebased (another commit than the one sent), it is sent again
+     \* and gets the answer it got: killed before hearing it, nothing is known yet.
+     ELSE IF Landed /\ (AsIs \/ die # "unheard")
+     THEN FindOut(command)
+     ELSE IF Landed
+     THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
+          /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
      \* Sent, and refused by the server (the ref moved, and the one file is on both sides): heard,
      \* nothing may have landed; killed before it heard, the workspace cannot know.
      ELSE IF ~(s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>>) /\ s0.seen # Tip

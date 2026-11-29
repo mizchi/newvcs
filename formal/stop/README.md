@@ -140,6 +140,11 @@ What it found, each fixed with a test that fails first, or the model changed whe
     merge for the writer's edit and merged it again, leaving both versions within both versions.
     A resumed arrival now records first the files written since the kill, as the workspace's
     own, and is worked out again on top of them, as one begun then would be.
+14. A push that landed and was not heard back from, another writer's push, and a push again: a
+    workspace that had never synced asked where it stood, found its push on the ref and caught
+    up; one that had synced sent the push again, and could be killed before hearing once more.
+    A push after one not heard back from now asks where the workspace stands first, and knows
+    the push landed once it is found on the ref.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
