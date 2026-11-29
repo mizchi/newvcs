@@ -64,7 +64,7 @@ reached by the configuration. It needs `idealis` (a TLA+ checker in Rust); TLC w
 | Configuration | What it covers | States |
 | --- | --- | --- |
 | `Core` | one file, `a` and `b` writing it, two kills | 76,712, 15 minutes |
-| `Staged` | two files, one staged and one not, so that a catching-up unstages; no kills | |
+| `Staged` | two files, one staged and one not, so that a catching-up unstages; no kills | 226,494, 56 minutes |
 
 `Core` (80,797 states with `staged-refuse` left out) breaks without `arrive-note` and `undo-note` (`WhatWasOrWhatWasMeant`) and without
 `keep-edits` (`NoWriteLost`), and without `head-first` (`WhatWasOrWhatWasMeant`). With one file nothing is ever unstaged, so `keep-unstaged` and
@@ -149,6 +149,9 @@ What it found, each fixed with a test that fails first, or the model changed whe
     found nothing new on the ref, and on the way forgot that the file the undo had not finished
     with was still to be settled. A sync and a push now refuse while an undo is cut short, as
     the design has them, and change nothing.
+16. The push that found its landing on the ref forgot the note but not where it stood, when
+    nothing else had come: `git status` went on saying the commit was not pushed. It now saves
+    where the workspace stands, then drops the note.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths

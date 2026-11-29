@@ -3245,3 +3245,26 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
   assert!(!root.join("w2/.nv/undoing").exists());
   assert!(run("w2", "cat a.txt").1.contains("W2"));
 }
+
+/// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then a
+/// push again with nothing new on the ref. It found its push on the ref and forgot the note, but
+/// not where the workspace stood: `git status` went on saying the commit was not pushed.
+#[test]
+fn a_push_that_finds_its_landing_keeps_where_it_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("push-finds-landing");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  let (code, said) = run("w1", "$NV git push 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("w1/.nv/pushing").exists());
+  let status = run("w1", "$NV git status -sb").1;
+  assert!(!status.contains("ahead"), "{status}");
+  let (code, said) = run("w1", "$NV git push 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("Everything up-to-date"), "{said}");
+}

@@ -437,6 +437,8 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
     let mut walked = 0;
     while let Some(id) = at.filter(|_| walked < 10_000) {
       if id == last {
+        // Where it stands first, then the note: killed between, the next push asks again.
+        ws.save()?;
         let _ = std::fs::remove_file(workspace::unheard(ws));
         break;
       }
