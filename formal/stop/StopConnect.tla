@@ -223,7 +223,8 @@ Sync(die) ==
 \* short, it finishes that, from the note.
 UndoTo(command, cur, g, from, die) ==
   LET written == [cur EXCEPT !.disk = g.disk]
-      head == g
+      \* nv's "head" of an undo is before what was staged is put back.
+      head == [g EXCEPT !.index = cur.index]
       note == [goal |-> g, from |-> from]
   IN CASE die = "noted" ->
             /\ undoing' = note /\ ws' = cur /\ UNCHANGED standing

@@ -66,9 +66,18 @@ reached by the configuration. It needs `idealis` (a TLA+ checker in Rust); TLC w
 | `Core` | one file, `a` and `b` writing it, two kills | 76,712, 15 minutes |
 | `Staged` | two files, one staged and one not, so that a catching-up unstages; no kills | 226,494, 56 minutes |
 
-`Core` (80,797 states with `staged-refuse` left out) breaks without `arrive-note` and `undo-note` (`WhatWasOrWhatWasMeant`) and without
-`keep-edits` (`NoWriteLost`), and without `head-first` (`WhatWasOrWhatWasMeant`). With one file nothing is ever unstaged, so `keep-unstaged` and
-`staged-refuse` are for `Staged` to show.
+`Core` breaks without `arrive-note` and `undo-note` (`WhatWasOrWhatWasMeant`), without
+`keep-edits` (`NoWriteLost`), and without `head-first` (`WhatWasOrWhatWasMeant`). `Staged` holds
+with the whole design.
+
+`keep-unstaged` and `staged-refuse` break nothing in either (`Core` with `staged-refuse` left out:
+80,797 states; `Staged` without `keep-unstaged`: 226,461 states, 54 minutes), and no
+configuration could show them needed: what they keep is a staged copy, and a staged copy that
+differs from the file differs because its writer wrote the file again since, which `NoWriteLost`
+counts as the write replaced by its writer. They are there because Git refuses a pull over
+what is staged, and for what staging means to a writer (what goes into the next commit), which
+these invariants do not say. Saying it would be an invariant of its own: what was staged is
+committed, or still staged, or taken back by the writer.
 
 ## The model as the test of nv
 
