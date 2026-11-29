@@ -99,6 +99,9 @@ impl Nv {
       .and_then(|n| n.parse::<u64>().ok())
       .unwrap_or(0);
     let meta = |name: &str| std::fs::read(a.join(".nv").join(name)).is_ok_and(|bytes| !bytes.is_empty());
+    // What nv says is still to be settled, as a writer asks it (nv forgets a file that no longer
+    // holds both versions when it is asked, not when the file is written).
+    let (_, unmerged) = self.run("a", None, &["git", "diff", "--name-only", "--diff-filter=U"])?;
     let noted = if a.join(".nv/arriving").exists() {
       "arrive"
     } else if a.join(".nv/undoing").exists() {
@@ -116,7 +119,7 @@ impl Nv {
       ("ref".into(), parse(&ref_text).map_err(|e| format!("ref: {e}"))?),
       ("staged".into(), staged),
       ("stopped".into(), Value::Bool(meta("incomplete"))),
-      ("unsettled".into(), Value::Bool(meta("conflicts"))),
+      ("unsettled".into(), Value::Bool(!unmerged.trim().is_empty())),
     ]))
   }
 }
