@@ -15,6 +15,7 @@ pub struct Nv {
   case: u32,
   edits: u32,
   others: u32,
+  steps: Vec<String>,
 }
 
 impl Nv {
@@ -24,7 +25,7 @@ impl Nv {
     let server = std::env::var("NV_SERVER").map_err(|_| "NV_SERVER names the local server")?;
     let root = std::env::temp_dir().join(format!("nv-stop-conformance-{}", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    Ok(Self { nv, server, root, case: 0, edits: 0, others: 0 })
+    Ok(Self { nv, server, root, case: 0, edits: 0, others: 0, steps: Vec::new() })
   }
 
   fn dir(&self, who: &str) -> PathBuf {
@@ -35,7 +36,12 @@ impl Nv {
   fn run(&self, who: &str, die: Option<String>, args: &[&str]) -> Result<(Option<i32>, String), String> {
     let mut command = Command::new("timeout");
     command.arg("120").arg(&self.nv).args(args).current_dir(self.dir(who));
-    for (key, value) in [("GIT_AUTHOR_NAME", who), ("GIT_AUTHOR_EMAIL", "w@example.com"), ("GIT_COMMITTER_NAME", who), ("GIT_COMMITTER_EMAIL", "w@example.com")] {
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", who),
+      ("GIT_AUTHOR_EMAIL", "w@example.com"),
+      ("GIT_COMMITTER_NAME", who),
+      ("GIT_COMMITTER_EMAIL", "w@example.com"),
+    ] {
       command.env(key, value);
     }
     command.env_remove("NV_DIE_AT");
@@ -58,15 +64,16 @@ impl Nv {
     let file = self.dir(who).join("f");
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let prefix = format!("L{l}:");
-    let text: String = text.lines().map(|line| if line.starts_with(&prefix) { format!("{prefix}{content}\n") } else { format!("{line}\n") }).collect();
+    let text: String =
+      text.lines().map(|line| if line.starts_with(&prefix) { format!("{prefix}{content}\n") } else { format!("{line}\n") }).collect();
     std::fs::write(&file, text).map_err(|e| e.to_string())
   }
 
   fn observe(&self) -> Result<Value, String> {
     let a = self.dir("a");
-    let disk = parse(&std::fs::read_to_string(a.join("f")).map_err(|e| e.to_string())?)?;
+    let disk = parse(&std::fs::read_to_string(a.join("f")).map_err(|e| e.to_string())?).map_err(|e| format!("a/f: {e}"))?;
     let (_, head_text) = self.run("a", None, &["git", "show", "HEAD:f"])?;
-    let head = parse(&head_text)?;
+    let head = parse(&head_text).map_err(|e| format!("HEAD:f: {e}"))?;
     // What a commit of the index would hold: HEAD's file with what is staged applied.
     let (_, cached) = self.run("a", None, &["git", "diff", "--cached"])?;
     let staged = if cached.trim().is_empty() {
@@ -78,12 +85,24 @@ impl Nv {
       std::fs::write(scratch.join("f"), &head_text).map_err(|e| e.to_string())?;
       std::fs::write(scratch.join("patch"), &cached).map_err(|e| e.to_string())?;
       self.sh(&scratch, "git apply patch")?;
-      parse(&std::fs::read_to_string(scratch.join("f")).map_err(|e| e.to_string())?)?
+      parse(&std::fs::read_to_string(scratch.join("f")).map_err(|e| e.to_string())?).map_err(|e| format!("staged: {e}"))?
     };
     let (_, status) = self.run("a", None, &["git", "status", "-sb"])?;
-    let commits = status.lines().next().and_then(|line| line.split("[ahead ").nth(1)).and_then(|rest| rest.split([']', ',']).next()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    let commits = status
+      .lines()
+      .next()
+      .and_then(|line| line.split("[ahead ").nth(1))
+      .and_then(|rest| rest.split([']', ',']).next())
+      .and_then(|n| n.parse::<u64>().ok())
+      .unwrap_or(0);
     let meta = |name: &str| std::fs::read(a.join(".nv").join(name)).is_ok_and(|bytes| !bytes.is_empty());
-    let noted = if a.join(".nv/arriving").exists() { "arrive" } else if a.join(".nv/undoing").exists() { "undo" } else { "none" };
+    let noted = if a.join(".nv/arriving").exists() {
+      "arrive"
+    } else if a.join(".nv/undoing").exists() {
+      "undo"
+    } else {
+      "none"
+    };
     self.run("b", None, &["git", "fetch", "-q"])?;
     let (_, ref_text) = self.run("b", None, &["git", "show", "origin/main:f"])?;
     Ok(Value::Record(vec![
@@ -91,7 +110,7 @@ impl Nv {
       ("disk".into(), disk),
       ("head".into(), head),
       ("noted".into(), Value::String(noted.into())),
-      ("ref".into(), parse(&ref_text)?),
+      ("ref".into(), parse(&ref_text).map_err(|e| format!("ref: {e}"))?),
       ("staged".into(), staged),
       ("stopped".into(), Value::Bool(meta("incomplete"))),
       ("unsettled".into(), Value::Bool(meta("conflicts"))),
@@ -118,7 +137,7 @@ fn parse(text: &str) -> Result<Value, String> {
         b.2 = true;
       }
     } else if line.starts_with(">>>>>>>") {
-      let (ours, theirs, _) = block.take().ok_or("a block's end with no start")?;
+      let (ours, theirs, _) = block.take().ok_or_else(|| format!("a block's end with no start:\n{text}"))?;
       for l in 1..=2 {
         let o = ours.iter().find(|(n, _)| *n == l).map(|(_, v)| v.clone());
         let t = theirs.iter().find(|(n, _)| *n == l).map(|(_, v)| v.clone());
@@ -146,6 +165,7 @@ impl Driver for Nv {
   fn reset(&mut self) -> Result<Value, String> {
     self.case += 1;
     (self.edits, self.others) = (0, 0);
+    self.steps.clear();
     let at = self.root.join(format!("case-{}", self.case));
     std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
     let url = format!("{}/t/stop-conformance-{}-{}", self.server.trim_end_matches('/'), std::process::id(), self.case);
@@ -161,6 +181,19 @@ impl Driver for Nv {
   }
 
   fn step(&mut self, action: &Value) -> Result<Value, String> {
+    self.steps.push(action.to_string());
+    let steps = self.steps.join(", ");
+    // The whole of it goes to a file: idealis takes a short reason.
+    self.act(action).map_err(|e| {
+      let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/last-error.txt");
+      let _ = std::fs::write(&file, format!("after {steps}:\n{e}\n"));
+      format!("{} (all of it in {})", e.lines().next().unwrap_or_default().chars().take(120).collect::<String>(), "target/last-error.txt")
+    })
+  }
+}
+
+impl Nv {
+  fn act(&mut self, action: &Value) -> Result<Value, String> {
     let Value::List(parts) = action else { return Err(format!("not a command: {action}")) };
     let word = |i: usize| match parts.get(i) {
       Some(Value::String(s)) => Some(s.clone()),
@@ -215,4 +248,3 @@ impl Drop for Nv {
     }
   }
 }
-

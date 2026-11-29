@@ -1168,9 +1168,12 @@ fn what_a_tenth_reviewer_found_in_pushing_stays_fixed() {
   bob.sync().unwrap();
   assert!(bob.read("shared.txt").unwrap().contains("A1b\n"));
 
-  // A file with a sync's markers, committed with `nv git`, is not pushed.
-  a("printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers");
-  let refused = a("$NV push . 2>&1 || true");
+  // A file with a sync's markers is not committed with `nv git` (the oracle of formal/stop), nor pushed.
+  let refused = a(
+    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers 2>&1 || true",
+  );
+  assert!(refused.contains("markers"), "{refused}");
+  let refused = a("$NV commit . markers 2>&1 || true");
   assert!(refused.contains("markers"), "{refused}");
 }
 
@@ -1231,19 +1234,17 @@ fn what_an_eleventh_reviewer_found_in_syncing_stays_fixed() {
   let shared = bob.read("shared.txt").unwrap();
   assert_eq!(shared.lines().take(5).collect::<Vec<_>>(), ["A1 resolved", "line 2", "C1", "line 4", "A2"], "{shared}");
 
-  // Markers committed, and a commit after them: the push says what gets them out of the chain, and it does.
-  run(
-    "a",
-    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers",
-  );
-  run("a", "echo more > more.txt && $NV git add more.txt && $NV git commit -qm more");
-  let (code, said) = run("a", "$NV push . 2>&1");
-  assert_ne!(code, 0, "{said}");
-  assert!(said.contains("nv git reset --soft HEAD~2"), "{said}");
+  // Markers are not committed (the oracle of formal/stop: `nv git commit` took them, and only the
+  // push refused): the commit refuses, and what was staged stays staged.
   let (code, said) = run(
     "a",
-    "$NV git reset -q --soft HEAD~2 && echo settled > m.txt && $NV git add m.txt && $NV git commit -qm settled && $NV push . 2>&1",
+    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers 2>&1",
   );
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("markers"), "{said}");
+  assert!(run("a", "$NV git diff --cached --name-only").1.contains("m.txt"));
+  run("a", "echo more > more.txt && $NV git add more.txt");
+  let (code, said) = run("a", "echo settled > m.txt && $NV git add m.txt && $NV git commit -qm settled && $NV push . 2>&1");
   assert_eq!(code, 0, "{said}");
   bob.sync().unwrap();
   assert_eq!((bob.read("m.txt").as_deref(), bob.read("more.txt").as_deref()), (Some("settled\n"), Some("more\n")));
@@ -3168,4 +3169,28 @@ fn a_commit_of_a_file_holding_both_versions_is_refused() {
   }
   // Settled, it is committed.
   assert_eq!(run("w2", "printf 'W1W2\\n2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git commit -qam settled").0, 0);
+}
+
+/// Found by the oracle of `formal/stop`: an arrival killed after its note, the file edited, the
+/// arrival finished and killed again once it had merged the edit with what arrived, and then
+/// finished once more. The second took the first's merge for the writer's edit and merged it
+/// again: both versions within both versions.
+#[test]
+fn an_arrival_finished_twice_merges_an_edit_once() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("arrival-finished-twice");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase");
+  assert!(code == 0 || code == 1, "{said}");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("<<<<<<<")).count(), 1, "{text}");
+  assert_eq!(text.lines().filter(|l| l.starts_with(">>>>>>>")).count(), 1, "{text}");
+  assert!(text.contains("W1") && text.contains("W2"), "{text}");
+  assert!(run("w2", "$NV git status --short").1.contains("a.txt"));
 }

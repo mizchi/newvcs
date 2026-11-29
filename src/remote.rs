@@ -1357,14 +1357,6 @@ fn arrive_from(
   // From here files are written. Should this process be killed, the next one finishes the arrival
   // from what is recorded, and does not take half-written files for the workspace's own work.
   store.flush()?;
-  if !resuming {
-    standing.keep(ws)?;
-  }
-  crate::write_whole(&arriving(ws), format!("{} {seq}\n", hex(&tip)))?;
-  crate::limits::die_at("arrive-noted");
-  let mut index = ws.load_index();
-  let mut placed = workspace::Placed::default();
-  let mut pending: Vec<Change> = Vec::new();
   // The paths the files may have to change at: where the commit below them moved, and where a merge was made.
   let mut paths: Vec<(Vec<u8>, Option<Entry>)> = theirs_files.clone();
   for path in outcome.keys() {
@@ -1373,6 +1365,57 @@ fn arrive_from(
       paths.push((path.clone(), new));
     }
   }
+  // Finishing an arrival a kill cut short, with files written since the kill (neither what the
+  // workspace had recorded nor what the arrival brings): they are recorded first, as the
+  // workspace's own, and the arrival is worked out again on top of them, as one begun now would
+  // be. Merged into what arrives unrecorded, a second kill left that merge for the next to take
+  // for the writer's work and merge again (the oracle of formal/stop: markers within markers).
+  // A file left with both versions for a person and edited since is not: its edit stands.
+  if resuming && let Some(head) = ws.head {
+    let mut edited: Vec<Change> = Vec::new();
+    for (path, new) in &paths {
+      if !in_view(&ws.prefixes, path, false) {
+        continue;
+      }
+      let new = merged_published.get(path).map_or(*new, |merged| Some(*merged));
+      let target = match outcome.get(path) {
+        Some(Outcome::Both(..)) => continue,
+        Some(Outcome::Pending(wanted)) => (wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id)),
+        None => (new.map_or(0, |e| e.mode), new.map(|e| e.id)),
+      };
+      let on_disk = at(store, head_root, path)?;
+      let was = (on_disk.map_or(0, |e| e.mode), on_disk.map(|e| e.id));
+      let Ok(disk) = workspace::content_at(&ws.root, path) else { continue };
+      let disk_id = disk.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(Kind::Blob, bytes)));
+      let is = |(mode, id): (u32, Option<Id>)| match (id, disk_id) {
+        (None, None) => true,
+        (Some(id), Some((disk_mode, disk_id))) => mode == disk_mode && id == disk_id,
+        _ => false,
+      };
+      if !is(was) && !is(target) {
+        let entry = match &disk {
+          Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
+          None => None,
+        };
+        edited.push((path.clone(), entry));
+      }
+    }
+    if !edited.is_empty() {
+      let id = workspace::carry(store, head, edited, author)?;
+      store.flush()?;
+      ws.head = Some(id);
+      ws.save()?;
+      return arrive_from(store, ws, url, Tip { id: tip, seq }, author, true, staging);
+    }
+  }
+  if !resuming {
+    standing.keep(ws)?;
+  }
+  crate::write_whole(&arriving(ws), format!("{} {seq}\n", hex(&tip)))?;
+  crate::limits::die_at("arrive-noted");
+  let mut index = ws.load_index();
+  let mut placed = workspace::Placed::default();
+  let mut pending: Vec<Change> = Vec::new();
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;

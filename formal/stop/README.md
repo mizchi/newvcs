@@ -135,6 +135,11 @@ What it found, each fixed with a test that fails first, or the model changed whe
     before sending. nv is right that a push not heard back from may land after the workspace
     looked: the model now sends it, and a sync clears the note only where it finds the push.
     A sync that finds only an arrival's note left goes on as any sync, as nv's does.
+13. A sync killed after its note, the file edited, the arrival finished and killed again once it
+    had merged the edit with what arrived, then finished once more: the second took the first's
+    merge for the writer's edit and merged it again, leaving both versions within both versions.
+    A resumed arrival now records first the files written since the kill, as the workspace's
+    own, and is worked out again on top of them, as one begun then would be.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
