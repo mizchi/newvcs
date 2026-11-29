@@ -253,3 +253,14 @@ pub fn watch_the_clock(what: &str) {
     std::process::exit(124);
   });
 }
+
+/// Kill this process at a named point of a command, where `NV_DIE_AT` names it: the points of
+/// `formal/stop/StopConnect.tla` (`arrive-noted`, `arrive-written`, `arrive-head`, `undo-noted`,
+/// `undo-written`, `undo-head`), so that the implementation can be run to each place the design
+/// says a kill may come, and held to what the design says is left. Nothing else reads it.
+pub fn die_at(point: &str) {
+  if std::env::var_os("NV_DIE_AT").is_some_and(|at| at == point) {
+    // SAFETY: a signal to this process itself.
+    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+  }
+}

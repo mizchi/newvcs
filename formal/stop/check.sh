@@ -18,7 +18,7 @@ tlc() {
 }
 name="${1:-Core}"
 choices="arrive-note undo-note keep-edits keep-unstaged staged-refuse head-first"
-cp MC.tla Stop.tla "$scratch/"
+cp MC.tla Stop.tla StopCore.tla "$scratch/"
 failed=0
 out="$(tlc "$here/$name.cfg" "$scratch" 2>&1)"
 case "$out" in

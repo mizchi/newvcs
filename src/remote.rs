@@ -1353,6 +1353,7 @@ fn arrive_from(
     standing.keep(ws)?;
   }
   crate::write_whole(&arriving(ws), format!("{} {seq}\n", hex(&tip)))?;
+  crate::limits::die_at("arrive-noted");
   let mut index = ws.load_index();
   let mut placed = workspace::Placed::default();
   let mut pending: Vec<Change> = Vec::new();
@@ -1658,6 +1659,7 @@ compared
   if done.merged > 0 || !done.conflicts.is_empty() {
     done.before = before;
   }
+  crate::limits::die_at("arrive-written");
   done.conflicts.sort();
   workspace::set_unsettled(ws, &done.conflicts)?;
   if !done.conflicts.is_empty() {
@@ -1713,6 +1715,7 @@ compared
   placed.into_index(&mut index);
   ws.adopt(&mut index)?;
   workspace::take_branch_along(store, ws, based)?;
+  crate::limits::die_at("arrive-head");
   let _ = std::fs::remove_file(arriving(ws));
   done.own_landed = own_landed.map_or(0, |(_, _, count)| count);
   // A push that was not heard back from, found on the ref: the workspace knows now.

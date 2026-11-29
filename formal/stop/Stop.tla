@@ -411,7 +411,7 @@ Kill(w) ==
              THEN torn \cup {w} ELSE torn
   /\ atom' = [atom EXCEPT ![w] = None]
   /\ UNCHANGED <<hist, landed, net, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
-                 edits, commits, stages, wrote, committed, kept, torn>>
+                 edits, commits, stages, wrote, committed, kept>>
 
 Next ==
   \/ \E w \in W, p \in P, l \in L : Edit(w, p, l)

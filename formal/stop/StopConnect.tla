@@ -37,13 +37,12 @@ Tip == Len(hist)
 HeadOf(s) == HeadTreeIn(hist, s)
 Indexed(s) == IndexTreeIn(hist, s)
 
-\* What nv is to show: the file on disk, what a commit of the index would hold, how many commits
+\* What nv is to show (whether a command was refused is told by what did not change): the file on disk, what a commit of the index would hold, how many commits
 \* are not pushed and what the last holds, whether a file holds both versions, whether the
 \* workspace is at a stop, which note is left, and the file on the ref.
-Content(f) == [l \in L |-> f[l].c]
+Content(f) == <<f[1].c, f[2].c>>
 Show(result, h, s, ar, un) ==
-  [result |-> result,
-   disk |-> Content(s.disk[F]),
+  [disk |-> Content(s.disk[F]),
    staged |-> Content(IndexTreeIn(h, s)[F]),
    commits |-> Len(s.chain),
    head |-> Content(HeadTreeIn(h, s)[F]),

@@ -2592,6 +2592,7 @@ fn restore_noted(store: &mut Store, ws: &mut Workspace, target: Id, author: &str
     store.flush()?;
     let from = ws.head.map_or("-".to_string(), |id| hex(&id));
     crate::write_whole(&undoing(ws), format!("{} {from}\n", note.trim_end()))?;
+    crate::limits::die_at("undo-noted");
   }
   let went_from = if resuming {
     std::fs::read_to_string(undoing(ws))
@@ -2786,6 +2787,9 @@ fn restore_noted(store: &mut Store, ws: &mut Workspace, target: Id, author: &str
       }
     }
   }
+  if undo.is_some() {
+    crate::limits::die_at("undo-written");
+  }
   ws.log("restore", &target)?;
   ws.head = Some(target);
   placed.into_index(&mut index);
@@ -2910,6 +2914,7 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   set_unsettled(ws, &[])?;
   set_settling(ws, &[])?;
   set_incomplete(ws, None, &[])?;
+  crate::limits::die_at("undo-head");
   // The index as it was before the catching-up, as `git rebase --abort` leaves it: what was added
   // while the pull stood stopped is not staged on the commit gone back to (thirteenth round).
   let staged = ws.root.join(META).join("git-staged");
