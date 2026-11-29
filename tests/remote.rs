@@ -3141,3 +3141,31 @@ fn nothing_is_staged_while_an_arrival_is_cut_short() {
   assert!(code == 0 || code == 1, "{said}");
   assert!(!root.join("w2/.nv/arriving").exists());
 }
+
+/// Found by the oracle of `formal/stop`: a sync that merged an edit not committed with the ref's
+/// change to the same line left both versions in the file, and `git commit -a` published them.
+/// `nv commit` refuses there; so does `nv git commit`, with or without `-a`, staging nothing.
+#[test]
+fn a_commit_of_a_file_holding_both_versions_is_refused() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("commit-both-versions");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(run("w2", "cat a.txt").1.contains("<<<<<<< yours"), "the sync left both versions");
+  let head = run("w2", "$NV git rev-parse HEAD").1;
+  let staged = run("w2", "$NV git diff --cached").1;
+  for command in ["$NV git commit -qam both", "$NV git add a.txt && $NV git commit -qm both"] {
+    let (code, said) = run("w2", command);
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("both versions"), "{command}: {said}");
+    assert_eq!(run("w2", "$NV git rev-parse HEAD").1, head, "{command}");
+    run("w2", "$NV git reset -q a.txt");
+    assert_eq!(run("w2", "$NV git diff --cached").1, staged, "{command}");
+  }
+  // Settled, it is committed.
+  assert_eq!(run("w2", "printf 'W1W2\\n2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git commit -qam settled").0, 0);
+}

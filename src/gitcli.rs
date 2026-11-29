@@ -2085,6 +2085,27 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // What the index has that the last commit does not say: read off the index, with no look at the files.
   let known = repo.ws.load_index();
   let changes: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
+  // A file holding both versions between the markers a sync writes is not published, as `nv
+  // commit` does not publish it (the oracle of formal/stop: `commit -a` published them).
+  let mut marked = Vec::new();
+  for (path, entry) in &changes {
+    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
+    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
+    let lines = || bytes.split(|&b| b == b'\n');
+    if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+      marked.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  if !marked.is_empty() {
+    repo.set_staged(&staged_before)?;
+    return fatal(
+      128,
+      format!(
+        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit.",
+        marked.join(", ")
+      ),
+    );
+  }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
     repo.set_staged(&staged_before)?;
     // There is nothing to commit, and why is what status says.

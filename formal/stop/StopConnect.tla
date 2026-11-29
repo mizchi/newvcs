@@ -191,6 +191,12 @@ Sync(die) ==
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
      THEN Refused(command)
+     \* What the ref took since is this workspace's own push, not heard back from: the workspace
+     \* learns where it stands, and nothing is written (nv: no arrival, and nothing to kill).
+     ELSE IF ws.chain # <<>> /\ p.count = Len(ws.chain) /\ Tip - ws.seen = p.count
+     THEN LET s == [ws EXCEPT !.seen = Tip, !.chain = <<>>]
+          IN /\ ws' = s /\ unheard' = 0 /\ Done(command, s, arriving, undoing)
+             /\ UNCHANGED <<hist, standing, arriving, undoing, edits, others>>
      \* Nothing new on the ref: nothing to do, which is no refusal.
      ELSE IF Tip = ws.seen
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)

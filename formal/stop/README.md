@@ -121,6 +121,14 @@ What it found, each fixed with a test that fails first, or the model changed whe
    not pass its kill point, as it writes no note again. The point is now where the note is there
    and nothing more is written, whether the undo wrote the note or is finishing from it, as an
    arrival's already was. A difference of the test, not of what nv does.
+10. A sync merged an edit not committed with the ref's change to the same line, leaving both
+    versions in the file, and `git commit -a` published them. `nv commit` refuses there, and so
+    does the design; `nv git commit` now refuses too, with or without `-a`, staging nothing.
+    Git commits such a file: here it is not Git's merge but nv's sync that left it, and a commit
+    is published.
+11. After a push that landed and was not heard back from, a sync killed while writing files
+    finished in nv: what the ref took since was the workspace's own push, so the sync only learns
+    where it stands and writes nothing. The model went through an arrival: it changed.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
