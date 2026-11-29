@@ -40,6 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut driver = nv::Nv::new()?;
   let report = idealis_connect::tla::check(&model, plan, &mut driver)?;
   println!("{} cases: {:?}", report.result.cases, report.result.status);
+  if let Some(reason) = &report.result.reason {
+    println!("  why: {reason}");
+  }
   if report.result.status != TestStatus::Passed {
     if let Some(found) = &report.counterexample {
       println!("{:?} after {} steps", found.status, found.checked_steps);

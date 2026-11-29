@@ -138,10 +138,12 @@ Commit(all) ==
 (* too), "head" (where the workspace stands and the index too: all but the removal of the note), *)
 (* or "none" (done).                                                                            *)
 
-ArriveTo(command, g, from, die) ==
+ArriveTo(command, g, from, heard, die) ==
   LET written == [ws EXCEPT !.disk = g.disk]
       head == g
-      note == [goal |-> g, from |-> from]
+      note == [goal |-> g, from |-> from, heard |-> heard]
+      \* A push not heard back from is known of once it is found on the ref, and not before.
+      un == IF heard THEN 0 ELSE unheard
   IN CASE die = "noted" ->
             /\ arriving' = note /\ UNCHANGED <<ws, standing, unheard>>
             /\ Done(command, ws, note, undoing)
@@ -151,12 +153,12 @@ ArriveTo(command, g, from, die) ==
        [] die = "head" ->
             /\ arriving' = note /\ ws' = head
             /\ standing' = [was |-> from, left |-> g.chain]
-            /\ unheard' = 0
+            /\ UNCHANGED unheard
             /\ Done(command, head, note, undoing)
        [] OTHER ->
             /\ arriving' = None /\ ws' = g
             /\ standing' = [was |-> from, left |-> g.chain]
-            /\ unheard' = 0
+            /\ unheard' = un
             /\ Done(command, g, None, undoing)
 
 \* An arrival cut short, finished from its note: where the arrival goes (`g`, from `from`), with
@@ -182,12 +184,17 @@ Sync(die) ==
   LET command == <<"sync", die>>
       p == PlanIn(hist, ws, Tip)
   IN IF undoing # None THEN Refused(command)
-     \* Cut short once it stood where it went: the note is all that is left of it.
-     ELSE IF Stood
+     \* Cut short once it stood where it went: the note is all that is left of it, removed, and the
+     \* sync goes on from there as any sync (nv: `resume`, then the sync).
+     ELSE IF Stood /\ (ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {} \/ Tip = ws.seen)
      THEN /\ arriving' = None /\ Done(command, ws, None, undoing)
-          /\ UNCHANGED <<hist, ws, standing, unheard, undoing, edits, others>>
+          /\ unheard' = IF arriving.heard THEN 0 ELSE unheard
+          /\ UNCHANGED <<hist, ws, standing, undoing, edits, others>>
+     ELSE IF Stood
+     THEN /\ ArriveTo(command, AsSnap(p), ws, arriving.heard \/ p.count > 0, die)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None
-     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.from), arriving.from, die)
+     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.from), arriving.from, arriving.heard, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
      THEN Refused(command)
@@ -201,7 +208,7 @@ Sync(die) ==
      ELSE IF Tip = ws.seen
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
           /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
-     ELSE /\ ArriveTo(command, AsSnap(p), ws, die)
+     ELSE /\ ArriveTo(command, AsSnap(p), ws, p.count > 0, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
 
 \* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
@@ -261,10 +268,18 @@ Push(die) ==
       s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.from) ELSE ws
       st0 == IF arriving # None /\ ~Stood THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
   IN IF undoing # None THEN Refused(command)
+     \* Sent, and refused by the server (the ref moved, and the one file is on both sides): heard,
+     \* nothing may have landed; killed before it heard, the workspace cannot know.
+     ELSE IF ~(s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>>) /\ s0.seen # Tip
+     THEN /\ ws' = s0 /\ standing' = st0 /\ arriving' = None
+          /\ unheard' = IF die = "unheard" THEN Len(s0.chain) ELSE 0
+          /\ Done(command, s0, None, undoing)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>> \/ s0.seen # Tip
      THEN IF arriving # None
           \* The arrival is finished, and that is all.
-          THEN /\ ws' = s0 /\ standing' = st0 /\ arriving' = None /\ unheard' = 0
+          THEN /\ ws' = s0 /\ standing' = st0 /\ arriving' = None
+               /\ unheard' = IF ~Stood /\ arriving.heard THEN 0 ELSE unheard
                /\ Done(command, s0, None, undoing)
                /\ UNCHANGED <<hist, undoing, edits, others>>
           ELSE Refused(command)

@@ -129,6 +129,12 @@ What it found, each fixed with a test that fails first, or the model changed whe
 11. After a push that landed and was not heard back from, a sync killed while writing files
     finished in nv: what the ref took since was the workspace's own push, so the sync only learns
     where it stands and writes nothing. The model went through an arrival: it changed.
+12. A push the server refused (the ref had moved), killed before it heard the refusal, left nv
+    with a push not heard back from, which a later sync did not clear, as the push was not on
+    the ref, and `git rebase --abort` then refused. The model had no such push: it refused it
+    before sending. nv is right that a push not heard back from may land after the workspace
+    looked: the model now sends it, and a sync clears the note only where it finds the push.
+    A sync that finds only an arrival's note left goes on as any sync, as nv's does.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
