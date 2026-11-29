@@ -9,5 +9,6 @@ publish = false
 [dependencies]
 idealis-connect = { path = "/home/user/mizchi/idealis/crates/idealis-connect", features = ["tla"] }
 idealis-core = { path = "/home/user/mizchi/idealis/crates/idealis-core" }
+serde_json = "1"
 
 [workspace]

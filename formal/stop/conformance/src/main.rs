@@ -13,7 +13,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let read = |name: &str| std::fs::read_to_string(dir.join(name));
   let source = flattened(&read("StopCore.tla")?, &read("StopConnect.tla")?);
   let bounds = SafetyBounds { max_states: 5_000_000, max_depth: 400, max_work: 200_000_000_000, max_temporal_nodes: None };
-  let model = model::finite_model(&source, &read("StopConnect.cfg")?, bounds)?;
+  let config = read("StopConnect.cfg")?;
+  // The graph takes minutes to build: kept beside the build, under a hash of what it is built of.
+  let mut hash = std::collections::hash_map::DefaultHasher::new();
+  std::hash::Hash::hash(&(&source, &config), &mut hash);
+  let cached = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/oracle-{:x}.json", std::hash::Hasher::finish(&hash)));
+  let model: idealis_core::FiniteModel = match std::fs::read(&cached) {
+    Ok(bytes) => serde_json::from_slice(&bytes)?,
+    Err(_) => {
+      let model = model::finite_model(&source, &config, bounds)?;
+      std::fs::write(&cached, serde_json::to_vec(&model)?)?;
+      model
+    }
+  };
   let edges: usize = model.states.iter().map(|s| s.transitions.len()).sum();
   println!("{} states, {edges} transitions", model.states.len());
   let cases = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(32);
@@ -29,8 +41,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let report = idealis_connect::tla::check(&model, plan, &mut driver)?;
   println!("{} cases: {:?}", report.result.cases, report.result.status);
   if report.result.status != TestStatus::Passed {
-    println!("{:#?}", report.counterexample);
-    println!("actions: {:?}", report.counterexample_actions);
+    if let Some(found) = &report.counterexample {
+      println!("{:?} after {} steps", found.status, found.checked_steps);
+      println!("  nv:    {}", short(&found.actual));
+      for expected in &found.expected {
+        println!("  model: {}", short(expected));
+      }
+    }
+    for (i, action) in report.counterexample_actions.iter().flatten().enumerate() {
+      println!("  step {}: {}", i + 1, short(action));
+    }
     std::process::exit(1);
   }
   Ok(())
@@ -42,4 +62,21 @@ fn flattened(core: &str, connect: &str) -> String {
   let body = body.rsplit_once("=====").map(|(defs, _)| defs).unwrap_or(body);
   let body = body.trim_end_matches('=');
   connect.replacen("EXTENDS StopCore", &format!("EXTENDS Naturals, Sequences, FiniteSets\n\nCONSTANTS P\n{body}"), 1)
+}
+
+/// A value as one line: `a1` for a content, `<a1|b1>` for a line with both versions.
+fn short(value: &idealis_core::Value) -> String {
+  use idealis_core::Value as V;
+  match value {
+    V::List(items) => match &items[..] {
+      [V::String(who), V::Int(n)] => format!("{who}{n}"),
+      [V::String(m), o, t] if m == "M" => format!("<{}|{}>", short(o), short(t)),
+      _ => format!("[{}]", items.iter().map(short).collect::<Vec<_>>().join(" ")),
+    },
+    V::Record(fields) => fields.iter().map(|(k, v)| format!("{k}={}", short(v))).collect::<Vec<_>>().join(" "),
+    V::String(s) => s.clone(),
+    V::Int(n) => n.clone(),
+    V::Bool(b) => b.to_string(),
+    other => format!("{other:?}"),
+  }
 }

@@ -1865,7 +1865,7 @@ fn rest_of(author: &str, message: &str) -> Vec<u8> {
 /// Nothing but the changed files is read, and nothing of the tree outside
 /// the changed paths. `None` when nothing changed.
 /// The note a sync leaves while it writes the ref's files into the workspace.
-pub(crate) fn arriving(ws: &Workspace) -> PathBuf {
+pub fn arriving(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("arriving")
 }
 

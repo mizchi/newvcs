@@ -987,6 +987,17 @@ fn run(args: &[String]) -> Result<()> {
           ));
         }
       }
+      // `git push` of nothing (`--no-sync`, as `nv git push` asks): nothing to send is nothing
+      // to do, as Git has it; `nv push` of nothing catches up instead. An arrival cut short is
+      // still finished first, as by any push.
+      if args.iter().any(|a| a == "--no-sync")
+        && ws.base.is_some()
+        && ws.base == ws.pushed.or(ws.start)
+        && !workspace::arriving(&ws).exists()
+      {
+        eprintln!("Everything up-to-date");
+        return Ok(());
+      }
       let done = remote::push(&mut store, &mut ws, AUTHOR)?;
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
         eprintln!("nv: {done}");
@@ -1306,7 +1317,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("since", 2, 2, &["--recorded", "--tracked"]),
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
-  ("push", 1, 1, &[]),
+  ("push", 1, 1, &["--no-sync"]),
   ("sync", 1, 1, &["--quiet"]),
   ("fetch", 1, 1, &["--quiet"]),
   ("fork", 2, 2, &[]),
@@ -1625,7 +1636,8 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
   }
   let dir = root.to_string_lossy().into_owned();
   match verb.as_str() {
-    "push" if !plain.iter().any(|o| rebase(o)) => Ok(Some(vec!["push".into(), dir])),
+    // Git's push of nothing new changes nothing; nv's own catches up (fourth conformance case).
+    "push" if !plain.iter().any(|o| rebase(o)) => Ok(Some(vec!["push".into(), dir, "--no-sync".into()])),
     "fetch" if !plain.iter().any(|o| rebase(o)) => {
       let mut nv = vec!["fetch".to_string(), dir];
       if options.iter().any(|o| quiet(o)) {
