@@ -910,6 +910,13 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
       std::fs::remove_file(arriving(ws)).map(|_| None).map_err(|e| e.to_string())
     }
     (Some(id), Some(seq)) if store.get(&id)?.is_some() => {
+      // Where the workspace stands on the ref is learnt again first, as the arrival that was cut
+      // short learnt it before it noted itself (and was killed before it saved it): not known, the
+      // workspace's own commits are taken for the common point, and lost (found by the oracle of
+      // formal/stop, an arrival killed after its note).
+      let (_, name) = remote_of(ws)?;
+      let name = name.to_string();
+      find_place(store, ws, url, &name)?;
       arrive_from(store, ws, url, Tip { id, seq }, author, true, Staging::Unstage).map(Some)
     }
     _ => std::fs::remove_file(arriving(ws)).map(|_| None).map_err(|e| e.to_string()),

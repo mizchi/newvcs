@@ -3056,3 +3056,66 @@ fn what_a_fourth_pass_found_with_many_writers_stays_fixed() {
   }
   eprintln!("{noted} of 24 kills left an undo cut short");
 }
+
+/// Found by the oracle of `formal/stop` (an arrival killed after its note, at `NV_DIE_AT`): a
+/// workspace that had never learnt where it stands on the ref, killed after noting an arrival, lost
+/// its own commit when the arrival was finished from the note: it was taken for the common point.
+#[test]
+fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for finish in ["$NV git pull --rebase", "$NV sync .", "$NV push ."] {
+    let (root, run) = two_writers_fresh(&format!("arrival-noted-{}", finish.len()));
+    assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+    assert!(root.join("w2/.nv/arriving").exists(), "the kill came after the note");
+    let (code, said) = run("w2", finish);
+    assert_eq!(code, 0, "{finish}: {said}");
+    let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+    assert!(text.contains("W1") && text.contains("W2"), "{finish}: the workspace's own commit was lost: {text}");
+    let (_, head) = run("w2", "$NV git show HEAD:a.txt");
+    assert!(head.contains("W2"), "{finish}: {head}");
+  }
+}
+
+/// Two writers on a fresh ref, the second never having synced or pushed: it has not learnt where
+/// it stands on the ref yet.
+fn two_writers_fresh(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + use<>) {
+  let server = std::env::var("NV_SERVER").expect("NV_SERVER");
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("remote-{name}"));
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/{name}-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main seed && cd seed && printf '1\n2\n3\n4\n5\n6\n' > a.txt && echo x > b.txt
+      git add -A && git commit -q -m init && cd ..
+      {nv} git clone -q seed w1 && {nv} remote w1 {url} main && (cd w1 && {nv} push . >/dev/null)
+      {nv} git clone -q seed w2 && {nv} remote w2 {url} main
+      "##
+    ),
+  );
+  let at = root.clone();
+  let run = move |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(at.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  (root, run)
+}
