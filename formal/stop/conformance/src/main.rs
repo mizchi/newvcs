@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // The graph takes minutes to build: kept beside the build, under a hash of what it is built of.
   let mut hash = std::collections::hash_map::DefaultHasher::new();
   // And of how it is built: the graph is the model's with states nothing observed tells apart as one.
-  std::hash::Hash::hash(&(&source, &config, "bisimulation-1"), &mut hash);
+  std::hash::Hash::hash(&(&source, &config, "bisimulation-1, labels on edges"), &mut hash);
   let cached = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/oracle-{:x}.json", std::hash::Hasher::finish(&hash)));
   let model: idealis_core::FiniteModel = match std::fs::read(&cached) {
     Ok(bytes) => serde_json::from_slice(&bytes)?,

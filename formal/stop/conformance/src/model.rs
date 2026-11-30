@@ -9,7 +9,13 @@ pub fn finite_model(source: &str, config: &str, bounds: SafetyBounds) -> Result<
     program.variables.iter().position(|v| v == name).ok_or_else(|| CoreError::protocol(&format!("Missing connect variable: {name}")))
   };
   let (action, observation) = (slot("act")?, slot("obs")?);
+  // `act` and `obs` label a step and say nothing of the state: idealis is asked to keep them on
+  // the edges and to store each state once, not once for each command that reaches it.
+  // SAFETY: set before any thread is started, read by idealis in this thread.
+  unsafe { std::env::set_var("IDEALIS_GRAPH_LABELS", "act,obs") };
   let graph = program.reachable_graph(bounds)?;
+  let labelled = |slot: usize| graph.labelled.iter().position(|&v| v == slot);
+  let (on_edge_act, on_edge_obs) = (labelled(action), labelled(observation));
   // States that differ only in what they show and how they were reached are one state.
   let mut groups = HashMap::new();
   let mut states = Vec::new();
@@ -37,14 +43,16 @@ pub fn finite_model(source: &str, config: &str, bounds: SafetyBounds) -> Result<
     }
     done[group] = true;
     let mut signature = HashSet::new();
-    for &target in successors {
+    for (j, &target) in successors.iter().enumerate() {
       let values = &graph.states[target];
-      let a = *action_ids.entry(&values[action]).or_insert_with(|| {
-        actions.push(&values[action]);
+      let act = on_edge_act.map_or(&values[action], |k| &graph.labels[i][j][k]);
+      let obs = on_edge_obs.map_or(&values[observation], |k| &graph.labels[i][j][k]);
+      let a = *action_ids.entry(act).or_insert_with(|| {
+        actions.push(act);
         actions.len() - 1
       });
-      let o = *shown_ids.entry(&values[observation]).or_insert_with(|| {
-        shown.push(&values[observation]);
+      let o = *shown_ids.entry(obs).or_insert_with(|| {
+        shown.push(obs);
         shown.len() - 1
       });
       if signature.insert((a, indices[target], o)) {
@@ -93,8 +101,8 @@ pub fn finite_model(source: &str, config: &str, bounds: SafetyBounds) -> Result<
   }
   let mut seen_initial = HashSet::new();
   let mut initial = vec![];
-  for i in graph.initial {
-    let value = &graph.states[i][observation];
+  for (k, &i) in graph.initial.iter().enumerate() {
+    let value = on_edge_obs.map_or(&graph.states[i][observation], |o| &graph.initial_labels[k][o]);
     if seen_initial.insert((class[indices[i]], value)) {
       initial.push(Initial { key: class[indices[i]].to_string(), observation: value.clone() });
     }
