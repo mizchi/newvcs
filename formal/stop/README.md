@@ -93,12 +93,18 @@ command with nv on a pair of fresh workspaces against a local server, and compar
 where the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
 `undo-noted`, `undo-written`, `undo-head`, and `push-unheard` for a push that landed and was not
 heard back from; `src/limits.rs`). The graph is built once and cached under
-`conformance/target/`. idealis-connect takes a graph of 1,024 states and 10,000 transitions at
-most, and building one costs much more than its size says, so each configuration is wide one way:
+`conformance/target/`. The graph is the model's with as one the states nothing observed tells
+apart: the coarsest partition in which every state of a class takes the same commands to the same
+classes showing the same things, found by refining it until it holds. That is a bisimulation, so
+every run of commands gets the observations the model gives it and no other (the narrow graph
+goes from 247 states to 181). idealis-connect takes a graph of 1,024 states and 10,000
+transitions at most, and building one costs much more than its size says (the model takes about
+half a second a state, all of it spread over the seventeen commands each state is tried with), so
+each configuration is wide one way:
 
 | Configuration (`CONFIG`) | What it adds | Graph | Built in |
 | --- | --- | --- | --- |
-| `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 247 states, 3,255 transitions | 5 minutes |
+| `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 181 states, 2,397 transitions | 10 minutes |
 | `StopConnectOthers` | the other writer pushes twice (the ref moves while a command is cut short); killed after a note only | 693 states, 5,832 transitions | under 30 minutes |
 | `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 414 states, 3,029 transitions | about an hour |
 
