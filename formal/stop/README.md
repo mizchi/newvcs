@@ -93,7 +93,13 @@ command with nv on a pair of fresh workspaces against a local server, and compar
 where the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
 `undo-noted`, `undo-written`, `undo-head`, and `push-unheard` for a push that landed and was not
 heard back from; `src/limits.rs`). The graph is built once and cached under
-`conformance/target/`. The graph is the model's with as one the states nothing observed tells
+`conformance/target/`. It needs idealis at `bcf018be` with `conformance/idealis-graph-labels.patch`
+applied: `act` and `obs`, the variables idealis-connect reads a step's command and what it shows
+from, label a step and say nothing of the state, and as variables they made a state one for each
+command that reached it (the narrow model's 2,406 states were 247 once grouped). With the patch
+and `IDEALIS_GRAPH_LABELS=act,obs`, which the oracle sets, idealis stores each state once and keeps
+the labels on the edges: the narrow graph is the same, built in a minute where it took ten. The
+graph is then the model's with as one the states nothing observed tells
 apart: the coarsest partition in which every state of a class takes the same commands to the same
 classes showing the same things, found by refining it until it holds. That is a bisimulation, so
 every run of commands gets the observations the model gives it and no other (it takes the narrow
@@ -105,7 +111,7 @@ each configuration is wide one way:
 
 | Configuration (`CONFIG`) | What it adds | Graph | Built in |
 | --- | --- | --- | --- |
-| `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 181 states, 2,397 transitions | 10 minutes |
+| `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 181 states, 2,397 transitions | a minute |
 | `StopConnectOthers` | the other writer pushes twice (the ref moves while a command is cut short); killed after a note only | 453 states, 3,868 transitions | under 20 minutes |
 | `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 153 states, 1,153 transitions | about 50 minutes |
 
