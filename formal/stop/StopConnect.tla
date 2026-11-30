@@ -47,7 +47,7 @@ Show(result, h, s, ar, un) ==
   [disk |-> Content(s.disk[F]),
    staged |-> Content(IndexTreeIn(h, s)[F]),
    \* The commit a stop completes is one: nv keeps it on the chain without the files held out.
-   commits |-> IF s.stop # None /\ s.chain = <<>> THEN 1 ELSE Len(s.chain),
+   commits |-> s.kept,
    head |-> Content(HeadTreeIn(h, s)[F]),
    \* As nv says when asked: a file listed that no longer holds both versions is settled.
    unsettled |-> \E q \in s.unsettled : Marked(s.disk[q]),
@@ -55,7 +55,11 @@ Show(result, h, s, ar, un) ==
    noted |-> IF ar # None THEN "arrive" ELSE IF un # None THEN "undo" ELSE "none",
    ref |-> Content(h[Len(h)].tree[F])]
 
-Start1 == [seen |-> 1, chain |-> <<>>, disk |-> Start, index |-> Nothing, unsettled |-> {}, stop |-> None]
+Start1 == [seen |-> 1, chain |-> <<>>, disk |-> Start, index |-> Nothing, unsettled |-> {}, stop |-> None, kept |-> 0]
+
+\* Where a catching-up goes, with how many commits of its own nv keeps there (`kept`).
+Arrived(p) == [seen |-> p.seen, chain |-> p.chain, disk |-> p.disk, index |-> p.index,
+               unsettled |-> p.unsettled, stop |-> p.stop, kept |-> p.kept]
 
 Init ==
   /\ hist = <<[key |-> <<"init">>, ch |-> NoCh, tree |-> Start]>>
@@ -129,7 +133,8 @@ Commit(all) ==
       key == IF ws.stop # None THEN ws.stop.key ELSE <<"a", edits>>
       c == [key |-> key, ch |-> ch, tree |-> t]
       chain2 == IF completes THEN [ws.chain EXCEPT ![Len(ws.chain)] = c] ELSE Append(ws.chain, c)
-      s == [ws EXCEPT !.chain = chain2, !.index = Nothing, !.stop = None]
+      \* Completing what a stop held is no commit more; any other is one.
+      s == [ws EXCEPT !.chain = chain2, !.index = Nothing, !.stop = None, !.kept = IF ws.stop # None THEN @ ELSE @ + 1]
   IN IF Cut \/ ws.unsettled # {} \/ DOMAIN ch = {} \/ (\E p \in DOMAIN ch : Marked(ch[p])) \/ (~completes /\ Len(ws.chain) >= 2)
      THEN Refused(<<"commit", all>>)
      ELSE /\ ws' = s
@@ -199,9 +204,9 @@ Continue(command, s1, from, heard) ==
         THEN /\ ws' = s1 /\ standing' = [was |-> from, left |-> s1.chain]
              /\ unheard' = IF heard THEN 0 ELSE unheard
              /\ Done(command, s1, None, undoing)
-        ELSE /\ ws' = AsSnap(q) /\ standing' = [was |-> s1, left |-> q.chain]
+        ELSE /\ ws' = Arrived(q) /\ standing' = [was |-> s1, left |-> q.chain]
              /\ unheard' = un
-             /\ Done(command, AsSnap(q), None, undoing)
+             /\ Done(command, Arrived(q), None, undoing)
 
 \* `git pull --rebase`: refused at a stop, over a file with both versions, where the ref changed a
 \* staged path, while an undo is cut short. With an arrival cut short, it finishes that, from the note.
@@ -216,7 +221,7 @@ Sync(die) ==
           /\ unheard' = IF arriving.heard THEN 0 ELSE unheard
           /\ UNCHANGED <<hist, ws, standing, undoing, edits, others>>
      ELSE IF Stood
-     THEN /\ ArriveTo(command, AsSnap(p), ws, ws, arriving.heard \/ p.count > 0, die)
+     THEN /\ ArriveTo(command, Arrived(p), ws, ws, arriving.heard \/ p.count > 0, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None /\ die = "none"
      THEN /\ Continue(command, Resumed(arriving.goal, arriving.rec), arriving.from, arriving.heard)
@@ -229,14 +234,14 @@ Sync(die) ==
      \* What the ref took since is this workspace's own push, not heard back from: the workspace
      \* learns where it stands, and nothing is written (nv: no arrival, and nothing to kill).
      ELSE IF ws.chain # <<>> /\ p.count = Len(ws.chain) /\ Tip - ws.seen = p.count
-     THEN LET s == [ws EXCEPT !.seen = Tip, !.chain = <<>>]
+     THEN LET s == [ws EXCEPT !.seen = Tip, !.chain = <<>>, !.kept = 0]
           IN /\ ws' = s /\ unheard' = 0 /\ Done(command, s, arriving, undoing)
              /\ UNCHANGED <<hist, standing, arriving, undoing, edits, others>>
      \* Nothing new on the ref: nothing to do, which is no refusal.
      ELSE IF Tip = ws.seen
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
           /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
-     ELSE /\ ArriveTo(command, AsSnap(p), ws, ws, p.count > 0, die)
+     ELSE /\ ArriveTo(command, Arrived(p), ws, ws, p.count > 0, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
 
 \* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
@@ -290,7 +295,7 @@ PushFrom(command, die, s0, st0) ==
      /\ IF die = "unheard"
         THEN /\ unheard' = n /\ standing' = None /\ ws' = s0
              /\ DoneOn(command, hist \o new, s0, None, undoing)
-        ELSE LET s == [s0 EXCEPT !.seen = Tip + n, !.chain = <<>>]
+        ELSE LET s == [s0 EXCEPT !.seen = Tip + n, !.chain = <<>>, !.kept = 0]
              IN /\ ws' = s /\ standing' = None /\ unheard' = 0
                 /\ DoneOn(command, hist \o new, s, None, undoing)
 
@@ -306,18 +311,18 @@ FirstAt == IF Len(ws.chain) < 2 THEN 0 ELSE FirstFrom(SubSeq(hist, ws.seen + 1, 
 Partly == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} /\ Len(ws.chain) = 2
           /\ FirstAt > 0 /\ PlanIn(hist, ws, Tip).count = 1
           /\ \A q \in P : Same(hist[ws.seen + FirstAt].tree[q], ws.chain[1].tree[q])
-PartLearned == [ws EXCEPT !.seen = ws.seen + FirstAt, !.chain = Tail(ws.chain)]
+PartLearned == [ws EXCEPT !.seen = ws.seen + FirstAt, !.chain = Tail(ws.chain), !.kept = @ - 1]
 
 \* The workspace learns where it stands, and catches up from there unless a sync would refuse.
 FindOut(command) ==
-  LET learned == [ws EXCEPT !.seen = ws.seen + OwnAt, !.chain = <<>>]
+  LET learned == [ws EXCEPT !.seen = ws.seen + OwnAt, !.chain = <<>>, !.kept = 0]
       q == PlanIn(hist, learned, Tip)
   IN /\ unheard' = 0 /\ arriving' = None
      /\ IF Tip = learned.seen \/ q.unstaged # {}
         THEN /\ ws' = learned /\ Done(command, learned, None, undoing)
              /\ UNCHANGED standing
-        ELSE /\ ws' = AsSnap(q) /\ standing' = [was |-> learned, left |-> q.chain]
-             /\ Done(command, AsSnap(q), None, undoing)
+        ELSE /\ ws' = Arrived(q) /\ standing' = [was |-> learned, left |-> q.chain]
+             /\ Done(command, Arrived(q), None, undoing)
      /\ UNCHANGED <<hist, undoing, edits, others>>
 
 Push(die) ==

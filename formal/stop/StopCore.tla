@@ -96,7 +96,11 @@ PlanIn(h, s, tip) ==
       index |-> [p \in P |-> IF p \in unstaged THEN None ELSE s.index[p]],
       unsettled |-> both,
       stop |-> IF held = {} THEN None ELSE [key |-> key, held |-> held],
-      count |-> count, unstaged |-> unstaged]
+      count |-> count, unstaged |-> unstaged,
+      \* How many commits of its own nv keeps on the tip: it puts them there one by one, each with
+      \* its message (a commit whose files are all held out, empty until they are settled), where
+      \* the model puts them as one; none where nothing of them is left.
+      kept |-> IF newChain = <<>> /\ held = {} THEN 0 ELSE Len(mine) - count]
 
 AsSnap(t) == [seen |-> t.seen, chain |-> t.chain, disk |-> t.disk, index |-> t.index,
               unsettled |-> t.unsettled, stop |-> t.stop]
