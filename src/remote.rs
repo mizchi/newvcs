@@ -1404,7 +1404,6 @@ fn arrive_from(
   // workspace's own, and the arrival is worked out again on top of them, as one begun now would
   // be. Merged into what arrives unrecorded, a second kill left that merge for the next to take
   // for the writer's work and merge again (the oracle of formal/stop: markers within markers).
-  // A file left with both versions for a person and edited since is not: its edit stands.
   if resuming && let Some(head) = ws.head {
     let mut edited: Vec<Change> = Vec::new();
     for (path, new) in &paths {
@@ -1412,8 +1411,13 @@ fn arrive_from(
         continue;
       }
       let new = merged_published.get(path).map_or(*new, |merged| Some(*merged));
+      // A file to be left with both versions included: whether the kill came before its markers
+      // were written or after, what is there now and is neither is the writer's, and worked out
+      // again it meets what arrives (the oracle of formal/stop: taken for a file left with both
+      // versions and settled since, one never written kept the writer's line in place of the
+      // ref's, with nothing to say so). Settled after its markers, it meets the ref's again.
       let target = match outcome.get(path) {
-        Some(Outcome::Both(..)) => continue,
+        Some(Outcome::Both(text, mode)) => (*mode, Some(crate::store::object_id(Kind::Blob, text))),
         Some(Outcome::Pending(wanted)) => (wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id)),
         None => (new.map_or(0, |e| e.mode), new.map(|e| e.id)),
       };

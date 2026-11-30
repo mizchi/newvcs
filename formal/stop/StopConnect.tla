@@ -169,25 +169,14 @@ ArriveTo(command, g, from, rec, heard, die) ==
             /\ unheard' = un
             /\ Done(command, g, None, undoing)
 
-\* An arrival cut short, finished from its note: where the arrival goes (`g`, from `from`), with
-\* a file written since the kill (neither what the workspace had nor what the arrival writes) the
-\* writer's, merged with what arrives and never written over; one left with both versions and
-\* edited since stays the writer's, still to be settled (nv's rule; the design's keep-edits records
-\* such a file, which this does not need: it is never written over).
-Resumed(g, from) ==
-  LET d == ws.disk
-      edited(p) == ~Same(d[p], from.disk[p]) /\ ~Same(d[p], g.disk[p])
-      m(p) == Merge3(from.disk[p], d[p], g.disk[p])
-  IN [g EXCEPT !.disk = [p \in P |-> IF ~edited(p) THEN g.disk[p]
-                                     ELSE IF p \in g.unsettled THEN d[p] ELSE m(p)],
-               !.unsettled = @ \cup {p \in P : edited(p) /\ p \notin g.unsettled /\ Marked(m(p))}]
-
-\* What the workspace has recorded once a resumed arrival took in the files written since the kill
-\* (nv records them first, as its own): the next resume compares with that, not with what it had.
-Recorded(g, from) ==
-  LET d == ws.disk
-      edited(p) == ~Same(d[p], from.disk[p]) /\ ~Same(d[p], g.disk[p]) /\ p \notin g.unsettled
-  IN [from EXCEPT !.disk = [p \in P |-> IF edited(p) THEN d[p] ELSE from.disk[p]]]
+\* An arrival cut short, finished from its note: a file written since the kill (neither what the
+\* workspace had recorded, `rec`, nor what the arrival writes, `g`) is the writer's, recorded first
+\* as its own, and the arrival is worked out again on top of it to where the note goes; a file that
+\* is either is the arrival's (nv's rule: the writer's line never written over, and never taken
+\* for a settling of markers that may never have been written).
+EditedSince(g, rec) == {p \in P : ~Same(ws.disk[p], rec.disk[p]) /\ ~Same(ws.disk[p], g.disk[p])}
+Recorded(g, rec) == [rec EXCEPT !.disk = [p \in P |-> IF p \in EditedSince(g, rec) THEN ws.disk[p] ELSE rec.disk[p]]]
+Resumed(g, rec) == IF EditedSince(g, rec) = {} THEN g ELSE Arrived(PlanIn(hist, Recorded(g, rec), g.seen))
 
 \* An arrival cut short once the workspace stood where it went (and the index was written): the
 \* note is all that is left of it, and finishing it is removing that.

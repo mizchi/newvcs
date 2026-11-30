@@ -3293,3 +3293,26 @@ fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
   let below = run("w2", "$NV git show HEAD~1 -- a.txt").1;
   assert!(below.contains("+W2-committed") && !below.contains("+W2\n"), "{below}");
 }
+
+/// Found by the oracle of `formal/stop`: an edit not committed that meets the ref's change, a
+/// sync killed after its note (before it wrote a file), and another line edited by hand. The sync
+/// finished from its note took the file for one it had left with both versions and the writer
+/// had settled since: no markers were ever written, the ref's change was not in it, nothing said
+/// it was still to be settled, and `git commit -a` would have taken the ref's change back. The
+/// file is recorded as the writer's first and the arrival worked out again: both versions.
+#[test]
+fn an_arrival_finished_after_an_edit_shows_what_meets_the_refs_change() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("finished-after-an-edit");
+  assert_eq!(run("w1", "sed -i 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "sed -i 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i 's/^1$/W2-after/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert!(text.contains("<<<<<<<") && text.contains("W1") && text.contains("W2\n") && text.contains("W2-after"), "{text}");
+  let (code, said) = run("w2", "$NV git commit -qam taken-back 2>&1");
+  assert_ne!(code, 0, "{said}");
+}

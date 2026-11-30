@@ -210,6 +210,17 @@ states, 9,913 transitions; an hour). It found:
     commit, an edit nobody committed merged into a commit. It now stops only for the files the
     commit's change met the ref's in; the others are files with both versions over an edit not
     committed, as without the commit.
+21. Two commits put on the tip: nv puts them there one by one, each with its message, where the
+    model put them as one. The model now counts the commits nv keeps.
+22. Of two commits, a push not heard back from landed the first: nv asks where it stands and sends
+    the second alone; the model took it as landed whole or not at all. It changed.
+23. An edit not committed that meets the ref's change, a sync killed after its note, another line
+    edited by hand, and the sync finished: nv took the file for one it had left with both
+    versions and the writer had settled since. No markers had been written; the ref's change was
+    not in the file, nothing said it was still to be settled, and `git commit -a` would have taken
+    the ref's change back. A file to be left with both versions and written since the kill is now
+    recorded as the writer's first, like any other, and the arrival worked out again: both
+    versions are there.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths
