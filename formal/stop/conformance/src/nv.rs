@@ -16,6 +16,7 @@ pub struct Nv {
   edits: u32,
   others: u32,
   steps: Vec<String>,
+  run: String,
 }
 
 impl Nv {
@@ -25,7 +26,9 @@ impl Nv {
     let server = std::env::var("NV_SERVER").map_err(|_| "NV_SERVER names the local server")?;
     let root = std::env::temp_dir().join(format!("nv-stop-conformance-{}", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    Ok(Self { nv, server, root, case: 0, edits: 0, others: 0, steps: Vec::new() })
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let run = format!("{}-{started}", std::process::id());
+    Ok(Self { nv, server, root, case: 0, edits: 0, others: 0, steps: Vec::new(), run })
   }
 
   fn dir(&self, who: &str) -> PathBuf {
@@ -212,7 +215,9 @@ impl Nv {
     self.steps.clear();
     let at = self.root.join(format!("case-{}", self.case));
     std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
-    let url = format!("{}/t/stop-conformance-{}-{}", self.server.trim_end_matches('/'), std::process::id(), self.case);
+    // A ref of its own: the process's id and the time it started, as the server keeps refs across
+    // restarts of the machine, and ids come again.
+    let url = format!("{}/t/stop-conformance-{}-{}", self.server.trim_end_matches('/'), self.run, self.case);
     self.sh(
       &at,
       &format!(
