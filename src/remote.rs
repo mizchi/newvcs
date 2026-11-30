@@ -1755,8 +1755,13 @@ compared
   }
   // The commit of this workspace's own that the sync put on the tip without those files, if it
   // has one: their settling goes into it (`commit_state`).
-  let own = Some(base) != Some(tip) && !done.conflicts.is_empty();
-  workspace::set_incomplete(ws, own.then_some(settles_into.unwrap_or(base)), &done.conflicts)?;
+  // Only the files its own change met the ref's in: a file with both versions over an edit not
+  // committed is the files', and settled, it is a change on top, not part of the commit (the
+  // oracle of formal/stop: the sync stopped at the commit, and the edit would have gone into it).
+  let held_names: std::collections::HashSet<String> = unsettled.iter().map(|path| name(path)).collect();
+  let held: Vec<String> = done.conflicts.iter().filter(|p| held_names.contains(*p)).cloned().collect();
+  let own = Some(base) != Some(tip) && !held.is_empty();
+  workspace::set_incomplete(ws, own.then_some(settles_into.unwrap_or(base)), &held)?;
   workspace::set_made_from(ws, if own { &origins } else { &[] })?;
   // A commit of this workspace's own put on commits of others that change files it changes: its
   // message was written on another base, and what it says of what was there may not hold.

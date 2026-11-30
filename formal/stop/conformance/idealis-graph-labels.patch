@@ -122,3 +122,17 @@
          }
          let checks_candidate = (existing.is_none() && !self.program.invariants.is_empty())
              || if parent.is_some() {
+--- a/crates/idealis-connect/src/generator.rs
++++ b/crates/idealis-connect/src/generator.rs
+@@ -73,9 +73,9 @@
+                 "generator length must satisfy min <= max <= 128",
+             ));
+         }
+-        if self.states.len() > 1024 || self.states.values().map(Vec::len).sum::<usize>() > 10_000 {
++        if self.states.len() > 4096 || self.states.values().map(Vec::len).sum::<usize>() > 40_000 {
+             return Err(Error::resource(
+-                "generator exceeds 1024 states or 10000 edges; reduce model domains or use a verified state projection",
++                "generator exceeds 4096 states or 40000 edges; reduce model domains or use a verified state projection",
+             ));
+         }
+         if self.initial.is_empty()

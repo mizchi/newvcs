@@ -115,8 +115,10 @@ each configuration is wide one way:
 | `StopConnectOthers` | the other writer pushes twice (the ref moves while a command is cut short); killed after a note only | 453 states, 3,868 transitions | under 20 minutes |
 | `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 153 states, 1,153 transitions | about 50 minutes |
 
-Two edits of either line with every kill point was not counted in an hour of checking, nor with
-three kill points in fifty minutes.
+| `StopConnectWideNoted` | two edits of either line; killed after a note or before hearing | 1,057 states, 9,913 transitions | an hour |
+
+idealis-connect's generator takes 1,024 states and 10,000 transitions at most; the patch raises
+that to 4,096 and 40,000, a bound on what it holds, not on what it checks.
 
 ```
 NV=target/release/nv NV_SERVER=http://localhost:8799 CONFIG=StopConnectOthers SEED=1 \
@@ -198,6 +200,16 @@ three things wrong in the model and its driver:
     or back by an undo killed after its files): nv forgets it when asked which files are still
     to be settled, not when it is written. The driver read nv's list as a file; it now asks as a
     writer does (`git diff --name-only --diff-filter=U`), and the model shows what nv says then.
+
+With each state stored once and the graph merged, a configuration wider both ways was built:
+`StopConnectWideNoted`, two edits of either line, killed after a note or before hearing (1,057
+states, 9,913 transitions; an hour). It found:
+
+20. A commit that merges with the ref, and an edit not committed that does not: the sync stopped
+    as if the commit's own change had met the ref's, and its settling would have gone into the
+    commit, an edit nobody committed merged into a commit. It now stops only for the files the
+    commit's change met the ref's in; the others are files with both versions over an edit not
+    committed, as without the commit.
 
 Where the code differs from the model: an arrival unstages the paths the ref changed before it
 writes its note, where the model notes first. A kill between the two leaves those paths

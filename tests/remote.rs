@@ -3268,3 +3268,28 @@ fn a_push_that_finds_its_landing_keeps_where_it_stands() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("Everything up-to-date"), "{said}");
 }
+
+/// Found by the oracle of `formal/stop`: a commit that merges with the ref, and an edit not
+/// committed that does not. The sync stopped as if the commit's own change met the ref's, and its
+/// settling would have gone into the commit: an edit nobody committed, merged into a commit. It is
+/// a file with both versions over an edit not committed, as without the commit, and the commit
+/// stays what it was.
+#[test]
+fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("conflict-not-committed");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^6$/W2-committed/' a.txt && $NV git commit -qam w2 && sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert!(text.contains("<<<<<<<") && text.contains("W2-committed"), "{text}");
+  let incomplete = std::fs::read_to_string(root.join("w2/.nv/incomplete")).unwrap_or_default();
+  assert!(incomplete.trim().is_empty(), "the sync stopped at the commit: {incomplete}");
+  // Settled and committed: a commit of its own, on top of the one that was there.
+  assert_eq!(run("w2", "printf 'W2\\n2\\n3\\n4\\n5\\nW2-committed\\n' > a.txt && $NV git commit -qam settled").0, 0);
+  let below = run("w2", "$NV git show HEAD~1 -- a.txt").1;
+  assert!(below.contains("+W2-committed") && !below.contains("+W2\n"), "{below}");
+}
