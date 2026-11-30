@@ -104,7 +104,7 @@ apart: the coarsest partition in which every state of a class takes the same com
 classes showing the same things, found by refining it until it holds. That is a bisimulation, so
 every run of commands gets the observations the model gives it and no other (it takes the narrow
 graph from 247 states to 181, `StopConnectOthers` from 693 to 453, `StopConnectTwice` from 414 to
-153). idealis-connect takes a graph of 1,024 states and 10,000
+153; with the commits nv keeps counted since, 156). idealis-connect takes a graph of 1,024 states and 10,000
 transitions at most, and building one costs much more than its size says (the model takes about
 half a second a state, all of it spread over the seventeen commands each state is tried with), so
 each configuration is wide one way:
@@ -113,12 +113,16 @@ each configuration is wide one way:
 | --- | --- | --- | --- |
 | `StopConnect` | one edit of either line, one push of the other writer's, every kill point | 181 states, 2,397 transitions | a minute |
 | `StopConnectOthers` | the other writer pushes twice (the ref moves while a command is cut short); killed after a note only | 453 states, 3,868 transitions | under 20 minutes |
-| `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 153 states, 1,153 transitions | about 50 minutes |
+| `StopConnectTwice` | the workspace writes line 1 twice (two commits in a chain, a staged copy that is not the file, an edit settling a line); a push killed before hearing only | 156 states, 1,174 transitions | about 50 minutes |
 
-| `StopConnectWideNoted` | two edits of either line; killed after a note or before hearing | 1,057 states, 9,913 transitions | an hour |
+| `StopConnectWideNoted` | two edits of either line; killed after a note or before hearing | 1,031 states, 9,675 transitions | two and a half hours |
 
 idealis-connect's generator takes 1,024 states and 10,000 transitions at most; the patch raises
-that to 4,096 and 40,000, a bound on what it holds, not on what it checks.
+that to 4,096 and 40,000, a bound on what it holds, not on what it checks. `StopConnectWide`,
+two edits of either line with every kill point, reached idealis's bound on work after four hours
+of building and has not been run. (The build times are after the arrival finished from its note
+was made to work itself out again, which costs `StopConnectWideNoted` more than twice what it
+did.)
 
 ```
 NV=target/release/nv NV_SERVER=http://localhost:8799 CONFIG=StopConnectOthers SEED=1 \
