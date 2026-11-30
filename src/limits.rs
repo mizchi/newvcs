@@ -94,9 +94,22 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
   adopt_orphans();
   stop_with_this_process();
   let before = children();
-  let mut child = command.spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
+  // Started and made known in one hold of the list a stop reads, and not started once a stop has
+  // read it: a child is stopped with the command, or never runs (the time ran out between a merge
+  // driver starting and its being known, and it went on and wrote into the workspace after the
+  // sync had ended).
+  let mut child = {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+      drop(running);
+      wait_to_be_stopped();
+    }
+    let child = command.spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
+    pause_at("child-started");
+    running.push((child.id() as i32, before.clone()));
+    child
+  };
   let group = child.id() as i32;
-  RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((group, before.clone()));
   let done = (|| {
     let Some(limit) = limit else { return child.wait().map_err(|e| e.to_string()) };
     let started = Instant::now();
@@ -115,12 +128,20 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
     }
   })();
   RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _)| *g != group);
-  // Stopped meanwhile: nothing goes on from what the child left, while the signal's thread ends
-  // the process.
-  while STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-    std::thread::sleep(Duration::from_millis(50));
+  // Stopped meanwhile: nothing goes on from what the child left (a driver killed with the command
+  // is no result to merge as text and write), while the thread stopping it ends the process.
+  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 || STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+    wait_to_be_stopped();
   }
   done
+}
+
+/// The command is being stopped by another thread, which ends the process: this one does nothing
+/// more (an error of its own would end it first, with another code and message).
+fn wait_to_be_stopped() -> ! {
+  loop {
+    std::thread::sleep(Duration::from_millis(50));
+  }
 }
 
 /// The signal that is stopping this process, once one has come.
@@ -155,7 +176,7 @@ fn stop_with_this_process() {
       // SAFETY: a read of one byte into a byte on this stack, from the pipe made above.
       while unsafe { libc::read(reading, (&mut byte as *mut u8).cast(), 1) } != 1 {}
       let signal = STOPPING.load(std::sync::atomic::Ordering::SeqCst);
-      let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+      let running = stopping_now();
       for (group, _) in &running {
         // SAFETY: a signal to a process group `run` made for a child it has not yet reaped.
         unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -230,6 +251,16 @@ fn stop_new_children(before: &[i32]) {
 /// after the sync that started it was stopped, and wrote into the workspace without its lock).
 static RUNNING: std::sync::Mutex<Vec<(i32, Vec<i32>)>> = std::sync::Mutex::new(Vec::new());
 
+/// Set, in a hold of `RUNNING`, once the command is being stopped: nothing is started after.
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The children `run` is waiting on, as the command is stopped: none is started after this.
+fn stopping_now() -> Vec<(i32, Vec<i32>)> {
+  let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+  STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+  running.clone()
+}
+
 /// Give the whole command `command()` to run, then stop it with a message and exit code 124, as
 /// `timeout(1)` does. Called once, at the start of a command.
 pub fn watch_the_clock(what: &str) {
@@ -241,7 +272,7 @@ pub fn watch_the_clock(what: &str) {
       "nv: `{what}` was still running after {} s and was stopped. What it had done is kept as far as it went, as for any command stopped part-way. (NV_TIMEOUT sets the limit; 0 is none.)",
       limit.as_secs()
     );
-    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let running = stopping_now();
     for (group, _) in &running {
       // SAFETY: a signal to a process group `run` made for a child it has not yet reaped.
       unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -250,6 +281,7 @@ pub fn watch_the_clock(what: &str) {
     if let Some((_, before)) = running.first() {
       stop_new_children(before);
     }
+    pause_at("stopping");
     std::process::exit(124);
   });
 }
@@ -262,5 +294,15 @@ pub fn die_at(point: &str) {
   if std::env::var_os("NV_DIE_AT").is_some_and(|at| at == point) {
     // SAFETY: a signal to this process itself.
     unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+  }
+}
+
+/// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
+/// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
+/// with the command; `stopping`: the command's time run out, its children stopped, and the
+/// process not yet ended). Nothing else reads it.
+pub fn pause_at(point: &str) {
+  if std::env::var_os("NV_PAUSE_AT").is_some_and(|at| at == point) {
+    std::thread::sleep(Duration::from_secs(2));
   }
 }

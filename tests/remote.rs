@@ -3316,3 +3316,53 @@ fn an_arrival_finished_after_an_edit_shows_what_meets_the_refs_change() {
   let (code, said) = run("w2", "$NV git commit -qam taken-back 2>&1");
   assert_ne!(code, 0, "{said}");
 }
+
+/// What `what_a_thirteenth_reviewer_found_in_drivers_stays_fixed` met under load: the command's
+/// time ran out between a merge driver being started and nv knowing it had to stop it with the
+/// command. Nothing was stopped, and the driver went on and wrote into the workspace after the
+/// sync had ended. Held there by `NV_PAUSE_AT`, the driver is stopped with the rest.
+#[test]
+fn a_driver_started_as_the_time_runs_out_is_stopped_with_the_command() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("driver-as-time-runs-out");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "sleep 3; echo LATE > b.txt; cat %B > %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=child-started $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(4));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+}
+
+/// The other half of the same race: the command's time ran out while a merge driver ran, the
+/// driver was stopped, and before the process had ended the sync took the stopped driver for no
+/// result, merged the file as text and wrote it. Once a stop is under way the command does nothing
+/// more; held between the two by `NV_PAUSE_AT`, the files are as they were, and the code is 124.
+#[test]
+fn nothing_is_written_once_the_time_has_run_out() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("nothing-after-time-runs-out");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^6$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "sleep 3; cat %B > %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  let before = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=stopping $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("w2/a.txt")).unwrap(), before);
+}
