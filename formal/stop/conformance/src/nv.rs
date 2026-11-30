@@ -124,6 +124,14 @@ impl Nv {
   }
 }
 
+/// What went wrong, in full in a file beside the build, and short as idealis takes a reason.
+fn told(e: &str) -> String {
+  let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/last-error.txt");
+  let _ = std::fs::write(&file, format!("{e}\n"));
+  let first = e.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().chars().take(120).collect::<String>();
+  format!("{first} (all of it in target/last-error.txt)")
+}
+
 /// A content of the model: `<<"a", 1>>` for `a1`, `<<"i", 0>>` for what everyone started with.
 fn content(text: &str) -> Result<Value, String> {
   let (who, n) = text.split_at(1);
@@ -186,6 +194,19 @@ fn parse(text: &str) -> Result<Value, String> {
 
 impl Driver for Nv {
   fn reset(&mut self) -> Result<Value, String> {
+    self.start().map_err(|e| told(&format!("starting case {}:\n{e}", self.case)))
+  }
+
+  fn step(&mut self, action: &Value) -> Result<Value, String> {
+    self.steps.push(action.to_string());
+    let steps = self.steps.join(", ");
+    self.act(action).map_err(|e| told(&format!("after {steps}:\n{e}")))
+  }
+}
+
+impl Nv {
+  /// A fresh pair of workspaces on a fresh ref, `a` having started it and `b` having synced.
+  fn start(&mut self) -> Result<Value, String> {
     self.case += 1;
     (self.edits, self.others) = (0, 0);
     self.steps.clear();
@@ -203,19 +224,6 @@ impl Driver for Nv {
     self.observe()
   }
 
-  fn step(&mut self, action: &Value) -> Result<Value, String> {
-    self.steps.push(action.to_string());
-    let steps = self.steps.join(", ");
-    // The whole of it goes to a file: idealis takes a short reason.
-    self.act(action).map_err(|e| {
-      let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/last-error.txt");
-      let _ = std::fs::write(&file, format!("after {steps}:\n{e}\n"));
-      format!("{} (all of it in {})", e.lines().next().unwrap_or_default().chars().take(120).collect::<String>(), "target/last-error.txt")
-    })
-  }
-}
-
-impl Nv {
   fn act(&mut self, action: &Value) -> Result<Value, String> {
     let Value::List(parts) = action else { return Err(format!("not a command: {action}")) };
     let word = |i: usize| match parts.get(i) {

@@ -23,14 +23,12 @@ pub fn finite_model(source: &str, config: &str, bounds: SafetyBounds) -> Result<
     }
     indices.push(group);
   }
-  let mut seen_initial = HashSet::new();
-  let mut initial = vec![];
-  for i in graph.initial {
-    let value = &graph.states[i][observation];
-    if seen_initial.insert((indices[i], value)) {
-      initial.push(Initial { key: states[indices[i]].key.clone(), observation: value.clone() });
-    }
-  }
+  // What each state does next: the commands it takes, the state each leads to, what is shown.
+  let mut edges: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); states.len()];
+  let mut actions: Vec<&idealis_core::Value> = Vec::new();
+  let mut shown: Vec<&idealis_core::Value> = Vec::new();
+  let mut action_ids: HashMap<&idealis_core::Value, usize> = HashMap::new();
+  let mut shown_ids: HashMap<&idealis_core::Value, usize> = HashMap::new();
   let mut done = vec![false; states.len()];
   for (i, successors) in graph.successors.iter().enumerate() {
     let group = indices[i];
@@ -41,11 +39,66 @@ pub fn finite_model(source: &str, config: &str, bounds: SafetyBounds) -> Result<
     let mut signature = HashSet::new();
     for &target in successors {
       let values = &graph.states[target];
-      if signature.insert((&values[action], indices[target], &values[observation])) {
-        let key = states[indices[target]].key.clone();
-        states[group].transitions.push(Edge { action: values[action].clone(), target: key, observation: values[observation].clone() });
+      let a = *action_ids.entry(&values[action]).or_insert_with(|| {
+        actions.push(&values[action]);
+        actions.len() - 1
+      });
+      let o = *shown_ids.entry(&values[observation]).or_insert_with(|| {
+        shown.push(&values[observation]);
+        shown.len() - 1
+      });
+      if signature.insert((a, indices[target], o)) {
+        edges[group].push((a, indices[target], o));
       }
     }
   }
+  // States that nothing observed tells apart are one: the coarsest partition in which every state
+  // of a class takes the same commands to the same classes showing the same things (a bisimulation,
+  // so the graph gives every run of commands the observations the model gives it, and no other).
+  let mut class = vec![0usize; states.len()];
+  let mut count = 1;
+  loop {
+    let mut ids: HashMap<(usize, Vec<(usize, usize, usize)>), usize> = HashMap::new();
+    let next: Vec<usize> = (0..states.len())
+      .map(|g| {
+        let mut signature: Vec<(usize, usize, usize)> = edges[g].iter().map(|&(a, t, o)| (a, class[t], o)).collect();
+        signature.sort_unstable();
+        signature.dedup();
+        let n = ids.len();
+        *ids.entry((class[g], signature)).or_insert(n)
+      })
+      .collect();
+    let now = ids.len();
+    class = next;
+    if now == count {
+      break;
+    }
+    count = now;
+  }
+  let mut quotient: Vec<FiniteState> =
+    (0..count).map(|c| FiniteState { key: c.to_string(), violations: vec![], transitions: vec![] }).collect();
+  let mut filled = vec![false; count];
+  for g in 0..states.len() {
+    let c = class[g];
+    if filled[c] {
+      continue;
+    }
+    filled[c] = true;
+    let mut seen = HashSet::new();
+    for &(a, t, o) in &edges[g] {
+      if seen.insert((a, class[t], o)) {
+        quotient[c].transitions.push(Edge { action: actions[a].clone(), target: class[t].to_string(), observation: shown[o].clone() });
+      }
+    }
+  }
+  let mut seen_initial = HashSet::new();
+  let mut initial = vec![];
+  for i in graph.initial {
+    let value = &graph.states[i][observation];
+    if seen_initial.insert((class[indices[i]], value)) {
+      initial.push(Initial { key: class[indices[i]].to_string(), observation: value.clone() });
+    }
+  }
+  let states = quotient;
   FiniteModel { format: "modelt.finite-model".into(), version: 1, name: program.name, initial, states }.normalize()
 }
