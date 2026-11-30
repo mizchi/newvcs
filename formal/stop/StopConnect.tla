@@ -300,6 +300,14 @@ Landed == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} 
           /\ PlanIn(hist, ws, Tip).count = Len(ws.chain)
 AsIs == OwnAt > 0 /\ \A q \in P : Same(hist[ws.seen + OwnAt].tree[q], ws.chain[Len(ws.chain)].tree[q])
 
+\* A push not heard back from of two commits, of which the ref has the first as it was sent and
+\* not the second.
+FirstAt == IF Len(ws.chain) < 2 THEN 0 ELSE FirstFrom(SubSeq(hist, ws.seen + 1, Tip), ws.chain[1], 1)
+Partly == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} /\ Len(ws.chain) = 2
+          /\ FirstAt > 0 /\ PlanIn(hist, ws, Tip).count = 1
+          /\ \A q \in P : Same(hist[ws.seen + FirstAt].tree[q], ws.chain[1].tree[q])
+PartLearned == [ws EXCEPT !.seen = ws.seen + FirstAt, !.chain = Tail(ws.chain)]
+
 \* The workspace learns where it stands, and catches up from there unless a sync would refuse.
 FindOut(command) ==
   LET learned == [ws EXCEPT !.seen = ws.seen + OwnAt, !.chain = <<>>]
@@ -326,6 +334,16 @@ Push(die) ==
      ELSE IF Landed
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
           /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
+     \* The first of two commits found on the ref as it was sent, the second not: the workspace
+     \* learns where it stands, and the push is of the second alone, from there.
+     ELSE IF Partly /\ PartLearned.seen = Tip
+     THEN /\ PushFrom(command, die, PartLearned, standing)
+          /\ UNCHANGED <<undoing, edits, others>>
+     ELSE IF Partly
+     THEN /\ ws' = PartLearned /\ arriving' = None /\ UNCHANGED standing
+          /\ unheard' = IF die = "unheard" THEN 1 ELSE 0
+          /\ Done(command, PartLearned, None, undoing)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
      \* Sent, and refused by the server (the ref moved, and the one file is on both sides): heard,
      \* nothing may have landed; killed before it heard, the workspace cannot know.
      ELSE IF ~(s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>>) /\ s0.seen # Tip
