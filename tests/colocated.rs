@@ -546,3 +546,23 @@ fn what_an_eleventh_reviewer_found_beside_git_stays_fixed() {
     "a.txt\nu.txt"
   );
 }
+
+/// Found running the agent test's publishing many times at once: a file written again in the
+/// second Git's index last recorded it in, with the same size, was left out of nv's commit. Git
+/// compares times to the second, and takes such a file for unchanged unless its record is as new
+/// as the index file itself, when it reads the file. nv commits from a copy of Git's index, and a
+/// copy made in a later second lost that: Git read nothing, added nothing, and committed nothing.
+/// The times are set here as they fell (`core.trustctime` off, as ctime cannot be set).
+#[test]
+fn a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed() {
+  let dir = adopted("racily-clean");
+  ok(&dir, "git config core.trustctime false && echo a2 > a.txt && touch -d '2026-01-01 00:00:00.300' a.txt && git commit -q -am two");
+  // Git's index, as written in the second it recorded the file in: the file is racily clean to it.
+  ok(&dir, "touch -d '2026-01-01 00:00:00.900' .git/index");
+  // Nothing of Git's runs between the write and the commit: `git status` would mark the entry so
+  // that it is read (Git smudges a racily clean entry when it writes its index).
+  ok(&dir, "echo a9 > a.txt && touch -d '2026-01-01 00:00:00.600' a.txt");
+  let said = ok(&dir, "$NV commit . nine 2>&1");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "nine", "{said}");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "a9");
+}

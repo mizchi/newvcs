@@ -471,7 +471,19 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
   match std::fs::copy(&index, &own) {
-    Ok(_) => {}
+    // With the index's own time: Git takes a file whose record is as new as the index file for
+    // racily clean, and reads it, comparing times to the second. A copy made later is newer than
+    // every record, and a file written again in its record's second with the same size was taken
+    // for unchanged, and left out of the commit (found running the agent test's publishing at once
+    // many times over).
+    Ok(_) => {
+      let when = std::fs::metadata(&index).and_then(|meta| meta.modified()).map_err(|e| fail("read the time of", e))?;
+      std::fs::File::options()
+        .write(true)
+        .open(&own)
+        .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)))
+        .map_err(|e| fail("set the time of", e))?;
+    }
     // No index yet: a repository nothing was ever added in.
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       let _ = std::fs::remove_file(&own);
