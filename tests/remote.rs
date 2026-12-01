@@ -3366,3 +3366,84 @@ fn nothing_is_written_once_the_time_has_run_out() {
   assert_eq!(code, 124, "{said}");
   assert_eq!(std::fs::read_to_string(root.join("w2/a.txt")).unwrap(), before);
 }
+
+/// Found by the seventh pass of the thirteenth round (the reviewers of drivers and of many
+/// writers): a sync killed once it had written its files (`arrive-written`) and finished by the
+/// next took what it had written itself for the writer's edit, and merged it again: a line added
+/// next to the ref's change became a conflict with nothing, an edit to a file left with both
+/// versions put markers within markers, and a driver whose output differs from run to run had
+/// its merge twice. What the sync wrote before the kill is noted as it is written; finished, a
+/// file as it wrote it is done, and one edited since is the writer's, on top of what arrived.
+#[test]
+fn a_sync_finished_after_a_kill_knows_what_it_wrote_itself() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  // Merged cleanly, then a line added at the top, next to the ref's change.
+  let (_root, run) = two_writers("finished-knows-clean");
+  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^5$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i '1i top' a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat a.txt").1, "top\n1\nW1\n3\n4\nW2\n6\n");
+  // Left with both versions, then a line added: still one pair of markers.
+  let (_root, run) = two_writers("finished-knows-markers");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(run("w2", "cat a.txt").1.contains("<<<<<<<"));
+  assert_eq!(run("w2", "echo added >> a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("<<<<<<<")).count(), 1, "{text}");
+  assert_eq!(text.lines().filter(|l| *l == "W1").count(), 1, "{text}");
+  // A driver whose output differs from run to run: its merge once.
+  let (_root, run) = two_writers("finished-knows-driver");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "cat %B > %A && echo merged-$(date +%N) >> %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert!(code == 0 || code == 1, "{said}");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("merged-")).count(), 1, "{text}");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of many writers): a file the
+/// ref changed, removed (or made a directory or a link) after a sync was killed, wedged the
+/// workspace for good: the sync that would finish refused it as a change that cannot be merged
+/// as text, and every command that could have put it back was refused while the sync was cut
+/// short. The writer's removal stands, on top of what arrived; the ref's change is in the commit.
+#[test]
+fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-noted", "arrive-written"] {
+    for edit in ["rm b.txt", "rm b.txt && mkdir b.txt && echo x > b.txt/in", "rm b.txt && ln -s a.txt b.txt"] {
+      let (_root, run) = two_writers(&format!("removed-after-kill-{point}-{}", edit.len()));
+      assert_eq!(run("w1", "echo B > b.txt && sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+      assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+      run("w2", &format!("NV_DIE_AT={point} $NV git pull --rebase >/dev/null 2>&1; true"));
+      assert_eq!(run("w2", edit).0, 0);
+      let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+      assert!(code == 0 || code == 1, "{point}, {edit}: {said}");
+      assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "B\n", "{point}, {edit}: the ref's change is in the commit");
+      assert!(run("w2", "$NV git show HEAD:a.txt").1.contains("W2"), "{point}, {edit}");
+      let (code, said) = run("w2", "$NV git status --porcelain 2>&1");
+      assert_eq!(code, 0, "{point}, {edit}: {said}");
+      assert!(said.contains("b.txt"), "{point}, {edit}: the writer's change stands: {said}");
+      let (code, said) = run("w2", "$NV git commit -qam taken && $NV git push -q 2>&1");
+      assert_eq!(code, 0, "{point}, {edit}: {said}");
+    }
+  }
+}

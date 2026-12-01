@@ -902,6 +902,56 @@ fn arriving(ws: &Workspace) -> std::path::PathBuf {
   workspace::arriving(ws)
 }
 
+/// What an arrival has written so far, a line for each file, appended as it is put in place: the
+/// path and what it was made (or `-`, removed). An arrival finished after a kill takes a file
+/// that is as it wrote it for done, and one written since for the writer's, on top of what
+/// arrived (seventh pass: it took what it had written itself for the writer's edit, and merged
+/// it again).
+fn arrived_files(ws: &Workspace) -> std::path::PathBuf {
+  arriving(ws).with_file_name("arriving-written")
+}
+
+fn note_arrived(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>) -> Result<()> {
+  use std::io::Write;
+  let line = match entry {
+    Some((mode, id)) => format!("{} {mode:o} {}\n", hex(path), hex(&id)),
+    None => format!("{} -\n", hex(path)),
+  };
+  std::fs::File::options()
+    .append(true)
+    .create(true)
+    .open(arrived_files(ws))
+    .and_then(|mut file| file.write_all(line.as_bytes()))
+    .map_err(|e| format!("cannot note what the sync wrote: {e}"))
+}
+
+/// The files an arrival noted it wrote, each as it last wrote it.
+fn arrived(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, Option<(u32, Id)>> {
+  let text = std::fs::read_to_string(arrived_files(ws)).unwrap_or_default();
+  let mut out = std::collections::HashMap::new();
+  for line in text.lines() {
+    let mut words = line.split(' ');
+    let Some(path) = words.next().and_then(unhex) else { continue };
+    let entry = match (words.next(), words.next()) {
+      (Some("-"), None) => None,
+      (Some(mode), Some(id)) => match (u32::from_str_radix(mode, 8), unhex(id).and_then(|b| Id::try_from(b).ok())) {
+        (Ok(mode), Some(id)) => Some((mode, id)),
+        _ => continue,
+      },
+      _ => continue,
+    };
+    out.insert(path, entry);
+  }
+  out
+}
+
+/// An arrival's note and what it wrote, gone together when it is done.
+fn arrival_done(ws: &Workspace) -> Result<()> {
+  std::fs::remove_file(arriving(ws)).map_err(|e| e.to_string())?;
+  let _ = std::fs::remove_file(arrived_files(ws));
+  Ok(())
+}
+
 /// What the one commit the workspace's own commits not pushed become, `last` and the `count - 1`
 /// before it, says of itself: the last one's author and committer, and the lines of all of them
 /// (a summary line each, joined by `; `, the bodies one after another). Under the last one's
@@ -956,9 +1006,7 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
   match (tip, seq) {
     // Killed after the workspace stood where the arrival went: done, all but the note of it.
     // Worked out again from there, it would find nothing to settle and forget what is.
-    (Some(id), Some(seq)) if ws.pushed == Some(id) && ws.seq == seq => {
-      std::fs::remove_file(arriving(ws)).map(|_| None).map_err(|e| e.to_string())
-    }
+    (Some(id), Some(seq)) if ws.pushed == Some(id) && ws.seq == seq => arrival_done(ws).map(|_| None),
     (Some(id), Some(seq)) if store.get(&id)?.is_some() => {
       // Where the workspace stands on the ref is learnt again first, as the arrival that was cut
       // short learnt it before it noted itself (and was killed before it saved it): not known, the
@@ -969,7 +1017,7 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
       find_place(store, ws, url, &name)?;
       arrive_from(store, ws, url, Tip { id, seq }, author, true, Staging::Unstage).map(Some)
     }
-    _ => std::fs::remove_file(arriving(ws)).map(|_| None).map_err(|e| e.to_string()),
+    _ => arrival_done(ws).map(|_| None),
   }
 }
 
@@ -1419,10 +1467,12 @@ fn arrive_from(
   // workspace's own, and the arrival is worked out again on top of them, as one begun now would
   // be. Merged into what arrives unrecorded, a second kill left that merge for the next to take
   // for the writer's work and merge again (the oracle of formal/stop: markers within markers).
+  let wrote = if resuming { arrived(ws) } else { Default::default() };
   if resuming && let Some(head) = ws.head {
     let mut edited: Vec<Change> = Vec::new();
     for (path, new) in &paths {
-      if !in_view(&ws.prefixes, path, false) {
+      // Written by the arrival before the kill: what is there is the arrival's, or the writer's on top of it.
+      if !in_view(&ws.prefixes, path, false) || wrote.contains_key(path) {
         continue;
       }
       let new = merged_published.get(path).map_or(*new, |merged| Some(*merged));
@@ -1439,6 +1489,12 @@ fn arrive_from(
       let on_disk = at(store, head_root, path)?;
       let was = (on_disk.map_or(0, |e| e.mode), on_disk.map(|e| e.id));
       let Ok(disk) = workspace::content_at(&ws.root, path) else { continue };
+      // Only a file of text is worked out again: one removed, made a directory or a link since
+      // stands as the writer's, on top of what arrives (seventh pass: worked out again, it could
+      // not be merged as text, and the workspace could not be moved again).
+      if !disk.as_ref().is_some_and(|(mode, _)| *mode != crate::manifest::MODE_LINK) {
+        continue;
+      }
       let disk_id = disk.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(Kind::Blob, bytes)));
       let is = |(mode, id): (u32, Option<Id>)| match (id, disk_id) {
         (None, None) => true,
@@ -1463,6 +1519,7 @@ fn arrive_from(
   }
   if !resuming {
     standing.keep(ws)?;
+    let _ = std::fs::remove_file(arrived_files(ws));
   }
   crate::write_whole(&arriving(ws), format!("{} {seq}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
@@ -1492,6 +1549,32 @@ fn arrive_from(
           "{} cannot be read, and may have been written since a sync was cut short: nothing more is written until it can be",
           name(&path)
         ));
+      }
+      // Written by the arrival before the kill: as it was written, it is done; written since, it is
+      // the writer's, on top of what arrived. Never worked out or merged again.
+      if wrote.contains_key(&path)
+        && let Ok(disk) = &disk
+      {
+        match outcome.remove(&path) {
+          // Left for a person, as it was or edited since: still to be settled.
+          Some(Outcome::Both(..)) => {
+            match new {
+              Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
+              None => index.remove(&path),
+            }
+            done.conflicts.push(name(&path));
+          }
+          _ => {
+            let ours = match disk {
+              Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
+              None => None,
+            };
+            if ours != new {
+              pending.push((path.clone(), ours));
+            }
+          }
+        }
+        continue;
       }
       if let (Ok(disk), Some(target)) = (disk, target) {
         let disk_id = disk.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(Kind::Blob, bytes)));
@@ -1531,6 +1614,7 @@ fn arrive_from(
               let entry = Entry { mode, id: store.put(Kind::Blob, &text, ours.map(|e| e.id))? };
               if Some(entry) != ours {
                 placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+                note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
               }
               if Some(entry) != new {
                 pending.push((path.clone(), Some(entry)));
@@ -1542,7 +1626,13 @@ fn arrive_from(
               if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 std::fs::remove_file(&file).map_err(|e| e.to_string())?;
               }
+              let written = crate::store::object_id(Kind::Blob, &text);
+              let mode = std::fs::symlink_metadata(&file).map_or(0o100644, |meta| {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
+              });
               std::fs::write(&file, text).map_err(|e| e.to_string())?;
+              note_arrived(ws, &path, Some((mode, written)))?;
               match new {
                 Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
                 None => index.remove(&path),
@@ -1572,11 +1662,13 @@ fn arrive_from(
         if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
           std::fs::remove_file(&file).map_err(|e| e.to_string())?;
         }
+        let written = crate::store::object_id(Kind::Blob, &text);
         std::fs::write(&file, text).map_err(|e| e.to_string())?;
         // The text is for a person to settle; the mode is settled already, and is on the file.
         use std::os::unix::fs::PermissionsExt;
         let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string())?;
+        note_arrived(ws, &path, Some((if bits == 0o755 { 0o100755 } else { 0o100644 }, written)))?;
         match new {
           Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
           None => index.remove(&path),
@@ -1589,10 +1681,16 @@ fn arrive_from(
         // difference from the new commit, as it was from the old.
         if wanted != on_disk {
           match wanted {
-            Some(entry) => placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?),
+            Some(entry) => {
+              placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+              if !entry.is_dir() {
+                note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
+              }
+            }
             None => {
               workspace::unplace(&ws.root, &path);
               index.remove(&path);
+              note_arrived(ws, &path, None)?;
             }
           }
         }
@@ -1612,11 +1710,15 @@ fn arrive_from(
           return Err(format!("the server did not hand over the content of {}", name(&path)));
         }
         placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+        if !entry.is_dir() {
+          note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
+        }
         done.written += 1;
       }
       None => {
         workspace::unplace(&ws.root, &path);
         index.remove(&path);
+        note_arrived(ws, &path, None)?;
         done.removed += 1;
       }
     }
@@ -1825,7 +1927,7 @@ compared
   ws.adopt(&mut index)?;
   workspace::take_branch_along(store, ws, based)?;
   crate::limits::die_at("arrive-head");
-  let _ = std::fs::remove_file(arriving(ws));
+  let _ = arrival_done(ws);
   done.own_landed = own_landed.map_or(0, |(_, _, count)| count);
   // A push that was not heard back from, found on the ref: the workspace knows now.
   if let Some((sent, last)) = workspace::unheard_push(ws)
