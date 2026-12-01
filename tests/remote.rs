@@ -3488,3 +3488,30 @@ fn git_push_quiet_says_nothing() {
   assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
   assert!(!run("w1", "$NV git push 2>&1").1.is_empty(), "without -q it says so");
 }
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of the server): a push the
+/// server put on a newer tip, killed after the server took it, then a commit and a push again:
+/// refused as a conflict over the writer's own file, until a sync. The push not heard back from
+/// had landed with another id, which asking where the workspace stands could not find; the
+/// commits were sent again, and met themselves. A push after one not heard back from and not
+/// found catches up first, knowing its own commits by what they say and change.
+#[test]
+fn a_push_after_one_that_landed_on_a_newer_tip_unheard_goes_through() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-rebased");
+  assert_eq!(run("w1", "$NV sync . >/dev/null && echo one > f1 && $NV commit . one >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "echo two >> f1 && $NV commit . two >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo other > f2 && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  assert_eq!(run("w1", "echo three >> f1 && $NV commit . three >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat f1").1, "one\ntwo\nthree\n");
+  assert_eq!(run("w2", "$NV git log --format=%s").1.lines().filter(|s| *s == "two").count(), 1);
+}

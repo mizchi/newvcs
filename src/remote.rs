@@ -463,6 +463,16 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   }
   // The published commits the ref has not seen, oldest first. A ref that does
   // not exist yet is started by every commit made since the workspace was.
+  // Still not known to have landed, and not found as it was sent: it may have landed on a newer
+  // tip, as other commits than the ones sent. The workspace catches up first, as a sync knows its
+  // own commits on the ref by what they say and change, and pushes what is left (seventh pass:
+  // sent again, they met themselves on the ref, and the push was refused until a sync).
+  if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
+    done.synced = sync(store, ws, author)?;
+    if !done.synced.conflicts.is_empty() {
+      return Ok(done);
+    }
+  }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
   let mut at = ws.base;
