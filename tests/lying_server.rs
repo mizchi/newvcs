@@ -22,6 +22,9 @@ const NV: &str = env!("CARGO_BIN_EXE_nv");
 /// `(method, path, status, body)` to the answer to send instead, or `None` to send it as it is.
 type Lie = Box<dyn Fn(&str, &str, u16, &[u8]) -> Option<(u16, Vec<u8>)> + Send>;
 
+/// The body of the request a lie is answering, for a lie that depends on what was asked.
+static REQUEST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// A server on a port of its own, passing requests on to `real` and answering as `lie` says.
 fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -62,6 +65,7 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
           }
           Err(_) => (502, Vec::new()),
         };
+        *REQUEST.lock().unwrap() = body.clone();
         let (status, bytes) = (lie.lock().unwrap())(&method, &path, status, &bytes).unwrap_or((status, bytes));
         let mut stream = stream;
         let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
@@ -361,4 +365,60 @@ fn a_push_the_server_merged_and_whose_answer_was_lost_is_known_as_ones_own() {
   assert!(ok(&dir, "$NV pending b").starts_with("nothing committed here that is not pushed"), "{said}");
   ok(&dir, "$NV sync a >/dev/null");
   assert_eq!(ok(&dir, "cat a/list"), "start\nb\na");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of the server): after a push
+/// not heard back from, the next push asks where the workspace stands. One lying answer to
+/// `locate` was saved as where the workspace saw the ref: the workspace's own newest commit,
+/// never pushed (A), or the push not heard back from as landed when the server had refused it
+/// (B). From then on, against an honest server, every push, sync and fetch refused, and the
+/// commits never reached the ref. An answer to `locate` is checked against the ref's own
+/// history; one it does not hold is refused, and nothing of it is saved.
+#[test]
+fn a_lying_answer_to_locate_is_not_taken() {
+  for case in ["A", "B"] {
+    let Some((dir, real)) = setup(&format!("locate-{case}")) else { return };
+    let lie = Arc::new(Mutex::new(honest()));
+    let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+    let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+    workspace(&dir, "a", &url);
+    ok(&dir, "printf 'one\\ntwo\\n' > a/f && $NV commit a b >/dev/null && $NV push a >/dev/null");
+    if case == "B" {
+      // Another writer changes the same line first: the push of c is refused, and its answer lost.
+      workspace(&dir, "o", &real);
+      ok(&dir, "printf 'ONE\\ntwo\\n' > o/f && $NV commit o other >/dev/null && $NV push o >/dev/null");
+    }
+    ok(&dir, "printf 'one-c\\ntwo\\n' > a/f && $NV commit a c >/dev/null");
+    drop_next_push(&lie);
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_ne!(code, 0, "{case}: the answer was lost: {said}");
+    ok(&dir, "printf 'one-c\\ntwo-d\\n' > a/f && $NV commit a d >/dev/null");
+    // The lie: for A, the first commit asked about (the newest, never pushed), one position on
+    // from what the server found; for B, the second (the push it refused), likewise.
+    let pick = if case == "A" { 0 } else { 1 };
+    *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+      if method != "POST" || !path.contains("/locate/") || status != 200 {
+        return None;
+      }
+      let asked = REQUEST.lock().unwrap().clone();
+      let id = hex(asked.get(pick * 32..pick * 32 + 32)?);
+      let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
+      let seq = answer["seq"].as_u64()? + 1;
+      Some((200, serde_json::json!({ "id": id, "seq": seq }).to_string().into_bytes()))
+    });
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    *lie.lock().unwrap() = honest();
+    assert_ne!(code, 0, "{case}: the lie was taken: {said}");
+    // Honest again: the workspace is heard, and every line reaches the ref.
+    let (code, said) = code_of(&dir, "$NV sync a 2>&1; $NV push a 2>&1");
+    assert!(!said.contains("only goes forward") && !said.contains("never was at"), "{case}: {said} ({code})");
+    if case == "B" {
+      // The other writer's line met this one's: settled, then pushed.
+      ok(&dir, "printf 'one-c\\ntwo-d\\n' > a/f && $NV commit a >/dev/null");
+    }
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_eq!(code, 0, "{case}: {said}");
+    workspace(&dir, "check", &real);
+    assert_eq!(ok(&dir, "cat check/f"), "one-c\ntwo-d", "{case}");
+  }
 }

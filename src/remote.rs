@@ -285,7 +285,22 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     let (status, answer) = send(http().post(&format!("{url}/locate/{name}")), Some(&ids))?;
     if status == 200 {
       let answer = json(&answer)?;
-      (ws.pushed, ws.seq) = (Some(id_of(&answer["id"])?), answer["seq"].as_u64().unwrap_or(0));
+      let (id, seq) = (id_of(&answer["id"])?, answer["seq"].as_u64().unwrap_or(0));
+      // Held to the ref's own history: the commit at that position is the one named, or the
+      // answer is not taken (seventh pass: one lying answer, the workspace's own commit never
+      // pushed, was saved as where it stood, and nothing could be pushed or synced after it).
+      let (status, listed) = send(http().get(&format!("{url}/log/{name}?after={}", seq as i64 - 1)), None)?;
+      let at = (status == 200).then(|| json(&listed).ok()).flatten();
+      let first = at.as_ref().and_then(|at| at.as_array()?.first().cloned());
+      let holds = first.as_ref().is_some_and(|row| row["seq"].as_u64() == Some(seq) && id_of(&row["id"]).ok() == Some(id))
+        && ids.chunks(32).any(|asked| asked == id.as_slice());
+      if !holds {
+        return Err(format!(
+          "the server says this workspace stands at {} (position {seq}) of `{name}`, which the ref's own history does not hold there: not taken, and nothing was touched",
+          &hex(&id)[..12]
+        ));
+      }
+      (ws.pushed, ws.seq) = (Some(id), seq);
       return Ok(true);
     }
     batch = 4096;
