@@ -304,7 +304,7 @@ AsIs == OwnAt > 0 /\ \A q \in P : Same(hist[ws.seen + OwnAt].tree[q], ws.chain[L
 \* not the second.
 FirstAt == IF Len(ws.chain) < 2 THEN 0 ELSE FirstFrom(SubSeq(hist, ws.seen + 1, Tip), ws.chain[1], 1)
 Partly == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} /\ Len(ws.chain) = 2
-          /\ FirstAt > 0 /\ PlanIn(hist, ws, Tip).count = 1
+          /\ FirstAt > 0
           /\ \A q \in P : Same(hist[ws.seen + FirstAt].tree[q], ws.chain[1].tree[q])
 PartLearned == [ws EXCEPT !.seen = ws.seen + FirstAt, !.chain = Tail(ws.chain), !.kept = @ - 1]
 
