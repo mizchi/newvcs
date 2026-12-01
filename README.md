@@ -2230,6 +2230,50 @@ which Git does unless told `-q`; ISO dates Git takes at the edges of its
 years, which nv refused as Git refusing them (now 125); and `- ...`, not
 taken for a placeholder (case 51).
 
+### The seventh pass
+
+The reviewers were given the build with what the model below found
+fixed, and were told of each fix. What they found:
+
+- **A sync killed once it had written its files, and finished by the
+  next, took what it had written for the writer's edit** (a regression
+  of the fix for files written after a kill): a line added next to the
+  ref's change became a conflict with nothing, an edit to a file left
+  with both versions put markers within markers and, settled, a line of
+  the other writer's reached the ref twice, and a driver whose output
+  differs between runs had its merge twice. An arrival now notes each
+  file as it writes it; finished, a file as it wrote it is done, and one
+  written since is the writer's, on top of what arrived. Only a file it
+  had not written yet is recorded as the writer's and worked out again.
+- **A file the ref changed, removed after a killed sync, wedged the
+  workspace for good**: worked out again, it could not be merged as
+  text, and everything that could have moved the workspace was refused
+  while the sync was cut short. A removal, a directory or a link written
+  since stands as the writer's change on top of what arrived.
+- **One lying answer to `locate`, after a push not heard back from,
+  wedged the workspace**: it was saved as where the workspace stood. An
+  answer is now held to the ref's own log, and not taken otherwise.
+- **A push not heard back from that the server had put on a newer tip
+  made the next push a conflict with itself**: a push after one not
+  heard back from, and not found as it was sent, catches up first.
+- **The server's bound on files was per push**, so pushes of 160 bytes
+  each set a large directory under one more name; and trees the
+  sixth-pass server counted wrongly kept that count. What a ref holds
+  set whole is bounded as one directory is, and counts are made again.
+- `nv git`: a pull settled by taking the other writer's version could
+  not be gone on from (`git add` staged nothing, and `rebase
+  --continue` refused it as not added); `git push origin origin/dev`
+  beside origin's `dev` was refused, where Git takes a match under
+  heads before one under remotes; and `git push -q` toward a server of
+  nv's was not quiet.
+
+Left as they are: a settling that comes to the other writer's version
+keeps the workspace's commit, empty, where Git drops it; under
+`NV_PAUSE_AT=child-started` (a test's hold of two seconds) a driver runs
+to its end past the time limit, though nothing of the command goes on;
+and a push after one not heard back from may now catch up and write
+files before it says it was refused.
+
 ### What the model of stopping found
 
 `formal/stop` is a model in TLA+ of syncing, stopping, completing and
