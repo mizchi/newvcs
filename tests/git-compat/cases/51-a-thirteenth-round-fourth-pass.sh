@@ -81,3 +81,8 @@ git checkout -q -b same && git tag same && echo s >> a.txt && git commit -qam sa
 git push -q origin same 2>/dev/null; echo "exit: $?"
 "$REAL_GIT" -C ../origin.git for-each-ref --format='%(refname)' | grep same
 git checkout -q main
+echo "--- (seventh pass) a branch named like a remote's: a match under heads counts before one under remotes"
+git checkout -q -b origin/dev && echo o >> a.txt && git commit -qam origin-dev
+git push -q origin origin/dev 2>/dev/null; echo "exit: $?"
+"$REAL_GIT" -C ../origin.git for-each-ref --format='%(refname)' | grep 'origin/dev'
+git checkout -q main

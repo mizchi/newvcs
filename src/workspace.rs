@@ -3335,8 +3335,27 @@ pub fn complete_settling_staged(
   reword: Option<(&str, &str)>,
 ) -> Result<Option<Id>> {
   let Some((_, paths)) = incomplete(store, ws)? else { return Ok(None) };
-  let missing: Vec<String> =
-    paths.iter().filter(|p| !staged.iter().any(|(s, _)| s == *p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+  // Settled to what the commit below already has (the other writer's version), a file stages
+  // nothing, and is settled all the same, as `git add` settles a path whatever it holds (seventh
+  // pass: refused as not added, the pull could not be gone on from with Git's verbs).
+  let below = ws.base.map_or(Ok(None), |id| root_of(store, &id))?;
+  let mut as_below = std::collections::HashSet::new();
+  for path in &paths {
+    let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { continue };
+    let marked = bytes.split(|&b| b == b'\n').any(|line| line.starts_with(b"<<<<<<< yours") || line.starts_with(b">>>>>>> theirs"));
+    let there = match below {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    if !marked && there.is_some_and(|e| e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes)) {
+      as_below.insert(path.clone());
+    }
+  }
+  let missing: Vec<String> = paths
+    .iter()
+    .filter(|p| !staged.iter().any(|(s, _)| s == *p) && !as_below.contains(*p))
+    .map(|p| String::from_utf8_lossy(p).into_owned())
+    .collect();
   if !missing.is_empty() {
     return Err(format!(
       "these were held out of the commit the pull stopped at, and are not added: {}. Settle them, `git add` them, and commit again",
@@ -3359,7 +3378,17 @@ pub fn complete_settling_staged(
   store.flush()?;
   ws.head = Some(now);
   ws.save()?;
-  commit_state_with(store, ws, state, Vec::new(), author, reword, true)
+  let made = commit_state_with(store, ws, state, Vec::new(), author, reword, true)?;
+  // Settled to what the commit below already has, with nothing else added: the commit stays as
+  // it was put on the tip, and the stop is over (Git drops a commit left empty by its settling;
+  // nv keeps it, empty or with the rest of its changes).
+  if made.is_none() && !as_below.is_empty() {
+    set_incomplete(ws, None, &[])?;
+    set_settling(ws, &[])?;
+    set_unsettled(ws, &[])?;
+    return Ok(ws.base);
+  }
+  Ok(made)
 }
 
 /// The commit a settling completes, and the paths it was left without, while that commit is

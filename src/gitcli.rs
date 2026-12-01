@@ -1304,6 +1304,17 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   merge(repo, &forwarded)
 }
 
+/// Whether a name finds more than one ref for `git push`, as Git counts: more than one strong
+/// match (under heads or tags, or by a name from the top of refs), or no strong match and more
+/// than one weak one (a remote's, by a name that does not say so).
+fn ambiguous_to_push(repo: &Repo, named: &str) -> bool {
+  let found = repo.all_named(named);
+  let from_top = named.starts_with("refs/") || ["heads/", "tags/", "remotes/"].iter().any(|top| named.starts_with(top));
+  let weak = if from_top { 0 } else { found.iter().filter(|(kind, _)| *kind == Named::Remote).count() };
+  let strong = found.len() - weak;
+  strong > 1 || (strong == 0 && weak > 1)
+}
+
 /// Write this branch's commits into the Git repository it was cloned from
 /// and move the branch there, if that is a step forward for it.
 fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -1326,8 +1337,11 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     [] | ["origin"] => {}
     // A name that finds more than one ref here is not pushed, as Git will not choose (sixth pass:
-    // a branch with the name of a tag, or named like a remote's, made a branch on origin).
-    ["origin", named] if named == branch && repo.all_named(named).len() > 1 => {
+    // a branch with the name of a tag, or named like a remote's, made a branch on origin). As Git
+    // counts: a match under refs/remotes by a name that does not begin there is weak, and one
+    // strong match with any weak ones is no choice to make (seventh pass: a branch `origin/dev`
+    // beside origin's `dev` was refused).
+    ["origin", named] if named == branch && ambiguous_to_push(&repo, named) => {
       return fatal(
         1,
         format!("error: src refspec {named} matches more than one\nerror: failed to push some refs to '{}'", origin.display()),

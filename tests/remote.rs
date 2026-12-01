@@ -3447,3 +3447,44 @@ fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
     }
   }
 }
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): a pull that
+/// stopped, settled by taking the other writer's version, could not be gone on from with Git's
+/// verbs: HEAD already had that version, so `git add` staged nothing, and `git rebase --continue`
+/// and `git commit` refused it as not added. Git takes `git add` as settling the path, whatever
+/// it holds. A file held out that is what HEAD has, with no markers, is settled.
+#[test]
+fn a_pull_settled_by_taking_theirs_goes_on() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("settled-to-theirs");
+  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  let (code, _) = run("w2", "$NV git pull --rebase >/dev/null 2>&1");
+  assert_eq!(code, 1);
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git rebase --continue 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(run("w2", "cat a.txt").1.contains("W1"));
+  assert!(run("w2", "$NV git status --porcelain").1.is_empty());
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): `git push -q`
+/// toward a server of nv's said what it pushed, and "Everything up-to-date" with nothing to push.
+/// Git's says nothing of either.
+#[test]
+fn git_push_quiet_says_nothing() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("push-quiet");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1").0, 0);
+  assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
+  assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
+  assert!(!run("w1", "$NV git push 2>&1").1.is_empty(), "without -q it says so");
+}

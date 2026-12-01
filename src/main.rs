@@ -996,7 +996,9 @@ fn run(args: &[String]) -> Result<()> {
         && !workspace::arriving(&ws).exists()
         && !workspace::undoing(&ws).exists()
       {
-        eprintln!("Everything up-to-date");
+        if !args.iter().any(|a| a == "--quiet") {
+          eprintln!("Everything up-to-date");
+        }
         return Ok(());
       }
       let done = remote::push(&mut store, &mut ws, AUTHOR)?;
@@ -1004,7 +1006,8 @@ fn run(args: &[String]) -> Result<()> {
         eprintln!("nv: {done}");
       }
       let landed = done.updated + done.rebased;
-      if landed > 0 {
+      let quiet = args.iter().any(|a| a == "--quiet") && done.synced.conflicts.is_empty();
+      if landed > 0 && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
         let _ = remote::fetch_for_export(&mut store, &ws);
@@ -1036,7 +1039,7 @@ fn run(args: &[String]) -> Result<()> {
           tip.unwrap_or_default()
         );
       }
-      if !done.merged_on_server.is_empty() {
+      if !done.merged_on_server.is_empty() && !quiet {
         println!("merged on the server (merge=union): {}", done.merged_on_server.join(", "));
       }
       // Said as what came of them: merged with, or sent in case and not needed.
@@ -1050,12 +1053,14 @@ fn run(args: &[String]) -> Result<()> {
         0 => String::new(),
         n => format!(", {n} of linked directories not sent"),
       };
-      println!(
-        "{} sent{for_merge}{linked}; {} in {:.0} ms",
-        counted(done.contents_sent, "file content"),
-        describe(&done.synced, &ws.root),
-        ms(started)
-      );
+      if !quiet {
+        println!(
+          "{} sent{for_merge}{linked}; {} in {:.0} ms",
+          counted(done.contents_sent, "file content"),
+          describe(&done.synced, &ws.root),
+          ms(started)
+        );
+      }
       // And on what the push left: the ref's tip, where the server put the commits on it.
       newvcs::checks::start_behind(&ws.root);
       if done.rebased > 0 && newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|c| c.auto && !c.checks.is_empty()) {
@@ -1318,7 +1323,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("since", 2, 2, &["--recorded", "--tracked"]),
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
-  ("push", 1, 1, &["--no-sync"]),
+  ("push", 1, 1, &["--no-sync", "--quiet"]),
   ("sync", 1, 1, &["--quiet"]),
   ("fetch", 1, 1, &["--quiet"]),
   ("fork", 2, 2, &[]),
@@ -1638,7 +1643,14 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
   let dir = root.to_string_lossy().into_owned();
   match verb.as_str() {
     // Git's push of nothing new changes nothing; nv's own catches up (fourth conformance case).
-    "push" if !plain.iter().any(|o| rebase(o)) => Ok(Some(vec!["push".into(), dir, "--no-sync".into()])),
+    "push" if !plain.iter().any(|o| rebase(o)) => {
+      let mut nv = vec!["push".to_string(), dir, "--no-sync".into()];
+      // Git's -q says nothing of what was pushed, nor of nothing to push (seventh pass).
+      if options.iter().any(|o| quiet(o)) {
+        nv.push("--quiet".into());
+      }
+      Ok(Some(nv))
+    }
     "fetch" if !plain.iter().any(|o| rebase(o)) => {
       let mut nv = vec!["fetch".to_string(), dir];
       if options.iter().any(|o| quiet(o)) {
