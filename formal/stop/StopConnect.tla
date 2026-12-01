@@ -146,10 +146,12 @@ Commit(all) ==
 (* too), "head" (where the workspace stands and the index too: all but the removal of the note), *)
 (* or "none" (done).                                                                            *)
 
-ArriveTo(command, g, from, rec, heard, die) ==
+ArriveTo(command, g, from, rec, heard, wrote, die) ==
   LET written == [ws EXCEPT !.disk = g.disk]
       head == g
-      note == [goal |-> g, from |-> from, rec |-> rec, heard |-> heard]
+      \* Whether it has written files (nv notes each as it writes it): finished after a kill, a file
+      \* it wrote is done, or the writer's on top of what arrived.
+      note == [goal |-> g, from |-> from, rec |-> rec, heard |-> heard, wrote |-> wrote \/ die # "noted"]
       \* A push not heard back from is known of once it is found on the ref, and not before.
       un == IF heard THEN 0 ELSE unheard
   IN CASE die = "noted" ->
@@ -176,7 +178,11 @@ ArriveTo(command, g, from, rec, heard, die) ==
 \* for a settling of markers that may never have been written).
 EditedSince(g, rec) == {p \in P : ~Same(ws.disk[p], rec.disk[p]) /\ ~Same(ws.disk[p], g.disk[p])}
 Recorded(g, rec) == [rec EXCEPT !.disk = [p \in P |-> IF p \in EditedSince(g, rec) THEN ws.disk[p] ELSE rec.disk[p]]]
-Resumed(g, rec) == IF EditedSince(g, rec) = {} THEN g ELSE Arrived(PlanIn(hist, Recorded(g, rec), g.seen))
+\* Once the arrival has written its files, a file edited since stands as the writer's, on top of
+\* what arrived: never worked out again (nv: what it wrote is noted as it is written).
+Resumed(g, rec, wrote) ==
+  IF wrote THEN [g EXCEPT !.disk = [p \in P |-> IF Same(ws.disk[p], g.disk[p]) THEN g.disk[p] ELSE ws.disk[p]]]
+  ELSE IF EditedSince(g, rec) = {} THEN g ELSE Arrived(PlanIn(hist, Recorded(g, rec), g.seen))
 
 \* An arrival cut short once the workspace stood where it went (and the index was written): the
 \* note is all that is left of it, and finishing it is removing that.
@@ -210,13 +216,13 @@ Sync(die) ==
           /\ unheard' = IF arriving.heard THEN 0 ELSE unheard
           /\ UNCHANGED <<hist, ws, standing, undoing, edits, others>>
      ELSE IF Stood
-     THEN /\ ArriveTo(command, Arrived(p), ws, ws, arriving.heard \/ p.count > 0, die)
+     THEN /\ ArriveTo(command, Arrived(p), ws, ws, arriving.heard \/ p.count > 0, FALSE, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None /\ die = "none"
-     THEN /\ Continue(command, Resumed(arriving.goal, arriving.rec), arriving.from, arriving.heard)
+     THEN /\ Continue(command, Resumed(arriving.goal, arriving.rec, arriving.wrote), arriving.from, arriving.heard)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF arriving # None
-     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.rec), arriving.from, Recorded(arriving.goal, arriving.rec), arriving.heard, die)
+     THEN /\ ArriveTo(command, Resumed(arriving.goal, arriving.rec, arriving.wrote), arriving.from, Recorded(arriving.goal, arriving.rec), arriving.heard, arriving.wrote, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
      ELSE IF ws.stop # None \/ ws.unsettled # {} \/ p.unstaged # {}
      THEN Refused(command)
@@ -230,7 +236,7 @@ Sync(die) ==
      ELSE IF Tip = ws.seen
      THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
           /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
-     ELSE /\ ArriveTo(command, Arrived(p), ws, ws, p.count > 0, die)
+     ELSE /\ ArriveTo(command, Arrived(p), ws, ws, p.count > 0, FALSE, die)
           /\ UNCHANGED <<hist, undoing, edits, others>>
 
 \* `git rebase --abort`: refused but where a catching-up left something waiting (a stop, or a file
@@ -316,7 +322,7 @@ FindOut(command) ==
 
 Push(die) ==
   LET command == <<"push", die>>
-      s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.rec) ELSE ws
+      s0 == IF arriving # None /\ ~Stood THEN Resumed(arriving.goal, arriving.rec, arriving.wrote) ELSE ws
       st0 == IF arriving # None /\ ~Stood THEN [was |-> arriving.from, left |-> arriving.goal.chain] ELSE standing
   IN IF undoing # None THEN Refused(command)
      \* After a push not heard back from that landed: where the workspace stands is asked for first.
