@@ -24,7 +24,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, pathOk } from "./commit.ts";
-import { MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
@@ -80,7 +80,8 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS indexed (ref TEXT PRIMARY KEY, since INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS links_awaited (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tree_links (tree BLOB NOT NULL, child BLOB NOT NULL, PRIMARY KEY (tree, child)) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS tree_sums (id BLOB PRIMARY KEY, files INTEGER NOT NULL, linked INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS tree_files (id BLOB PRIMARY KEY, files INTEGER NOT NULL, linked INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ref_dirs (ref TEXT NOT NULL, path TEXT NOT NULL, files INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
@@ -249,11 +250,19 @@ export class Repo extends DurableObject<Env> {
         const path = decoder.decode(c.path);
         sql.exec("INSERT INTO changed (ref, path, seq) VALUES (?, ?, ?) ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq", ref, path, seq);
         sql.exec("INSERT OR REPLACE INTO path_index (ref, path, seq, mode, id) VALUES (?, ?, ?, ?, ?)", ref, path, seq, c.entry?.mode ?? null, c.entry?.id ?? null);
+        // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
+        sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+        if (c.entry?.mode === MODE_DIR) sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
         this.spell(ref, path, c.entry);
       }
       ids.push(id);
       previous = id;
     });
+    // All a ref holds set whole is bounded as one directory is: pushes one after another, each
+    // setting a large directory under one more name, grew it without end (seventh pass: 2^22 files
+    // more for each push of 160 bytes). Over it, nothing of the push is taken.
+    const held = sql.exec<{ files: number | null }>("SELECT SUM(files) AS files FROM ref_dirs WHERE ref = ?", ref).toArray()[0]?.files ?? 0;
+    if (held > MAX_FILES) throw new Error(`the directories set whole on this ref would hold more than ${MAX_FILES} files`);
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
@@ -462,7 +471,7 @@ export class Repo extends DurableObject<Env> {
     linked: boolean,
   ): void {
     const sql = this.ctx.storage.sql;
-    sql.exec("INSERT OR REPLACE INTO tree_sums (id, files, linked) VALUES (?, ?, ?)", id, files, linked ? 1 : 0);
+    sql.exec("INSERT OR REPLACE INTO tree_files (id, files, linked) VALUES (?, ?, ?)", id, files, linked ? 1 : 0);
     for (const e of entries) {
       if (e.link) sql.exec("INSERT OR IGNORE INTO tree_links (tree, child) VALUES (?, ?)", id, e.child);
       // Another repository's commit is neither: nothing below it is this repository's to have.
@@ -515,7 +524,7 @@ export class Repo extends DurableObject<Env> {
       }
       let files = (top as { files?: number }).files ?? 0;
       for (const child of top.children) files += out.get(hex(child))?.files ?? 0;
-      sql.exec("INSERT OR REPLACE INTO tree_sums (id, files, linked) VALUES (?, ?, 1)", top.id, files);
+      sql.exec("INSERT OR REPLACE INTO tree_files (id, files, linked) VALUES (?, ?, 1)", top.id, files);
       out.set(key, { files, linked: true, deepest: this.deepest(top.id) });
       stack.pop();
     }
@@ -525,7 +534,7 @@ export class Repo extends DurableObject<Env> {
   /// How many files a directory handed over holds, and whether a link is below it; `null` for one
   /// handed over before these were counted.
   sums(id: Uint8Array): { files: number; linked: boolean } | null {
-    const row = this.ctx.storage.sql.exec<{ files: number; linked: number }>("SELECT files, linked FROM tree_sums WHERE id = ?", id).toArray()[0];
+    const row = this.ctx.storage.sql.exec<{ files: number; linked: number }>("SELECT files, linked FROM tree_files WHERE id = ?", id).toArray()[0];
     return row ? { files: row.files, linked: row.linked === 1 } : null;
   }
 

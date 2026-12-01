@@ -445,6 +445,24 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
     ]);
     assert.equal((await push("main", twice)).status, 400, "a push setting twice the bound of files was taken");
     assert.deepEqual(await tip(), now);
+    // Nor by pushes one after another: the bound is of all a ref holds set whole (seventh pass: a
+    // push of 160 bytes after another set it under one more name, each 2^22 files more). On a ref
+    // of its own, which holds nothing else set whole.
+    const tipOf = async (ref: string) => ((await (await fetch(`${server}/${repo}/refs/${ref}`)).json()) as { tip: string; seq: number });
+    assert.equal((await push("bound", commit(null, [{ path: text("a.txt"), entry: { mode: 0o100644, id: blobIdOf(good) } }]))).status, 200);
+    const start = await tipOf("bound");
+    const once = commit(start.tip, [{ path: text("x1"), entry: { mode: 0o40000, id: treeId(full) } }]);
+    assert.equal((await push("bound", once)).status, 200, "a push setting the bound of files once was refused");
+    const after = await tipOf("bound");
+    const again = commit(after.tip, [{ path: text("x2"), entry: { mode: 0o40000, id: treeId(full) } }]);
+    assert.equal((await push("bound", again)).status, 400, "a second push setting the bound of files again was taken");
+    assert.deepEqual(await tipOf("bound"), after);
+    // Taken away, it makes room again.
+    const gone = commit(after.tip, [{ path: text("x1"), entry: null }]);
+    assert.equal((await push("bound", gone)).status, 200);
+    const then = await tipOf("bound");
+    const back = commit(then.tip, [{ path: text("x2"), entry: { mode: 0o40000, id: treeId(full) } }]);
+    assert.equal((await push("bound", back)).status, 200, "the bound was not made room in by taking the directory away");
   }
 
   // A position is a number written as one.

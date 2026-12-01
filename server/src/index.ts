@@ -53,11 +53,8 @@ import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { type Attested, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
-import { decodeTree, KIND_TREE, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
-/// The most files a directory handed over may hold, all below it counted: more than any client
-/// would write, and few enough that one could (2^22).
-const MAX_FILES = 4_194_304;
 
 export { Repo };
 
