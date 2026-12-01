@@ -317,13 +317,38 @@ impl Repo {
     staged
   }
 
-  /// The paths a merge could not settle, until each is added.
+  /// The paths a merge could not settle, until each is added; and those a pull with --rebase
+  /// held out of the commit it stopped at, until each is added (eighth pass: one settled to the
+  /// other writer's version was taken as added, and `commit` ended the stop with nothing added).
   fn unmerged(&self) -> std::collections::BTreeSet<Vec<u8>> {
-    std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect()
+    let mut paths: std::collections::BTreeSet<Vec<u8>> =
+      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect();
+    if let Some((id, held)) = workspace::stopped_at(&self.ws.root) {
+      let settled = self.settled(&id);
+      paths.extend(held.into_iter().filter(|path| !settled.contains(path)));
+    }
+    paths
+  }
+
+  /// Of the files held out of the commit `id`, those added since: the note names the commit, so
+  /// that it is not taken for another stop's.
+  fn settled(&self, id: &Id) -> std::collections::BTreeSet<Vec<u8>> {
+    let text = std::fs::read_to_string(self.meta("git-settled")).unwrap_or_default();
+    let mut lines = text.lines();
+    match lines.next() == Some(hex(id).as_str()) {
+      true => lines.filter_map(unhex).collect(),
+      false => Default::default(),
+    }
   }
 
   fn set_unmerged(&self, paths: &std::collections::BTreeSet<Vec<u8>>) -> Res<()> {
-    let text: String = paths.iter().map(|p| format!("{}\n", hex(p))).collect();
+    let held = workspace::stopped_at(&self.ws.root);
+    let held_paths: std::collections::BTreeSet<&Vec<u8>> = held.iter().flat_map(|(_, paths)| paths).collect();
+    if let Some((id, held)) = &held {
+      let settled: String = held.iter().filter(|path| !paths.contains(*path)).map(|p| format!("{}\n", hex(p))).collect();
+      crate::write_whole(&self.meta("git-settled"), format!("{}\n{settled}", hex(id)))?;
+    }
+    let text: String = paths.iter().filter(|path| !held_paths.contains(path)).map(|p| format!("{}\n", hex(p))).collect();
     crate::write_whole(&self.meta("git-unmerged"), text)?;
     Ok(())
   }
@@ -1410,7 +1435,7 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
     }
   }
   repo.store.flush()?;
-  if repo.merging().is_some() {
+  if repo.merging().is_some() || workspace::stopped_at(&repo.ws.root).is_some() {
     repo.set_unmerged(&unmerged)?;
   }
   repo.set_staged(&staged)
@@ -2004,7 +2029,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     identity(&repo, "AUTHOR")?;
   }
   // With -a every tracked file goes in as it is on disk, which settles the ones a merge left unsettled.
-  if all && merging.is_some() {
+  if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some()) {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some() || state.unmerged)?;
   }

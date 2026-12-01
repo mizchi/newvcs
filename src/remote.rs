@@ -1042,7 +1042,13 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
   match (tip, seq) {
     // Killed after the workspace stood where the arrival went: done, all but the note of it.
     // Worked out again from there, it would find nothing to settle and forget what is.
-    (Some(id), Some(seq)) if ws.pushed == Some(id) && ws.seq == seq => arrival_done(ws).map(|_| None),
+    // The index is saved after the workspace, and the kill may have come between: what the
+    // arrival wrote goes into it, as it would have (eighth pass: left at what the files were
+    // before, they were changes nobody made, and staged by `git commit -a`).
+    (Some(id), Some(seq)) if ws.pushed == Some(id) && ws.seq == seq => {
+      index_what_arrived(store, ws)?;
+      arrival_done(ws).map(|_| None)
+    }
     (Some(id), Some(seq)) if store.get(&id)?.is_some() => {
       // Where the workspace stands on the ref is learnt again first, as the arrival that was cut
       // short learnt it before it noted itself (and was killed before it saved it): not known, the
@@ -1055,6 +1061,33 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
     }
     _ => arrival_done(ws).map(|_| None),
   }
+}
+
+/// Put into the index what a finished arrival noted it wrote: each file as written, and one left
+/// with both versions as the commit has it. The time is in doubt, so each is read once more.
+fn index_what_arrived(store: &mut Store, ws: &Workspace) -> Result<()> {
+  let wrote = arrived(ws);
+  if wrote.is_empty() {
+    return Ok(());
+  }
+  let held: std::collections::HashSet<Vec<u8>> = workspace::unsettled(ws).into_iter().map(String::into_bytes).collect();
+  let root = match ws.base {
+    Some(id) => crate::commit::root_of(store, &id)?,
+    None => None,
+  };
+  let mut index = ws.load_index();
+  for (path, entry) in wrote {
+    let entry = match (held.contains(&path), root) {
+      (true, Some(root)) => crate::manifest::lookup(store, root, &path)?,
+      (true, None) => None,
+      (false, _) => entry.map(|(mode, id)| Entry { mode, id }),
+    };
+    match entry {
+      Some(entry) => index.insert(path, crate::index::Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+      None => index.remove(&path),
+    }
+  }
+  index.save()
 }
 
 /// The header of the state that keeps what was staged of paths a catching-up unstaged.
@@ -1378,9 +1411,32 @@ fn arrive_from(
   // First what was published here against what the ref took: commit against commit.
   let mut merged_published: std::collections::HashMap<Vec<u8>, Entry> = Default::default();
   let mut unsettled: std::collections::HashSet<Vec<u8>> = Default::default();
+  // Finishing an arrival a kill cut short: a file of the commit's own it wrote and nobody touched
+  // since is the merge, whatever merging again would give (eighth pass: with another driver by
+  // then, the commit was merged again and disagreed with the file, markers and all).
+  let wrote = if resuming { arrived(ws) } else { Default::default() };
+  let as_written = |path: &[u8]| -> Option<workspace::Content> {
+    let (mode, id) = wrote.get(path).copied().flatten()?;
+    if unpublished.iter().any(|(other, _)| other == path) {
+      return None;
+    }
+    let (disk_mode, bytes) = workspace::content_at(&ws.root, path).ok()??;
+    (disk_mode == mode && crate::store::object_id(Kind::Blob, &bytes) == id).then_some((mode, bytes))
+  };
+  let holds_both = |bytes: &[u8]| {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    lines.any(|line| line.starts_with(b"<<<<<<<")) && lines.any(|line| line.starts_with(b">>>>>>>"))
+  };
   for (path, ours) in &published {
     match theirs.iter().find(|(other, _)| other == path) {
       Some((_, their)) => match (file(ours), file(their)) {
+        (Some(ours), Some(_)) if let Some((mode, bytes)) = as_written(path) => {
+          if holds_both(&bytes) {
+            unsettled.insert(path.clone());
+          } else {
+            merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &bytes, Some(ours.id))? });
+          }
+        }
         (Some(ours), Some(their)) => {
           let was = at(store, merge_base, path)?;
           match three_way(store, path, was, ours, their)? {
@@ -1468,6 +1524,10 @@ fn arrive_from(
   // A file the two commits changed in the same lines: both versions, the workspace's being the
   // file as it is now.
   for path in &unsettled {
+    if let Some((mode, bytes)) = as_written(path) {
+      outcome.insert(path.clone(), Outcome::Both(bytes, mode));
+      continue;
+    }
     let (was, their) = (at(store, merge_base, path)?, moved(path).flatten());
     let ours = file(&at(store, head_root, path)?).or(file(&at(store, base_root, path)?));
     match (ours, their) {
@@ -1503,7 +1563,6 @@ fn arrive_from(
   // workspace's own, and the arrival is worked out again on top of them, as one begun now would
   // be. Merged into what arrives unrecorded, a second kill left that merge for the next to take
   // for the writer's work and merge again (the oracle of formal/stop: markers within markers).
-  let wrote = if resuming { arrived(ws) } else { Default::default() };
   if resuming && let Some(head) = ws.head {
     let mut edited: Vec<Change> = Vec::new();
     for (path, new) in &paths {
@@ -1605,6 +1664,15 @@ fn arrive_from(
               Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
               None => None,
             };
+            // The index has what the arrival wrote, as it would had it not been cut short; the
+            // time is in doubt, so the file is read once more (eighth pass: left at what the file
+            // was before, a file the arrival wrote was a change nobody made).
+            match wrote.get(&path).copied().flatten() {
+              Some((mode, id)) => {
+                index.insert(path.clone(), crate::index::Indexed { entry: Entry { mode, id }, size: 0, mtime: 0, ctime: 0 })
+              }
+              None => index.remove(&path),
+            }
             if ours != new {
               pending.push((path.clone(), ours));
             }

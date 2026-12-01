@@ -280,6 +280,7 @@ impl Workspace {
       self.log("sync", head)?;
     }
     self.save()?;
+    crate::limits::die_at("head-saved");
     index.save()
   }
 
@@ -2100,12 +2101,23 @@ pub fn signature(ws: &Workspace, role: &str) -> Result<String> {
 /// For a writer that does not commit: what its conditions passed on is committed as it was, while
 /// it goes on writing. Not beside Git, where a commit is made by Git, from the files.
 pub fn commit_state(store: &mut Store, ws: &mut Workspace, state: Id, rest: Vec<u8>, author: &str) -> Result<Option<Id>> {
-  commit_state_with(store, ws, state, rest, author, None, false)
+  commit_state_with(store, ws, state, rest, author, None, Completion::default())
 }
 
 /// The same, where the settling of what a sync left out of a commit completes it: under a message
 /// of its own (`reword`: the message, and who commits it now), as `git commit` at a rebase that
 /// stopped gives the commit it stopped at.
+/// How a commit completes the one a sync held files out of.
+#[derive(Clone, Copy, Default)]
+struct Completion {
+  /// Whatever else the state changed goes into the commit completed too, as what was added with
+  /// the settled files does at Git's rebase stopped there.
+  with_others: bool,
+  /// The files held out were settled to what the commit below has: the commit is completed (and
+  /// given the message, if one was) with nothing more in it.
+  as_below: bool,
+}
+
 fn commit_state_with(
   store: &mut Store,
   ws: &mut Workspace,
@@ -2113,9 +2125,7 @@ fn commit_state_with(
   rest: Vec<u8>,
   author: &str,
   reword: Option<(&str, &str)>,
-  // Whatever else the state changed goes into the commit completed too, as what was added with
-  // the settled files does at Git's rebase stopped there.
-  with_others: bool,
+  Completion { with_others, as_below }: Completion,
 ) -> Result<Option<Id>> {
   if crate::colocated::shared(&ws.root) {
     return Err("committing a state the files have moved on from is not done beside Git, where Git commits the files".to_string());
@@ -2141,7 +2151,7 @@ fn commit_state_with(
   let (from, to, now) = (tree(store, ws.base)?, tree(store, Some(state))?, tree(store, ws.head)?);
   let whole = whole_since(store, Some(state), ws.base)?;
   let changes = crate::manifest::diff_keeping(store, from, to, &whole)?;
-  if changes.is_empty() {
+  if changes.is_empty() && !(as_below && incomplete(store, ws)?.is_some()) {
     return Ok(None);
   }
   // The settling of files a sync left out of this workspace's own commit completes that commit,
@@ -3228,9 +3238,20 @@ pub(crate) fn set_incomplete(ws: &Workspace, commit: Option<Id>, paths: &[String
     None => {
       let _ = std::fs::remove_file(incomplete_file(ws));
       let _ = std::fs::remove_file(made_from_file(ws));
+      // What `nv git add` said of them is spent with them.
+      let _ = std::fs::remove_file(ws.root.join(META).join("git-settled"));
       Ok(())
     }
   }
+}
+
+/// The commit a pull with --rebase stopped at and the files it held out of it, as the file says:
+/// to `nv git`, unmerged until they are added, as at Git's rebase stopped there.
+pub fn stopped_at(root: &Path) -> Option<(Id, Vec<Vec<u8>>)> {
+  let text = std::fs::read_to_string(root.join(META).join("incomplete")).ok()?;
+  let mut lines = text.lines();
+  let id = lines.next().and_then(crate::unhex).and_then(|b| <Id>::try_from(b.as_slice()).ok())?;
+  Some((id, lines.map(|l| unnoted(l).into_bytes()).collect()))
 }
 
 fn made_from_file(ws: &Workspace) -> PathBuf {
@@ -3320,7 +3341,7 @@ pub fn complete_settling(
       other.join(", ")
     ));
   }
-  commit_state_with(store, ws, state, Vec::new(), author, reword, false)
+  commit_state_with(store, ws, state, Vec::new(), author, reword, Completion::default())
 }
 
 /// `complete_settling` for `nv git commit` and `git rebase --continue`: what the index has, the
@@ -3378,15 +3399,15 @@ pub fn complete_settling_staged(
   store.flush()?;
   ws.head = Some(now);
   ws.save()?;
-  let made = commit_state_with(store, ws, state, Vec::new(), author, reword, true)?;
-  // Settled to what the commit below already has, with nothing else added: the commit stays as
-  // it was put on the tip, and the stop is over (Git drops a commit left empty by its settling;
-  // nv keeps it, empty or with the rest of its changes).
-  if made.is_none() && !as_below.is_empty() {
-    set_incomplete(ws, None, &[])?;
-    set_settling(ws, &[])?;
-    set_unsettled(ws, &[])?;
-    return Ok(ws.base);
+  // Settled to what the commit below already has, with nothing else added: the commit is as it
+  // was put on the tip, under the message given if one was (eighth pass: the message was
+  // dropped), and the stop is over (Git drops a commit left empty by its settling; nv keeps it,
+  // empty or with the rest of its changes).
+  let made =
+    commit_state_with(store, ws, state, Vec::new(), author, reword, Completion { with_others: true, as_below: !as_below.is_empty() })?;
+  if made.is_some() && !as_below.is_empty() {
+    let left: Vec<String> = unsettled(ws).into_iter().filter(|path| !as_below.contains(path.as_bytes())).collect();
+    set_unsettled(ws, &left)?;
   }
   Ok(made)
 }

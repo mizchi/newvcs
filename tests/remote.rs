@@ -3417,6 +3417,76 @@ fn a_sync_finished_after_a_kill_knows_what_it_wrote_itself() {
   assert_eq!(text.lines().filter(|l| l.starts_with("merged-")).count(), 1, "{text}");
 }
 
+/// Found by the eighth pass of the thirteenth round (the reviewer of drivers): a sync killed
+/// after writing a driver's merge, finished with another driver, kept the file as written but
+/// merged the commit again with the new driver, so the commit and the file disagreed: markers on
+/// disk were no longer held as unsettled and the push sent a merge never on disk, or a clean
+/// merge on disk was said to hold both versions. What was written decides the commit.
+#[test]
+fn a_sync_finished_with_another_driver_commits_what_it_wrote() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let text = "git merge-file -L yours -L base -L theirs %A %O %B";
+  let resolve = "printf '1\\nBOTH\\n3\\n4\\n5\\n6\\n' > %A";
+  for (first, then) in [(text, resolve), (resolve, text)] {
+    let (_root, run) = two_writers(&format!("finished-other-driver-{}", first.len()));
+    assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", &format!("sed -i 's/^2$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {first:?}")).0,
+      0
+    );
+    run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
+    let written = run("w2", "cat a.txt").1;
+    assert_eq!(run("w2", &format!("$NV git config merge.x.driver {then:?}")).0, 0);
+    let (code, said) = run("w2", "$NV sync . 2>&1");
+    assert_eq!(run("w2", "cat a.txt").1, written, "{said}");
+    if written.contains("<<<<<<<") {
+      assert_eq!(code, 1, "{said}");
+      let (code, said) = run("w2", "$NV push . 2>&1");
+      assert_ne!(code, 0, "{said}");
+    } else {
+      assert_eq!(code, 0, "{said}");
+      assert_eq!(run("w2", "$NV git show HEAD:a.txt").1, written);
+      assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+    }
+  }
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of many writers): finished
+/// after a kill, a sync left the index at what the files were before it for each file it had
+/// written before the kill, so `git status` showed changes nobody made and `git commit -a`
+/// published a commit that changed nothing.
+#[test]
+fn a_sync_finished_after_a_kill_leaves_nothing_to_commit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("finished-nothing-to-commit");
+  assert_eq!(run("w1", "echo W1a >> a.txt && echo W1b >> b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2 > c.txt && $NV git add c.txt && $NV git commit -qm w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  assert_eq!(run("w2", "$NV git diff").1, "");
+  assert_ne!(run("w2", "$NV git commit -qam again 2>&1").0, 0);
+  // Killed with the workspace saved where the sync went and the index not yet (the reviewer of
+  // drivers): the index is brought there too.
+  let (_root, run) = two_writers("finished-index-after-head");
+  assert_eq!(run("w1", "echo W1a >> a.txt && echo W1b >> b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2 > c.txt && $NV git add c.txt && $NV git commit -qm w2").0, 0);
+  run("w2", "NV_DIE_AT=head-saved $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  assert_eq!(run("w2", "$NV git diff").1, "");
+}
+
 /// Found by the seventh pass of the thirteenth round (the reviewer of many writers): a file the
 /// ref changed, removed (or made a directory or a link) after a sync was killed, wedged the
 /// workspace for good: the sync that would finish refused it as a change that cannot be merged
@@ -3471,6 +3541,51 @@ fn a_pull_settled_by_taking_theirs_goes_on() {
   assert_eq!(code, 0, "{said}");
   assert!(run("w2", "cat a.txt").1.contains("W1"));
   assert!(run("w2", "$NV git status --porcelain").1.is_empty());
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of `nv git`): at a pull with
+/// --rebase that stopped, a file settled to the other writer's version was taken as added, so
+/// `git commit -m` with nothing added ended the stop (Git refuses: the file is unmerged until
+/// added); the message given was dropped for the commit's own; and `git commit -a`, which adds
+/// the settled files as Git's does, was refused.
+#[test]
+fn a_stopped_pull_is_committed_as_at_a_stopped_rebase() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stopped = |name: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && echo more > b.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
+    (root, run)
+  };
+  // Settled to theirs and not added: unmerged, as Git has it, and the stop can still be undone.
+  let (_root, run) = stopped("stopped-theirs-not-added");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("Committing is not possible because you have unmerged files"), "{said}");
+  let (code, said) = run("w2", "$NV git rebase --abort 2>&1");
+  assert_eq!(code, 0, "{said}");
+  // Settled to theirs and added: the commit is completed under the message given.
+  let (_root, run) = stopped("stopped-theirs-added");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "x\n");
+  assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "more\n");
+  // Settled and committed with -a: added as Git's -a adds it.
+  let (_root, run) = stopped("stopped-commit-a");
+  assert_eq!(run("w2", "printf '1\\nW1 W2\\n3\\n4\\n5\\n6\\n' > a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qam x 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "x\n");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt").1, "1\nW1 W2\n3\n4\n5\n6\n");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
 }
 
 /// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): `git push -q`

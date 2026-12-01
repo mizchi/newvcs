@@ -2274,6 +2274,51 @@ to its end past the time limit, though nothing of the command goes on;
 and a push after one not heard back from may now catch up and write
 files before it says it was refused.
 
+### The eighth pass
+
+The reviewers were given the build with the seventh pass fixed. Every
+reproduction of the seventh pass held. What they found:
+
+- **A sync killed once it had written its files, and finished by the
+  next, left the index at what the files were before it**, so `git
+  status` and `git diff` showed changes nobody made, and `git commit -a`
+  published a commit that changed nothing. Killed with the workspace
+  saved where it went and the index not yet, it did the same for every
+  file it wrote. Finished either way, the index now has what the arrival
+  noted it wrote (a file left with both versions as the commit has it),
+  and each such file is read once more by the next look.
+- **A sync killed after a driver's merge was written, and finished with
+  another driver, merged the commit again with the new one**: the file
+  stayed as written and the commit disagreed with it, so markers on disk
+  were no longer held as unsettled and a push sent a merge that was never
+  on disk, or a clean merge was said to hold both versions. A file of the
+  commit's own the arrival wrote, and nobody touched since, is now the
+  merge: with markers, still to be settled; without, what the commit has.
+- **At a pull with `--rebase` that stopped, a file settled to the other
+  writer's version was taken as added**: `git commit -m` with nothing
+  added ended the stop, where Git refuses (the file is unmerged until it
+  is added). The files a pull held out are now unmerged to `nv git`, as
+  at Git's rebase stopped there: `git status` shows them `UU`, a commit
+  before they are added is refused with Git's words, and `git commit -a`,
+  refused before, adds them as Git's does. Settled to the other writer's
+  version and added, the commit is completed under the message given; it
+  kept its own before.
+- **The server**: with the ref's log agreeing, a lying answer to
+  `locate` naming the workspace's newest commit, which no push had sent,
+  was taken. While a push is not heard back from, a commit of the
+  workspace's own named by `locate` must be at or below the last that
+  push carried. And a workspace a lying server told a false place stayed
+  there with the server honest again, with nothing to say what to do:
+  the refusals now say that `nv remote` again makes it ask anew.
+
+Left as they are: a settling that comes to the other writer's version
+still keeps the workspace's commit, empty, where Git drops it (and where
+Git's `commit -m` would say there is nothing to commit, nv's completes
+it under the message); `git push` during a stop settled that way goes
+through and ends the stop, where Git's would push the branch as it was;
+and one error reading a commit's header, seen once by the reviewer of
+`nv git` under load, did not come again in their runs or ours.
+
 ### What the model of stopping found
 
 `formal/stop` is a model in TLA+ of syncing, stopping, completing and
