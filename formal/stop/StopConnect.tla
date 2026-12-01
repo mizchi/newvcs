@@ -308,6 +308,26 @@ Partly == unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} 
           /\ \A q \in P : Same(hist[ws.seen + FirstAt].tree[q], ws.chain[1].tree[q])
 PartLearned == [ws EXCEPT !.seen = ws.seen + FirstAt, !.chain = Tail(ws.chain), !.kept = @ - 1]
 
+\* After a push not heard back from and not all found as it was sent: as far as it is found, the
+\* workspace learns where it stands; then it catches up, and pushes what is left.
+CatchUpThenPush(command, die) ==
+  LET learned == IF Partly THEN PartLearned ELSE ws
+      q == PlanIn(hist, learned, Tip)
+      s1 == Arrived(q)
+      st1 == [was |-> learned, left |-> q.chain]
+      un == IF q.count > 0 THEN 0 ELSE unheard
+  IN IF Tip # learned.seen /\ q.unstaged # {}
+     THEN Refused(command)
+     ELSE IF Tip = learned.seen
+     THEN /\ PushFrom(command, die, learned, standing)
+          /\ UNCHANGED <<undoing, edits, others>>
+     ELSE IF s1.stop # None \/ (\E p \in s1.unsettled : Marked(s1.disk[p])) \/ s1.chain = <<>>
+     THEN /\ ws' = s1 /\ standing' = st1 /\ arriving' = None /\ unheard' = un
+          /\ Done(command, s1, None, undoing)
+          /\ UNCHANGED <<hist, undoing, edits, others>>
+     ELSE /\ PushFrom(command, die, s1, st1)
+          /\ UNCHANGED <<undoing, edits, others>>
+
 \* The workspace learns where it stands, and catches up from there unless a sync would refuse.
 FindOut(command) ==
   LET learned == [ws EXCEPT !.seen = ws.seen + OwnAt, !.chain = <<>>, !.kept = 0]
@@ -329,21 +349,13 @@ Push(die) ==
      \* Found on the ref as it was sent, it is known, and the push catches up as a sync would, with
      \* nothing left to send; landed rebased (another commit than the one sent), it is sent again
      \* and gets the answer it got: killed before hearing it, nothing is known yet.
-     ELSE IF Landed /\ (AsIs \/ die # "unheard")
+     ELSE IF Landed /\ AsIs
      THEN FindOut(command)
-     ELSE IF Landed
-     THEN /\ act' = command /\ obs' = Show("ok", hist, ws, arriving, undoing)
-          /\ UNCHANGED <<hist, ws, standing, arriving, undoing, unheard, edits, others>>
-     \* The first of two commits found on the ref as it was sent, the second not: the workspace
-     \* learns where it stands, and the push is of the second alone, from there.
-     ELSE IF Partly /\ PartLearned.seen = Tip
-     THEN /\ PushFrom(command, die, PartLearned, standing)
-          /\ UNCHANGED <<undoing, edits, others>>
-     ELSE IF Partly
-     THEN /\ ws' = PartLearned /\ arriving' = None /\ UNCHANGED standing
-          /\ unheard' = IF die = "unheard" THEN 1 ELSE 0
-          /\ Done(command, PartLearned, None, undoing)
-          /\ UNCHANGED <<hist, undoing, edits, others>>
+     \* Not all found as it was sent: it may have landed on a newer tip, or not at all. The
+     \* workspace learns where it stands as far as it is found, catches up as a sync (which knows
+     \* its own commits on the ref by what they say and change), and pushes what is left.
+     ELSE IF unheard > 0 /\ arriving = None /\ ws.stop = None /\ ws.unsettled = {} /\ ws.chain # <<>>
+     THEN CatchUpThenPush(command, die)
      \* Sent, and refused by the server (the ref moved, and the one file is on both sides): heard,
      \* nothing may have landed; killed before it heard, the workspace cannot know.
      ELSE IF ~(s0.stop # None \/ s0.unsettled # {} \/ s0.chain = <<>>) /\ s0.seen # Tip
