@@ -2230,6 +2230,43 @@ which Git does unless told `-q`; ISO dates Git takes at the edges of its
 years, which nv refused as Git refusing them (now 125); and `- ...`, not
 taken for a placeholder (case 51).
 
+### What the model of stopping found
+
+`formal/stop` is a model in TLA+ of syncing, stopping, completing and
+undoing with a kill between any two steps, checked, and then run against
+nv as the test: each command of a random walk of the model is run on nv,
+killed where the model kills it (`NV_DIE_AT`), and what nv then shows is
+compared with what the model says (its README has every difference and
+which side changed). Where nv was wrong:
+
+- A sync finished from its note after a kill took the workspace's own
+  commits for the common point when the workspace had never pushed, and
+  lost them; it now asks where the workspace stands first.
+- Finished again after a second kill, a sync took its own merge for the
+  writer's edit and merged it again, markers within markers; and a file
+  edited after a kill that came before any markers were written was taken
+  for one already settled, so the ref's change was not in it and
+  `git commit -a` took it back. Files written since a kill are now
+  recorded as the writer's first and the arrival worked out again.
+- `git add` while a sync was cut short staged a file it was still to
+  write; `nv git commit` (with or without `-a`) published a file holding
+  a sync's markers; a sync and a push ran while an undo was cut short and
+  forgot a file still to be settled. All refuse now.
+- A sync stopped at a commit that merged cleanly because an edit not
+  committed met the ref's change: settling would have put the edit into
+  the commit. Only a commit's own changes stop a sync now.
+- A push after one not heard back from took what it last heard for where
+  it stood, sent the push again and could be killed before hearing once
+  more; once it found the push landed, it forgot where it stood. It asks,
+  and saves the answer, now. `git push` of nothing caught up with the ref.
+
+And in the same weeks, from tests that failed under load: a merge driver
+started as a command's time ran out was not stopped with it, and the
+command went on after it was stopped; and beside Git, a file written
+again in the second Git's index had recorded it in, with the same size,
+was left out of `nv commit`, because nv's copy of Git's index was newer
+than its records and Git took the file for unchanged.
+
 ## Why these choices
 
 Measured on real histories before any of this was written (the tools are
@@ -2382,9 +2419,6 @@ stops.
   report having caught up when it has not (the next sync does); a
   reviewer once saw a killed push leave an uncommitted edit as a commit,
   which 500 tries on a later build did not make happen again.
-- `nv git add -A; nv git commit` commits a file that still holds the
-  markers of a sync's conflict (`nv commit` refuses; so do push and sync
-  until they are gone).
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
