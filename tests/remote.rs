@@ -3515,3 +3515,34 @@ fn a_push_after_one_that_landed_on_a_newer_tip_unheard_goes_through() {
   assert_eq!(run("w2", "cat f1").1, "one\ntwo\nthree\n");
   assert_eq!(run("w2", "$NV git log --format=%s").1.lines().filter(|s| *s == "two").count(), 1);
 }
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of the server): a workspace a
+/// lying server had told a false place on the ref never got out of it, the server honest again:
+/// every push, sync and fetch refused, as a ref only goes forward, and nothing said what to do.
+/// The refusal names the way out, and setting the remote again makes the workspace ask.
+#[test]
+fn a_workspace_told_a_false_place_on_the_ref_can_ask_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("false-place");
+  assert_eq!(run("w1", "echo x > x.txt && $NV commit . x >/dev/null && $NV push . >/dev/null && $NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null").0, 0);
+  // Where it stands, as a lie would have left it: its own commit, never pushed.
+  let file = root.join("w1/.nv/workspace");
+  let text = std::fs::read_to_string(&file).unwrap();
+  let base = text.lines().find_map(|l| l.strip_prefix("base ")).unwrap().to_string();
+  let mut text: String = text.lines().filter(|l| !l.starts_with("pushed ")).map(|l| format!("{l}\n")).collect();
+  text.push_str(&format!("pushed {base}\n"));
+  std::fs::write(&file, text).unwrap();
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv remote"), "the way out is named: {said}");
+  let url =
+    std::fs::read_to_string(root.join("w1/.nv/workspace")).unwrap().lines().find_map(|l| l.strip_prefix("remote ")).unwrap().to_string();
+  assert_eq!(run("w1", &format!("$NV remote . {url} main >/dev/null")).0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && head -1 a.txt").1, "W1\n");
+}

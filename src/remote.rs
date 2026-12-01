@@ -230,7 +230,7 @@ fn forward(store: &mut Store, seen: Option<Id>, tip: &Id) -> Result<()> {
     };
   }
   Err(format!(
-    "the server says the ref is at {}, which does not have {} behind it, where this workspace last saw the ref: a ref only goes forward. Nothing was touched.",
+    "the server says the ref is at {}, which does not have {} behind it, where this workspace last saw the ref: a ref only goes forward. Nothing was touched. If the server told this workspace wrongly where it stood, `nv remote <dir> <url> <ref>` again makes it ask anew.",
     &hex(tip)[..12],
     &hex(&seen)[..12]
   ))
@@ -299,6 +299,30 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
           "the server says this workspace stands at {} (position {seq}) of `{name}`, which the ref's own history does not hold there: not taken, and nothing was touched",
           &hex(&id)[..12]
         ));
+      }
+      // A commit of this workspace's own that no push of its carried cannot be on the ref: while
+      // a push is not heard back from, one named must be at or below the last that push carried
+      // (eighth pass: with the log agreeing, the workspace's newest commit, never sent, was taken).
+      if let Some((_, last)) = workspace::unheard_push(ws) {
+        let own: std::collections::HashSet<String> = ws.operations().into_iter().map(|(_, _, id)| id).collect();
+        if own.contains(&hex(&id)) {
+          let mut at = Some(last);
+          let mut sent = false;
+          for _ in 0..100_000 {
+            let Some(here) = at else { break };
+            if here == id {
+              sent = true;
+              break;
+            }
+            at = Commit::load(store, &here)?.parents.first().copied();
+          }
+          if !sent {
+            return Err(format!(
+              "the server says this workspace stands at {}, a commit of its own that no push of it carried: not taken, and nothing was touched",
+              &hex(&id)[..12]
+            ));
+          }
+        }
       }
       (ws.pushed, ws.seq) = (Some(id), seq);
       return Ok(true);
@@ -608,7 +632,9 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
     }
     Some("unknown-base") => {
       heard();
-      return Err("the ref never was at this workspace's base commit".to_string());
+      return Err(
+        "the ref never was at this workspace's base commit. If the server told this workspace wrongly where it stood, `nv remote <dir> <url> <ref>` again makes it ask anew".to_string(),
+      );
     }
     _ => {
       heard();

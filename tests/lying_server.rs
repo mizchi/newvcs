@@ -376,7 +376,8 @@ fn a_push_the_server_merged_and_whose_answer_was_lost_is_known_as_ones_own() {
 /// history; one it does not hold is refused, and nothing of it is saved.
 #[test]
 fn a_lying_answer_to_locate_is_not_taken() {
-  for case in ["A", "B"] {
+  // A-log (the eighth pass): the log agrees with the lie, as a server lying about one can.
+  for case in ["A", "B", "A-log"] {
     let Some((dir, real)) = setup(&format!("locate-{case}")) else { return };
     let lie = Arc::new(Mutex::new(honest()));
     let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
@@ -395,8 +396,14 @@ fn a_lying_answer_to_locate_is_not_taken() {
     ok(&dir, "printf 'one-c\\ntwo-d\\n' > a/f && $NV commit a d >/dev/null");
     // The lie: for A, the first commit asked about (the newest, never pushed), one position on
     // from what the server found; for B, the second (the push it refused), likewise.
-    let pick = if case == "A" { 0 } else { 1 };
+    let pick = if case == "B" { 1 } else { 0 };
+    let told: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+    let agree = case == "A-log";
     *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+      if agree && method == "GET" && path.contains("/log/") {
+        let (id, seq) = told.lock().unwrap().clone()?;
+        return Some((200, serde_json::json!([{ "seq": seq, "id": id }]).to_string().into_bytes()));
+      }
       if method != "POST" || !path.contains("/locate/") || status != 200 {
         return None;
       }
@@ -404,6 +411,7 @@ fn a_lying_answer_to_locate_is_not_taken() {
       let id = hex(asked.get(pick * 32..pick * 32 + 32)?);
       let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
       let seq = answer["seq"].as_u64()? + 1;
+      *told.lock().unwrap() = Some((id.clone(), seq));
       Some((200, serde_json::json!({ "id": id, "seq": seq }).to_string().into_bytes()))
     });
     let (code, said) = code_of(&dir, "$NV push a 2>&1");
