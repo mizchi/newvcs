@@ -51,3 +51,5 @@
 49-a-thirteenth-round-again.sh
 50-a-thirteenth-round-third-pass.sh
 51-a-thirteenth-round-fourth-pass.sh
+52-dates-as-mail-writes-them.sh
+53-a-file-replaced-by-a-link.sh

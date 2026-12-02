@@ -93,6 +93,7 @@ impl State {
       (a, b) if a == b => None,
       (None, _) => Some('A'),
       (_, None) => Some('D'),
+      (Some(a), Some(b)) if kind(a.mode) != kind(b.mode) => Some('T'),
       _ => Some('M'),
     }
   }
@@ -103,6 +104,9 @@ impl State {
       return Some('U');
     }
     match (self.index.is_some(), self.disk_is_index, self.on_disk()) {
+      (true, false, true) if self.index.zip(self.disk.as_ref()).is_some_and(|(index, (mode, _))| kind(index.mode) != kind(*mode)) => {
+        Some('T')
+      }
       (true, false, true) => Some('M'),
       (true, false, false) => Some('D'),
       _ => None,
@@ -116,6 +120,13 @@ impl State {
   fn untracked(&self) -> bool {
     self.index.is_none() && self.disk.is_some()
   }
+}
+
+/// What kind of thing a mode says is there (a file, a link, a commit of another repository),
+/// apart from whether it may run: a change of kind is what Git calls a type change
+/// (mizchi/newvcs#11: shown as modified).
+fn kind(mode: u32) -> u32 {
+  mode & 0o170000
 }
 
 /// The mode and bytes of a file at `path`, if a file (or a link) is there and can be read.
@@ -2029,6 +2040,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     identity(&repo, "AUTHOR")?;
   }
   // With -a every tracked file goes in as it is on disk, which settles the ones a merge left unsettled.
+  // What -a changes in the notes of a stop is put back should no commit come of it.
+  let notes_before: Vec<(PathBuf, Option<Vec<u8>>)> =
+    ["git-staged", "git-unmerged", "git-settled"].iter().map(|name| (repo.meta(name), std::fs::read(repo.meta(name)).ok())).collect();
   if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some()) {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some() || state.unmerged)?;
@@ -2066,6 +2080,21 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // What the index has against the commit: the settled files added, and whatever else was.
     let known = repo.ws.load_index();
     let staged: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
+    // Settled to what the commit below has, with nothing else: the commit would be empty. Git's
+    // `commit` there has nothing to commit; `rebase --continue` (given no message) drops it.
+    if message.is_some() && workspace::settling_empties(&mut repo.store, &repo.ws, &staged)? {
+      for (path, was) in &notes_before {
+        match was {
+          Some(bytes) => crate::write_whole(path, bytes)?,
+          None => {
+            let _ = std::fs::remove_file(path);
+          }
+        }
+      }
+      let (lines, untracked) = status_lines(&mut repo)?;
+      out(long_status(&mut repo, &lines, &untracked)?.as_bytes());
+      return Ok(1);
+    }
     let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
       Ok(done) => done,
       Err(why) => return fatal(128, format!("fatal: {why}")),
@@ -2387,6 +2416,7 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
   let label = |what: char| match what {
     'A' => "new file:   ",
     'M' => "modified:   ",
+    'T' => "typechange: ",
     'D' => "deleted:    ",
     _ => "renamed:    ",
   };
@@ -2644,6 +2674,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
 }
 
 /// One side of a changed file: its mode, its bytes, and Git's id for them.
+#[derive(Clone)]
 struct Side {
   mode: u32,
   bytes: std::sync::Arc<Vec<u8>>,
@@ -2665,6 +2696,7 @@ impl FileChange {
       (_, _, Some(_)) => format!("R{:03}", self.score * 100 / textdiff::SAME),
       (None, _, _) => "A".to_string(),
       (_, None, _) => "D".to_string(),
+      (Some(old), Some(new), _) if kind(old.mode) != kind(new.mode) => "T".to_string(),
       _ => "M".to_string(),
     }
   }
@@ -2789,6 +2821,20 @@ fn say(text: &mut Vec<u8>, line: &[u8]) {
 fn patch(changes: &[FileChange]) -> Vec<u8> {
   let mut text = Vec::new();
   for change in changes {
+    // A change of kind is shown as Git shows it: the old thing removed, the new one added.
+    if let (Some(old), Some(new), None) = (&change.old, &change.new, &change.from)
+      && kind(old.mode) != kind(new.mode)
+    {
+      let half = |old: Option<&Side>, new: Option<&Side>| FileChange {
+        path: change.path.clone(),
+        from: None,
+        score: 0,
+        old: old.cloned(),
+        new: new.cloned(),
+      };
+      text.extend(patch(&[half(Some(old), None), half(None, Some(new))]));
+      continue;
+    }
     let name = |prefix: &str, path: &[u8]| quoted(&[prefix.as_bytes(), path].concat(), false);
     let (a, b) = (name("a/", change.from.as_ref().unwrap_or(&change.path)), name("b/", &change.path));
     say(&mut text, &[b"diff --git ".as_slice(), &a, b" ", &b].concat());

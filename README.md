@@ -2267,12 +2267,13 @@ fixed, and were told of each fix. What they found:
   heads before one under remotes; and `git push -q` toward a server of
   nv's was not quiet.
 
-Left as they are: a settling that comes to the other writer's version
-keeps the workspace's commit, empty, where Git drops it; under
-`NV_PAUSE_AT=child-started` (a test's hold of two seconds) a driver runs
-to its end past the time limit, though nothing of the command goes on;
-and a push after one not heard back from may now catch up and write
-files before it says it was refused.
+Left as they were then, and fixed since: a settling that comes to the
+other writer's version kept the workspace's commit, empty, where Git
+drops it (mizchi/newvcs#4); under `NV_PAUSE_AT=child-started` (a test's
+hold of two seconds) a driver ran to its end past the time limit, the
+hold coming before the child was known to the stop (#8; it now comes
+after); and a push after one not heard back from caught up and wrote
+files without saying so first (#7; it now says so before it writes).
 
 ### The eighth pass
 
@@ -2311,12 +2312,15 @@ reproduction of the seventh pass held. What they found:
   there with the server honest again, with nothing to say what to do:
   the refusals now say that `nv remote` again makes it ask anew.
 
-Left as they are: a settling that comes to the other writer's version
-still keeps the workspace's commit, empty, where Git drops it (and where
-Git's `commit -m` would say there is nothing to commit, nv's completes
-it under the message); `git push` during a stop settled that way goes
-through and ends the stop, where Git's would push the branch as it was;
-and one error reading a commit's header, seen once by the reviewer of
+Fixed since (filed as mizchi/newvcs#4 and #5): a settling that leaves
+the workspace's commit with nothing in it now drops the commit, as Git's
+`rebase --continue` does (`nv commit` given no message does the same),
+and `git commit -m` there has nothing to commit; and no push goes ahead
+while a pull is stopped, whatever the held files hold. While it is
+stopped, `git diff` is refused as it is during a merge with conflicts:
+Git shows a combined diff there, which nv does not speak.
+
+Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
 ### What the model of stopping found
@@ -2444,8 +2448,9 @@ stops.
 - The store is one segment. Bytes cut from its end take the commits written
   last with them, and every mark that named them: nothing wrong is
   restored, and nothing is recovered either. There is no second copy.
-- Dates in `GIT_AUTHOR_DATE` are read as ISO 8601 or as seconds and a zone,
-  not as RFC 2822.
+- Dates in `GIT_AUTHOR_DATE` are read as ISO 8601, as RFC 2822 (as mail
+  writes them), or as seconds and a zone; Git's looser forms ("yesterday",
+  "Apr 7 2005") are not read, and a command given one says so.
 - `nv export` of 20,876 commits to a bare Git repository took 185 s.
 - A file of 4 GiB or more is refused. Recording a large file holds several
   copies of it in memory (6 GB for a file of 1.5 GB), and a byte changed in
@@ -2464,14 +2469,12 @@ stops.
 - Beside Git: a rename that changes only the case of a name (`git mv a.txt
   A.txt`) is not published; a file Git no longer tracks and that its rules
   leave out is not published, and its removal stays staged for the user.
-- In nv's own Git commands: a file replaced by a link shows as modified,
-  where Git says its type changed; `switch`, `reset --hard` and `merge`
+- In nv's own Git commands: `switch`, `reset --hard` and `merge`
   killed half-way leave some files of the other commit (the branch has
   not moved, and `reset --hard` puts them back); `status` with 30,000
   untracked files in one directory takes 0.9 s and 320 MB where Git takes
   10 ms; writing 30,000 files in a switch takes three times as long as
   Git.
-- `nv commit <dir> <message>` takes no message that begins with `-`.
 - A merge commit made with `nv git merge` cannot be pushed to a server: a
   ref is one line of commits.
 - `nv checkout` writes into an empty directory or a new one, never over
@@ -2635,8 +2638,7 @@ the path. Some tests make files unreadable with `chmod 000`, which does not
 stop root: run them as another user.
 
 On Linux (ext4, Git 2.43, the tests run as an unprivileged user and against
-a local server) everything passes but case 27 of the Git cases (Git 2.43
-takes `log -n abc`, newer Git refuses it), and the check that a hook's
+a local server) everything passes but the check that a hook's
 process is gone after it was stopped: it can still be seen there for a
 moment until it is reaped, and for ever in a container whose first process
 reaps nothing (the hook's `sleep` is killed, and stays a zombie of it).

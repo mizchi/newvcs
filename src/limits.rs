@@ -105,10 +105,12 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
       wait_to_be_stopped();
     }
     let child = command.spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
-    pause_at("child-started");
     running.push((child.id() as i32, before.clone()));
     child
   };
+  // A test's hold comes once the child is known: a stop meanwhile stops it (mizchi/newvcs#8: held
+  // before, the stop waited for the list, and the child ran to its end).
+  pause_at("child-started");
   let group = child.id() as i32;
   let done = (|| {
     let Some(limit) = limit else { return child.wait().map_err(|e| e.to_string()) };

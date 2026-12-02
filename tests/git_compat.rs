@@ -27,6 +27,28 @@ fn nv_speaks_the_everyday_git_commands_and_refuses_the_rest() {
   assert!(report.contains(&format!("refused  {} commands", listed("git-compat-unsupported.txt"))), "{report}");
 }
 
+/// Counts that are not numbers are refused, as newer Git refuses them: Git 2.43 takes them, so
+/// the case that compares nv with the Git on the machine cannot hold this (mizchi/newvcs#16).
+#[test]
+fn a_count_that_is_not_a_number_is_refused() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("count");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+  assert!(git(&["add", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+  for count in ["abc", "99999999999999999999"] {
+    assert_eq!(git(&["log", "-n", count]).status.code(), Some(128), "log -n {count}");
+  }
+}
+
 /// `git fsck` says nothing about a sound repository; this is the other half.
 #[test]
 fn fsck_finds_an_object_that_is_not_what_its_name_says() {
@@ -122,7 +144,7 @@ fn a_refused_commit_stages_nothing() {
     common::bounded(&mut command)
   };
   assert!(sh("$NV git init -q -b main && echo a > a.txt && $NV git add a.txt && $NV git commit -qm a && echo b >> a.txt").status.success());
-  let refused = sh("GIT_AUTHOR_DATE='Tue, 14 Nov 2023 22:13:20 +0100' $NV git commit -qam b");
+  let refused = sh("GIT_AUTHOR_DATE='Nov 14 2023 22:13:20 +0100' $NV git commit -qam b");
   assert_eq!(refused.status.code(), Some(125), "{refused:?}");
   assert_eq!(String::from_utf8_lossy(&sh("$NV git status --short").stdout), " M a.txt\n");
 }

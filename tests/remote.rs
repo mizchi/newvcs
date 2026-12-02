@@ -3340,6 +3340,14 @@ fn a_driver_started_as_the_time_runs_out_is_stopped_with_the_command() {
   assert_eq!(code, 124, "{said}");
   std::thread::sleep(std::time::Duration::from_secs(4));
   assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+  // A driver that would end within the test's hold of two seconds is stopped all the same
+  // (mizchi/newvcs#8: the hold kept the stop from it, and it ran to its end).
+  let driver = "sleep 1.5; echo LATE > b.txt; cat %B > %A";
+  assert_eq!(run("w2", &format!("$NV git config merge.x.driver {driver:?}")).0, 0);
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=child-started $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(3));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
 }
 
 /// The other half of the same race: the command's time ran out while a merge driver ran, the
@@ -3588,6 +3596,52 @@ fn a_stopped_pull_is_committed_as_at_a_stopped_rebase() {
   assert_eq!(code, 0, "{said}");
 }
 
+/// mizchi/newvcs#4 and #5: at a pull with --rebase that stopped, a settling to the other
+/// writer's version that leaves the commit with nothing in it drops the commit, as Git's
+/// `rebase --continue` does, and `git commit -m` there has nothing to commit; and while the pull
+/// is stopped, a push is refused whatever the held files hold (it went through and ended the stop).
+#[test]
+fn a_settling_that_empties_the_commit_drops_it_and_nothing_is_pushed_before() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stopped = |name: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
+    assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt").0, 0);
+    (root, run)
+  };
+  // Not added: no push, with Git's verbs or nv's.
+  let (_root, run) = stopped("emptied-no-push");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV push . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git rebase --abort >/dev/null 2>&1").0, 0);
+  // Added: `commit -m` has nothing to commit; `rebase --continue` drops the commit.
+  let (_root, run) = stopped("emptied-dropped");
+  assert_eq!(run("w2", "$NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("nothing to commit"), "{said}");
+  let (code, said) = run("w2", "$NV git rebase --continue 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "w1\n");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+  // With nv's verbs: `nv commit` given no message completes the stop, and the commit goes.
+  let (_root, run) = stopped("emptied-nv-commit");
+  let (code, said) = run("w2", "$NV commit . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "w1\n");
+  let (code, said) = run("w2", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+}
+
 /// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): `git push -q`
 /// toward a server of nv's said what it pushed, and "Everything up-to-date" with nothing to push.
 /// Git's says nothing of either.
@@ -3625,6 +3679,8 @@ fn a_push_after_one_that_landed_on_a_newer_tip_unheard_goes_through() {
   assert_eq!(run("w1", "echo three >> f1 && $NV commit . three >/dev/null").0, 0);
   let (code, said) = run("w1", "$NV push . 2>&1");
   assert_eq!(code, 0, "{said}");
+  // Said before it wrote a file (mizchi/newvcs#7).
+  assert!(said.lines().next().is_some_and(|l| l.contains("catching up with the ref first")), "{said}");
   let (code, said) = run("w2", "$NV sync . 2>&1");
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "cat f1").1, "one\ntwo\nthree\n");

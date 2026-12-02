@@ -459,6 +459,9 @@ fn a_command_given_wrongly_says_what_was_wrong_and_does_nothing() {
   ok(&dir, "$NV restore . '~2' >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt"), "a1");
   assert!(!sh_with(&dir, "$NV restore . '~40'", "").status.success());
+  // After `--`, a message may begin with `-` (mizchi/newvcs#14).
+  ok(&dir, "echo a4 > a.txt && $NV commit . -- -x >/dev/null");
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "-x");
 }
 
 #[test]

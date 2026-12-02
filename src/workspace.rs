@@ -2141,10 +2141,14 @@ fn commit_state_with(
     at = Commit::load(store, &id)?.parents.first().copied();
   }
   if !found {
-    if Some(state) == ws.base {
+    // Nothing recorded since the last commit: nothing to commit, unless that is the commit a
+    // settling to what it has completes (mizchi/newvcs#4).
+    if Some(state) == ws.base && !(as_below && incomplete(store, ws)?.is_some()) {
       return Ok(None);
     }
-    return Err(format!("{} is not a state recorded here since the last commit", &hex(&state)[..12]));
+    if Some(state) != ws.base {
+      return Err(format!("{} is not a state recorded here since the last commit", &hex(&state)[..12]));
+    }
   }
   refuse_sync_markers_in(store, ws, Some(state))?;
   let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
@@ -2181,6 +2185,15 @@ fn commit_state_with(
             Some(before) => joined_rest(&before, &c.rest),
             None => c.rest.clone(),
           });
+          continue;
+        }
+        // Left with nothing in it by a settling to what the ref has, the commit goes, as Git's
+        // rebase drops it; those after it go on top of the one before (mizchi/newvcs#4: kept, empty).
+        if j == at_short
+          && as_below
+          && c.changes.is_empty()
+          && !changes.iter().any(|(path, _)| paths.contains(path) || j + 1 == chain.len())
+        {
           continue;
         }
         let rest = match carried.take() {
@@ -2222,7 +2235,11 @@ fn commit_state_with(
         parents = vec![id];
         made = Some(id);
       }
-      let made = made.ok_or("nothing was made of the settling")?;
+      // Nothing made: the commit dropped was the last, and the workspace is on the one before it.
+      let made = match made.or(parents.first().copied()) {
+        Some(made) => made,
+        None => return Err("nothing was made of the settling".to_string()),
+      };
       // Spent: the note of what was settled against, and of what the commits were made from.
       let left = unsettled(ws);
       set_settling(ws, &settling(ws).into_iter().filter(|(path, _)| left.contains(path)).collect::<Vec<_>>())?;
@@ -3341,7 +3358,30 @@ pub fn complete_settling(
       other.join(", ")
     ));
   }
-  commit_state_with(store, ws, state, Vec::new(), author, reword, Completion::default())
+  // Nothing changed against the commit the sync made: the files held out were settled to what it has.
+  commit_state_with(store, ws, state, Vec::new(), author, reword, Completion { with_others: false, as_below: changes.is_empty() })
+}
+
+/// Whether completing the commit a pull stopped at with `staged` would leave it with nothing in
+/// it, so that it goes: every file held out settled to what the commit below has, and nothing
+/// else added. Git's `commit` there has nothing to commit (mizchi/newvcs#4).
+pub fn settling_empties(store: &mut Store, ws: &Workspace, staged: &[Change]) -> Result<bool> {
+  let Some((short, paths)) = incomplete(store, ws)? else { return Ok(false) };
+  if !staged.is_empty() || !Commit::load(store, &short)?.changes.is_empty() {
+    return Ok(false);
+  }
+  let below = ws.base.map_or(Ok(None), |id| root_of(store, &id))?;
+  for path in &paths {
+    let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { return Ok(false) };
+    let there = match below {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    if !there.is_some_and(|e| e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes)) {
+      return Ok(false);
+    }
+  }
+  Ok(true)
 }
 
 /// `complete_settling` for `nv git commit` and `git rebase --continue`: what the index has, the
@@ -3428,32 +3468,23 @@ fn incomplete(store: &mut Store, ws: &Workspace) -> Result<Option<(Id, Vec<Vec<u
 
 /// The files a sync held out of a commit of this workspace's own that are settled on disk and not
 /// yet in it: until that commit is completed, or the sync undone, as unfinished as markers. A push
-/// would carry the commit without them, and a sync would put it on the tip so.
+/// would carry the commit without them, and a sync would put it on the tip so. One settled to what
+/// the commit below has is among them: it is not in the commit either, and completing it may drop
+/// the commit (mizchi/newvcs#5: left out, a push went through and ended the stop).
 pub fn settled_uncommitted(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
-  let Some((_, paths)) = incomplete(store, ws)? else { return Ok(Vec::new()) };
-  let base = match ws.base {
-    Some(base) => root_of(store, &base)?,
-    None => None,
+  let Some((short, paths)) = incomplete(store, ws)? else { return Ok(Vec::new()) };
+  let (base, stopped) = (ws.base.map_or(Ok(None), |id| root_of(store, &id))?, root_of(store, &short)?);
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| match root {
+    Some(root) => crate::manifest::lookup(store, root, path),
+    None => Ok(None),
   };
   let mut out = Vec::new();
   for path in paths {
-    let had = match base {
-      Some(root) => crate::manifest::lookup(store, root, &path)?,
-      None => None,
-    };
-    let had = match had.filter(|e| !e.is_dir()) {
-      Some(entry) => store.get(&entry.id)?.map(|bytes| bytes.to_vec()),
-      None => None,
-    };
-    let at = ws.root.join(std::ffi::OsStr::from_bytes(&path));
-    let now = match std::fs::symlink_metadata(&at) {
-      Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(&at).ok().map(|l| l.into_os_string().into_encoded_bytes()),
-      Ok(meta) if meta.is_file() => std::fs::read(&at).ok(),
-      _ => None,
-    };
-    if had != now {
-      out.push(String::from_utf8_lossy(&path).into_owned());
+    // Committed since, apart (`nv commit` given a message): in a commit, if not in that one.
+    if at(store, base, &path)? != at(store, stopped, &path)? {
+      continue;
     }
+    out.push(String::from_utf8_lossy(&path).into_owned());
   }
   Ok(out)
 }

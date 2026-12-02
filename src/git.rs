@@ -102,7 +102,8 @@ impl Stamp {
 /// (`seconds zone`). Only forms whose reading by Git is known are taken: seconds since 1970 of
 /// nine or ten digits before 2100, with a zone `+hhmm` or `+hh:mm` of under 24 hours and 60
 /// minutes, or none, or one out of range (this machine's zone, as Git has it); `@seconds` with such
-/// a zone; and ISO 8601 to the second, from 1970 to 2099, with `Z`, such a zone, or none. Seconds
+/// a zone; ISO 8601 to the second, from 1970 to 2099, with `Z`, such a zone, or none; and the same
+/// as mail writes it (`mailed`). Seconds
 /// too few, a minus or a year out of that range are refused as Git refuses them; any other form is
 /// not read (fourth and fifth pass: dates Git refuses were taken, dates before 1970 written
 /// negative, and zones Git reads otherwise were dropped).
@@ -145,6 +146,10 @@ pub fn stamp(date: &str) -> Stamp {
       },
       _ => Stamp::NotRead,
     };
+  }
+  // As mail writes it (RFC 2822): read as the same moment written in ISO 8601, and judged so.
+  if let Some(iso) = mailed(date) {
+    return stamp(&iso);
   }
   if is_seconds(first) {
     if words.len() > 2 {
@@ -218,6 +223,55 @@ pub fn stamp(date: &str) -> Stamp {
     return Stamp::NotRead;
   }
   Stamp::Taken(format!("{seconds} {zone}"))
+}
+
+/// A date as mail writes it (RFC 2822), written in ISO 8601: `[Thu,] 7 Apr 2005 22:13:13`, then
+/// `+0200`, `+02:00`, `GMT`, `UT`, `UTC`, `Z` or nothing (this machine's zone). Names of days and
+/// months whole or in three letters, in any case; the day of the week is not held to the date, as
+/// Git does not hold it; a year of four digits, or of two from 70 (1970 to 1999). A day the month
+/// does not have, and every other form, is not this (mizchi/newvcs#15: none of it was read).
+fn mailed(date: &str) -> Option<String> {
+  const MONTHS: [&str; 12] =
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+  const DAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+  let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+  let named = |word: &str, names: &[&str]| names.iter().position(|name| word == *name || (word.len() == 3 && name.starts_with(word)));
+  let text = date.replace(',', " ").to_ascii_lowercase();
+  let mut words: Vec<&str> = text.split_whitespace().collect();
+  if words.first().is_some_and(|word| named(word, &DAYS).is_some()) {
+    words.remove(0);
+  }
+  let (day, month, year, time, zone) = match words[..] {
+    [day, month, year, time] => (day, month, year, time, None),
+    [day, month, year, time, zone] => (day, month, year, time, Some(zone)),
+    _ => return None,
+  };
+  if !(1..=2).contains(&day.len()) || !digits(day) {
+    return None;
+  }
+  let month = named(month, &MONTHS)? as i64 + 1;
+  let year: i64 = match year.len() {
+    4 if digits(year) => year.parse().ok()?,
+    2 if digits(year) => 1900 + year.parse::<i64>().ok().filter(|y| *y >= 70)?,
+    _ => return None,
+  };
+  let t = time.as_bytes();
+  if t.len() != 8 || t[2] != b':' || t[5] != b':' || !digits(&time[0..2]) || !digits(&time[3..5]) || !digits(&time[6..8]) {
+    return None;
+  }
+  let day: i64 = day.parse().ok()?;
+  let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
+  if !(1..=days).contains(&day) {
+    return None;
+  }
+  let zone = match zone {
+    None => "",
+    Some("gmt" | "ut" | "utc" | "z") => "Z",
+    Some(zone) if zone.starts_with(['+', '-']) => zone,
+    Some(_) => return None,
+  };
+  Some(format!("{year:04}-{month:02}-{day:02}T{time}{zone}"))
 }
 
 /// Seconds east of UTC that a zone written `+hhmm` is.
@@ -975,8 +1029,10 @@ mod stamp_tests {
   #[test]
   fn a_date_in_a_form_nv_does_not_read_is_not_read() {
     for date in [
-      "14 Nov 2023 22:13:20 +0100",
-      "Tue, 14 Nov 2023 22:13:20 +0100",
+      "Nov 14 2023 22:13:20 +0100",
+      "14 Nov 2023 22:13 +0100",
+      "31 Feb 2023 22:13:20 +0100",
+      "14 Nov 23 22:13:20 +0100",
       "2023-11-14T22:13:20.123Z",
       "14.11.2023 22:13:20",
       "2023-11-14 22:13",
@@ -997,6 +1053,11 @@ mod stamp_tests {
       assert_eq!(stamp(date), Stamp::NotRead, "{date}");
     }
     assert_eq!(stamp("1795000000 +01:00"), Stamp::Taken("1795000000 +0100".into()));
+    // As mail writes it (mizchi/newvcs#15).
+    assert_eq!(stamp("Thu, 07 Apr 2005 22:13:13 +0200"), Stamp::Taken("1112904793 +0200".into()));
+    assert_eq!(stamp("7 april 2005 22:13:13 GMT"), Stamp::Taken("1112911993 +0000".into()));
+    assert_eq!(stamp("07 Apr 99 22:13:13 +0200"), Stamp::Taken("923515993 +0200".into()));
+    assert_eq!(stamp("07 Apr 1969 22:13:13 +0200"), Stamp::Refused);
     assert_eq!(stamp("100000000 -0000"), Stamp::Taken("100000000 +0000".into()));
     for date in ["1969-12-31T23:59:59Z", "2100-01-01T00:00:00Z", "@0", "@99999999", "-5 +0000", "4102444800 +0000"] {
       assert_eq!(stamp(date), Stamp::Refused, "{date}");

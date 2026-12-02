@@ -485,21 +485,32 @@ fn run(args: &[String]) -> Result<()> {
       // Given none, the settling of what a sync held out of a commit of this workspace's own
       // completes that commit, under its message.
       if given.is_none() && !newvcs::colocated::shared(&ws.root) && workspace::settles_into(&ws.root).is_some() {
-        let what = match workspace::settles_into(&ws.root).map(|id| newvcs::commit::Commit::load(&mut store, &id)) {
+        let (what, below) = match workspace::settles_into(&ws.root).map(|id| newvcs::commit::Commit::load(&mut store, &id)) {
           Some(Ok(commit)) => {
             let said = String::from_utf8_lossy(&commit.rest).into_owned();
-            said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string()
+            (
+              said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string(),
+              commit.parents.first().copied(),
+            )
           }
-          _ => String::new(),
+          _ => (String::new(), None),
         };
         if let Some(id) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None)? {
           // Everything on disk is in it: what `nv git add` had set apart is spent (second pass).
           let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
-          println!(
-            "{} in {:.0} ms: the settling completes {what}, under its message, and what came after it is on top",
-            hex(&id),
-            ms(started)
-          );
+          if Some(id) == below {
+            println!(
+              "{} in {:.0} ms: the settling left {what} with nothing in it, so it is dropped, and what came after it is on top",
+              hex(&id),
+              ms(started)
+            );
+          } else {
+            println!(
+              "{} in {:.0} ms: the settling completes {what}, under its message, and what came after it is on top",
+              hex(&id),
+              ms(started)
+            );
+          }
           return Ok(());
         }
       }

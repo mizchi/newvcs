@@ -492,6 +492,11 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   // own commits on the ref by what they say and change, and pushes what is left (seventh pass:
   // sent again, they met themselves on the ref, and the push was refused until a sync).
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
+    // Said before a file is written: what the files become is a sync's doing, which was not asked
+    // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
+    eprintln!(
+      "nv: the last push from here was not heard back from and is not on the ref as it was sent: catching up with the ref first (a sync), then pushing what is left"
+    );
     done.synced = sync(store, ws, author)?;
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
