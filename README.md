@@ -2499,9 +2499,12 @@ stops.
   the rule says it is stored and comes back as the rule says it is
   written: `mark` and `restore` can change its line endings, as Git's
   stash does, and nothing says so.
-- Beside Git: a rename that changes only the case of a name (`git mv a.txt
-  A.txt`) is not published; a file Git no longer tracks and that its rules
-  leave out is not published, and its removal stays staged for the user.
+- Beside Git: on a file system that folds case, a rename that changes only
+  the case of a name (`git mv a.txt A.txt`) is not published (where case is
+  not folded, as on Linux ext4, it is: checked again on this build); a file
+  Git no longer tracks and that its rules leave out is not published, and
+  its removal stays staged for the user (mizchi/newvcs#10: whether nv should
+  take that removal from Git's index is open).
 - In nv's own Git commands: writing 30,000 files in a switch takes three
   times as long as Git.
 - A merge commit made with `nv git merge` cannot be pushed to a server: a
