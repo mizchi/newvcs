@@ -2353,6 +2353,21 @@ nothing that shows: a switch there and back of 52 files of 17,000 took
 and 1.94 s after (the same 4-core VM, medians, the old binary and the new
 one on the same trees).
 
+Fixed since (mizchi/newvcs#10): a file taken out of Git with `git rm
+--cached` and then left out by a rule was kept in every commit nv published
+beside Git, and its removal stayed staged. Its removal is now published with
+the rest, as `git commit` publishes it, and the file stays on disk. Only a
+file the rules leave out is taken: one they do not would be found on disk and
+published again, so its removal stays the user's to commit. `git commit
+--only` takes a file named to it from the disk, so such a commit is made in
+an index of its own read from the commit Git is on, with nv's paths added and
+those removals taken out; Git's index is then brought up to it for those
+paths alone. No Git command is added to an ordinary publishing: the
+removals are read from the list of staged paths already asked for. On a
+4-core Linux VM, publishing one recorded file of 17,000 beside Git took
+154.1 ms before and 154.0 ms after (medians of 20, the old binary and the
+new one on two copies of the same tree).
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2501,10 +2516,7 @@ stops.
   stash does, and nothing says so.
 - Beside Git: on a file system that folds case, a rename that changes only
   the case of a name (`git mv a.txt A.txt`) is not published (where case is
-  not folded, as on Linux ext4, it is: checked again on this build); a file
-  Git no longer tracks and that its rules leave out is not published, and
-  its removal stays staged for the user (mizchi/newvcs#10: whether nv should
-  take that removal from Git's index is open).
+  not folded, as on Linux ext4, it is: checked again on this build).
 - In nv's own Git commands: writing 30,000 files in a switch takes three
   times as long as Git.
 - A merge commit made with `nv git merge` cannot be pushed to a server: a

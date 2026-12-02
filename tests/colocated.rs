@@ -405,8 +405,23 @@ fn a_publishing_that_is_killed_leaves_gits_index_with_gits_commit() {
   // A file the user took out of Git and wrote a rule for is not put back in by nv.
   ok(&dir, "rm .git/hooks/pre-commit && echo KEY=1 > .env && git add .env && git commit -q -m oops && $NV status . >/dev/null 2>&1");
   ok(&dir, "git rm -q --cached .env && echo .env >> .gitignore && echo KEY=secret2 >> .env && $NV commit . m4 >/dev/null");
-  // (Its removal from Git stays staged, the user's to commit.)
-  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain | tr ' ' _"), "A\t.gitignore\nD__.env");
+  // Its removal from Git is published with the rule, as `git commit` would publish it, and nothing
+  // is left staged (mizchi/newvcs#10: it stayed staged, and the file stayed in the commit).
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain | tr ' ' _"), "D\t.env\nA\t.gitignore");
+  assert_eq!(ok(&dir, "cat .env"), "KEY=1\nKEY=secret2", "the file stays on disk");
+  // A removal like it with nothing else to publish is published on its own, and nv does not take
+  // the file back in later: its rule leaves it out.
+  ok(&dir, "echo l > x.log && git add -f x.log && git commit -q -m log && echo '*.log' >> .gitignore && git commit -qam rule");
+  ok(&dir, "git rm -q --cached x.log && $NV commit . 'untrack the log' >/dev/null");
+  assert_eq!(ok(&dir, "git log -1 --format=%s --name-status; git status --porcelain"), "untrack the log\n\nD\tx.log");
+  assert_eq!(
+    ok(&dir, "echo more >> x.log && echo y >> a.txt && $NV commit . five >/dev/null && git show --format= --name-status HEAD"),
+    "M\ta.txt"
+  );
+  // With a change of nv's beside it, both are published in one commit.
+  ok(&dir, "echo l > y.log && git add -f y.log && git commit -q -m log2 && git rm -q --cached y.log");
+  ok(&dir, "echo z >> a.txt && $NV commit . six >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "M\ta.txt\nD\ty.log");
 }
 
 #[test]
