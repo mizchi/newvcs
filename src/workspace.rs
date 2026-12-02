@@ -647,6 +647,19 @@ fn tree_eols(store: &mut Store, root: Id, found: &[(Vec<u8>, Entry)], prefixes: 
 
 /// `place`, for many files of one workspace: the rules are read once.
 pub(crate) fn place_with(store: &mut Store, root: &Path, path: &[u8], entry: Entry, eols: &mut Eols) -> Result<Indexed> {
+  place_as(store, root, path, entry, eols, None)
+}
+
+/// `place_with`, writing `written` (bytes that are `entry` once stored) where it is given, in
+/// place of what the line-ending rules would write.
+fn place_as(
+  store: &mut Store,
+  root: &Path,
+  path: &[u8],
+  entry: Entry,
+  eols: &mut Eols,
+  written: Option<std::sync::Arc<Vec<u8>>>,
+) -> Result<Indexed> {
   let files_dir = store.dir.join("files");
   let cached = shared_copy(&files_dir, &entry.id);
   let fail = |at: &Path, e: std::io::Error| format!("cannot create {}: {e}", at.display());
@@ -658,7 +671,11 @@ pub(crate) fn place_with(store: &mut Store, root: &Path, path: &[u8], entry: Ent
     std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
   }
   std::fs::create_dir_all(dest.parent().expect("under the workspace")).map_err(|e| fail(&dest, e))?;
-  if let Some(bytes) = converted(store, eols, path, entry)? {
+  let bytes = match written {
+    Some(bytes) => Some(bytes),
+    None => converted(store, eols, path, entry)?,
+  };
+  if let Some(bytes) = bytes {
     // Whatever is there, a link included, makes way: the bytes go into a file of this name.
     let _ = std::fs::remove_file(&dest);
     let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true })?;
@@ -2168,11 +2185,18 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   }
   let mut index = ws.load_index();
   let mut changes: Vec<Change> = Vec::with_capacity(found.len());
+  let mut eols = Eols::of_worktree(&ws.root);
+  let mut as_written: Vec<u8> = Vec::new();
   for (path, new, old) in found {
     let entry = match new {
       Some((mode, bytes)) => {
         let id = store.put(Kind::Blob, &bytes, old.map(|o| o.id)).map_err(|e| format!("{}: {e}", String::from_utf8_lossy(&path)))?;
-        Some(Entry { mode, id })
+        let entry = Entry { mode, id };
+        if let Some(raw) = written_otherwise(store, ws, &mut eols, &path, entry, &bytes)? {
+          let raw_id = store.put(Kind::Blob, &raw, Some(id))?;
+          as_written.extend(id.iter().chain(raw_id.iter()).chain(path.iter()).chain([&0u8]));
+        }
+        Some(entry)
       }
       None => None,
     };
@@ -2184,6 +2208,16 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   }
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
+  // Named only once the bytes it names are in the store.
+  if !as_written.is_empty() {
+    use std::io::Write;
+    std::fs::File::options()
+      .append(true)
+      .create(true)
+      .open(as_written_note(ws))
+      .and_then(|mut file| file.write_all(&as_written))
+      .map_err(|e| e.to_string())?;
+  }
   ws.log("snapshot", &id)?;
   ws.head = Some(id);
   ws.save()?;
@@ -2191,6 +2225,58 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let _ = std::fs::remove_file(journal);
   note_rules(ws, rules);
   Ok((Some(id), looked))
+}
+
+/// Where a workspace notes the bytes its files were recorded from, for those that the
+/// line-ending rules would not write back as they were: for each, the entry's id, the id of the
+/// bytes as they were on disk, and the path.
+fn as_written_note(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("as-written")
+}
+
+/// The file at `path`, recorded as `entry` (`stored`, its bytes as stored), as it is on disk,
+/// where that is not what the rules of line endings would write of `entry`: a file of LF lines
+/// under `eol=crlf`, or of mixed ones. Going back to it then writes what was there, not what the
+/// rules make of it (mizchi/newvcs#25). Only a file under such a rule is read again.
+fn written_otherwise(
+  store: &mut Store,
+  ws: &Workspace,
+  eols: &mut Eols,
+  path: &[u8],
+  entry: Entry,
+  stored: &[u8],
+) -> Result<Option<Vec<u8>>> {
+  if eols.none() || (entry.mode != 0o100644 && entry.mode != 0o100755) {
+    return Ok(None);
+  }
+  let how = eols.how(path);
+  if !matches!(how, crate::eol::How::Text { .. }) {
+    return Ok(None);
+  }
+  let Some(raw) = read_regular(&ws.root.join(to_path(path))) else { return Ok(None) };
+  // Not the bytes this entry was made of: the file changed since, and is the next look's.
+  if crate::eol::to_store(how, &raw).as_deref().unwrap_or(&raw) != stored {
+    return Ok(None);
+  }
+  let written = converted(store, eols, path, entry)?;
+  Ok((written.as_deref().map_or(stored, |w| w.as_slice()) != raw.as_slice()).then_some(raw))
+}
+
+/// What `as_written_note` holds: for a path and the entry recorded there, the bytes it was
+/// recorded from. The latest note of a pair stands.
+fn as_written(ws: &Workspace) -> std::collections::HashMap<(Vec<u8>, Id), Id> {
+  let bytes = std::fs::read(as_written_note(ws)).unwrap_or_default();
+  let mut out = std::collections::HashMap::new();
+  let mut rest = bytes.as_slice();
+  while rest.len() > 64 {
+    let Some(end) = rest[64..].iter().position(|&b| b == 0) else { break };
+    let (id, raw) = (Id::try_from(&rest[..32]).ok(), Id::try_from(&rest[32..64]).ok());
+    if let (Some(id), Some(raw)) = (id, raw) {
+      out.insert((rest[64..64 + end].to_vec(), id), raw);
+    }
+    rest = &rest[64 + end + 1..];
+  }
+  out
 }
 
 /// Publish: one commit on the last published one, holding everything the
@@ -3007,10 +3093,16 @@ fn restore_noted(
     .filter(|path| path.rsplit(|&b| b == b'/').next().is_some_and(|name| name == b".gitignore"))
     .collect();
   ws.note(&rules)?;
+  let as_written = as_written(ws);
   for (path, entry) in removals_first(changes) {
     match entry {
       Some(entry) => {
-        placed.add(path.clone(), place_with(store, &ws.root, &path, entry, &mut eols)?);
+        // As the file was when it was recorded, where the rules of line endings would write it otherwise.
+        let written = match as_written.get(&(path.clone(), entry.id)) {
+          Some(raw) => store.get(raw)?,
+          None => None,
+        };
+        placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, written)?);
         done.written += 1;
       }
       None => {

@@ -447,6 +447,29 @@ fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
 }
 
 #[test]
+fn going_back_gives_files_the_line_endings_they_had() {
+  // mizchi/newvcs#25: under `eol=crlf`, a file of LF lines, or of mixed ones, is recorded as Git
+  // stores it; going back to it wrote what the rule makes of that, not what was there.
+  let dir = fresh("line-endings");
+  ok(
+    &dir,
+    "$NV git init -q -b main . && printf '*.txt eol=crlf\\n' > .gitattributes && printf 'one\\r\\ntwo\\r\\n' > a.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  ok(
+    &dir,
+    "printf 'lf one\\nlf two\\n' > a.txt && $NV mark . lf && printf 'mixed\\r\\nlf\\n' > a.txt && $NV mark . mixed && printf 'later\\r\\n' > a.txt",
+  );
+  ok(&dir, "$NV restore . lf");
+  assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"lf one\nlf two\n");
+  ok(&dir, "$NV restore . mixed");
+  assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"mixed\r\nlf\n");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // What is published is what Git stores, whatever the file's line endings.
+  ok(&dir, "$NV restore . lf && $NV commit . lf");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt | od -c | head -1 | tr -s ' '"), "0000000 l f o n e \\n l f t w o \\n");
+}
+
+#[test]
 fn files_written_outside_a_view_are_pointed_out() {
   let dir = fresh("outside-view");
   ok(

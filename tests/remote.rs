@@ -502,7 +502,19 @@ fn a_file_with_both_versions_is_not_pushed_whatever_became_of_the_note() {
   assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"));
   // The same through `nv git`.
   for script in ["$NV git commit -qam 'with the markers'; $NV git push", "$NV git add -A; $NV git commit -qm m; $NV push ."] {
-    let out = common::bounded(Command::new("sh").arg("-c").arg(script).current_dir(&bob.dir).env("NV", nv));
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&bob.dir)
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", "b")
+        .env("GIT_AUTHOR_EMAIL", "b@example.com")
+        .env("GIT_COMMITTER_NAME", "b")
+        .env("GIT_COMMITTER_EMAIL", "b@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null"),
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("both versions"), "{script}: {}", String::from_utf8_lossy(&out.stderr));
     ann.sync().unwrap();
     assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"), "{script}");

@@ -2424,6 +2424,19 @@ two rounds); the look added is what `snapshot --tracked` costs there, 9 ms.
 (On ext4, which has no clones, the same forks took anything from 0.2 to 2.9
 s whichever binary ran.)
 
+Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
+`.gitattributes` was recorded as the rule says Git stores it, and came back
+from `mark` and `restore` as the rule says it is written: a file of LF lines
+under `eol=crlf` came back with CRLF, and one of mixed line endings with
+one kind. A snapshot now also keeps, for a file under such a rule that the
+rule would not write back as it was, the bytes that were on disk, in the
+store, named in `.nv/as-written` once they are there; `restore` writes
+those bytes. Commits, and so Git's ids, are as before: what is published is
+what Git stores. Only a file that changed and is under such a rule is read
+again. On a 4-core Linux VM, `snapshot --recorded` of one reported file of
+100,000 on tmpfs took 3.77 and 2.75 ms before and 3.64 and 2.99 ms after
+(medians of 60, two rounds).
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2567,10 +2580,11 @@ stops.
   them, without a wrong checkout or a wrong id coming of any. A whole
   tree's ready copy is cloned without being read; `nv verify` reads it,
   and the index kept with it.
-- A file under an `eol` or `text` rule of `.gitattributes` is recorded as
-  the rule says it is stored and comes back as the rule says it is
-  written: `mark` and `restore` can change its line endings, as Git's
-  stash does, and nothing says so.
+- A file under an `eol` or `text` rule of `.gitattributes` comes back from
+  `restore` with the line endings it had when it was recorded, but only
+  where it differs from the workspace in what it stores: one whose stored
+  bytes are the same and whose line endings alone changed is left as it is.
+  A sync or a switch writes it as the rule says.
 - Beside Git: on a file system that folds case, a rename that changes only
   the case of a name (`git mv a.txt A.txt`) is not published (where case is
   not folded, as on Linux ext4, it is: checked again on this build).
