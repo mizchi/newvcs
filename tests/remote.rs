@@ -548,6 +548,38 @@ fn the_same_lines_changed_on_both_sides_are_left_for_a_person_with_both_versions
   assert!(bob.read("shared.txt").unwrap().contains("ann's five"));
 }
 
+/// mizchi/newvcs#37: a path `.gitattributes` says is not to be merged (`-merge`) was merged line by
+/// line all the same. Changed on both sides it is now what a file without lines is: the sync says
+/// which, and touches nothing.
+#[test]
+fn a_file_said_not_to_be_merged_is_not_merged_by_a_sync() {
+  let Some((root, url)) = shared_file("not-merged") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write(".gitattributes", "shared.txt -merge\n");
+  ann.commit("the lock file is not for merging");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  // Lines far apart: as text, the two would merge cleanly.
+  replace_line(&ann, "shared.txt", 2, "ann's two");
+  ann.commit("ann");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 18, "bob's eighteen");
+  bob.write("other.txt", "other\n");
+  bob.commit("bob");
+  assert!(bob.push().is_err());
+  let refused = bob.sync().unwrap_err();
+  assert!(refused.contains("cannot be merged as text: shared.txt") && refused.contains("Nothing was touched"), "{refused}");
+  let text = bob.read("shared.txt").unwrap();
+  assert!(text.contains("bob's eighteen") && !text.contains("ann's two"), "{text}");
+  // A change on one side alone is taken as it is, as any file's.
+  let (mut cat, _) = (Peer::new(&root, "cat", &[], &url), ());
+  replace_line(&ann, "shared.txt", 3, "ann's three");
+  ann.commit("ann again");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  assert!(cat.read("shared.txt").unwrap().contains("ann's three"));
+}
+
 #[test]
 fn a_file_with_both_versions_is_not_pushed_whatever_became_of_the_note() {
   // mizchi/newvcs#28: the note of what a sync left unsettled removed by hand.

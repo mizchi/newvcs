@@ -3587,7 +3587,11 @@ fn earlier_settled(store: &mut Store, ws: &Workspace, earlier: &[(Id, Commit)], 
         continue;
       }
       let (base, ours, theirs) = (content(store, had)?, content(store, Some(own))?, content(store, Some(settling))?);
-      if base.contains(&0) || ours.contains(&0) || theirs.contains(&0) {
+      if base.contains(&0)
+        || ours.contains(&0)
+        || theirs.contains(&0)
+        || crate::drivers::merge_of(&ws.root, path) == crate::union::Merge::Binary
+      {
         continue;
       }
       let (text, clean) = crate::drivers::merge_file_marked(&ws.root, path, &base, &ours, &theirs)?;

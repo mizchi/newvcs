@@ -15,9 +15,11 @@
 //!
 //! - The index is kept as the paths where it differs from `HEAD`, not as a
 //!   list of every file.
-//! - A merge stops for someone to settle only where lines of text met. Other
-//!   conflicts (a file deleted on one side, a binary file) are refused.
-//! - `.gitattributes` is read for line endings only.
+//! - A merge stops for someone to settle where lines of text met, or where both sides changed a
+//!   file that is not merged by lines (a binary one, or one `.gitattributes` says so of). Other
+//!   conflicts (a file deleted on one side) are refused.
+//! - `.gitattributes` is read for line endings and for how a path is merged: no filters.
+//! - No hook is run: a command Git would run a configured one for is refused.
 //! - `clone`, `fetch`, `pull` and `push` work against a Git repository on
 //!   this machine, by reading and writing its objects.
 
@@ -888,6 +890,8 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
       "--allow-empty",
       "--amend",
       "--no-edit",
+      "--no-verify",
+      "-n",
       "-m=",
       "-am=",
       "-qm=",
@@ -909,13 +913,13 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
   ("tag", &["-d", "-l", "--list", "-a", "-m="]),
   ("checkout", &["-q", "--quiet", "-b=", "--"]),
   ("switch", &["-q", "--quiet", "-c="]),
-  ("merge", &["-q", "--quiet", "--no-ff", "--ff-only", "--no-edit", "--abort", "-m="]),
+  ("merge", &["-q", "--quiet", "--no-ff", "--ff-only", "--no-edit", "--no-verify", "--abort", "-m="]),
   ("config", &["--get", "--local"]),
   ("fsck", &["--full", "--strict", "--no-dangling"]),
   ("fetch", &["-q", "--quiet"]),
   ("remote", &["-v", "--verbose"]),
   ("pull", &["-q", "--quiet", "--ff-only", "--no-rebase"]),
-  ("push", &["-q", "--quiet"]),
+  ("push", &["-q", "--quiet", "--no-verify"]),
 ];
 
 /// Check an invocation against `SPOKEN`. Whatever passes is something a
@@ -1027,6 +1031,352 @@ fn unbundled(command: &str, args: &[&str]) -> Vec<String> {
   out
 }
 
+/// Git's own commands (`git --list-cmds=main`, 2.43). An alias never stands in for one of them,
+/// spoken here or not: Git looks for a command of its own first.
+const GITS_OWN: &[&str] = &[
+  "add",
+  "am",
+  "annotate",
+  "apply",
+  "archive",
+  "bisect",
+  "blame",
+  "branch",
+  "bugreport",
+  "bundle",
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "check-mailmap",
+  "check-ref-format",
+  "checkout",
+  "checkout--worker",
+  "checkout-index",
+  "cherry",
+  "cherry-pick",
+  "clean",
+  "clone",
+  "column",
+  "commit",
+  "commit-graph",
+  "commit-tree",
+  "config",
+  "count-objects",
+  "credential",
+  "credential-cache",
+  "credential-cache--daemon",
+  "credential-store",
+  "daemon",
+  "describe",
+  "diagnose",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+  "difftool",
+  "difftool--helper",
+  "fast-export",
+  "fast-import",
+  "fetch",
+  "fetch-pack",
+  "filter-branch",
+  "fmt-merge-msg",
+  "for-each-ref",
+  "for-each-repo",
+  "format-patch",
+  "fsck",
+  "fsck-objects",
+  "fsmonitor--daemon",
+  "gc",
+  "get-tar-commit-id",
+  "grep",
+  "hash-object",
+  "help",
+  "hook",
+  "http-backend",
+  "http-fetch",
+  "http-push",
+  "imap-send",
+  "index-pack",
+  "init",
+  "init-db",
+  "instaweb",
+  "interpret-trailers",
+  "log",
+  "ls-files",
+  "ls-remote",
+  "ls-tree",
+  "mailinfo",
+  "mailsplit",
+  "maintenance",
+  "merge",
+  "merge-base",
+  "merge-file",
+  "merge-index",
+  "merge-octopus",
+  "merge-one-file",
+  "merge-ours",
+  "merge-recursive",
+  "merge-recursive-ours",
+  "merge-recursive-theirs",
+  "merge-resolve",
+  "merge-subtree",
+  "merge-tree",
+  "mergetool",
+  "mktag",
+  "mktree",
+  "multi-pack-index",
+  "mv",
+  "name-rev",
+  "notes",
+  "pack-objects",
+  "pack-redundant",
+  "pack-refs",
+  "patch-id",
+  "pickaxe",
+  "prune",
+  "prune-packed",
+  "pull",
+  "push",
+  "quiltimport",
+  "range-diff",
+  "read-tree",
+  "rebase",
+  "receive-pack",
+  "reflog",
+  "remote",
+  "remote-ext",
+  "remote-fd",
+  "remote-ftp",
+  "remote-ftps",
+  "remote-http",
+  "remote-https",
+  "repack",
+  "replace",
+  "request-pull",
+  "rerere",
+  "reset",
+  "restore",
+  "rev-list",
+  "rev-parse",
+  "revert",
+  "rm",
+  "send-pack",
+  "sh-i18n--envsubst",
+  "shell",
+  "shortlog",
+  "show",
+  "show-branch",
+  "show-index",
+  "show-ref",
+  "sparse-checkout",
+  "stage",
+  "stash",
+  "status",
+  "stripspace",
+  "submodule",
+  "submodule--helper",
+  "subtree",
+  "switch",
+  "symbolic-ref",
+  "tag",
+  "unpack-file",
+  "unpack-objects",
+  "update-index",
+  "update-ref",
+  "update-server-info",
+  "upload-archive",
+  "upload-archive--writer",
+  "upload-pack",
+  "var",
+  "verify-commit",
+  "verify-pack",
+  "verify-tag",
+  "version",
+  "web--browse",
+  "whatchanged",
+  "worktree",
+  "write-tree",
+];
+
+/// The words of an alias, as Git splits them (`split_cmdline`): at blanks, but for what is
+/// between quotes; a backslash takes the next character as it is, except between single quotes.
+fn alias_words(value: &str) -> std::result::Result<Vec<String>, &'static str> {
+  let mut words = Vec::new();
+  let mut word = String::new();
+  let (mut quoted, mut begun) = (None, false);
+  let mut chars = value.trim().chars();
+  while let Some(c) = chars.next() {
+    match (quoted, c) {
+      (None, c) if c.is_ascii_whitespace() => {
+        if begun {
+          words.push(std::mem::take(&mut word));
+        }
+        begun = false;
+      }
+      (None, '\'' | '"') => (quoted, begun) = (Some(c), true),
+      (Some(open), c) if c == open => quoted = None,
+      (_, '\\') if quoted != Some('\'') => match chars.next() {
+        Some(next) => {
+          word.push(next);
+          begun = true;
+        }
+        None => return Err("cmdline ends with \\"),
+      },
+      (_, c) => {
+        word.push(c);
+        begun = true;
+      }
+    }
+  }
+  if quoted.is_some() {
+    return Err("unclosed quote");
+  }
+  if begun {
+    words.push(word);
+  }
+  Ok(words)
+}
+
+/// What `alias.<name>` is set to for a workspace with no Git beside it: in the workspace's own
+/// configuration (`nv git config alias.<name> ...`), the last one set, or else in the user's.
+fn alias_of(top: &Path, name: &str) -> Option<String> {
+  let own = std::fs::read_to_string(top.join(".nv").join("git-config")).unwrap_or_default();
+  let key = format!("alias.{name}=");
+  own
+    .lines()
+    .rev()
+    .find_map(|line| line.strip_prefix(key.as_str()).map(str::to_string))
+    .or_else(|| crate::git::config_value(top, "alias", name))
+}
+
+/// What a command line that begins with an alias comes to, as Git expands one: `Ok(Ok(words))`,
+/// the words of a command to run (the alias's, then what was typed after it, an alias among them
+/// expanded in its turn), or `Ok(Err(exit))` where the alias was a line for the shell and has
+/// been run. A name that is a command of Git's, or a program `git-<name>`, is no alias.
+fn expanded(top: &Path, at: &Path, typed: &[String]) -> Res<std::result::Result<Vec<String>, i32>> {
+  let mut words = typed.to_vec();
+  let mut seen: Vec<String> = Vec::new();
+  loop {
+    let name = words[0].clone();
+    let program = || {
+      let named = format!("git-{name}");
+      std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&named).is_file()))
+    };
+    if name.starts_with('-') || GITS_OWN.contains(&name.as_str()) || program() {
+      return Ok(Ok(words));
+    }
+    if seen.contains(&name) {
+      let trail: String = seen
+        .iter()
+        .enumerate()
+        .map(|(k, step)| {
+          format!(
+            "\n  {step} {}",
+            if k == 0 {
+              "<=="
+            } else if k + 1 == seen.len() {
+              "==>"
+            } else {
+              ""
+            }
+          )
+        })
+        .collect();
+      return fatal(
+        128,
+        format!("fatal: alias loop detected: expansion of '{}' does not terminate:{}", seen[0], trail.trim_end_matches(' ')),
+      );
+    }
+    let Some(value) = alias_of(top, &name) else { return Ok(Ok(words)) };
+    seen.push(name.clone());
+    if let Some(line) = value.strip_prefix('!') {
+      // Git hands the line to the shell with what was typed after the alias as its arguments,
+      // at the top of the tree, and says where the command was given from.
+      let prefix = std::fs::canonicalize(at).ok().and_then(|at| at.strip_prefix(top).ok().map(Path::to_path_buf)).unwrap_or_default();
+      let prefix = if prefix.as_os_str().is_empty() { String::new() } else { format!("{}/", prefix.display()) };
+      let mut shell = std::process::Command::new("sh");
+      shell.arg("-c").arg(format!("{line} \"$@\"")).arg(line).args(&words[1..]).current_dir(top).env("GIT_PREFIX", prefix);
+      let status = crate::limits::run(&mut shell, crate::limits::command(), &format!("the alias `{name}` (`{line}`)"))?;
+      return Ok(Err(status.code().unwrap_or(128)));
+    }
+    let alias = match alias_words(&value) {
+      Ok(alias) => alias,
+      Err(why) => return fatal(128, format!("fatal: bad alias.{name} string: {why}")),
+    };
+    match alias.first() {
+      None => return fatal(128, format!("fatal: empty alias for {name}")),
+      Some(first) if *first == name => return fatal(128, format!("fatal: recursive alias: {name}")),
+      // Options before the command are Git's own to read, not a command's.
+      Some(first) if first.starts_with('-') => return unsupported(format_args!("{name}` (an alias that begins with an option: {first})")),
+      Some(_) => {}
+    }
+    words.splice(0..1, alias);
+  }
+}
+
+/// The hooks Git runs for a command (as Git 2.43 was seen to), and whether `--no-verify` leaves
+/// each out.
+fn hooks_of(command: &str, args: &[&str]) -> Vec<(&'static str, bool)> {
+  let merge = [("pre-merge-commit", true), ("commit-msg", true), ("prepare-commit-msg", false), ("post-merge", false)];
+  let (refs, index) = (("reference-transaction", false), ("post-index-change", false));
+  match command {
+    "commit" => {
+      let mut hooks = vec![("pre-commit", true), ("commit-msg", true), ("prepare-commit-msg", false), ("post-commit", false), refs, index];
+      if has(args, "--amend") {
+        hooks.push(("post-rewrite", false));
+      }
+      hooks
+    }
+    "merge" => merge.into_iter().chain([refs, index]).collect(),
+    "pull" => merge.into_iter().chain([("pre-rebase", false), ("post-rewrite", false), ("post-checkout", false), refs, index]).collect(),
+    "checkout" | "switch" => vec![("post-checkout", false), refs, index],
+    "restore" => vec![("post-checkout", false), index],
+    "clone" => vec![("post-checkout", false), refs],
+    "push" => vec![("pre-push", true), refs],
+    "fetch" | "branch" | "tag" => vec![refs],
+    "reset" => vec![refs, index],
+    "add" | "rm" | "mv" => vec![index],
+    _ => Vec::new(),
+  }
+}
+
+/// With no Git beside a workspace nothing runs a hook. Where the configuration names a directory
+/// of hooks (`core.hooksPath`: the workspace's own, set through `nv git config`, or else the
+/// user's) and it holds one Git would run for this command, going ahead without it would be
+/// something other than the command asked for: refused, saying which hook and what says that
+/// none is wanted (mizchi/newvcs#37; they were passed over in silence).
+fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
+  let hooks = hooks_of(command, args);
+  if hooks.is_empty() {
+    return Ok(());
+  }
+  let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
+  let own = top.as_ref().and_then(|top| std::fs::read_to_string(top.join(".nv").join("git-config")).ok()).unwrap_or_default();
+  let set_here = own.lines().rev().find_map(|line| {
+    let (key, value) = line.split_once('=')?;
+    key.eq_ignore_ascii_case("core.hooksPath").then(|| value.to_string())
+  });
+  let root = top.clone().unwrap_or_else(|| at.to_path_buf());
+  let Some(named) = set_here.or_else(|| crate::git::config_value(&root, "core", "hookspath")).filter(|named| !named.is_empty()) else {
+    return Ok(());
+  };
+  // As Git reads the path: `~/` is the user's home, and one that is not absolute is from the top.
+  let dir = match named.strip_prefix("~/").and_then(|rest| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))) {
+    Some(home) => home,
+    None => root.join(&named),
+  };
+  use std::os::unix::fs::PermissionsExt;
+  let left_out = has(args, "--no-verify") || (command == "commit" && has(args, "-n"));
+  let runs = |name: &str| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+  let Some((hook, skippable)) = hooks.into_iter().find(|(name, skippable)| !(left_out && *skippable) && runs(name)) else { return Ok(()) };
+  let without = if skippable { "--no-verify leaves it out, as it does for Git, and " } else { "" };
+  unsupported(format_args!(
+    "{command}` (a {hook} hook is set in {}, and nv runs no hooks: {without}`nv git config core.hooksPath /dev/null` says none is to be run in this workspace)",
+    dir.display()
+  ))
+}
+
 pub fn run(args: &[String]) -> i32 {
   let mut args = args;
   let mut at = PathBuf::from(".");
@@ -1079,6 +1429,24 @@ pub fn run(args: &[String]) -> i32 {
       }
     }
   }
+  // A name that is no command may be an alias, as it is to Git: looked for only then.
+  let aliased: Vec<String>;
+  let (command, rest) = match workspace::top_of(&at).filter(|_| !SPOKEN.iter().any(|(name, _)| name == command)) {
+    Some(top) => match std::fs::canonicalize(&top).map_err(|e| Fail::from(e.to_string())).and_then(|top| expanded(&top, &at, args)) {
+      Ok(Ok(words)) => {
+        aliased = words;
+        aliased.split_first().expect("an alias is a word at least")
+      }
+      Ok(Err(exit)) => return exit,
+      Err(fail) => {
+        if !fail.message.is_empty() {
+          eprintln!("{}", fail.message);
+        }
+        return fail.code;
+      }
+    },
+    None => (command, rest),
+  };
   let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
   let rest = unbundled(command, &rest);
   let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -1114,7 +1482,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     Ok(repo)
   };
-  let result = permitted(command, &rest).and_then(|()| match command.as_str() {
+  let result = permitted(command, &rest).and_then(|()| unhooked(&at, command, &rest)).and_then(|()| match command.as_str() {
     "init" => init(&at, &rest),
     "clone" => clone(&at, &rest),
     "add" => add(open()?, &rest),
@@ -1550,16 +1918,75 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
   repo.set_staged(&staged)
 }
 
+/// A path argument with a wildcard in it (`*`, `?`, `[`, or a backslash that takes the next
+/// character as written), as Git matches one that has no magic: what stands before the first
+/// wildcard is compared as it is written, and the rest is matched by `wildmatch` with nothing
+/// held to one component of a path, so that `*` goes across directories. Its own name, and what
+/// is under a directory of its own name, match as a path's would.
+struct Pattern<'a> {
+  /// As it was given: what an error names.
+  given: &'a str,
+  /// From the top of the tree.
+  whole: Vec<u8>,
+  /// How much of `whole` is before its first wildcard.
+  literal: usize,
+}
+
+impl<'a> Pattern<'a> {
+  /// The pattern an argument is, if it is one. One that Git would read by rules not spoken here
+  /// (a step up, a directory only) is refused.
+  fn of(repo: &Repo, given: &'a str) -> Res<Option<Pattern<'a>>> {
+    let special = |b: &u8| matches!(b, b'*' | b'?' | b'[' | b'\\');
+    if !given.bytes().any(|b| special(&b)) {
+      return Ok(None);
+    }
+    if given.starts_with('/') || given.ends_with('/') || given.split('/').any(|part| part == "..") {
+      return unsupported(format_args!("add {given}` (a pattern that steps up, or names directories only)"));
+    }
+    let tail = given.split('/').filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/");
+    let whole = repo.rooted(given);
+    let plain = tail.bytes().position(|b| special(&b)).unwrap_or(tail.len());
+    let literal = whole.len() - tail.len() + plain;
+    Ok(Some(Pattern { given, whole, literal }))
+  }
+
+  /// The directory everything it can match is under.
+  fn root(&self) -> Vec<u8> {
+    let before = &self.whole[..self.literal];
+    before.iter().rposition(|&b| b == b'/').map_or(Vec::new(), |slash| before[..slash].to_vec())
+  }
+
+  /// Whether a path is the pattern's own name, to the letter.
+  fn names(&self, path: &[u8]) -> bool {
+    path == self.whole
+  }
+
+  fn matches(&self, path: &[u8]) -> bool {
+    let (whole, literal) = (&self.whole, self.literal);
+    self.names(path)
+      || (path.len() > whole.len() && path.starts_with(whole) && path[whole.len()] == b'/')
+      || (path.len() >= literal
+        && path[..literal] == whole[..literal]
+        && gix_glob::wildmatch(whole[literal..].into(), path[literal..].into(), gix_glob::wildmatch::Mode::empty()))
+  }
+}
+
 fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let given = positional("add", args);
-  // A pattern is Git's to expand, by rules not spoken here.
-  if let Some(pattern) =
-    given.iter().find(|a| a.contains(['*', '?', '[']) && !repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(a))).exists())
-  {
-    return unsupported(format_args!("add {pattern}` (a pattern)"));
+  // Git's other ways of reading a path (`:(glob)`, `:!`, `:/`) are not spoken.
+  if let Some(magic) = given.iter().find(|a| a.starts_with(':')) {
+    return unsupported(format_args!("add {magic}` (pathspec magic)"));
+  }
+  let mut patterns = Vec::new();
+  let mut plain = Vec::new();
+  for arg in given {
+    match Pattern::of(&repo, arg)? {
+      Some(pattern) => patterns.push(pattern),
+      None => plain.push(arg),
+    }
   }
   // What is nv's own is not a file of the tree, as `.git` is not to Git: named, it is passed over.
-  let given: Vec<&str> = given.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
+  let given: Vec<&str> = plain.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
   let mut paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
   for (path, arg) in paths.iter().zip(&given) {
     if workspace::link_on_the_way(&repo.ws.root, path).is_some() {
@@ -1570,7 +1997,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if (has(args, "-A") || has(args, "--all")) && paths.is_empty() {
     paths.push(Vec::new());
   }
-  if paths.is_empty() {
+  if paths.is_empty() && patterns.is_empty() {
     println!("Nothing specified, nothing added.");
     return Ok(0);
   }
@@ -1582,8 +2009,31 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
     }
   }
-  // Only what was named is looked at: adding a file does not walk the tree.
-  let states = repo.states_at(false, &paths)?;
+  // Only what was named is looked at: adding a file does not walk the tree. A pattern is looked
+  // for under the directory its beginning names, which for `*.rs` is all of it.
+  let looked: Vec<Vec<u8>> = paths.iter().cloned().chain(patterns.iter().map(Pattern::root)).collect();
+  let states = repo.states_at(false, &looked)?;
+  // What the patterns take of the files Git does not know yet: each in the order of their names,
+  // and a pattern that has met a file of its very name is asked about none after it, as Git asks.
+  let mut taken: std::collections::BTreeSet<&Vec<u8>> = Default::default();
+  let mut named = vec![false; patterns.len()];
+  let mut matched = vec![false; patterns.len()];
+  for (path, _) in states.iter().filter(|(_, state)| state.index.is_none() && state.disk.is_some()) {
+    for (k, pattern) in patterns.iter().enumerate() {
+      if !named[k] && pattern.matches(path) {
+        (named[k], matched[k]) = (pattern.names(path), true);
+        taken.insert(path);
+      }
+    }
+  }
+  // A pattern, too, has to match something: a file found just now, one the index has, or (as
+  // Git lets pass) a file of its own name, whatever the rules say of it.
+  for (k, pattern) in patterns.iter().enumerate() {
+    let on_disk = || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&pattern.whole))).is_ok();
+    if !matched[k] && !known.iter().any(|k| pattern.matches(k)) && !on_disk() {
+      return fatal(128, format!("fatal: pathspec '{}' did not match any files", pattern.given));
+    }
+  }
   // Naming a file the rules ignore is refused; a directory that holds some just leaves them out.
   let ignored: Vec<&str> = paths
     .iter()
@@ -1592,7 +2042,9 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .filter(|(path, _)| crate::ignore::is_ignored(&repo.ws.root, path))
     .map(|(_, arg)| *arg)
     .collect();
-  stage(&mut repo, &states, &|path, _| under(&paths, path))?;
+  stage(&mut repo, &states, &|path, state| {
+    under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
+  })?;
   // A path inside what was a tracked file and is now a directory: the file is gone, and Git
   // stages that with the first thing added below it.
   let index = repo.ws.load_index();
@@ -4226,6 +4678,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // `marked`: files whose changes met, with both sides' lines left in them.
   let (mut conflicts, mut merged_within) = (Vec::new(), Vec::new());
   let mut marked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+  // Files not merged line by line, changed on both sides: ours stays, and the file is to settle.
+  let mut kept_whole: Vec<Vec<u8>> = Vec::new();
   for (path, theirs) in &mut their_changes {
     let Some((_, ours)) = our_changes.iter().find(|(p, _)| p == path) else { continue };
     let base = match from {
@@ -4240,11 +4694,17 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         // The mode goes with whichever side changed it.
         let mode = if ours.mode != base.mode { ours.mode } else { theirs.mode };
         // A driver the configuration defines is given the file whatever it holds, as Git gives it.
-        let driven = matches!(crate::drivers::merge_of(&repo.ws.root, path), crate::union::Merge::Driver(ref d) if crate::drivers::command(&repo.ws.root, d).is_some());
+        let how = crate::drivers::merge_of(&repo.ws.root, path);
+        let driven = matches!(how, crate::union::Merge::Driver(ref d) if crate::drivers::command(&repo.ws.root, d).is_some());
         let content = if ours.id == theirs.id {
           Some(o.to_vec())
-        } else if binary && !driven {
-          None
+        } else if (binary && !driven) || how == crate::union::Merge::Binary {
+          // What holds no lines, or is said not to be merged (`-merge`, `binary`, `merge=binary`):
+          // Git keeps ours in the file and leaves the path to be settled.
+          merged_within.push(path.clone());
+          kept_whole.push(path.clone());
+          marked.push((path.clone(), o.to_vec()));
+          continue;
         } else {
           merged_within.push(path.clone());
           let (bytes, settled) = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name])?;
@@ -4274,6 +4734,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // knows the merge can be made, and not when it refuses to start.
   let say_merged = || {
     for path in &merged_within {
+      if kept_whole.contains(path) {
+        out(
+          &[b"warning: Cannot merge binary files: ".as_slice(), &quoted(path, false), format!(" (HEAD vs. {name})\n").as_bytes()].concat(),
+        );
+      }
       out(&[b"Auto-merging ".as_slice(), &quoted(path, false), b"\n"].concat());
       if marked.iter().any(|(p, _)| p == path) {
         out(&[b"CONFLICT (content): Merge conflict in ".as_slice(), &quoted(path, false), b"\n"].concat());
@@ -4457,6 +4922,8 @@ fn brought(repo: &mut Repo, was: Id, now: Id) -> Res<()> {
 /// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
 fn settable(key: &str) -> bool {
   matches!(key, "user.name" | "user.email")
+    || key.eq_ignore_ascii_case("core.hooksPath")
+    || key.strip_prefix("alias.").is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
     || key
       .strip_prefix("merge.")
       .and_then(|rest| rest.rsplit_once('.'))
@@ -4474,7 +4941,9 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
       writeln!(file, "{key}={value}").map_err(|e| e.to_string())?;
     }
     [key, _] => {
-      return unsupported(format_args!("config {key}` (only user.name, user.email and a merge driver's name and driver can be set)"));
+      return unsupported(format_args!(
+        "config {key}` (only user.name, user.email, core.hooksPath, an alias and a merge driver's name and driver can be set)"
+      ));
     }
     _ => return unsupported(format_args!("config {}", args.join(" "))),
   }

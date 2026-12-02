@@ -57,3 +57,7 @@
 55-what-is-in-the-way-and-what-is-ignored.sh
 56-names-a-file-system-folds.sh
 57-a-file-that-became-a-directory.sh
+58-a-file-that-is-not-to-be-merged.sh
+59-add-with-patterns.sh
+60-aliases.sh
+61-no-verify.sh

@@ -54,22 +54,78 @@ pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
       home.iter().map(|h| h.join(".gitconfig")).chain(xdg.map(|x| x.join("git").join("config"))).collect()
     }
   };
-  std::iter::once(root.join(".git").join("config")).chain(global).find_map(|file| {
-    let text = std::fs::read_to_string(file).ok()?;
-    let mut inside = false;
-    let mut found = None;
-    for line in text.lines().map(str::trim) {
-      if let Some(header) = line.strip_prefix('[') {
-        inside = header.trim_end_matches(']').trim().eq_ignore_ascii_case(section);
-      } else if inside
-        && let Some((name, value)) = line.split_once('=')
-        && name.trim().eq_ignore_ascii_case(key)
-      {
-        found = Some(value.trim().trim_matches('"').to_string());
+  std::iter::once(root.join(".git").join("config"))
+    .chain(global)
+    .find_map(|file| config_in(&std::fs::read_to_string(file).ok()?, section, key))
+}
+
+/// The last value a configuration file's text gives `key` in `section` (`core`, or
+/// `merge "name"` with a subsection as the file writes it).
+fn config_in(text: &str, section: &str, key: &str) -> Option<String> {
+  let mut inside = false;
+  let mut found = None;
+  let mut lines = text.lines();
+  while let Some(line) = lines.next() {
+    let line = line.trim_start();
+    if let Some(header) = line.strip_prefix('[') {
+      inside = header.split(']').next().unwrap_or_default().trim().eq_ignore_ascii_case(section);
+      continue;
+    }
+    if !inside || line.starts_with(['#', ';']) {
+      continue;
+    }
+    let (name, mut value) = match line.split_once('=') {
+      Some((name, value)) => (name.trim(), value.to_string()),
+      // A name alone is a switch that is on.
+      None => (line.split(['#', ';']).next().unwrap_or_default().trim(), "true".to_string()),
+    };
+    // A line that ends in a backslash goes on in the next.
+    while value.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1 {
+      value.pop();
+      match lines.next() {
+        Some(more) => value.push_str(more),
+        None => break,
       }
     }
-    found
-  })
+    if name.eq_ignore_ascii_case(key) {
+      found = Some(config_text(&value));
+    }
+  }
+  found
+}
+
+/// A value as Git reads one from a configuration file: blanks around it dropped, what is
+/// between double quotes kept as it is, a comment (`#`, `;`) outside quotes cut off, and after a
+/// backslash a quote or a backslash as written, `n`, `t` and `b` for the characters they name.
+fn config_text(raw: &str) -> String {
+  let mut out = String::new();
+  // How much of `out` is to stay: blanks after it, outside quotes, are dropped at the end.
+  let mut kept = 0;
+  let mut quoted = false;
+  let mut chars = raw.trim_start().chars();
+  while let Some(c) = chars.next() {
+    match c {
+      '"' => {
+        quoted = !quoted;
+        kept = out.len();
+        continue;
+      }
+      '#' | ';' if !quoted => break,
+      '\\' => match chars.next() {
+        Some('n') => out.push('\n'),
+        Some('t') => out.push('\t'),
+        Some('b') => out.push('\u{8}'),
+        Some(other) => out.push(other),
+        None => {}
+      },
+      c => out.push(c),
+    }
+    if quoted || !c.is_whitespace() {
+      kept = out.len();
+    }
+  }
+  out.truncate(kept);
+  out
 }
 
 /// A name or an address as Git puts it in a commit (`strbuf_addstr_without_crud`): what Git calls
@@ -1004,6 +1060,38 @@ pub fn export(store: &mut Store, id: &Id, repo: &Path, refname: &str) -> Result<
     return Err(format!("git could not set {refname} to {}", hex(&oid)));
   }
   Ok((oid, written))
+}
+
+#[cfg(test)]
+mod config_tests {
+  use super::{config_in, config_text};
+
+  /// A value is read as Git reads it (mizchi/newvcs#37: an alias with quotes in it lost one).
+  #[test]
+  fn a_configuration_value_is_read_as_git_reads_it() {
+    for (raw, wanted) in [
+      (" checkout", "checkout"),
+      (" log --format=\\\"%h %s\\\"  ", "log --format=\"%h %s\""),
+      (" \"commit -m\" ", "commit -m"),
+      (" \"  kept  \" ", "  kept  "),
+      (" status -sb # short", "status -sb"),
+      (" \"a # b\" ; c", "a # b"),
+      (" a\\\\b\\tc", "a\\b\tc"),
+      // Outside quotes a semicolon begins a comment, which is why such an alias is written in them.
+      (" !f() { echo \\\"$1\\\"; }; f", "!f() { echo \"$1\""),
+      (" \"!f() { echo \\\"$1\\\"; }; f\"", "!f() { echo \"$1\"; }; f"),
+      ("", ""),
+    ] {
+      assert_eq!(config_text(raw), wanted, "{raw}");
+    }
+    let text = "[user]\n\tname = A # me\n[Alias]\n\tco = checkout\n\tlong = log \\\n  --oneline\n; note\n\tco = switch\n[merge \"both\"]\n\tdriver = sh x %A\n[core]\n\tbare\n";
+    assert_eq!(config_in(text, "alias", "co").as_deref(), Some("switch"));
+    assert_eq!(config_in(text, "alias", "long").as_deref(), Some("log   --oneline"));
+    assert_eq!(config_in(text, "user", "name").as_deref(), Some("A"));
+    assert_eq!(config_in(text, "merge \"both\"", "driver").as_deref(), Some("sh x %A"));
+    assert_eq!(config_in(text, "core", "bare").as_deref(), Some("true"));
+    assert_eq!(config_in(text, "alias", "none"), None);
+  }
 }
 
 #[cfg(test)]

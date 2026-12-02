@@ -425,6 +425,69 @@ fn forks_that_commit_at_once_share_a_store_without_harming_it() {
   }
 }
 
+/// mizchi/newvcs#37: with no Git beside the workspace, an alias the user keeps in their own Git
+/// configuration is expanded as Git expands it, quotes and all.
+#[test]
+fn an_alias_of_the_users_own_configuration_is_expanded() {
+  let dir = fresh("alias");
+  std::fs::write(
+    dir.join("gitconfig"),
+    "[user]\n\tname = Al\n\temail = al@example.com\n[alias]\n\tlg = log --format=\\\"%s by %an\\\" # short\n\tsave = \"!f() { $NV git add -A && $NV git commit -q -m \\\"$1\\\"; }; f\"\n",
+  )
+  .unwrap();
+  let with = "export GIT_CONFIG_GLOBAL=$PWD/../gitconfig; unset GIT_AUTHOR_NAME GIT_COMMITTER_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL";
+  ok(&dir, &format!("mkdir ws && cd ws && {with} && $NV git init -q -b main . && echo a > a.txt && $NV git save 'the first one'"));
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git lg")), "the first one by Al");
+  // A command of Git's that nv does not speak is refused, whatever alias bears its name.
+  std::fs::write(dir.join("gitconfig"), "[alias]\n\tstash = status\n\tnope = frobnicate\n").unwrap();
+  for (words, wanted) in [("stash", "`git stash` is not supported"), ("nope", "`git frobnicate` is not supported")] {
+    let (code, said) = code_of(&dir, &format!("cd ws && {with} && $NV git {words}"));
+    assert_eq!(code, 125, "{said}");
+    assert!(said.contains(wanted), "{said}");
+  }
+}
+
+/// mizchi/newvcs#37: with no Git beside the workspace `nv git` runs no hooks, and went ahead as if
+/// there were none. Where the configuration names a directory of hooks and Git would run one of
+/// them, the command is now refused and says which: a commit nobody checked is not `git commit`.
+#[test]
+fn a_hook_git_would_run_is_not_passed_over_in_silence() {
+  let dir = fresh("hooks");
+  ok(
+    &dir,
+    "mkdir hooks ws && printf '#!/bin/sh\\necho ran >> \"$(dirname \"$0\")/../ran\"\\n' > hooks/pre-commit && chmod +x hooks/pre-commit",
+  );
+  // One that may not be run is no hook to Git.
+  ok(&dir, "cp hooks/pre-commit hooks/post-commit && chmod -x hooks/post-commit");
+  std::fs::write(dir.join("gitconfig"), format!("[core]\n\thooksPath = {}\n", dir.join("hooks").display())).unwrap();
+  let with = "export GIT_CONFIG_GLOBAL=$PWD/../gitconfig";
+  ok(&dir, &format!("cd ws && {with} && $NV git init -q -b main . && echo a > a.txt && $NV git add a.txt"));
+  let (code, said) = code_of(&dir, &format!("cd ws && {with} && $NV git commit -q -m one"));
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("pre-commit") && said.contains("--no-verify") && said.contains("core.hooksPath"), "{said}");
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git status --porcelain")), "A  a.txt", "nothing was committed");
+  // Told to leave out what `--no-verify` leaves out, it commits, as Git would.
+  ok(
+    &dir,
+    &format!(
+      "cd ws && {with} && $NV git commit --no-verify -q -m one && echo b > b.txt && $NV git add b.txt && $NV git commit -n -q -m two"
+    ),
+  );
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git log --format=%s")), "two\none");
+  // A hook `--no-verify` does not leave out is still in the way.
+  ok(&dir, "chmod +x hooks/post-commit");
+  let (code, said) =
+    code_of(&dir, &format!("cd ws && {with} && echo c > c.txt && $NV git add c.txt && $NV git commit --no-verify -q -m three"));
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("post-commit") && !said.contains("--no-verify"), "{said}");
+  // nv's own commands are not Git's, and never ran a hook.
+  ok(&dir, &format!("cd ws && {with} && $NV snapshot . >/dev/null && $NV status . >/dev/null"));
+  // And the workspace can say that none is to be run in it.
+  ok(&dir, &format!("cd ws && {with} && $NV git config core.hooksPath /dev/null && $NV git commit -q -m three"));
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git log --format=%s")), "three\ntwo\none");
+  assert!(!dir.join("ran").exists(), "nv ran a hook");
+}
+
 /// mizchi/newvcs#35: where the file system has no clones, a fork copied the store that is inside
 /// the workspace, byte for byte (390 MB for oxc). What is only ever appended to is now one file
 /// under two names; the refs, which are each workspace's own, are not.

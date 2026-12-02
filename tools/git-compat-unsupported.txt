@@ -44,12 +44,14 @@ log --all
 log --author=someone
 commit --fixup HEAD
 commit -S -m signed
-commit --no-verify -m skip
 commit -qS -m signed, a letter not spoken in a cluster
 remote add other /nowhere
 add -p
 add -u
 add -f a.txt
+add :/a.txt
+add :!a.txt
+add ../*.txt
 reset --keep
 reset --merge
 restore --source=HEAD~1 a.txt

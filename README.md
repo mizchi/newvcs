@@ -117,12 +117,12 @@ refused as it was written:
 | --- | --- |
 | `init` | `-q` `-b <branch>` |
 | `remote` | the list, `-v`, `get-url origin`: the server `nv remote` set, or the Git repository it was cloned from |
-| `clone`, `fetch`, `pull`, `push` | `-q`; `pull --ff-only`, `--no-rebase`; `push` of the branch one is on, to the branch of its name on `origin`. A Git repository on this machine only |
-| `add` | `-A`, paths |
+| `clone`, `fetch`, `pull`, `push` | `-q`; `pull --ff-only`, `--no-rebase`; `push` (`--no-verify`) of the branch one is on, to the branch of its name on `origin`. A Git repository on this machine only |
+| `add` | `-A`, paths, patterns (`*.rs`, `src/?.c`, `[ab]*`: matched as Git matches a path without magic) |
 | `rm`, `mv` | `rm -r -q -f --cached` (the file stays on disk, where Git then does not track it) |
 | `restore` | `--staged`, paths |
 | `reset` | `--soft` `--mixed` `--hard` `-q`, a revision or paths |
-| `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` |
+| `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
 | `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%` |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
@@ -133,15 +133,17 @@ refused as it was written:
 | `branch` | list, create, `--show-current`, `-d`, `-D` |
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it), `-b` / `-c` with a start point, `checkout [--] <paths>` |
-| `merge` | `-q` `--no-ff` `--ff-only` `-m`, one branch; `--abort` |
-| `config` | `user.name` and `user.email` |
+| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
+| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
 Revisions are `HEAD` (or `@`), a branch (also as `refs/heads/<name>`), a
 tag, `origin/<branch>`, a full id or the
 start of one (four characters or more, if only one object's begins so),
 with `^`, `~N` and `^{commit}`. `--version` and `help` are answered by the
-real Git, if there is one.
+real Git, if there is one. A word that is no command of Git's is looked
+up as an alias (`alias.<name>`, the workspace's or the user's) and stands
+for what it is set to.
 
 The test is the design of [bit](https://github.com/bit-vcs/bit)'s harness,
 turned around. bit puts a shim named `git` in front of Git's own test suite
@@ -1012,7 +1014,8 @@ before:
   `.gitattributes` gives it `merge=union` (below); the sync exits 1,
   as `git pull` does, and `nv commit` refuses while a file from that sync
   still holds the markers. What cannot be merged as text (a file one side
-  removed, a binary file) stops the sync with nothing touched. The way on
+  removed, a binary file, a file `.gitattributes` says is not merged)
+  stops the sync with nothing touched. The way on
   from there is `nv restore <dir> pushed`: the workspace goes to the ref
   as it last saw it, and what it had beyond that (commits not pushed,
   snapshots, the files) is set aside under an id it prints, to be read
@@ -2997,13 +3000,25 @@ stops.
   `git commit` is what records it.
 - In a workspace with no Git beside it, `nv git` reads the user's Git
   configuration for who they are, what to leave out (`core.excludesFile`),
-  line endings (`core.autocrlf`) and the first branch's name. It runs no
-  hooks, expands no aliases, and `nv git config` shows only what was set
+  line endings (`core.autocrlf`), the first branch's name, aliases and
+  `core.hooksPath`. An alias is expanded as Git expands one (its words,
+  another alias, a line for the shell after `!`), from what `nv git config
+  alias.<name>` set or else from the user's configuration, and never in
+  place of a command of Git's own (#37). It runs no hooks: where
+  `core.hooksPath` names a directory with a hook Git would run for the
+  command, the command is refused and says which, since a commit nobody
+  checked is not `git commit`; `--no-verify` leaves out what it leaves
+  out for Git, and `nv git config core.hooksPath /dev/null` says none is
+  to be run in the workspace. nv's own commands (`nv commit`, `nv push`)
+  are not Git's and run none. `nv git config` shows only what was set
   through it.
 - `nv git reset --hard <commit>` refuses where an untracked file stands in
   the way of one the commit has; Git writes over it. Some of Git's hint
   lines and a few messages are worded differently (the exit codes are
-  Git's); `nv git add` takes no patterns.
+  Git's). `nv git add` takes patterns as Git matches them without magic
+  (`*`, `?`, `[...]`, across directories, from the directory the command
+  is run in); `:(glob)`, `:!` and the other magic, a pattern that steps
+  up (`../*.c`) and patterns for the other commands are refused.
 - `~N` counts recorded states, not restores: a restore is undone with the
   id it printed, not with `~1`.
 - The server keeps each content compressed by itself (35 MB where Git's
@@ -3060,10 +3075,14 @@ stops.
 - A fork keeps build output, but whether a build tool still trusts it under
   a new absolute path has not been tried.
 - In a workspace with no Git beside it, `.gitattributes` is read for line
-  endings, `merge=union` and merge drivers only: no filters, no LFS, no
-  `-merge` (it is merged as text). Beside Git, commits are Git's and
-  filters apply to them; nv's own snapshots hold the files as they are on
-  disk.
+  endings and for how a path is merged (`merge=union`, merge drivers,
+  and `-merge`, `binary` or `merge=binary` for a path that is not merged:
+  `nv git merge` keeps ours and leaves it to settle, as Git does, and a
+  sync refuses with nothing touched, as for a file without lines). No
+  filters and no LFS: a file is stored as it is on disk, where Git with a
+  `clean` filter would store what the filter makes of it. Beside Git,
+  commits are Git's and filters apply to them; nv's own snapshots hold
+  the files as they are on disk.
 - `.gitignore` is honoured, and `.nv/exclude` is a workspace's own list in
   the same form. Nothing is skipped by name, so a workspace without rules
   sees its `target` and `node_modules`.
