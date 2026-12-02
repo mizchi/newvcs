@@ -270,17 +270,30 @@ impl Repo {
   }
 
   fn set_follows(&self, branch: &str) -> Res<()> {
-    if !self.follows(branch) {
-      let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-      text.push_str(&format!("{branch}\n"));
-      crate::write_whole(&self.meta("git-upstream"), text)?;
+    if let Some((name, Some(text))) = self.follows_noted(branch) {
+      crate::write_whole(&self.meta(&name), text)?;
     }
     Ok(())
+  }
+
+  /// `set_follows`, as a note of Git's state for a move to write.
+  fn follows_noted(&self, branch: &str) -> Option<(String, Option<Vec<u8>>)> {
+    if self.follows(branch) {
+      return None;
+    }
+    let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+    text.push_str(&format!("{branch}\n"));
+    Some(("git-upstream".to_string(), Some(text.into_bytes())))
   }
 
   fn set_branch(&self, name: &str) -> Res<()> {
     crate::write_whole(&self.meta("git-head"), format!("ref: {name}\n"))?;
     Ok(())
+  }
+
+  /// `set_branch`, as a note of Git's state for a move to write.
+  fn branch_noted(name: &str) -> (String, Option<Vec<u8>>) {
+    ("git-head".to_string(), Some(format!("ref: {name}\n").into_bytes()))
   }
 
   fn branch_tip(&self, name: &str) -> Option<Id> {
@@ -353,15 +366,26 @@ impl Repo {
   }
 
   fn set_unmerged(&self, paths: &std::collections::BTreeSet<Vec<u8>>) -> Res<()> {
+    for (name, text) in self.unmerged_noted(paths) {
+      if let Some(text) = text {
+        crate::write_whole(&self.meta(&name), text)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// `set_unmerged`, as notes of Git's state for a move to write.
+  fn unmerged_noted(&self, paths: &std::collections::BTreeSet<Vec<u8>>) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut noted = Vec::new();
     let held = workspace::stopped_at(&self.ws.root);
     let held_paths: std::collections::BTreeSet<&Vec<u8>> = held.iter().flat_map(|(_, paths)| paths).collect();
     if let Some((id, held)) = &held {
       let settled: String = held.iter().filter(|path| !paths.contains(*path)).map(|p| format!("{}\n", hex(p))).collect();
-      crate::write_whole(&self.meta("git-settled"), format!("{}\n{settled}", hex(id)))?;
+      noted.push(("git-settled".to_string(), Some(format!("{}\n{settled}", hex(id)).into_bytes())));
     }
     let text: String = paths.iter().filter(|path| !held_paths.contains(path)).map(|p| format!("{}\n", hex(p))).collect();
-    crate::write_whole(&self.meta("git-unmerged"), text)?;
-    Ok(())
+    noted.push(("git-unmerged".to_string(), Some(text.into_bytes())));
+    noted
   }
 
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
@@ -377,6 +401,14 @@ impl Repo {
   }
 
   fn set_staged(&self, staged: &Staged) -> Res<()> {
+    if let (name, Some(text)) = Repo::staged_noted(staged) {
+      crate::write_whole(&self.meta(&name), text)?;
+    }
+    Ok(())
+  }
+
+  /// `set_staged`, as a note of Git's state for a move to write.
+  fn staged_noted(staged: &Staged) -> (String, Option<Vec<u8>>) {
     let mut text = String::new();
     for (path, entry) in staged {
       text.push_str(&match entry {
@@ -384,8 +416,16 @@ impl Repo {
         None => format!("{} -\n", hex(path)),
       });
     }
-    crate::write_whole(&self.meta("git-staged"), text)?;
-    Ok(())
+    ("git-staged".to_string(), Some(text.into_bytes()))
+  }
+
+  /// `advance`, as a branch for a move to move: refused now if the branch is not where it was.
+  fn advance_noted(&self, before: Option<Id>, to: Id) -> Res<Option<workspace::Moving>> {
+    let Some(name) = self.branch() else { return Ok(None) };
+    if self.branch_tip(&name) != before {
+      return fatal(128, format!("fatal: branch '{name}' moved while this command ran"));
+    }
+    Ok(Some((format!("heads/{name}"), Some(before), to)))
   }
 
   /// A path given on the command line, relative to the workspace root.
@@ -1014,9 +1054,21 @@ pub fn run(args: &[String]) -> i32 {
   // An undo of a catching-up cut short has left files half written: nothing that writes goes on
   // from them until it is finished (third pass).
   let open = || {
-    let repo = Repo::open(&at)?;
+    let mut repo = Repo::open(&at)?;
     let writes =
       matches!(command.as_str(), "add" | "rm" | "mv" | "restore" | "reset" | "commit" | "checkout" | "switch" | "merge" | "pull" | "push");
+    // A move of the files cut short (`switch`, `reset --hard`, `merge`) is finished first by a
+    // command that writes, and said by one that only looks, which changes nothing.
+    if let Some(cut) = workspace::moved_half(&repo.ws) {
+      if writes {
+        workspace::finish_moving(&mut repo.store, &mut repo.ws)?;
+        eprintln!("nv: finished the `git {cut}` that was cut short while it was writing files here");
+      } else {
+        eprintln!(
+          "nv: a `git {cut}` was cut short while it was writing files here, and what is shown is half of it: the next command that changes anything finishes it"
+        );
+      }
+    }
     if writes && workspace::undoing(&repo.ws).exists() {
       return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
     }
@@ -1871,34 +1923,30 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
-      // The index and the files both become the commit. What was added and is in no commit goes;
-      // what was never added stays where it is.
-      for (path, state) in repo.states()? {
-        if state.head.is_none() && state.staged().is_some() {
-          // With the directories it leaves empty, as Git removes them.
-          workspace::unplace(&repo.ws.root, &path);
-        }
+      // The index and the files both become the commit, as one move noted before it starts. What
+      // was added and is in no commit goes, with the directories it leaves empty, as Git removes
+      // them; what was never added stays where it is; a file the index let go of stays as it is.
+      let going: Vec<(Vec<u8>, workspace::Was)> = repo
+        .states()?
+        .into_iter()
+        .filter(|(_, state)| state.head.is_none() && state.staged().is_some())
+        .map(|(path, state)| {
+          let was = match &state.disk {
+            _ if state.disk_is_index => state.index.map(|e| (e.mode, e.id)),
+            Some((mode, bytes)) => Some((*mode, crate::store::object_id(Kind::Blob, bytes))),
+            None => None,
+          };
+          (path, was)
+        })
+        .collect();
+      let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
+      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go)?;
+      planned.meta =
+        vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
+      if let (Some(name), Some(target)) = (repo.branch(), target) {
+        planned.refs.push((format!("heads/{name}"), None, target));
       }
-      repo.set_staged(&Staged::new())?;
-      repo.end_merge();
-      workspace::restore(&mut repo.store, &repo.ws, &[Vec::new()])?;
-      if let Some(target) = target.filter(|t| Some(*t) != before) {
-        workspace::switch(&mut repo.store, &mut repo.ws, target)?;
-      }
-      for (path, mode, bytes) in let_go {
-        use std::os::unix::fs::PermissionsExt;
-        let file = repo.ws.root.join(std::ffi::OsStr::from_bytes(&path));
-        if let Some(parent) = file.parent() {
-          std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        if mode == MODE_LINK {
-          std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&bytes), &file).map_err(|e| e.to_string())?;
-          continue;
-        }
-        std::fs::write(&file, bytes.as_slice()).map_err(|e| e.to_string())?;
-        let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string())?;
-      }
+      carry(&mut repo, planned)?;
     }
     "--soft" if repo.merging().is_some() => return fatal(128, "fatal: Cannot do a soft reset in the middle of a merge."),
     "--soft" => {
@@ -3766,8 +3814,15 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
   Ok(removed)
 }
 
-/// `workspace::switch`, refused first where the index is in the way, as Git refuses it.
-fn switch_checked(repo: &mut Repo, target: Id) -> Res<()> {
+/// Make a move worked out whole: noted, done, and the note let go.
+fn carry(repo: &mut Repo, planned: workspace::Move) -> Res<()> {
+  workspace::carry_out(&mut repo.store, &mut repo.ws, &planned)?;
+  Ok(())
+}
+
+/// `workspace::switch_plan`, refused first where the index is in the way, as Git refuses it: the
+/// move, to which the branch it goes to is added.
+fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::Move> {
   let in_the_way = staged_in_the_way(repo, target)?;
   if !in_the_way.is_empty() {
     return fatal(
@@ -3788,10 +3843,10 @@ fn switch_checked(repo: &mut Repo, target: Id) -> Res<()> {
       ),
     );
   }
-  if let Err(refusal) = workspace::switch(&mut repo.store, &mut repo.ws, target) {
-    return fatal(1, format!("error: {refusal}\nAborting"));
+  match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], command) {
+    Ok(planned) => Ok(planned),
+    Err(refusal) => fatal(1, format!("error: {refusal}\nAborting")),
   }
-  Ok(())
 }
 
 fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> Res<i32> {
@@ -3884,22 +3939,30 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       [start] => Some(repo.resolve(start)?),
       _ => return unsupported(format_args!("{command} {}", args.join(" "))),
     };
-    if let Some(start) = start {
-      if Some(start) != repo.ws.head {
-        switch_checked(&mut repo, start)?;
-      }
-      repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
-    }
-    repo.set_branch(name)?;
     // Made from origin's branch of its name, it follows that branch, as Git sets it up (second
     // pass: it followed nothing, and `pull` was refused on it).
-    if let [from] = plain[..]
-      && (from == format!("origin/{name}") || from == format!("refs/remotes/origin/{name}") || from == format!("remotes/origin/{name}"))
-    {
-      repo.set_follows(name)?;
-      if !quiet(args) {
-        println!("branch '{name}' set up to track 'origin/{name}'.");
+    let tracks = matches!(plain[..], [from]
+      if from == format!("origin/{name}") || from == format!("refs/remotes/origin/{name}") || from == format!("remotes/origin/{name}"));
+    match start {
+      Some(start) if Some(start) != repo.ws.head => {
+        let mut planned = switch_planned(&mut repo, start, command)?;
+        planned.refs.push((format!("heads/{name}"), Some(None), start));
+        planned.meta.push(Repo::branch_noted(name));
+        planned.meta.extend(repo.follows_noted(name).filter(|_| tracks));
+        carry(&mut repo, planned)?;
       }
+      _ => {
+        if let Some(start) = start {
+          repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
+        }
+        repo.set_branch(name)?;
+        if tracks {
+          repo.set_follows(name)?;
+        }
+      }
+    }
+    if tracks && !quiet(args) {
+      println!("branch '{name}' set up to track 'origin/{name}'.");
     }
     carried(&mut repo)?;
     say(format!("Switched to a new branch '{name}'"));
@@ -3919,10 +3982,11 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   if repo.branch_tip(name).is_none()
     && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{name}"))
   {
-    switch_checked(&mut repo, theirs)?;
-    repo.store.set_ref(&format!("heads/{name}"), theirs)?;
-    repo.set_branch(name)?;
-    repo.set_follows(name)?;
+    let mut planned = switch_planned(&mut repo, theirs, command)?;
+    planned.refs.push((format!("heads/{name}"), None, theirs));
+    planned.meta.push(Repo::branch_noted(name));
+    planned.meta.extend(repo.follows_noted(name));
+    carry(&mut repo, planned)?;
     carried(&mut repo)?;
     if !quiet(args) {
       println!("branch '{name}' set up to track 'origin/{name}'.");
@@ -3940,8 +4004,9 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     };
   };
   let already = repo.branch().as_deref() == Some(name);
-  switch_checked(&mut repo, tip)?;
-  repo.set_branch(name)?;
+  let mut planned = switch_planned(&mut repo, tip, command)?;
+  planned.meta.push(Repo::branch_noted(name));
+  carry(&mut repo, planned)?;
   carried(&mut repo)?;
   say(if already { format!("Already on '{name}'") } else { format!("Switched to branch '{name}'") });
   Ok(0)
@@ -4037,15 +4102,17 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if ahead.contains(&ours) && !has(args, "--no-ff") {
     // Nothing of ours that they lack: the branch just moves to where they are. What was staged
     // as they have it is, once there, no longer a difference from HEAD.
-    if let Err(refusal) = workspace::switch_over(&mut repo.store, &mut repo.ws, theirs, &brought_as_staged) {
-      return fatal(1, format!("error: {refusal}\nAborting"));
-    }
+    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, "merge") {
+      Ok(planned) => planned,
+      Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
+    };
     if !brought_as_staged.is_empty() {
       let mut staged = repo.staged();
       staged.retain(|path, _| !brought_as_staged.contains(path));
-      repo.set_staged(&staged)?;
+      planned.meta.push(Repo::staged_noted(&staged));
     }
-    repo.advance(Some(ours), theirs)?;
+    planned.refs.extend(repo.advance_noted(Some(ours), theirs)?);
+    carry(&mut repo, planned)?;
     if !quiet(args) {
       println!("Updating {}..{}\nFast-forward", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       brought(&mut repo, ours, theirs)?;
@@ -4192,26 +4259,21 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       );
     }
     say_merged();
-    let mut staged = repo.staged();
-    // What goes, first: a file may be written where a directory of files that go stood.
-    for (path, entry) in &their_changes {
-      if entry.is_none() {
-        workspace::unplace(&repo.ws.root, path);
-      }
-      staged.insert(path.clone(), *entry);
-    }
-    let placed: Vec<(Vec<u8>, Entry)> = their_changes.iter().filter_map(|(path, entry)| Some((path.clone(), (*entry)?))).collect();
-    workspace::write_entries(&mut repo.store, &repo.ws, &placed)?;
+    // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
+    // one move, the workspace's commit and its index left where they are.
+    let mut planned = stopped_merge(&mut repo, &their_changes)?;
     for (path, bytes) in &marked {
-      std::fs::write(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), bytes).map_err(|e| e.to_string())?;
+      let id = repo.store.put(Kind::Blob, bytes, None)?;
+      let was = repo.ws.load_index().get(path).map(|known| (known.entry.mode, known.entry.id));
+      planned.files.push((path.clone(), was, workspace::Becomes::Bytes(id)));
     }
     repo.store.flush()?;
-    repo.set_staged(&staged)?;
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
     let noted: String = marked.iter().map(|(path, _)| format!("#\t{}\n", String::from_utf8_lossy(path))).collect();
     let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end()) };
-    crate::write_whole(&repo.meta("git-merge"), format!("{}\n{said}# Conflicts:\n{noted}", hex(&theirs)))?;
-    repo.set_unmerged(&marked.iter().map(|(path, _)| path.clone()).collect())?;
+    planned.meta.push(("git-merge".to_string(), Some(format!("{}\n{said}# Conflicts:\n{noted}", hex(&theirs)).into_bytes())));
+    planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
+    carry(&mut repo, planned)?;
     println!("Automatic merge failed; fix conflicts and then commit the result.");
     return Ok(1);
   }
@@ -4240,36 +4302,45 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       );
     }
     say_merged();
-    let mut staged = repo.staged();
-    for (path, entry) in &their_changes {
-      if entry.is_none() {
-        workspace::unplace(&repo.ws.root, path);
-      }
-      staged.insert(path.clone(), *entry);
-    }
-    let placed: Vec<(Vec<u8>, Entry)> = their_changes.iter().filter_map(|(path, entry)| Some((path.clone(), (*entry)?))).collect();
-    workspace::write_entries(&mut repo.store, &repo.ws, &placed)?;
-    repo.set_staged(&staged)?;
-    crate::write_whole(&repo.meta("git-merge"), format!("{}\n\n", hex(&theirs)))?;
+    let mut planned = stopped_merge(&mut repo, &their_changes)?;
+    planned.meta.push(("git-merge".to_string(), Some(format!("{}\n\n", hex(&theirs)).into_bytes())));
+    carry(&mut repo, planned)?;
     return fatal(1, "error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.");
   }
-  if let Err(refusal) = workspace::apply_changes(&mut repo.store, &repo.ws, &their_changes) {
-    return fatal(1, format!("error: {refusal}\nAborting"));
-  }
+  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge") {
+    Ok(planned) => planned,
+    Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
+  };
   say_merged();
   let rest =
     format!("author {}\ncommitter {}\n\n{}\n", identity(&repo, "AUTHOR")?, identity(&repo, "COMMITTER")?, message.trim_end()).into_bytes();
   let id = Commit { parents: vec![ours, theirs], rest, changes: their_changes }.store(&mut repo.store)?;
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
-  (repo.ws.base, repo.ws.head) = (Some(id), Some(id));
-  repo.ws.save()?;
-  repo.advance(Some(ours), id)?;
+  // The commit is stored before the move that names it is noted.
+  planned.head = Some(id);
+  planned.refs.extend(repo.advance_noted(Some(ours), id)?);
+  carry(&mut repo, planned)?;
   if !quiet(args) {
     println!("Merge made by the 'ort' strategy.");
     brought(&mut repo, ours, id)?;
   }
   Ok(0)
+}
+
+/// A merge that stops, as a move: their files written (what goes, first), and staged as they have
+/// them; the workspace's commit and its index stay where they are.
+fn stopped_merge(repo: &mut Repo, their_changes: &[Change]) -> Res<workspace::Move> {
+  let mut staged = repo.staged();
+  let index = repo.ws.load_index();
+  let mut planned = workspace::Move { command: "merge".to_string(), keep_index: true, ..workspace::Move::default() };
+  for (path, entry) in their_changes {
+    staged.insert(path.clone(), *entry);
+    let was = index.get(path).map(|known| (known.entry.mode, known.entry.id));
+    planned.files.push((path.clone(), was, entry.map_or(workspace::Becomes::Gone, workspace::Becomes::File)));
+  }
+  planned.meta.push(Repo::staged_noted(&staged));
+  Ok(planned)
 }
 
 /// `git merge --abort`, which is Git's `reset --merge`: the files the merge wrote, and what was

@@ -2050,7 +2050,19 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
   if undoing(ws).exists() {
     return Err(UNDO_CUT_SHORT.to_string());
   }
+  if let Some(command) = moved_half(ws) {
+    return Err(format!(
+      "a `git {command}` was cut short while it was writing files here: the next `nv git` command that changes anything (`nv git {command}` again, say) finishes it, and nothing is recorded until then"
+    ));
+  }
   Ok(())
+}
+
+/// The command of a move cut short, if one was.
+pub fn moved_half(ws: &Workspace) -> Option<String> {
+  let text = std::fs::read_to_string(moving(ws)).ok()?;
+  let command = text.lines().next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+  Some(command.unwrap_or_else(|| "move".to_string()))
 }
 
 /// The note an undo of a catching-up leaves from before it writes the first file until it is
@@ -4004,6 +4016,331 @@ pub fn switch(store: &mut Store, ws: &mut Workspace, target: Id) -> Result<()> {
 /// `switch`, where the files at `staged` are what the commit gone to has (staged as it has them,
 /// for a fast-forward): those are not in the way, if on disk they are that too.
 pub fn switch_over(store: &mut Store, ws: &mut Workspace, target: Id, staged: &[Vec<u8>]) -> Result<()> {
+  let planned = switch_plan(store, ws, target, staged, "switch")?;
+  carry_out(store, ws, &planned)
+}
+
+/// What a file of a move becomes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Becomes {
+  /// This file of a commit, and the index says so.
+  File(Entry),
+  /// No file, and the index has none.
+  Gone,
+  /// Left on disk as it is, and out of the index: a file the index had let go of.
+  Untracked,
+  /// These bytes (a blob in the store), as they are, the index left as it was: a file a merge
+  /// left with both versions in it.
+  Bytes(Id),
+}
+
+/// A move of the workspace's files that nv's own Git commands make (`switch`, `reset --hard`,
+/// `merge`), worked out whole before the first file is written: every file and what it was and
+/// becomes, the commit the workspace is then on, the notes of Git's state beside it in `.nv`
+/// and the branches that move. It is noted before anything is written, and the note goes when
+/// all of it is done: killed in between, the next command that writes finishes it from the
+/// note (mizchi/newvcs#12: the files were left half the other commit's, with nothing to say so).
+#[derive(Default, Debug)]
+pub struct Move {
+  /// The command, as the note names it to whoever finds it.
+  pub command: String,
+  /// The commit the workspace is on once it is done, where it moves.
+  pub head: Option<Id>,
+  /// Each file: its path, what it was on disk (`None`: no file), and what it becomes.
+  pub files: Vec<Moved>,
+  /// Files in `.nv` written whole (or removed) once the files are: Git's state.
+  pub meta: Vec<(String, Option<Vec<u8>>)>,
+  /// Branches moved last: the name, what it must be before (`None`: whatever it is), and after.
+  pub refs: Vec<Moving>,
+  /// The index left as it is: the files are written for someone to settle, and the workspace's
+  /// commit is not one that has them (a merge that stopped).
+  pub keep_index: bool,
+}
+
+/// What a file of a move was on disk: its mode and the id of its content, or `None`, no file.
+pub type Was = Option<(u32, Id)>;
+
+/// A file of a move: its path, what it was, and what it becomes.
+pub type Moved = (Vec<u8>, Was, Becomes);
+
+/// A branch a move moves: its name, what it must be before (`None`: whatever it is), and after.
+pub type Moving = (String, Option<Option<Id>>, Id);
+
+/// The note of a move under way.
+pub fn moving(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("git-moving")
+}
+
+fn entry_text(entry: Option<(u32, Id)>) -> String {
+  entry.map_or("-".to_string(), |(mode, id)| format!("{mode:o}:{}", hex(&id)))
+}
+
+fn entry_of(text: &str) -> Option<Option<(u32, Id)>> {
+  if text == "-" {
+    return Some(None);
+  }
+  let (mode, id) = text.split_once(':')?;
+  Some(Some((u32::from_str_radix(mode, 8).ok()?, unhex(id).and_then(|b| Id::try_from(b).ok())?)))
+}
+
+fn id_of(text: &str) -> Option<Id> {
+  unhex(text).and_then(|b| Id::try_from(b).ok())
+}
+
+impl Move {
+  fn note(&self) -> String {
+    let mut text = format!("{}\n", hex(self.command.as_bytes()));
+    text.push_str(&format!("head {}\n", self.head.map_or("-".to_string(), |id| hex(&id))));
+    for (path, was, becomes) in &self.files {
+      let after = match becomes {
+        Becomes::File(entry) => entry_text(Some((entry.mode, entry.id))),
+        Becomes::Gone => "-".to_string(),
+        Becomes::Untracked => "u".to_string(),
+        Becomes::Bytes(id) => format!("b:{}", hex(id)),
+      };
+      text.push_str(&format!("file {} {} {after}\n", hex(path), entry_text(*was)));
+    }
+    for (name, bytes) in &self.meta {
+      text.push_str(&format!("meta {} {}\n", hex(name.as_bytes()), bytes.as_ref().map_or("-".to_string(), |b| format!("+{}", hex(b)))));
+    }
+    for (name, before, after) in &self.refs {
+      let before = match before {
+        None => "*".to_string(),
+        Some(None) => "-".to_string(),
+        Some(Some(id)) => hex(id),
+      };
+      text.push_str(&format!("ref {} {before} {}\n", hex(name.as_bytes()), hex(after)));
+    }
+    if self.keep_index {
+      text.push_str("keep-index\n");
+    }
+    text.push_str("end\n");
+    text
+  }
+
+  /// A note read back; `None` for one that is not whole (written whole, so not one of nv's).
+  fn read(text: &str) -> Option<Move> {
+    let mut lines = text.lines();
+    let mut planned = Move { command: String::from_utf8(unhex(lines.next()?)?).ok()?, ..Move::default() };
+    let mut ended = false;
+    for line in lines {
+      let words: Vec<&str> = line.split(' ').collect();
+      match words[..] {
+        ["head", "-"] => planned.head = None,
+        ["head", id] => planned.head = Some(id_of(id)?),
+        ["file", path, was, after] => {
+          let becomes = match after {
+            "-" => Becomes::Gone,
+            "u" => Becomes::Untracked,
+            _ if after.starts_with("b:") => Becomes::Bytes(id_of(&after[2..])?),
+            _ => {
+              let (mode, id) = entry_of(after)??;
+              Becomes::File(Entry { mode, id })
+            }
+          };
+          planned.files.push((unhex(path)?, entry_of(was)?, becomes));
+        }
+        ["meta", name, bytes] => {
+          let bytes = match bytes {
+            "-" => None,
+            _ => Some(unhex(bytes.strip_prefix('+')?)?),
+          };
+          planned.meta.push((String::from_utf8(unhex(name)?).ok()?, bytes));
+        }
+        ["ref", name, before, after] => {
+          let before = match before {
+            "*" => None,
+            "-" => Some(None),
+            id => Some(Some(id_of(id)?)),
+          };
+          planned.refs.push((String::from_utf8(unhex(name)?).ok()?, before, id_of(after)?));
+        }
+        ["keep-index"] => planned.keep_index = true,
+        ["end"] => ended = true,
+        _ => return None,
+      }
+    }
+    ended.then_some(planned)
+  }
+}
+
+/// Note a move, then make it, then let the note go.
+pub fn carry_out(store: &mut Store, ws: &mut Workspace, planned: &Move) -> Result<()> {
+  crate::write_whole(&moving(ws), planned.note())?;
+  make_move(store, ws, planned, false)?;
+  std::fs::remove_file(moving(ws)).map_err(|e| format!("cannot remove {}: {e}", moving(ws).display()))
+}
+
+/// A move cut short, finished from its note: what was to be done is done, except to a file that
+/// is now neither what it was nor what it was to become, which someone changed since and which
+/// is left as it is. Says which command it finished, if one was cut short.
+pub fn finish_moving(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
+  let Ok(text) = std::fs::read_to_string(moving(ws)) else { return Ok(None) };
+  let Some(planned) = Move::read(&text) else {
+    return Err(format!("{} is not a note nv wrote: look at it, and remove it if it is nothing", moving(ws).display()));
+  };
+  make_move(store, ws, &planned, true)?;
+  std::fs::remove_file(moving(ws)).map_err(|e| format!("cannot remove {}: {e}", moving(ws).display()))?;
+  Ok(Some(planned.command))
+}
+
+/// Whether the file at `path` is `entry` (`None`: no file), as written into this workspace.
+fn on_disk_is(store: &mut Store, ws: &Workspace, eols: &mut Eols, path: &[u8], entry: Option<(u32, Id)>) -> Result<bool> {
+  let Ok(disk) = content_at(&ws.root, path) else { return Ok(false) };
+  Ok(match (disk, entry) {
+    (None, None) => true,
+    (Some((mode, bytes)), Some((want, id))) if mode == want => {
+      object_id(Kind::Blob, &bytes) == id
+        || converted(store, eols, path, Entry { mode: want, id })?.is_some_and(|written| *written == bytes)
+    }
+    _ => false,
+  })
+}
+
+fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bool) -> Result<()> {
+  let mut index = ws.load_index();
+  let mut placed = Placed::default();
+  let mut eols = Eols::of_worktree(&ws.root);
+  // What goes, first: a file may be written where a directory of files that go stood.
+  let mut order: Vec<&Moved> = planned.files.iter().collect();
+  order.sort_by_key(|(_, _, becomes)| matches!(becomes, Becomes::File(_) | Becomes::Bytes(_)));
+  let mut kept = Vec::new();
+  for (path, was, becomes) in order {
+    let after = match becomes {
+      Becomes::File(entry) => Some((entry.mode, entry.id)),
+      Becomes::Gone => None,
+      Becomes::Untracked => {
+        if !planned.keep_index {
+          index.remove(path);
+        }
+        continue;
+      }
+      // Written over the file there, which keeps its mode.
+      Becomes::Bytes(id) => Some((was.map_or(0o100644, |(mode, _)| mode), *id)),
+    };
+    // Cut short and taken up again: a file already as it was to become is done, and one that is
+    // neither that nor what it was has been changed since, and stays.
+    let mut write = true;
+    if resuming {
+      if on_disk_is(store, ws, &mut eols, path, after)? {
+        write = false;
+      } else if !on_disk_is(store, ws, &mut eols, path, *was)? {
+        write = false;
+        kept.push(String::from_utf8_lossy(path).into_owned());
+      }
+    }
+    match becomes {
+      Becomes::Gone => {
+        if write {
+          unplace(&ws.root, path);
+        }
+        if !planned.keep_index {
+          index.remove(path);
+        }
+      }
+      Becomes::File(entry) if write => {
+        let written = place_with(store, &ws.root, path, *entry, &mut eols)?;
+        if !planned.keep_index {
+          placed.add(path.clone(), written);
+        }
+      }
+      // Taken as it is: the index learns its times on the next look.
+      Becomes::File(_) if planned.keep_index => {}
+      Becomes::File(entry) => index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
+      Becomes::Bytes(id) if write => {
+        let file = ws.root.join(to_path(path));
+        if let Some(parent) = file.parent() {
+          std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        // A link there makes way: the bytes go into a file of this name, never where it leads.
+        if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
+          let _ = std::fs::remove_file(&file);
+        }
+        std::fs::write(&file, blob(store, id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+      }
+      Becomes::Bytes(_) | Becomes::Untracked => {}
+    }
+    if write {
+      crate::limits::die_at("git-move-file");
+    }
+  }
+  if !kept.is_empty() {
+    eprintln!("nv: changed since the {} was cut short, and left as they are: {}", planned.command, kept.join(", "));
+  }
+  // The workspace's commit before its index, as files moved with it.
+  if let Some(head) = planned.head {
+    (ws.base, ws.head) = (Some(head), Some(head));
+    ws.save()?;
+    crate::limits::die_at("git-move-head");
+  }
+  placed.into_index(&mut index);
+  index.save()?;
+  for (name, bytes) in &planned.meta {
+    let at = ws.root.join(META).join(name);
+    match bytes {
+      Some(bytes) => crate::write_whole(&at, bytes)?,
+      None => {
+        let _ = std::fs::remove_file(&at);
+      }
+    }
+  }
+  for (name, before, after) in &planned.refs {
+    let moved = match before {
+      None => {
+        store.set_ref(name, *after)?;
+        true
+      }
+      Some(before) => store.compare_and_set_ref(name, *before, *after)? || store.read_ref(name) == Some(*after),
+    };
+    if !moved {
+      let branch = name.strip_prefix("heads/").unwrap_or(name);
+      let _ = std::fs::remove_file(moving(ws));
+      return Err(format!("branch '{branch}' moved while this command ran"));
+    }
+  }
+  Ok(())
+}
+
+/// What a hard reset does to the files, as a move: every tracked file that is not as committed
+/// is written again as it is, what was added (`going`, with what is on disk there) goes, and then
+/// the files go to `target`, if it is another commit; a file the index let go of (`let_go`) is
+/// left as it is, and only leaves the index where `target` has none.
+pub fn reset_plan(store: &mut Store, ws: &Workspace, target: Option<Id>, going: &[(Vec<u8>, Was)], let_go: &[Vec<u8>]) -> Result<Move> {
+  let mut files: std::collections::BTreeMap<Vec<u8>, (Was, Becomes)> = Default::default();
+  let (found, _) = status(ws, Look::Everywhere)?;
+  for (path, new, old) in found {
+    let Some(old) = old.filter(|_| !let_go.contains(&path)) else { continue };
+    files.insert(path, (new.map(|(mode, bytes)| (mode, object_id(Kind::Blob, &bytes))), Becomes::File(old)));
+  }
+  for (path, was) in going {
+    files.insert(path.clone(), (*was, Becomes::Gone));
+  }
+  if let Some(to) = target {
+    let index = ws.load_index();
+    let from = match ws.head {
+      Some(head) => root_of(store, &head)?,
+      None => None,
+    };
+    let to_root = root_of(store, &to)?;
+    for (path, entry) in crate::manifest::diff(store, from, to_root)? {
+      let was = match files.get(&path) {
+        Some((was, _)) => *was,
+        None => index.get(&path).map(|known| (known.entry.mode, known.entry.id)),
+      };
+      let becomes = match entry {
+        Some(entry) => Becomes::File(entry),
+        None if let_go.contains(&path) => Becomes::Untracked,
+        None => Becomes::Gone,
+      };
+      files.insert(path, (was, becomes));
+    }
+  }
+  let files = files.into_iter().map(|(path, (was, becomes))| (path, was, becomes)).collect();
+  Ok(Move { command: "reset --hard".to_string(), head: target, files, ..Move::default() })
+}
+
+/// What `switch_over` would do, refused, with nothing touched, where it cannot be done.
+pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<u8>], command: &str) -> Result<Move> {
   let (found, _) = status(ws, Look::Everywhere)?;
   let from = match ws.head {
     Some(head) => root_of(store, &head)?,
@@ -4039,22 +4376,15 @@ pub fn switch_over(store: &mut Store, ws: &mut Workspace, target: Id, staged: &[
       untracked.join("\n\t")
     ));
   }
-  let mut index = ws.load_index();
-  let mut placed = Placed::default();
-  let mut eols = Eols::of_worktree(&ws.root);
-  for (path, entry) in &changes {
-    match entry {
-      Some(entry) => placed.add(path.clone(), place_with(store, &ws.root, path, *entry, &mut eols)?),
-      None => {
-        unplace(&ws.root, path);
-        index.remove(path);
-      }
-    }
-  }
-  (ws.base, ws.head) = (Some(target), Some(target));
-  placed.into_index(&mut index);
-  ws.save()?;
-  index.save()
+  let index = ws.load_index();
+  let files = changes
+    .into_iter()
+    .map(|(path, entry)| {
+      let was = index.get(&path).map(|known| (known.entry.mode, known.entry.id));
+      (path, was, entry.map_or(Becomes::Gone, Becomes::File))
+    })
+    .collect();
+  Ok(Move { command: command.to_string(), head: Some(target), files, ..Move::default() })
 }
 
 /// What nv does not track and that stands where these changes would write: a directory holding
@@ -4100,14 +4430,49 @@ pub fn apply_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> R
   apply_into(store, ws, changes)?.save()
 }
 
+/// What `apply_changes` would do, as a move (to which the commit the workspace goes to is added).
+pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str) -> Result<Move> {
+  let changes = applied(store, ws, changes)?;
+  let index = ws.load_index();
+  let files = changes
+    .into_iter()
+    .map(|(path, entry)| {
+      let was = index.get(&path).map(|known| (known.entry.mode, known.entry.id));
+      (path, was, entry.map_or(Becomes::Gone, Becomes::File))
+    })
+    .collect();
+  Ok(Move { command: command.to_string(), files, ..Move::default() })
+}
+
 /// `apply_changes`, with the index left for the caller to save.
 fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
+  let changes = &applied(store, ws, changes)?;
+  let mut index = ws.load_index();
+  let mut placed = Placed::default();
+  let mut eols = Eols::of_worktree(&ws.root);
+  for (path, entry) in changes {
+    match entry {
+      Some(entry) => placed.add(path.clone(), place_with(store, &ws.root, path, *entry, &mut eols)?),
+      None => {
+        unplace(&ws.root, path);
+        index.remove(path);
+      }
+    }
+  }
+  placed.into_index(&mut index);
+  Ok(index)
+}
+
+/// The changes `apply_changes` writes, file by file and what goes first, refused, with nothing
+/// touched, where a file was changed here or something untracked is in the way.
+fn applied(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Vec<Change>> {
   // A change to a whole directory is, on disk, the files that differ.
   let root = match ws.head {
     Some(head) => root_of(store, &head)?,
     None => None,
   };
-  let changes = &removals_first(crate::manifest::expand(store, root, changes)?);
+  let changes = removals_first(crate::manifest::expand(store, root, changes)?);
+  let changes = &changes;
   let (found, _) = status(ws, Look::Everywhere)?;
   let in_the_way: Vec<String> = found
     .iter()
@@ -4125,20 +4490,7 @@ fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<I
     blocking.dedup();
     return Err(format!("The following untracked working tree files would be overwritten by merge:\n\t{}", blocking.join("\n\t")));
   }
-  let mut index = ws.load_index();
-  let mut placed = Placed::default();
-  let mut eols = Eols::of_worktree(&ws.root);
-  for (path, entry) in changes {
-    match entry {
-      Some(entry) => placed.add(path.clone(), place_with(store, &ws.root, path, *entry, &mut eols)?),
-      None => {
-        unplace(&ws.root, path);
-        index.remove(path);
-      }
-    }
-  }
-  placed.into_index(&mut index);
-  Ok(index)
+  Ok(changes.clone())
 }
 
 /// Take changes that did not come from the files: write them into the

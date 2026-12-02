@@ -2338,6 +2338,21 @@ file the rules do not leave out. Measured on a 4-core Linux VM, medians of
 load; both binaries were measured here.) The `nv git status` row of the
 Linux tuning table above is from before this change.
 
+Fixed since (mizchi/newvcs#12): `switch`, `reset --hard` and `merge` of
+`nv git` killed half-way left some files of the other commit, the branch
+where it was, and nothing to say so: a commit would have taken those files
+for edits. Each now works out the whole move first (every file and what it
+was and becomes, the commit the workspace goes to, Git's state in `.nv`,
+the branch), notes it in `.nv/git-moving`, and then makes it with the same
+code that finishes it. The next `nv git` command that writes finishes a
+move it finds noted, leaving a file changed in between as it is, on top of
+where the move went; one that only looks says it is looking at half a move;
+`nv snapshot` and `nv commit` refuse until it is finished. The note costs
+nothing that shows: a switch there and back of 52 files of 17,000 took
+106.6 ms before and 103.9 ms after, one of 30,000 new files 2.22 s before
+and 1.94 s after (the same 4-core VM, medians, the old binary and the new
+one on the same trees).
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2487,10 +2502,8 @@ stops.
 - Beside Git: a rename that changes only the case of a name (`git mv a.txt
   A.txt`) is not published; a file Git no longer tracks and that its rules
   leave out is not published, and its removal stays staged for the user.
-- In nv's own Git commands: `switch`, `reset --hard` and `merge`
-  killed half-way leave some files of the other commit (the branch has
-  not moved, and `reset --hard` puts them back); writing 30,000 files in
-  a switch takes three times as long as Git.
+- In nv's own Git commands: writing 30,000 files in a switch takes three
+  times as long as Git.
 - A merge commit made with `nv git merge` cannot be pushed to a server: a
   ref is one line of commits.
 - `nv checkout` writes into an empty directory or a new one, never over
