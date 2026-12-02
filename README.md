@@ -2667,8 +2667,11 @@ A commit never checked out before is slower the first time (1.8 to 2.3 s
 for the 30,000 files, where it was 3.9 to 4.3), since each file's ready
 copy is made in the store before it is copied. An export into
 a repository that has packs still asks Git about each object, and writes
-loose objects, one file each. The store's first tree at 100,000 files (6.1
-s against Git's 4.9) has not been taken again.
+loose objects, one file each. The store's first whole checkout of 100,000
+files takes 3.4 s there where `git worktree add` takes 1.1 to 1.2, and the
+next one 1.1: on a file system without clones each file of the first is
+written twice, into the tree the store keeps and from there into the
+workspace, and that tree is 400 MB of tmpfs for 61 MB of files.
 
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
