@@ -1837,8 +1837,34 @@ impl Untracked<'_> {
 /// another way; Git on such a file system takes it for that file, and so
 /// does this.
 /// Whether this workspace's file system takes names that differ in case for one name.
-fn names_fold(ws: &Workspace) -> bool {
+pub fn names_fold(ws: &Workspace) -> bool {
   ws.root.join(META.to_ascii_uppercase()).join("workspace").is_file()
+}
+
+/// The spelling `path` has on disk, where the file system takes other spellings for it: each
+/// name as its directory lists it. None where something on the way is not there.
+pub fn spelt_on_disk(root: &Path, path: &[u8]) -> Option<Vec<u8>> {
+  let mut spelt: Vec<u8> = Vec::new();
+  for name in path.split(|&b| b == b'/') {
+    let dir = root.join(to_path(&spelt));
+    let wanted = crate::manifest::fold_name(name);
+    let mut found = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+      let listed = entry.file_name().into_vec();
+      if listed == name {
+        found = Some(listed);
+        break;
+      }
+      if found.is_none() && crate::manifest::fold_name(&listed) == wanted {
+        found = Some(listed);
+      }
+    }
+    if !spelt.is_empty() {
+      spelt.push(b'/');
+    }
+    spelt.extend(found?);
+  }
+  Some(spelt)
 }
 
 struct Names<'a> {

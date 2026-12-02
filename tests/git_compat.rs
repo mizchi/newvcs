@@ -209,7 +209,11 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
       command.env(key, value);
     }
     let out = common::bounded(&mut command);
-    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    // Killed, as a shell that waited for it says so: a shell that runs the command in its own
+    // place (macOS's) leaves only the signal.
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
   };
   let ok = |script: &str| {
     let (code, out, err) = sh(script);

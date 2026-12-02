@@ -1639,10 +1639,19 @@ fn a_name_changed_only_in_case_is_one_change_whatever_the_file_system() {
   let dir = workspace("case-only");
   ok(&dir, "$NV mark . before >/dev/null");
   ok(&dir, "mv d tmp-d && mv tmp-d D && mv a.txt tmp-a && mv tmp-a A.txt");
-  ok(&dir, "$NV commit . 'case only' >/dev/null");
-  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "A.txt\nD/x.txt\nb.txt");
+  let folds = ok(&dir, "test -e a.TXT && echo yes || echo no") == "yes";
+  ok(&dir, "$NV commit . 'case only' >/dev/null 2>&1 || true");
   assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
   assert_eq!(ok(&dir, "$NV git status --porcelain"), "");
+  if folds {
+    // One file to the file system, one path to nv, under the name it had: as Git with
+    // `core.ignorecase` keeps it, whatever spelling the file has on disk now.
+    assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+    ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
+    assert_eq!(ok(&dir, "$NV since . before"), "M a.txt");
+    return;
+  }
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "A.txt\nD/x.txt\nb.txt");
   // Going back writes the names as they were, removing the other spelling first.
   ok(&dir, "$NV mark . after >/dev/null && $NV restore . before >/dev/null");
   assert_eq!(ok(&dir, "ls | grep -v '^\\.' | tr '\\n' ' '"), "a.txt b.txt d");

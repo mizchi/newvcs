@@ -681,6 +681,23 @@ impl Repo {
     let (found, _) = workspace::status_at(&self.ws, tracked, under)?;
     let index = self.ws.load_index();
     let mut states = std::collections::BTreeMap::new();
+    // On a file system that takes names differing in case for one, a file is found under the name
+    // the last commit has for it. Where the index no longer has that name (`git rm way`), the file
+    // there is what Git takes it for: a file under the name it has on disk (`WAY`).
+    let folds = workspace::names_fold(&self.ws);
+    let mut found = found;
+    let mut respelt = Vec::new();
+    for (path, new, _) in found.iter_mut() {
+      if folds
+        && new.is_some()
+        && staged.get(path.as_slice()) == Some(&None)
+        && let Some(spelt) = workspace::spelt_on_disk(&self.ws.root, path)
+        && spelt != *path
+      {
+        respelt.push((spelt.clone(), new.take(), index.get(&spelt).map(|known| known.entry)));
+      }
+    }
+    found.extend(respelt);
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
@@ -1315,6 +1332,9 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   } else {
     // Joined as text: Git keeps a `./` or `../` that was typed, and so must the message a pull writes.
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    // The directory as the shell names it, where that is this directory, as Git takes it: on
+    // macOS `/tmp` is `/private/tmp` to the system, and `/tmp` to whoever typed the path.
+    let here = std::env::var_os("PWD").map(PathBuf::from).filter(|pwd| pwd.is_absolute() && same_file(pwd, &here)).unwrap_or(here);
     let here = if at == Path::new(".") { here } else { here.join(at) };
     PathBuf::from(format!("{}/{source}", here.display()))
   };
@@ -1332,6 +1352,15 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
     let _ = if was_there { std::fs::remove_dir_all(root.join(".nv")) } else { std::fs::remove_dir_all(&root) };
   }
   done
+}
+
+/// Whether two paths are one directory or file to the file system.
+fn same_file(a: &Path, b: &Path) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  match (std::fs::metadata(a), std::fs::metadata(b)) {
+    (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+    _ => false,
+  }
 }
 
 fn cloned(root: &Path, origin: &Path) -> Res<i32> {
@@ -1747,7 +1776,10 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
     }
   }
-  if here(&to).is_some() {
+  // Where the file system takes names differing in case for one, a name moved to another case
+  // of itself is not in its own way, as Git (`core.ignorecase`) compares the two.
+  let case_only = workspace::names_fold(&repo.ws) && from.eq_ignore_ascii_case(&to) && from != to;
+  if here(&to).is_some() && !case_only {
     return fatal(128, format!("fatal: destination exists, source={from_arg}, destination={to_arg}"));
   }
   if full(&to).parent().is_some_and(|parent| !parent.is_dir()) {

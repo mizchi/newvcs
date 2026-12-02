@@ -13,3 +13,6 @@ echo "--- a file renamed only in case with git mv"
 git mv a.txt A.txt; echo "mv: $?"; git status --porcelain
 git commit -qm "a to A"; echo "commit: $?"; git ls-tree -r --name-only HEAD; ls
 git log --oneline
+echo "--- a directory renamed only in case with git mv"
+mkdir e && echo y > e/y.txt && git add e && git commit -qm e
+git mv e E; echo "mv: $?"; git status --porcelain; ls

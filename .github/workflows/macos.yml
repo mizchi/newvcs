@@ -20,7 +20,16 @@ jobs:
       - name: Build
         run: cargo build --release
       - name: Git compatibility cases
-        run: tools/git-compat.sh target/release/nv
+        run: |
+          mkdir -p "$RUNNER_TEMP/compat"
+          TMPDIR="$RUNNER_TEMP/compat" KEEP=1 tools/git-compat.sh target/release/nv
+      - name: What each side printed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-compat
+          path: ${{ runner.temp }}/compat
+          retention-days: 7
       - name: Tests
         if: always()
         run: cargo test --release --no-fail-fast
