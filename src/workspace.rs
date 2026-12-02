@@ -218,6 +218,100 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
   if status.success() { Ok(()) } else { Err(std::io::Error::other("cp failed")) }
 }
 
+/// The store's files that are only ever appended to, and the indexes of them, which are replaced
+/// whole and never written in place: what two stores can have as one file under two names. The
+/// segment is last, so that where they are copied none of the others names what it lacks.
+#[cfg(target_os = "linux")]
+const STORE_LOGS: [&str; 6] = ["objects.idx", "git.idx", "roots.idx", "git.map", "roots.map", "objects.seg"];
+/// The store's ready copies of files and trees: made again when they are next needed.
+#[cfg(target_os = "linux")]
+const STORE_READY: [&str; 2] = ["files", "trees"];
+
+/// One of the store's logs for a fork: a clone where the file system makes them (`true`); else
+/// the same file under a second name, which costs nothing and which an append-only file allows
+/// (each store takes in what the other appended, as two workspaces on one store do); else a copy.
+#[cfg(target_os = "linux")]
+fn share_log(from: &Path, to: &Path) -> std::io::Result<bool> {
+  use std::os::fd::AsRawFd;
+  let cloned = {
+    let source = std::fs::File::open(from)?;
+    let copy = std::fs::File::options().write(true).create_new(true).open(to)?;
+    // SAFETY: both are open files, and the call reads nothing of this process's memory.
+    let cloned = unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE as _, source.as_raw_fd()) } == 0;
+    if cloned {
+      copy.set_permissions(source.metadata()?.permissions())?;
+    }
+    cloned
+  };
+  if cloned {
+    return Ok(true);
+  }
+  std::fs::remove_file(to)?;
+  std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))?;
+  Ok(false)
+}
+
+/// `clone_tree` of a workspace that has its store inside it (`.nv/store`), on a file system that
+/// may have no clones (mizchi/newvcs#35): everything but the store as before, and of the store
+/// its refs copied, its logs shared, and its ready copies only where a copy of them is a clone.
+#[cfg(target_os = "linux")]
+fn clone_around_store(from: &Path, to: &Path) -> std::io::Result<()> {
+  // A directory made here, with the mode of the one it is a copy of; its times are given it
+  // once it is filled.
+  let made = |from: &Path, to: &Path| -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
+  };
+  let timed = |from: &Path, to: &Path| -> std::io::Result<()> {
+    let meta = std::fs::metadata(from)?;
+    std::fs::File::open(to)?.set_times(std::fs::FileTimes::new().set_accessed(meta.accessed()?).set_modified(meta.modified()?))
+  };
+  // What is in a directory and passes, copied as `clone_tree` copies: links as links, modes and
+  // times kept, blocks shared where they can be.
+  let copied = |from: &Path, to: &Path, pass: &dyn Fn(&[u8]) -> bool| -> std::io::Result<()> {
+    let mut names: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(from)? {
+      let entry = entry?;
+      if pass(entry.file_name().as_bytes()) {
+        names.push(entry.path());
+      }
+    }
+    for some in names.chunks(256) {
+      let mut cp = std::process::Command::new("cp");
+      cp.args(["-R", "-P", "--preserve=mode,timestamps", "--reflink=auto", "--"]).args(some).arg(to);
+      if !cp.status()?.success() {
+        return Err(std::io::Error::other("cp failed"));
+      }
+    }
+    Ok(())
+  };
+  let is = |names: &'static [&'static str]| move |name: &[u8]| names.iter().any(|known| name == known.as_bytes());
+  let (log, ready) = (is(&STORE_LOGS), is(&STORE_READY));
+  let (meta, store) = (Path::new(META), Path::new(META).join("store"));
+  made(from, to)?;
+  copied(from, to, &|name| name != META.as_bytes())?;
+  made(&from.join(meta), &to.join(meta))?;
+  copied(&from.join(meta), &to.join(meta), &|name| name != b"store")?;
+  made(&from.join(&store), &to.join(&store))?;
+  // The refs, and whatever else a store comes to hold, before the logs they name things in.
+  copied(&from.join(&store), &to.join(&store), &|name| !log(name) && !ready(name))?;
+  let mut clones = false;
+  for name in STORE_LOGS {
+    let (theirs, ours) = (from.join(&store).join(name), to.join(&store).join(name));
+    match std::fs::symlink_metadata(&theirs) {
+      Ok(found) if found.is_file() => clones = share_log(&theirs, &ours)?,
+      Ok(_) => copied(&from.join(&store), &to.join(&store), &|other| other == name.as_bytes())?,
+      Err(_) => {}
+    }
+  }
+  if clones {
+    copied(&from.join(&store), &to.join(&store), &ready)?;
+  }
+  timed(&from.join(&store), &to.join(&store))?;
+  timed(&from.join(meta), &to.join(meta))?;
+  timed(from, to)
+}
+
 /// The top of the workspace a directory is in: itself, as it was given, if
 /// it is one; else the nearest directory above that is.
 pub fn top_of(dir: &Path) -> Option<PathBuf> {
@@ -4805,7 +4899,7 @@ fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
 /// A second workspace with everything the first has on disk, tracked or not,
 /// sharing its blocks until either side writes.
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
-  Workspace::open(from)?;
+  let opened = Workspace::open(from)?;
   if to.exists() {
     return Err(format!("{} already exists", to.display()));
   }
@@ -4822,7 +4916,21 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
     let _lock = lock(from)?;
     let (found, _) = status(&Workspace::open(from)?, Look::Everywhere)?;
     crate::limits::pause_at("fork-looked");
-    if let Err(e) = clone_tree(from, to) {
+    // A store inside the workspace is not copied with it byte for byte where it need not be.
+    #[cfg(target_os = "linux")]
+    let cloned = {
+      let inside = from.join(META).join("store");
+      let store_inside = std::fs::symlink_metadata(&inside).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(from.join(META)).is_ok_and(|m| m.is_dir())
+        && std::fs::canonicalize(&inside).is_ok_and(|inside| inside == opened.store);
+      if store_inside { clone_around_store(from, to) } else { clone_tree(from, to) }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cloned = {
+      let _ = &opened;
+      clone_tree(from, to)
+    };
+    if let Err(e) = cloned {
       // Half a copy with nv's directory in it would pass for a workspace: taken away, its modes
       // first, which were copied with it and may not let it be.
       let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(to).status();

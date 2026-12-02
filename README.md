@@ -2597,6 +2597,36 @@ two rounds); the look added is what `snapshot --tracked` costs there, 9 ms.
 (On ext4, which has no clones, the same forks took anything from 0.2 to 2.9
 s whichever binary ran.)
 
+Fixed since (mizchi/newvcs#35): on a file system without clones, a fork of
+a workspace that has its store inside it (`nv git init`, `nv git clone`,
+`nv adopt`) copied the store byte for byte. On Linux the store's logs
+(`objects.seg`, `git.map`, `roots.map`) and their indexes are now cloned
+where the file system clones, and are otherwise the same files under a
+second name: a hard link, which an append-only file allows. Each store
+then takes in what the other appended, as two workspaces on one store do,
+under the one lock the file itself is. The refs are copied, so a branch
+stays each workspace's own; the indexes are replaced whole when they are
+rewritten, so each store comes to have its own. Either workspace can be
+removed and the other stands. The store's ready copies of files and trees
+are carried only where carrying them is a clone, and are made again when
+next needed. Where a link cannot be made (another file system, a store
+that is someone else's), the logs are copied as before. On a 4-core Linux
+VM, ext4, a workspace of oxc (17,540 files, 149 MB) with 300 commits in a
+store of 162 MB inside it, of which 136 MB are ready copies (five forks
+each, into new directories):
+
+| | Before | After |
+| --- | --- | --- |
+| `nv fork` | 745 to 1,137 ms | 444 to 693 ms |
+| Disk a fork takes | 313 MB | 151 MB, the files |
+
+What is left is the files themselves, which ext4 can only copy. (Forking
+into a directory just removed takes 3 to 6 s there with either binary:
+the disk, not nv.) What it costs: the fork and the workspace it came from
+have those logs in common for good, so something that writes into one in
+place, or `chmod -R` on one workspace, reaches the other, as it does for
+two workspaces on one store.
+
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
 from `mark` and `restore` as the rule says it is written: a file of LF lines
@@ -3042,8 +3072,13 @@ stops.
   Copy-on-write clones are APFS's, and Btrfs's and XFS's through
   `cp --reflink=auto`: on another file system (ext4) a checkout or fork
   copies, keeping the times files were written, so that the index that
-  comes with them still vouches for them. A store inside the workspace (as
-  `nv git clone` makes one) is copied with a fork: 390 MB for oxc, 10 s on ext4.
+  comes with them still vouches for them: 444 to 693 ms and 151 MB for a
+  fork of oxc on ext4. A store inside the workspace (as `nv git clone`
+  makes one) is no longer copied with a fork on Linux (#35): its logs are
+  one file under two names. On such a file system the store's ready
+  copies are a second copy of every file checked out (136 MB for oxc),
+  which a fork leaves behind and a checkout still writes. On macOS a fork
+  that cannot clone (a volume that is not APFS) copies everything.
 - A tree whose entries are not in Git's order, or whose directory modes are
   written with a leading zero, would not round-trip. File modes Git no
   longer writes do. None of the former turned up in 271,812 commits.

@@ -425,6 +425,48 @@ fn forks_that_commit_at_once_share_a_store_without_harming_it() {
   }
 }
 
+/// mizchi/newvcs#35: where the file system has no clones, a fork copied the store that is inside
+/// the workspace, byte for byte (390 MB for oxc). What is only ever appended to is now one file
+/// under two names; the refs, which are each workspace's own, are not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_has_the_stores_bytes_once_and_refs_of_its_own() {
+  use std::os::unix::fs::MetadataExt;
+  let dir = fresh("fork-store");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && for i in $(seq 1 40); do echo \"line $i\" > f$i.txt; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  // On a file system that clones, the copy is a clone and nothing is to be shared.
+  let clones = sh_with(&dir, "echo x > probe && cp --reflink=always probe probe2 2>/dev/null", "").status.success();
+  ok(&dir, "$NV fork main copy >/dev/null");
+  let same = |name: &str| {
+    let at = |ws: &str| std::fs::metadata(dir.join(ws).join(".nv/store").join(name)).unwrap();
+    (at("main").ino(), at("main").dev()) == (at("copy").ino(), at("copy").dev())
+  };
+  if !clones {
+    for name in ["objects.seg", "git.map", "roots.map"] {
+      assert!(same(name), "{name} is copied, where it could be one file under two names");
+    }
+  }
+  assert!(!same("refs/heads/main"), "a branch is each workspace's own");
+  // Each goes on along its own line, under the same branch name, and sees its own commits.
+  ok(&dir, "echo main > main/f1.txt && $NV git -C main commit -q -am 'in main'");
+  ok(&dir, "echo copy > copy/f2.txt && $NV git -C copy commit -q -am 'in copy'");
+  ok(&dir, "echo more > copy/f3.txt && $NV git -C copy commit -q -am 'more in copy'");
+  assert_eq!(ok(&dir, "$NV git -C main log --format=%s"), "in main\nbase");
+  assert_eq!(ok(&dir, "$NV git -C copy log --format=%s"), "more in copy\nin copy\nbase");
+  for ws in ["main", "copy"] {
+    ok(&dir, &format!("$NV git -C {ws} fsck && $NV verify {ws}/.nv/store"));
+    assert_eq!(ok(&dir, &format!("$NV status {ws} 2>/dev/null")), "");
+  }
+  // A fork of the fork, and the first of them gone: what is left stands by itself.
+  ok(&dir, "$NV fork copy third >/dev/null && rm -rf main copy");
+  assert_eq!(ok(&dir, "$NV git -C third log --format=%s"), "more in copy\nin copy\nbase");
+  ok(&dir, "echo third > third/f4.txt && $NV git -C third commit -q -am 'in third' && $NV git -C third fsck && $NV verify third/.nv/store");
+  assert_eq!(ok(&dir, "$NV git -C third show HEAD~3:f1.txt"), "line 1");
+}
+
 #[test]
 fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
   // mizchi/newvcs#24: between the look that brings the index up to date and the copy, a file is

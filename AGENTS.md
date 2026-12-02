@@ -81,7 +81,10 @@ tracked asks about what is tracked.
 - **A tree is one object per directory**, and a directory's id says
   everything below it. That is what makes a view of part of the tree sound.
 - **The store is append-only.** Opening it writes nothing. Only a command
-  that appends may cut a torn end.
+  that appends may cut a torn end. A fork may have the store's logs as the
+  same files under a second name, so nothing writes one of them anywhere
+  but at its end, and what would rewrite one writes a new file in its
+  place.
 - **A snapshot is private and a commit is published.** Recording often must
   not make history noisy. A snapshot never reaches Git, a server or
   `nv git log`; to those it is an uncommitted change.
