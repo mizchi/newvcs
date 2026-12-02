@@ -2395,6 +2395,22 @@ kept by its id (mizchi/newvcs#18) and a sync over a file renamed and not
 committed (mizchi/newvcs#19), both listed as not fixed since the ninth
 round, were found refused with nothing written: a test keeps both.
 
+Fixed since (mizchi/newvcs#23): a write through a second hard link to a
+tracked file is reported, by a watcher or a hook, under the name it was
+written through, and the file's own name was not looked at: a command with
+`--recorded` took the file as unchanged, and a restore could write over the
+edit. A look at a file now notes whether it has another name; the files
+that do are kept in `.nv/linked`, and a command that trusts reported writes
+looks at each of them besides what was reported. A file found with another
+name that the list did not have makes that command look at everything once,
+since which of the workspace's files that name is cannot be asked of the
+index. On a 4-core Linux VM, in a workspace of 100,000 files with none
+linked, `snapshot --recorded` of one reported file took 2.8 to 2.9 ms
+(medians of 60) before and after, and `status` 130 to 139 ms before and 134
+to 147 after (medians of 20 to 30, four rounds each, with the order of the
+two binaries swapped; the fastest runs 108 to 119 and 111 to 117 ms): the
+same within what the machine varies by.
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2590,8 +2606,12 @@ stops.
   commits reset away had, as `git checkout <state> -- .` does there; if
   someone has removed one since, Git's next merge keeps it.
 - A watcher sees a change to `.gitignore`, and then every file is looked
-  at; a change to `.nv/exclude` it does not see. A write through a second
-  hard link to a tracked file was missed once in three tries.
+  at; a change to `.nv/exclude` it does not see. A hard link to a tracked
+  file made from outside the workspace while a watcher runs, and written
+  through, is not seen until a command looks at everything: the operating
+  system tells a watcher of directories nothing of either (Linux; macOS
+  not tried). One made before the watcher started, or inside the
+  workspace, is.
 - `nv fork` fails when the tree holds a file or directory that may not be
   read.
 - A file rewritten with its size and time put back *while* a fork or a

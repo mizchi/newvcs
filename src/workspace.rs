@@ -422,6 +422,12 @@ impl Workspace {
     file.write_all(&all).map_err(|e| e.to_string())
   }
 
+  /// The files last found to have more than one name.
+  fn linked(&self) -> std::collections::BTreeSet<Vec<u8>> {
+    let bytes = std::fs::read(self.root.join(META).join("linked")).unwrap_or_default();
+    bytes.split(|&b| b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect()
+  }
+
   fn recorded(&self) -> Vec<Vec<u8>> {
     let bytes = std::fs::read(self.root.join(META).join("journal")).unwrap_or_default();
     let mut paths: Vec<Vec<u8>> = bytes.split(|&b| b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect();
@@ -1239,6 +1245,12 @@ pub struct Looked {
   pub reads: usize,
   /// Files that had to be read and may not be: left out of what is recorded.
   pub unreadable: Vec<Vec<u8>>,
+  /// Files looked at that have more than one name (hard links): a write through another of their
+  /// names is reported, if at all, under that name.
+  pub linked: Vec<Vec<u8>>,
+  /// Of those, one that the workspace did not know had another name: its other names are not
+  /// known, and only a look at everything finds what was written through them.
+  pub newly_linked: bool,
 }
 
 /// Why what is at a path is not known.
@@ -1394,6 +1406,9 @@ fn compare_at(
       return Ok(());
     }
   };
+  if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+    found.looked.linked.push(path.to_vec());
+  }
   if let Some(k) = known.filter(|k| unchanged(k, &meta, ctimes)) {
     // When it last changed, by the file system's account, is noted now if only a bound was known.
     if k.ctime != ctime_of(&meta) {
@@ -1600,6 +1615,9 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
       }
       let mut reported = reported;
       reported.extend(also);
+      // A file with another name may have been written through it: that write was reported, if
+      // at all, under the other name. Each such file is looked at.
+      reported.extend(ws.linked());
       reported.sort();
       reported.dedup();
       {
@@ -1620,7 +1638,13 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
         let mut seen = std::collections::HashSet::new();
         todo.retain(|(path, _)| seen.insert(Names::fold(path)));
       }
-      finish(ws, index, todo)
+      let (found, looked) = finish(ws, index, todo)?;
+      // A file found with another name the workspace did not know of: which of its files that
+      // name is, only a look at everything says.
+      if looked.newly_linked {
+        return status(ws, Look::Everywhere);
+      }
+      Ok((found, looked))
     }
   }
 }
@@ -1954,6 +1978,7 @@ fn finish(ws: &Workspace, mut index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)
     looked.stats += l.stats;
     looked.reads += l.reads;
     looked.unreadable.extend(l.unreadable);
+    looked.linked.extend(l.linked);
     out.extend(o);
     refreshed.extend(r);
   }
@@ -1972,6 +1997,24 @@ fn finish(ws: &Workspace, mut index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)
   }
   if !same_place {
     crate::write_whole(&noted, here)?;
+  }
+  // The files known to have another name: those found so now, and those found before that still
+  // have one. A command that trusts reported writes looks at each of them (mizchi/newvcs#23).
+  let listed = ws.linked();
+  let mut now: std::collections::BTreeSet<Vec<u8>> = looked.linked.iter().cloned().collect();
+  looked.newly_linked = now.iter().any(|path| !listed.contains(path));
+  now.extend(
+    listed
+      .iter()
+      .filter(|path| {
+        std::fs::symlink_metadata(ws.root.join(to_path(path)))
+          .is_ok_and(|meta| meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) > 1)
+      })
+      .cloned(),
+  );
+  if now != listed {
+    let all: Vec<u8> = now.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
+    crate::write_whole(&ws.root.join(META).join("linked"), all)?;
   }
   Ok((out, looked))
 }

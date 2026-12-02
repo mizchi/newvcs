@@ -309,6 +309,30 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
 }
 
 #[test]
+fn a_write_through_another_name_of_a_file_is_not_missed() {
+  // mizchi/newvcs#23: a write through a second hard link is reported, if at all, under that name.
+  let dir = workspace("hard-links");
+  let outside = dir.with_extension("outside");
+  let _ = std::fs::remove_dir_all(&outside);
+  std::fs::create_dir_all(&outside).unwrap();
+  let out = outside.display();
+  // A name outside the workspace from before the watcher starts: its first look finds the file has two.
+  ok(&dir, &format!("$NV mark . start && ln b.txt {out}/b && $NV watch . --start"));
+  // A name inside, made and written through while watched: reported as the new file only.
+  ok(&dir, "ln a.txt d/a-too.txt && sleep 0.2 && echo through >> d/a-too.txt");
+  assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nA d/a-too.txt");
+  ok(&dir, &format!("echo outside >> {out}/b"));
+  assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nM b.txt\nA d/a-too.txt");
+  ok(&dir, "$NV snapshot . --recorded && $NV watch . --stop");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // With no watcher, a hook that reports the new name only: the other is found all the same.
+  ok(&dir, "ln d/x.txt x-too.txt && echo hooked >> x-too.txt && $NV record . x-too.txt");
+  assert_eq!(ok(&dir, "$NV snapshot . --recorded >/dev/null && $NV status . 2>/dev/null"), "");
+  assert!(ok(&dir, "$NV since . start --recorded").contains("M d/x.txt"));
+  std::fs::remove_dir_all(&outside).unwrap();
+}
+
+#[test]
 fn a_command_killed_at_any_moment_leaves_a_workspace_that_works() {
   let dir = workspace("killed");
   ok(&dir, "echo good > a.txt && $NV mark . green");
