@@ -955,6 +955,15 @@ pub fn adopt(root: &Path) -> Result<String> {
   if meta(root, "workspace").exists() && read_point(root).is_some() {
     return Err("this directory is an nv workspace already: `nv check .` says how it stands with Git".into());
   }
+  // A commit's id here says everything behind it. A clone that holds only the last commits
+  // cannot be given the ids the whole history gives, and what it was given would not be what
+  // anybody else has: refused, before a file is written.
+  if std::fs::read(root.join(".git").join("shallow")).is_ok_and(|cut| !cut.is_empty()) {
+    return Err(
+      "this is a shallow clone, and nv takes in the whole history behind the commit Git is on: `git fetch --unshallow`, then `nv adopt` again"
+        .into(),
+    );
+  }
   // First of all, Git is told not to see nv's directory: whatever happens next, `git add -A` must not take it.
   let exclude = root.join(".git").join("info").join("exclude");
   let listed = std::fs::read_to_string(&exclude).unwrap_or_default();

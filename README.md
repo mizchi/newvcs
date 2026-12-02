@@ -2821,6 +2821,32 @@ stops.
   own, a process of its own for the commit; six Git commands are run where
   `git commit` is one. `git status` with fsmonitor and the untracked cache
   is quicker than `nv status`, which has no equivalent of either.
+
+  Where the time of one `nv commit --recorded` goes (#33; oxc of 17,540
+  files, the same VM and Git, on tmpfs, signing off; one run timed inside
+  the command, 68 ms of the 72 to 107 the command takes, where `git commit
+  -qam` takes 30 to 41):
+
+  | Step | ms |
+  | --- | --- |
+  | `git diff --cached`: what the user has staged | 5.1 |
+  | The snapshot of what was reported | 3.5 |
+  | Looking for files that are gone | 2.3 |
+  | Copying Git's index to nv's own | 0.9 |
+  | `git ls-files` | 4.4 |
+  | `git add` of the changed paths, in nv's index | 18.1 |
+  | The process that outlives the command, and its `git commit` | 28.2 |
+  | Taking the commit in (`git log --raw`, `cat-file --batch`) | 4.8 |
+
+  `--tracked` differs by its snapshot alone, 13.6 ms. Git's own commit is
+  the 28; the 40 beside it are the invariants (the commit is Git's, made in
+  an index that is not the user's, by a process a kill of the command does
+  not reach). `git commit --include <paths>` in place of the `git add`
+  would save about 13 ms, only where no path is new (Git includes what it
+  tracks, and a new file has to be added first), and a `pre-commit` hook
+  is then handed the lock of the index and not the index. Two ways of
+  making one commit for a sixth of its time: not done.
+
 - After a push that was not heard back from, `restore pushed`, `restore before-sync` and
   `nv git commit --amend` are refused until the workspace knows where it stands: a push that
   is answered, or a sync that finds the push's commits on the ref. A push that never reached
@@ -2994,7 +3020,10 @@ stops.
   `status`, `snapshot` and `commit`, and not recorded.
 - `nv adopt` imports the whole history behind the commit Git is on: 20 s
   and a store about the size of `.git` on a repository of 20,000 commits.
-  There is no shallow adoption.
+  There is no shallow adoption (#33): a commit's id says everything behind
+  it, so the last commit of a shallow clone would get an id nobody with
+  the whole history has. `nv adopt` refuses a shallow clone before it
+  writes anything and names `git fetch --unshallow`.
 - Segments are written in arrival order. Reading one old version may touch a
   chain scattered over the file; a compaction that puts a path's chain
   together is not written.

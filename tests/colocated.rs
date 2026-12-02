@@ -51,6 +51,33 @@ fn heads(dir: &Path) -> (String, String) {
   (ok(dir, "git rev-parse HEAD"), ok(dir, "$NV git rev-parse HEAD"))
 }
 
+/// mizchi/newvcs#33: a commit's id says everything behind it, so a clone that holds only the
+/// last commits cannot be given the ids the whole history gives. It is refused before anything
+/// is written, and says what makes it whole.
+#[test]
+fn a_shallow_clone_is_refused_whole_and_adopted_once_it_is_deepened() {
+  let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-shallow");
+  let _ = std::fs::remove_dir_all(&base);
+  std::fs::create_dir_all(base.join("full")).unwrap();
+  ok(
+    &base.join("full"),
+    "git init -q -b main . && for n in 1 2 3; do echo $n > a.txt && git add -A && git commit -q -m $n; done",
+  );
+  ok(&base, "git clone -q --depth 1 file://$PWD/full shallow");
+  let dir = base.join("shallow");
+  let before = ok(&dir, "find . -path ./.git/objects -prune -o -type f -print | sort | xargs cksum");
+  let refused = sh(&dir, "$NV adopt .");
+  assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+  let said = text(&refused);
+  assert!(said.contains("shallow") && said.contains("git fetch --unshallow"), "{said}");
+  assert!(!dir.join(".nv").exists(), "nothing of nv's is left in a directory it did not adopt");
+  assert_eq!(ok(&dir, "find . -path ./.git/objects -prune -o -type f -print | sort | xargs cksum"), before);
+  // Made whole, it is adopted as any other.
+  ok(&dir, "git fetch -q --unshallow && $NV adopt .");
+  assert_eq!(ok(&dir, "$NV check ."), "in step");
+  assert_eq!(heads(&dir).0, heads(&dir).1);
+}
+
 #[test]
 fn adopting_leaves_git_as_it_was_and_can_be_undone() {
   let dir = adopted("adopt");
