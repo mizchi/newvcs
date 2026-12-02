@@ -239,7 +239,10 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let _ = std::fs::remove_dir_all(&root);
   std::fs::create_dir_all(root.join("repo")).unwrap();
   sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
-  let url = format!("{server}/t/large-{}", std::process::id());
+  // Not by the process's number alone: a server that keeps its repositories between runs has
+  // one of that name sooner or later, and the push meets a run of weeks ago.
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/large-{}-{unique}", std::process::id());
   let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
   writer.commit_empty_is_none();
   // Fifty small files and one of three megabytes that does not compress.

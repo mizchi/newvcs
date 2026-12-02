@@ -129,6 +129,15 @@ const writer = await grant(a, "writer", "write");
   assert.equal(both.may, "read");
   const now = await bare(`${server}/${c}/adopt/trees?from=/${a}`, { method: "POST", body: frame(tree), key: onlyC.key });
   assert.notEqual(now.status, 403, await now.clone().text());
+  // A source spelled any other way than `/<owner>/<repo>` is not taken for no source at all
+  // (review of the keys: `rv/theirs`, `//rv/theirs` and `/rv/theirs/` went past the check as
+  // if nothing had been named, and were answered 200).
+  const other = await grant(c, "other", "write");
+  for (const from of [a, `//${a}`, `/${a}/`, `/t/../${a}`, "", "/"]) {
+    const odd = await bare(`${server}/${c}/adopt/trees?from=${encodeURIComponent(from)}`, { method: "POST", body: frame(tree), key: other.key });
+    assert.equal(odd.status, 400, `from=${from}: ${await odd.clone().text()}`);
+    assert.match(await said(odd), /from/);
+  }
 }
 
 // ------------------------------------------------------------- taken back, and made anew

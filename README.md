@@ -937,6 +937,14 @@ that check existed the test named contents it never sent, and the same
 table read 723 to 774 pushes a second: those were pushes no workspace
 could have checked out.
 
+A refused push is its writer's to merge and send again. The server keeps
+it aside for whoever wants to see what was refused (`divergent/<ref>`),
+and a ref keeps the newest 64 of them: the older ones leave, with those
+of their commits that no push still kept holds and no ref took. Before
+(#30) each stayed for ever, a row and its commits, which on the last line
+of the table is 150 rows for 1,600 pushes. The contents that came with a
+refused push stay: see "Not done".
+
 How the cost of one push grows (`server/test/bench.ts`, medians):
 
 | | 1 | 10 | 100 | 1,000 | 10,000 |
@@ -1195,6 +1203,11 @@ reads anything else of the request.
   on a server, and how `adopt/trees?from=` is allowed: taking contents
   over from another repository by naming their ids needs a key that may
   write to the one and read the other. It asked no permission before.
+  A `from` that is not `/<owner>/<repo>` is refused (400): spelled any
+  other way it was taken for no source at all and went past the check,
+  which a reviewer given two keys and the server's address found. It
+  took nothing over, so nothing was read; it is refused so that it
+  never can be.
 - **Reading** is everything that changes nothing (`since`, `refs`, `log`,
   `locate`, `fetch`, a GET of an object); **writing** is `push`, `adopt`
   and the upload of a large file. A key that may only read gets 403 on a
@@ -1245,6 +1258,17 @@ proxy that re-signs with a CA of its own: each answered 404, and `nv
 clone` said the ref is not there. The price: 127.9 s to 141.6 s to
 build from clean (the same VM), 4.87 MB to 6.19 MB stripped, and a
 dependency tree of 464 lines where it was 393.
+
+A reviewer who did not write it was given the server's address, a key
+that reads one repository and one that writes to it, and told to read or
+write another repository, to write with the reading key, to reach
+`keys/` without the server's own key, and to make the server store
+anything with no key or a made-up one. About 85 requests: odd spellings
+of the path, every method, headers that proxies honour, two
+`Authorization` headers, uploads of 2 MB with no key. None got through,
+and a repository that exists answered as one that does not. The one
+thing found is the `from` above. (A `HEAD` that took six seconds was
+`curl -X HEAD` waiting for a body: `curl -I` is answered in 60 ms.)
 
 Not done: a key that expires; a key for one ref, or for reading some
 paths and not others; a limit on how much or how often a key may write;
@@ -2871,7 +2895,9 @@ stops.
   id it printed, not with `~1`.
 - The server keeps contents uncompressed: a pack is the contents of a push
   end to end, the delta chains of the local store do not exist there, and
-  nothing is ever collected. Its check of a large upload has only been
+  no content is ever collected: what came with a push that was refused,
+  or with one that failed a check after its contents were written, stays
+  in the bucket. Its check of a large upload has only been
   timed locally, and a worker's limits on time and memory have not been
   met by a real file of a gigabyte. Nothing yet fetches a large file only
   when it is opened.

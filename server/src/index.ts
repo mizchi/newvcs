@@ -379,7 +379,13 @@ export default {
         }
         if (what === "adopt") {
           // What is taken over from another repository is read from it: by a key that may.
-          const source = url.searchParams.get("from")?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
+          // Named as a repository is named, or not named: a source spelled some other way is not
+          // taken for none (review of the keys: it went past this check, and was answered).
+          const named = url.searchParams.get("from");
+          const source = named?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
+          if (named !== null && (!source || source.split("/").some((part) => part === "." || part === ".."))) {
+            return json({ error: "`from` names the repository contents are taken over from: /<owner>/<repo>" }, 400);
+          }
           if (source && !(await reading(repos.get(repos.idFromName(source))))) return json({ error: `this key may not read ${source}: nothing is taken over from it` }, 403);
           // Directories, as tree objects. The repository is handed them, and with them every
           // file below that it has already or that the repository `from` has: those change
@@ -461,7 +467,7 @@ export default {
           const had = await has(files);
           let missing = files.filter((id) => !had.has(hex(id)));
           let adopted = 0;
-          const from = url.searchParams.get("from")?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
+          const from = source;
           if (from && missing.length > 0) {
             const source = repos.get(repos.idFromName(from));
             // A file's content, not a directory: what the source repository was handed as one stays one.

@@ -73,7 +73,9 @@ const linking = commit([{ path: text("vendor/lib"), entry: { mode: 0o40000, id: 
 {
   // Named from nowhere, or from a repository that has none of it, every file is still to be sent,
   // and none can be read meanwhile.
-  for (const from of ["", `?from=/t/links-nobody-${stamp}`, "?from=not-a-name"]) {
+  // (What is not the name of a repository is refused, not taken for nowhere: test/keys.ts.)
+  assert.equal((await post(`${stranger}/adopt/trees?from=not-a-name`, frame([top, deep]))).status, 400);
+  for (const from of ["", `?from=/t/links-nobody-${stamp}`]) {
     const answer = (await (await post(`${stranger}/adopt/trees${from}`, frame([top, deep]))).json()) as { adopted: number; missing: string[] };
     assert.equal(answer.adopted, 0);
     assert.equal(answer.missing.length, 4);

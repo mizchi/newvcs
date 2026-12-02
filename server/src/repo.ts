@@ -61,6 +61,11 @@ const REGULAR = [0o100644, 0o100755, 0o100664];
 const attributeDirs = (path: string) => ["", ...[...path.matchAll(/\//g)].map((m) => path.slice(0, m.index))];
 const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattributes");
 
+/// How many pushes a ref keeps of those it refused: the newest. A refused push is its writer's
+/// to merge and send again; what is kept here is for whoever wants to see what was refused, and
+/// a ref with writers at work all day refuses all day.
+const ASIDE = 64;
+
 export class Repo extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -99,6 +104,8 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
     `);
   }
@@ -247,15 +254,36 @@ export class Repo extends DurableObject<Env> {
       const behind = at.seq - base;
       const clash = this.clashes(ref, paths, base);
       if (clash.length > 0) {
-        for (const bytes of chain) sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", idOf(bytes), bytes);
-        // Kept aside once, however often it is sent.
-        sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
+        // Kept aside once, however often it is sent, and the newest of those kept.
+        this.dropAside(ref, sent);
+        for (const bytes of chain) {
+          sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", idOf(bytes), bytes);
+          sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
+        }
         sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify(clash));
+        // And the oldest make way: a ref whose writers are refused all day does not grow by it.
+        const old = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM divergent WHERE ref = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?", ref, ASIDE).toArray();
+        for (const row of old) this.dropAside(ref, new Uint8Array(row.id));
         return { status: "conflict", commit: hex(sent), tip: hex(tip), paths: clash, behind };
       }
       // Nothing in the way: the same changes, on the tip.
       return accept(tip, "rebased", behind);
     });
+  }
+
+  /// A push kept aside leaves: its row, and those of its commits that no other push kept aside
+  /// holds and no ref took. One kept before commits were noted leaves its commits where they are.
+  private dropAside(ref: string, sent: Uint8Array): void {
+    const sql = this.ctx.storage.sql;
+    const held = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM aside WHERE ref = ? AND sent = ?", ref, sent).toArray();
+    sql.exec("DELETE FROM aside WHERE ref = ? AND sent = ?", ref, sent);
+    sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
+    for (const row of held) {
+      sql.exec(
+        "DELETE FROM commits WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM aside WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM refs JOIN history ON history.ref = refs.name AND history.id = ?1)",
+        row.id,
+      );
+    }
   }
 
   /// Put commits on the ref: `bytes(i, previous)` is the i-th as it lands, on `previous`.
@@ -430,9 +458,10 @@ export class Repo extends DurableObject<Env> {
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");
       const base = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, commits[0]!.parents[0]!).toArray()[0]!.seq;
-      sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
       const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, remade, (i) => merged[i]!, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () => (after === null ? [] : this.steps(ref, after)));
       if (result.status === "rebased" || result.status === "updated") {
+        // Landed, it is no longer a push kept aside.
+        this.dropAside(ref, sent);
         sql.exec("INSERT OR REPLACE INTO landed_merged (ref, sent, paths) VALUES (?, ?, ?)", ref, sent, JSON.stringify(unionPaths));
       }
       return result;
@@ -690,7 +719,7 @@ export class Repo extends DurableObject<Env> {
 
   divergent(ref: string): { id: string; onto: string; paths: string[] }[] {
     this.schema();
-    const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ?", ref);
+    const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);
     return rows.toArray().map((r) => ({ id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: JSON.parse(r.paths) }));
   }
 
