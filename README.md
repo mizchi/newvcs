@@ -2456,6 +2456,19 @@ them. In a workspace of 100,000 files on tmpfs (a 13.5 MB segment), the
 first copy took 13.9 ms and each one after a commit 2.5 ms (mean of 20;
 a 4-core Linux VM).
 
+Fixed since (mizchi/newvcs#9): on a file system that folds case, `git rm
+way` and then `nv git add WAY` staged nothing, and status listed the file
+twice as untracked: the file was still found under the name the last
+commit had for it. Where Git's index no longer has that name, the file is
+now taken under the spelling its directory lists, as Git with
+`core.ignorecase` takes it; whether or not its content changed. `nv git mv
+a.txt A.txt` no longer refuses the destination as existing. A directory
+renamed only in case (`d` to `D`) was not, after all, recorded beside the
+old spelling: nv keeps one path under the old name, as Git there does, in
+its own commands and in `nv git`. These are checked on macOS (APFS) by a
+job of GitHub Actions that runs the tests and the Git compatibility cases
+there, beside real Git; case 56 has each of them.
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2540,12 +2553,10 @@ stops.
 
 ## Not done
 
-- **Found by the eleventh round and not fixed yet**, each a way to
-  publish the wrong thing in ordinary use, on a file system that folds
-  case (none was at hand where the rest were fixed):
-  - a directory renamed only in case (`d` to `D`) is recorded beside the
-    old spelling;
-  - `git rm way` then `nv git add WAY` stages nothing.
+- On a file system that folds case, a file or directory renamed only in
+  case with `mv` keeps its old name in nv's commits, as in Git's there;
+  `nv git mv` renames a file, and refuses a directory (`git mv d D`), as
+  Git does.
 
 - The server checks a push against the spellings of the ref's paths it
   has kept since those checks were added: a ref older than them was not

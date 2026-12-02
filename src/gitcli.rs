@@ -676,28 +676,40 @@ impl Repo {
 
   /// `states`, looking on disk only at the files the index knows (`tracked`) and at
   /// what is at or below `under`. What the index itself says is always all there.
-  fn states_at(&self, tracked: bool, under: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
+  fn states_at(&self, tracked: bool, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
     let (staged, unmerged) = (self.staged(), self.unmerged());
-    let (found, _) = workspace::status_at(&self.ws, tracked, under)?;
+    let (found, _) = workspace::status_at(&self.ws, tracked, under_)?;
     let index = self.ws.load_index();
     let mut states = std::collections::BTreeMap::new();
     // On a file system that takes names differing in case for one, a file is found under the name
     // the last commit has for it. Where the index no longer has that name (`git rm way`), the file
     // there is what Git takes it for: a file under the name it has on disk (`WAY`).
-    let folds = workspace::names_fold(&self.ws);
+    let respelt: std::collections::HashMap<Vec<u8>, Vec<u8>> = if workspace::names_fold(&self.ws) {
+      staged
+        .iter()
+        .filter(|(path, entry)| entry.is_none() && index.get(path).is_some())
+        .filter_map(|(path, _)| Some((path.clone(), workspace::spelt_on_disk(&self.ws.root, path)?)))
+        .filter(|(path, spelt)| path != spelt)
+        .collect()
+    } else {
+      Default::default()
+    };
     let mut found = found;
-    let mut respelt = Vec::new();
+    let mut also = Vec::new();
     for (path, new, _) in found.iter_mut() {
-      if folds
-        && new.is_some()
-        && staged.get(path.as_slice()) == Some(&None)
-        && let Some(spelt) = workspace::spelt_on_disk(&self.ws.root, path)
-        && spelt != *path
-      {
-        respelt.push((spelt.clone(), new.take(), index.get(&spelt).map(|known| known.entry)));
+      if let Some(spelt) = respelt.get(path) {
+        also.push((spelt.clone(), new.take(), index.get(spelt).map(|known| known.entry)));
       }
     }
-    found.extend(respelt);
+    // Where the file is as the last commit had it, the look did not report it: what is under the
+    // name on disk is looked at here, where it was asked about.
+    for (path, spelt) in &respelt {
+      if !found.iter().any(|(found, ..)| found == path) && under(under_, spelt) && !staged.contains_key(spelt) {
+        let new = on_disk_as_is(&self.ws.root, spelt).map(|(mode, bytes)| (mode, std::sync::Arc::unwrap_or_clone(bytes)));
+        also.push((spelt.clone(), new, index.get(spelt).map(|known| known.entry)));
+      }
+    }
+    found.extend(also);
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
@@ -719,6 +731,8 @@ impl Repo {
       let (disk, disk_is_index) = match (head, entry) {
         // Taken out of the index (`rm --cached`) and still on disk as the commit has it: a file
         // Git does not track, unless its rules leave it out.
+        // Where a file is there under another spelling of the name, it is that name's.
+        (Some(_), None) if respelt.contains_key(&path) => (None, true),
         (Some(_), None) if !crate::ignore::is_ignored(&self.ws.root, &path) => (on_disk_as_is(&self.ws.root, &path), false),
         // Staged, and not reported by the look over the tree: under a directory the rules now
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
