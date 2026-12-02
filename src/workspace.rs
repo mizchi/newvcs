@@ -1671,6 +1671,125 @@ pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Ve
   finish(ws, index, todo)
 }
 
+/// What `git status` lists as untracked with its defaults: each file that is not among `tracked`
+/// and that the rules do not leave out, and, in place of a directory that holds nothing tracked,
+/// the directory (ending in `/`) where anything in it at any depth is such a file, or a repository
+/// of its own. Directories are listed and nothing is read or stat'ed: one that holds nothing
+/// tracked is looked into only until the first such file (mizchi/newvcs#13: every untracked file
+/// was read, 30,000 in one directory took 0.9 s where Git took 10 ms).
+pub fn untracked_shown(ws: &Workspace, tracked: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+  let folds = names_fold(ws);
+  let key = |path: &[u8]| if folds { Names::fold(path) } else { path.to_vec() };
+  let (mut files, mut dirs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+  for path in tracked {
+    for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+      dirs.insert(key(&path[..at]));
+    }
+    files.insert(key(path));
+  }
+  let mut look = Untracked { ws, files, dirs, folds, ignores: crate::ignore::Ignores::new(&ws.root), out: Vec::new() };
+  look.tracked_dir(&ws.root, &mut Vec::new(), false)?;
+  Ok(look.out)
+}
+
+struct Untracked<'a> {
+  ws: &'a Workspace,
+  files: std::collections::HashSet<Vec<u8>>,
+  dirs: std::collections::HashSet<Vec<u8>>,
+  folds: bool,
+  ignores: crate::ignore::Ignores,
+  out: Vec<Vec<u8>>,
+}
+
+/// The names a directory lists, each with whether it is a directory, and whether one of them
+/// is a `.gitignore`.
+type Listed = (Vec<(std::ffi::OsString, bool)>, bool);
+
+/// What a directory lists, as the walk of `status` takes it: `None` for a repository or a
+/// workspace of its own (below the top), and nothing of nv's or Git's own at the top.
+fn listed_names(dir: &Path, rel: &[u8]) -> Result<Option<Listed>> {
+  let entries = match std::fs::read_dir(dir) {
+    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !rel.is_empty() => {
+      eprintln!("nv: {} may not be listed ({e}): what is in it is left out of this look", dir.display());
+      return Ok(Some((Vec::new(), false)));
+    }
+    listed => listed.map_err(|e| format!("cannot list {}: {e}", dir.display()))?,
+  };
+  let (mut names, mut has_rules) = (Vec::new(), false);
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    if !rel.is_empty() && (name == ".git" || (name == META && dir.join(META).join("workspace").is_file())) {
+      return Ok(None);
+    }
+    has_rules |= name == ".gitignore";
+    if !(rel.is_empty() && SKIPPED.iter().any(|s| name == *s)) {
+      names.push((name, entry.file_type().is_ok_and(|t| t.is_dir())));
+    }
+  }
+  Ok(Some((names, has_rules)))
+}
+
+impl Untracked<'_> {
+  fn key(&self, path: &[u8]) -> Vec<u8> {
+    if self.folds { Names::fold(path) } else { path.to_vec() }
+  }
+
+  /// A directory that holds something tracked: every entry looked at by name.
+  fn tracked_dir(&mut self, dir: &Path, rel: &mut Vec<u8>, inside_ignored: bool) -> Result<()> {
+    let Some((names, has_rules)) = listed_names(dir, rel)? else { return Ok(()) };
+    let own_rules = has_rules && self.ignores.enter(rel);
+    for (name, is_dir) in names {
+      let len = rel.len();
+      if len > 0 {
+        rel.push(b'/');
+      }
+      rel.extend_from_slice(name.as_bytes());
+      if in_view(&self.ws.prefixes, rel, is_dir) {
+        let key = self.key(rel);
+        if is_dir && self.dirs.contains(&key) {
+          let ignored = inside_ignored || self.ignores.ignored(rel, true);
+          self.tracked_dir(&dir.join(&name), rel, ignored)?;
+        } else if is_dir {
+          if !(inside_ignored || self.ignores.ignored(rel, true)) && self.holds_any(&dir.join(&name), rel)? {
+            self.out.push([rel.as_slice(), b"/"].concat());
+          }
+        } else if !self.files.contains(&key) && !(inside_ignored || self.ignores.ignored(rel, false)) {
+          self.out.push(rel.clone());
+        }
+      }
+      rel.truncate(len);
+    }
+    if own_rules {
+      self.ignores.leave();
+    }
+    Ok(())
+  }
+
+  /// Whether a directory that holds nothing tracked holds a file the rules do not leave out, or a
+  /// repository of its own, at any depth: looked into only until one is found.
+  fn holds_any(&mut self, dir: &Path, rel: &mut Vec<u8>) -> Result<bool> {
+    let Some((names, has_rules)) = listed_names(dir, rel)? else { return Ok(true) };
+    let own_rules = has_rules && self.ignores.enter(rel);
+    let mut found = false;
+    for (name, is_dir) in names {
+      let len = rel.len();
+      rel.push(b'/');
+      rel.extend_from_slice(name.as_bytes());
+      found = in_view(&self.ws.prefixes, rel, is_dir)
+        && !self.ignores.ignored(rel, is_dir)
+        && (!is_dir || self.holds_any(&dir.join(&name), rel)?);
+      rel.truncate(len);
+      if found {
+        break;
+      }
+    }
+    if own_rules {
+      self.ignores.leave();
+    }
+    Ok(found)
+  }
+}
+
 /// How files are named on a file system that does not tell `A` from `a`,
 /// nor a letter with an accent from the letter followed by the accent. A
 /// name the index does not have may there be a file it does have, spelt

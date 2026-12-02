@@ -1867,7 +1867,7 @@ back to back, medians of 20 runs, with Git beside them in the same session:
 | | before | after | Git |
 | --- | ---: | ---: | ---: |
 | `nv status` (beside Git) / `git status` | 36.3 ms | 34.9 ms | 52.1 ms |
-| `nv git status` (no Git beside it) | 48.5 ms | 39.9 ms | 52.1 ms |
+| `nv git status` (no Git beside it; older than mizchi/newvcs#13) | 48.5 ms | 39.9 ms | 52.1 ms |
 | `nv git diff --stat` | 29.2 ms | 19.7 ms | 14.2 ms |
 | `nv git commit -qam` | 36.4 ms | 22.2 ms | 36.9 ms |
 | `nv git switch` there and back, 52 files | 101.3 ms | 89.6 ms | 81.6 ms |
@@ -2320,6 +2320,24 @@ while a pull is stopped, whatever the held files hold. While it is
 stopped, `git diff` is refused as it is during a merge with conflicts:
 Git shows a combined diff there, which nv does not speak.
 
+Fixed since (mizchi/newvcs#13): `nv git status` with many untracked
+files took a snapshot of every one of them, reading and hashing each, to
+print one line for their directory. It now asks the snapshot about the
+tracked files only, and finds what is untracked as Git does: it lists
+directories and reads no file, goes into a directory only where something
+tracked is below it, and stops looking in an untracked one at its first
+file the rules do not leave out. Measured on a 4-core Linux VM, medians of
+15 runs, the old binary and the new one on the same files:
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| one tracked file and 30,000 untracked ones in one directory | 100.4 ms, 20 MB | 10.9 ms, 12 MB | 2.3 ms, 12 MB |
+| 17,000 tracked files in 1,000 directories, one edited, one new, 3,000 untracked in `target/` | 149.0 ms, 34 MB | 28.8 ms, 12 MB | 21.1 ms, 12 MB |
+
+(The reviewer's 0.9 s and 320 MB for the first were on their machine, under
+load; both binaries were measured here.) The `nv git status` row of the
+Linux tuning table above is from before this change.
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2471,10 +2489,8 @@ stops.
   leave out is not published, and its removal stays staged for the user.
 - In nv's own Git commands: `switch`, `reset --hard` and `merge`
   killed half-way leave some files of the other commit (the branch has
-  not moved, and `reset --hard` puts them back); `status` with 30,000
-  untracked files in one directory takes 0.9 s and 320 MB where Git takes
-  10 ms; writing 30,000 files in a switch takes three times as long as
-  Git.
+  not moved, and `reset --hard` puts them back); writing 30,000 files in
+  a switch takes three times as long as Git.
 - A merge commit made with `nv git merge` cannot be pushed to a server: a
   ref is one line of commits.
 - `nv checkout` writes into an empty directory or a new one, never over

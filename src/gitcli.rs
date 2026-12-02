@@ -2239,7 +2239,9 @@ struct Line {
 /// order, then what is untracked. In the index, a file gone and a file new
 /// that are mostly one content are one rename.
 fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
-  let states = repo.states()?;
+  // What Git tracks, looked at as `--tracked` looks; what it does not, by a look of its own that
+  // reads no file (mizchi/newvcs#13).
+  let states = repo.states_of_tracked()?;
   // What Git has in its index: the files of HEAD and what was added.
   // A file of HEAD's the index no longer has is not among them: those are few, and looked for
   // only where there are some.
@@ -2250,9 +2252,11 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
     tracked.retain(|p| !dropped.contains(p.as_slice()));
   }
   tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.clone()));
-  let holds_tracked = |dir: &[u8]| tracked.iter().any(|p| p.len() > dir.len() && p.starts_with(dir) && p[dir.len()] == b'/');
+  let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
+  let holding: std::collections::HashSet<&[u8]> =
+    tracked.iter().flat_map(|p| p.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &p[..at])).collect();
+  let holds_tracked = |dir: &[u8]| holding.contains(dir);
   let mut lines: Vec<Line> = Vec::new();
-  let mut untracked: std::collections::BTreeSet<Vec<u8>> = Default::default();
   for (path, state) in &states {
     if state.untracked() {
       // An untracked file is shown as the outermost directory that holds nothing tracked.
