@@ -2368,6 +2368,33 @@ removals are read from the list of staged paths already asked for. On a
 154.1 ms before and 154.0 ms after (medians of 20, the old binary and the
 new one on two copies of the same tree).
 
+Fixed since (mizchi/newvcs#21): `nv git mv` looked at what a link at the
+destination leads to, where Git looks at the link. A file moved onto an
+untracked link to a directory went through the link into that directory,
+written beyond a link and recorded as moved under it; one moved onto a link
+that leads nowhere replaced the link. Both are refused now, as Git refuses
+them ("destination exists"), and nothing is touched. A file staged or
+committed and then matched by a new ignore rule (mizchi/newvcs#22) was not
+dropped by `commit -a` in any way tried: a rule for the file or for its
+directory, in `.gitignore` above or beside it or in `info/exclude`, the file
+edited, untouched or removed, the command run from a subdirectory. Case 55
+keeps all of these.
+
+Fixed since (mizchi/newvcs#20): a workspace reset to an older commit
+(`nv git reset --hard HEAD~1`, a switch back) and then restored to a state
+it had recorded before stayed on the older commit, with the state's files as
+its own changes: a file of a commit the reset took away came back as a file
+this workspace added, and when someone had removed it from the ref since, the
+next sync kept it and the next push added it back. The workspace now goes
+back to standing where the state stood, on the commit the reset took away
+(the ref's, or its own), with what the state had on top of it uncommitted on
+top of it; the edit and the removal then meet at the sync, which refuses as
+it refuses any edit of a removed file. Beside Git the workspace stands where
+Git is, and the restore is what it was. Restoring the state `before-sync`
+kept by its id (mizchi/newvcs#18) and a sync over a file renamed and not
+committed (mizchi/newvcs#19), both listed as not fixed since the ninth
+round, were found refused with nothing written: a test keeps both.
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2547,28 +2574,21 @@ stops.
   replaced by a directory is listed as `?? f/`, where Git lists nothing.
 - A command killed while it writes where the workspace stands can leave a
   temporary file in `.nv` (one at most of each kind).
-- Found by the ninth round and not yet fixed: restoring the state that
-  `before-sync` kept, which stands on commits the workspace is no longer
-  on, brings other writers' changes back as this workspace's own edits; a
-  sync can write back, with markers, a file the workspace renamed and
-  has not committed; a push that moves commits onto a newer tip can
-  report having caught up when it has not (the next sync does); a
-  reviewer once saw a killed push leave an uncommitted edit as a commit,
-  which 500 tries on a later build did not make happen again.
+- Found by the ninth round and not yet fixed: a push that moves commits
+  onto a newer tip can report having caught up when it has not (the next
+  sync does); a reviewer once saw a killed push leave an uncommitted edit
+  as a commit, which 500 tries on a later build did not make happen again.
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
 - In nv's own Git commands: `restore --staged` of one side of a file that
-  became a directory leaves the other side staged; `mv` onto an untracked
-  link replaces the link; a file added and then matched by a new ignore
-  rule is dropped by `commit -a`; `reset --hard` refuses where an
-  untracked file stands in the place of a tracked directory (Git removes
-  the file).
-- Restoring a state after the workspace was reset to an older commit
-  brings back, as changes of this workspace's own, files the commits
-  reset away had; if someone has removed one since, the next push adds
-  it again. `git checkout <state> -- .` after `git reset --hard` does the
-  same.
+  became a directory leaves the other side staged; `reset --hard` refuses
+  where an untracked file stands in the place of a tracked directory (Git
+  removes the file).
+- Beside Git, restoring a state after `git reset --hard` to an older
+  commit brings back, as changes on the commit Git is on, files the
+  commits reset away had, as `git checkout <state> -- .` does there; if
+  someone has removed one since, Git's next merge keeps it.
 - A watcher sees a change to `.gitignore`, and then every file is looked
   at; a change to `.nv/exclude` it does not see. A write through a second
   hard link to a tracked file was missed once in three tries.

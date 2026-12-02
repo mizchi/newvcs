@@ -3717,3 +3717,78 @@ fn a_workspace_told_a_false_place_on_the_ref_can_ask_again() {
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "$NV sync . >/dev/null && head -1 a.txt").1, "W1\n");
 }
+
+#[test]
+fn going_back_or_syncing_does_not_bring_back_or_write_over_what_others_did() {
+  let Some((root, url)) = shared_file("going-back") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("start", "s\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  // mizchi/newvcs#18: the state from before a sync, named by its id, is not somewhere to go back
+  // to: its files on the new commits would undo Ann's.
+  bob.write("a.txt", "bob's\n");
+  let before = workspace::snapshot(&mut bob.store, &mut bob.ws, AUTHOR, Look::Everywhere).unwrap().unwrap();
+  ann.write("ann.txt", "ann\n");
+  ann.commit("a: ann");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  let refused = workspace::restore_to(&mut bob.store, &mut bob.ws, before, AUTHOR, Look::Everywhere).unwrap_err();
+  assert!(refused.contains("restore <dir> before-sync"), "{refused}");
+  assert_eq!(bob.read("ann.txt").as_deref(), Some("ann\n"));
+  bob.commit("b: a");
+  bob.push().unwrap();
+  ann.sync().unwrap();
+  // mizchi/newvcs#19: a file renamed and not committed, changed by Ann meanwhile, is not written
+  // back under its old name: the sync refuses and touches nothing.
+  bob.write("other.txt", "o\n");
+  bob.commit("b: other");
+  std::fs::rename(bob.dir.join("shared.txt"), bob.dir.join("moved.txt")).unwrap();
+  replace_line(&bob, "moved.txt", 3, "line 3 bob");
+  replace_line(&ann, "shared.txt", 15, "line 15 ann");
+  ann.commit("a: 15");
+  ann.push().unwrap();
+  let refused = bob.sync().unwrap_err();
+  assert!(refused.contains("shared.txt") && refused.contains("Nothing was touched"), "{refused}");
+  assert_eq!(bob.read("shared.txt"), None);
+  assert!(bob.read("moved.txt").is_some_and(|text| text.contains("line 3 bob") && !text.contains("<<<")));
+  assert_eq!(pending(&mut bob), ["A moved.txt", "D shared.txt"]);
+  // mizchi/newvcs#20: Cat edits a file of Ann's, goes back a commit (as `git reset --hard HEAD~1`)
+  // and then to the state with the edit. Cat stands on Ann's commit again, with the edit on it:
+  // not on the older commit with the file as Cat's own, which the next push would add back after
+  // Ann removed it.
+  let mut cat = Peer::new(&root, "cat", &[], &url);
+  cat.sync().unwrap();
+  let older = cat.ws.head.unwrap();
+  ann.write("f.txt", "f\n");
+  ann.commit("a: f");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  let with_f = cat.ws.base;
+  cat.write("f.txt", "f cat\n");
+  let edited = workspace::snapshot(&mut cat.store, &mut cat.ws, AUTHOR, Look::Everywhere).unwrap().unwrap();
+  workspace::switch(&mut cat.store, &mut cat.ws, older).unwrap();
+  assert_eq!(cat.read("f.txt"), None);
+  workspace::restore_to(&mut cat.store, &mut cat.ws, edited, AUTHOR, Look::Everywhere).unwrap();
+  assert_eq!(cat.read("f.txt").as_deref(), Some("f cat\n"));
+  assert_eq!(cat.ws.base, with_f);
+  assert_eq!(pending(&mut cat), ["M f.txt"]);
+  std::fs::remove_file(ann.dir.join("f.txt")).unwrap();
+  ann.commit("a: rm f");
+  ann.push().unwrap();
+  let refused = cat.sync().unwrap_err();
+  assert!(refused.contains("f.txt"), "{refused}");
+  assert_eq!(cat.read("f.txt").as_deref(), Some("f cat\n"));
+  // Cat's own commit, reset away and gone back to, is where Cat stands again too.
+  let mut dan = Peer::new(&root, "dan", &[], &url);
+  dan.sync().unwrap();
+  dan.write("d.txt", "d\n");
+  let committed = dan.commit("d: d");
+  let below = newvcs::commit::Commit::load(&mut dan.store, &committed).unwrap().parents[0];
+  workspace::switch(&mut dan.store, &mut dan.ws, below).unwrap();
+  workspace::restore_to(&mut dan.store, &mut dan.ws, committed, AUTHOR, Look::Everywhere).unwrap();
+  assert_eq!((dan.ws.base, dan.read("d.txt").as_deref()), (Some(committed), Some("d\n")));
+  assert!(pending(&mut dan).is_empty());
+  dan.push().unwrap();
+}

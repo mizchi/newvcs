@@ -1730,11 +1730,15 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(128, format!("fatal: not under version control, source={from_arg}, destination={to_arg}"));
   }
   let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
-  if to_arg.ends_with('/') && !full(&to).is_dir() {
+  // As Git looks: a link is what stands at its name, never what it leads to. A link to a
+  // directory is no directory to move into, and a link that leads nowhere is still in the way.
+  let here = |path: &[u8]| std::fs::symlink_metadata(full(path)).ok();
+  let a_directory = |path: &[u8]| here(path).is_some_and(|m| m.is_dir());
+  if to_arg.ends_with('/') && !a_directory(&to) {
     return fatal(128, "fatal: destination directory does not exist");
   }
   // Into a directory that is there, under its own name.
-  if full(&to).is_dir() {
+  if a_directory(&to) {
     let name = from.rsplit(|&b| b == b'/').next().unwrap_or(&from).to_vec();
     // The top of the tree is the empty path: its entries are their names alone. Joined with a
     // `/`, the name was a path from the root of the file system, and the file went there.
@@ -1743,7 +1747,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
     }
   }
-  if full(&to).exists() {
+  if here(&to).is_some() {
     return fatal(128, format!("fatal: destination exists, source={from_arg}, destination={to_arg}"));
   }
   if full(&to).parent().is_some_and(|parent| !parent.is_dir()) {

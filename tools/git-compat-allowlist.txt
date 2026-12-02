@@ -54,3 +54,4 @@
 52-dates-as-mail-writes-them.sh
 53-a-file-replaced-by-a-link.sh
 54-what-is-untracked.sh
+55-what-is-in-the-way-and-what-is-ignored.sh

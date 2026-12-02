@@ -2690,19 +2690,26 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       stands_on.insert(parent);
       at = parent;
     }
-    // The state has to stand on one of those: be it, or have it behind it. (A state that has more
+    // The state has to stand on one of those: be it, or have it behind it. A state that has more
     // behind it than the workspace now does, because the workspace was reset to an older commit,
-    // is still somewhere to go: its files bring back, as changes not yet committed, what the reset
-    // took away, as checking its files out with Git would.)
+    // is still somewhere to go, and the workspace goes back to standing where the state stood:
+    // on the commits the reset took away, with what the state had on top of them uncommitted on
+    // top of them. Left standing on the older commit, the state's files would be those commits
+    // made again as changes of this workspace's own, and a file someone has removed from the ref
+    // since would be added back by the next push (mizchi/newvcs#20). Beside Git, where the
+    // workspace stands is Git's to say: its files come back as `git checkout <state> -- .`
+    // brings them, as changes on the commit Git is on.
     let own: std::collections::HashSet<&str> = logged.iter().map(|(_, _, id)| id.as_str()).collect();
     let mut at = Some(target);
     let mut within = false;
     let mut all_own = true;
+    let mut passed: Vec<Id> = Vec::new();
     for _ in 0..65536 {
       let Some(id) = at else {
         // Down to a state with nothing before it, all of them recorded here: made before the
         // first commit, on nothing anyone else made.
         within = all_own;
+        passed.clear();
         break;
       };
       if stands_on.contains(&id) {
@@ -2710,6 +2717,7 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         break;
       }
       all_own &= own.contains(hex(&id).as_str());
+      passed.push(id);
       at = Commit::load(store, &id)?.parents.first().copied();
     }
     if !within {
@@ -2721,19 +2729,45 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
           .to_string()
       });
     }
+    // The commit the state stood on, of those the walk went past: the first that is published,
+    // one this workspace committed or one of the ref's as the workspace last saw it. What lies
+    // above it are snapshots.
+    if !passed.is_empty() && !crate::colocated::shared(&ws.root) {
+      let committed: std::collections::HashSet<&str> =
+        logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
+      let mut published: std::collections::HashSet<Id> = Default::default();
+      let mut at = ws.pushed;
+      for _ in 0..65536 {
+        let Some(id) = at.filter(|id| !stands_on.contains(id)) else { break };
+        published.insert(id);
+        at = Commit::load(store, &id)?.parents.first().copied();
+      }
+      if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str())) {
+        return restore_noted(store, ws, target, author, look, None, Some(*stood_on));
+      }
+    }
   }
   restore_across(store, ws, target, author, look)
 }
 
 /// `restore_to` without asking whether the state knows of what the ref has.
 fn restore_across(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
-  restore_noted(store, ws, target, author, look, None)
+  restore_noted(store, ws, target, author, look, None, None)
 }
 
 /// `restore_across`; `undo`, for the undo of a catching-up: a note of it is left before the first
 /// file is written, and where one is left already, the files are half written and not looked at:
-/// what was recorded when that undo began is what it goes on from.
-fn restore_noted(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look, undo: Option<&str>) -> Result<Restored> {
+/// what was recorded when that undo began is what it goes on from. `stand_on`, the published
+/// commit the workspace stands on once it is at the state, where that is not where it stands now.
+fn restore_noted(
+  store: &mut Store,
+  ws: &mut Workspace,
+  target: Id,
+  author: &str,
+  look: Look,
+  undo: Option<&str>,
+  stand_on: Option<Id>,
+) -> Result<Restored> {
   let resuming = undo.is_some() && undoing(ws).exists();
   let before = ws.head;
   if look == Look::Recorded {
@@ -2953,6 +2987,9 @@ fn restore_noted(store: &mut Store, ws: &mut Workspace, target: Id, author: &str
   }
   ws.log("restore", &target)?;
   ws.head = Some(target);
+  if stand_on.is_some() {
+    ws.base = stand_on;
+  }
   placed.into_index(&mut index);
   ws.save()?;
   index.save()?;
@@ -3068,7 +3105,7 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
     Err(_) => ws.base,
   };
   let note = format!("{} {}\n", hex(&head), based.map_or("-".to_string(), |id| hex(&id)));
-  let done = restore_noted(store, ws, head, author, look, Some(&note))?;
+  let done = restore_noted(store, ws, head, author, look, Some(&note), None)?;
   (ws.base, ws.pushed, ws.seq) = (was.base, was.pushed, was.seq);
   ws.save()?;
   take_branch_along(store, ws, based)?;
