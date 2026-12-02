@@ -436,7 +436,7 @@ fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
     "mkdir main && cd main && $NV git init -q -b main . && echo aaaa > a.txt && echo b > b.txt && $NV git add -A && $NV git commit -q -m base",
   );
   // Written long ago, and looked at once since: the index vouches for both by their size and times.
-  ok(&dir, "touch -d @1600000000 main/a.txt main/b.txt && sleep 1 && $NV status main && $NV status main");
+  ok(&dir, "touch -t 202009131226.40 main/a.txt main/b.txt && sleep 1 && $NV status main && $NV status main");
   ok(
     &dir,
     "(NV_PAUSE_AT=fork-looked $NV fork main copy >/dev/null) & sleep 1 && cp -p main/a.txt was && echo bbbb > main/a.txt && touch -r was main/a.txt && wait",
@@ -466,7 +466,12 @@ fn going_back_gives_files_the_line_endings_they_had() {
   assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
   // What is published is what Git stores, whatever the file's line endings.
   ok(&dir, "$NV restore . lf && $NV commit . lf");
-  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt | od -c | head -1 | tr -s ' '"), "0000000 l f o n e \\n l f t w o \\n");
+  assert_eq!(sh_with(&dir, "$NV git show HEAD:a.txt", "").stdout, b"lf one\nlf two\n");
+}
+
+/// Bytes cut from the end of a file, as a disk that filled or a copy cut short leaves it.
+fn cut(file: &Path, to: u64) {
+  std::fs::OpenOptions::new().write(true).open(file).unwrap().set_len(to).unwrap();
 }
 
 #[test]
@@ -488,7 +493,7 @@ fn a_copy_of_the_store_takes_what_was_appended_and_gives_back_what_was_cut() {
   assert_eq!(std::fs::metadata(copy.join("objects.seg")).unwrap().len(), whole);
   let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
   // Bytes cut from the end of the store, the last of them half a record: the last commits are gone.
-  ok(&dir, &format!("truncate -s {} .nv/store/objects.seg", first + (whole - first) / 3));
+  cut(&dir.join(".nv/store/objects.seg"), first + (whole - first) / 3);
   let (code, _) = code_of(&dir, "$NV verify .nv/store");
   assert_ne!(code, 0);
   // A copy is never made shorter, or of something else.
@@ -514,7 +519,7 @@ fn a_copy_of_the_store_takes_what_was_appended_and_gives_back_what_was_cut() {
   // What it lost is put back object by object; a copy of it is then made afresh.
   let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
   let whole = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
-  ok(&dir, &format!("truncate -s {} .nv/store/objects.seg", whole - 200));
+  cut(&dir.join(".nv/store/objects.seg"), whole - 200);
   ok(
     &dir,
     "git init -q -b main ../store-copy-git && cd ../store-copy-git && echo g > g && git add g && git commit -qm g && $NV import . ../agent-store-copy/.nv/store >/dev/null",
@@ -1625,4 +1630,28 @@ fn status_says_what_commits_what_is_recorded() {
   ok(&dir, "printf '[checks.unit]\\nrun = \"true\"\\n[commit]\\neach = true\\n' > nv.toml");
   let said = ok(&dir, "$NV snapshot . >/dev/null && $NV status . 2>&1");
   assert!(said.contains("committed as the conditions pass on them") && !said.contains("`nv commit` publishes them"), "{said}");
+}
+
+#[test]
+fn a_name_changed_only_in_case_is_one_change_whatever_the_file_system() {
+  // mizchi/newvcs#9. On a file system that folds case, `D` and `d` are one directory, and the
+  // tree has to say which spelling is on disk, once.
+  let dir = workspace("case-only");
+  ok(&dir, "$NV mark . before >/dev/null");
+  ok(&dir, "mv d tmp-d && mv tmp-d D && mv a.txt tmp-a && mv tmp-a A.txt");
+  ok(&dir, "$NV commit . 'case only' >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "A.txt\nD/x.txt\nb.txt");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "$NV git status --porcelain"), "");
+  // Going back writes the names as they were, removing the other spelling first.
+  ok(&dir, "$NV mark . after >/dev/null && $NV restore . before >/dev/null");
+  assert_eq!(ok(&dir, "ls | grep -v '^\\.' | tr '\\n' ' '"), "a.txt b.txt d");
+  assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "a1\nx1");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  ok(&dir, "$NV restore . after >/dev/null");
+  assert_eq!(ok(&dir, "ls | grep -v '^\\.' | tr '\\n' ' '"), "A.txt D b.txt");
+  assert_eq!(ok(&dir, "cat A.txt D/x.txt"), "a1\nx1");
+  // A snapshot of a file reported under the other spelling records the spelling on disk.
+  ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV since . after"), "M A.txt");
 }
