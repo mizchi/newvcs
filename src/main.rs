@@ -1177,7 +1177,19 @@ fn run(args: &[String]) -> Result<()> {
         0 => String::new(),
         n => format!(", {n} of linked directories not sent"),
       };
-      if !quiet {
+      // Nothing landed and the workspace knows no tip of the ref: no commit was made here (it
+      // may stand on one imported from Git) and the ref is not on the server. Said, where "nothing else came from the ref"
+      // alone reads as a ref that is there.
+      if landed == 0 && ws.pushed.is_none() && done.synced.conflicts.is_empty() {
+        if !quiet {
+          println!(
+            "nothing to push: no commit was made in this workspace, and `{}` does not exist on {} (the first commit pushed makes it); in {:.0} ms",
+            ws.remote_ref.as_deref().unwrap_or("?"),
+            ws.remote.as_deref().unwrap_or("?"),
+            ms(started)
+          );
+        }
+      } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
           counted(done.contents_sent, "file content"),

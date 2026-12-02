@@ -2704,6 +2704,13 @@ what a delta can reach back; a file is read whole to be recorded, and held
 whole to be written, so memory is still a multiple of the largest file;
 and nothing fetches a large file only when it is opened.
 
+Fixed since, of a push with nothing to push: from a workspace with no
+commit of its own, to a ref the server did not have, `nv push` sent
+nothing, left the ref not existing, and said `0 file contents sent; nothing
+else came from the ref`, as after any push. It says now that no commit was
+made in the workspace and that the ref does not exist until the first
+commit pushed makes it. Nothing else of the push changed.
+
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
 from `mark` and `restore` as the rule says it is written: a file of LF lines

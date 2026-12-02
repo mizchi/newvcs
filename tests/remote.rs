@@ -3972,6 +3972,28 @@ fn script(dir: &Path, script: &str) -> (i32, String) {
   (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
+/// A push from a workspace with no commit, to a ref the server does not have, sent nothing and
+/// said only that nothing else came from the ref, as after any push: read as the ref being
+/// there. It says now that there is no commit to push and that the ref does not exist.
+#[test]
+fn a_push_of_nothing_to_a_ref_that_is_not_says_so() {
+  let Some((root, url)) = shared_file("push-nothing") else { return };
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let (code, said) = script(&root.join("ann"), &format!("$NV git init -q -b main . && $NV remote . {url} main && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push") && said.contains("`main`") && said.contains("does not exist"), "{said}");
+  // With a commit it is pushed, and a push after that has nothing to say of a ref that is not.
+  let (code, said) = script(&root.join("ann"), "echo a > a.txt && $NV commit . one >/dev/null && $NV push . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("does not exist"), "{said}");
+  // The same of a workspace made at a commit imported from Git, with none of its own.
+  let other = format!("{url}-imported");
+  let zed = Peer::new(&root, "zed", &[], &other);
+  let (code, said) = script(&zed.dir, "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push") && said.contains("does not exist"), "{said}");
+}
+
 #[test]
 fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
   let Some((root, url)) = shared_file("clone") else { return };
