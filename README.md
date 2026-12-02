@@ -2411,6 +2411,19 @@ to 147 after (medians of 20 to 30, four rounds each, with the order of the
 two binaries swapped; the fastest runs 108 to 119 and 111 to 117 ms): the
 same within what the machine varies by.
 
+Fixed since (mizchi/newvcs#24): a file rewritten in a workspace while
+`nv fork` copied it, and given back its size and its time, could go unseen
+in the fork: the fork's files all changed, to the file system, when they
+were copied, so the index that came with them vouched for the new bytes as
+the old. The fork now looks at the original's tracked files once more after
+the copy, a stat each and nothing read, and does not take the index's word
+in the copy for any file that changed in the original since the look that
+began the fork. On a 4-core Linux VM, forking a workspace of 17,000 files
+on tmpfs took 168 and 179 ms before and 169 and 177 ms after (medians of 20,
+two rounds); the look added is what `snapshot --tracked` costs there, 9 ms.
+(On ext4, which has no clones, the same forks took anything from 0.2 to 2.9
+s whichever binary ran.)
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2614,8 +2627,9 @@ stops.
   workspace, is.
 - `nv fork` fails when the tree holds a file or directory that may not be
   read.
-- A file rewritten with its size and time put back *while* a fork or a
-  copy of the workspace is being made can go unseen in the copy.
+- A file rewritten with its size and time put back *while* a copy of the
+  workspace is made by something other than `nv fork` (`cp -a`) can go
+  unseen in the copy.
 - Going back over 10,000 changed files of 100,000 takes 3.5 s where
   `git checkout` takes 1.4; with 100,000 small files the store's ready
   copies take 517 MB where `.git` is 16 MB.

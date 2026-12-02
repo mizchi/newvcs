@@ -4654,6 +4654,36 @@ pub(crate) fn move_head_trusting(
   ws.save()
 }
 
+/// The tracked files that are not, by their size and times, what the index has: one stat each,
+/// on as many threads as `finish` uses, and nothing read.
+fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
+  let entries = ws.load_index().entries();
+  let part = |chunk: &[(Vec<u8>, Indexed)]| -> Vec<Vec<u8>> {
+    chunk
+      .iter()
+      .filter(|(path, known)| {
+        known.entry.mode != MODE_GITLINK
+          && !std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| unchanged(known, &meta, Ctimes::Noted))
+      })
+      .map(|(path, _)| path.clone())
+      .collect()
+  };
+  let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(entries.len() / 256 + 1);
+  if threads <= 1 {
+    return part(&entries);
+  }
+  let size = entries.len().div_ceil(threads);
+  std::thread::scope(|scope| {
+    let running: Vec<_> = entries.chunks(size).map(|chunk| scope.spawn(move || part(chunk))).collect();
+    // A thread that stopped vouches for nothing: every file of its part is looked at in the copy.
+    running
+      .into_iter()
+      .zip(entries.chunks(size))
+      .flat_map(|(thread, chunk)| thread.join().unwrap_or_else(|_| chunk.iter().map(|(p, _)| p.clone()).collect()))
+      .collect()
+  })
+}
+
 /// A second workspace with everything the first has on disk, tracked or not,
 /// sharing its blocks until either side writes.
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
@@ -4673,6 +4703,7 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   let differing = {
     let _lock = lock(from)?;
     let (found, _) = status(&Workspace::open(from)?, Look::Everywhere)?;
+    crate::limits::pause_at("fork-looked");
     if let Err(e) = clone_tree(from, to) {
       // Half a copy with nv's directory in it would pass for a workspace: taken away, its modes
       // first, which were copied with it and may not let it be.
@@ -4680,12 +4711,18 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
       let _ = std::fs::remove_dir_all(to);
       return Err(format!("cannot copy {} to {}: {e}", from.display(), to.display()));
     }
-    found
+    // A file changed in the original after that look, while the copy was being made, by a writer
+    // that does not wait for nv's lock, may have been given back its size and its time: in the
+    // copy its new bytes would pass for what the index has (mizchi/newvcs#24). When it last
+    // changed, by the original's file system, is what says so; looked at once more, now.
+    let mut moved = changed_since_looked(&Workspace::open(from)?);
+    moved.extend(found.into_iter().map(|(path, _, _)| path));
+    moved
   };
-  // What differed from the index when the copy was made is not taken on the index's word in the copy.
+  // What differed from the index, or changed after the look, is not taken on its word in the copy.
   if !differing.is_empty() {
     let mut index = Index::open(&to.join(META));
-    for (path, _, _) in &differing {
+    for path in &differing {
       if let Some(known) = index.get(path) {
         index.insert(path.clone(), Indexed { mtime: 0, ..known });
       }

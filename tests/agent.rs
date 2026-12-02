@@ -426,6 +426,27 @@ fn forks_that_commit_at_once_share_a_store_without_harming_it() {
 }
 
 #[test]
+fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
+  // mizchi/newvcs#24: between the look that brings the index up to date and the copy, a file is
+  // rewritten and given back its size and time. The fork has the new bytes; its index must not
+  // vouch for the old ones.
+  let dir = fresh("fork-race");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && echo aaaa > a.txt && echo b > b.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  // Written long ago, and looked at once since: the index vouches for both by their size and times.
+  ok(&dir, "touch -d @1600000000 main/a.txt main/b.txt && sleep 1 && $NV status main && $NV status main");
+  ok(
+    &dir,
+    "(NV_PAUSE_AT=fork-looked $NV fork main copy >/dev/null) & sleep 1 && cp -p main/a.txt was && echo bbbb > main/a.txt && touch -r was main/a.txt && wait",
+  );
+  assert_eq!(std::fs::read_to_string(dir.join("copy/a.txt")).unwrap(), "bbbb\n");
+  assert_eq!(ok(&dir, "$NV status copy 2>/dev/null"), "M a.txt");
+  assert_eq!(ok(&dir, "$NV status main 2>/dev/null"), "M a.txt");
+}
+
+#[test]
 fn files_written_outside_a_view_are_pointed_out() {
   let dir = fresh("outside-view");
   ok(
