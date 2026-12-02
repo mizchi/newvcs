@@ -475,6 +475,41 @@ fn the_same_lines_changed_on_both_sides_are_left_for_a_person_with_both_versions
 }
 
 #[test]
+fn a_file_with_both_versions_is_not_pushed_whatever_became_of_the_note() {
+  // mizchi/newvcs#28: the note of what a sync left unsettled removed by hand.
+  let Some((root, url)) = shared_file("note-removed") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  replace_line(&ann, "shared.txt", 5, "ann's five");
+  ann.commit("ann");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&ann, "shared.txt", 10, "ann's ten");
+  ann.commit("ann again");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 10, "bob's ten");
+  bob.commit("bob");
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["shared.txt".to_string()]);
+  std::fs::remove_file(bob.dir.join(".nv").join("conflicts")).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let dir = bob.dir.to_str().unwrap();
+  // As the refusals say: the commit completed with no message, then a push.
+  let committed = common::bounded(Command::new(nv).args(["commit", dir]));
+  let pushed = common::bounded(Command::new(nv).args(["push", dir]));
+  let said = format!("{}{}", String::from_utf8_lossy(&committed.stderr), String::from_utf8_lossy(&pushed.stderr));
+  assert!(!committed.status.success() || !pushed.status.success(), "{said}");
+  assert!(said.contains("both versions"), "{said}");
+  ann.sync().unwrap();
+  assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"));
+  // The same through `nv git`.
+  for script in ["$NV git commit -qam 'with the markers'; $NV git push", "$NV git add -A; $NV git commit -qm m; $NV push ."] {
+    let out = common::bounded(Command::new("sh").arg("-c").arg(script).current_dir(&bob.dir).env("NV", nv));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("both versions"), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    ann.sync().unwrap();
+    assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"), "{script}");
+  }
+}
+
+#[test]
 fn a_ref_started_with_several_commits_has_them_all() {
   let Some((root, url)) = shared_file("start-many") else { return };
   let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));

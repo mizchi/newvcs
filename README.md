@@ -2547,8 +2547,9 @@ stops.
 - The server trusts anyone who can reach it. It checks that contents hash to
   their names, that a commit decodes, names only paths a tree may have and
   only contents that are there, not who is writing. Anyone can upload up to
-  the size limit, as often as they like. Removing `.nv/conflicts` by hand
-  lets a file with both versions in it be pushed.
+  the size limit, as often as they like. A file with a sync's markers in it
+  is refused by the client's commit and push whatever became of
+  `.nv/conflicts` (mizchi/newvcs#28); the server does not look for them.
 - The store is one segment. Bytes cut from its end take the commits written
   last with them, and every mark that named them: nothing wrong is
   restored, and nothing is recovered either. There is no second copy.
