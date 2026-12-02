@@ -16,6 +16,20 @@
 //   GET  /<owner>/<repo>/divergent/<ref>      -> pushes kept aside
 //   GET  /<owner>/<repo>/commits/<id>         -> the encoded commit
 //
+// Every request bears a key (`Authorization: Bearer <key>`). The server's own, the secret
+// `NV_ADMIN`, may do anything in every repository; a key of a repository may read it, or read it
+// and write to it. A server given no `NV_ADMIN` takes nothing at all. Keys are made here, said
+// once, and kept as their hash:
+//
+//   POST   /<owner>/<repo>/keys/<label>?may=read|write   -> { label, may, hash, key }   (NV_ADMIN only)
+//          ...&hash=<the hash of a key>                  -> { label, may, hash }: a key someone has, for this repository too
+//   DELETE /<owner>/<repo>/keys/<label>                  -> 204 | 404             (NV_ADMIN only)
+//   GET    /<owner>/<repo>/keys/all                      -> [{ label, may, hash, made }] (NV_ADMIN only)
+//
+// Reading is `since`, `locate`, `refs`, `log`, `divergent`, `commits`, `fetch`, `storage` and a
+// GET of `objects`; writing is `push`, `adopt` and a PUT of `objects`. `adopt?from=` takes
+// contents over from another repository: the key has to read that one too.
+//
 // and to the bucket of file contents, which needs no agreement at all:
 //
 //   PUT  /<owner>/<repo>/objects/<id>         body: the file's bytes -> 204, or 400 if they do not hash to <id>
@@ -52,7 +66,7 @@ import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } 
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { type Attested, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { type Attested, type Landed, type May, Repo, type Placed, type Stated, type Step } from "./repo.ts";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
 
@@ -208,6 +222,31 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
   return null;
 }
 
+/// A key as the server keeps it and compares it: its SHA-256, in hex.
+async function keyHash(key: string): Promise<string> {
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))));
+}
+
+/// The server's own key is long enough not to be guessed, or it is no key.
+const ADMIN_AT_LEAST = 20;
+
+/// Who asks: the bearer of the server's own key, of a key (by its hash), or nobody the server
+/// can tell. A refusal, where there is nothing to check a key against or none was sent.
+async function asker(request: Request, env: Env): Promise<{ admin: boolean; hash: string } | Response> {
+  const admin = (env as { NV_ADMIN?: string }).NV_ADMIN ?? "";
+  if (admin.length < ADMIN_AT_LEAST) {
+    return json({ error: `this server was given no key of its own (the secret NV_ADMIN, ${ADMIN_AT_LEAST} characters or more): it takes nothing until it has one` }, 503);
+  }
+  const said = /^Bearer ([\x21-\x7e]{1,512})$/.exec(request.headers.get("authorization") ?? "");
+  if (!said) return new Response(JSON.stringify({ error: "a request bears a key: `Authorization: Bearer <key>`" }), { status: 401, headers: { "content-type": "application/json", "www-authenticate": "Bearer" } });
+  // Hashes are compared, so how long the comparison takes says nothing of the key.
+  const hash = await keyHash(said[1]!);
+  return { admin: hash === (await keyHash(admin)), hash };
+}
+
+/// Whether a key that may do `has` may do `needs`.
+const enough = (has: May | null, needs: May) => has === "write" || (has === "read" && needs === "read");
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -234,6 +273,38 @@ export default {
     if (after !== null && !(Number.isSafeInteger(after) && after >= -1)) return json({ error: "`after` is a position in a ref's history: a whole number, -1 or more" }, 400);
     const body = async () => new Uint8Array(await request.arrayBuffer());
     try {
+      // Who asks, before anything is read of what they sent.
+      const who = await asker(request, env);
+      if (who instanceof Response) return who;
+      const reading = async (stub: DurableObjectStub<Repo>) => who.admin || enough(await stub.may(who.hash), "read");
+      if (what === "keys") {
+        if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
+        if (request.method === "GET" && arg === "all") return json(await repo.granted());
+        if (arg === "all" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "a key's label is 1 to 64 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is not `all`" }, 400);
+        if (request.method === "DELETE") return (await repo.revoke(arg)) ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        const may = url.searchParams.get("may");
+        if (may !== "read" && may !== "write") return json({ error: "a key may `read` or `write`: ?may=" }, 400);
+        // A key someone has already, known here by its hash, for a second repository; or a new
+        // one, said once in this answer and kept nowhere.
+        const known = url.searchParams.get("hash");
+        if (known !== null) {
+          if (!/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
+          await repo.grant(arg, known, may);
+          return json({ label: arg, may, hash: known });
+        }
+        const key = `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}`;
+        const hash = await keyHash(key);
+        await repo.grant(arg, hash, may);
+        return json({ label: arg, may, hash, key });
+      }
+      const writes = (request.method === "POST" && (what === "push" || what === "adopt")) || (request.method === "PUT" && what === "objects");
+      if (!who.admin) {
+        const may = await repo.may(who.hash);
+        if (!enough(may, writes ? "write" : "read")) {
+          return json({ error: may ? `this key may read ${name} and not write to it` : `this key opens nothing in ${name}` }, 403);
+        }
+      }
       if (request.method === "POST") {
         if (what === "push" && !refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
         if (what === "push") {
@@ -307,6 +378,9 @@ export default {
           return found ? json(found) : json({ error: "none of these commits is in the ref's history" }, 404);
         }
         if (what === "adopt") {
+          // What is taken over from another repository is read from it: by a key that may.
+          const source = url.searchParams.get("from")?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
+          if (source && !(await reading(repos.get(repos.idFromName(source))))) return json({ error: `this key may not read ${source}: nothing is taken over from it` }, 403);
           // Directories, as tree objects. The repository is handed them, and with them every
           // file below that it has already or that the repository `from` has: those change
           // hands as rows of a table, and no content moves. What neither has is named in the

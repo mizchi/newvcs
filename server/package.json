@@ -4,7 +4,7 @@
   "type": "module",
   "description": "The part of newvcs that has to be agreed on: one Durable Object per repository, owning its refs",
   "scripts": {
-    "dev": "cf dev",
+    "dev": "[ -f .dev.vars ] || echo NV_ADMIN=local-dev-key-not-a-secret > .dev.vars; cf dev",
     "typecheck": "cf workers types && tsc",
     "test": "node --test test/commit.test.ts test/hasher.test.ts test/merger.test.ts",
     "build:hasher": "cd hasher && RUSTFLAGS='-C target-feature=+simd128' cargo build --release --target wasm32-unknown-unknown && wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --strip-debug --strip-producers target/wasm32-unknown-unknown/release/newvcs_hasher.wasm -o ../src/blake3.wasm",

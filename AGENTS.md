@@ -122,6 +122,13 @@ tracked asks about what is tracked.
   writes through a link. A check is made at every arrival, not once per
   object. A ref only goes forward, as a client sees it, whether from a
   sync or from the answer to a push.
+- **The server knows who asks before it reads what they sent.** Every
+  request bears a key; one that may not write is refused before its body
+  is read, so nothing of it reaches the bucket. A key is kept as its hash
+  and said once. A server given no key of its own takes nothing. On a
+  client a key lives outside every workspace, goes only to the address it
+  was kept for, and never over plain http to another machine. A key taken
+  back is refused by the next request, not some seconds later.
 - **nv removes only what it can give back.** A file it tracks is recorded
   before it is written over. A file it does not track, or may not read,
   is never removed or written over to make way: the command refuses and

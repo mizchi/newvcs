@@ -1,6 +1,7 @@
 // Time a push and a fetch of many small files, and the upload of a large one.
 // Works against the server before and after packs: only requests are timed.
 import { blobHasher, blobIdOf, encode, hex, type Commit } from "../src/commit.ts";
+import "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const text = (s: string) => new TextEncoder().encode(s);

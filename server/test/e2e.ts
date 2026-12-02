@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { blobIdOf, decode, encode, hex, idOf, unhex, type Commit } from "../src/commit.ts";
+import "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const repo = `t/e2e-${Date.now()}`;

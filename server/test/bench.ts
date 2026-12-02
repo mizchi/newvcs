@@ -8,6 +8,7 @@
 //   its own Durable Object.
 
 import { blobIdOf, encode, unhex, type Commit } from "../src/commit.ts";
+import "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const run = `t/bench-${Date.now()}`;

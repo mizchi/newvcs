@@ -41,20 +41,28 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
         let mut parts = line.split_whitespace();
         let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
         let mut length = 0usize;
+        // The key the client bears is passed on: the lies are about answers, not about who asks.
+        let mut key = None;
         loop {
           let mut header = String::new();
           if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
             break;
           }
-          if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-          {
-            length = value.trim().parse().unwrap_or(0);
+          if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+              length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+              key = Some(value.trim().to_string());
+            }
           }
         }
         let mut body = vec![0; length];
         let _ = reader.read_exact(&mut body);
         let request = ureq::request(&method, &format!("{real}{path}"));
+        let request = match &key {
+          Some(key) => request.set("Authorization", key),
+          None => request,
+        };
         let answer = if method == "GET" { request.call() } else { request.send_bytes(&body) };
         let (status, bytes) = match answer {
           Ok(r) | Err(ureq::Error::Status(_, r)) => {
@@ -74,6 +82,14 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
     }
   });
   address
+}
+
+/// A request the test makes itself, with the key the test was given for the server.
+fn keyed(request: ureq::Request) -> ureq::Request {
+  match std::env::var("NV_TOKEN") {
+    Ok(key) => request.set("Authorization", &format!("Bearer {key}")),
+    Err(_) => request,
+  }
 }
 
 fn sh(dir: &Path, script: &str) -> Output {
@@ -127,7 +143,7 @@ fn workspace(dir: &Path, name: &str, url: &str) {
 }
 
 fn tip(url: &str) -> (String, u64) {
-  let text = ureq::get(&format!("{url}/refs/main")).call().unwrap().into_string().unwrap();
+  let text = keyed(ureq::get(&format!("{url}/refs/main"))).call().unwrap().into_string().unwrap();
   let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
   (answer["tip"].as_str().unwrap().to_string(), answer["seq"].as_u64().unwrap())
 }
@@ -254,7 +270,7 @@ fn a_path_too_long_for_where_the_workspace_is_is_refused_before_anything_is_writ
     body.extend_from_slice(&(part.len() as u32).to_le_bytes());
     body.extend_from_slice(&part);
   }
-  assert_eq!(ureq::post(&format!("{real}/push/main?commits=1")).send_bytes(&body).map(|r| r.status()).unwrap_or(0), 200);
+  assert_eq!(keyed(ureq::post(&format!("{real}/push/main?commits=1"))).send_bytes(&body).map(|r| r.status()).unwrap_or(0), 200);
   for round in 0..2 {
     let (code, said) = code_of(&dir, "$NV sync b 2>&1");
     assert_eq!(code, 2, "round {round}: {said}");

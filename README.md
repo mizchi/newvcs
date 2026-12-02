@@ -12,7 +12,9 @@
 >   there is no reason to think the eleventh will find none.
 > - The on-disk format, the commands and the server protocol will change
 >   without notice or migration.
-> - The server has no authentication and has never been deployed.
+> - The server has never been deployed. It takes requests only with a key
+>   ("Who may read and who may write"), and nobody outside has tried to
+>   get past that yet.
 > - Beside a Git repository (`nv adopt`) it can still leave Git's state
 >   other than you would expect.
 >
@@ -30,8 +32,8 @@ while every commit still comes back out with the id Git gave it.
 Status: a prototype that has been tried hard and not yet used by anyone
 but its author. Workspaces and stores are local; any number of processes
 and workspaces may use one store at once. The server (`server/`) has only
-run on a local Durable Object and bucket: it has not been deployed, and it
-has no authentication. `## Not done` lists what is missing.
+run on a local Durable Object and bucket: it has not been deployed.
+`## Not done` lists what is missing.
 
 ## What it does
 
@@ -57,6 +59,11 @@ nv log <dir>                               the workspace's operations
 
 nv remote <dir> <url-of-repository> <ref>  point the workspace at a server: http://host/<owner>/<repo>
 nv clone <url-of-repository> <ref> [<dir>] a new workspace of a ref, taken from the server
+nv key <url> [--forget]                    keep the key a server gave, read from standard input
+nv grant <url-of-repository> <label> read|write [<url-of-another-repository>]
+                                           with the server's own key: make a key, print it once
+nv revoke <url-of-repository> <label>      take a key back
+nv keys <url-of-repository>                the labels of a repository's keys
 nv push <dir>                              send the commits the ref has not seen, then catch up
 nv sync <dir>                              bring the workspace to the ref's tip, its own work merged on top
 nv fetch <dir> [--quiet]                   bring the ref's commits into the store; no file changes
@@ -1157,10 +1164,92 @@ its own (14,716 contents, 1.1 s) and then linked into another:
 What this does not do yet: the request that hands a directory over
 carries every tree object below it each time, so it grows with the number
 of directories and names, though not with the bytes of the files. Taking
-contents over from another repository asks no permission, because nothing
-on the server does. And the first `nv commit` after linking oxc took 1.3 s
+contents over from another repository asked no permission then (it needs
+a key that may read that repository now). And the first `nv commit` after linking oxc took 1.3 s
 where later ones took 70 ms; where that time goes has not been looked
 into.
+
+## Who may read and who may write
+
+The server took anything from anyone who could reach it
+(mizchi/newvcs#29). Every request bears a key now
+(`Authorization: Bearer <key>`), and the server looks at it before it
+reads anything else of the request.
+
+- **The server's own key** is a secret of the deployment, `NV_ADMIN`, of
+  twenty characters or more. Whoever bears it may do anything in every
+  repository, and it alone makes keys. A server given no such secret
+  answers every request with 503: a deployment that forgot it is closed,
+  not open. (`pnpm dev` writes one into `.dev.vars` for the local server,
+  `local-dev-key-not-a-secret`, which is what the tests bear.)
+- **A key of a repository** may read it, or read it and write to it.
+  `nv grant <url> <label> read|write` asks the server to make one: 32
+  random bytes, said once in the answer and kept on the server only as
+  their SHA-256, under the label. `nv keys <url>` lists labels and what
+  each may do; `nv revoke <url> <label>` takes one back, and the next
+  request with it is refused; granting a label again replaces its key.
+  A key opens nothing in a repository it was not given.
+- **The same key for a second repository**: `nv grant <url> <label>
+  read|write <url-of-the-other>` gives the key that has the label there
+  the label here too, by its hash. That is how one person has one key
+  on a server, and how `adopt/trees?from=` is allowed: taking contents
+  over from another repository by naming their ids needs a key that may
+  write to the one and read the other. It asked no permission before.
+- **Reading** is everything that changes nothing (`since`, `refs`, `log`,
+  `locate`, `fetch`, a GET of an object); **writing** is `push`, `adopt`
+  and the upload of a large file. A key that may only read gets 403 on a
+  push before its body is read, so nothing of it reaches the bucket.
+
+Whoever has no key cannot make the server keep anything. Asking whether
+a key opens a repository stores nothing: a repository's tables are made
+when someone with a key first needs them, where before any request for
+any name made them (74 KB each on the local server; an empty 4 KB file
+now, which is the local server's own doing).
+
+On the client a key is kept outside every workspace, because a workspace
+is cloned, forked and handed around: `nv key <url>` reads it from
+standard input (so that it is in no shell history and no list of
+processes) and keeps it in `~/.config/nv/keys` (`NV_KEYS` names another
+file), which is created for its owner alone and is not used at all while
+others may read it. A request bears the key kept for the longest address
+it is under: a repository, an owner, or a whole server. `NV_TOKEN` gives
+one to a single command. A key is never sent over plain http to another
+machine: the command refuses before it sends anything.
+
+```
+printf '%s\n' "$NV_ADMIN" | nv key https://nv.example.com     # the deployer, once
+nv grant https://nv.example.com/me/project ann write > ann.key  # and hands ann.key to Ann
+nv key https://nv.example.com/me/project < ann.key              # Ann, once
+nv clone https://nv.example.com/me/project main
+```
+
+What it costs: the server asks the repository's object whom a key
+belongs to before it does anything, one more round trip to it. With
+`server/test/bench.ts` cut down to its second row (31 pushes each, three
+runs, the local server on a 4-core Linux VM, far slower than the machine
+of the table in "Pushing at once"): a push of one path took 24.9, 28.2
+and 29.7 ms before; 24.3, 29.7 and 31.1 ms with the server's own key,
+which is compared without asking the repository; 30.8, 33.6 and 34.4 ms
+with a key of the repository. About 4 ms a request here, the same for a
+push of 1,000 paths (539 to 634 ms before, 575 to 606 after). Keeping
+the answer in the worker for some seconds would take it away, and a key
+taken back would open the repository for those seconds: not done.
+
+Speaking https at all was missing from the client: `ureq` was built
+without TLS, so a deployed server could not have been reached. It is
+built with `rustls` and the system's certificates now (`SSL_CERT_FILE`
+too), and each request goes through the proxy `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY` names for it, except to this machine and to
+hosts `NO_PROXY` names. Tried against three public https hosts through a
+proxy that re-signs with a CA of its own: each answered 404, and `nv
+clone` said the ref is not there. The price: 127.9 s to 141.6 s to
+build from clean (the same VM), 4.87 MB to 6.19 MB stripped, and a
+dependency tree of 464 lines where it was 393.
+
+Not done: a key that expires; a key for one ref, or for reading some
+paths and not others; a limit on how much or how often a key may write;
+a record of which key pushed which commit; a key anyone may read a
+public repository with.
 
 ## Where the server keeps contents
 
@@ -2648,10 +2737,10 @@ stops.
 - Two writers who each add a file whose names differ only in case both
   land; on a file system that does not tell the names apart, a workspace
   then has one file on disk for the two.
-- The server trusts anyone who can reach it. It checks that contents hash to
-  their names, that a commit decodes, names only paths a tree may have and
-  only contents that are there, not who is writing. Anyone can upload up to
-  the size limit, as often as they like. A file with a sync's markers in it
+- The server knows a writer by a key and by nothing else ("Who may read
+  and who may write"): no expiry, no limit on how much or how often a key
+  may write, no record of which key pushed what, and one permission for
+  all of a repository. A file with a sync's markers in it
   is refused by the client's commit and push whatever became of
   `.nv/conflicts` (mizchi/newvcs#28); the server does not look for them.
 - The store is one segment. Bytes cut from its end take the commits written
@@ -2706,10 +2795,11 @@ stops.
 - A workspace with commits of its own and none of the ref's is not
   brought onto the ref by a sync: it is told to clone, and what it has
   is brought over as files.
-- A repository can take over another's contents by naming their ids when
-  it is handed a directory (`adopt/trees?from=`): with no authentication
-  there is no telling whose they were. This is the linking of a directory
-  of another repository, and it asks no permission.
+- A repository takes over another's contents by naming their ids when it
+  is handed a directory (`adopt/trees?from=`), which is the linking of a
+  directory of another repository. The key that asks has to read the
+  other repository; whoever may read it may take any content of it whose
+  id they know, which is what reading it is.
 - Names that differ only in case, in nv's own Git commands on a file
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only
@@ -2761,9 +2851,7 @@ stops.
   lines and a few messages are worded differently (the exit codes are
   Git's); `nv git add` takes no patterns.
 - `~N` counts recorded states, not restores: a restore is undone with the
-  id it printed, not with `~1`. Taking a linked
-  directory's contents over from another repository asks no permission
-  either.
+  id it printed, not with `~1`.
 - The server keeps contents uncompressed: a pack is the contents of a push
   end to end, the delta chains of the local store do not exist there, and
   nothing is ever collected. Its check of a large upload has only been
@@ -2861,8 +2949,12 @@ cd server && pnpm install
 pnpm test                # the commit encoding, against an id pinned on the Rust side
 pnpm typecheck
 pnpm dev -- --port 8799  # then: NV_SERVER=http://localhost:8799 pnpm test:e2e
-                         # and:  NV_SERVER=http://localhost:8799 cargo test --test remote
+                         # and:  NV_SERVER=http://localhost:8799 node test/keys.ts
+                         # and:  NV_SERVER=http://localhost:8799 NV_TOKEN=local-dev-key-not-a-secret cargo test --test remote
 ```
+
+`pnpm dev` gives the local server a key of its own (`.dev.vars`), which
+the tests bear; a deployment is given its own with the secret `NV_ADMIN`.
 
 ## License
 

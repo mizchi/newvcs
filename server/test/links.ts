@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { blobIdOf, encode, hex, type Commit } from "../src/commit.ts";
+import "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const stamp = Date.now();

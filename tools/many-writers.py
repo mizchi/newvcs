@@ -151,7 +151,9 @@ def ref_seq():
     """Where the server says the ref is."""
     import urllib.request, json
     try:
-        return json.load(urllib.request.urlopen(f"{url}/refs/main", timeout=30))["seq"]
+        key = os.environ.get("NV_TOKEN")
+        asked = urllib.request.Request(f"{url}/refs/main", headers={"Authorization": f"Bearer {key}"} if key else {})
+        return json.load(urllib.request.urlopen(asked, timeout=30))["seq"]
     except Exception:
         return -1
 def seq_of(w):

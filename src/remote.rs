@@ -30,23 +30,65 @@ use std::io::Read;
 /// which has 128 MB for everything; the bucket takes a stream.
 pub const LARGE: usize = 1 << 20;
 
-/// The one client every request goes through: none waits for ever on a server that went quiet.
-fn http() -> &'static ureq::Agent {
-  static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-  AGENT.get_or_init(|| {
-    let mut agent = ureq::AgentBuilder::new();
-    if let Some(quiet) = crate::limits::http_quiet() {
-      // Each request on a connection of its own: a connection kept for the next request is
-      // read without the limit on how long it may stay silent.
-      agent = agent
-        .timeout_connect(quiet.min(std::time::Duration::from_secs(10)))
-        .timeout_read(quiet)
-        .timeout_write(quiet)
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0);
-    }
-    agent.build()
-  })
+/// The proxy a request to `url` goes through, as the environment says it: `HTTPS_PROXY` for
+/// https and `HTTP_PROXY` for http, `ALL_PROXY` for both, in lower case too. None for this
+/// machine, nor for a host `NO_PROXY` names (itself or a domain it is in; `*` is every host).
+fn proxy_for(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+  let (secure, rest) = match url.strip_prefix("https://") {
+    Some(rest) => (true, rest),
+    None => (false, url.strip_prefix("http://")?),
+  };
+  let host = rest.split('/').next().unwrap_or_default();
+  let host = match host.strip_prefix('[') {
+    Some(v6) => v6.split(']').next().unwrap_or_default(),
+    None => host.split(':').next().unwrap_or_default(),
+  }
+  .to_ascii_lowercase();
+  if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+    return None;
+  }
+  let said = |name: &str| env(name).or_else(|| env(&name.to_ascii_lowercase())).filter(|value| !value.trim().is_empty());
+  let spared = said("NO_PROXY").is_some_and(|list| {
+    list.split(',').map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase()).any(|entry| {
+      entry == "*" || (!entry.is_empty() && (host == entry || host.strip_suffix(&entry).is_some_and(|before| before.ends_with('.'))))
+    })
+  });
+  if spared {
+    return None;
+  }
+  said(if secure { "HTTPS_PROXY" } else { "HTTP_PROXY" }).or_else(|| said("ALL_PROXY"))
+}
+
+/// The one way every request goes: none waits for ever on a server that went quiet, and each
+/// goes through the proxy the environment names for its address, if any.
+fn http_to(url: &str) -> Result<ureq::Agent> {
+  static AGENTS: std::sync::Mutex<Vec<(Option<String>, ureq::Agent)>> = std::sync::Mutex::new(Vec::new());
+  let proxy = proxy_for(url, &|name| std::env::var(name).ok());
+  let mut agents = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some((_, agent)) = agents.iter().find(|(through, _)| *through == proxy) {
+    return Ok(agent.clone());
+  }
+  let mut agent = ureq::AgentBuilder::new().try_proxy_from_env(false);
+  if let Some(quiet) = crate::limits::http_quiet() {
+    // Each request on a connection of its own: a connection kept for the next request is
+    // read without the limit on how long it may stay silent.
+    agent = agent
+      .timeout_connect(quiet.min(std::time::Duration::from_secs(10)))
+      .timeout_read(quiet)
+      .timeout_write(quiet)
+      .max_idle_connections(0)
+      .max_idle_connections_per_host(0);
+  }
+  if let Some(through) = &proxy {
+    // Not printed: a proxy's address may have a password in it.
+    agent = agent.proxy(
+      ureq::Proxy::new(through)
+        .map_err(|_| "the proxy the environment names (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY) is not an address of one".to_string())?,
+    );
+  }
+  let agent = agent.build();
+  agents.push((proxy, agent.clone()));
+  Ok(agent)
 }
 
 fn body(response: ureq::Response) -> Result<Vec<u8>> {
@@ -59,16 +101,111 @@ fn body(response: ureq::Response) -> Result<Vec<u8>> {
   Ok(bytes)
 }
 
-/// `(status, body)`; a refusal by the server is an answer, not an error.
-fn send(request: ureq::Request, payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+/// A request by `method` to `url`, and its answer: `(status, body)`. A refusal by the server is
+/// an answer, not an error. All but one: a server
+/// that does not know who asks, or does not let them, says so of every request alike, and what
+/// to do about it is the same wherever it was asked. The request bears the key this user has
+/// for its address, if there is one.
+fn send((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+  let key = crate::keys::for_request(url)?;
+  let request = http_to(url)?.request(method, url);
+  let request = match &key {
+    Some(key) => request.set("Authorization", &format!("Bearer {key}")),
+    None => request,
+  };
   let sent = match payload {
     Some(bytes) => request.send_bytes(bytes),
     None => request.call(),
   };
-  match sent {
-    Ok(response) => Ok((response.status(), body(response)?)),
-    Err(ureq::Error::Status(status, response)) => Ok((status, body(response)?)),
-    Err(e) => Err(format!("cannot reach the server: {e}")),
+  let (status, answer) = match sent {
+    Ok(response) => (response.status(), body(response)?),
+    Err(ureq::Error::Status(status, response)) => (status, body(response)?),
+    Err(e) => return Err(format!("cannot reach the server: {e}")),
+  };
+  if status == 401 || status == 403 {
+    let said = json(&answer).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| format!("HTTP {status}"));
+    // The repository, as `nv key` takes it: scheme, host, owner and name.
+    let repository = url.split('?').next().unwrap_or_default().split('/').take(5).collect::<Vec<_>>().join("/");
+    return Err(match (status, key.is_some()) {
+      (401, false) => format!(
+        "{repository} takes requests only with a key, and this user has none for it. `nv key {repository}` keeps one, read from standard input; NV_TOKEN gives one to a single command."
+      ),
+      _ => format!("the server refused the key sent to {repository}: {said}"),
+    });
+  }
+  Ok((status, answer))
+}
+
+/// A repository's address, as the commands about keys take it.
+fn repository(url: &str) -> Result<String> {
+  let at = crate::keys::address(url)?;
+  if at.split('/').count() != 5 {
+    return Err(format!("`{url}` is not a repository on a server: http(s)://host/<owner>/<repo>"));
+  }
+  Ok(at)
+}
+
+fn label_ok(label: &str) -> Result<()> {
+  let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+  if label.is_empty() || label.len() > 64 || label == "all" || !label.bytes().all(plain) || !label.as_bytes()[0].is_ascii_alphanumeric() {
+    return Err(format!(
+      "`{label}` is not a label for a key: 1 to 64 letters, digits, `.`, `_` and `-`, starting with a letter or a digit, and not `all`"
+    ));
+  }
+  Ok(())
+}
+
+/// The keys of a repository: each label, what it may do, and the hash its key is known by.
+/// Asked with the server's own key.
+pub fn granted(url: &str) -> Result<Vec<(String, String, String)>> {
+  let at = repository(url)?;
+  let (status, answer) = send(("GET", &format!("{at}/keys/all")), None)?;
+  let listed = json(&answer)?;
+  if status != 200 {
+    return Err(format!("the server did not list the keys of {at} ({status}): {}", listed["error"].as_str().unwrap_or_default()));
+  }
+  let field = |row: &serde_json::Value, name: &str| row[name].as_str().unwrap_or_default().to_string();
+  Ok(listed.as_array().into_iter().flatten().map(|row| (field(row, "label"), field(row, "may"), field(row, "hash"))).collect())
+}
+
+/// Make a key of a repository under a label, which may `read` or `write`: the key, which the
+/// server says this once and keeps only the hash of. Or, with `same_as`, give the key that has
+/// this label in another repository the same label here: nothing new to hand to anyone.
+pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<Option<String>> {
+  let at = repository(url)?;
+  label_ok(label)?;
+  if may != "read" && may != "write" {
+    return Err(format!("a key may `read` or `write`, not `{may}`"));
+  }
+  let hash = match same_as {
+    Some(other) => {
+      let other = repository(other)?;
+      let known = granted(&other)?.into_iter().find(|(known, _, _)| known == label);
+      Some(known.ok_or_else(|| format!("{other} has no key labelled `{label}`"))?.2)
+    }
+    None => None,
+  };
+  let query = hash.map(|hash| format!("&hash={hash}")).unwrap_or_default();
+  let (status, answer) = send(("POST", &format!("{at}/keys/{label}?may={may}{query}")), Some(b""))?;
+  let made = json(&answer)?;
+  if status != 200 {
+    return Err(format!("the server made no key ({status}): {}", made["error"].as_str().unwrap_or_default()));
+  }
+  match same_as {
+    Some(_) => Ok(None),
+    None => Ok(Some(made["key"].as_str().ok_or("the server's answer has no key in it")?.to_string())),
+  }
+}
+
+/// Take a key back: whoever has it is refused from here on.
+pub fn revoke(url: &str, label: &str) -> Result<()> {
+  let at = repository(url)?;
+  label_ok(label)?;
+  let (status, answer) = send(("DELETE", &format!("{at}/keys/{label}")), None)?;
+  match status {
+    204 => Ok(()),
+    404 => Err(format!("{at} has no key labelled `{label}`")),
+    _ => Err(format!("the server did not take the key back ({status}): {}", String::from_utf8_lossy(&answer))),
   }
 }
 
@@ -194,7 +331,7 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
   // by themselves, in one answer. The files are fetched like any others, if they are in view.
   if !dirs.is_empty() {
     let asked: String = dirs.iter().map(|id| hex(id) + "\n").collect();
-    let (status, answer) = send(http().post(&format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
+    let (status, answer) = send(("POST", &format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
     if status != 200 {
       return Err(format!("the server did not hand over a directory a commit names ({status})"));
     }
@@ -268,7 +405,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   if ws.pushed.is_some() {
     return Ok(true);
   }
-  let (status, _) = send(http().get(&format!("{url}/refs/{name}")), None)?;
+  let (status, _) = send(("GET", &format!("{url}/refs/{name}")), None)?;
   if status == 404 {
     return Ok(false);
   }
@@ -282,14 +419,14 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
       ids.extend_from_slice(&id);
       at = Commit::load(store, &id)?.parents.first().copied();
     }
-    let (status, answer) = send(http().post(&format!("{url}/locate/{name}")), Some(&ids))?;
+    let (status, answer) = send(("POST", &format!("{url}/locate/{name}")), Some(&ids))?;
     if status == 200 {
       let answer = json(&answer)?;
       let (id, seq) = (id_of(&answer["id"])?, answer["seq"].as_u64().unwrap_or(0));
       // Held to the ref's own history: the commit at that position is the one named, or the
       // answer is not taken (seventh pass: one lying answer, the workspace's own commit never
       // pushed, was saved as where it stood, and nothing could be pushed or synced after it).
-      let (status, listed) = send(http().get(&format!("{url}/log/{name}?after={}", seq as i64 - 1)), None)?;
+      let (status, listed) = send(("GET", &format!("{url}/log/{name}?after={}", seq as i64 - 1)), None)?;
       let at = (status == 200).then(|| json(&listed).ok()).flatten();
       let first = at.as_ref().and_then(|at| at.as_array()?.first().cloned());
       let holds = first.as_ref().is_some_and(|row| row["seq"].as_u64() == Some(seq) && id_of(&row["id"]).ok() == Some(id))
@@ -355,7 +492,7 @@ fn hand_over(store: &mut Store, url: &str, links_root: Option<Id>, path: &[u8], 
     None => None,
   };
   let query = from.map(|name| format!("?from={name}")).unwrap_or_default();
-  let (status, answer) = send(http().post(&format!("{url}/adopt/trees{query}")), Some(&body))?;
+  let (status, answer) = send(("POST", &format!("{url}/adopt/trees{query}")), Some(&body))?;
   if status != 200 {
     return Err(format!("the server refused a directory ({status}): {}", String::from_utf8_lossy(&answer)));
   }
@@ -596,7 +733,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
     if bytes.len() >= LARGE {
       // By itself and ahead of the push: it is streamed into the bucket and never passes
       // through the object that orders the ref, which could not hold it.
-      let (status, answer) = send(http().put(&format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
+      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
       if status != 204 {
         return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
       }
@@ -611,7 +748,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   let last = object_id(Kind::Commit, &chain.last().expect("a push carries a commit").encode());
   crate::write_whole(&workspace::unheard(ws), format!("{} {}\n", chain.len(), hex(&last)))?;
   let stated_flag = if stated.is_some() { "&stated=1" } else { "" };
-  let (_, answer) = send(http().post(&format!("{url}/push/{name}?after={}&commits={}{stated_flag}", ws.seq, chain.len())), Some(&body))?;
+  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
   let answer = json(&answer)?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
@@ -755,7 +892,7 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   }
   resume(store, ws, &url, author)?;
   let after = if joining { "-1".to_string() } else { ws.seq.to_string() };
-  let (status, answer) = send(http().get(&format!("{url}/since/{name}?after={after}")), None)?;
+  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={after}")), None)?;
   if joining && status == 404 {
     return Ok(Synced::default());
   }
@@ -832,7 +969,7 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
   if !find_place(store, ws, &url, &name)? {
     return Ok(Fetched { was, ..Default::default() });
   }
-  let (status, answer) = send(http().get(&format!("{url}/since/{name}?after={}", ws.seq)), None)?;
+  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={}", ws.seq)), None)?;
   if status != 200 {
     return Err(format!("the server refused to say where the ref is ({status})"));
   }
@@ -886,7 +1023,7 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
     return Ok((0, 0));
   }
   let asked: String = wanted.iter().map(|(id, _)| hex(id) + "\n").collect();
-  let (status, answer) = send(http().post(&format!("{url}/fetch/objects")), Some(asked.as_bytes()))?;
+  let (status, answer) = send(("POST", &format!("{url}/fetch/objects")), Some(asked.as_bytes()))?;
   if status != 200 {
     return Err(format!("the server refused to hand over file contents ({status})"));
   }
@@ -906,7 +1043,7 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
     if !asked {
       return Err(format!("the server named {id} as a large file, which was not asked for"));
     }
-    let (status, bytes) = send(http().get(&format!("{url}/objects/{id}")), None)?;
+    let (status, bytes) = send(("GET", &format!("{url}/objects/{id}")), None)?;
     if status != 200 {
       return Err(format!("the server did not hand over the large file {id} ({status})"));
     }
@@ -2074,4 +2211,37 @@ compared
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::proxy_for;
+
+  #[test]
+  fn a_request_goes_through_the_proxy_the_environment_names_for_it() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+      move |name: &str| pairs.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string())
+    };
+    let both = env(&[("HTTPS_PROXY", "http://p:1"), ("http_proxy", "http://q:2"), ("NO_PROXY", "internal.example, .corp ,10.0.0.1")]);
+    assert_eq!(proxy_for("https://nv.example.com/a/b", &both).as_deref(), Some("http://p:1"));
+    assert_eq!(proxy_for("http://nv.example.com/a/b", &both).as_deref(), Some("http://q:2"));
+    // This machine is never reached through a proxy, nor a host the environment spares.
+    for url in [
+      "http://localhost:8799/a/b",
+      "http://127.0.0.1/a",
+      "http://[::1]:8799/a/b",
+      "https://internal.example/a",
+      "https://x.internal.example:8443/a",
+      "https://nv.corp/a",
+      "http://10.0.0.1/a",
+    ] {
+      assert_eq!(proxy_for(url, &both), None, "{url}");
+    }
+    // A name that only ends like a spared one is not it.
+    assert_eq!(proxy_for("https://notinternal.example/a", &both).as_deref(), Some("http://p:1"));
+    assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("ALL_PROXY", "http://all:3")])).as_deref(), Some("http://all:3"));
+    assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTPS_PROXY", "http://p:1"), ("no_proxy", "*")])), None);
+    assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTP_PROXY", "http://q:2")])), None);
+    assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTPS_PROXY", " ")])), None);
+  }
 }

@@ -107,6 +107,19 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv clone <url-of-repository> <ref> [<dir>]
         A new workspace of a ref, taken from the server from its first commit
         (a ref started on history imported from Git needs that import instead)
+  nv key <url> [--forget]
+        Keep the key a server gave for a repository (or for all of a server:
+        http(s)://host), read from standard input; every request below that
+        address bears it. Kept in ~/.config/nv/keys, for this user alone.
+        NV_TOKEN gives a key to one command instead.
+  nv grant <url-of-repository> <label> read|write [<url-of-another-repository>]
+        With the server's own key: make a key of the repository and print it,
+        once. Given another repository, the key that has the label there is
+        given this repository too, and there is no new key to hand over
+  nv revoke <url-of-repository> <label>
+        Take a key back
+  nv keys <url-of-repository>
+        The labels of a repository's keys, and what each may do
   nv push <dir>
         Send the published commits the ref has not seen, then catch up with it
   nv sync <dir>
@@ -996,6 +1009,42 @@ fn run(args: &[String]) -> Result<()> {
       let (url, name) = server_ref(arg(2)?, arg(3)?)?;
       Workspace::open(Path::new(arg(1)?))?.set_remote(url, name)?;
     }
+    "key" => {
+      let url = arg(1)?;
+      if args.iter().any(|a| a == "--forget") {
+        if !newvcs::keys::kept(url)? {
+          return Err(format!("no key is kept for {}", url.trim_end_matches('/')));
+        }
+        newvcs::keys::keep(url, None)?;
+      } else {
+        // From standard input, so that it is in no list of commands run and no list of processes.
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the key from standard input: {e}"))?;
+        let path = newvcs::keys::keep(url, Some(line.trim()))?;
+        println!("kept in {}", path.display());
+      }
+    }
+    "keys" => {
+      for (label, may, hash) in remote::granted(arg(1)?)? {
+        println!("{may:5} {label}  {}", &hash[..hash.len().min(12)]);
+      }
+    }
+    "grant" => {
+      match remote::grant(arg(1)?, arg(2)?, arg(3)?, args.get(4).map(String::as_str))? {
+        // The key and nothing else on standard output: it is said once, and is for a file or a pipe.
+        Some(key) => {
+          eprintln!("`{}` may {} {}. The key, which the server will not say again:", arg(2)?, arg(3)?, arg(1)?.trim_end_matches('/'));
+          println!("{key}");
+        }
+        None => {
+          eprintln!("the key `{}` has in {} may {} {} too", arg(2)?, args[4].trim_end_matches('/'), arg(3)?, arg(1)?.trim_end_matches('/'))
+        }
+      }
+    }
+    "revoke" => {
+      remote::revoke(arg(1)?, arg(2)?)?;
+      eprintln!("the key `{}` opens nothing in {} any more", arg(2)?, arg(1)?.trim_end_matches('/'));
+    }
     "clone" => {
       let (url, name) = server_ref(arg(1)?, arg(2)?)?;
       // Into a directory named after the repository, unless one is given.
@@ -1410,6 +1459,10 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
   ("clone", 2, 3, &[]),
+  ("key", 1, 1, &["--forget"]),
+  ("keys", 1, 1, &[]),
+  ("grant", 3, 4, &[]),
+  ("revoke", 2, 2, &[]),
   ("push", 1, 1, &["--no-sync", "--quiet"]),
   ("sync", 1, 1, &["--quiet"]),
   ("fetch", 1, 1, &["--quiet"]),

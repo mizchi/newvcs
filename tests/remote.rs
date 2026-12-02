@@ -259,7 +259,8 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let pushed = writer.push().unwrap();
   assert_eq!((pushed.contents_sent, pushed.large_sent), (51, 1), "the large file went by itself");
   // The repository has fifty-one contents in two objects of the bucket: one pack, one large file.
-  let storage: serde_json::Value = serde_json::from_str(&sh(&root, &format!("curl -s {url}/storage/now"))).unwrap();
+  let storage: serde_json::Value =
+    serde_json::from_str(&sh(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap();
   assert_eq!(
     (storage["contents"].as_u64(), storage["packs"].as_u64(), storage["direct"].as_u64()),
     (Some(51), Some(1), Some(1)),
@@ -3991,4 +3992,92 @@ fn git_moved_on_after_a_sync_was_killed_is_followed_with_what_the_sync_never_fet
     ann.sync().unwrap();
     assert_eq!(ann.read(&format!("mine{n}.txt")).as_deref(), Some("mine\n"), "killed at {point}: {said}\nthen: {after}");
   }
+}
+
+#[test]
+fn a_repository_is_read_and_written_by_those_given_a_key() {
+  // mizchi/newvcs#29: the server took anything from anyone. A request bears a key now, kept by
+  // `nv key` outside every workspace; the server's own key makes the keys of a repository.
+  let Some((root, url)) = shared_file("keys") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  // Each of them a user with a keys file of their own, and no key from the environment.
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+
+  // Nobody: refused, told what to do, and nothing written.
+  let (code, said) = run("nobody", &format!("$NV clone {url} main nobody 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv key ") && said.contains(&url), "{said}");
+  assert!(!root.join("nobody").exists(), "{said}");
+
+  // The server's own key, kept for the whole server, makes two keys of the repository.
+  let (code, said) = run("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  assert_eq!(code, 0, "{said}");
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(root.join("keys-admin")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the keys are their owner's alone");
+  }
+  let (code, ann_key) = run("admin", &format!("$NV grant {url} ann write 2>/dev/null"));
+  assert_eq!(code, 0, "{ann_key}");
+  assert!(ann_key.starts_with("nv_") && ann_key.trim().len() == 67, "{ann_key}");
+  let (code, bob_key) = run("admin", &format!("$NV grant {url} bob read 2>/dev/null"));
+  assert_eq!(code, 0, "{bob_key}");
+  let (code, said) = run("admin", &format!("$NV keys {url}"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("write ann") && said.contains("read  bob"), "{said}");
+  assert!(!said.contains(ann_key.trim()) && !said.contains(bob_key.trim()), "the list says no key: {said}");
+
+  // Ann writes: she starts the ref.
+  let start = format!(
+    "git clone -q repo ann && cd ann && $NV adopt . >/dev/null && $NV remote . {url} main && echo a > ann.txt && git add ann.txt && git commit -qm ann && $NV push . 2>&1"
+  );
+  let (code, said) = run("ann", &format!("printf '%s' '{}' | $NV key {url} >/dev/null && {start}", ann_key.trim()));
+  assert_eq!(code, 0, "{said}");
+
+  // Bob reads, and may not write: his push is refused, and his commit is still his.
+  let (_, said) = run(
+    "bob",
+    &format!(
+      "printf '%s' '{}' | $NV key {url} >/dev/null && git clone -q repo bob && cd bob && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cat ann.txt && echo b > bob.txt && $NV commit . bob >/dev/null && $NV push . 2>&1; echo \"push $?\"; $NV pending . | head -3",
+      bob_key.trim()
+    ),
+  );
+  assert!(said.starts_with("a\n"), "bob read what ann wrote: {said}");
+  assert!(said.contains("may read") && said.contains("not write") && said.contains("push 2"), "{said}");
+  assert!(said.contains("bob"), "the commit is still pending: {said}");
+
+  // A keys file others may read is not used, and says how to mend it.
+  let (code, said) = run(
+    "bob",
+    "chmod 644 keys-bob && $NV sync bob 2>&1; echo \"sync $?\"; chmod 600 keys-bob && $NV sync bob >/dev/null 2>&1; echo \"then $?\"",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("chmod 600") && said.contains("sync 2") && said.contains("then 0"), "{said}");
+
+  // Taken back: Ann's key opens nothing; forgotten: she is nobody again.
+  let (code, said) = run("admin", &format!("$NV revoke {url} ann 2>&1 && $NV revoke {url} ann 2>&1"));
+  assert_ne!(code, 0, "a key is taken back once: {said}");
+  assert!(said.contains("no key labelled `ann`"), "{said}");
+  let (code, said) = run("ann", "$NV sync ann 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("refused the key") && said.contains("opens nothing"), "{said}");
+  let (code, said) = run("ann", &format!("$NV key {url} --forget && $NV sync ann 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv key "), "{said}");
+  let (code, said) = run("ann", &format!("$NV key {url} --forget 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("no key is kept"), "{said}");
+
+  // A key does not leave this machine but by https: refused before anything is sent.
+  let (code, said) = script(&root, "NV_TOKEN=some-key $NV clone http://example.com/a/b main elsewhere 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("not sent over http") && !root.join("elsewhere").exists(), "{said}");
+  let (code, said) = run("ann", "echo k | $NV key http://example.com/a/b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("https"), "{said}");
 }

@@ -20,6 +20,7 @@ pub mod git;
 pub mod gitcli;
 pub mod ignore;
 pub mod index;
+pub mod keys;
 pub mod limits;
 pub mod links;
 pub mod manifest;
