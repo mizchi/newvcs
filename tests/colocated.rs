@@ -59,10 +59,7 @@ fn a_shallow_clone_is_refused_whole_and_adopted_once_it_is_deepened() {
   let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-shallow");
   let _ = std::fs::remove_dir_all(&base);
   std::fs::create_dir_all(base.join("full")).unwrap();
-  ok(
-    &base.join("full"),
-    "git init -q -b main . && for n in 1 2 3; do echo $n > a.txt && git add -A && git commit -q -m $n; done",
-  );
+  ok(&base.join("full"), "git init -q -b main . && for n in 1 2 3; do echo $n > a.txt && git add -A && git commit -q -m $n; done");
   ok(&base, "git clone -q --depth 1 file://$PWD/full shallow");
   let dir = base.join("shallow");
   let before = ok(&dir, "find . -path ./.git/objects -prune -o -type f -print | sort | xargs cksum");
