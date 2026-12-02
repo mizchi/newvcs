@@ -56,3 +56,4 @@
 54-what-is-untracked.sh
 55-what-is-in-the-way-and-what-is-ignored.sh
 56-names-a-file-system-folds.sh
+57-a-file-that-became-a-directory.sh

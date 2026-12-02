@@ -1353,6 +1353,9 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
     PathBuf::from(format!("{}/{source}", here.display()))
   };
   if !origin.is_dir() {
+    if source.starts_with("http://") || source.starts_with("https://") {
+      return unsupported(format_args!("clone {source}` (a ref of an nv server is taken with `nv clone <url> <ref> [<dir>]`)"));
+    }
     return unsupported(format_args!("clone {source}` (only a Git repository on this machine)"));
   }
   let root = at.join(dir);
@@ -1835,6 +1838,19 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
 fn unstage(repo: &Repo, paths: &[Vec<u8>]) -> Res<()> {
   let mut staged = repo.staged();
   staged.retain(|path, _| !under(paths, path));
+  // A file of HEAD's back in the index takes the place of a file added where one of its
+  // directories is: the index holds a name as a file or as a directory, not both.
+  if staged.values().any(|entry| entry.is_some()) {
+    for (path, _) in repo.ws.load_index().entries() {
+      if under(paths, &path) {
+        for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+          if staged.get(&path[..at]).is_some_and(|entry| entry.is_some()) {
+            staged.remove(&path[..at]);
+          }
+        }
+      }
+    }
+  }
   repo.set_staged(&staged)?;
   if repo.merging().is_some() {
     let mut unmerged = repo.unmerged();
@@ -2354,6 +2370,10 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
   let holding: std::collections::HashSet<&[u8]> =
     tracked.iter().flat_map(|p| p.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &p[..at])).collect();
   let holds_tracked = |dir: &[u8]| holding.contains(dir);
+  // A directory under the name of a file the index has is not listed, as Git, which asks the
+  // index about the name without its `/`, lists nothing for it.
+  let files: std::collections::HashSet<&[u8]> = tracked.iter().map(|p| p.as_slice()).collect();
+  untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
   let mut lines: Vec<Line> = Vec::new();
   for (path, state) in &states {
     if state.untracked() {

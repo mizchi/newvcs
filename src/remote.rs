@@ -329,7 +329,9 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     }
     batch = 4096;
   }
-  Err("the ref's history does not reach any commit of this workspace; check out a newer commit".to_string())
+  Err(format!(
+    "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
+  ))
 }
 
 /// Hand the server a directory: every tree object from `dir` down, in one
@@ -745,15 +747,25 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   }
   settled(store, ws)?;
   let knew = ws.pushed;
-  if !find_place(store, ws, &url, &name)? {
+  // A workspace with no commit of its own has no place on the ref to ask for: it takes the ref
+  // from its first commit.
+  let joining = ws.base.is_none() && ws.pushed.is_none();
+  if !joining && !find_place(store, ws, &url, &name)? {
     return Ok(Synced::default());
   }
   resume(store, ws, &url, author)?;
-  let (status, answer) = send(http().get(&format!("{url}/since/{name}?after={}", ws.seq)), None)?;
+  let after = if joining { "-1".to_string() } else { ws.seq.to_string() };
+  let (status, answer) = send(http().get(&format!("{url}/since/{name}?after={after}")), None)?;
+  if joining && status == 404 {
+    return Ok(Synced::default());
+  }
   if status != 200 {
     return Err(format!("the server refused to say where the ref is ({status})"));
   }
   let answer = json(&answer)?;
+  if joining {
+    whole_history(store, &url, &name, &answer)?;
+  }
   let tip = Tip { id: id_of(&answer["tip"])?, seq: answer["seq"].as_u64().unwrap_or(0) };
   if Some(tip.id) == ws.pushed {
     // Nothing came, though the workspace may have learnt where it stands: kept. And a push not
@@ -782,6 +794,22 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   // Those of the ref's commits since the workspace last looked that are not its own, landed.
   done.commits = came.saturating_sub(done.own_landed);
   Ok(done)
+}
+
+/// For a workspace with no commit, which takes a ref from its first commit: the commits come into
+/// the store, and the first of them has to stand on nothing, or on a commit the store has. A ref
+/// started on top of history imported from Git stands on a commit the server was never given.
+fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::Value) -> Result<()> {
+  let first = answer["since"].as_array().and_then(|steps| steps.first());
+  let parent =
+    first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
+  if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
+    return Err(format!(
+      "`{name}` was started on top of commit {}, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nImport that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> <rev> <dir>; nv remote <dir> {url} {name}; nv sync <dir>",
+      &hex(&parent)[..12]
+    ));
+  }
+  Ok(())
 }
 
 /// What a fetch found: the ref's tip as the workspace had seen it, the tip now, and how many of

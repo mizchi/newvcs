@@ -56,6 +56,7 @@ nv commit <dir> <message>                  publish the snapshots since the last 
 nv log <dir>                               the workspace's operations
 
 nv remote <dir> <url-of-repository> <ref>  point the workspace at a server: http://host/<owner>/<repo>
+nv clone <url-of-repository> <ref> [<dir>] a new workspace of a ref, taken from the server
 nv push <dir>                              send the commits the ref has not seen, then catch up
 nv sync <dir>                              bring the workspace to the ref's tip, its own work merged on top
 nv fetch <dir> [--quiet]                   bring the ref's commits into the store; no file changes
@@ -2469,6 +2470,35 @@ its own commands and in `nv git`. These are checked on macOS (APFS) by a
 job of GitHub Actions that runs the tests and the Git compatibility cases
 there, beside real Git; case 56 has each of them.
 
+Fixed since (mizchi/newvcs#39, #32, and what #38 came to):
+
+- In nv's own Git commands, `restore --staged` of a file below a
+  directory that had become a file left that file staged beside it, where
+  Git's index holds a name as a file or as a directory and never both;
+  and status listed `?? f/` for a directory standing where the index has
+  the file `f`, where Git lists nothing. Case 57 has both. `reset --hard`
+  still refuses where a file or directory nobody tracks stands in the
+  place of a tracked one, which Git removes: nv removes only what it can
+  give back, and says which file is in the way.
+- There was no way to take a ref from a server without a commit of it:
+  every writer had to import the same Git history first, and a ref
+  started from a first commit made again (amended) could be synced by
+  nobody who had the old one. `nv clone <url> <ref> [<dir>]` makes a
+  workspace of a ref from its first commit, and `nv sync` in a workspace
+  with no commit does the same. A workspace whose commits the ref's
+  history never reaches is told so, with the command that takes the ref
+  as it is. A ref started on history imported from Git still stands on a
+  commit the server was never given: a clone of it is refused, saying so,
+  and that import is the way in.
+- A push that moves commits onto a newer tip was reported, once, to say
+  it had caught up when it had not. A tester written for it (three
+  writers on one ref, with nv alone and beside Git, pushes one at a time
+  and two at once, an observer's log of the ref as the order of things)
+  held every push that said it landed to its word: everything the ref
+  had by then in its files, Git in step, and a sync straight after
+  changing nothing. 14 seeds, about 540 pushes of which 291 pairs raced:
+  none failed. Left as not reproduced.
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2639,9 +2669,12 @@ stops.
   though Git on Linux holds it. nv checks a tree for such names once,
   the first time it is checked out on a file system that folds them.
 - Each request to a server is made on a new connection.
-- A ref started by a push of a commit its other writers do not have (an
-  amended first commit) cannot be synced by them: "the ref's history does
-  not reach any commit of this workspace". The push is not refused.
+- A ref started on history imported from Git cannot be cloned from the
+  server alone: the commit it stands on was never sent. Whoever joins it
+  imports that repository first.
+- A workspace with commits of its own and none of the ref's is not
+  brought onto the ref by a sync: it is told to clone, and what it has
+  is brought over as files.
 - A repository can take over another's contents by naming their ids when
   it is handed a directory (`adopt/trees?from=`): with no authentication
   there is no telling whose they were. This is the linking of a directory
@@ -2649,13 +2682,10 @@ stops.
 - Names that differ only in case, in nv's own Git commands on a file
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only
-  the case, then `reset --soft`, is published as a removal. A file
-  replaced by a directory is listed as `?? f/`, where Git lists nothing.
+  the case, then `reset --soft`, is published as a removal.
 - A command killed while it writes where the workspace stands can leave a
   temporary file in `.nv` (one at most of each kind).
-- Found by the ninth round and not yet fixed: a push that moves commits
-  onto a newer tip can report having caught up when it has not (the next
-  sync does). A reviewer of that round once saw a killed push leave an
+- A reviewer of the ninth round once saw a killed push leave an
   uncommitted edit as a commit; 500 tries on a later build, and 520 rounds
   on this one (a new file and an edit uncommitted, the push killed at a
   random moment or at each of its kill points, another writer pushing
@@ -2663,10 +2693,9 @@ stops.
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
-- In nv's own Git commands: `restore --staged` of one side of a file that
-  became a directory leaves the other side staged; `reset --hard` refuses
-  where an untracked file stands in the place of a tracked directory (Git
-  removes the file).
+- In nv's own Git commands: `reset --hard` refuses where an untracked
+  file stands in the place of a tracked directory, or an untracked
+  directory in the place of a tracked file (Git removes them).
 - Beside Git, restoring a state after `git reset --hard` to an older
   commit brings back, as changes on the commit Git is on, files the
   commits reset away had, as `git checkout <state> -- .` does there; if

@@ -104,6 +104,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv remote <dir> <url-of-repository> <ref>
         Point the workspace at a server: http://host/<owner>/<repo> and a ref,
         e.g. http://localhost:8799/me/project main
+  nv clone <url-of-repository> <ref> [<dir>]
+        A new workspace of a ref, taken from the server from its first commit
+        (a ref started on history imported from Git needs that import instead)
   nv push <dir>
         Send the published commits the ref has not seen, then catch up with it
   nv sync <dir>
@@ -990,20 +993,41 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "remote" => {
-      let url = arg(2)?.trim_end_matches('/');
-      let named = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .map(|rest| rest.split('/').filter(|part| !part.is_empty()).count());
-      if named != Some(3) {
-        return Err(format!("`{url}` is not a repository on a server: http://host/<owner>/<repo>"));
-      }
-      let name = arg(3)?;
-      let parts_ok = name.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
-      if !parts_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
-        return Err(format!("`{name}` is not a name for a ref: letters, digits, `-`, `_`, `.` and `/`"));
-      }
+      let (url, name) = server_ref(arg(2)?, arg(3)?)?;
       Workspace::open(Path::new(arg(1)?))?.set_remote(url, name)?;
+    }
+    "clone" => {
+      let (url, name) = server_ref(arg(1)?, arg(2)?)?;
+      // Into a directory named after the repository, unless one is given.
+      let dir = match args.get(3) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(url.rsplit('/').next().unwrap_or_default()),
+      };
+      if dir.exists() && std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_some()) {
+        return Err(format!("`{}` is there already, and is not an empty directory: nothing was written", dir.display()));
+      }
+      let was_there = dir.exists();
+      let cloned = (|| -> Result<(remote::Synced, PathBuf)> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        workspace::init(&dir)?;
+        newvcs::write_whole(&dir.join(".nv").join("git-head"), format!("ref: {name}\n"))?;
+        let mut ws = Workspace::open(&dir)?;
+        ws.set_remote(url, name)?;
+        let mut store = Store::open(&ws.store)?;
+        let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
+        if ws.base.is_none() {
+          return Err(format!("`{name}` is not a ref of {url}: nothing was written"));
+        }
+        Ok((done, ws.root))
+      })();
+      match cloned {
+        Ok((done, root)) => println!("{} into {} in {:.0} ms", describe(&done, &root), dir.display(), ms(started)),
+        Err(why) => {
+          // A clone that did not come about leaves nothing that would pass for a workspace.
+          let _ = if was_there { std::fs::remove_dir_all(dir.join(".nv")) } else { std::fs::remove_dir_all(&dir) };
+          return Err(why);
+        }
+      }
     }
     "push" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
@@ -1343,6 +1367,23 @@ fn print_stats(store: &Store) {
   }
 }
 
+/// A repository on a server and a ref of it, as given on the command line: held to their forms.
+fn server_ref<'a>(url: &'a str, name: &'a str) -> Result<(&'a str, &'a str)> {
+  let url = url.trim_end_matches('/');
+  let named = url
+    .strip_prefix("http://")
+    .or_else(|| url.strip_prefix("https://"))
+    .map(|rest| rest.split('/').filter(|part| !part.is_empty()).count());
+  if named != Some(3) {
+    return Err(format!("`{url}` is not a repository on a server: http://host/<owner>/<repo>"));
+  }
+  let parts_ok = name.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+  if !parts_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+    return Err(format!("`{name}` is not a name for a ref: letters, digits, `-`, `_`, `.` and `/`"));
+  }
+  Ok((url, name))
+}
+
 /// Every command but `git` and `hook`: how many arguments it takes besides options, and its options.
 const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("import", 2, 4, &[]),
@@ -1368,6 +1409,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("since", 2, 2, &["--recorded", "--tracked"]),
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
+  ("clone", 2, 3, &[]),
   ("push", 1, 1, &["--no-sync", "--quiet"]),
   ("sync", 1, 1, &["--quiet"]),
   ("fetch", 1, 1, &["--quiet"]),

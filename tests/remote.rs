@@ -3847,3 +3847,109 @@ fn going_back_or_syncing_does_not_bring_back_or_write_over_what_others_did() {
   assert!(pending(&mut dan).is_empty());
   dan.push().unwrap();
 }
+
+/// A script in a directory, with `$NV` and an identity; its exit code and all it printed.
+fn script(dir: &Path, script: &str) -> (i32, String) {
+  let out = common::bounded(
+    Command::new("sh")
+      .arg("-c")
+      .arg(script)
+      .current_dir(dir)
+      .env("NV", env!("CARGO_BIN_EXE_nv"))
+      .env("GIT_AUTHOR_NAME", "a")
+      .env("GIT_AUTHOR_EMAIL", "a@example.com")
+      .env("GIT_COMMITTER_NAME", "c")
+      .env("GIT_COMMITTER_EMAIL", "c@example.com")
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .env("GIT_CONFIG_SYSTEM", "/dev/null"),
+  );
+  (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
+  let Some((root, url)) = shared_file("clone") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    let (code, said) = script(&root.join(dir), text);
+    assert_eq!(code, 0, "{text}\n{said}");
+    said
+  };
+  // A ref started from nothing: every commit of it is on the server.
+  run(
+    "ann",
+    &format!(
+      "$NV git init -q -b main . && echo one > a.txt && mkdir d && echo x > d/x.txt && $NV git add -A && $NV git commit -qm first \
+       && echo two > a.txt && $NV git commit -qam second && $NV remote . {url} main && $NV push . >/dev/null"
+    ),
+  );
+  // Taken whole by someone who has no commit of it: the files, the history, Git's ids.
+  let said = run(".", &format!("$NV clone {url} main bob"));
+  assert!(said.contains("caught up 2 commits"), "{said}");
+  assert_eq!(run("bob", "cat a.txt d/x.txt && $NV git status --porcelain"), "two\nx\n");
+  assert_eq!(run("bob", "$NV git log --format='%H %s'"), run("ann", "$NV git log --format='%H %s'"));
+  // And written to from there, as from anywhere.
+  run("bob", "echo three > a.txt && $NV git commit -qam third && $NV push . >/dev/null");
+  run("ann", "$NV sync . >/dev/null");
+  assert_eq!(run("ann", "cat a.txt && $NV git log --format=%s"), "three\nthird\nsecond\nfirst\n");
+  // Into the directory named after the repository, when none is given; never over files.
+  let name = url.rsplit('/').next().unwrap().to_string();
+  run(".", &format!("$NV clone {url} main >/dev/null && test -f {name}/a.txt"));
+  let (code, said) = script(&root, &format!("$NV clone {url} main bob"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("not an empty directory"), "{said}");
+  // A ref the server does not have, and an empty workspace asked to sync one that it has.
+  let (code, said) = script(&root, &format!("$NV clone {url} nowhere cat; ls cat 2>/dev/null"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("`nowhere` is not a ref of") && !root.join("cat").exists(), "{said}");
+  run("dan", &format!("$NV git init -q -b main . && $NV remote . {url} main && $NV sync . >/dev/null && test \"$(cat a.txt)\" = three"));
+  // With a file of its own under a name the ref has: kept, as any uncommitted change is.
+  let (code, said) = script(
+    &root,
+    &format!("mkdir eve && cd eve && $NV git init -q -b main . && echo mine > a.txt && $NV remote . {url} main && $NV sync .; cat a.txt"),
+  );
+  assert!(code == 0 || code == 1, "{said}");
+  assert!(said.contains("mine"), "what was there is not written over: {said}");
+
+  // A ref started on history imported from Git stands on a commit the server never had: said,
+  // with nothing left behind.
+  let other = format!("{url}-imported");
+  let mut zed = Peer::new(&root, "zed", &[], &other);
+  zed.write("a.txt", "zed\n");
+  zed.commit("zed");
+  zed.push().unwrap();
+  let (code, said) = script(&root, &format!("$NV clone {other} main fay; ls fay 2>/dev/null"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("which the server was never given") && said.contains("nv import") && !root.join("fay").exists(), "{said}");
+}
+
+#[test]
+fn a_ref_started_from_other_commits_says_how_it_is_taken() {
+  // mizchi/newvcs#32: two workspaces of one first commit; one makes that commit again and starts
+  // the ref with it. The other has no commit of the ref's, and is told what to do.
+  let Some((root, url)) = shared_file("strand") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    script(&root.join(dir), text)
+  };
+  let (code, said) =
+    run("ann", "$NV git init -q -b main . && echo one > a.txt && $NV git add -A && $NV git commit -qm first && $NV fork . ../bob");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("ann", &format!("echo more >> a.txt && $NV git commit -qa --amend -m 'first, again' && $NV remote . {url} main && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("bob", &format!("echo bob > b.txt && $NV git add -A && $NV git commit -qm bob && $NV remote . {url} main && $NV sync ."));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains(&format!("nv clone {url} main")), "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("bob/a.txt")).unwrap(), "one\n", "nothing was touched");
+  // As told: the ref in a new workspace, and bob's file brought over and pushed.
+  let (code, said) = run(
+    ".",
+    &format!(
+      "$NV clone {url} main bob2 >/dev/null && cp bob/b.txt bob2/ && cd bob2 && $NV git add -A && $NV git commit -qm bob && $NV push . && $NV git log --format=%s"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("bob\nfirst, again\n"), "{said}");
+}
