@@ -2673,6 +2673,37 @@ next one 1.1: on a file system without clones each file of the first is
 written twice, into the tree the store keeps and from there into the
 workspace, and that tree is 400 MB of tmpfs for 61 MB of files.
 
+Fixed since (mizchi/newvcs#36), of large files: a delta saw only the last
+megabyte of the version it was made against (zstd, at the level used here
+and given a dictionary, reads no more of it), so a file of more than a
+megabyte or two with a byte changed near its start was stored whole again;
+recording one held four copies of it in memory; and every command that
+opened a store read into memory all of its segment that the index did not
+yet cover, which for a store with one large file was the file. A version
+of 512 KB or more is now matched against over long distances and used
+where it lies, not copied (a smaller one is compressed against as before,
+to the same bytes); a large object that is stored as it is, is written
+from where it lies, one that does not compress is found out from a sample
+of it, and one of more than 8 MB is not kept in memory once written;
+opening a store reads what each record says of itself and steps over the
+rest. Found on the way: a file that begins with the four bytes a zstd
+dictionary begins with could not have its next version recorded at all
+("Allocation error"), since zstd read it as a dictionary. On a 4-core Linux
+VM, tmpfs, a file of 1.5 GB of random bytes:
+
+| | Before | After |
+| --- | --- | --- |
+| Recording it (`nv snapshot`) | 6.8 s, 6.1 GB at most | 3.1 s, 3.1 GB |
+| Recording it with one byte changed | 12.8 s, 6.2 GB, 1,610 MB more in the store | 7.4 s, 3.2 GB, 2.7 MB more |
+| `nv status` afterwards | 2.0 s, 3.1 GB | 13 MB, at once |
+| `nv commit` of it | 2.6 s, 1.5 GB | 1.8 s, 1.5 GB |
+
+What is left: a file of 4 GiB or more is refused, since a record says how
+long its object is in four bytes; a version of more than 2 GiB is beyond
+what a delta can reach back; a file is read whole to be recorded, and held
+whole to be written, so memory is still a multiple of the largest file;
+and nothing fetches a large file only when it is opened.
+
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
 from `mark` and `restore` as the rule says it is written: a file of LF lines
@@ -2954,9 +2985,12 @@ stops.
   and the whole history has not been exported again. It writes loose
   objects, one file each, and into a repository that has packs it asks Git
   about every object.
-- A file of 4 GiB or more is refused. Recording a large file holds several
-  copies of it in memory (6 GB for a file of 1.5 GB), and a byte changed in
-  one stores it whole again.
+- A file of 4 GiB or more is refused. Recording a large file holds it
+  twice in memory, and three times while a delta against the version
+  before is made (3.1 and 3.2 GB for a file of 1.5 GB, where it was 6.1:
+  mizchi/newvcs#36); a diff of a changed one holds both versions. A byte
+  changed in a large file is stored as a delta (tried at 1.5 GB); a delta
+  reaches back 2 GiB at most, so a larger file is stored whole again.
 - `roots.map`, `git.map` and the two index files of the store are derived
   and are read without a checksum. `nv verify` recomputes every commit's
   Git id and so finds a changed bit that changes one; a reviewer flipped

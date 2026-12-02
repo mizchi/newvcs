@@ -327,27 +327,40 @@ pub fn object_id(kind: Kind, bytes: &[u8]) -> Id {
   *hasher.finalize().as_bytes()
 }
 
-/// Read the whole records in `bytes`, which begin at `start` in the segment, into `index`.
-/// Returns how many bytes they take. A record cut short by a crash ends the reading.
-fn scan(bytes: &[u8], start: u64, index: &mut IdMap<Slot>, sorted: Option<&Sorted>, stats: &mut Stats) -> usize {
-  let mut at = 0usize;
-  while at + HEADER <= bytes.len() {
-    let h = &bytes[at..at + HEADER];
+/// Read the whole records of the segment from `start` to `len` into `index`. Returns how many
+/// bytes they take. A record cut short by a crash ends the reading. What a record holds is not
+/// read, only what it says of itself: the segment is read a window at a time, and a record that
+/// reaches beyond the window is stepped over (mizchi/newvcs#36: a store with one large file not
+/// yet in its index was read whole, into memory, by every command).
+fn scan(segment: &File, start: u64, len: u64, index: &mut IdMap<Slot>, sorted: Option<&Sorted>, stats: &mut Stats) -> Result<u64> {
+  const WINDOW: u64 = 1 << 20;
+  let mut at = start;
+  // `window` holds the segment's bytes from `window_at` on.
+  let (mut window, mut window_at) = (Vec::new(), start);
+  while at + HEADER as u64 <= len {
+    let needed = (at + (HEADER + BASE) as u64).min(len);
+    if needed > window_at + window.len() as u64 {
+      window.resize(WINDOW.min(len - at) as usize, 0);
+      segment.read_exact_at(&mut window, at).map_err(|e| format!("cannot read the segment: {e}"))?;
+      window_at = at;
+    }
+    let from = (at - window_at) as usize;
+    let h = &window[from..from + HEADER];
     let (raw, stored) = (u32::from_le_bytes(h[34..38].try_into().unwrap()), u32::from_le_bytes(h[38..42].try_into().unwrap()));
     let flags = h[1];
     let head = HEADER + if flags & F_DELTA != 0 { BASE } else { 0 };
-    if at + head + stored as usize > bytes.len() {
+    if at + head as u64 + stored as u64 > len {
       break;
     }
     let id: Id = h[2..34].try_into().unwrap();
-    let base: Id = if flags & F_DELTA != 0 { bytes[at + HEADER..at + head].try_into().unwrap() } else { [0; 32] };
+    let base: Id = if flags & F_DELTA != 0 { window[from + HEADER..from + head].try_into().unwrap() } else { [0; 32] };
     let base_depth = || index.get(&base).copied().or_else(|| sorted.and_then(|s| s.get(&base))).map_or(0, |b| b.depth);
     let depth = if flags & F_DELTA != 0 { base_depth() + 1 } else { 0 };
-    index.insert(id, Slot { offset: start + (at + head) as u64, stored, raw, flags, base, depth });
+    index.insert(id, Slot { offset: at + head as u64, stored, raw, flags, base, depth });
     stats.add(h[0], flags, raw, head + stored as usize);
-    at += head + stored as usize;
+    at += head as u64 + stored as u64;
   }
-  at
+  Ok(at - start)
 }
 
 /// Where a ref is written before it takes its name: beside it, under a name no ref can have.
@@ -419,16 +432,13 @@ impl Store {
     };
     // Only what the index does not account for is read: the records since it was written.
     let covered = sorted.as_ref().map_or(0, |s| s.covered);
-    let mut bytes = vec![0u8; (len - covered) as usize];
-    segment.read_exact_at(&mut bytes, covered).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut index: IdMap<Slot> = IdMap::default();
-    let at = scan(&bytes, covered, &mut index, sorted.as_ref(), &mut stats);
+    let at = scan(&segment, covered, len, &mut index, sorted.as_ref(), &mut stats).map_err(|e| format!("{e} ({})", path.display()))?;
     // Bytes after the last whole record are left where they are. They may be
     // a record cut short by a crash, or the sign of damage further up; only a
     // command that has to write cuts them off, and `check` reports them.
-    let unread = (bytes.len() - at) as u64;
-    let flushed = covered + at as u64;
-    drop(bytes);
+    let unread = len - covered - at;
+    let flushed = covered + at;
 
     let git_path = dir.join("git.map");
     let git_log = File::options()
@@ -654,11 +664,9 @@ impl Store {
     if len <= self.flushed {
       return Ok(());
     }
-    let mut bytes = vec![0u8; (len - self.flushed) as usize];
-    self.segment.read_exact_at(&mut bytes, self.flushed).map_err(|e| format!("cannot read the segment: {e}"))?;
     // What is waiting here to be written comes after those records, wherever it was thought to go.
     let waiting: Vec<(Id, Slot)> = self.pending_ids.iter().filter_map(|id| Some((*id, *self.index.get(id)?))).collect();
-    let taken = scan(&bytes, self.flushed, &mut self.index, self.sorted.as_ref(), &mut self.stats) as u64;
+    let taken = scan(&self.segment, self.flushed, len, &mut self.index, self.sorted.as_ref(), &mut self.stats)?;
     for (id, mut slot) in waiting {
       slot.offset += taken;
       self.index.insert(id, slot);
@@ -687,6 +695,10 @@ impl Store {
         self.segment.write_all(&self.pending).map_err(|e| format!("cannot write the segment: {e}"))?;
         self.flushed += self.pending.len() as u64;
         self.pending.clear();
+        // What a large object took is given back, not kept for the small ones that follow.
+        if self.pending.capacity() > 4 * FLUSH_AT {
+          self.pending = Vec::new();
+        }
         self.pending_ids.clear();
       }
       // The objects are written: now what names them may be.
@@ -740,17 +752,16 @@ impl Store {
         stored = Some(delta);
       }
     }
-    let stored = match stored {
-      Some(s) => s,
-      None => {
-        let z = zstd::bulk::compress(bytes, LEVEL).map_err(|e| e.to_string())?;
-        if z.len() < bytes.len() {
-          z
-        } else {
+    // Stored as it is, an object is written from where it lies: a large file is not held twice.
+    let stored: std::borrow::Cow<[u8]> = match stored {
+      Some(s) => s.into(),
+      None => match compressed(bytes)? {
+        Some(z) => z.into(),
+        None => {
           flags = F_RAW;
-          bytes.to_vec()
+          bytes.into()
         }
-      }
+      },
     };
     let head = HEADER + if flags & F_DELTA != 0 { BASE } else { 0 };
     let offset = self.flushed + (self.pending.len() + head) as u64;
@@ -766,7 +777,9 @@ impl Store {
     self.index.insert(id, Slot { offset, stored: stored.len() as u32, raw: bytes.len() as u32, flags, base: base_id, depth });
     self.pending_ids.push(id);
     self.stats.add(kind as u8, flags, bytes.len() as u32, head + stored.len());
-    if kind == Kind::Blob {
+    drop(stored);
+    // Kept for the delta that usually follows, as `get` keeps what it reads: not a large one.
+    if kind == Kind::Blob && bytes.len() <= KEPT_UP_TO {
       self.remember(id, std::sync::Arc::new(bytes.to_vec()));
     }
     if self.pending.len() >= FLUSH_AT {
@@ -823,24 +836,22 @@ impl Store {
       }
     };
     let stored = self.stored_bytes(&slot)?;
+    let kind = self.kind_of(id)?.ok_or_else(|| format!("{} is damaged in the store: it does not say what it is", crate::hex(id)))?;
     let bytes = if slot.flags & F_RAW != 0 {
       stored
     } else if slot.flags & F_DELTA != 0 {
       let base = self.get(&slot.base)?.ok_or_else(|| format!("the base of {} is missing", crate::hex(id)))?;
-      let mut d = zstd::bulk::Decompressor::with_dictionary(&base).map_err(|e| e.to_string())?;
-      d.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(31)).map_err(|e| e.to_string())?;
-      d.decompress(&stored, slot.raw as usize).map_err(|e| format!("cannot apply a delta: {e}"))?
+      apply_delta(&base, &stored, slot.raw as usize, &|bytes| object_id(kind, bytes) == *id)?
     } else {
       zstd::bulk::decompress(&stored, slot.raw as usize).map_err(|e| format!("cannot decompress an object: {e}"))?
     };
     // What is handed out is what was asked for, or nothing: bytes the disk gave back changed
     // would otherwise be written into a workspace and published as if they were the file.
-    let kind = self.kind_of(id)?.ok_or_else(|| format!("{} is damaged in the store: it does not say what it is", crate::hex(id)))?;
     if object_id(kind, &bytes) != *id {
       return Err(format!("{} is damaged in the store: its bytes are no longer the ones it was named for", crate::hex(id)));
     }
     let bytes = std::sync::Arc::new(bytes);
-    if slot.raw as usize <= 8 << 20 {
+    if slot.raw as usize <= KEPT_UP_TO {
       self.remember(*id, bytes.clone());
     }
     Ok(Some(bytes))
@@ -1104,13 +1115,92 @@ impl Drop for Store {
   }
 }
 
-/// `new` compressed with `base` as a raw dictionary: what `zstd --patch-from` does.
+/// A blob larger than this is not kept in memory once it is read or written.
+const KEPT_UP_TO: usize = 8 << 20;
+
+/// An object compressed by itself, or `None` where that saves nothing. Of a large one a sample
+/// is tried first, from its start, middle and end: bytes that do not compress (a video, an
+/// archive) are then not compressed whole only to be thrown away, which took as much memory
+/// again as the object.
+fn compressed(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+  const SAMPLED_FROM: usize = 16 << 20;
+  const SAMPLE: usize = 256 << 10;
+  if bytes.len() >= SAMPLED_FROM {
+    let mut sample = Vec::with_capacity(3 * SAMPLE);
+    for start in [0, bytes.len() / 2 - SAMPLE / 2, bytes.len() - SAMPLE] {
+      sample.extend_from_slice(&bytes[start..start + SAMPLE]);
+    }
+    let tried = zstd::bulk::compress(&sample, LEVEL).map_err(|e| e.to_string())?;
+    if tried.len() * 100 >= sample.len() * 99 {
+      return Ok(None);
+    }
+  }
+  let z = zstd::bulk::compress(bytes, LEVEL).map_err(|e| e.to_string())?;
+  Ok((z.len() < bytes.len()).then_some(z))
+}
+
+/// A base as long as this, or longer, is matched against over long distances, and used where
+/// it lies: zstd, at the level used here and given a dictionary, looks only at the last megabyte
+/// of it (a large file with a byte changed near its start was stored whole), and copies it. A
+/// shorter base is given as a dictionary, as it always was: zstd then finds more of it, and the
+/// deltas of source files are a third the size.
+const FAR_FROM: usize = 512 << 10;
+
+/// What a zstd dictionary begins with. Bytes that begin so are never given to zstd as a
+/// dictionary: it would read them as one, tables and all, or refuse them for not being one.
+const DICTIONARY: [u8; 4] = [0x37, 0xa4, 0x30, 0xec];
+
+/// `new` compressed with `base` as what came before it: what `zstd --patch-from` does.
 fn compress_against(base: &[u8], new: &[u8]) -> Result<Vec<u8>> {
-  let mut c = zstd::bulk::Compressor::with_dictionary(LEVEL, base).map_err(|e| e.to_string())?;
+  use zstd::zstd_safe::{CCtx, CParameter, compress_bound, get_error_name};
+  let fail = |code: usize| format!("cannot compress an object against the one before it: {}", get_error_name(code));
+  let mut c = CCtx::try_create().ok_or("no memory to compress an object")?;
+  c.set_parameter(CParameter::CompressionLevel(LEVEL)).map_err(fail)?;
   // A window wide enough to reach all of the base.
   let window = (base.len() + new.len()).max(1 << 10).next_power_of_two().trailing_zeros().clamp(10, 31);
-  c.set_parameter(zstd::zstd_safe::CParameter::WindowLog(window)).map_err(|e| e.to_string())?;
-  c.compress(new).map_err(|e| e.to_string())
+  c.set_parameter(CParameter::WindowLog(window)).map_err(fail)?;
+  if base.len() >= FAR_FROM {
+    c.set_parameter(CParameter::EnableLongDistanceMatching(true)).map_err(fail)?;
+    c.ref_prefix(base).map_err(fail)?;
+  } else if base.starts_with(&DICTIONARY) {
+    c.ref_prefix(base).map_err(fail)?;
+  } else {
+    c.load_dictionary(base).map_err(fail)?;
+  }
+  let mut out = Vec::with_capacity(compress_bound(new.len()));
+  c.compress2(&mut out, new).map_err(fail)?;
+  out.shrink_to_fit();
+  Ok(out)
+}
+
+/// The object a delta stands for, given what it was made against. A delta written before
+/// mizchi/newvcs#36 against bytes that begin as a zstd dictionary does was made with them read
+/// as one: where reading them as plain bytes does not give the object `is` knows, that is tried.
+fn apply_delta(base: &[u8], delta: &[u8], raw: usize, is: &dyn Fn(&[u8]) -> bool) -> Result<Vec<u8>> {
+  use zstd::zstd_safe::{DCtx, DParameter, get_error_name};
+  let apply = |as_dictionary: bool| -> std::result::Result<Vec<u8>, usize> {
+    let mut d = DCtx::try_create().ok_or(0usize)?;
+    d.set_parameter(DParameter::WindowLogMax(31))?;
+    if as_dictionary {
+      d.load_dictionary(base)?;
+    } else {
+      d.ref_prefix(base)?;
+    }
+    let mut out = Vec::with_capacity(raw);
+    d.decompress(&mut out, delta)?;
+    Ok(out)
+  };
+  let plain = apply(false);
+  // Whether it is the object is the caller's to check, as of every object; here it is asked
+  // only to choose between the two readings.
+  if base.starts_with(&DICTIONARY)
+    && !plain.as_ref().is_ok_and(|bytes| is(bytes))
+    && let Ok(bytes) = apply(true)
+    && is(&bytes)
+  {
+    return Ok(bytes);
+  }
+  plain.map_err(|code| format!("cannot apply a delta: {}", get_error_name(code)))
 }
 
 #[cfg(test)]
@@ -1158,6 +1248,157 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("newvcs-store-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+  }
+
+  /// mizchi/newvcs#36: a delta saw only the last megabyte of what it was made against, so a
+  /// file of more than a couple of megabytes with one byte changed was stored whole again.
+  #[test]
+  fn a_byte_changed_in_a_large_file_is_stored_as_a_small_delta() {
+    let dir = temp("large-delta");
+    // Six megabytes that do not compress.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let first: Vec<u8> = (0..6 << 20)
+      .map(|_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+      })
+      .collect();
+    let mut versions = vec![first.clone()];
+    // A byte changed near the start, a few bytes put in at the middle, and the end cut off.
+    let mut second = first.clone();
+    second[1000] ^= 0xff;
+    versions.push(second.clone());
+    let mut third = second.clone();
+    third.splice(3 << 20..3 << 20, *b"put in");
+    third.truncate(third.len() - 100);
+    versions.push(third);
+    let mut ids = Vec::new();
+    {
+      let mut store = Store::create(&dir).unwrap();
+      let mut previous = None;
+      for version in &versions {
+        let before = store.stats.stored_bytes;
+        let id = store.put(Kind::Blob, version, previous).unwrap();
+        if previous.is_some() {
+          let took = store.stats.stored_bytes - before;
+          assert!(took < 64 << 10, "a version that differs by a few bytes took {took} bytes");
+        }
+        previous = Some(id);
+        ids.push(id);
+      }
+    }
+    let mut store = Store::open(&dir).unwrap();
+    for (id, version) in ids.iter().zip(&versions) {
+      assert!(*store.get(id).unwrap().unwrap() == *version, "a version did not come back as it was");
+    }
+  }
+
+  /// A delta against a file that begins as a zstd dictionary does (its four magic bytes) comes
+  /// back: such a base is not read as a dictionary's tables by one side and as plain bytes by
+  /// the other.
+  #[test]
+  fn a_delta_against_bytes_that_begin_like_a_dictionary_comes_back() {
+    let dir = temp("magic-base");
+    let mut base = vec![0x37, 0xa4, 0x30, 0xec];
+    base.extend((0..40_000u32).flat_map(|i| i.wrapping_mul(2654435761).to_le_bytes()));
+    let mut next = base.clone();
+    next[20_000] ^= 1;
+    let mut store = Store::create(&dir).unwrap();
+    let first = store.put(Kind::Blob, &base, None).unwrap();
+    let second = store.put(Kind::Blob, &next, Some(first)).unwrap();
+    drop(store);
+    let mut store = Store::open(&dir).unwrap();
+    assert!(*store.get(&second).unwrap().unwrap() == next);
+    assert!(*store.get(&first).unwrap().unwrap() == base);
+  }
+
+  /// A large object that does not compress is found out from a sample, and stored as it is; one
+  /// that does is compressed as before.
+  #[test]
+  fn a_large_object_that_does_not_compress_is_not_compressed_whole_to_find_out() {
+    let mut state = 1u64;
+    let noise: Vec<u8> = (0..17 << 20)
+      .map(|_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+      })
+      .collect();
+    assert!(compressed(&noise).unwrap().is_none());
+    let text: Vec<u8> = (0..500_000u32).flat_map(|i| format!("line {i} of a large file of text\n").into_bytes()).collect();
+    assert!(text.len() >= 16 << 20);
+    let packed = compressed(&text).unwrap().expect("text compresses");
+    assert!(packed.len() * 3 < text.len());
+    assert!(zstd::bulk::decompress(&packed, text.len()).unwrap() == text);
+    // And through the store, both come back.
+    let dir = temp("large-first");
+    let mut store = Store::create(&dir).unwrap();
+    let (a, b) = (store.put(Kind::Blob, &noise, None).unwrap(), store.put(Kind::Blob, &text, None).unwrap());
+    drop(store);
+    let mut store = Store::open(&dir).unwrap();
+    assert!(*store.get(&a).unwrap().unwrap() == noise && *store.get(&b).unwrap().unwrap() == text);
+    // A store opened with those in it has read what they say of themselves, not what they hold.
+    assert_eq!(store.stats.objects, 2);
+  }
+
+  /// A dictionary zstd trained (`zstd::dict::from_samples` of the lines below, 1,024 bytes): what
+  /// a file is that someone keeps a dictionary in.
+  fn a_dictionary() -> Vec<u8> {
+    let hex = concat!(
+      "37a430ec3b371c341410e80ad30100000000c08a294929534a03144648430400000008048d71070000040000008006840600",
+      "0000000000001c06024300c0602f130000000000000604000000000074cbd11b000000000000000000000000000000010000",
+      "000400000008000000226e616d65223a202273616d706c6520383338222c202274616773223a205b2261222c202262225d7d",
+      "0a7b226964223a20332c20226e616d65223a202273616d706c6520373537222c202274616773223a205b2261222c20226222",
+      "5d7d0a7b226964223a20342c20226e616d65223a202273616d706c6520363736222c202274616773223a205b2261222c2022",
+      "62225d7d0a7b226964223a20352c20226e616d65223a202273616d706c6520353935222c202274616773223a205b2261222c",
+      "202262225d7d0a7b226964223a20362c20226e616d65223a202273616d706c6520353134222c202274616773223a205b2261",
+      "222c202262225d7d0a7b226964223a20372c20226e616d65223a202273616d706c6520343333222c202274616773223a205b",
+      "2261222c202262225d7d0a7b226964223a20382c20226e616d65223a202273616d706c6520333532222c202274616773223a",
+      "205b2261222c202262225d7d0a7b226964223a20392c20226e616d65223a202273616d706c6520323731222c202274616773",
+      "223a205b2261222c202262225d7d0a7b226964223a2031302c20226e616d65223a202273616d706c6520313930222c202274",
+      "616773223a205b2261222c202262225d7d0a7b226964223a2031312c20226e616d65223a202273616d706c6520313039222c",
+      "202274616773223a205b2261222c202262225d7d0a7b226964223a2031322c20226e616d65223a202273616d706c65203238",
+      "222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031332c20226e616d65223a202273616d706c6520",
+      "393437222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031342c20226e616d65223a202273616d70",
+      "6c6520383636222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031352c20226e616d65223a202273",
+      "616d706c6520373835222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031362c20226e616d65223a",
+      "202273616d706c6520373034222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031372c20226e616d",
+      "65223a202273616d706c6520363233222c202274616773223a205b2261222c202262225d7d0a7b226964223a2031382c2022",
+      "6e616d65223a202273616d706c6520353432222c202274616773223a205b2261222c202262225d7d0a7b226964223a203139",
+      "2c20226e616d65223a202273616d706c6520343631222c20",
+    );
+    crate::unhex(hex).unwrap()
+  }
+
+  /// A delta written before mizchi/newvcs#36 against a file that is a zstd dictionary was made
+  /// with it read as one, and is still read; one written since is made against its plain bytes.
+  #[test]
+  fn a_delta_made_against_a_real_dictionary_the_old_way_is_still_read() {
+    let base = a_dictionary();
+    assert!(base.starts_with(&[0x37, 0xa4, 0x30, 0xec]));
+    let new: Vec<u8> = (0..300u32)
+      .flat_map(|i| format!("{{\"id\": {i}, \"name\": \"sample {}\", \"tags\": [\"a\", \"b\"]}}\n", i * 7919 % 1000).into_bytes())
+      .collect();
+    let is = |bytes: &[u8]| bytes == new.as_slice();
+    let old_way = zstd::bulk::Compressor::with_dictionary(LEVEL, &base).unwrap().compress(&new).unwrap();
+    assert!(apply_delta(&base, &old_way, new.len(), &is).unwrap() == new);
+    let new_way = compress_against(&base, &new).unwrap();
+    assert!(apply_delta(&base, &new_way, new.len(), &is).unwrap() == new);
+    // The two are not the same bytes: each is read the way it was written.
+    assert!(old_way != new_way);
+    // Against anything else, a delta of before is read as it was, with nothing tried twice: a
+    // small one, which is still made the same way, and a large one, which no longer is.
+    for lines in [50u32, 40_000] {
+      let base: Vec<u8> = (0..lines).flat_map(|i| format!("line {i} of a file, {}\n", i * 7919 % 1000).into_bytes()).collect();
+      let mut new = base.clone();
+      new.splice(100..100, *b"put in\n");
+      new.extend_from_slice(b"and a last line\n");
+      let never = |_: &[u8]| -> bool { panic!("only asked where the base begins as a dictionary does") };
+      let old_way = zstd::bulk::Compressor::with_dictionary(LEVEL, &base).unwrap().compress(&new).unwrap();
+      assert!(apply_delta(&base, &old_way, new.len(), &never).unwrap() == new);
+      let new_way = compress_against(&base, &new).unwrap();
+      assert!(apply_delta(&base, &new_way, new.len(), &never).unwrap() == new);
+      assert_eq!(old_way == new_way, base.len() < FAR_FROM, "{lines} lines");
+    }
   }
 
   #[test]
