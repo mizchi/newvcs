@@ -31,7 +31,9 @@ export type May = "read" | "write";
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
 /// in an object of its own when `pack` is null.
-export type Placed = { id: Uint8Array; pack: Uint8Array | null; at: number; length: number };
+/// Where a content is in the bucket: in a pack, from `at`, `length` bytes; or by itself. `raw`,
+/// where those bytes are a zstd frame a client sent: how large the content is that it holds.
+export type Placed = { id: Uint8Array; pack: Uint8Array | null; at: number; length: number; raw?: number };
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
 export type Landed = { status: "updated" | "rebased"; commit: string; commits: string[]; seq: number; behind: number; since: Step[]; merged?: string[] };
 export type PushResult =
@@ -104,6 +106,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
@@ -558,8 +561,12 @@ export class Repo extends DurableObject<Env> {
   /// Note where contents are. One that is placed already stays where it is.
   place(contents: Placed[]): void {
     this.schema();
+    const sql = this.ctx.storage.sql;
     for (const c of contents) {
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length);
+      // How it is kept goes with where it is kept: of a content placed already, neither changes.
+      if (sql.exec("SELECT 1 FROM placed WHERE id = ?", c.id).toArray().length > 0) continue;
+      sql.exec("INSERT INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length);
+      if (c.raw !== undefined) sql.exec("INSERT INTO framed (id, raw) VALUES (?, ?)", c.id, c.raw);
     }
   }
 
@@ -671,20 +678,28 @@ export class Repo extends DurableObject<Env> {
     this.schema();
     const found: Placed[] = [];
     for (const id of ids) {
-      const row = this.ctx.storage.sql.exec<{ pack: ArrayBuffer | null; at: number; length: number }>("SELECT pack, at, length FROM placed WHERE id = ?", id).toArray()[0];
-      if (row) found.push({ id, pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length });
+      const row = this.ctx.storage.sql
+        .exec<{ pack: ArrayBuffer | null; at: number; length: number; raw: number | null }>(
+          "SELECT placed.pack, placed.at, placed.length, framed.raw FROM placed LEFT JOIN framed ON framed.id = placed.id WHERE placed.id = ?",
+          id,
+        )
+        .toArray()[0];
+      if (row) found.push({ id, pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length, ...(row.raw === null ? {} : { raw: row.raw }) });
     }
     return found;
   }
 
-  storage(): { contents: number; packs: number; direct: number; bytes: number } {
+  /// What the repository has: `bytes` as the bucket holds them, `raw` as they are unpacked.
+  storage(): { contents: number; packs: number; direct: number; bytes: number; raw: number } {
     this.schema();
     const row = this.ctx.storage.sql
-      .exec<{ contents: number; packs: number; direct: number; bytes: number }>(
-        "SELECT COUNT(*) AS contents, COUNT(DISTINCT pack) AS packs, SUM(pack IS NULL) AS direct, COALESCE(SUM(length), 0) AS bytes FROM placed",
+      .exec<{ contents: number; packs: number; direct: number; bytes: number; raw: number }>(
+        `SELECT COUNT(*) AS contents, COUNT(DISTINCT placed.pack) AS packs, SUM(placed.pack IS NULL) AS direct, COALESCE(SUM(placed.length), 0) AS bytes,
+                COALESCE(SUM(COALESCE(framed.raw, placed.length)), 0) AS raw
+         FROM placed LEFT JOIN framed ON framed.id = placed.id`,
       )
       .toArray()[0]!;
-    return { contents: row.contents, packs: row.packs, direct: row.direct ?? 0, bytes: row.bytes };
+    return { contents: row.contents, packs: row.packs, direct: row.direct ?? 0, bytes: row.bytes, raw: row.raw };
   }
 
   head(ref: string): { tip: string; seq: number } | null {

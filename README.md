@@ -1331,6 +1331,63 @@ that names it, and `nv sync` fetches such files one by one; a test pushes
 fifty small files and one of 3 MB and finds one pack and one object in the
 bucket.
 
+### Compressed, one content at a time (#30)
+
+The server kept every content as it is. For the last 300 commits of oxc
+that is 207.5 MB, where Git's pack of the same commits is 16.9 MiB. A
+client now sends each content of a push as a zstd frame where the frame
+is the smaller (`?z=1`: a byte that says how, and for a frame how many
+bytes it holds), the server keeps the frame as it came, and hands it back
+as a frame to a client that asks for frames. The server never compresses.
+It reads a frame for three things: to work out the name of what is in it,
+which is still never taken on anyone's word; to merge a `merge=union`
+path; and to answer a client that does not take frames.
+
+A ref started from nothing, given oxc's last 300 commits with a push
+each and then cloned three times (a 4-core Linux VM, the local `cf dev`,
+both binaries against the same server):
+
+| | as it is | frames |
+| --- | ---: | ---: |
+| What the bucket holds of 18,754 contents | 207.5 MB | 35.2 MB |
+| The first push, the whole tree (17,535 files, 87 MB) | 9.7 s | 7.9 s |
+| The other 299 pushes together | 33.1 s | 28.9 s |
+| A clone | 6.1–6.5 s | 4.9–5.1 s |
+
+Nothing is slower for it: there is less to send, to hash on the way in
+and to write. A push of contents sent as they are, which the server's own
+tests still make, costs what it did (`bench.ts`, one path: 24–31 ms
+before, 23–27 ms now; a thousand paths: 538–582 ms before, 476–486 ms
+now, on the same VM, where the numbers of the table further up are from
+a faster machine).
+
+What a frame may be is decided before it is read. It says how large its
+content is and how much memory reading it takes; a frame that holds more
+or less than was said of it, that has bytes after it, that needs a
+dictionary, or that asks for a window of more than 16 MB is refused, and
+a content sent compressed is 16 MB at most. A frame of 2 KB that unpacks
+to 64 MB is refused after the megabyte it was said to be, not after 64.
+The client holds a server's answer to the same: `tests/lying_server.rs`
+has a server say a byte more, a byte less, eight megabytes of nothing
+and no frame at all, and nothing is written. The decoder is `ruzstd`
+0.8.3 compiled to WebAssembly (`server/unpacker`, 64 KB as
+`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`): 261 MB
+a second in node, checked against Node's own zstd at three levels.
+
+Large is now what is large as it is sent. A snapshot of 1.7 MB is a frame
+of some tens of kilobytes and goes with the push; before, each version of
+it went to the bucket by itself, whole (21 of the 300 commits' contents,
+30 MB of the 207). A file whose frame is a megabyte or more still goes by
+itself and is kept as it is.
+
+Not done: one content is compressed by itself, so two versions of a file
+share nothing, which is where Git's pack is half the size; a large file
+sent by itself is not compressed; contents the server took before this
+stay as they are. A server from before this takes each frame for a
+content and refuses every push of a new client ("names contents this
+repository was not sent"), and the client says so; a new server takes
+both.
+
 ## Against Git, with writers in each other's way
 
 Sixteen working copies of playwright, each committing to its own file and
@@ -2893,8 +2950,9 @@ stops.
   Git's); `nv git add` takes no patterns.
 - `~N` counts recorded states, not restores: a restore is undone with the
   id it printed, not with `~1`.
-- The server keeps contents uncompressed: a pack is the contents of a push
-  end to end, the delta chains of the local store do not exist there, and
+- The server keeps each content compressed by itself (35 MB where Git's
+  pack is 17, for 300 commits of oxc): the delta chains of the local store
+  do not exist there, a large file sent by itself is kept as it is, and
   no content is ever collected: what came with a push that was refused,
   or with one that failed a check after its contents were written, stays
   in the bucket. Its check of a large upload has only been
@@ -2993,6 +3051,7 @@ pnpm test                # the commit encoding, against an id pinned on the Rust
 pnpm typecheck
 pnpm dev -- --port 8799  # then: NV_SERVER=http://localhost:8799 pnpm test:e2e
                          # and:  NV_SERVER=http://localhost:8799 node test/keys.ts
+                         # and:  NV_SERVER=http://localhost:8799 node test/packed.ts
                          # and:  NV_SERVER=http://localhost:8799 NV_TOKEN=local-dev-key-not-a-secret cargo test --test remote
 ```
 

@@ -229,6 +229,67 @@ fn writers_who_all_start_the_ref_at_once_all_get_in() {
   }
 }
 
+/// mizchi/newvcs#30: the server kept every content as it is. What goes into a push is sent as a
+/// zstd frame where that is smaller, kept as the frame, and comes back as the frame.
+#[test]
+fn what_a_push_holds_goes_compressed_and_comes_back_whole() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-packed");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/packed-{}-{unique}", std::process::id());
+  let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
+  writer.commit_empty_is_none();
+  // Source as source is, bytes that do not compress, a file of nothing, one of two bytes.
+  let source: String = (0..12_000).map(|i| format!("  let value_{} = compute({i}, {});\n", i % 311, i % 7)).collect();
+  let mut noise = Vec::with_capacity(200_000);
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  while noise.len() < 200_000 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    noise.extend_from_slice(&state.to_le_bytes());
+  }
+  writer.write("src/lib.rs", &source);
+  std::fs::write(writer.dir.join("noise.bin"), &noise).unwrap();
+  writer.write("empty", "");
+  writer.write("tiny", "x\n");
+  // And three megabytes of a snapshot: large as a file, small as a frame, so it goes with the push.
+  let snapshot: String = (0..90_000).map(|i| format!("Passed: fixtures/case_{}.ts ({i})\n", i % 4000)).collect();
+  assert!(snapshot.len() > 3 << 20);
+  writer.write("tasks/all.snap", &snapshot);
+  writer.commit("five files");
+  let pushed = writer.push().unwrap();
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (5, 0), "a large file that compresses goes with the push");
+  let stored = || -> serde_json::Value {
+    serde_json::from_str(&sh(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap()
+  };
+  let raw = (source.len() + noise.len() + 2 + snapshot.len()) as u64;
+  assert_eq!((stored()["contents"].as_u64(), stored()["raw"].as_u64(), stored()["direct"].as_u64()), (Some(5), Some(raw), Some(0)));
+  // The source went as a frame a tenth its size; what does not compress, and what is too small
+  // to be worth it, went as it is.
+  let bytes = stored()["bytes"].as_u64().unwrap();
+  assert!(bytes > noise.len() as u64 && bytes < (noise.len() + (source.len() + snapshot.len()) / 10) as u64, "{bytes} bytes kept of {raw}");
+  // And they come back as they were, to a workspace that has none of them.
+  reader.sync().unwrap();
+  assert_eq!(reader.read("src/lib.rs").unwrap(), source);
+  assert_eq!(std::fs::read(reader.dir.join("noise.bin")).unwrap(), noise);
+  assert_eq!((reader.read("empty").unwrap().as_str(), reader.read("tiny").unwrap().as_str()), ("", "x\n"));
+  assert_eq!(reader.read("tasks/all.snap").unwrap(), snapshot);
+  // A change to the source is a frame again, and the reader has the new one.
+  writer.write("src/lib.rs", &source.replace("value_7 ", "seventh "));
+  writer.commit("renamed");
+  writer.push().unwrap();
+  reader.sync().unwrap();
+  assert_eq!(reader.read("src/lib.rs").unwrap(), source.replace("value_7 ", "seventh "));
+  assert!(stored()["bytes"].as_u64().unwrap() < bytes + source.len() as u64 / 10);
+}
+
 #[test]
 fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let Ok(server) = std::env::var("NV_SERVER") else {
@@ -296,7 +357,16 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   for i in 0..30 {
     one.write(&format!("lib/src/f{i}.rs"), &format!("pub fn f{i}() {{}}\n"));
   }
-  let big: Vec<u8> = (0..(3u32 << 19)).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+  // Large as it is sent: bytes that do not compress (a megabyte and a half of a pattern is a
+  // frame of a few kilobytes, and goes with the push).
+  let mut big = Vec::with_capacity(3 << 19);
+  let mut state = 0x2545_F491_4F6C_DD1Du64;
+  while big.len() < 3 << 19 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    big.extend_from_slice(&state.to_le_bytes());
+  }
   std::fs::write(one.dir.join("lib/src/data.bin"), &big).unwrap();
   let lib_commit = one.commit("the library");
   assert_eq!(one.push().unwrap().contents_sent, 31);

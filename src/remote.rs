@@ -25,8 +25,8 @@ use crate::workspace::{self, Look, Workspace};
 use crate::{Id, Result, hex, unhex};
 use std::io::Read;
 
-/// A file's content of this size or more is sent to the bucket by itself
-/// and not inside a push. A push passes through a Durable Object's worker,
+/// A file's content of this size or more, as it is sent (a zstd frame of it, where that is
+/// smaller), is sent to the bucket by itself and not inside a push. A push passes through a Durable Object's worker,
 /// which has 128 MB for everything; the bucket takes a stream.
 pub const LARGE: usize = 1 << 20;
 
@@ -271,6 +271,60 @@ fn remote_of(ws: &Workspace) -> Result<(&str, &str)> {
 fn frame(out: &mut Vec<u8>, bytes: &[u8]) {
   out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
   out.extend_from_slice(bytes);
+}
+
+/// The most a content sent as a zstd frame may be, unpacked: the server's bound on what it
+/// reads of a push (`PACKED_MAX`, `server/src/unpack.ts`), and this client's on what it reads of
+/// a server's answer. What goes into a push is under `LARGE`, and so under this.
+const PACKED_MAX: usize = 16 << 20;
+const _: () = assert!(LARGE <= PACKED_MAX);
+
+/// How hard a content is compressed for a push: the level the local store uses, where a
+/// megabyte takes three milliseconds.
+const PACK_LEVEL: i32 = 3;
+
+/// The zstd frame of a content, where sending the frame is worth it: smaller than the content,
+/// and of a content the server will read a frame of.
+fn packed_for_push(bytes: &[u8], packer: &mut zstd::bulk::Compressor) -> Result<Option<Vec<u8>>> {
+  // Under a hundred bytes a frame's own header is most of what there is to save.
+  if bytes.len() < 100 || bytes.len() > PACKED_MAX {
+    return Ok(None);
+  }
+  let packed = packer.compress(bytes).map_err(|e| format!("cannot compress a content for the push: {e}"))?;
+  Ok(Some(packed).filter(|packed| packed.len() + 4 < bytes.len()))
+}
+
+/// A content as a push sends it: a byte that says how, then the content as it is (0), or as a
+/// zstd frame after how many bytes the frame holds (1). The server keeps what it is sent, and
+/// hands it over the same way.
+fn frame_content(out: &mut Vec<u8>, bytes: &[u8], packed: Option<&[u8]>) {
+  match packed {
+    Some(packed) => {
+      out.extend_from_slice(&(packed.len() as u32 + 5).to_le_bytes());
+      out.push(1);
+      out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+      out.extend_from_slice(packed);
+    }
+    None => {
+      out.extend_from_slice(&(bytes.len() as u32 + 1).to_le_bytes());
+      out.push(0);
+      out.extend_from_slice(bytes);
+    }
+  }
+}
+
+/// The content a server handed over as a zstd frame said to hold `raw` bytes. Nothing of that
+/// is taken on its word: more than a frame may hold is refused unread, and a frame that holds
+/// anything but `raw` bytes is no content at all.
+fn unpacked(frame: &[u8], raw: usize, unpacker: &mut zstd::bulk::Decompressor) -> Result<Vec<u8>> {
+  if raw > PACKED_MAX {
+    return Err(format!("the server handed over a content as a frame said to hold {raw} bytes: one sent compressed is 16 MB at most"));
+  }
+  // Room for one byte more than was said, so that a frame holding more is told from one that fits.
+  match unpacker.decompress(frame, raw + 1) {
+    Ok(bytes) if bytes.len() == raw => Ok(bytes),
+    _ => Err(format!("the server handed over a content that is not the zstd frame of {raw} bytes it was said to be")),
+  }
 }
 
 fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
@@ -758,9 +812,13 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
   merge_with.sort_unstable();
   merge_with.dedup();
   done.sent_for_merge = merge_with.len();
+  let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
   for id in named.into_iter().chain(merge_with) {
     let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
-    if bytes.len() >= LARGE {
+    // Large is what is large as it is sent: three megabytes of text that are a frame of a
+    // hundred kilobytes go with the push like any other content.
+    let packed = packed_for_push(&bytes, &mut packer)?;
+    if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
       // By itself and ahead of the push: it is streamed into the bucket and never passes
       // through the object that orders the ref, which could not hold it.
       let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
@@ -769,7 +827,7 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
       }
       done.large_sent += 1;
     } else {
-      frame(&mut body, &bytes);
+      frame_content(&mut body, &bytes, packed.as_deref());
     }
     done.contents_sent += 1;
   }
@@ -778,7 +836,7 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
   let last = object_id(Kind::Commit, &chain.last().expect("a push carries a commit").encode());
   crate::write_whole(&workspace::unheard(ws), format!("{} {}\n", chain.len(), hex(&last)))?;
   let stated_flag = if stated.is_some() { "&stated=1" } else { "" };
-  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}", ws.seq, chain.len())), Some(&body))?;
+  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
   let answer = json(&answer)?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
@@ -812,7 +870,13 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
     }
     _ => {
       heard();
-      return Err(format!("the server refused the push: {answer}"));
+      // A server from before contents were sent compressed takes each frame for the content.
+      let older = if answer["error"].as_str().is_some_and(|said| said.contains("was not sent")) {
+        "\n(A server older than this nv says this of every push: it does not take contents compressed, and has to be brought up to date.)"
+      } else {
+        ""
+      };
+      return Err(format!("the server refused the push: {answer}{older}"));
     }
   }
   // Its own commits as they landed: taken with the others', and not counted among them.
@@ -1053,17 +1117,27 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
     return Ok((0, 0));
   }
   let asked: String = wanted.iter().map(|(id, _)| hex(id) + "\n").collect();
-  let (status, answer) = send(("POST", &format!("{url}/fetch/objects")), Some(asked.as_bytes()))?;
+  // `z`: this client takes a content as the zstd frame the server keeps it as.
+  let (status, answer) = send(("POST", &format!("{url}/fetch/objects?z=1")), Some(asked.as_bytes()))?;
   if status != 200 {
     return Err(format!("the server refused to hand over file contents ({status})"));
   }
   let answer = frames(&answer)?;
   let (head, pairs) = answer.split_first().ok_or("the server's answer is empty")?;
+  // A server that hands frames over says so; one from before that hands every content over as it is.
+  let framed = json(head)?["z"].as_bool() == Some(true);
+  let mut unpacker = zstd::bulk::Decompressor::new().map_err(|e| format!("cannot read compressed contents: {e}"))?;
   for pair in pairs.chunks(2) {
-    let [id, bytes] = pair else { return Err("the server's answer is cut short".to_string()) };
+    let [name, bytes] = pair else { return Err("the server's answer is cut short".to_string()) };
+    // A content's id, and after it, of one handed over as a frame, how many bytes the frame holds.
+    let (id, held) = match name.len() {
+      32 => (*name, None),
+      36 if framed => (&name[..32], Some(unpacked(bytes, u32::from_le_bytes(name[32..].try_into().unwrap()) as usize, &mut unpacker)?)),
+      _ => return Err("the server's answer names a content by what is no id".to_string()),
+    };
     // Stored under the id its bytes hash to; one that was not asked for is simply never looked up.
-    let base = wanted.iter().find(|(w, _)| w[..] == **id).and_then(|(_, base)| *base);
-    store.put(Kind::Blob, bytes, base)?;
+    let base = wanted.iter().find(|(w, _)| w[..] == *id).and_then(|(_, base)| *base);
+    store.put(Kind::Blob, held.as_deref().unwrap_or(bytes), base)?;
     fetched += 1;
   }
   // The large ones are not in the answer: each is its own object in the bucket.

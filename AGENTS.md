@@ -111,7 +111,9 @@ tracked asks about what is tracked.
   nothing twice. A tree is checked as strictly as a commit: a directory
   set whole is written where its names say. A server is not trusted to
   have checked, nor a client. An object read from the store is hashed
-  before it is used. The server keeps what kind of object each id it was
+  before it is used. A content that comes compressed is named by what is
+  in it, and held to the size it was said to be before it is unpacked:
+  16 MB at most, on a server and on a client. The server keeps what kind of object each id it was
   handed is, and takes only one line of commits for a ref. Paths are 1,024
   bytes at most, counted from where a directory is set and, on a client,
   from where the workspace is; two names a case-folding, normalizing file

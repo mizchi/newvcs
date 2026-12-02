@@ -5,3 +5,4 @@
 /.dev.vars
 /hasher/target
 /merger/target
+/unpacker/target

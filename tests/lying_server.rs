@@ -446,3 +446,94 @@ fn a_lying_answer_to_locate_is_not_taken() {
     assert_eq!(ok(&dir, "cat check/f"), "one-c\ntwo-d", "{case}");
   }
 }
+
+/// The frames of an answer, and frames made into an answer.
+fn frames_of(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+  let mut out = Vec::new();
+  while bytes.len() >= 4 {
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    out.push(bytes[4..4 + len].to_vec());
+    bytes = &bytes[4 + len..];
+  }
+  out
+}
+
+fn framed(parts: &[Vec<u8>]) -> Vec<u8> {
+  parts.iter().flat_map(|part| [(part.len() as u32).to_le_bytes().to_vec(), part.clone()].concat()).collect()
+}
+
+/// What a lie makes of a content's name and bytes, given what the content really is.
+type How = fn(&[u8], &[u8], &[u8]) -> (Vec<u8>, Vec<u8>);
+
+/// A content's name as a server gives it before a frame: its id, and how many bytes the frame holds.
+fn said_to_hold(name: &[u8], raw: u32) -> Vec<u8> {
+  [&name[..32], &raw.to_le_bytes()[..]].concat()
+}
+
+/// mizchi/newvcs#30: a server may hand a content over as a zstd frame and say how many bytes it
+/// holds. Nothing of that is believed: not the size, not that it is a frame, not that what it
+/// holds is the content asked for.
+#[test]
+fn a_content_handed_over_compressed_is_held_to_what_was_said_of_it() {
+  let Some((dir, real)) = setup("frames") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "seq 1 20000 > a/numbers.txt && $NV commit a numbers >/dev/null && $NV push a >/dev/null");
+  let wanted = std::fs::read(dir.join("a/numbers.txt")).unwrap();
+
+  // What the server would hand over, with the one content's name and frame changed by `how`.
+  let lying_frames = |how: How| -> Lie {
+    let wanted = wanted.clone();
+    Box::new(move |method, path, status, body| {
+      (method == "POST" && path.contains("/fetch/objects") && status == 200).then(|| {
+        let mut parts = frames_of(body);
+        assert_eq!(parts.len(), 3, "the head, and the one content's name and bytes");
+        assert_eq!(parts[1].len(), 36, "the server hands the content over as a frame");
+        let (name, bytes) = how(&parts[1], &parts[2], &wanted);
+        (parts[1], parts[2]) = (name, bytes);
+        (200, framed(&parts))
+      })
+    })
+  };
+  let cases: [(&str, How, &str); 6] = [
+    (
+      "said to hold more than a content sent compressed may",
+      |name, bytes, _| (said_to_hold(name, (16 << 20) + 1), bytes.to_vec()),
+      "16 MB",
+    ),
+    ("said to hold a byte more", |name, bytes, wanted| (said_to_hold(name, wanted.len() as u32 + 1), bytes.to_vec()), "not the zstd frame"),
+    ("said to hold a byte less", |name, bytes, wanted| (said_to_hold(name, wanted.len() as u32 - 1), bytes.to_vec()), "not the zstd frame"),
+    (
+      "eight megabytes of nothing, said to be the file",
+      |name, _, wanted| (said_to_hold(name, wanted.len() as u32), zstd::bulk::compress(&vec![0u8; 8 << 20], 3).unwrap()),
+      "not the zstd frame",
+    ),
+    ("no frame at all", |name, _, wanted| (said_to_hold(name, wanted.len() as u32), b"not a frame".to_vec()), "not the zstd frame"),
+    ("a name that is no name", |name, bytes, _| (name[..35].to_vec(), bytes.to_vec()), "names a content"),
+  ];
+  for (i, (what, how, why)) in cases.into_iter().enumerate() {
+    let b = format!("b{i}");
+    ok(&dir, &format!("$NV import seed st-{b} >/dev/null && $NV checkout st-{b} HEAD {b} >/dev/null && $NV remote {b} {url} main"));
+    *lie.lock().unwrap() = lying_frames(how);
+    let (code, said) = code_of(&dir, &format!("$NV sync {b} 2>&1"));
+    assert_eq!(code, 2, "{what}: {said}");
+    assert!(said.contains(why), "{what}: {said}");
+    assert!(!dir.join(&b).join("numbers.txt").exists(), "{what}: nothing was written");
+    // And with a server that says what is so, the same workspace has the file.
+    *lie.lock().unwrap() = honest();
+    ok(&dir, &format!("$NV sync {b} >/dev/null"));
+    assert_eq!(std::fs::read(dir.join(&b).join("numbers.txt")).unwrap(), wanted, "{what}");
+  }
+  // A frame of some other content, of the size it says: it is that other content, under its own
+  // name, and not the file that was asked for.
+  ok(&dir, &format!("$NV import seed st-c >/dev/null && $NV checkout st-c HEAD c >/dev/null && $NV remote c {url} main"));
+  *lie.lock().unwrap() = lying_frames(|name, _, wanted| {
+    let other = vec![b'x'; wanted.len()];
+    ([&name[..32], &(other.len() as u32).to_le_bytes()[..]].concat(), zstd::bulk::compress(&other, 3).unwrap())
+  });
+  let (code, said) = code_of(&dir, "$NV sync c 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(!dir.join("c/numbers.txt").exists(), "{said}");
+}

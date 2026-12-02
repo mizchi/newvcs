@@ -1,10 +1,13 @@
 // Routes to the repository's Durable Object:
 //
-//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1]
+//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1]
 //                                     body: frames, M commits (one if not said) each on the one
 //                                     before, then, with `stated`, what the pusher says of the
 //                                     paths it changes that merge by union (JSON, `Attested`),
-//                                     then the file contents they name
+//                                     then the file contents they name. With `z`, each content
+//                                     is a byte that says how it is sent and then the content:
+//                                     as it is (0), or as a zstd frame after a u32 of how many
+//                                     bytes the frame holds (1), which is how it is kept
 //                                     -> PushResult, with the commits since N if asked. A push
 //                                        that clashes only on such paths is merged here, as
 //                                        `nv sync` would merge it, and lands; the answer names them
@@ -34,8 +37,11 @@
 //
 //   PUT  /<owner>/<repo>/objects/<id>         body: the file's bytes -> 204, or 400 if they do not hash to <id>
 //   GET  /<owner>/<repo>/objects/<id>         -> the bytes | 404
-//   POST /<owner>/<repo>/fetch/objects        body: ids in hex, one per line
-//                                     -> frames: { direct: ids to GET one by one }, then id and bytes in turn
+//   POST /<owner>/<repo>/fetch/objects[?z=1]  body: ids in hex, one per line
+//                                     -> frames: { direct: ids to GET one by one }, then id and bytes in turn.
+//                                        With `z` the head says `z: true`, and a content kept as a zstd
+//                                        frame comes as that frame, after its id and a u32 of how many
+//                                        bytes it holds
 //   POST /<owner>/<repo>/adopt/trees?from=/<owner>/<repo>
 //                                     body: frames, tree objects: a directory and those below it
 //                                     -> { adopted, missing }: the files below taken over from the
@@ -50,7 +56,8 @@
 // The bucket has two kinds of object, both named by what is in them and so
 // written once and never changed:
 //
-//   packs/<hash>    the contents that came with one push, end to end. A push
+//   packs/<hash>    the contents that came with one push, end to end, each as it
+//                   came: as it is, or as the zstd frame its writer made of it. A push
 //                   of two hundred files is one write to the bucket, not two
 //                   hundred; where each file is in the pack is a row in the
 //                   repository's own table.
@@ -67,6 +74,8 @@ import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { type Attested, type Landed, type May, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { PACKED_MAX, unpacking } from "./unpack.ts";
+import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
 
@@ -115,6 +124,31 @@ function packed(contents: Uint8Array[]): [Uint8Array, number[]] {
 const steps = (since: Step[]) => since.map((s) => ({ seq: s.seq, id: s.id, bytes: hex(s.bytes) }));
 
 const merger = merging(compiledMerger);
+const unpack = unpacking(compiledUnpacker);
+
+/// The content these bytes of the bucket are: themselves, or what the frame they are holds.
+function contentOf(c: Placed, stored: Uint8Array): Uint8Array {
+  if (c.raw === undefined) return stored;
+  const bytes = unpack(stored, c.raw);
+  if (!bytes) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
+  return bytes;
+}
+
+/// A content as a push with `z` sends it: a byte that says how, and the content as it is (0) or
+/// as a zstd frame after how many bytes it holds (1). The name is worked out here from what the
+/// frame holds; the frame is what is kept.
+type Sent = { id: Uint8Array; stored: Uint8Array; raw?: number };
+function sentAs(frame: Uint8Array, squeezed: boolean): Sent | { error: string } {
+  if (!squeezed) return { id: blobId(frame), stored: frame };
+  if (frame[0] === 0) return { id: blobId(frame.subarray(1)), stored: frame.subarray(1) };
+  if (frame[0] !== 1) return { error: "a content of a push with `z` is sent as it is (0) or as a zstd frame (1)" };
+  const wrong = { error: "a content sent compressed is not a zstd frame of the size it was said to be" };
+  if (frame.length < 5) return wrong;
+  const raw = new DataView(frame.buffer, frame.byteOffset + 1, 4).getUint32(0, true);
+  if (raw > PACKED_MAX) return { error: "a content sent compressed is 16 MB at most: a larger one goes by itself" };
+  const bytes = unpack(frame.subarray(5), raw);
+  return bytes ? { id: blobId(bytes), stored: frame.subarray(5), raw } : wrong;
+}
 
 /// What a pusher states of its union paths, if it is well formed: nothing in it is believed yet.
 function statement(bytes: Uint8Array): Attested | null {
@@ -151,7 +185,7 @@ async function read(env: Env, placed: Placed[]): Promise<Map<string, Uint8Array>
         ? await env.OBJECTS.get(`packs/${hex(c.pack)}`, { range: { offset: c.at, length: c.length } })
         : await env.OBJECTS.get(`objects/${hex(c.id)}`);
       if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-      out.set(hex(c.id), new Uint8Array(await object.arrayBuffer()));
+      out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
     }),
   );
   return out;
@@ -171,10 +205,10 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
     // A merge here is the list a sync would make, and costs the server what it costs: a file too
     // large to merge in a moment is the writer's to merge, by a sync (thirteenth round: one push of
     // 200,000 reordered lines held the server for seconds).
-    if (plan.contents.some((c) => c.length > MERGE_LIMIT)) return null;
+    if (plan.contents.some((c) => (c.raw ?? c.length) > MERGE_LIMIT)) return null;
     // And the push as a whole: so many files and commits, each under the bound, held the server
     // for seconds as one file did (second pass).
-    const size = new Map(plan.contents.map((c) => [hex(c.id), c.length]));
+    const size = new Map(plan.contents.map((c) => [hex(c.id), c.raw ?? c.length]));
     const largest = (p: (typeof plan.paths)[number]) => Math.max(...[p.base, p.theirs, ...p.chain].map((id) => (id === null ? 0 : (size.get(id) ?? 0))));
     if (plan.paths.reduce((n, p) => n + p.chain.length * largest(p), 0) > MERGE_PUSH_LIMIT) return null;
     const bytes = await read(env, plan.contents);
@@ -322,16 +356,25 @@ export default {
             attested = statement(said);
             if (!attested) return json({ error: "what a push states of its union paths is not well formed" }, 400);
           }
-          const contents = all.slice(count + (stated ? 1 : 0));
-          // A name is a promise about the content, so the name is worked out here, not taken.
-          // All of them go into the bucket as one object.
+          // A name is a promise about the content, so the name is worked out here, not taken:
+          // of a content sent compressed, from what the frame holds. One at a time, so that no
+          // more than one is ever unpacked.
+          const squeezed = url.searchParams.get("z") === "1";
+          const contents: Sent[] = [];
+          for (const frame of all.slice(count + (stated ? 1 : 0))) {
+            const sent = sentAs(frame, squeezed);
+            if ("error" in sent) return json(sent, 400);
+            contents.push(sent);
+          }
+          // All of them go into the bucket as one object, each as it came.
           const placed: Placed[] = [];
           if (contents.length > 0) {
-            const [pack, at] = packed(contents);
+            const [pack, at] = packed(contents.map((c) => c.stored));
             const packId = hash(pack);
-            contents.forEach((bytes, i) => placed.push({ id: blobId(bytes), pack: packId, at: at[i]!, length: bytes.length }));
+            contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
             await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
           }
+          const sentOf = (c: Sent) => (c.raw === undefined ? c.stored : unpack(c.stored, c.raw)!);
           // A link is written where its content says it leads, by every client that syncs: a target
           // no file system takes would leave the ref one nobody can sync (thirteenth round).
           const links = commits.flatMap((bytes) => decode(bytes).changes.flatMap((c) => (c.entry?.mode === MODE_LINK ? [c.entry.id] : [])));
@@ -350,17 +393,18 @@ export default {
           const below = dirs.length > 0 ? await repo.linksBelow(dirs) : { links: [], walked: [] };
           links.push(...below.links);
           if (links.length > 0) {
-            const sent = new Map(contents.map((bytes) => [hex(blobId(bytes)), bytes]));
+            const sent = new Map(contents.map((c) => [hex(c.id), c]));
             const elsewhere = links.filter((id) => !sent.has(hex(id)));
             const stored = elsewhere.length > 0 ? await read(env, await repo.where(elsewhere)) : new Map<string, Uint8Array>();
             for (const id of links) {
-              const target = sent.get(hex(id)) ?? stored.get(hex(id));
+              const here = sent.get(hex(id));
+              const target = here ? sentOf(here) : stored.get(hex(id));
               if (target && !linkOk(target)) return json({ error: "a link leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
             }
           }
           // Their links all sound, the directories walked need not be again.
           if (below.walked.length > 0) {
-            const sent = new Set(contents.map((bytes) => hex(blobId(bytes))));
+            const sent = new Set(contents.map((c) => hex(c.id)));
             const known = new Set((await repo.where(below.links)).map((c) => hex(c.id)));
             if (below.links.every((id) => sent.has(hex(id)) || known.has(hex(id)))) await repo.linksSound(below.walked);
           }
@@ -516,7 +560,7 @@ export default {
             if (found.length !== level.length || asTrees.size !== new Set(level.map(hex)).size) return json({ error: "no such directory" }, 404);
             const next = new Map<string, Uint8Array>();
             for (const c of found) {
-              if (!c.pack) throw new Error("a directory is not in a pack");
+              if (!c.pack || c.raw !== undefined) throw new Error("a directory is not in a pack as it is");
               const key = hex(c.pack);
               if (!packs.has(key)) {
                 const object = await env.OBJECTS.get(`packs/${key}`);
@@ -537,6 +581,7 @@ export default {
           // repository holds (twelfth round: one id a thousand times was a thousand copies).
           const ids = [...new Set((await request.text()).split("\n").filter(Boolean))].map(unhex);
           const found = await repo.where(ids);
+          const frames_ = url.searchParams.get("z") === "1";
           // By pack: one read of the bucket for each, and of only the bytes wanted when it is one content.
           const packs = new Map<string, Placed[]>();
           for (const c of found) if (c.pack) packs.set(hex(c.pack), [...(packs.get(hex(c.pack)) ?? []), c]);
@@ -548,11 +593,21 @@ export default {
               const object = await env.OBJECTS.get(`packs/${pack}`, only ? { range: { offset: only.at, length: only.length } } : {});
               if (!object) throw new Error(`pack ${pack} is not in the bucket`);
               const bytes = new Uint8Array(await object.arrayBuffer());
-              return wanted.flatMap((c) => [c.id, only ? bytes : bytes.subarray(c.at, c.at + c.length)]);
+              // To a client that takes frames (`z`), a content kept as one goes as it is kept, and
+              // how many bytes it holds after its id; to any other, as the content it holds.
+              return wanted.flatMap((c) => {
+                const stored = only ? bytes : bytes.subarray(c.at, c.at + c.length);
+                if (c.raw === undefined) return [c.id, stored];
+                if (!frames_) return [c.id, contentOf(c, stored)];
+                const name = new Uint8Array(36);
+                name.set(c.id);
+                new DataView(name.buffer).setUint32(32, c.raw, true);
+                return [name, stored];
+              });
             }),
           );
           const direct = found.filter((c) => !c.pack).map((c) => hex(c.id));
-          return new Response(framed([new TextEncoder().encode(JSON.stringify({ direct })), ...read.flat()]));
+          return new Response(framed([new TextEncoder().encode(JSON.stringify(frames_ ? { direct, z: true } : { direct })), ...read.flat()]));
         }
         return json({ error: `unknown operation ${what}` }, 404);
       }
@@ -594,7 +649,9 @@ export default {
         const object = placed.pack
           ? await env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } })
           : await env.OBJECTS.get(key);
-        return object ? new Response(object.body) : json({ error: "no such object" }, 404);
+        if (!object) return json({ error: "no such object" }, 404);
+        // Asked for by itself, a content is what it is, however it is kept.
+        return placed.raw === undefined ? new Response(object.body) : new Response(contentOf(placed, new Uint8Array(await object.arrayBuffer())));
       }
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       if (what === "since") {
