@@ -470,6 +470,69 @@ fn going_back_gives_files_the_line_endings_they_had() {
 }
 
 #[test]
+fn a_copy_of_the_store_takes_what_was_appended_and_gives_back_what_was_cut() {
+  // mizchi/newvcs#26: the store is one segment, and bytes cut from its end take the last commits.
+  let dir = workspace("store-copy");
+  let copy = dir.with_extension("copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  let to = copy.display();
+  ok(&dir, &format!("$NV mirror .nv/store {to}"));
+  let first = std::fs::metadata(copy.join("objects.seg")).unwrap().len();
+  assert_eq!(first, std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len());
+  // Again with nothing new: nothing is copied.
+  assert!(ok(&dir, &format!("$NV mirror .nv/store {to}")).contains("copied 0 bytes"));
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam two && $NV git branch side && echo a3 > a.txt && $NV git commit -qam three");
+  let said = ok(&dir, &format!("$NV mirror .nv/store {to}"));
+  let whole = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  assert!(said.contains(&format!("copied {} bytes", whole - first)), "{said}");
+  assert_eq!(std::fs::metadata(copy.join("objects.seg")).unwrap().len(), whole);
+  let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
+  // Bytes cut from the end of the store, the last of them half a record: the last commits are gone.
+  ok(&dir, &format!("truncate -s {} .nv/store/objects.seg", first + (whole - first) / 3));
+  let (code, _) = code_of(&dir, "$NV verify .nv/store");
+  assert_ne!(code, 0);
+  // A copy is never made shorter, or of something else.
+  let (code, said) = code_of(&dir, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("nv recover"), "{said}");
+  assert_eq!(std::fs::metadata(copy.join("objects.seg")).unwrap().len(), whole);
+  let other = fresh("store-copy-other");
+  ok(&other, "$NV git init -q -b main . && echo other > o.txt && $NV git add -A && $NV git commit -q -m other");
+  let (code, said) = code_of(&other, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  let (code, said) = code_of(&dir, &format!("mkdir -p {to}.junk && echo x > {to}.junk/x && $NV mirror .nv/store {to}.junk"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  // Given back from the copy: every commit, with its Git id, and the branches that name them.
+  let said = ok(&dir, &format!("$NV recover .nv/store {to}"));
+  assert!(said.contains("recovered"), "{said}");
+  ok(&dir, "$NV verify .nv/store");
+  assert_eq!(ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side"), log);
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // And copied on from there as before.
+  ok(&dir, &format!("echo a4 > a.txt && $NV git commit -qam four && $NV mirror .nv/store {to}"));
+  ok(&dir, &format!("$NV verify {to}"));
+  // Cut again, and written to after the cut: the store is no longer what the copy begins with.
+  // What it lost is put back object by object; a copy of it is then made afresh.
+  let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
+  let whole = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  ok(&dir, &format!("truncate -s {} .nv/store/objects.seg", whole - 200));
+  ok(
+    &dir,
+    "git init -q -b main ../store-copy-git && cd ../store-copy-git && echo g > g && git add g && git commit -qm g && $NV import . ../agent-store-copy/.nv/store >/dev/null",
+  );
+  let said = ok(&dir, &format!("$NV recover .nv/store {to}"));
+  assert!(said.contains("recovered"), "{said}");
+  ok(&dir, "$NV verify .nv/store");
+  assert_eq!(ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side"), log);
+  let (code, said) = code_of(&dir, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  ok(&dir, &format!("$NV mirror .nv/store {to}.again && $NV verify {to}.again"));
+  let _ = std::fs::remove_dir_all(copy.with_extension("copy.again"));
+  let _ = std::fs::remove_dir_all(dir.with_file_name("store-copy-git"));
+  let _ = std::fs::remove_dir_all(&copy);
+  let _ = std::fs::remove_dir_all(copy.with_extension("copy.junk"));
+}
+
+#[test]
 fn files_written_outside_a_view_are_pointed_out() {
   let dir = fresh("outside-view");
   ok(

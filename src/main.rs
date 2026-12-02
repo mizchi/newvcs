@@ -12,6 +12,12 @@ nv: an experiment in keeping Git's object ids without Git's storage
         Import history, checking that every commit maps back to its Git id
   nv verify <store>
         Recompute every imported commit's Git id from the store alone
+  nv mirror <store> <dir>
+        Keep a second copy of the store in <dir>: what the store appended since
+        the last copy is appended to it, and its refs are copied
+  nv recover <store> <dir>
+        Put back from the copy in <dir> what the store lost: objects cut from
+        its end, their Git ids and roots, and refs naming what it no longer had
   nv checkout <store> <rev> <dir> [prefix...]
         Write the files under the prefixes (all, if none) as a workspace
   nv status <dir>
@@ -360,6 +366,32 @@ fn run(args: &[String]) -> Result<()> {
       }
       if !done.mismatches.is_empty() {
         return Err(format!("{} commits did not map back to their git ids", done.mismatches.len()));
+      }
+    }
+    "mirror" => {
+      let done = newvcs::mirror::mirror(Path::new(arg(1)?), Path::new(arg(2)?))?;
+      println!(
+        "copied {} bytes of the segment, {} of Git ids and roots, and {} refs to {}, which now has {} bytes of the segment ({:.1} ms)",
+        done.bytes,
+        done.map_bytes,
+        done.refs,
+        arg(2)?,
+        done.segment,
+        started.elapsed().as_secs_f64() * 1000.0
+      );
+    }
+    "recover" => {
+      let done = newvcs::mirror::recover(Path::new(arg(1)?), Path::new(arg(2)?))?;
+      println!(
+        "recovered {} objects, {} Git ids, {} roots{} ({:.1} ms)",
+        done.objects,
+        done.git_ids,
+        done.roots,
+        if done.refs.is_empty() { String::new() } else { format!(", and the refs {}", done.refs.join(", ")) },
+        started.elapsed().as_secs_f64() * 1000.0
+      );
+      if !done.damaged.is_empty() {
+        return Err(format!("these objects of the copy are damaged and were not put back: {}", done.damaged.join(", ")));
       }
     }
     "verify" => {
@@ -1315,6 +1347,8 @@ fn print_stats(store: &Store) {
 const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("import", 2, 4, &[]),
   ("verify", 1, 1, &[]),
+  ("mirror", 2, 2, &[]),
+  ("recover", 2, 2, &[]),
   ("checkout", 3, usize::MAX, &[]),
   ("status", 1, 1, &[]),
   ("record", 2, usize::MAX, &[]),

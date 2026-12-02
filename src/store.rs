@@ -470,6 +470,11 @@ impl Store {
     self.index.get(id).copied().or_else(|| self.sorted.as_ref().and_then(|s| s.get(id)))
   }
 
+  /// How much of the segment is whole records: what a copy of it may take.
+  pub fn whole(&self) -> u64 {
+    self.flushed
+  }
+
   pub fn contains(&self, id: &Id) -> bool {
     self.slot(id).is_some()
   }

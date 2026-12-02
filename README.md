@@ -39,6 +39,8 @@ has no authentication. `## Not done` lists what is missing.
 nv adopt <dir> [--undo]                    make a Git repository's directory an nv workspace too
 nv import <git-repo> <store> [rev] [max]   import history, checking each commit maps back to its Git id
 nv verify <store>                          recompute every Git commit id from the store alone
+nv mirror <store> <dir>                    keep a second copy of the store: append what it appended since
+nv recover <store> <dir>                   put back from that copy what was cut from the store
 nv checkout <store> <rev> <dir> [prefix…]  a workspace of the given path prefixes (all, if none)
 nv fork <dir> <new-dir>                    clone a workspace copy-on-write, build output included
 
@@ -2437,6 +2439,23 @@ again. On a 4-core Linux VM, `snapshot --recorded` of one reported file of
 100,000 on tmpfs took 3.77 and 2.75 ms before and 3.64 and 2.99 ms after
 (medians of 60, two rounds).
 
+Fixed since (mizchi/newvcs#26): there was no second copy of a store, and
+bytes cut from the end of its segment took the commits written last for
+good. `nv mirror <store> <dir>` keeps one: the segment and the two maps
+beside it (Git's ids, the roots of commits) only grow, so the copy is
+brought up to date by appending what the store appended since, after
+comparing the last 64 KiB the two have in common; the refs are copied
+whole. A copy is never made shorter, nor of another store, and a copy cut
+short by a kill is finished by the next run. `nv recover <store> <dir>`
+puts back what the store lost: where the store is what the copy begins
+with, as after a cut, the copy's own bytes are appended and every object
+they bring is read and hashed; otherwise each object the store does not
+have is read from the copy, hashed and stored. Git ids, roots, and refs
+that the store lost or that name what it no longer had come back with
+them. In a workspace of 100,000 files on tmpfs (a 13.5 MB segment), the
+first copy took 13.9 ms and each one after a commit 2.5 ms (mean of 20;
+a 4-core Linux VM).
+
 Left as it is: one error reading a commit's header, seen once by the reviewer of
 `nv git` under load, did not come again in their runs or ours.
 
@@ -2564,8 +2583,13 @@ stops.
   is refused by the client's commit and push whatever became of
   `.nv/conflicts` (mizchi/newvcs#28); the server does not look for them.
 - The store is one segment. Bytes cut from its end take the commits written
-  last with them, and every mark that named them: nothing wrong is
-  restored, and nothing is recovered either. There is no second copy.
+  last with them, and every mark that named them, until `nv recover` puts
+  them back from a copy `nv mirror` made: what was written after the last
+  `nv mirror` is not in the copy, and nothing runs `nv mirror` on its own.
+  A store written to after it was cut, and recovered, is no longer one its
+  old copy is a copy of: `nv mirror` says so, and a new copy is made in
+  another directory. The copy is on the same machine unless it is put
+  elsewhere; the ready copies of files and trees are not in it.
 - Dates in `GIT_AUTHOR_DATE` are read as ISO 8601, as RFC 2822 (as mail
   writes them), or as seconds and a zone; Git's looser forms ("yesterday",
   "Apr 7 2005") are not read, and a command given one says so.

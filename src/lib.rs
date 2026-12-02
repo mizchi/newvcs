@@ -23,6 +23,7 @@ pub mod index;
 pub mod limits;
 pub mod links;
 pub mod manifest;
+pub mod mirror;
 pub mod remote;
 pub mod store;
 pub mod textdiff;
