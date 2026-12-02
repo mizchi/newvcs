@@ -583,17 +583,25 @@ fn a_push_or_sync_killed_at_any_moment_is_finished_by_the_next() {
       "echo {round} > $TWO/two-{round}.txt && echo {round} >> $TWO/shared.txt && $NV commit $TWO two-{round} && $NV push $TWO"
     ));
     assert!(fine, "round {round}, the other writer: {said}");
+    // With a file and an edit not committed (mizchi/newvcs#27: a killed push was once seen to leave
+    // an uncommitted edit as a commit).
     let (_, _) = run(&format!(
-      "echo {round} > $ONE/one-{round}.txt && $NV commit $ONE one-{round} >/dev/null; $NV push $ONE >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,0.002+rand(0.05))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; true"
+      "echo {round} > $ONE/one-{round}.txt && $NV commit $ONE one-{round} >/dev/null; echo u > $ONE/u.txt; echo edit >> $ONE/one-{round}.txt; $NV push $ONE >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,0.002+rand(0.05))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; true"
     ));
     let (fine, said) = run("$NV push $ONE || ($NV sync $ONE && $NV push $ONE)");
     assert!(fine, "round {round}, after the kill: {said}");
     let (fine, said) = run("$NV sync $TWO");
     assert!(fine, "round {round}, the other writer catching up: {said}");
+    let (_, said) = run(&format!(
+      "ls $TWO/u.txt 2>/dev/null; cat $TWO/one-{round}.txt; $NV since $ONE base 2>/dev/null; cat $ONE/u.txt $ONE/one-{round}.txt"
+    ));
+    assert_eq!(said, format!("{round}\nM one-{round}.txt\nA u.txt\nu\n{round}\nedit\n"), "round {round}: what was not committed stays so");
+    run(&format!("rm $ONE/u.txt && echo {round} > $ONE/one-{round}.txt"));
   }
   let (_, listing) = run("ls $ONE | grep -c . ; ls $TWO | grep -c . ; cmp $ONE/shared.txt $TWO/shared.txt && echo same");
   assert_eq!(listing, "83\n83\nsame\n", "both have forty files of each writer, the three they began with, and the same shared file");
-  let (fine, said) = run("$NV status $ONE 2>/dev/null; $NV status $TWO 2>/dev/null");
+  // The last round's clean-up, taking the uncommitted edit back, is recorded first.
+  let (fine, said) = run("$NV snapshot $ONE >/dev/null; $NV status $ONE 2>/dev/null; $NV status $TWO 2>/dev/null");
   assert!(fine && said.is_empty(), "nothing is left as a difference: {said}");
 }
 

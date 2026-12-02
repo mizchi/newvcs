@@ -2620,8 +2620,11 @@ stops.
   temporary file in `.nv` (one at most of each kind).
 - Found by the ninth round and not yet fixed: a push that moves commits
   onto a newer tip can report having caught up when it has not (the next
-  sync does); a reviewer once saw a killed push leave an uncommitted edit
-  as a commit, which 500 tries on a later build did not make happen again.
+  sync does). A reviewer of that round once saw a killed push leave an
+  uncommitted edit as a commit; 500 tries on a later build, and 520 rounds
+  on this one (a new file and an edit uncommitted, the push killed at a
+  random moment or at each of its kill points, another writer pushing
+  between), did not make it happen again (mizchi/newvcs#27).
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
