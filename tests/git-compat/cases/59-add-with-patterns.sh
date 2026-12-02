@@ -20,9 +20,10 @@ git commit -q -m second
 echo 7 > top.md; echo 8 > docs/in.md; echo 9 > docs/deep.md
 (cd docs && git add '*.md'); echo "from inside: $?"; git status --porcelain
 git add 'top.m?'; git commit -q -m third
-# A name that is itself a pattern: a file of exactly that name is matched as it is written, and
-# once one is found the pattern is asked no more about the files after it.
-echo a > 'w*.txt'; echo b > wx.txt; echo c > wy.txt
+# A name that is itself a pattern: a file of exactly that name is matched as it is written.
+# (Beside other files the pattern matches, Git before 2.50 stopped at the file of that name and
+# Git since adds them all, as nv does: `tests/agent.rs` has that, which no one Git can say here.)
+echo a > 'w*.txt'
 git add 'w*.txt'; echo "the name itself: $?"; git status --porcelain
 echo d > 'a[1].txt'; echo e > a1.txt
 git add 'a[1].txt'; echo "the class and the name: $?"; git status --porcelain

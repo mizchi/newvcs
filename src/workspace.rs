@@ -562,6 +562,71 @@ struct Job {
   /// Write the content where it goes, with no shared copy: for a tree that
   /// is itself what workspaces are cloned from.
   direct: bool,
+  /// The store's ready copy, open, and the bytes read from it and found to be the file: copied
+  /// from as it stands open, so that it is opened once for the reading and the copying both.
+  ready: Option<(std::fs::File, Vec<u8>)>,
+}
+
+/// The store's ready copy of a file, read and compared with its name before anything is made of
+/// it: a plain file on disk is not taken on trust. `None` where there is none, or where it is no
+/// longer the file (and then it is removed, to be made again from the store).
+fn ready_copy(cached: &Path, id: &Id) -> Option<(std::fs::File, Vec<u8>)> {
+  use std::io::Read;
+  let mut file = std::fs::File::open(cached).ok()?;
+  let size = file.metadata().ok().filter(|meta| meta.is_file())?.len() as usize;
+  // One byte more than it is said to hold: a read that leaves room has reached the end.
+  let mut bytes = vec![0; size + 1];
+  let mut filled = 0;
+  loop {
+    match file.read(&mut bytes[filled..]) {
+      Ok(0) => break,
+      Ok(n) if filled + n == bytes.len() => {
+        filled += n;
+        bytes.resize(bytes.len() * 2, 0);
+      }
+      Ok(n) => {
+        filled += n;
+        if filled == size {
+          break;
+        }
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+      Err(_) => return None,
+    }
+  }
+  bytes.truncate(filled);
+  if object_id(Kind::Blob, &bytes) != *id {
+    let _ = std::fs::remove_file(cached);
+    return None;
+  }
+  Some((file, bytes))
+}
+
+/// A new file at `to` holding `bytes`, which are what `from` was just read to hold: sharing its
+/// blocks where the file system shares them, and written out where it does not.
+fn copy_ready(from: &std::fs::File, bytes: &[u8], to: &Path) -> std::io::Result<()> {
+  use std::io::Write;
+  let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+  #[allow(unused_mut)]
+  let mut done = 0;
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::fd::AsRawFd;
+    let mut at: libc::off64_t = 0;
+    while done < bytes.len() {
+      // SAFETY: both are open files, `at` outlives the call, and no more is asked for than the
+      // bytes that were read and checked.
+      let n = unsafe { libc::copy_file_range(from.as_raw_fd(), &mut at, file.as_raw_fd(), std::ptr::null_mut(), bytes.len() - done, 0) };
+      if n <= 0 {
+        break;
+      }
+      done += n as usize;
+    }
+  }
+  #[cfg(not(target_os = "linux"))]
+  let _ = from;
+  // What the file system would not copy, from what was read.
+  file.write_all(&bytes[done..])
 }
 
 /// Write one file. Touches the disk and nothing else, so many can run at once.
@@ -601,10 +666,21 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
       if let Some(bytes) = &job.bytes {
         // Written under another name first: a reader never sees half a file.
         let made = cached.with_extension(format!("tmp{}-{:?}", std::process::id(), std::thread::current().id()));
-        std::fs::write(&made, bytes.as_slice()).map_err(|e| fail("write", &made, e))?;
+        // Its directory is made when it turns out not to be there, not asked after for every file.
+        if let Err(e) = std::fs::write(&made, bytes.as_slice()) {
+          let dir = cached.parent().expect("under files");
+          if e.kind() != std::io::ErrorKind::NotFound || dir.is_dir() {
+            return Err(fail("write", &made, e));
+          }
+          std::fs::create_dir_all(dir).map_err(|e| fail("create", dir, e))?;
+          std::fs::write(&made, bytes.as_slice()).map_err(|e| fail("write", &made, e))?;
+        }
         std::fs::rename(&made, &cached).map_err(|e| fail("write", &cached, e))?;
       }
-      clone_file(&cached, &temp).map_err(|e| fail("write", &dest, e))?;
+      match &job.ready {
+        Some((ready, bytes)) => copy_ready(ready, bytes, &temp).map_err(|e| fail("write", &dest, e))?,
+        None => clone_file(&cached, &temp).map_err(|e| fail("write", &dest, e))?,
+      }
     }
     if job.entry.mode & 0o111 != 0 {
       std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
@@ -631,15 +707,31 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
   thread_local! {
     static THREAD: u64 = THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
   }
-  let pid = std::process::id();
-  let meta = root.join(META);
-  let dir = if meta.is_dir() {
-    let dir = meta.join("writing").join(format!("{pid}-{}", THREAD.with(|t| *t)));
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir)
-  } else {
-    None
-  };
+  thread_local! {
+    /// The workspace this thread last wrote into, and its directory there: made once, not for
+    /// every file. (Nothing removes it while a command runs; were it gone, the name is found
+    /// free, and the write that fails says so.)
+    static MADE: std::cell::RefCell<Option<(PathBuf, Option<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+  }
+  static PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+  let pid = *PID.get_or_init(std::process::id);
+  let dir = MADE.with(|made| {
+    let mut made = made.borrow_mut();
+    if let Some((at, dir)) = made.as_ref().filter(|(at, _)| at == root) {
+      let _ = at;
+      return dir.clone();
+    }
+    let meta = root.join(META);
+    let dir = if meta.is_dir() {
+      let dir = meta.join("writing").join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      let _ = std::fs::create_dir_all(&dir);
+      Some(dir)
+    } else {
+      None
+    };
+    *made = Some((root.to_path_buf(), dir.clone()));
+    dir
+  });
   loop {
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = match &dir {
@@ -741,7 +833,21 @@ fn tree_eols(store: &mut Store, root: Id, found: &[(Vec<u8>, Entry)], prefixes: 
 
 /// `place`, for many files of one workspace: the rules are read once.
 pub(crate) fn place_with(store: &mut Store, root: &Path, path: &[u8], entry: Entry, eols: &mut Eols) -> Result<Indexed> {
-  place_as(store, root, path, entry, eols, None)
+  place_as(store, root, path, entry, eols, None, &mut Ways::default())
+}
+
+/// The directories one command has made, or seen to be directories with no link on the way to
+/// them, while it writes one file after another: a directory is asked after once, not once for
+/// every file in it (mizchi/newvcs#34: a switch of 30,000 files asked 190,000 times). It holds
+/// only while nothing takes a directory away again, so it is forgotten when a link is written,
+/// when a file is written where one of them stood, and by whoever removes files in between.
+#[derive(Default)]
+pub(crate) struct Ways(std::collections::HashSet<PathBuf>);
+
+impl Ways {
+  pub(crate) fn forget(&mut self) {
+    self.0.clear();
+  }
 }
 
 /// `place_with`, writing `written` (bytes that are `entry` once stored) where it is given, in
@@ -753,18 +859,32 @@ fn place_as(
   entry: Entry,
   eols: &mut Eols,
   written: Option<std::sync::Arc<Vec<u8>>>,
+  ways: &mut Ways,
 ) -> Result<Indexed> {
   let files_dir = store.dir.join("files");
   let cached = shared_copy(&files_dir, &entry.id);
   let fail = |at: &Path, e: std::io::Error| format!("cannot create {}: {e}", at.display());
-  std::fs::create_dir_all(cached.parent().expect("under files")).map_err(|e| fail(&cached, e))?;
   let dest = root.join(to_path(path));
-  // A link where a directory of the tree has to be makes way for the directory: the file is
-  // written in the workspace, never wherever the link leads.
-  while let Some(link) = link_on_the_way(root, path) {
-    std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
+  let parent = dest.parent().expect("under the workspace");
+  // What is written now may take a directory away: a link, or a file where a directory stood.
+  if entry.mode == MODE_LINK || entry.mode == MODE_GITLINK || ways.0.contains(&dest) {
+    ways.forget();
   }
-  std::fs::create_dir_all(dest.parent().expect("under the workspace")).map_err(|e| fail(&dest, e))?;
+  if !ways.0.contains(parent) {
+    // A link where a directory of the tree has to be makes way for the directory: the file is
+    // written in the workspace, never wherever the link leads.
+    while let Some(link) = link_on_the_way(root, path) {
+      std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
+    }
+    std::fs::create_dir_all(parent).map_err(|e| fail(&dest, e))?;
+    let mut at = Some(parent);
+    while let Some(dir) = at.filter(|dir| dir.starts_with(root) && *dir != root) {
+      if !ways.0.insert(dir.to_path_buf()) {
+        break;
+      }
+      at = dir.parent();
+    }
+  }
   let bytes = match written {
     Some(bytes) => Some(bytes),
     None => converted(store, eols, path, entry)?,
@@ -772,24 +892,21 @@ fn place_as(
   if let Some(bytes) = bytes {
     // Whatever is there, a link included, makes way: the bytes go into a file of this name.
     let _ = std::fs::remove_file(&dest);
-    let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true })?;
+    let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true, ready: None })?;
     return Ok(Indexed { entry, size, mtime, ctime: 0 });
   }
   // The store's ready copy of the file is a plain file on disk: before it is cloned it is read and
   // compared with its name, and one that is no longer the file is made again from the store.
-  let ready = entry.mode != MODE_GITLINK
-    && entry.mode != MODE_LINK
-    && match std::fs::read(&cached) {
-      Ok(bytes) if object_id(Kind::Blob, &bytes) == entry.id => true,
-      Ok(_) => {
-        let _ = std::fs::remove_file(&cached);
-        false
-      }
-      Err(_) => false,
-    };
-  let needs_bytes = entry.mode != MODE_GITLINK && (entry.mode == MODE_LINK || !ready);
+  let ready = match entry.mode {
+    MODE_GITLINK | MODE_LINK => None,
+    _ => ready_copy(&cached, &entry.id),
+  };
+  let needs_bytes = entry.mode != MODE_GITLINK && (entry.mode == MODE_LINK || ready.is_none());
   let bytes = if needs_bytes { Some(blob(store, &entry.id)?) } else { None };
-  let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes, direct: false })?;
+  // Where one call clones a file (macOS), that call is the copy; elsewhere the copy is made from
+  // the file as it stands open.
+  let ready = ready.filter(|_| cfg!(not(target_os = "macos")));
+  let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes, direct: false, ready })?;
   if is_attributes(path) {
     eols.forget();
   }
@@ -896,14 +1013,27 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
     })
   };
   let mut found = std::collections::BTreeSet::new();
+  // Directories seen to be directories, with nothing but directories on the way to them: the
+  // next file in one is not asked about them again. (Nothing is written here, so what was seen
+  // holds for as long as this looks.)
+  let mut plain: std::collections::HashSet<&[u8]> = Default::default();
   for (path, _) in changes.iter().filter(|(_, entry)| entry.is_some()) {
+    let dir = path.iter().rposition(|&b| b == b'/').map_or(&path[..0], |slash| &path[..slash]);
+    let known = dir.is_empty() || plain.contains(dir);
     // The directories on the way.
-    let mut upto = 0;
-    while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
+    let (mut upto, mut all_plain) = (0, true);
+    while let Some(slash) = path[upto..].iter().position(|&b| b == b'/').filter(|_| !known) {
       let parent = &path[..upto + slash];
       upto += slash + 1;
-      let Ok(meta) = std::fs::symlink_metadata(root.join(to_path(parent))) else { continue };
-      if meta.is_dir() || leaving.contains(&Names::fold(parent)) || tracked(store, parent)? {
+      let Ok(meta) = std::fs::symlink_metadata(root.join(to_path(parent))) else {
+        all_plain = false;
+        continue;
+      };
+      if meta.is_dir() {
+        continue;
+      }
+      all_plain = false;
+      if leaving.contains(&Names::fold(parent)) || tracked(store, parent)? {
         continue;
       }
       // A link standing where the commit left has a directory is that directory replaced: it
@@ -918,7 +1048,10 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
     }
     // The file itself, where the commit left has none of that name. (Seen through a link, it is
     // not in the workspace at all: the link is what stands there.)
-    if link_on_the_way(root, path).is_none()
+    if !known && all_plain {
+      plain.insert(dir);
+    }
+    if (known || all_plain || link_on_the_way(root, path).is_none())
       && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| !meta.is_dir())
       && !tracked(store, path)?
       && !leaving.contains(&Names::fold(path))
@@ -1136,7 +1269,7 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
       };
       held += bytes.as_ref().map_or(0, |b| b.len());
       written += (entry.mode != MODE_GITLINK && entry.mode != MODE_LINK) as usize;
-      jobs.push(Job { path, entry, bytes, direct: true });
+      jobs.push(Job { path, entry, bytes, direct: true, ready: None });
       if held >= BATCH_BYTES {
         flush(&mut jobs)?;
         held = 0;
@@ -1301,7 +1434,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     if let Some(bytes) = converted(store, &mut eols, &path, entry)? {
       held += bytes.len();
       done.materialised += 1;
-      jobs.push(Job { path, entry, bytes: Some(bytes), direct: true });
+      jobs.push(Job { path, entry, bytes: Some(bytes), direct: true, ready: None });
       continue;
     }
     // Two files of one content: the first writes the shared copy, the second finds it there.
@@ -1313,7 +1446,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     } else {
       None
     };
-    jobs.push(Job { path, entry, bytes, direct: false });
+    jobs.push(Job { path, entry, bytes, direct: false, ready: None });
     if held >= BATCH_BYTES {
       flush(&mut jobs, &mut done)?;
       held = 0;
@@ -2518,7 +2651,7 @@ fn commit_state_with(
       found = true;
       break;
     }
-    at = Commit::load(store, &id)?.parents.first().copied();
+    at = Commit::parents_of(store, &id)?.first().copied();
   }
   if !found {
     // Nothing recorded since the last commit: nothing to commit, unless that is the commit a
@@ -2935,7 +3068,7 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     let mut stands_on = std::collections::HashSet::from([base]);
     let mut at = base;
     while made.contains(hex(&at).as_str()) {
-      let Some(parent) = Commit::load(store, &at)?.parents.first().copied() else { break };
+      let Some(parent) = Commit::parents_of(store, &at)?.first().copied() else { break };
       stands_on.insert(parent);
       at = parent;
     }
@@ -2967,7 +3100,7 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       }
       all_own &= own.contains(hex(&id).as_str());
       passed.push(id);
-      at = Commit::load(store, &id)?.parents.first().copied();
+      at = Commit::parents_of(store, &id)?.first().copied();
     }
     if !within {
       return Err(if crate::colocated::shared(&ws.root) {
@@ -2989,7 +3122,7 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       for _ in 0..65536 {
         let Some(id) = at.filter(|id| !stands_on.contains(id)) else { break };
         published.insert(id);
-        at = Commit::load(store, &id)?.parents.first().copied();
+        at = Commit::parents_of(store, &id)?.first().copied();
       }
       if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str())) {
         return restore_noted(store, ws, target, author, look, None, Some(*stood_on));
@@ -3214,6 +3347,8 @@ fn restore_noted(
     .collect();
   ws.note(&rules)?;
   let as_written = as_written(ws);
+  // What goes, goes first: after that no directory is taken away under the files written.
+  let mut ways = Ways::default();
   for (path, entry) in removals_first(changes) {
     match entry {
       Some(entry) => {
@@ -3222,13 +3357,14 @@ fn restore_noted(
           Some(raw) => store.get(raw)?,
           None => None,
         };
-        placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, written)?);
+        placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways)?);
         done.written += 1;
       }
       None => {
         // The state gone back to does not have it, so neither does the index: if the file
         // could not be removed, the next look finds it as a file that is new.
         index.remove(&path);
+        ways.forget();
         if unplace(&ws.root, &path) {
           done.removed += 1;
         } else {
@@ -4074,7 +4210,7 @@ pub fn state_named(store: &mut Store, ws: &Workspace, spec: &str) -> Result<Id> 
       None => ws.head.ok_or_else(|| "nothing has been recorded yet".to_string())?,
     };
     for _ in 0..back + 1 - states.len().max(1) {
-      at = Commit::load(store, &at)?.parents.first().copied().ok_or_else(|| format!("there are not {back} states before this one"))?;
+      at = Commit::parents_of(store, &at)?.first().copied().ok_or_else(|| format!("there are not {back} states before this one"))?;
     }
     return Ok(at);
   }
@@ -4297,8 +4433,9 @@ pub fn commit_entries_as(
 /// what it is on: the files then differ from its commit by exactly this.
 pub fn write_entries(store: &mut Store, ws: &Workspace, entries: &[(Vec<u8>, Entry)]) -> Result<()> {
   let mut eols = Eols::of_worktree(&ws.root);
+  let mut ways = Ways::default();
   for (path, entry) in entries {
-    place_with(store, &ws.root, path, *entry, &mut eols)?;
+    place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?;
   }
   Ok(())
 }
@@ -4501,6 +4638,8 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
   let mut order: Vec<&Moved> = planned.files.iter().collect();
   order.sort_by_key(|(_, _, becomes)| matches!(becomes, Becomes::File(_) | Becomes::Bytes(_)));
   let mut kept = Vec::new();
+  // Nothing is removed once the first file is written, so a directory seen then is one still.
+  let mut ways = Ways::default();
   for (path, was, becomes) in order {
     let after = match becomes {
       Becomes::File(entry) => Some((entry.mode, entry.id)),
@@ -4529,13 +4668,14 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       Becomes::Gone => {
         if write {
           unplace(&ws.root, path);
+          ways.forget();
         }
         if !planned.keep_index {
           index.remove(path);
         }
       }
       Becomes::File(entry) if write => {
-        let written = place_with(store, &ws.root, path, *entry, &mut eols)?;
+        let written = place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?;
         if !planned.keep_index {
           placed.add(path.clone(), written);
         }
@@ -4746,10 +4886,12 @@ fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<I
   let mut index = ws.load_index();
   let mut placed = Placed::default();
   let mut eols = Eols::of_worktree(&ws.root);
+  let mut ways = Ways::default();
   for (path, entry) in changes {
     match entry {
-      Some(entry) => placed.add(path.clone(), place_with(store, &ws.root, path, *entry, &mut eols)?),
+      Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?),
       None => {
+        ways.forget();
         unplace(&ws.root, path);
         index.remove(path);
       }
@@ -4821,9 +4963,10 @@ pub fn restore(store: &mut Store, ws: &Workspace, paths: &[Vec<u8>]) -> Result<u
   let mut placed = Placed::default();
   let mut restored = 0;
   let mut eols = Eols::of_worktree(&ws.root);
+  let mut ways = Ways::default();
   for (path, _, old) in found {
     if let Some(entry) = old.filter(|_| under(&path)) {
-      placed.add(path.clone(), place_with(store, &ws.root, &path, entry, &mut eols)?);
+      placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, None, &mut ways)?);
       restored += 1;
     }
   }

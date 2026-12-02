@@ -61,3 +61,4 @@
 59-add-with-patterns.sh
 60-aliases.sh
 61-no-verify.sh
+62-a-directory-and-a-link-change-places.sh

@@ -447,6 +447,18 @@ fn an_alias_of_the_users_own_configuration_is_expanded() {
   }
 }
 
+/// mizchi/newvcs#37: a pattern that is also the name of a file. Git before 2.50 asked the pattern
+/// about nothing after the file of that name; Git since adds everything the pattern matches, and
+/// so does nv. (Found by the macOS job, whose Git is 2.56 where the one here is 2.43: the two
+/// disagree, so no case of `tests/git-compat` can say it.)
+#[test]
+fn a_pattern_that_is_also_a_files_name_matches_what_it_matches() {
+  let dir = fresh("pattern-name");
+  ok(&dir, "mkdir ws && cd ws && $NV git init -q -b main . && echo a > 'w*.txt' && echo b > wx.txt && echo c > wy.txt && echo d > v.txt");
+  ok(&dir, "cd ws && $NV git add 'w*.txt'");
+  assert_eq!(ok(&dir, "cd ws && $NV git status --porcelain"), "A  w*.txt\nA  wx.txt\nA  wy.txt\n?? v.txt");
+}
+
 /// mizchi/newvcs#37: with no Git beside the workspace `nv git` runs no hooks, and went ahead as if
 /// there were none. Where the configuration names a directory of hooks and Git would run one of
 /// them, the command is now refused and says which: a commit nobody checked is not `git commit`.

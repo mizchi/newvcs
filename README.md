@@ -2147,7 +2147,8 @@ a message written before the commits it now sits on, and the reviewers'
 timings: on a generated tree of 20,000 files, under other load, `nv git
 status` took 1.3 to 1.75 times `git status`, where on oxc it is ahead, and
 a history with one commit of 20,000 files makes every full `nv git log`
-take 33 ms against Git's 2.1.
+take 33 ms against Git's 2.1 (since mizchi/newvcs#34 a log no longer reads
+a commit's changes: see "Fixed since" there).
 
 **The thirteenth round** was given the build that added Git's verbs toward
 a server's ref (`fetch`, `pull --rebase`, `rebase --continue`), commits put
@@ -2630,6 +2631,45 @@ have those logs in common for good, so something that writes into one in
 place, or `chmod -R` on one workspace, reaches the other, as it does for
 two workspaces on one store.
 
+Fixed since (mizchi/newvcs#34): rewriting many files was three times as
+slow as Git, and none of it was the writing. Before a switch, the check for
+untracked files in the way read and decoded every directory on the way to
+every path again (three quarters of the instructions of a switch); every
+name of every directory read was folded as Unicode folds it to see whether
+it was `.git` or `.nv`, though nearly all names are ASCII; ids were written
+in hex one `format!` a byte; each file written asked after its directories,
+the store's directory for it and nv's own directory of files being
+written, and opened the store's ready copy twice, once to check it and once
+to copy it; `nv git checkout -- <paths>` looked over the whole tree twice;
+`nv git log` decoded, and checked, every changed path of every commit to
+print a subject line; and `nv export` asked Git about every object, which
+for an object Git does not have takes it 88 system calls. Now a directory
+is read once in a command and asked after once in a move (forgotten when a
+link is written or a file removed), an ASCII name is compared as it stands,
+the ready copy is read, checked and copied from as it stands open, a log
+reads a commit's parents and message and stops, and a repository whose
+objects are all loose files is asked nothing. On a 4-core Linux VM (Xeon,
+2.1 GHz), tmpfs, Git 2.43, three runs each:
+
+| | Before | After | Git |
+| --- | --- | --- | --- |
+| Switch between two commits that differ in all of 30,000 files (600 directories, 630 bytes each) | 2,930 to 3,120 ms | 790 to 900 ms | 430 to 550 ms one way, 830 to 1,000 the other |
+| System calls of that switch | 1,064,000 | 439,000 | 368,000 |
+| `log --format=%s` of those two commits | 224 to 258 ms | 8.2 to 8.6 ms | 2.8 to 3.7 ms |
+| `checkout -- .` over 10,000 changed files of 100,000 | 1,670 to 1,740 ms | 580 to 610 ms | 325 to 345 ms |
+| `nv export` of 300 commits of oxc into a new bare repository (24,707 objects) | 9.6 s | 2.8 s | |
+
+What is left: a switch looks over the whole tree once, as `status` does,
+asks about each file it is to write three times before the first is
+written, and writes them one after another on one thread; going back reads
+each changed file to know what it is, which Git, discarding it, need not.
+A commit never checked out before is slower the first time (1.8 to 2.3 s
+for the 30,000 files, where it was 3.9 to 4.3), since each file's ready
+copy is made in the store before it is copied. An export into
+a repository that has packs still asks Git about each object, and writes
+loose objects, one file each. The store's first tree at 100,000 files (6.1
+s against Git's 4.9) has not been taken again.
+
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
 from `mark` and `restore` as the rule says it is written: a file of LF lines
@@ -2906,7 +2946,11 @@ stops.
 - Dates in `GIT_AUTHOR_DATE` are read as ISO 8601, as RFC 2822 (as mail
   writes them), or as seconds and a zone; Git's looser forms ("yesterday",
   "Apr 7 2005") are not read, and a command given one says so.
-- `nv export` of 20,876 commits to a bare Git repository took 185 s.
+- `nv export` of 20,876 commits to a bare Git repository took 185 s, before
+  mizchi/newvcs#34; 300 commits of oxc now take 2.8 s where they took 9.6,
+  and the whole history has not been exported again. It writes loose
+  objects, one file each, and into a repository that has packs it asks Git
+  about every object.
 - A file of 4 GiB or more is refused. Recording a large file holds several
   copies of it in memory (6 GB for a file of 1.5 GB), and a byte changed in
   one stores it whole again.
@@ -2925,8 +2969,10 @@ stops.
 - Beside Git: on a file system that folds case, a rename that changes only
   the case of a name (`git mv a.txt A.txt`) is not published (where case is
   not folded, as on Linux ext4, it is: checked again on this build).
-- In nv's own Git commands: writing 30,000 files in a switch takes three
-  times as long as Git.
+- In nv's own Git commands: writing 30,000 files in a switch took three
+  times as long as Git, and now takes 790 to 900 ms where Git takes 430 to
+  1,000 (mizchi/newvcs#34); the first switch to a commit never checked out
+  takes 1.8 to 2.3 s, since each file's ready copy is made first.
 - A ref is one line of commits, and a merge commit is not pushed as one:
   `nv push <dir> --flatten` sends it as one commit on its first parent,
   with its message and its changes, and the commits of the line it
@@ -2990,9 +3036,10 @@ stops.
 - A file rewritten with its size and time put back *while* a copy of the
   workspace is made by something other than `nv fork` (`cp -a`) can go
   unseen in the copy.
-- Going back over 10,000 changed files of 100,000 takes 3.5 s where
-  `git checkout` takes 1.4; with 100,000 small files the store's ready
-  copies take 517 MB where `.git` is 16 MB.
+- Going back over 10,000 changed files of 100,000 took 3.5 s where
+  `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
+  ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
+  files the store's ready copies take 517 MB where `.git` is 16 MB.
 - A checkout killed half-way leaves a directory that is not a workspace,
   to be removed by hand.
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
@@ -3018,7 +3065,11 @@ stops.
   Git's). `nv git add` takes patterns as Git matches them without magic
   (`*`, `?`, `[...]`, across directories, from the directory the command
   is run in); `:(glob)`, `:!` and the other magic, a pattern that steps
-  up (`../*.c`) and patterns for the other commands are refused.
+  up (`../*.c`) and patterns for the other commands are refused. A
+  pattern that is also the name of a file takes everything it matches, as
+  Git does since 2.50; Git before that stopped at the file of that name
+  (the macOS job's Git and the Linux one's disagreed, which is how it was
+  found).
 - `~N` counts recorded states, not restores: a restore is undone with the
   id it printed, not with `~1`.
 - The server keeps each content compressed by itself (35 MB where Git's

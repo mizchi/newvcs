@@ -189,6 +189,9 @@ pub struct Store {
   /// Recently read or written blobs, raw: the next delta is usually against one of them.
   cache: IdMap<std::sync::Arc<Vec<u8>>>,
   cache_bytes: usize,
+  /// Directories looked into lately, as read and checked, and how many entries they have in all.
+  dirs: IdMap<std::sync::Arc<crate::manifest::Dir>>,
+  dir_entries: usize,
   git_log: File,
   /// Git's id of an object, and for blobs and commits the way back. Read on first use.
   git: Option<GitIds>,
@@ -452,6 +455,8 @@ impl Store {
       index,
       cache: IdMap::default(),
       cache_bytes: 0,
+      dirs: IdMap::default(),
+      dir_entries: 0,
       git_log,
       git: None,
       roots_log,
@@ -786,6 +791,24 @@ impl Store {
   }
 
   /// The bytes of an object, or `None` if the store does not hold it.
+  /// The directory `id`, read and checked as `manifest::load` reads it, and kept for the next
+  /// time it is asked for: an id names the same directory for as long as the process runs. What
+  /// is kept is bounded by its entries, so that a walk of everything holds no more than this.
+  pub fn dir(&mut self, id: &Id) -> Result<std::sync::Arc<crate::manifest::Dir>> {
+    const KEPT_ENTRIES: usize = 1 << 18;
+    if let Some(hit) = self.dirs.get(id) {
+      return Ok(hit.clone());
+    }
+    let dir = std::sync::Arc::new(crate::manifest::load(self, id)?);
+    if self.dir_entries + dir.len() > KEPT_ENTRIES {
+      self.dirs.clear();
+      self.dir_entries = 0;
+    }
+    self.dir_entries += dir.len();
+    self.dirs.insert(*id, dir.clone());
+    Ok(dir)
+  }
+
   pub fn get(&mut self, id: &Id) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
     if let Some(hit) = self.cache.get(id) {
       return Ok(Some(hit.clone()));

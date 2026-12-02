@@ -127,8 +127,9 @@ impl Commit {
     out
   }
 
-  pub fn decode(bytes: &[u8]) -> Result<Commit> {
-    let mut c = Cursor(bytes);
+  /// What a commit says before its changes: its parents, and who made it and why. Read from the
+  /// front of the object and held to what `decode` holds them to.
+  fn head(c: &mut Cursor) -> Result<(Vec<Id>, Vec<u8>)> {
     let mut parents = Vec::new();
     for _ in 0..c.u32()? {
       parents.push(c.take(32)?.try_into().unwrap());
@@ -140,6 +141,27 @@ impl Commit {
     if !rest_ok(&rest) {
       return Err("what a commit says of who made it and why is not a commit's header and message".to_string());
     }
+    Ok((parents, rest))
+  }
+
+  /// A commit's parents and what it says of who made it and why, its changes left unread: what
+  /// a walk over history needs, at a cost that does not grow with what the commit changed
+  /// (mizchi/newvcs#34: a log over one commit of 20,000 files decoded and checked every path of
+  /// it three times). No path comes out of this, so none goes unchecked: whoever wants the
+  /// changes takes them from `load`.
+  pub fn told(store: &mut Store, id: &Id) -> Result<(Vec<Id>, Vec<u8>)> {
+    let bytes = store.get(id)?.ok_or_else(|| format!("commit {} is not in the store", crate::hex(id)))?;
+    Commit::head(&mut Cursor(&bytes))
+  }
+
+  /// A commit's parents, as `told` reads them.
+  pub fn parents_of(store: &mut Store, id: &Id) -> Result<Vec<Id>> {
+    Ok(Commit::told(store, id)?.0)
+  }
+
+  pub fn decode(bytes: &[u8]) -> Result<Commit> {
+    let mut c = Cursor(bytes);
+    let (parents, rest) = Commit::head(&mut c)?;
     let mut changes = Vec::new();
     for _ in 0..c.u32()? {
       let len = c.u32()?;
@@ -226,6 +248,38 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
 #[cfg(test)]
 mod tests {
   const TEST_REST: &[u8] = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n";
+
+  /// mizchi/newvcs#34: the front of a commit read by itself is what the whole commit says there,
+  /// and is refused where the whole commit would be for what stands there.
+  #[test]
+  fn the_front_of_a_commit_is_read_as_the_whole_reads_it() {
+    let dir = std::env::temp_dir().join(format!("nv-commit-told-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let blob = store.put(Kind::Blob, b"x", None).unwrap();
+    let entry = crate::manifest::Entry { mode: 0o100644, id: blob };
+    let first =
+      Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(b"a/b.txt".to_vec(), Some(entry))] }.store(&mut store).unwrap();
+    let changes = (0..5000).map(|i| (format!("d/f{i:05}").into_bytes(), Some(entry))).collect();
+    let second = Commit { parents: vec![first, blob], rest: TEST_REST.to_vec(), changes }.store(&mut store).unwrap();
+    for id in [first, second] {
+      let whole = Commit::load(&mut store, &id).unwrap();
+      assert_eq!(Commit::told(&mut store, &id).unwrap(), (whole.parents.clone(), whole.rest));
+      assert_eq!(Commit::parents_of(&mut store, &id).unwrap(), whole.parents);
+    }
+    // A header no commit may have, and an object cut short in its front.
+    let mut bad = Vec::new();
+    put_u32(&mut bad, 0);
+    put_u32(&mut bad, 7);
+    bad.extend_from_slice(b"parent ");
+    put_u32(&mut bad, 0);
+    let bad = store.put(Kind::Commit, &bad, None).unwrap();
+    assert!(Commit::told(&mut store, &bad).is_err() && Commit::load(&mut store, &bad).is_err());
+    let short = store.put(Kind::Commit, &[1, 0, 0, 0, 9], None).unwrap();
+    assert!(Commit::told(&mut store, &short).is_err());
+    assert!(Commit::told(&mut store, &[7; 32]).is_err(), "a commit that is not there");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   /// Second pass: headers that pass `rest_ok` and that Git's `fsck` refuses.
   #[test]

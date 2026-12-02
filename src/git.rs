@@ -903,11 +903,18 @@ pub fn verify(store: &mut Store) -> Result<(usize, Vec<String>)> {
   Ok((checked, wrong))
 }
 
-/// Asks a Git repository which objects it has: `git cat-file --batch-check`, kept open.
+/// Asks a Git repository which objects it has: `git cat-file --batch-check`, kept open. An
+/// object that is a loose file is seen to be there without asking, and where loose files are all
+/// the repository has (no pack, and no other repository's objects beside its own), one that is
+/// not there is not asked after either: Git looks long for an object it does not have, and an
+/// export into a new repository asked about nothing else (mizchi/newvcs#34: 88 system calls an
+/// object, 2 million for 300 commits of oxc).
 struct Has {
   child: Child,
   input: ChildStdin,
   output: BufReader<ChildStdout>,
+  loose: Option<std::path::PathBuf>,
+  only_loose: bool,
 }
 
 impl Has {
@@ -919,10 +926,30 @@ impl Has {
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
     let (input, output) = (child.stdin.take().expect("piped"), BufReader::new(child.stdout.take().expect("piped")));
-    Ok(Has { child, input, output })
+    let loose = objects_dir(repo);
+    // Anything in `pack`, or a word of objects kept elsewhere, and Git is asked as before.
+    let only_loose = loose.as_ref().is_some_and(|dir| {
+      let no_packs = match std::fs::read_dir(dir.join("pack")) {
+        Ok(mut listing) => listing.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+      };
+      let elsewhere = ["alternates", "http-alternates"].iter().any(|name| std::fs::symlink_metadata(dir.join("info").join(name)).is_ok());
+      let told = ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY"].iter().any(|name| std::env::var_os(name).is_some());
+      no_packs && !elsewhere && !told
+    });
+    Ok(Has { child, input, output, loose, only_loose })
   }
 
   fn object(&mut self, oid: &GitOid) -> Result<bool> {
+    if let Some(dir) = &self.loose {
+      let name = hex(oid);
+      if dir.join(&name[..2]).join(&name[2..]).is_file() {
+        return Ok(true);
+      }
+      if self.only_loose {
+        return Ok(false);
+      }
+    }
     let failed = |e: std::io::Error| format!("cannot ask git: {e}");
     writeln!(self.input, "{}", hex(oid)).map_err(failed)?;
     let mut answer = String::new();
@@ -1040,7 +1067,7 @@ pub fn export(store: &mut Store, id: &Id, repo: &Path, refname: &str) -> Result<
       continue;
     }
     missing.push(at);
-    todo.extend(Commit::load(store, &at)?.parents);
+    todo.extend(Commit::parents_of(store, &at)?);
   }
   // Reached later means older, or beside: written last to first, a commit's parents are there before it.
   for at in missing.iter().rev() {

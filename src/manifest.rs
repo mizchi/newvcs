@@ -156,6 +156,25 @@ fn windows_ok(name: &[u8]) -> bool {
 /// in it; with the dots and spaces NTFS drops from the end; as NTFS's short name; or in letters
 /// that are those letters once Unicode compatibility folding is done.
 fn reserved(name: &[u8]) -> bool {
+  // Nearly every name is ASCII, and folding leaves ASCII as it is but for its case: such a name
+  // is asked without being rewritten. (A checkout asks this of every name of every directory it
+  // reads; folded one by one they were a third of a switch of 30,000 files.)
+  if name.is_ascii() {
+    let end = name.iter().rposition(|&b| b != b'.' && b != b' ').map_or(0, |last| last + 1);
+    let trimmed = &name[..end];
+    let short = |stem: &[u8]| {
+      trimmed.len() > stem.len() + 1
+        && trimmed[..stem.len()].eq_ignore_ascii_case(stem)
+        && trimmed[stem.len()] == b'~'
+        && trimmed[stem.len() + 1..].iter().all(u8::is_ascii_digit)
+    };
+    return trimmed.eq_ignore_ascii_case(b".git") || trimmed.eq_ignore_ascii_case(b".nv") || short(b"git") || short(b"nv");
+  }
+  reserved_folded(name)
+}
+
+/// `reserved`, for any name: folded as Unicode folds it, and then compared.
+fn reserved_folded(name: &[u8]) -> bool {
   use unicode_normalization::UnicodeNormalization;
   let text = String::from_utf8_lossy(name);
   let ignorable = |c: &char| matches!(*c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff);
@@ -372,14 +391,15 @@ pub fn whole_dirs<'a>(changes: impl IntoIterator<Item = &'a Change>) -> impl Ite
   changes.into_iter().filter_map(|(_, entry)| entry.filter(Entry::is_dir).map(|e| e.id))
 }
 
-/// The entry at `path`, if the tree has one.
+/// The entry at `path`, if the tree has one. A command that asks about one path after another
+/// reads each directory on their way once: what was read is kept (`Store::dir`).
 pub fn lookup(store: &mut Store, root: Id, path: &[u8]) -> Result<Option<Entry>> {
   let mut entry = Entry { mode: MODE_DIR, id: root };
   for name in path.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
     if !entry.is_dir() {
       return Ok(None);
     }
-    match load(store, &entry.id)?.get(name) {
+    match store.dir(&entry.id)?.get(name) {
       Some(e) => entry = *e,
       None => return Ok(None),
     }
@@ -437,6 +457,37 @@ mod tests {
 
   fn file(n: u8) -> Option<Entry> {
     Some(Entry { mode: 0o100644, id: [n; 32] })
+  }
+
+  /// An ASCII name is asked whether it is `.git` or `.nv` without being folded. Every name of up
+  /// to five of the letters that matter gets the answer folding gives it.
+  #[test]
+  fn an_ascii_name_is_reserved_exactly_when_folding_says_so() {
+    let letters = b".gitnvGN~10 x";
+    let mut names: Vec<Vec<u8>> = vec![Vec::new()];
+    let (mut from, mut reserved_seen) = (0, 0);
+    for _ in 0..5 {
+      let upto = names.len();
+      for i in from..upto {
+        for &letter in letters {
+          let mut name = names[i].clone();
+          name.push(letter);
+          names.push(name);
+        }
+      }
+      from = upto;
+    }
+    for name in names.iter().chain(&[b".git~1".to_vec(), b"GIT~12 . ".to_vec(), b".GiT. .".to_vec(), b"nv~007".to_vec(), b"git~".to_vec()])
+    {
+      assert_eq!(reserved(name), reserved_folded(name), "{}", String::from_utf8_lossy(name));
+      reserved_seen += reserved(name) as usize;
+    }
+    assert!(reserved_seen > 40, "{reserved_seen}");
+    // And a name that is not ASCII is folded as before.
+    for name in [".g\u{200c}it", "\u{ff0e}git", ".G\u{130}T", "ｇit~1", ".ｎｖ"] {
+      assert_eq!(reserved(name.as_bytes()), reserved_folded(name.as_bytes()), "{name}");
+    }
+    assert!(reserved(".g\u{200c}it".as_bytes()) && reserved("\u{ff0e}git".as_bytes()));
   }
 
   fn paths(store: &mut Store, root: Id, prefixes: &[&str]) -> Vec<String> {

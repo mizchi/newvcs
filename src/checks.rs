@@ -399,7 +399,7 @@ fn notes_for(root: &Path, store: &mut Store, ws: &Workspace, state: &Id) -> Resu
       if Some(id) == stop || walked > 100_000 || left.is_empty() {
         break;
       }
-      at = crate::commit::Commit::load(store, &id)?.parents.first().copied();
+      at = crate::commit::Commit::parents_of(store, &id)?.first().copied();
     }
     Ok(found)
   };

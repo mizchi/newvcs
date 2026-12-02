@@ -252,7 +252,7 @@ fn opened(dir: &str) -> Result<(Workspace, Store)> {
 fn write_bodies(store: &mut Store, ws: &mut Workspace, hook: &newvcs::checks::Hook, ids: &[newvcs::Id]) -> Result<Vec<newvcs::Id>> {
   let mut again = Vec::new();
   let mut parent = match ids.first() {
-    Some(first) => newvcs::commit::Commit::load(store, first)?.parents.first().copied(),
+    Some(first) => newvcs::commit::Commit::parents_of(store, first)?.first().copied(),
     None => return Ok(Vec::new()),
   };
   for id in ids {

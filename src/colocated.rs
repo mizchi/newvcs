@@ -171,7 +171,7 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
     if at == wanted {
       return Ok(true);
     }
-    for parent in Commit::load(store, &at)?.parents {
+    for parent in Commit::parents_of(store, &at)? {
       if seen.insert(parent) {
         todo.push(parent);
       }

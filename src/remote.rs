@@ -450,7 +450,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
       if !own.contains(&hex(&id)) {
         break;
       }
-      at = Commit::load(store, &id)?.parents.first().copied();
+      at = Commit::parents_of(store, &id)?.first().copied();
     }
     if !stands {
       (ws.pushed, ws.seq) = (None, 0);
@@ -471,7 +471,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     for _ in 0..batch {
       let Some(id) = at else { break };
       ids.extend_from_slice(&id);
-      at = Commit::load(store, &id)?.parents.first().copied();
+      at = Commit::parents_of(store, &id)?.first().copied();
     }
     let (status, answer) = send(("POST", &format!("{url}/locate/{name}")), Some(&ids))?;
     if status == 200 {
@@ -505,7 +505,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
               sent = true;
               break;
             }
-            at = Commit::load(store, &here)?.parents.first().copied();
+            at = Commit::parents_of(store, &here)?.first().copied();
           }
           if !sent {
             return Err(format!(
@@ -684,7 +684,7 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
         let _ = std::fs::remove_file(workspace::unheard(ws));
         break;
       }
-      at = Commit::load(store, &id)?.parents.first().copied();
+      at = Commit::parents_of(store, &id)?.first().copied();
       walked += 1;
     }
   }
@@ -1012,7 +1012,7 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
           let _ = std::fs::remove_file(workspace::unheard(ws));
           break;
         }
-        at = Commit::load(store, &id)?.parents.first().copied();
+        at = Commit::parents_of(store, &id)?.first().copied();
         walked += 1;
       }
     }
@@ -1446,7 +1446,7 @@ fn arrive_from(
       let mut at = from;
       while let Some(id) = at.filter(|id| Some(*id) != common) {
         out.push(id);
-        at = Commit::load(store, &id)?.parents.first().copied();
+        at = Commit::parents_of(store, &id)?.first().copied();
         if out.len() > 100_000 {
           break;
         }
@@ -1554,7 +1554,7 @@ fn arrive_from(
         on_the_ref = true;
         break;
       }
-      at = Commit::load(store, &id)?.parents.first().copied();
+      at = Commit::parents_of(store, &id)?.first().copied();
     }
     if !on_the_ref {
       done.superseded = chain(store)?;
@@ -2128,7 +2128,7 @@ fn arrive_from(
           for _ in 0..still_mine {
             let Some(id) = at_id else { return Ok(None) };
             own.push(id);
-            at_id = Commit::load(store, &id)?.parents.first().copied();
+            at_id = Commit::parents_of(store, &id)?.first().copied();
           }
           own.reverse();
           let commits: Vec<Commit> = own.iter().map(|id| Commit::load(store, id)).collect::<Result<_>>()?;

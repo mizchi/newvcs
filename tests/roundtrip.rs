@@ -364,3 +364,47 @@ fn a_tree_with_a_mode_git_no_longer_writes_keeps_its_id() {
   let mut store = Store::create(&dir.join("store")).unwrap();
   assert_eq!(git::verify(&mut store).unwrap(), (2, Vec::new()));
 }
+
+/// mizchi/newvcs#34: an export asked Git about every object, and Git looks long for one it does
+/// not have. A repository whose objects are all loose files is now asked nothing: the file is
+/// there or it is not. What is in a pack, or another repository's through `alternates`, is still
+/// Git's to say, and is not written a second time.
+#[test]
+fn an_export_writes_what_the_repository_lacks_wherever_it_keeps_the_rest() {
+  let dir = repository("export-into");
+  let mut store = Store::create(&dir.join("store")).unwrap();
+  git::import(&mut store, &dir.join("repo"), "HEAD", None).unwrap();
+  let head = sh(&dir.join("repo"), "git rev-parse HEAD").trim().to_string();
+  let tip = store.of_git(&newvcs::unhex(&head).unwrap().try_into().unwrap()).expect("imported");
+  let all: usize = sh(&dir.join("repo"), "git rev-list --objects --all | wc -l").trim().parse().unwrap();
+  let export = |store: &mut Store, to: &str| {
+    let (oid, written) = git::export(store, &tip, &dir.join(to), "refs/heads/out").unwrap();
+    assert_eq!(hex(&oid), head, "{to}");
+    sh(
+      &dir.join(to),
+      "git fsck --strict --no-dangling 2>&1 && test \"$(git rev-parse refs/heads/out)\" = \"$(git rev-parse refs/heads/out^{commit})\"",
+    );
+    written
+  };
+  // Nothing there: everything is written, once.
+  sh(&dir, "git init -q --bare empty");
+  assert_eq!(export(&mut store, "empty"), all);
+  assert_eq!(export(&mut store, "empty"), 0);
+  // All of it in a pack, and nothing loose.
+  sh(
+    &dir,
+    "git clone -q --bare repo packed && cd packed && git repack -q -a -d && git prune-packed && test -z \"$(find objects -type f -path 'objects/??/*')\"",
+  );
+  assert_eq!(export(&mut store, "packed"), 0);
+  // All of it another repository's.
+  sh(&dir, "git init -q --bare borrowing && echo \"$PWD/packed/objects\" > borrowing/objects/info/alternates");
+  assert_eq!(export(&mut store, "borrowing"), 0);
+  // The older half in a pack, the rest missing: only the rest is written.
+  sh(
+    &dir,
+    "git init -q --bare half && git -C repo push -q ../half HEAD~2:refs/heads/old && cd half && git repack -q -a -d && git prune-packed",
+  );
+  let had: usize = sh(&dir.join("half"), "git rev-list --objects --all | wc -l").trim().parse().unwrap();
+  assert_eq!(export(&mut store, "half"), all - had);
+  assert_eq!(export(&mut store, "half"), 0);
+}

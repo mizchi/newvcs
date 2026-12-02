@@ -176,7 +176,7 @@ fn caught_up(store: &mut Store, ws: &Workspace) -> Res<()> {
   // Only forwards, and only along first parents: the commits this workspace made on the branch.
   let mut at = head;
   for _ in 0..4096 {
-    let Some(parent) = Commit::load(store, &at)?.parents.first().copied() else { break };
+    let Some(parent) = Commit::parents_of(store, &at)?.first().copied() else { break };
     if Some(parent) == tip {
       store.compare_and_set_ref(&format!("heads/{name}"), tip, head)?;
       store.flush()?;
@@ -191,7 +191,7 @@ fn caught_up(store: &mut Store, ws: &Workspace) -> Res<()> {
     let last = |id: &Id| logged.iter().rposition(|(_, what, at)| what == "commit" && *at == hex(id));
     if let (Some(replaced), Some(replacing)) = (last(&tip), last(&head))
       && replaced < replacing
-      && Commit::load(store, &tip)?.parents == Commit::load(store, &head)?.parents
+      && Commit::parents_of(store, &tip)? == Commit::parents_of(store, &head)?
     {
       store.compare_and_set_ref(&format!("heads/{name}"), Some(tip), head)?;
       store.flush()?;
@@ -657,7 +657,7 @@ impl Repo {
         return unsupported(format_args!("rev-parse {spec}"));
       }
       for _ in 0..count {
-        at = Commit::load(&mut self.store, &at)?.parents.first().copied().ok_or_else(unknown)?;
+        at = Commit::parents_of(&mut self.store, &at)?.first().copied().ok_or_else(unknown)?;
       }
       steps = &steps[digits..];
     }
@@ -2013,15 +2013,14 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // for under the directory its beginning names, which for `*.rs` is all of it.
   let looked: Vec<Vec<u8>> = paths.iter().cloned().chain(patterns.iter().map(Pattern::root)).collect();
   let states = repo.states_at(false, &looked)?;
-  // What the patterns take of the files Git does not know yet: each in the order of their names,
-  // and a pattern that has met a file of its very name is asked about none after it, as Git asks.
+  // What the patterns take of the files Git does not know yet. (Git before 2.50 asked a pattern
+  // that had met a file of its very name about none after it; Git since takes all it matches.)
   let mut taken: std::collections::BTreeSet<&Vec<u8>> = Default::default();
-  let mut named = vec![false; patterns.len()];
   let mut matched = vec![false; patterns.len()];
   for (path, _) in states.iter().filter(|(_, state)| state.index.is_none() && state.disk.is_some()) {
     for (k, pattern) in patterns.iter().enumerate() {
-      if !named[k] && pattern.matches(path) {
-        (named[k], matched[k]) = (pattern.names(path), true);
+      if pattern.matches(path) {
+        matched[k] = true;
         taken.insert(path);
       }
     }
@@ -2332,7 +2331,7 @@ fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
     unstage(&repo, &paths)?;
     return Ok(0);
   }
-  put_back(&mut repo, &given, &paths)
+  put_back(&mut repo, &given, &paths).map(|_| 0)
 }
 
 /// The paths the index has now: HEAD's files and what was added, less what was taken out. A path
@@ -2345,8 +2344,9 @@ fn in_index(repo: &Repo) -> Vec<Vec<u8>> {
   known
 }
 
-/// Files back to what the index has for them: what was added, or else what HEAD has.
-fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<i32> {
+/// Files back to what the index has for them: what was added, or else what HEAD has. Says how
+/// many there were to write: the tree is looked over once, for the count and for the writing.
+fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
   let known = in_index(repo);
   for (path, arg) in paths.iter().zip(given) {
     if !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
@@ -2372,7 +2372,7 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<i32> {
     return fatal(1, format!("error: these are not tracked, and stand where a tracked file has to be written: {}", blocking.join(", ")));
   }
   workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
-  Ok(0)
+  Ok(wanted.len())
 }
 
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -2538,7 +2538,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let mut at = Some(head);
     let mut walked = 0;
     while let Some(id) = at.filter(|id| *id != tip && walked < 1_000) {
-      at = Commit::load(&mut repo.store, &id)?.parents.first().copied();
+      at = Commit::parents_of(&mut repo.store, &id)?.first().copied();
       walked += 1;
     }
     // Or a commit this workspace itself was on, which only it could have left the branch at.
@@ -3082,11 +3082,12 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
 
 /// One commit as `log` and `show` print it: in the given format, or Git's default.
 fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
-  let commit = Commit::load(&mut repo.store, id)?;
-  let said = told(&commit.rest);
+  // What a commit says, its changes unread: a line of a log costs nothing for what it changed.
+  let (its_parents, rest) = Commit::told(&mut repo.store, id)?;
+  let said = told(&rest);
   let oid = repo.git_oid(id)?;
   let mut parents = Vec::new();
-  for p in &commit.parents {
+  for p in &its_parents {
     parents.push(repo.git_oid(p)?);
   }
   let short = |oids: &[String]| oids.iter().map(|p| &p[..abbrev()]).collect::<Vec<_>>().join(" ");
@@ -3218,8 +3219,8 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut reached = 0;
   let mut push = |store: &mut Store, queue: &mut std::collections::BinaryHeap<_>, id: Id| -> Res<()> {
     if seen.insert(id) {
-      let commit = Commit::load(store, &id)?;
-      queue.push((who(&told(&commit.rest).committer).2, std::cmp::Reverse(reached), id));
+      let (_, rest) = Commit::told(store, &id)?;
+      queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), id));
       reached += 1;
     }
     Ok(())
@@ -3240,7 +3241,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       println!();
     }
     shown += 1;
-    for p in Commit::load(&mut repo.store, &id)?.parents {
+    for p in Commit::parents_of(&mut repo.store, &id)? {
       push(&mut repo.store, &mut queue, p)?;
     }
   }
@@ -4117,7 +4118,7 @@ fn apart(store: &mut Store, ours: Id, theirs: Id) -> crate::Result<(usize, usize
       if seen.len() > 20_000 {
         return Ok(None);
       }
-      let parents = Commit::load(store, &at)?.parents;
+      let parents = Commit::parents_of(store, &at)?;
       if parents.is_empty() {
         return Ok(None);
       }
@@ -4143,7 +4144,7 @@ fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashS
   let mut seen = std::collections::HashSet::from([id]);
   let mut todo = vec![id];
   while let Some(at) = todo.pop() {
-    for parent in Commit::load(store, &at)?.parents {
+    for parent in Commit::parents_of(store, &at)? {
       if seen.insert(parent) {
         todo.push(parent);
       }
@@ -4394,12 +4395,11 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   }
   if paths_meant {
     let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
-    let before = repo.states()?.iter().filter(|(path, state)| under(&paths, path) && !state.disk_is_index && state.index.is_some()).count();
-    let code = put_back(&mut repo, &plain, &paths)?;
+    let before = put_back(&mut repo, &plain, &paths)?;
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));
     }
-    return Ok(code);
+    return Ok(0);
   }
   // A branch is not gone to, or made, in the middle of a merge; but `checkout -b <name>` makes one
   // where HEAD is, as Git does (fifth pass): refused while a file is unmerged, and otherwise the
@@ -4653,7 +4653,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       base = Some(at);
       break;
     }
-    for parent in Commit::load(&mut repo.store, &at)?.parents {
+    for parent in Commit::parents_of(&mut repo.store, &at)? {
       if seen.insert(parent) {
         todo.push_back(parent);
       }
