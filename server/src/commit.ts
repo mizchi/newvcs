@@ -59,7 +59,7 @@ export function decode(bytes: Uint8Array): Commit {
   const rest = take(u32());
   // Git's commit is the tree, the parents, and then these bytes: a `parent` line among them would
   // be a parent every client's Git history has and the ref does not (thirteenth round).
-  if (!restOk(rest) || !headerAsGitTakes(rest)) throw new Error("what a commit says of who made it and why is not a commit's header and message as Git takes them");
+  if (!headerAsGitTakes(rest)) throw new Error("what a commit says of who made it and why is not a commit's header and message as Git takes them");
   const changes: Change[] = [];
   for (let n = u32(); n > 0; n--) {
     const path = take(u32());
@@ -130,7 +130,7 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
       break;
     }
   }
-  if (end < 0 && rest[rest.length - 1] !== 10) return false;
+  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest)) return false;
   const header = new TextDecoder("latin1").decode(rest.subarray(0, end < 0 ? rest.length : end));
   const lines = header.replace(/\n$/, "").split("\n");
   const ident = (line: string | undefined, field: string) => line !== undefined && line.startsWith(field) && /^[^<>\n]*[ ]<[^<>\n]*> (0|[1-9][0-9]*) [+-][0-9]{4}$/.test(line.slice(field.length)) && !line.slice(field.length).startsWith("<") && BigInt(line.slice(field.length).split(" ").at(-2)!) <= 9223372036854775807n; // a 64-bit time_t, as Git's fsck has it

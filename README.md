@@ -2499,8 +2499,39 @@ Fixed since (mizchi/newvcs#39, #32, and what #38 came to):
   changing nothing. 14 seeds, about 540 pushes of which 291 pairs raced:
   none failed. Left as not reproduced.
 
-Left as it is: one error reading a commit's header, seen once by the reviewer of
-`nv git` under load, did not come again in their runs or ours.
+Fixed since (mizchi/newvcs#17 and #6), with the same tester killing its
+commands (`KILL=0.6 tools/many-writers.py`: six in ten commits, pushes
+and syncs killed at a random moment in their first 80 ms, then every
+writer driven by commit, push and sync until nothing is left, and every
+line anyone wrote looked for on the ref):
+
+- Beside Git, a sync killed once nv had arrived and before Git was
+  brought along, followed by a commit made with Git, left a workspace in
+  which every command of nv's failed: "blob … is not in the store". Both
+  had moved; what nv had from the server is given to Git under a name
+  (`nv-kept-…`), and writing it needs every version of a file the ref
+  went through, where a sync had fetched the last. They are fetched
+  first now, as `nv export` and the bringing along of Git already did.
+- 42 seeds since, 22 with nv alone and 20 beside Git, 300 steps and 30
+  to 70 kills each: no line lost, no workspace that could not be brought
+  to the end. Where the eighth pass's tester saw writers whose lines
+  never reached the ref, it had stopped following them; followed, each
+  ends. A push killed after it was sent may land after the kill, so the
+  tester asks the server where the ref stood before each command and
+  after: a command that says it caught up stands at least where the ref
+  was when it started, and a sync after it brings something only when
+  the ref moved since.
+- One error about a commit's header was seen once under load and never
+  again. The one error a client has about a header is of a commit the
+  server took and the client would not: the two sides each have the
+  rule, in Rust and in TypeScript. They are held to one list now,
+  `tests/header-cases.txt`: 3,000 headers that are nearly right, with
+  the verdict on each, read by a test on each side. It found one
+  difference: the server's check of the author and committer lines took
+  a header with a NUL or a `tree` line where the client's did not, and
+  was right only because another check ran beside it. It stands on its
+  own now. Of 1,500 random identities and dates given to Git, the 305
+  commits Git made all have headers both sides take.
 
 ### What the model of stopping found
 

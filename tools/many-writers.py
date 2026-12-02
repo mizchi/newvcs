@@ -14,6 +14,22 @@ env = dict(os.environ, GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTE
            GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", NV_AUTHOR="t <t@x>")
 log = []
 
+KILL = float(os.environ.get("KILL", "0"))
+kills = 0
+
+def killed(*args):
+    """Run a command and kill it at a random moment. True if it was killed before it ended."""
+    global kills
+    p = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        o, e = p.communicate(timeout=rnd.random() * float(os.environ.get("KILL_WITHIN", "0.08")))
+        log.append(f"$ {' '.join(args)}  -> {p.returncode} (not killed in time)\n{o}{e}")
+        return False
+    except subprocess.TimeoutExpired:
+        p.kill(); o, e = p.communicate(); kills += 1
+        log.append(f"$ {' '.join(args)}  -> KILLED\n{o}{e}")
+        return True
+
 def run(*args, cwd=root, ok=True):
     p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
     log.append(f"$ {' '.join(args)}  -> {p.returncode}\n{p.stdout}{p.stderr}")
@@ -80,10 +96,18 @@ obs = os.path.join(root, "obs")
 commit_lines = {}
 both = 0
 
+def has(text, f, line):
+    """Whether a file has a line. In a writer's own region of the shared file a later line of the
+    same writer stands for it: with kills, the model does not know which commit took which."""
+    if "@" not in f or not KILL:
+        return line in text
+    at, (who, num) = f.split("@")[1], line.split("-")
+    return any(int(m) >= int(num) for m in re.findall(rf"^line {at} {who}-(\d+)$", text, re.M))
+
 def present(w, f, line, what):
     try: text = open(os.path.join(ws[w], f.split("@")[0])).read()
     except FileNotFoundError: text = ""
-    if line not in text:
+    if not has(text, f, line):
         fail(f"{what}: w{w} has not `{line}` of {f}")
 
 def race(a, b):
@@ -120,11 +144,29 @@ def race(a, b):
 
 # The model: lines each writer has in commits not pushed, and lines the ref has.
 on_ref, unpushed, uncommitted = set(), [set() for _ in range(W)], [set() for _ in range(W)]
+# A push that was killed may land after the kill: the server has the request and nobody waits for
+# the answer.
+in_flight = set()
+def ref_seq():
+    """Where the server says the ref is."""
+    import urllib.request, json
+    try:
+        return json.load(urllib.request.urlopen(f"{url}/refs/main", timeout=30))["seq"]
+    except Exception:
+        return -1
+def seq_of(w):
+    return int(re.search(r"^seq (\d+)$", head(ws[w]), re.M).group(1))
 n = 0
 pushes = rebased = 0
 for step in range(steps):
     w = rnd.randrange(W)
     op = rnd.choice(["own", "own", "shared", "commit", "commit", "push", "push", "sync", "new"])
+    if KILL and op in ("commit", "push", "sync") and rnd.random() < KILL:
+        # Killed at a random moment: what it did is not known to the model until the end, where
+        # every line written has to be on the ref.
+        if killed(nv, op, ws[w], *([f"k{step}"] if op == "commit" else [])) and op == "push":
+            in_flight.add(w)
+        continue
     if op == "own":
         n += 1; line = f"w{w}-{n}"
         open(os.path.join(ws[w], f"own{w}.txt"), "a").write(line + "\n"); uncommitted[w].add((f"own{w}.txt", line))
@@ -155,6 +197,7 @@ for step in range(steps):
     elif op == "push" and rnd.random() < 0.6:
         race(w, (w + 1 + rnd.randrange(W - 1)) % W)
     elif op in ("push", "sync"):
+        stood = ref_seq()
         p = run(nv, op, ws[w], ok=False)
         if p.returncode != 0:
             if "nv sync" in p.stderr or "has changes to the same paths" in p.stderr:
@@ -163,15 +206,27 @@ for step in range(steps):
                 continue
             fail(f"{op} of w{w} failed")
         if op == "push":
+            in_flight.discard(w)
             on_ref |= unpushed[w]; unpushed[w] = set(); pushes += 1
             if "moved" in p.stdout or "rebased" in p.stdout or "onto" in p.stdout: rebased += 1
         # At the tip now: nothing more comes, and everything the ref has is here.
         git_agrees(w, op)
-        before = (state(ws[w]), head(ws[w]))
-        q = run(nv, "sync", ws[w])
-        after = (state(ws[w]), head(ws[w]))
-        if before != after:
-            fail(f"after a {op} that reported success, a sync of w{w} still changed {'files' if before[0]!=after[0] else 'where it stands'}:\n{p.stdout}{p.stderr}\n--- then sync said:\n{q.stdout}{q.stderr}")
+        at = seq_of(w)
+        if at < stood:
+            fail(f"a {op} of w{w} reported success and stands at {at}, where the ref was at {stood} before it started")
+        # Nothing more comes, unless the ref took a push killed in flight since: the server says
+        # whether it moved, and after that nothing more comes.
+        for _ in range(W + 2):
+            before = (state(ws[w]), head(ws[w]))
+            q = run(nv, "sync", ws[w])
+            after = (state(ws[w]), head(ws[w]))
+            if before == after:
+                break
+            if not (KILL and in_flight and ref_seq() > at):
+                fail(f"after a {op} that reported success, a sync of w{w} still changed {'files' if before[0]!=after[0] else 'where it stands'} (the ref at {ref_seq()}, in flight {sorted(in_flight)}):\n{p.stdout}{p.stderr}\n--- then sync said:\n{q.stdout}{q.stderr}--- stood:\n{before[1]}--- stands:\n{after[1]}")
+            at = seq_of(w)
+        else:
+            fail(f"syncs of w{w} never came to rest after a {op}")
         text = {}
         for (f, line) in on_ref:
             f = f.split("@")[0]
@@ -186,7 +241,38 @@ for step in range(steps):
                 if k not in latest or num > latest[k][0]: latest[k] = (num, line)
         for (f, line) in on_ref:
             if "@" in f and latest[f][1] != line: continue
-            if line not in text[f.split("@")[0]]:
+            if not has(text[f.split("@")[0]], f, line):
                 fail(f"w{w} is said to be at the tip after {op}, and has not `{line}` of {f}")
-print(f"ok seed {seed}: {steps} steps, {pushes} pushes, {both} races both landed")
+if KILL:
+    # Every writer is followed to the end: the commands a person would run, as the refusals say,
+    # until a push lands with nothing left. Then every line anyone wrote is on the ref.
+    written = set()
+    for w in range(W):
+        written |= uncommitted[w] | unpushed[w]
+    written |= on_ref
+    for w in range(W):
+        for attempt in range(8):
+            c = run(nv, "commit", ws[w], f"end{w}-{attempt}", ok=False)
+            p = run(nv, "push", ws[w], ok=False)
+            if p.returncode == 0 and c.returncode == 0:
+                q = run(nv, "pending", ws[w], ok=False)
+                st = run(nv, "status", ws[w], ok=False)
+                if "nothing committed here that is not pushed" in q.stdout + q.stderr and not st.stdout.strip():
+                    break
+            y = run(nv, "sync", ws[w], ok=False)
+            if y.returncode == 1 or "both versions" in (c.stderr + p.stderr + y.stderr):
+                fail(f"w{w} was left with a file to settle, where no two writers changed the same lines")
+        else:
+            fail(f"w{w} could not be brought to the end in 8 rounds of commit, push, sync")
+    run(nv, "sync", obs)
+    latest = {}
+    for (f, line) in written:
+        if "@" in f and (f not in latest or int(line.split("-")[1]) > int(latest[f].split("-")[1])): latest[f] = line
+    for (f, line) in sorted(written):
+        if "@" in f and latest[f] != line: continue
+        try: text = open(os.path.join(obs, f.split("@")[0])).read()
+        except FileNotFoundError: text = ""
+        if not has(text, f, line):
+            fail(f"`{line}` of {f} never reached the ref")
+print(f"ok seed {seed}: {steps} steps, {pushes} pushes, {both} races both landed, {kills} kills")
 shutil.rmtree(root, ignore_errors=True)

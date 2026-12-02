@@ -339,6 +339,9 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
         && !holds(store, theirs, mine)?
       {
         let name = format!("refs/heads/nv-kept-{}", &hex(&mine)[..8]);
+        // Git's id of a commit needs every version of a file the ref went through, where a sync
+        // fetched the last.
+        crate::remote::fetch_for_export(store, ws)?;
         crate::git::export(store, &mine, &root, &name)?;
         kept = Some(name);
       }

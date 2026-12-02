@@ -255,6 +255,98 @@ mod tests {
     }
   }
 
+  /// The server and the client have to take the same headers: one the server takes and a client
+  /// refuses is a ref nobody can sync again (mizchi/newvcs#6). Both are held to one list of
+  /// headers and verdicts, `tests/header-cases.txt`, which `server/test/commit.test.ts` reads
+  /// too. Made from pieces put together by a fixed sequence; `NV_WRITE_CASES=1` writes it anew.
+  #[test]
+  fn the_server_and_the_client_take_the_same_headers() {
+    let mut seed: u64 = 0x9E3779B97F4A7C15;
+    let mut next = |n: usize| {
+      seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      ((seed >> 33) as usize) % n
+    };
+    let names: [&[u8]; 14] =
+      [b"a", b"A U Thor", b"", b" ", b"<", b"a>", b"\xe9", b"a\tb", b"a\rb", b" lead", b"trail ", b".", b"a b c", b"\x00"];
+    let mails: [&[u8]; 9] = [b"a@b", b"", b"a b", b"<", b">", b"a<b", b"\xff", b"a\nb", b" "];
+    let dates: [&[u8]; 14] = [
+      b"1",
+      b"0",
+      b"01",
+      b"00",
+      b"1700000000",
+      b"9223372036854775807",
+      b"9223372036854775808",
+      b"99999999999999999999999",
+      b"-1",
+      b"x",
+      b"",
+      b"1 ",
+      b" 1",
+      b"1.5",
+    ];
+    let zones: [&[u8]; 12] =
+      [b"+0000", b"-0500", b"+2400", b"+9999", b"+00", b"0000", b"+00000", b"+0a00", b" +0000", b"+0000 ", b"", b"\xb10000"];
+    let seps: [&[u8]; 6] = [b" ", b"", b"  ", b"\t", b"\n", b" <"];
+    let extras: [&[u8]; 10] = [
+      b"",
+      b"encoding latin1\n",
+      b"gpgsig -----BEGIN\n x\n",
+      b"author a <a@b> 1 +0000\n",
+      b"committer a <a@b> 1 +0000\n",
+      b"tree 0123\n",
+      b"parent 0123\n",
+      b"Parent 0123\n",
+      b" author a\n",
+      b"\r\n",
+    ];
+    let ends: [&[u8]; 7] = [b"\n\nm\n", b"\n", b"", b"\n\n", b"\n\nauthor x\nparent y\n", b"\r\n\r\nm\n", b"\n\n\n"];
+    let fields: [&[u8]; 8] = [b"author ", b"committer ", b"Author ", b"author", b"committer", b"", b"author  ", b"tagger "];
+    let mut listed = String::new();
+    for _ in 0..3000 {
+      // Mostly well formed, with one or two pieces out of place: what is nearly a header is
+      // where two readings of the rule would part.
+      let odd = |next: &mut dyn FnMut(usize) -> usize, n: usize| if next(5) == 0 { next(n) } else { 0 };
+      let mut rest = Vec::new();
+      for (role, field) in [(0, 0usize), (1, 1)] {
+        let field = if next(12) == 0 { next(fields.len()) } else { field };
+        rest.extend_from_slice(fields[field]);
+        rest.extend_from_slice(names[odd(&mut next, names.len())]);
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.push(b'<');
+        rest.extend_from_slice(mails[odd(&mut next, mails.len())]);
+        rest.push(b'>');
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.extend_from_slice(dates[if next(4) == 0 { next(dates.len()) } else { 4 }]);
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.extend_from_slice(zones[odd(&mut next, zones.len())]);
+        if role == 0 {
+          if next(15) != 0 {
+            rest.push(b'\n');
+          }
+          rest.extend_from_slice(extras[odd(&mut next, extras.len())]);
+        }
+      }
+      if next(8) == 0 {
+        rest.push(b'\n');
+        rest.extend(extras[next(extras.len())].strip_suffix(b"\n").unwrap_or(b"x"));
+      }
+      rest.extend_from_slice(ends[odd(&mut next, ends.len())]);
+      listed.push_str(&format!("{} {} {}\n", crate::hex(&rest), rest_ok(&rest) as u8, header_as_git_takes(&rest) as u8));
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("header-cases.txt");
+    if std::env::var_os("NV_WRITE_CASES").is_some() {
+      std::fs::write(&file, &listed).unwrap();
+    }
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(
+      kept == listed,
+      "the verdicts on tests/header-cases.txt changed: both sides have to change together (NV_WRITE_CASES=1 writes the list anew)"
+    );
+    let taken = listed.lines().filter(|line| line.ends_with(" 1 1")).count();
+    assert!(taken > 150 && taken < 2700, "the cases are of both kinds: {taken} of 3000 taken");
+  }
+
   /// Thirteenth round: what follows a commit's tree and parents in Git's commit was taken as any
   /// bytes, and a `parent` line there gave every client a parent the ref did not have.
   #[test]

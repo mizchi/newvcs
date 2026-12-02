@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conflicts, decode, encode, folded, hex, idOf, nameOk, pathOk, pathsConflict, type Commit } from "../src/commit.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { conflicts, decode, encode, folded, headerAsGitTakes, hex, idOf, nameOk, pathOk, pathsConflict, restOk, type Commit } from "../src/commit.ts";
 
 const text = (s: string) => new TextEncoder().encode(s);
 
@@ -72,4 +74,22 @@ test("paths conflict when equal or nested, not when merely alike", () => {
   // Agrees with the pairwise rule on every pair.
   const mine = ["a", "a/b", "a/b/c", "ab", "b/a", "a.b"];
   for (const t of mine) assert.deepEqual(conflicts(mine, [t]), mine.filter((m) => pathsConflict(m, t)), t);
+});
+
+test("the server and the client take the same headers", () => {
+  // mizchi/newvcs#6: a header the server takes and a client refuses is a ref nobody can sync
+  // again. `tests/header-cases.txt` is written by the Rust side's test of the same name, with
+  // the Rust side's verdicts: each line a header in hex, then what `rest_ok` and
+  // `header_as_git_takes` said of it.
+  const lines = String(readFileSync(fileURLToPath(new URL("../../tests/header-cases.txt", import.meta.url).href))).split("\n").filter((line) => line !== "");
+  assert.equal(lines.length, 3000);
+  const differ: string[] = [];
+  for (const line of lines) {
+    const [bytes, rest, header] = line.split(" ");
+    const given = Uint8Array.from(bytes!.match(/../g) ?? [], (pair: string) => parseInt(pair, 16));
+    if (Number(restOk(given)) !== Number(rest) || Number(headerAsGitTakes(given)) !== Number(header)) {
+      differ.push(`${JSON.stringify(new TextDecoder("latin1").decode(given))}: here ${Number(restOk(given))} ${Number(headerAsGitTakes(given))}, there ${rest} ${header}`);
+    }
+  }
+  assert.deepEqual(differ.slice(0, 10), []);
 });

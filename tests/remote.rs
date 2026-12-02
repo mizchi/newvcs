@@ -3953,3 +3953,42 @@ fn a_ref_started_from_other_commits_says_how_it_is_taken() {
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("bob\nfirst, again\n"), "{said}");
 }
+
+#[test]
+fn git_moved_on_after_a_sync_was_killed_is_followed_with_what_the_sync_never_fetched() {
+  // Found by tools/many-writers.py (seed 49, beside Git, with kills): a sync killed once nv had
+  // arrived and before Git was brought along, then a commit made with Git. Both moved; nv's side
+  // is given to Git under a name, and writing it needs every version of a file the ref went
+  // through, where a sync fetches the last. Every command of nv's then failed: "blob … is not in
+  // the store".
+  let Some((root, url)) = shared_file("killed-then-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("start", "s\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, point) in ["arrive-noted", "arrive-written", "arrive-head", "head-saved"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    // Two commits to one file arrive at once.
+    ann.write("a.txt", &format!("a1 {n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    ann.write("a.txt", &format!("a2 {n}\n"));
+    ann.commit("a2");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!("NV_DIE_AT={point} $NV sync . 2>&1; echo mine > mine{n}.txt && git add mine{n}.txt && git commit -qm mine; $NV reconcile ."),
+    );
+    let (code, after) = script(&root.join(&dir), "$NV sync . && $NV check . && $NV commit . 'mine too' ; $NV push . && $NV check .");
+    assert_eq!(code, 0, "killed at {point}: {said}\nthen: {after}");
+    ann.sync().unwrap();
+    assert_eq!(ann.read(&format!("mine{n}.txt")).as_deref(), Some("mine\n"), "killed at {point}: {said}\nthen: {after}");
+  }
+}
