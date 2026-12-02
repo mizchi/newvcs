@@ -120,8 +120,10 @@ nv: an experiment in keeping Git's object ids without Git's storage
         Take a key back
   nv keys <url-of-repository>
         The labels of a repository's keys, and what each may do
-  nv push <dir>
-        Send the published commits the ref has not seen, then catch up with it
+  nv push <dir> [--flatten]
+        Send the published commits the ref has not seen, then catch up with it.
+        A merge among them is refused, a ref being one line of commits;
+        --flatten sends it as one commit on its first parent
   nv sync <dir>
         Bring the workspace to the ref's tip, keeping its own work on top. A
         file both changed is merged as text; where the same lines changed it is
@@ -1117,7 +1119,13 @@ fn run(args: &[String]) -> Result<()> {
         }
         return Ok(());
       }
-      let done = remote::push(&mut store, &mut ws, AUTHOR)?;
+      let flatten = args.iter().any(|a| a == "--flatten");
+      if flatten && newvcs::colocated::shared(&ws.root) {
+        let lines: Vec<newvcs::Id> =
+          workspace::pending(&mut store, &ws)?.iter().flat_map(|(_, commit)| commit.parents.iter().skip(1).copied()).collect();
+        newvcs::colocated::keep_merged(&mut store, &ws.root, &lines)?;
+      }
+      let done = remote::push_as(&mut store, &mut ws, AUTHOR, flatten)?;
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
         eprintln!("nv: {done}");
       }
@@ -1463,7 +1471,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),
   ("revoke", 2, 2, &[]),
-  ("push", 1, 1, &["--no-sync", "--quiet"]),
+  ("push", 1, 1, &["--no-sync", "--quiet", "--flatten"]),
   ("sync", 1, 1, &["--quiet"]),
   ("fetch", 1, 1, &["--quiet"]),
   ("fork", 2, 2, &[]),

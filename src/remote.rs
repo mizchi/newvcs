@@ -522,6 +522,8 @@ pub struct Pushed {
   pub stated_paths: Vec<String>,
   /// This workspace's commits as they landed on the ref, oldest first.
   pub landed: Vec<Id>,
+  /// The other parents of the merges sent as one commit on their first parent (`--flatten`).
+  pub flattened: Vec<Id>,
   pub synced: Synced,
 }
 
@@ -592,6 +594,14 @@ fn union_statement(store: &mut Store, chain: &[Commit]) -> Result<(Option<String
 /// went through meanwhile. On a conflict nothing of the workspace changes
 /// and the error names the paths; the server has kept the commit aside.
 pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushed> {
+  push_as(store, ws, author, false)
+}
+
+/// `push`; with `flatten`, a merge among the commits is sent as one commit on its first parent.
+/// A commit is its parents and what it changed against the first of them, so that is the same
+/// change, the same message and the same files: only the other line's commits are not in the
+/// ref's history, which is one line. The commits after it stand on it as it was sent.
+pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool) -> Result<Pushed> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
   not_undoing(ws)?;
@@ -673,13 +683,33 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
   }
   // A ref is one line of commits. A merge has a second parent the ref would not have, and whoever
   // synced it could not read its history.
-  if let Some(merge) = chain.iter().find(|commit| commit.parents.len() > 1) {
+  if let Some(merge) = chain.iter().find(|commit| commit.parents.len() > 1).filter(|_| !flatten) {
     let said = String::from_utf8_lossy(&merge.rest).lines().last().unwrap_or_default().to_string();
     return Err(format!(
-      "the commit \"{said}\" is a merge of two lines of commits, and a ref holds one line: it cannot be pushed as it is.\nNothing was sent. Make its changes one ordinary commit on the branch (with `nv git`: `reset --soft` to the commit before the merge, then `commit`), and push again."
+      "the commit \"{said}\" is a merge of two lines of commits, and a ref holds one line: it cannot be pushed as it is.\nNothing was sent. `nv push <dir> --flatten` sends it as one commit on its first parent: the same changes under the same message, and the commits of the line it merged not in the ref's history."
     ));
   }
   chain.reverse();
+  // Each merge on its first parent alone, and what follows on it as it is sent.
+  let mut merged_lines: Vec<Id> = Vec::new();
+  let mut sent_as: Option<Id> = None;
+  for commit in chain.iter_mut() {
+    if let (Some(before), Some(parent)) = (sent_as, commit.parents.first_mut()) {
+      *parent = before;
+    }
+    if commit.parents.len() > 1 {
+      merged_lines.extend(commit.parents.drain(1..));
+    } else if sent_as.is_none() {
+      continue;
+    }
+    // In the store before it is sent: the note of a push not heard back from names the last
+    // commit as it was sent, and whoever reads the note walks down from it.
+    sent_as = Some(store.put(Kind::Commit, &commit.encode(), None)?);
+  }
+  if sent_as.is_some() {
+    store.flush()?;
+  }
+  done.flattened = merged_lines;
   // A workspace starting a ref may find, by the time its push arrives, that
   // another started it first. Either way the ref and this workspace agree on
   // the commit this work was made on.

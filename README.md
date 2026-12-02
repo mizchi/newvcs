@@ -64,7 +64,7 @@ nv grant <url-of-repository> <label> read|write [<url-of-another-repository>]
                                            with the server's own key: make a key, print it once
 nv revoke <url-of-repository> <label>      take a key back
 nv keys <url-of-repository>                the labels of a repository's keys
-nv push <dir>                              send the commits the ref has not seen, then catch up
+nv push <dir> [--flatten]                  send the commits the ref has not seen, then catch up
 nv sync <dir>                              bring the workspace to the ref's tip, its own work merged on top
 nv fetch <dir> [--quiet]                   bring the ref's commits into the store; no file changes
 nv export <dir> <git-repo> <ref>           write the workspace's commit into a Git repository
@@ -2588,6 +2588,18 @@ Fixed since (mizchi/newvcs#39, #32, and what #38 came to):
   changing nothing. 14 seeds, about 540 pushes of which 291 pairs raced:
   none failed. Left as not reproduced.
 
+Changed since (mizchi/newvcs#31): a merge commit among the commits to
+push was refused, with a recipe that made all of them one commit by
+hand. `nv push <dir> --flatten` sends each merge as the commit it is on
+its first parent, which is what a commit says it changed: the same
+message, the same files, and the commits after it on top. The ref stays
+one line. The commits as they are sent are written to the store first,
+so that a push killed before its answer is known for what it was when
+the next one asks; beside Git, the line that was merged is kept under
+`refs/nv/merged/<commit>` before anything is sent, since Git's branch
+is brought along to the flattened commits and may be the last name that
+held it. A test does it with and without Git beside, killed once.
+
 Fixed since (mizchi/newvcs#17 and #6), with the same tester killing its
 commands (`KILL=0.6 tools/many-writers.py`: six in ten commits, pushes
 and syncs killed at a random moment in their first 80 ms, then every
@@ -2775,8 +2787,13 @@ stops.
   not folded, as on Linux ext4, it is: checked again on this build).
 - In nv's own Git commands: writing 30,000 files in a switch takes three
   times as long as Git.
-- A merge commit made with `nv git merge` cannot be pushed to a server: a
-  ref is one line of commits.
+- A ref is one line of commits, and a merge commit is not pushed as one:
+  `nv push <dir> --flatten` sends it as one commit on its first parent,
+  with its message and its changes, and the commits of the line it
+  merged are not in the ref's history (mizchi/newvcs#31). Merging that
+  line again later starts from where the two parted, as after any squash.
+  A ref whose commits have two parents would need the server to hold
+  lines beside the ref's own; it does not.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,

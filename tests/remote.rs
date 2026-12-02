@@ -4081,3 +4081,73 @@ fn a_repository_is_read_and_written_by_those_given_a_key() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("https"), "{said}");
 }
+
+#[test]
+fn a_merge_is_pushed_as_one_commit_on_its_first_parent_when_asked() {
+  // mizchi/newvcs#31: a merge commit could not be pushed at all. A ref is one line of commits,
+  // and stays one: `--flatten` sends a merge as the commit it is on its first parent, which is
+  // what a commit says it changed. The other line's commits are not in the ref's history.
+  let Some((root, url)) = shared_file("flatten") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    script(&root.join(dir), &format!("{{ {text}; }} 2>&1"))
+  };
+  let merged = "$NV git switch -q -c side && echo s > side.txt && $NV git add side.txt && $NV git commit -qm 'on side' \
+    && $NV git switch -q main && echo m > main.txt && $NV git add main.txt && $NV git commit -qm 'on main' \
+    && $NV git merge -q side -m 'Merge side' && echo t > top.txt && $NV git add top.txt && $NV git commit -qm 'on top'";
+  for beside_git in [false, true] {
+    let (ann, bob) = if beside_git { ("ann-git", "bob-git") } else { ("ann", "bob") };
+    let name = if beside_git { "with-git" } else { "main" };
+    let start = if beside_git {
+      format!("git clone -q ../repo . && $NV adopt . >/dev/null && $NV remote . {url} {name}")
+    } else {
+      format!("$NV git clone -q ../repo . && $NV remote . {url} {name}")
+    };
+    let (code, said) =
+      run(ann, &format!("{start} && echo first > own.txt && $NV git add own.txt && $NV git commit -qm own && $NV push . && {merged}"));
+    assert_eq!(code, 0, "{said}");
+    let before = script(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/{name}")).1;
+
+    // As it is, refused; and told of the way.
+    let (code, said) = run(ann, "$NV push .");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("--flatten") && said.contains("Merge side"), "{said}");
+    assert_eq!(script(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/{name}")).1, before, "nothing was sent");
+
+    // Beside Git, with no branch left on the line that was merged: nv keeps it one.
+    if beside_git {
+      assert_eq!(run(ann, "git branch -q -D side").0, 0);
+    }
+    // Killed after it was sent, and sent again: it lands once.
+    let (_, said) = run(ann, "NV_DIE_AT=push-unheard $NV push . --flatten");
+    let (code, again) = run(ann, "$NV push . --flatten && $NV pending . && $NV git log --format=%s && $NV sync .");
+    assert_eq!(code, 0, "killed: {said}\nthen: {again}");
+    let subjects: Vec<&str> = again.lines().filter(|line| ["on top", "Merge side", "on main", "on side", "own"].contains(line)).collect();
+    assert_eq!(subjects, ["on top", "Merge side", "on main", "own"], "one line, the merge once, the other line not in it: {again}");
+    for (file, text) in [("side.txt", "s\n"), ("main.txt", "m\n"), ("top.txt", "t\n")] {
+      assert_eq!(std::fs::read_to_string(root.join(ann).join(file)).ok().as_deref(), Some(text), "{file}");
+    }
+    if beside_git {
+      // Git is where nv is, with nothing to commit; and the line that was merged is still Git's.
+      let (code, said) = run(
+        ann,
+        "git status --porcelain && git log --format=%s -4 && $NV reconcile . && git log --all --format=%s | grep -c 'on side' && git for-each-ref refs/nv/merged",
+      );
+      assert_eq!(code, 0, "{said}");
+      assert!(
+        said.starts_with("on top\nMerge side\non main\nown\n") && said.contains("in step") && said.contains("refs/nv/merged/"),
+        "{said}"
+      );
+    }
+
+    // Whoever takes the ref has the files of both lines.
+    let (code, said) = run(
+      bob,
+      &format!(
+        "$NV clone {url} {name} . >/dev/null 2>&1 || {{ $NV git clone -q ../repo . && $NV remote . {url} {name} && $NV sync . >/dev/null; }}; cat side.txt main.txt top.txt"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    assert!(said.ends_with("s\nm\nt\n"), "{said}");
+  }
+}

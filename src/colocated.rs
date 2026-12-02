@@ -145,6 +145,25 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String> {
   Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// The lines of commits that merges about to be sent flattened brought in are kept in Git under
+/// names of nv's (`refs/nv/merged/<commit>`). Once the merge is on the ref as one commit and Git
+/// is brought along to it, no branch of Git's may hold that line any more; what Git committed is
+/// not dropped for that. Made before the push is sent: a kill in between leaves a name too many.
+pub fn keep_merged(store: &mut Store, root: &Path, commits: &[Id]) -> Result<usize> {
+  let mut kept = 0;
+  for id in commits {
+    // One Git never had came from a server, and is nothing of Git's to lose.
+    if let Some(oid) = store.git_of(id) {
+      run_git(
+        root,
+        &["update-ref", "-m", "nv: a line merged, and pushed as one commit", &format!("refs/nv/merged/{}", hex(&oid)), &hex(&oid)],
+      )?;
+      kept += 1;
+    }
+  }
+  Ok(kept)
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
