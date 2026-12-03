@@ -18,7 +18,8 @@
 //! - A merge stops for someone to settle where lines of text met, or where both sides changed a
 //!   file that is not merged by lines (a binary one, or one `.gitattributes` says so of). Other
 //!   conflicts (a file deleted on one side) are refused.
-//! - `.gitattributes` is read for line endings and for how a path is merged: no filters.
+//! - `.gitattributes` is read for line endings and for how a path is merged. No filter is run: a
+//!   file at a path under one (`filter=<name>`) is not staged from the disk, and the command is refused.
 //! - No hook is run: a command Git would run a configured one for is refused.
 //! - `clone`, `fetch`, `pull` and `push` work against a Git repository on
 //!   this machine, by reading and writing its objects.
@@ -1883,6 +1884,18 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // What Git would put through a filter on its way into the index is not put there as it is on
+  // disk (mizchi/newvcs#37): refused before anything is staged.
+  let from_disk = states
+    .iter()
+    .filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index))
+    .filter(|(_, state)| state.disk.as_ref().is_some_and(|(mode, _)| *mode != crate::manifest::MODE_LINK))
+    .map(|(path, _)| path.as_slice());
+  let filtered = crate::drivers::filtered(&repo.ws.root, from_disk);
+  if !filtered.is_empty() {
+    let (paths, why) = crate::drivers::filtered_said(&filtered);
+    return Err(Fail { code: UNSUPPORTED, message: format!("nv: adding {paths} to the index is not supported: {why}") });
+  }
   let mut staged = repo.staged();
   let mut unmerged = repo.unmerged();
   for (path, state) in states.iter().filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index)) {

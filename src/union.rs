@@ -71,31 +71,23 @@ impl State {
   }
 }
 
-/// What `merge` is, where filling this attribute fills it: Git fills an attribute once, from the
-/// line of highest priority that names it, and a macro filled as set fills its own attributes
-/// that are not filled yet, in its turn (second pass of the thirteenth round: `*.txt m` then
-/// `f.txt -m` left `m` unset, and `merge` unspecified, where nv took the earlier line's union).
+/// What the attribute `want` is, where filling this attribute fills it: Git fills an attribute
+/// once, from the line of highest priority that names it, and a macro filled as set fills its own
+/// attributes that are not filled yet, in its turn (second pass of the thirteenth round: `*.txt m`
+/// then `f.txt -m` left `m` unset, and `merge` unspecified, where nv took the earlier line's union).
 fn fill(
   name: &str,
   state: &State,
   macros: &[(String, Vec<(String, State)>)],
   filled: &mut std::collections::HashSet<String>,
   depth: usize,
-) -> Option<Merge> {
+  want: &str,
+) -> Option<State> {
   if !filled.insert(name.to_string()) {
     return None;
   }
-  if name == "merge" {
-    return Some(match state {
-      State::Value(value) => match value.as_str() {
-        "union" => Merge::Union,
-        "text" => Merge::Text,
-        "binary" => Merge::Binary,
-        name => Merge::Driver(name.to_string()),
-      },
-      State::Unset => Merge::Binary,
-      State::Set | State::Unspecified => Merge::Text,
-    });
+  if name == want {
+    return Some(state.clone());
   }
   if !matches!(state, State::Set) || depth >= 8 {
     return None;
@@ -107,7 +99,7 @@ fn fill(
     None if name == "binary" => &builtin,
     None => return None,
   };
-  said.iter().rev().find_map(|(n, s)| fill(n, s, macros, filled, depth + 1))
+  said.iter().rev().find_map(|(n, s)| fill(n, s, macros, filled, depth + 1, want))
 }
 
 /// The macros the top `.gitattributes` defines (`[attr]<name> <attributes>`): Git takes them from
@@ -125,7 +117,31 @@ fn macros_of(top: &[u8]) -> Vec<(String, Vec<(String, State)>)> {
 /// The `merge` attribute of a path, as `is_union` reads it: the lines that match it from the
 /// nearest file to the top, each file's from its last line up, each line's from its last
 /// attribute back, as Git fills them; `Text` where none says anything of `merge`.
-pub fn merge_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> Merge {
+pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> Merge {
+  match state_of(attributes, path, "merge") {
+    Some(State::Value(value)) => match value.as_str() {
+      "union" => Merge::Union,
+      "text" => Merge::Text,
+      "binary" => Merge::Binary,
+      name => Merge::Driver(name.to_string()),
+    },
+    Some(State::Unset) => Merge::Binary,
+    Some(State::Set | State::Unspecified) | None => Merge::Text,
+  }
+}
+
+/// The filter `.gitattributes` names for a path (`filter=<name>`), read as `merge_of` reads
+/// `merge`. Set without a name, unset or unspecified is no filter, as to Git.
+pub fn filter_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> Option<String> {
+  match state_of(attributes, path, "filter") {
+    Some(State::Value(name)) => Some(name),
+    _ => None,
+  }
+}
+
+/// What the attribute files say `want` is for a path; `None` where no line that matches the path
+/// says anything of it.
+fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8], want: &str) -> Option<State> {
   let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
   let macros = macros_of(&attributes(b"").unwrap_or_default());
   let mut filled = std::collections::HashSet::new();
@@ -143,12 +159,12 @@ pub fn merge_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8
         continue;
       }
       let said: Vec<(String, State)> = assignments.flatten().map(|a| (a.name.as_str().to_string(), State::of(&a.state))).collect();
-      if let Some(merge) = said.iter().rev().find_map(|(n, s)| fill(n, s, &macros, &mut filled, 0)) {
-        return merge;
+      if let Some(state) = said.iter().rev().find_map(|(n, s)| fill(n, s, &macros, &mut filled, 0, want)) {
+        return Some(state);
       }
     }
     if dir.is_empty() {
-      return Merge::Text;
+      return None;
     }
   }
 }
@@ -178,6 +194,25 @@ mod tests {
     assert!(is_union(files, b"sub/b.txt"), "a rule about something else does not decide");
     assert!(!is_union(files, b"plain"));
     assert_eq!(attribute_dirs(b"a/b/c"), vec![&b""[..], b"a", b"a/b"]);
+  }
+
+  /// As `git check-attr filter` answers: a name, through a macro too; taken off by a nearer or
+  /// later line; set without a name is no filter.
+  #[test]
+  fn a_filter_is_the_name_the_nearest_rule_gives() {
+    let files = |dir: &[u8]| match dir {
+      b"" => Some(b"[attr]big filter=lfs -text\n*.bin filter=lfs\n*.dat big\n*.set filter\nkeep.bin -filter\nwas.bin !filter\n".to_vec()),
+      b"sub" => Some(b"*.bin -filter\n*.up filter=up\n".to_vec()),
+      _ => None,
+    };
+    let of = |path: &[u8]| filter_of(files, path);
+    assert_eq!(of(b"a.bin").as_deref(), Some("lfs"));
+    assert_eq!(of(b"deep/er/a.bin").as_deref(), Some("lfs"));
+    assert_eq!(of(b"a.dat").as_deref(), Some("lfs"));
+    assert_eq!(of(b"sub/a.up").as_deref(), Some("up"));
+    for none in [&b"a.set"[..], b"keep.bin", b"was.bin", b"sub/a.bin", b"a.txt", b"a.up"] {
+      assert_eq!(of(none), None, "{}", String::from_utf8_lossy(none));
+    }
   }
 
   /// As `git check-attr merge` answers for the same files (thirteenth round: macros were not

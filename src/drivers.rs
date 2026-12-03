@@ -30,6 +30,45 @@ pub fn merge_of(root: &Path, path: &[u8]) -> Merge {
   crate::union::merge_of(|dir| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok(), path)
 }
 
+/// The files among `paths` that `.gitattributes` in the workspace puts under a filter
+/// (`filter=<name>`), with the filter's name. Each attributes file is read once.
+pub fn filtered<'a>(root: &Path, paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<(&'a [u8], String)> {
+  use bstr::ByteSlice;
+  let file = |dir: &[u8]| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok();
+  // Only a file that says `filter`, or one that may set a macro the top file defines, can put a
+  // path under one: the others are not parsed for every path, as nearly all are neither.
+  let top = file(b"");
+  let macros = top.as_ref().is_some_and(|bytes| bytes.find(b"[attr]").is_some());
+  let mut read: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = std::collections::HashMap::new();
+  read.insert(Vec::new(), top);
+  let mut found = Vec::new();
+  for path in paths {
+    let attributes = |dir: &[u8]| {
+      read.entry(dir.to_vec()).or_insert_with(|| file(dir)).as_ref().filter(|bytes| macros || bytes.find(b"filter").is_some()).cloned()
+    };
+    if let Some(name) = crate::union::filter_of(attributes, path) {
+      found.push((path, name));
+    }
+  }
+  found
+}
+
+/// What is said of files under a filter that a command was about to publish as they are on disk:
+/// the paths (the first few), and why not and what there is to do about it.
+pub fn filtered_said(found: &[(&[u8], String)]) -> (String, String) {
+  let shown: Vec<String> =
+    found.iter().take(5).map(|(path, name)| format!("`{}` (filter={name})", String::from_utf8_lossy(path))).collect();
+  let more = match found.len() - shown.len() {
+    0 => String::new(),
+    n => format!(" and {n} more"),
+  };
+  let why = format!(
+    "`.gitattributes` puts {} under a filter, and with no Git beside this workspace no filter is run, so the file would be published as it is on disk where Git publishes what the filter makes of it. Where the filter matters, work in the Git repository's own directory (`nv adopt` makes it a workspace too, and Git commits there); to publish the file as it is, take `filter` off the path in `.gitattributes`",
+    if found.len() == 1 { "it" } else { "them" },
+  );
+  (format!("{}{more}", shown.join(", ")), why)
+}
+
 /// The three-way merge of a file, as Git's attributes and configuration ask for it: by the
 /// driver the path names where the configuration defines it, else as text (`union` where it says
 /// so). `false` where the result is not clean: it then holds what the driver left, or both

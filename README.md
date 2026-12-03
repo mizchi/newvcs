@@ -2704,6 +2704,24 @@ what a delta can reach back; a file is read whole to be recorded, and held
 whole to be written, so memory is still a multiple of the largest file;
 and nothing fetches a large file only when it is opened.
 
+Fixed since (mizchi/newvcs#37), of filters: with no Git beside a workspace,
+a file at a path `.gitattributes` puts under a filter (`*.bin filter=lfs`)
+was published as it was on disk, where Git publishes what the filter makes
+of it; exported to Git, the file itself stood where a pointer belongs.
+Running filters was decided against: a process for each file, on the path
+that is to cost what changed, and LFS wants a Git remote's configuration.
+Such a file is now refused where it would be published: `nv commit` names
+it and the filter and commits nothing; `nv git add` and `nv git commit -a`
+refuse as what `nv git` does not speak, with nothing staged. The attribute
+is read as `merge` is, through macros and the nearer file first, and
+answers as `git check-attr filter` does for the lines of the test. What a
+commit made before this published, `nv export` writes as the commit has
+it: it cannot tell a file from what a filter made of one. A commit of
+1,000 changed files of 10,000 (4-core Linux VM, tmpfs): 41–53 ms before
+and 40–52 ms after where no attributes file says `filter`, 40–49 ms before
+and 41–60 ms after where one does (about 5 µs a changed path, for reading
+the rules again for each).
+
 Fixed since, of a push with nothing to push: from a workspace with no
 commit of its own, to a ref the server did not have, `nv push` sent
 nothing, left the ref not existing, and said `0 file contents sent; nothing
@@ -2998,6 +3016,8 @@ stops.
   mizchi/newvcs#36); a diff of a changed one holds both versions. A byte
   changed in a large file is stored as a delta (tried at 1.5 GB); a delta
   reaches back 2 GiB at most, so a larger file is stored whole again.
+  The 4 GiB limit is decided to stand (mizchi/newvcs#36): lifting it
+  changes the record every store is made of, for files this is not for.
 - `roots.map`, `git.map` and the two index files of the store are derived
   and are read without a checksum. `nv verify` recomputes every commit's
   Git id and so finds a changed bit that changes one; a reviewer flipped
@@ -3023,7 +3043,8 @@ stops.
   merged are not in the ref's history (mizchi/newvcs#31). Merging that
   line again later starts from where the two parted, as after any squash.
   A ref whose commits have two parents would need the server to hold
-  lines beside the ref's own; it does not.
+  lines beside the ref's own. It does not, and it is decided that it will
+  not: one line is what lets the server put a push on a newer tip.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
@@ -3121,10 +3142,16 @@ stops.
   do not exist there, a large file sent by itself is kept as it is, and
   no content is ever collected: what came with a push that was refused,
   or with one that failed a check after its contents were written, stays
-  in the bucket. Its check of a large upload has only been
-  timed locally, and a worker's limits on time and memory have not been
-  met by a real file of a gigabyte. Nothing yet fetches a large file only
-  when it is opened.
+  in the bucket. Collecting it is decided against (mizchi/newvcs#30):
+  contents are shared by every repository, so it would be a sweep over
+  all of them that deletes what a ref names if it is wrong, for the
+  contents of refused pushes, once. Its check of a large upload has only
+  been timed locally, and a worker's limits on time and memory have not
+  been met by a real file of a gigabyte. Nothing fetches a large file only
+  when it is opened, and it is decided that nothing will
+  (mizchi/newvcs#36): that needs something standing in a workspace for a
+  file that is not there. A directory checked out by itself is how part
+  of a large tree is had.
 - A workspace with several unpushed commits that has to catch up gets them
   put on the ref's tip one by one, each with its message, where each file of
   each merges as a sync merges and the last comes to the same files as one
@@ -3160,10 +3187,11 @@ stops.
   `status`, `snapshot` and `commit`, and not recorded.
 - `nv adopt` imports the whole history behind the commit Git is on: 20 s
   and a store about the size of `.git` on a repository of 20,000 commits.
-  There is no shallow adoption (#33): a commit's id says everything behind
-  it, so the last commit of a shallow clone would get an id nobody with
-  the whole history has. `nv adopt` refuses a shallow clone before it
-  writes anything and names `git fetch --unshallow`.
+  There is no shallow adoption, and it is decided there will be none
+  (mizchi/newvcs#33): a commit's id says everything behind it, so the
+  last commit of a shallow clone would get an id nobody with the whole
+  history has. `nv adopt` refuses a shallow clone before it writes
+  anything and names `git fetch --unshallow`.
 - Segments are written in arrival order. Reading one old version may touch a
   chain scattered over the file; a compaction that puts a path's chain
   together is not written.
@@ -3174,10 +3202,18 @@ stops.
   and `-merge`, `binary` or `merge=binary` for a path that is not merged:
   `nv git merge` keeps ours and leaves it to settle, as Git does, and a
   sync refuses with nothing touched, as for a file without lines). No
-  filters and no LFS: a file is stored as it is on disk, where Git with a
-  `clean` filter would store what the filter makes of it. Beside Git,
-  commits are Git's and filters apply to them; nv's own snapshots hold
-  the files as they are on disk.
+  filter is run and there is no LFS, and it is decided that nv will run
+  none (mizchi/newvcs#37): a file at a path `.gitattributes` puts under
+  a filter (`filter=<name>`) is recorded by snapshots as it is on disk
+  and is not published so. `nv commit` refuses and names it; `nv git
+  add` and `nv git commit -a` refuse with 125. The rule is the attribute
+  alone: whether Git's configuration defines the filter is not asked, so
+  a path under a filter Git knows nothing of, which Git stores as it is,
+  is refused too. Removing such a file is not refused, and what came
+  committed from elsewhere is taken and written as it was committed: an
+  LFS pointer imported from Git stays a pointer in the workspace. Beside
+  Git, commits are Git's and filters apply to them; nv's own snapshots
+  hold the files as they are on disk.
 - `.gitignore` is honoured, and `.nv/exclude` is a workspace's own list in
   the same form. Nothing is skipped by name, so a workspace without rules
   sees its `target` and `node_modules`.

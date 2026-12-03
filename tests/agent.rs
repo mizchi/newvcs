@@ -459,6 +459,67 @@ fn a_pattern_that_is_also_a_files_name_matches_what_it_matches() {
   assert_eq!(ok(&dir, "cd ws && $NV git status --porcelain"), "A  w*.txt\nA  wx.txt\nA  wy.txt\n?? v.txt");
 }
 
+/// mizchi/newvcs#37: with no Git beside the workspace no filter is run, and a file under one
+/// (`filter=lfs`) was published as it was on disk, where Git publishes what the filter makes of
+/// it: the file itself, where a pointer belongs. Publishing such a file is refused now, by `nv
+/// commit` and by `nv git add`, and the path named; recording it is not, nor removing it.
+#[test]
+fn a_file_under_a_filter_is_not_published_as_it_is_on_disk() {
+  let dir = fresh("filters");
+  ok(
+    &dir,
+    "$NV git init -q -b main . && printf '[attr]big filter=lfs\\n*.bin filter=lfs\\n*.dat big\\n' > .gitattributes \
+     && mkdir sub && echo '*.bin -filter' > sub/.gitattributes && echo t > t.txt && $NV commit . attrs",
+  );
+  // By nv's own commit: refused, the path and the filter named, nothing committed, the file kept.
+  ok(&dir, "echo real > a.bin && echo plain > sub/x.bin && echo two >> t.txt");
+  let (code, said) = code_of(&dir, "$NV commit . one");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("a.bin") && said.contains("filter=lfs") && said.contains("nv adopt") && !said.contains("x.bin"), "{said}");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "attrs");
+  assert_eq!(ok(&dir, "cat a.bin && $NV git status --porcelain"), "real\n M t.txt\n?? a.bin\n?? sub/x.bin");
+  // Recording is not publishing: a snapshot takes it as any file.
+  ok(&dir, "$NV snapshot . >/dev/null");
+  // A macro that sets the filter is a filter too.
+  ok(&dir, "mv a.bin a.dat");
+  let (code, said) = code_of(&dir, "$NV commit . one");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("a.dat") && said.contains("filter=lfs"), "{said}");
+  // By `nv git`: `add`, and a commit that adds what is tracked, are refused as what is not spoken.
+  let (code, said) = code_of(&dir, "$NV git add a.dat");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("not supported") && said.contains("a.dat") && said.contains("filter=lfs"), "{said}");
+  let (code, said) = code_of(&dir, "$NV git add -A");
+  assert_eq!(code, 125, "{said}");
+  assert_eq!(ok(&dir, "echo is && $NV git status --porcelain"), "is\n M t.txt\n?? a.dat\n?? sub/x.bin", "nothing was staged");
+  // Without the file, the rest is published; a nearer rule that takes the filter off is heard.
+  ok(&dir, "mv a.dat ../agent-filters-kept && $NV commit . two");
+  assert_eq!(ok(&dir, "$NV git log --format=%s && $NV git status --porcelain"), "two\nattrs");
+  // The way through that is said: without the rule the file is published as it is. With the
+  // rule back, changing it is refused (`commit -a` too) and removing it is not.
+  ok(&dir, "mv ../agent-filters-kept a.bin && echo t > .gitattributes && $NV commit . three");
+  ok(&dir, "echo '*.bin filter=lfs' > .gitattributes && $NV commit . four && echo more >> a.bin");
+  let (code, said) = code_of(&dir, "$NV git commit -q -am five");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("a.bin"), "{said}");
+  ok(&dir, "rm a.bin && $NV commit . five");
+  assert_eq!(ok(&dir, "$NV git log --format=%s | head -1 && $NV git status --porcelain"), "five");
+}
+
+/// Beside Git the commit is Git's, and so are the filters: nothing of this is refused there.
+#[test]
+fn beside_git_a_file_under_a_filter_is_gits_to_filter() {
+  let dir = fresh("filters-beside-git");
+  ok(
+    &dir,
+    "git init -q -b main . && git config user.name t && git config user.email t@example.com \
+     && git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge cat \
+     && echo '*.up filter=up' > .gitattributes && git add -A && git commit -q -m attrs && $NV adopt . >/dev/null",
+  );
+  ok(&dir, "echo shout > a.up && $NV commit . one >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:a.up && git status --porcelain"), "SHOUT");
+}
+
 /// mizchi/newvcs#37: with no Git beside the workspace `nv git` runs no hooks, and went ahead as if
 /// there were none. Where the configuration names a directory of hooks and Git would run one of
 /// them, the command is now refused and says which: a commit nobody checked is not `git commit`.

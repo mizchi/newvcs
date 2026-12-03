@@ -1070,6 +1070,26 @@ pub(crate) fn refuse_sync_markers(store: &mut Store, ws: &Workspace) -> Result<(
   refuse_sync_markers_in(store, ws, ws.head)
 }
 
+/// With no Git beside the workspace no filter is run (mizchi/newvcs#37): a commit that would
+/// publish a file as it is on disk, at a path `.gitattributes` puts under one, is refused and the
+/// path named. A removal publishes nothing of the file; a link is not filtered by Git either; a
+/// directory set whole holds what another repository committed.
+fn refuse_filtered(ws: &Workspace, changes: &[Change]) -> Result<()> {
+  if crate::colocated::shared(&ws.root) {
+    return Ok(());
+  }
+  let files = changes
+    .iter()
+    .filter(|(_, entry)| entry.is_some_and(|e| !e.is_dir() && e.mode != MODE_LINK && e.mode != MODE_GITLINK))
+    .map(|(path, _)| path.as_slice());
+  let found = crate::drivers::filtered(&ws.root, files);
+  if found.is_empty() {
+    return Ok(());
+  }
+  let (paths, why) = crate::drivers::filtered_said(&found);
+  Err(format!("not committed: {paths}: {why}"))
+}
+
 /// `refuse_sync_markers`, for the change from the last commit to `state`.
 fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) -> Result<()> {
   let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
@@ -2563,6 +2583,7 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
     ws.save()?;
     return Ok(None);
   }
+  refuse_filtered(ws, &changes)?;
   let rest = with_settled(store, ws, rest, &changes)?;
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
@@ -2671,6 +2692,7 @@ fn commit_state_with(
   if changes.is_empty() && !(as_below && incomplete(store, ws)?.is_some()) {
     return Ok(None);
   }
+  refuse_filtered(ws, &changes)?;
   // The settling of files a sync left out of this workspace's own commit completes that commit,
   // under its message: not a commit of its own after one that falls short of what it says.
   let id = match incomplete(store, ws)? {
