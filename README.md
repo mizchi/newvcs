@@ -2817,6 +2817,8 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
   against 40.7 and 44.6; `snapshot --recorded` of one file 1.52 and 1.56
   against 1.50 and 1.56.
 - A limit that is not a number is refused (see "How long nv waits").
+- A merge whose driver is killed fails as Git's does, with exit 2 and
+  nothing of it left (128 before; case 73).
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The

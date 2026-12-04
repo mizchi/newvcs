@@ -4875,7 +4875,18 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           continue;
         } else {
           merged_within.push(path.clone());
-          let (bytes, settled) = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name])?;
+          // A driver that was killed said nothing of the file, and Git's merge fails as a whole:
+          // exit 2, with nothing of the merge left (thirteenth round: 128 here).
+          let merged = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name]);
+          let (bytes, settled) = match merged {
+            Err(why) if crate::drivers::was_killed(&why) => {
+              return Err(Fail {
+                code: 2,
+                message: format!("error: {why}\nerror: failed to execute internal merge\nMerge with strategy ort failed."),
+              });
+            }
+            other => other?,
+          };
           if !settled {
             marked.push((path.clone(), bytes));
             continue;

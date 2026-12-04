@@ -111,6 +111,12 @@ pub fn merge_file_marked(root: &Path, path: &[u8], base: &[u8], ours: &[u8], the
 /// What the error of a driver killed by a signal says, for a sync to know it by.
 const KILLED: &str = " died, by ";
 
+/// Whether an error of `merge_file` is that of a driver killed by a signal, or one that exited
+/// as a shell does when what it ran was.
+pub fn was_killed(why: &str) -> bool {
+  why.contains(KILLED)
+}
+
 /// A value as Git puts it on a driver's command line: in single quotes, a quote as `'\''`.
 fn quoted(value: &str) -> String {
   format!("'{}'", value.replace('\'', "'\\''"))

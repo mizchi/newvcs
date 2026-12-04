@@ -14,7 +14,6 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
   `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
   edits, `add` of a staged file under a newly ignored directory.
-- [ ] A killed merge driver: `nv git merge` exits 128 where Git exits 2.
 - [ ] Speed, on 5,000 files and 43 commits: a full `log` 16 times Git's, `ls-tree -r` 8 times, a
   diff of two revisions and `show --stat` 4 times, `fsck` 3.6 times, `switch` and `reset --hard`
   twice.
