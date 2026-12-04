@@ -610,8 +610,9 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
         test ! -e {name}/.nv/checking-out
         test -x {name}/sub/d0/run
         test "$(readlink {name}/sub/d0/link)" = f0
-        # Nothing changed, said by a status that ended well: one that failed says nothing too.
-        changed=$({nv} status {name} 2>/dev/null)
+        # Nothing changed, said by a status that ended well: one that failed says nothing too,
+        # and why it failed is left to be read.
+        changed=$({nv} status {name})
         test -z "$changed"
         "##
       ),
@@ -783,7 +784,7 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
       test -f saved/.nv/checking-out
       echo edited >> saved/sub/d1/f1
       {nv} since saved base --tracked
-      {nv} status saved 2>/dev/null
+      {nv} status saved
       # The note of its making, which the kill left, goes with the first thing recorded.
       {nv} snapshot saved >/dev/null
       test ! -e saved/.nv/checking-out
@@ -817,7 +818,7 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
       diff -r --no-dereference -x .nv ref-whole all
       test -e all/.nv/workspace
       test ! -e all/.nv/checking-out
-      changed=$({nv} status all 2>/dev/null)
+      changed=$({nv} status all)
       test -z "$changed"
       "##
     ),
