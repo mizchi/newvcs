@@ -215,6 +215,19 @@ export class Repo extends DurableObject<Env> {
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
       const tip = at ? new Uint8Array(at.tip) : null;
       const since = () => (after === null ? [] : this.steps(ref, after));
+      // A ref that is started stands beside the others as Git could hold them: a name is not
+      // also a directory of names, and two that a file system folding case takes for one are
+      // not two refs (twelfth round).
+      if (!at) {
+        for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+          if (other.startsWith(`${ref}/`) || ref.startsWith(`${other}/`)) {
+            throw new Error(`the ref \`${other}\` is here, and Git cannot hold \`${ref}\` beside it: one name is a directory of the other's`);
+          }
+          if (folded(other) === folded(ref)) {
+            throw new Error(`the ref \`${other}\` is here, and \`${ref}\` differs from it only in case: a file system that folds case holds one of them`);
+          }
+        }
+      }
 
       // Landed before, as it was or moved: the same answer again.
       const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
@@ -369,6 +382,15 @@ export class Repo extends DurableObject<Env> {
     const base = known.seq;
     const indexed = sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", ref).toArray()[0];
     if (!indexed || indexed.since !== 0) return { why: "the ref began before its paths were indexed" };
+    // A ref whose first commit had no parent has its whole history in the index: a path with no
+    // change in it at the base was not there, and is not the pusher's to say. Only below a
+    // directory set whole, whose files are not listed one by one, is the index silent.
+    const whole = sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0;
+    const atBase = (path: string) => {
+      const found = this.entryAt(ref, path, base);
+      if (found !== undefined || !whole) return found;
+      return attributeDirs(path).slice(1).some((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR) ? undefined : null;
+    };
     const paths = [...new Set(commits.flatMap((c) => c.changes.map((x) => decoder.decode(x.path))))];
     const clash = this.clashes(ref, paths, base);
     const stated = new Map(attested.union.map((u) => [u.path, u.base]));
@@ -393,7 +415,7 @@ export class Repo extends DurableObject<Env> {
       const below = sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", base).toArray().length > 0;
       if (above || below) return { why: `a directory moved at ${path}` };
       // Its entry at the base: the ref's word where it has one, the pusher's where it has none.
-      const indexedBase = this.entryAt(ref, path, base);
+      const indexedBase = atBase(path);
       const said = stated.get(path) ?? null;
       if (indexedBase !== undefined && !sameAs(indexedBase, said)) return { why: `${path} was not at the base what the push says` };
       if (said === null) return { why: `${path} is new on both sides` };
@@ -412,7 +434,7 @@ export class Repo extends DurableObject<Env> {
       if (!statedAttributes.has(file)) return { why: `${file} is not stated` };
       if (paths.includes(file)) return { why: `the push changes ${file}` };
       if (sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, file, base).toArray().length > 0) return { why: `${file} changed on the ref since the base` };
-      const indexedRule = this.entryAt(ref, file, base);
+      const indexedRule = atBase(file);
       const said = statedAttributes.get(file) ?? null;
       if (indexedRule !== undefined && !sameAs(indexedRule, said)) return { why: `${file} was not at the base what the push says` };
       if (said) {

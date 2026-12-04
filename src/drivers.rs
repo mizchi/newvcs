@@ -27,14 +27,14 @@ pub fn command(root: &Path, name: &str) -> Option<String> {
 
 /// How `.gitattributes` in the workspace says a path is merged.
 pub fn merge_of(root: &Path, path: &[u8]) -> Merge {
-  crate::union::merge_of(|dir| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok(), path)
+  crate::union::merge_of(|dir| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")), path)
 }
 
 /// The files among `paths` that `.gitattributes` in the workspace puts under a filter
 /// (`filter=<name>`), with the filter's name. Each attributes file is read once.
 pub fn filtered<'a>(root: &Path, paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<(&'a [u8], String)> {
   use bstr::ByteSlice;
-  let file = |dir: &[u8]| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok();
+  let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
   // Only a file that says `filter`, or one that may set a macro the top file defines, can put a
   // path under one: the others are not parsed for every path, as nearly all are neither.
   let top = file(b"");
@@ -110,6 +110,12 @@ pub fn merge_file_marked(root: &Path, path: &[u8], base: &[u8], ours: &[u8], the
 
 /// What the error of a driver killed by a signal says, for a sync to know it by.
 const KILLED: &str = " died, by ";
+
+/// Whether an error of `merge_file` is that of a driver killed by a signal, or one that exited
+/// as a shell does when what it ran was.
+pub fn was_killed(why: &str) -> bool {
+  why.contains(KILLED)
+}
 
 /// A value as Git puts it on a driver's command line: in single quotes, a quote as `'\''`.
 fn quoted(value: &str) -> String {

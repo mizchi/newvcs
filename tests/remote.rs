@@ -3972,6 +3972,53 @@ fn script(dir: &Path, script: &str) -> (i32, String) {
   (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
+/// Ref names Git cannot hold were taken by the server (twelfth and thirteenth rounds): a part
+/// that begins with a dot or ends in `.lock`, `..` inside one, a name that begins with `-` or is
+/// `HEAD`; an empty part was dropped from the address, so that `main/` was `main`. And names Git
+/// cannot hold together: one that is a directory of another's, two that differ only in case.
+/// What nv exports to Git has to be a ref there.
+#[test]
+fn a_ref_has_a_name_git_can_hold() {
+  let Some((root, url)) = shared_file("ref-names") else { return };
+  let curl =
+    |method: &str, path: &str| script(&root, &format!("curl -s -X {method} -H \"Authorization: Bearer $NV_TOKEN\" '{url}/{path}'")).1;
+  // Asked of the server itself, with nothing a client would send: the name is looked at first.
+  for bad in [".a", "a/.b", "a..b", "main.lock", "a.lock/b", "-x", "HEAD", "a.", "a/", "a//b", "/a"] {
+    let said = curl("POST", &format!("push/{bad}"));
+    assert!(said.contains("not a name for a ref"), "`{bad}` was taken: {said}");
+  }
+  for good in ["a", "a.b", "a-b/c_d", "x/HEAD", "lock", "a.locked"] {
+    let said = curl("POST", &format!("push/{good}"));
+    assert!(!said.contains("not a name for a ref"), "`{good}` was refused: {said}");
+  }
+  // And by the client, before anything is sent.
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("a.txt", "ann\n");
+  ann.commit("ann");
+  // (`-x` there is an option nobody knows, and refused as one.)
+  for bad in [".a", "a..b", "main.lock", "HEAD", "a."] {
+    let (code, said) = script(&ann.dir, &format!("$NV remote . {url} {bad}"));
+    assert_eq!(code, 2, "`{bad}`: {said}");
+    assert!(said.contains("not a name for a ref"), "{said}");
+  }
+  // A ref is started; an address with a part more or less is not that ref.
+  let (code, said) = script(&ann.dir, &format!("$NV remote . {url} topic && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  assert!(curl("GET", "refs/topic").contains("tip"), "{}", curl("GET", "refs/topic"));
+  assert!(!curl("GET", "refs/topic/").contains("tip") && !curl("GET", "refs//topic").contains("tip"), "an empty part was dropped");
+  // Beside it Git could not hold a ref below it, nor one that differs in case; another name it can.
+  for (bad, why) in [("topic/sub", "directory"), ("Topic", "case")] {
+    let (code, said) = script(&ann.dir, &format!("$NV remote . {url} {bad} && $NV push ."));
+    assert_eq!(code, 2, "`{bad}`: {said}");
+    assert!(said.contains("topic") && said.contains(why), "`{bad}`: {said}");
+    assert!(!curl("GET", &format!("refs/{bad}")).contains("tip"), "`{bad}` was made");
+  }
+  let (code, said) = script(&ann.dir, &format!("$NV remote . {url} topics/sub && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&ann.dir, &format!("$NV remote . {url} topics && $NV push ."));
+  assert_eq!(code, 2, "a ref that is a directory of another's: {said}");
+}
+
 /// A push from a workspace with no commit, to a ref the server does not have, sent nothing and
 /// said only that nothing else came from the ref, as after any push: read as the ref being
 /// there. It says now that there is no commit to push and that the ref does not exist.
@@ -3992,6 +4039,30 @@ fn a_push_of_nothing_to_a_ref_that_is_not_says_so() {
   let (code, said) = script(&zed.dir, "$NV push .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("nothing to push") && said.contains("does not exist"), "{said}");
+}
+
+/// A ref started by a workspace that stands on history the server was never given (a clone of a
+/// Git repository, its commits imported) begins on a commit only such workspaces have: nobody
+/// else can take the ref from the server alone. The push that starts it says so, once.
+#[test]
+fn a_push_that_starts_a_ref_on_history_the_server_lacks_says_so() {
+  let Some((root, url)) = shared_file("push-begins") else { return };
+  let zed = Peer::new(&root, "zed", &[], &url);
+  let (code, said) = script(&zed.dir, "echo z > z.txt && $NV commit . one >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit"), "{said}");
+  assert!(said.contains("`main` begins on") && said.contains("was not given") && said.contains("nv clone"), "{said}");
+  // Not of a later push, nor of a ref started from nothing.
+  let (code, said) = script(&zed.dir, "echo z2 > z.txt && $NV commit . two >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("begins on"), "{said}");
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let (code, said) = script(
+    &root.join("ann"),
+    &format!("$NV git init -q -b main . && echo a > a.txt && $NV commit . one >/dev/null && $NV remote . {url}-whole main && $NV push ."),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("begins on"), "{said}");
 }
 
 #[test]

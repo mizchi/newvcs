@@ -180,6 +180,9 @@ impl Commit {
       if entry.is_some_and(|entry| !crate::manifest::mode_ok(entry.mode)) {
         return Err(format!("a commit gives `{}` a mode no file has", String::from_utf8_lossy(&path)));
       }
+      if entry.is_some_and(|entry| crate::manifest::modules_link(path.rsplit(|&b| b == b'/').next().unwrap_or(&path), entry.mode)) {
+        return Err(format!("a commit sets what no tree may have: {}", crate::manifest::modules_link_said(&path)));
+      }
       changes.push((path, entry));
     }
     let mut named: Vec<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
@@ -215,7 +218,15 @@ impl Commit {
     Commit::decode(&bytes)
   }
 
+  /// Written only as it can be read again: a commit that `decode` would refuse (a path no tree
+  /// may have, come from a file's name on disk) is an error here, not an object every later
+  /// command stops at.
   pub fn store(&self, store: &mut Store) -> Result<Id> {
+    for (path, entry) in &self.changes {
+      if let Some(why) = crate::manifest::unrecordable(path, entry.map(|e| e.mode)) {
+        return Err(why);
+      }
+    }
     store.put(Kind::Commit, &self.encode(), None)
   }
 }

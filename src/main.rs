@@ -1163,6 +1163,18 @@ fn run(args: &[String]) -> Result<()> {
           tip.unwrap_or_default()
         );
       }
+      // A ref begun on a commit the server was never given is one only a workspace that has that
+      // commit can join: said where it is begun, since the next writer finds out by being refused.
+      if let (Some(parent), false) = (done.begun_on, quiet) {
+        let named = match newvcs::git::git_id_of(&mut store, &parent) {
+          Ok(oid) => hex(&oid)[..7].to_string(),
+          Err(_) => format!("{} (nv's id)", &hex(&parent)[..12]),
+        };
+        println!(
+          "`{}` begins on {named}, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)",
+          ws.remote_ref.as_deref().unwrap_or("?")
+        );
+      }
       if !done.merged_on_server.is_empty() && !quiet {
         println!("merged on the server (merge=union): {}", done.merged_on_server.join(", "));
       }
@@ -1446,9 +1458,13 @@ fn server_ref<'a>(url: &'a str, name: &'a str) -> Result<(&'a str, &'a str)> {
   if named != Some(3) {
     return Err(format!("`{url}` is not a repository on a server: http://host/<owner>/<repo>"));
   }
-  let parts_ok = name.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
-  if !parts_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
-    return Err(format!("`{name}` is not a name for a ref: letters, digits, `-`, `_`, `.` and `/`"));
+  // As the server holds it (`refOk` in `server/src/commit.ts`): a name Git can hold as a branch's.
+  let parts_ok = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+  let whole_ok = name != "HEAD" && !name.starts_with('-') && !name.ends_with('.') && !name.contains("..") && name.len() <= 255;
+  if !parts_ok || !whole_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+    return Err(format!(
+      "`{name}` is not a name for a ref: letters, digits, `-`, `_`, `.` and `/`, as Git takes a branch's name (no part that begins with `.` or ends in `.lock`, no `..`, not `HEAD`)"
+    ));
   }
   Ok((url, name))
 }
@@ -1587,6 +1603,12 @@ fn main() -> ExitCode {
   // SAFETY: called once, before any thread or output exists.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
   let args: Vec<String> = std::env::args().skip(1).collect();
+  // A limit that is not a number is not taken as the default: said, and nothing done.
+  if let Some(why) = newvcs::limits::given_wrongly() {
+    let as_git = args.first().is_some_and(|a| a == "git");
+    eprintln!("{}{why}", if as_git { "fatal: " } else { "nv: " });
+    return ExitCode::from(if as_git { 128 } else { 2 });
+  }
   // Every command has a limit to how long it runs. A watcher is no command but a process that
   // stays; the step that makes a commit beside Git has its own limit, on Git.
   let stays = args.first().is_some_and(|a| a == "watch") && args.len() == 2;

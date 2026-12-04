@@ -2722,12 +2722,151 @@ and 40–52 ms after where no attributes file says `filter`, 40–49 ms before
 and 41–60 ms after where one does (about 5 µs a changed path, for reading
 the rules again for each).
 
+Fixed since, of `nv git` with no Git beside it (what `TODO.md` kept of the
+thirteenth round; cases 63 to 67, and 18):
+
+- **A switch goes by the index, as Git's does.** Where the index already
+  had what the branch gone to has, nv refused ("local changes would be
+  overwritten") or wrote the branch's file over the one on disk. The file
+  is now left as it is and nothing of it stays staged. A tracked file
+  gone from the disk is no longer in the way of writing it, and one that
+  HEAD and the branch both have stays gone.
+- **A name that is two things is refused as Git refuses it**: a revision
+  that is also a file's name, given without `--` to `show` and `reset`;
+  a branch made from a name a tag has too, the current branch's included
+  (`branch <new> <start>` is now spoken). `log <rev> --` and `show <rev>
+  --` take the bare `--`; the second printed nothing.
+- **The empty tree is known by its id** in `rev-parse`, `ls-tree`, `show`
+  and `diff`, not in `cat-file` alone.
+- **What is said**: a merge names files as they are, without quoting; a
+  message given to a merge that only moves the branch is said to be
+  ignored; nothing to commit is found before an empty message is; `switch
+  -c` with nothing to start from names no files; `status` and a commit
+  that finds nothing tell paths from where they are run, and the
+  directory itself is `./`; a path given twice to `rm` is removed once;
+  `add` with nothing given says so on its errors; a tag with an empty
+  message has no blank line for it.
+
 Fixed since, of a push with nothing to push: from a workspace with no
 commit of its own, to a ref the server did not have, `nv push` sent
 nothing, left the ref not existing, and said `0 file contents sent; nothing
 else came from the ref`, as after any push. It says now that no commit was
 made in the workspace and that the ref does not exist until the first
 commit pushed makes it. Nothing else of the push changed.
+
+Fixed since, of names (what `TODO.md` kept of the twelfth and thirteenth
+rounds; cases 68 and 69):
+
+- **A ref has a name Git can hold.** A ref is exported to Git under its
+  name, and the server took names no Git branch has: `.a`, `a..b`,
+  `main.lock`, `-x`, `HEAD`, a name ending in a dot. It took `a/` and
+  `a//b` for `a` and `a/b`, so that one ref had several addresses. And it
+  took `a` beside `a/b`, and `main` beside `Main`, which no Git on any
+  file system holds together. All of these are refused now, by the server
+  where a ref is named and by `nv remote` before anything is sent; a new
+  ref is compared with the refs the repository has, folded as file names
+  are. A deployed server that already holds a ref under such a name no
+  longer answers for it: look at its refs before deploying this.
+- **A rules file that is a link is not read.** nv followed a `.gitignore`
+  or `.gitattributes` that was a symbolic link, and took its rules from
+  wherever it led, outside the workspace too; Git reads neither (since
+  2.32). So nv left out files Git adds, converted line endings Git leaves,
+  and merged by union where Git stops. The files are now opened without
+  following a link, in a working tree and in a tree alike, and a link
+  there is tracked as the link it is. Rules outside the tree
+  (`.nv/exclude`, `.git/info/exclude`, the user's own) are read as before.
+- **A link at `.gitmodules` is in no tree**, under any name a file system
+  takes for it (`.GITMODULES`, `GITMOD~1`, with what HFS+ ignores or NTFS
+  drops). Git reads that file from wherever a link leads, so it adds no
+  such link and checks none out. The server refuses a commit or a tree
+  with one, a client refuses one from a server, and `nv git add` refuses
+  it with Git's words and Git's exit code.
+- **A file whose name no tree may have is refused before it is recorded.**
+  A file named `git~1`, `.GIT` below the top, anything under a directory
+  `.Nv`, or a path over 1,024 bytes was taken by `nv snapshot` into a
+  commit that nothing could decode again: every later command stopped at
+  it, and removing the file did not help. The snapshot (and so `commit`,
+  the watcher and the hook) now refuses, names the file, and says the
+  ways out: rename it, remove it, or leave it out with a line in
+  `.gitignore` or `.nv/exclude`. To `nv git status` it is a file that is
+  not tracked, and `nv git add` refuses it, as Git does. Nothing nv
+  writes as a commit is written unless it can be read (`Commit::store`).
+  A workspace that an older nv left stuck this way is not repaired.
+
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
+
+- **A branch deleted and made again follows nothing.** nv kept what a
+  branch followed under its name, so `branch -D main; switch -c main`
+  made a branch that pushed to origin's `main`, where Git's new branch
+  has no upstream and its push is refused.
+- **A pull that clashes names the fetched commit by its id** in the
+  markers it leaves, as Git's does (`>>>>>>> origin/main` before).
+- **Line endings asked for by way of a macro are given.** `[attr]win
+  text eol=crlf` and `*.bat win` stored and wrote such a file as it was,
+  where Git stores LF and writes CRLF: macros were read for `merge`
+  alone. The rules of line endings are now filled as Git fills
+  attributes: each once, by the line of highest priority that names it,
+  a macro saying what it stands for in its turn. With that, a macro
+  taken off by a nearer line (`keep.bat -win`) says nothing, and a value
+  that means nothing (`eol=bogus`) is still the last word on `eol`,
+  where nv went on to the line below. `text=input` is read. Measured
+  with the binary from before on a 4-core Linux VM, tmpfs, 20,000 files
+  under `* text=auto` with a rules file in each of 200 directories
+  (medians, two rounds): writing all 20,000 back 495 and 499 ms before,
+  521 and 496 after; a snapshot of 1,000 changed files 41.8 and 43.4
+  against 40.7 and 44.6; `snapshot --recorded` of one file 1.52 and 1.56
+  against 1.50 and 1.56.
+- A limit that is not a number is refused (see "How long nv waits").
+- A merge whose driver is killed fails as Git's does, with exit 2 and
+  nothing of it left (128 before; case 73).
+- A commit that finds nothing to commit, on a branch gone apart from the
+  one it follows, says so without the advice to pull, which Git keeps for
+  `status` (case 74).
+- Small things the twelfth round found said differently (case 75):
+  before the first commit, `reset HEAD -- <path>` takes the path out of
+  the index, where it was refused as an unknown revision; `commit -a`
+  that finds nothing says so of the index as the commit would have had
+  it; `ls-tree <rev> .` at the top lists the top; a commit that changed
+  nothing, shown with `--pretty=format:`, ends without a newline.
+- **What a killed command was writing is removed.** A file is made under
+  `.nv/writing`, in a directory named for the process and thread, and
+  renamed into place; a kill left it there and nothing took it away. The
+  first write of the next command removes the directories of processes
+  that are gone. A checkout into a new directory, killed before the
+  directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
+  file it was making.
+
+Fixed since, of the server (what `TODO.md` kept of the same rounds):
+
+- **A ref whose whole history is on the server answers for what was
+  never there.** For a merge by union the server takes a path's entry at
+  the push's base from the ref's history, and from the pusher where the
+  history is silent: before the ref began, nobody else can say. A ref
+  begun by a commit with no parent has nothing before it, and the server
+  still believed the pusher: rules that were never on the ref made a
+  list union, and a file that was not at the base was merged from what
+  the push said it had been. Silence there is now absence, except below
+  a directory set whole, whose files the history does not list.
+- **A push that starts a ref on history the server lacks says so.** A
+  workspace that stands on commits imported from Git sends what it made
+  since, and the ref begins on a commit the server was never given: by
+  design, since a workspace with that history finds itself on the ref,
+  and one without it is refused the clone. The push that starts such a
+  ref now names the commit and says who can join.
+- The two merges by union the thirteenth round saw the server refuse (a
+  macro on a line ending in CRLF, `[attr]` again in a subdirectory) were
+  tried again, with two writers against a server, and are made. Which
+  change since made them so was not traced; each now has a test of how
+  the rules are read, on both sides.
+
+The checks are made of paths that changed, and a rules file costs one more
+question of the file it was opened as. On a 4-core Linux VM, tmpfs, a tree
+of 20,000 files in 2,000 directories with a `.gitignore` in each (medians
+of 40, two rounds, before and after): `nv status` 41.2 and 42.7 ms against
+41.7 and 43.1; `nv git status` 45.4 and 45.7 against 45.6 and 45.8;
+`snapshot --recorded` of one file 1.45 and 1.50 against 1.42 and 1.54; a
+snapshot that finds 1,000 changed files (medians of 10) 104 and 109 ms
+against 105 and 110.
 
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
@@ -2916,6 +3055,11 @@ was meant, as one killed at any moment does.
 | A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
+
+A limit is a whole number. A variable set to anything else (`NV_TIMEOUT=5m`)
+was taken as not given, and the default stood where another limit was
+meant; the command now names the variable and does nothing (exit 2, or
+128 as `nv git`). Empty is not given.
 
 A watcher (`nv watch <dir>`) is no command but a process that stays, and
 has no limit. A hook's write is noted before the hook waits for the

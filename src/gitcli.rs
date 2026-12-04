@@ -60,6 +60,24 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   Err(Fail { code: UNSUPPORTED, message: format!("nv: `git {what}{close} is not supported") })
 }
 
+/// The empty tree: an object Git always has, though nothing stores it. The tree of a commit of
+/// no files, and known by its id wherever a tree is named (thirteenth round).
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn is_empty_tree(spec: &str) -> bool {
+  spec.strip_suffix("^{tree}").unwrap_or(spec).eq_ignore_ascii_case(EMPTY_TREE)
+}
+
+/// Git's refusal of a name, given without `--`, that is a revision and a file both.
+fn both_revision_and_file<T>(name: &str) -> Res<T> {
+  fatal(
+    128,
+    format!(
+      "fatal: ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+    ),
+  )
+}
+
 fn fatal<T>(code: i32, message: impl Into<String>) -> Res<T> {
   Err(Fail { code, message: message.into() })
 }
@@ -275,6 +293,16 @@ impl Repo {
   fn set_follows(&self, branch: &str) -> Res<()> {
     if let Some((name, Some(text))) = self.follows_noted(branch) {
       crate::write_whole(&self.meta(&name), text)?;
+    }
+    Ok(())
+  }
+
+  /// The branch follows nothing any more: it is being deleted.
+  fn unfollow(&self, branch: &str) -> Res<()> {
+    if self.follows(branch) {
+      let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+      let kept: String = text.lines().filter(|line| *line != branch).map(|line| format!("{line}\n")).collect();
+      crate::write_whole(&self.meta("git-upstream"), kept)?;
     }
     Ok(())
   }
@@ -904,7 +932,7 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
     ],
   ),
   ("status", &["--porcelain", "--short", "-s", "-b", "--branch", "-sb", "-bs"]),
-  ("log", &["--oneline", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "-n=", "-n#", "-#"]),
+  ("log", &["--oneline", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "-n=", "-n#", "-#", "--"]),
   ("show", &["--name-status", "--name-only", "--stat", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "--"]),
   ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--diff-filter=*", "--"]),
   ("rev-parse", &["--short", "--abbrev-ref", "--show-toplevel"]),
@@ -1594,7 +1622,8 @@ impl Repo {
     let shared = here.iter().zip(&there).take_while(|(a, b)| a == b).count().min(there.len().saturating_sub(1));
     let mut parts: Vec<&[u8]> = vec![b".."; here.len() - shared];
     parts.extend(&there[shared..]);
-    parts.join(&b'/')
+    // The directory the command is run in, shown from inside it, is `./` to Git.
+    Some(parts.join(&b'/')).filter(|shown| !shown.is_empty()).unwrap_or_else(|| b"./".to_vec())
   }
 }
 
@@ -1801,7 +1830,9 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let from = origin.trim();
   let from = from.strip_suffix(".git").unwrap_or(from);
   let message = format!("Merge branch '{branch}' of {from}{into}");
-  let target = format!("origin/{branch}");
+  // The commit that was fetched is merged by its id, as Git's pull hands it to its merge: the
+  // id is what the markers of a file with both versions name.
+  let target = repo.git_oid(&theirs)?;
   let mut forwarded: Vec<&str> = args.iter().copied().filter(|a| *a == "-q" || *a == "--quiet" || *a == "--ff-only").collect();
   forwarded.extend(["-m", &message, &target]);
   merge(repo, &forwarded)
@@ -1884,6 +1915,19 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // A name no tree may have, to Git as to nv (one NTFS or HFS+ takes for `.git`, a link at
+  // `.gitmodules`): Git adds none of what it was asked to, and says which path.
+  let unnameable = states
+    .iter()
+    .filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index))
+    .find(|(path, state)| state.disk.as_ref().is_some_and(|(mode, _)| crate::manifest::unrecordable(path, Some(*mode)).is_some()));
+  if let Some((path, _)) = unnameable {
+    let path = String::from_utf8_lossy(path);
+    return Err(Fail {
+      code: 128,
+      message: format!("error: invalid path '{path}'\nerror: unable to add '{path}' to index\nfatal: adding files failed"),
+    });
+  }
   // What Git would put through a filter on its way into the index is not put there as it is on
   // disk (mizchi/newvcs#37): refused before anything is staged.
   let from_disk = states
@@ -2011,7 +2055,8 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     paths.push(Vec::new());
   }
   if paths.is_empty() && patterns.is_empty() {
-    println!("Nothing specified, nothing added.");
+    // Said on the errors, as Git says it.
+    eprintln!("Nothing specified, nothing added.");
     return Ok(0);
   }
   // A path has to be something: on disk, or in the index and now gone.
@@ -2121,6 +2166,9 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     doomed.extend(files.into_iter().cloned());
   }
+  // A path named twice is one file to remove, and is said once.
+  let mut once = std::collections::HashSet::new();
+  doomed.retain(|path| once.insert(path.clone()));
   // With `--cached` the file stays where it is, and only the index forgets it.
   let cached = has(args, "--cached");
   if cached && !has(args, "-f") && !has(args, "--force") {
@@ -2393,13 +2441,27 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A first argument that names a commit is the commit; the rest, or all after `--`, are paths.
   let mut given = positional("reset", args);
   let explicit = args.iter().position(|a| *a == "--");
-  let before_dashes = explicit.map_or(given.len(), |at| positional("reset", &args[..at]).len());
+  let mut before_dashes = explicit.map_or(given.len(), |at| positional("reset", &args[..at]).len());
+  // Before the first commit `HEAD` names nothing, and Git's reset takes it for a commit with no
+  // files: paths are taken out of the index (twelfth round: refused as an unknown revision).
+  if repo.ws.head.is_none() && before_dashes > 0 && given.first() == Some(&"HEAD") {
+    given.remove(0);
+    before_dashes -= 1;
+  }
   if let Some(Err(refusal)) = given.first().filter(|_| before_dashes > 0).map(|spec| repo.resolve(spec))
     && refusal.code == UNSUPPORTED
   {
     return Err(refusal);
   }
   let target = match given.first().filter(|_| before_dashes > 0) {
+    // With no `--` it must not be a file's name too.
+    Some(spec)
+      if explicit.is_none()
+        && repo.resolve(spec).is_ok()
+        && repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(spec))).exists() =>
+    {
+      return both_revision_and_file(spec);
+    }
     Some(spec) if repo.resolve(spec).is_ok() => Some(repo.resolve(given.remove(0))?),
     Some(spec)
       if explicit.is_some() || mode != "--mixed" || !repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(spec))).exists() =>
@@ -2671,7 +2733,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
         }
       }
       let (lines, untracked) = status_lines(&mut repo)?;
-      out(long_status(&mut repo, &lines, &untracked)?.as_bytes());
+      out(as_commit_says(long_status(&mut repo, &lines, &untracked)?).as_bytes());
       return Ok(1);
     }
     let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
@@ -2719,9 +2781,6 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     _ => return unsupported("commit` without -m (there is no editor)"),
   };
-  if message.is_empty() {
-    return fatal(1, "Aborting commit due to empty commit message.");
-  }
   // With -a, every file the index has goes in as it is on disk first. Git does that in an index
   // of its own and keeps it only for a commit: should none come of it, the staging is as it was.
   let staged_before = repo.staged();
@@ -2754,12 +2813,28 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
-    repo.set_staged(&staged_before)?;
-    // There is nothing to commit, and why is what status says.
-    let (lines, untracked) = status_lines(&mut repo)?;
+    // There is nothing to commit, and why is what status says: of the index as the commit
+    // would have had it (with `-a`, a file added and then removed is in it no more), which is
+    // then put back as it was (twelfth round: said of the index as it was before).
+    let (mut lines, mut untracked) = status_lines(&mut repo)?;
+    // Told from where the command is run, as `status` tells them.
+    for line in &mut lines {
+      line.path = repo.shown(&line.path);
+      line.from = line.from.take().map(|from| repo.shown(&from));
+    }
+    for path in &mut untracked {
+      *path = repo.shown(path);
+    }
     // What `status` calls "No commits yet", a commit that finds nothing calls the commit it is not.
-    out(long_status(&mut repo, &lines, &untracked)?.replacen("\nNo commits yet\n", "\nInitial commit\n", 1).as_bytes());
+    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("\nNo commits yet\n", "\nInitial commit\n", 1);
+    repo.set_staged(&staged_before)?;
+    out(said.as_bytes());
     return Ok(1);
+  }
+  // Asked after there is known to be something to commit, as Git asks (thirteenth round).
+  if message.is_empty() {
+    repo.set_staged(&staged_before)?;
+    return fatal(1, "Aborting commit due to empty commit message.");
   }
   // An amended commit keeps who wrote it and when; who commits it is whoever is here now.
   let author = match &previous {
@@ -2962,6 +3037,13 @@ fn branch_line(repo: &mut Repo) -> Res<String> {
   })
 }
 
+/// What `status` says, as a commit that finds nothing to commit says it: of a branch that has
+/// gone apart from the one it follows, without the advice to pull, which Git gives in `status`
+/// alone (case 74).
+fn as_commit_says(status: String) -> String {
+  status.replacen("  (use \"git pull\" if you want to integrate the remote branch with yours)\n", "", 1)
+}
+
 /// `git status` in full, in Git's words.
 fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<String> {
   let mut text = match repo.branch() {
@@ -3073,9 +3155,15 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       let id = repo.resolve_any(spec)?;
       println!("{}", &repo.git_oid(&id)?[..abbrev()]);
     }
+    [spec] if is_empty_tree(spec) => println!("{EMPTY_TREE}"),
     [spec] if !spec.starts_with('-') => match spec.strip_suffix("^{tree}") {
       Some(commit) => {
-        let id = repo.resolve(commit)?;
+        // A name that is nothing is said again on the output, as for any other.
+        let id = repo.resolve(commit).inspect_err(|refusal| {
+          if refusal.code == 128 {
+            println!("{spec}");
+          }
+        })?;
         let root = root_of(&mut repo.store, &id)?;
         println!("{}", repo.tree_oid(root)?);
       }
@@ -3203,7 +3291,9 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       limit = count(arg.trim_start_matches("-n").trim_start_matches('-'))?;
     }
   }
-  let from = match positional("log", args)[..] {
+  // `--` with nothing after it says only that what came before is a revision.
+  let dashes = args.iter().position(|a| *a == "--").filter(|at| at + 1 == args.len());
+  let from = match positional("log", &args[..dashes.unwrap_or(args.len())])[..] {
     [] => None,
     [from] => Some(from),
     _ => return unsupported("log` of more than one revision, or of paths"),
@@ -3213,6 +3303,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(128, format!("fatal: your current branch '{branch}' does not have any commits yet"));
   }
   if let Some(named) = from
+    && dashes.is_none()
     && repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(named))).exists()
   {
     if repo.resolve_any(named).is_err() {
@@ -3728,7 +3819,8 @@ fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<
     }
     paths.push(repo.rooted(path));
   }
-  Ok((positional(command, &args[..at]), Some(paths)))
+  // `--` with nothing after it keeps to no paths: it says only that what came before is a revision.
+  Ok((positional(command, &args[..at]), Some(paths).filter(|paths| !paths.is_empty())))
 }
 
 /// Names given with no `--`, as Git takes them: those that are revisions first, then those that
@@ -3748,12 +3840,13 @@ fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'
     let file = repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(name))).exists();
     // A revision nv does not speak is refused, not taken for a path that is not there.
     if !file
+      && !is_empty_tree(name)
       && let Err(refusal) = repo.resolve(name)
       && refusal.code == UNSUPPORTED
     {
       return Err(refusal);
     }
-    if paths.is_empty() && repo.resolve(name).is_ok() {
+    if paths.is_empty() && (repo.resolve(name).is_ok() || is_empty_tree(name)) {
       if file {
         return ambiguous(name, "both revision and filename");
       }
@@ -3770,6 +3863,9 @@ fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'
 fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let cached = has(args, "--cached") || has(args, "--staged");
   let root = |repo: &mut Repo, spec: &str| -> Res<Option<Id>> {
+    if is_empty_tree(spec) {
+      return Ok(None);
+    }
     let id = repo.resolve(spec)?;
     Ok(root_of(&mut repo.store, &id)?)
   };
@@ -3839,8 +3935,20 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
     [spec] => spec,
     _ => return unsupported("show` of more than one thing"),
   };
+  // Named with no `--`, a revision must not be a file's name too (thirteenth round).
+  if !has(args, "--")
+    && !revisions.is_empty()
+    && repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(spec))).exists()
+    && repo.resolve_any(spec).is_ok()
+  {
+    return both_revision_and_file(spec);
+  }
   if within.is_some() && (spec.contains(':') || spec.ends_with("^{tree}")) {
     return unsupported("show` of a file or directory, kept to paths");
+  }
+  if is_empty_tree(spec) {
+    println!("tree {spec}\n");
+    return Ok(0);
   }
   // `<rev>:<path>` is the file as that commit has it.
   if spec.contains(':') {
@@ -3901,7 +4009,11 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
       Some(_) => String::new(),
       None => format!("Date:   {}\n", date(tagger.2, tagger.3)),
     };
-    println!("tag {}\nTagger: {} <{}>\n{when}\n{}", field("tag "), tagger.0, tagger.1, message.trim_end());
+    println!("tag {}\nTagger: {} <{}>\n{when}", field("tag "), tagger.0, tagger.1);
+    // A tag that says nothing has no line of its own (fourth pass: a blank one was printed).
+    if !message.trim_end().is_empty() {
+      println!("{}", message.trim_end());
+    }
     if format_of(args).is_none() {
       println!();
     }
@@ -3911,7 +4023,10 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   format_spoken(args)?;
   let format = format_of(args);
   out(described(&mut repo, &id, format)?.as_bytes());
-  if format.is_some_and(|format| !format.is_empty()) {
+  // A format that separates (`format:`) ends its line only where something follows: a commit
+  // that changed nothing is shown without a newline at its end (twelfth round).
+  let ends_later = format.is_some_and(|format| !format.is_empty()) && format_separates(args) && commit.parents.len() <= 1;
+  if format.is_some_and(|format| !format.is_empty()) && !ends_later {
     println!();
   }
   // A merge that needed no decisions has nothing of its own to show: an empty line stands for it.
@@ -3940,6 +4055,9 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
   };
   if !changes.is_empty() {
+    if ends_later {
+      println!();
+    }
     if spaced {
       println!();
     }
@@ -3984,18 +4102,20 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     _ => return unsupported("ls-tree` without exactly one revision and at most one path"),
   };
   // What is listed is a commit's tree, or the directory `<rev>:<path>` names.
-  let by_path = spec.contains(':') || spec.ends_with("^{tree}");
+  let by_path = (spec.contains(':') || spec.ends_with("^{tree}")) && !is_empty_tree(spec);
   if !repo.prefix.is_empty() && (by_path || plain.get(1).is_some_and(|path| path.split('/').any(|part| part == ".."))) {
     return unsupported("ls-tree` of a path above where it is run, or of `<rev>:<path>` from below the top");
   }
   // `.` is the directory the command was run in, listed: the same as no path at all.
-  let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "." && !repo.prefix.is_empty()));
+  let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "."));
   let top = if by_path {
     let id = repo.resolve_any(spec)?;
     if repo.store.kind_of(&id)? != Some(Kind::Tree) {
       return fatal(128, "fatal: not a tree object");
     }
     Some(id)
+  } else if is_empty_tree(spec) {
+    None
   } else {
     let commit = repo.resolve(spec)?;
     root_of(&mut repo.store, &commit)?
@@ -4054,9 +4174,6 @@ fn cat_file(mut repo: Repo, args: &[&str]) -> Res<i32> {
     "-e" if spec.len() == 40 && spec.bytes().all(|b| b.is_ascii_hexdigit()) => Fail { code: 1, message: String::new() },
     _ => Fail { code: 128, message: format!("fatal: Not a valid object name {spec}") },
   };
-  // The empty tree is an object Git always has, though nothing stores it: the tree of a commit of
-  // no files, and known by its id (thirteenth round).
-  const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
   let empty = match spec.strip_suffix("^{tree}") {
     Some(commit) => {
       let commit = repo.resolve(commit)?;
@@ -4183,9 +4300,28 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         println!("{} {name}", if Some(&name) == current.as_ref() { '*' } else { ' ' });
       }
     }
-    (None, [name]) => {
+    (None, [name]) | (None, [name, _]) => {
       repo.new_ref("heads", name)?;
-      let head = repo.resolve("HEAD")?;
+      // Where it starts: the commit named, or the branch HEAD is on, by its name. A name that
+      // is a tag's and a branch's both is refused, the current branch's too (fourth pass).
+      let current = repo.branch();
+      let from = names.get(1).copied().or(current.as_deref()).filter(|from| *from != "HEAD");
+      if let Some(from) = from
+        && repo.all_named(from).len() > 1
+      {
+        eprintln!("warning: refname '{from}' is ambiguous.");
+        return fatal(128, format!("fatal: ambiguous object name: '{from}'"));
+      }
+      // Made from one of origin's branches Git has it follow that branch: not done here.
+      if let Some(start) = names.get(1)
+        && matches!(repo.all_named(start).first(), Some((Named::Remote, _)))
+      {
+        return unsupported(format_args!("branch {name} {start}` (a branch that follows another of origin's)"));
+      }
+      let head = match names.get(1) {
+        Some(start) => repo.resolve(start)?,
+        None => repo.resolve("HEAD")?,
+      };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
         return fatal(128, format!("fatal: a branch named '{name}' already exists"));
       }
@@ -4227,6 +4363,9 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
+      // What it followed goes with it, and first: a branch made again under the name is a new
+      // one and follows nothing (thirteenth round: it pushed to origin's, as the old one had).
+      repo.unfollow(name)?;
       repo.store.delete_ref(&format!("heads/{name}"));
       println!("Deleted branch {name} (was {}).", &repo.git_oid(&tip)?[..abbrev()]);
     }
@@ -4379,10 +4518,42 @@ fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::
       ),
     );
   }
-  match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], command) {
-    Ok(planned) => Ok(planned),
+  // Where the index has what the commit gone to has, and HEAD has not, Git goes by its index:
+  // the file is left as it is, and once there nothing of it is staged (thirteenth round).
+  let kept = staged_as(repo, target)?;
+  match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], &kept, command) {
+    Ok(mut planned) => {
+      if !kept.is_empty() {
+        let mut staged = repo.staged();
+        staged.retain(|path, _| !kept.contains(path));
+        planned.meta.push(Repo::staged_noted(&staged));
+      }
+      Ok(planned)
+    }
     Err(refusal) => fatal(1, format!("error: {refusal}\nAborting")),
   }
+}
+
+/// The paths staged as `target` has them, a file there, where HEAD has something else or nothing.
+fn staged_as(repo: &mut Repo, target: Id) -> Res<Vec<Vec<u8>>> {
+  let staged = repo.staged();
+  if staged.is_empty() {
+    return Ok(Vec::new());
+  }
+  let from = match repo.ws.head {
+    Some(head) => root_of(&mut repo.store, &head)?,
+    None => None,
+  };
+  let to = root_of(&mut repo.store, &target)?;
+  let mut kept = Vec::new();
+  for (path, entry) in staged {
+    let lookup = |store: &mut Store, root: Option<Id>| root.map_or(Ok(None), |root| crate::manifest::lookup(store, root, &path));
+    let (ours, theirs) = (lookup(&mut repo.store, from)?, lookup(&mut repo.store, to)?);
+    if entry.is_some() && entry == theirs && ours != theirs {
+      kept.push(path);
+    }
+  }
+  Ok(kept)
 }
 
 fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> Res<i32> {
@@ -4499,7 +4670,11 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if tracks && !quiet(args) {
       println!("branch '{name}' set up to track 'origin/{name}'.");
     }
-    carried(&mut repo)?;
+    // A branch made where HEAD is, with nothing named to start from, moves no file, and Git
+    // does not go over the files to name those that differ.
+    if !plain.is_empty() {
+      carried(&mut repo)?;
+    }
     say(format!("Switched to a new branch '{name}'"));
     return Ok(0);
   }
@@ -4637,7 +4812,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if ahead.contains(&ours) && !has(args, "--no-ff") {
     // Nothing of ours that they lack: the branch just moves to where they are. What was staged
     // as they have it is, once there, no longer a difference from HEAD.
-    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, "merge") {
+    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, &[], "merge") {
       Ok(planned) => planned,
       Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
     };
@@ -4649,7 +4824,9 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     planned.refs.extend(repo.advance_noted(Some(ours), theirs)?);
     carry(&mut repo, planned)?;
     if !quiet(args) {
-      println!("Updating {}..{}\nFast-forward", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
+      // A message given for a commit that is not made is said to have been ignored.
+      let ignored = if given_message(args).is_some() { " (no commit created; -m option ignored)" } else { "" };
+      println!("Updating {}..{}\nFast-forward{ignored}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       brought(&mut repo, ours, theirs)?;
     }
     return Ok(0);
@@ -4720,7 +4897,18 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           continue;
         } else {
           merged_within.push(path.clone());
-          let (bytes, settled) = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name])?;
+          // A driver that was killed said nothing of the file, and Git's merge fails as a whole:
+          // exit 2, with nothing of the merge left (thirteenth round: 128 here).
+          let merged = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name]);
+          let (bytes, settled) = match merged {
+            Err(why) if crate::drivers::was_killed(&why) => {
+              return Err(Fail {
+                code: 2,
+                message: format!("error: {why}\nerror: failed to execute internal merge\nMerge with strategy ort failed."),
+              });
+            }
+            other => other?,
+          };
           if !settled {
             marked.push((path.clone(), bytes));
             continue;
@@ -4748,13 +4936,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let say_merged = || {
     for path in &merged_within {
       if kept_whole.contains(path) {
-        out(
-          &[b"warning: Cannot merge binary files: ".as_slice(), &quoted(path, false), format!(" (HEAD vs. {name})\n").as_bytes()].concat(),
-        );
+        out(&[b"warning: Cannot merge binary files: ".as_slice(), path.as_slice(), format!(" (HEAD vs. {name})\n").as_bytes()].concat());
       }
-      out(&[b"Auto-merging ".as_slice(), &quoted(path, false), b"\n"].concat());
+      // The names as they are: Git quotes none of them here (thirteenth round).
+      out(&[b"Auto-merging ".as_slice(), path.as_slice(), b"\n"].concat());
       if marked.iter().any(|(p, _)| p == path) {
-        out(&[b"CONFLICT (content): Merge conflict in ".as_slice(), &quoted(path, false), b"\n"].concat());
+        out(&[b"CONFLICT (content): Merge conflict in ".as_slice(), path.as_slice(), b"\n"].concat());
       }
     }
   };

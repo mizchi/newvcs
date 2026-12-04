@@ -723,7 +723,27 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
     }
     let meta = root.join(META);
     let dir = if meta.is_dir() {
-      let dir = meta.join("writing").join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      let writing = meta.join("writing");
+      // What a command that was killed left there, half written: removed by the first write of
+      // the next command, once (thirteenth round: left for good). A directory is named for the
+      // process that made it; one whose process still lives is its own to remove.
+      static SWEPT: std::sync::Once = std::sync::Once::new();
+      SWEPT.call_once(|| {
+        for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
+          let name = entry.file_name().to_string_lossy().into_owned();
+          let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<i32>().ok());
+          // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+          let gone = owner.is_some_and(|owner| {
+            owner as u32 != pid
+              && unsafe { libc::kill(owner, 0) } == -1
+              && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+          });
+          if gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+          }
+        }
+      });
+      let dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
       let _ = std::fs::create_dir_all(&dir);
       Some(dir)
     } else {
@@ -815,6 +835,7 @@ fn tree_eols(store: &mut Store, root: Id, found: &[(Vec<u8>, Entry)], prefixes: 
       let path = if dir.is_empty() { b".gitattributes".to_vec() } else { [dir, b"/.gitattributes"].concat() };
       if !files.iter().any(|(p, _)| *p == path)
         && let Some(entry) = crate::manifest::lookup(store, root, &path)?
+        && entry.mode & 0o170000 == 0o100000
       {
         files.push((path, entry));
       }
@@ -1136,8 +1157,10 @@ fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) 
 
 /// The bytes of a regular file at `path` itself: `None` for a link (not followed), a pipe or a
 /// device (not waited on), or anything that cannot be read. What is opened is what is checked,
-/// so a file replaced by a pipe in between is not read either.
-fn read_regular(path: &Path) -> Option<Vec<u8>> {
+/// so a file replaced by a pipe in between is not read either. This is how a rules file
+/// (`.gitignore`, `.gitattributes`) is read: one that is a link is no rules file, to Git as to
+/// nv, and what it leads to may be outside the workspace.
+pub(crate) fn read_regular(path: &Path) -> Option<Vec<u8>> {
   use std::io::Read;
   use std::os::unix::fs::OpenOptionsExt;
   let mut file = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
@@ -2455,6 +2478,16 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     let _ = std::fs::remove_file(journal);
     note_rules(ws, rules);
     return Ok((None, looked));
+  }
+  // A file whose name no tree may have is refused before anything is recorded: recorded, it
+  // would be a commit nothing reads again, and every command after it would stop there.
+  let unnameable: Vec<String> =
+    found.iter().filter_map(|(path, new, _)| crate::manifest::unrecordable(path, new.as_ref().map(|(mode, _)| *mode))).take(4).collect();
+  if !unnameable.is_empty() {
+    return Err(format!(
+      "{}\nNothing was recorded. Rename or remove it, or leave it out with a line in `.gitignore` (or in `.nv/exclude`, which is this workspace's alone).",
+      unnameable.join("\n")
+    ));
   }
   let mut index = ws.load_index();
   let mut changes: Vec<Change> = Vec::with_capacity(found.len());
@@ -4471,7 +4504,7 @@ pub fn switch(store: &mut Store, ws: &mut Workspace, target: Id) -> Result<()> {
 /// `switch`, where the files at `staged` are what the commit gone to has (staged as it has them,
 /// for a fast-forward): those are not in the way, if on disk they are that too.
 pub fn switch_over(store: &mut Store, ws: &mut Workspace, target: Id, staged: &[Vec<u8>]) -> Result<()> {
-  let planned = switch_plan(store, ws, target, staged, "switch")?;
+  let planned = switch_plan(store, ws, target, staged, &[], "switch")?;
   carry_out(store, ws, &planned)
 }
 
@@ -4484,6 +4517,9 @@ pub enum Becomes {
   Gone,
   /// Left on disk as it is, and out of the index: a file the index had let go of.
   Untracked,
+  /// Left on disk as it is, whatever it is, and this file of a commit to the index: one that was
+  /// staged as the commit gone to has it. Git goes by its index there and writes nothing.
+  Kept(Entry),
   /// These bytes (a blob in the store), as they are, the index left as it was: a file a merge
   /// left with both versions in it.
   Bytes(Id),
@@ -4551,6 +4587,7 @@ impl Move {
         Becomes::File(entry) => entry_text(Some((entry.mode, entry.id))),
         Becomes::Gone => "-".to_string(),
         Becomes::Untracked => "u".to_string(),
+        Becomes::Kept(entry) => format!("k:{}", entry_text(Some((entry.mode, entry.id)))),
         Becomes::Bytes(id) => format!("b:{}", hex(id)),
       };
       text.push_str(&format!("file {} {} {after}\n", hex(path), entry_text(*was)));
@@ -4588,6 +4625,10 @@ impl Move {
             "-" => Becomes::Gone,
             "u" => Becomes::Untracked,
             _ if after.starts_with("b:") => Becomes::Bytes(id_of(&after[2..])?),
+            _ if after.starts_with("k:") => {
+              let (mode, id) = entry_of(&after[2..])??;
+              Becomes::Kept(Entry { mode, id })
+            }
             _ => {
               let (mode, id) = entry_of(after)??;
               Becomes::File(Entry { mode, id })
@@ -4672,6 +4713,13 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         }
         continue;
       }
+      // Whether the file is this entry, the next look says.
+      Becomes::Kept(entry) => {
+        if !planned.keep_index {
+          index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 });
+        }
+        continue;
+      }
       // Written over the file there, which keeps its mode.
       Becomes::Bytes(id) => Some((was.map_or(0o100644, |(mode, _)| mode), *id)),
     };
@@ -4716,7 +4764,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         }
         std::fs::write(&file, blob(store, id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
       }
-      Becomes::Bytes(_) | Becomes::Untracked => {}
+      Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
     if write {
       crate::limits::die_at("git-move-file");
@@ -4798,7 +4846,11 @@ pub fn reset_plan(store: &mut Store, ws: &Workspace, target: Option<Id>, going: 
 }
 
 /// What `switch_over` would do, refused, with nothing touched, where it cannot be done.
-pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<u8>], command: &str) -> Result<Move> {
+///
+/// The files at `kept` are those an index has as the commit gone to has them: Git goes by its
+/// index, so they are left on disk as they are, whatever they are, and are not in the way. And
+/// a tracked file that is gone from the disk is not a change in the way of writing it.
+pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<u8>], kept: &[Vec<u8>], command: &str) -> Result<Move> {
   let (found, _) = status(ws, Look::Everywhere)?;
   let from = match ws.head {
     Some(head) => root_of(store, &head)?,
@@ -4814,7 +4866,8 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   };
   let in_the_way: Vec<String> = found
     .iter()
-    .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && (new.is_some() || entry.is_some()) && !already(path, new, entry)))
+    .filter(|(path, new, _)| !kept.contains(path) && new.is_some())
+    .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && !already(path, new, entry)))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())
     .collect();
   if !in_the_way.is_empty() {
@@ -4826,7 +4879,10 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   }
   let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes)?;
   untracked.retain(|path| {
-    !found.iter().any(|(p, new, _)| p.as_slice() == path.as_bytes() && changes.iter().any(|(c, entry)| c == p && already(p, new, entry)))
+    !kept.iter().any(|k| k.as_slice() == path.as_bytes())
+      && !found
+        .iter()
+        .any(|(p, new, _)| p.as_slice() == path.as_bytes() && changes.iter().any(|(c, entry)| c == p && already(p, new, entry)))
   });
   if !untracked.is_empty() {
     return Err(format!(
@@ -4839,7 +4895,12 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
     .into_iter()
     .map(|(path, entry)| {
       let was = index.get(&path).map(|known| (known.entry.mode, known.entry.id));
-      (path, was, entry.map_or(Becomes::Gone, Becomes::File))
+      let becomes = match entry {
+        Some(entry) if kept.contains(&path) => Becomes::Kept(entry),
+        Some(entry) => Becomes::File(entry),
+        None => Becomes::Gone,
+      };
+      (path, was, becomes)
     })
     .collect();
   Ok(Move { command: command.to_string(), head: Some(target), files, ..Move::default() })

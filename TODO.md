@@ -10,32 +10,24 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] A failed `merge` (exit 2 both sides) where a file was staged as new and then deleted: Git
   writes it back from the index, nv leaves it deleted.
-- [ ] `pull --no-rebase` conflict markers end `>>>>>>> origin/main` where Git writes the fetched
-  commit's id.
-- [ ] A `pull` refused for a conflict that is not between lines has already fetched (Git fetches
-  too, but the refusal should change nothing).
-- [ ] `show dev` where `dev` is a tracked file and a branch: Git refuses it as ambiguous.
-- [ ] A branch deleted and made again (`branch -D main; switch -c main`) still follows origin.
-- [ ] Output: `switch -c`/`checkout -b` print `M`/`D` lines Git does not; `status` inside an
-  untracked directory prints an empty name for `./`; `commit` with nothing to commit from a
-  subdirectory names paths from the top and adds `git pull`'s hint on a diverged branch; `rm a a`
-  says `rm 'a'` twice; `add` with no paths writes to stdout.
-- [ ] Exit codes where several things are wrong at once: an empty message with nothing to
-  commit, `--diff-filter=Z` with paths and no `--`, `rev-parse nosuch^{tree}`, `pull` printing
-  "Updating" before its error, `merge --ff-only` of a diverged branch over edits, `add` of a
-  staged file under a newly ignored directory.
-- [ ] "Auto-merging" and "CONFLICT" lines C-quote paths Git prints as they are.
-- [ ] A killed merge driver: `nv git merge` exits 128 where Git exits 2.
+- [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
+  `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
+  edits, `add` of a staged file under a newly ignored directory.
 - [ ] Speed, on 5,000 files and 43 commits: a full `log` 16 times Git's, `ls-tree -r` 8 times, a
   diff of two revisions and `show --stat` 4 times, `fsck` 3.6 times, `switch` and `reset --hard`
   twice.
+
+- [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
+  directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a
+  repository of its own; nv lists it and refuses to add it ("invalid path"). And `git add
+  .GITMODULES` of a link `.gitmodules` exits 0 there. Not looked into further: no such file
+  system was at hand.
 
 ### Merge drivers
 
 - [ ] Where Git defines a driver or an attribute that nv does not read: `include.path` in the
   user's configuration, `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, `~/.config/git/attributes`, and beside
   Git, `.git/info/attributes`.
-- [ ] Macros are read for `merge` only: `text`, `eol` and `binary` by way of a macro are not.
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
@@ -49,13 +41,8 @@ binary; each item gets a failing test or Git case before its fix.
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
   three pushes at once.
-- [ ] The empty tree by its id, or as the tree of a commit of no files, in `rev-parse`, `ls-tree`,
-  `show` and `diff` (only `cat-file` knows it).
-- [ ] `checkout <b>` where `b`
-  is origin's branch and also a path (Git refuses it as ambiguous); `reset <b> <path>` where `b`
-  is a branch and a file; `merge -m` that fast-forwards does not say the message was ignored; a
-  branch made from another of origin's branches (`-b x origin/y`) follows nothing.
-- [ ] `NV_*` limits given a value that is not a number are taken as not given.
+- [ ] `checkout <b>` where `b` is origin's branch and also a path (Git refuses it as ambiguous);
+  a branch made from another of origin's branches (`-b x origin/y`) follows nothing.
 
 ### From the third pass
 
@@ -77,14 +64,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
-- [ ] `switch` and `checkout` against what the index holds: where the index already has what the
-  target has (`-AAA`, `-ABA`, `AA-B`, `AB-B`, `ABBB`, `ABCB`, as HEAD/index/disk/target), nv refuses
-  where Git switches; with a file staged as the target has it and the disk as HEAD (`ABAB`), nv
-  writes the target's over the disk where Git keeps it; a file deleted on disk that HEAD and the
-  target have (`-A-A`) is written back.
-- [ ] `git branch <new>` on a branch whose name is also a tag's: Git fails ("ambiguous object
-  name"), nv makes the branch. `diff` of an ambiguous name warns three times; a ref whose name is
-  the start of an object's id is taken without Git's warning.
+- [ ] `diff` of an ambiguous name warns three times; a ref whose name is the start of an
+  object's id is taken without Git's warning.
 - [ ] While an undo cut short waits to be finished, `git status` says nothing of it.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
@@ -92,24 +73,14 @@ binary; each item gets a failing test or Git case before its fix.
   ref changed it (the staged copy is kept, and named).
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
-- [ ] A file being written when a command is killed is left under `.nv/writing`, and nothing
-  removes it; in a checkout to a new directory, killed before its `.nv` exists, it is left as
-  `.nv-<pid>-<n>` beside the file.
+- [ ] In a checkout to a new directory, a file being written when the command is killed before
+  the directory's `.nv` exists is left as `.nv-<pid>-<n>` beside the file. (Under `.nv/writing`
+  the next command that writes removes what a dead process left.)
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
-- [ ] `show` of a tag with an empty message prints a blank line Git does not.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and not the
   branch).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
-
-### Server
-
-- [ ] On a ref whose first commit has no parent, the rules a union push states at its base are
-  believed though the ref's history shows there were none.
-- [ ] Ref names Git cannot hold (`a/`, `/a`, `a//b`, `.a`, `a..b`, `main.lock`, `-x`) are taken,
-  and `x/` is `x`, `p//q` is `p/q`.
-- [ ] Two union merges Git would make that the server refuses: a macro on a line that ends in
-  CRLF, and `[attr]` defined again in a subdirectory.
 
 ## From the twelfth round
 
@@ -127,13 +98,6 @@ scripts against the binary; each item gets a failing test or Git case before its
   abbreviated by Git; a binary file whose mode alone changed is `Bin` without byte counts.
 - [ ] Quoting the other way round: the commit summary's `rename f => été` (Git quotes), and
   "Unstaged changes after reset:" (Git does not).
-- [ ] `ls-tree [-r] <rev> .` at the top prints an empty line or an empty name; `status` from
-  inside an untracked directory prints an empty name where Git says `./`; `commit` with nothing
-  to commit from a directory names paths from the top; `rm` of a path named twice says it twice;
-  `show --pretty=format:` of a commit with no changes adds a newline; `show` of an annotated tag
-  with a format drops the blank line after the tag message; `commit -a` before the first commit
-  with an `AD` file says another thing; before the first commit `reset -q HEAD -- f` fails and
-  `rev-parse 'HEAD^{tree}'` prints nothing.
 - [ ] `mv` goes ahead where Git refuses: a directory holding an `AD` entry ("bad source").
 - [ ] Refused where Git goes ahead (safe, but scripts break, and the README does not say): `rm`
   of an `AD` file, `rm --cached` of an `MD` file, `switch` over a tracked file deleted on disk or
@@ -167,14 +131,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Server
 
-- [ ] Ref names Git cannot hold together are taken: `a` beside `a/b`, `main` beside `Main`,
-  `x.lock`, `y..z`, `HEAD`; `a/` and `a//b` are `a` and `a/b`.
-- [ ] Symlinked `.gitmodules`, `.gitattributes` and `.gitignore` are taken; Git's fsck refuses the
-  first, and Git will not check out the others.
-- [ ] A ref's first commit may name a parent the server does not have (by design: a workspace on
-  that parent finds itself in the history), and then nobody without that parent can sync it.
-  Say so where a ref is started, or refuse where the parent is nobody's.
-
 - [ ] The names on a ref the server keeps for collisions (`live`) are folded as they were when
   each was written; the twelfth round's NTFS folding is newer. Before a server holding older refs
   is deployed with it, rebuild that table with the fold as it is.
@@ -202,15 +158,16 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
 
 ## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
 
-- [ ] **A directory renamed only in case is recorded beside the old spelling** on a file system
+- [ ] (In part looked at again for mizchi/newvcs#9, on macOS in CI: a directory renamed only in
+  case is kept under one path by `nv commit` and `nv git`. The other ways in listed here, `nv
+  record` and the hook with another spelling, were not tried there.)
+  **A directory renamed only in case is recorded beside the old spelling** on a file system
   that folds case: `mkdir d; echo 1 > d/f; nv commit . c1; mv d D; echo 3 > D/n; nv commit . c2`
   publishes `D/n` and `d/f`, which `nv checkout` then refuses. Same through `nv record . D/n`
   and the claude hook with `…/Src/n` for `src`. A tracked file `a` replaced by a directory
   reported as `A/x` keeps both. A new file `a` reported as `A` is published as `A` (Git records
   `a`). With a watcher the spelling depends on the order of events. Take each component's
   spelling from the index or the disk, as Git with `core.ignorecase` does.
-- [ ] **`git rm way` then `nv git add WAY` (another case) stages nothing**, and the commit drops
-  the file (no Git). The round-ten fix covers the same spelling only.
 
 ## Logs and half-applied commands
 
@@ -239,8 +196,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   and of new files has to be gone through first.
 - [ ] `nv git diff --stat` 19.7 ms against Git's 14.2: what is left is a stat of every tracked file
   and the paths of the index (17,002 allocations).
-- [ ] `nv fork` of a workspace whose store is inside it (`nv git clone`) copies the store: 390 MB
-  and 10 s for oxc on ext4. It could share the store, as workspaces beside one another do.
 - [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and
   `git.map` likewise; `objects.idx` up to 512 objects.
 

@@ -56,7 +56,7 @@ impl Ignores {
   /// was one, in which case `leave` is owed.
   pub fn enter(&mut self, dir: &[u8]) -> bool {
     let file = self.root.join(to_path(dir)).join(".gitignore");
-    let Ok(bytes) = std::fs::read(&file) else { return false };
+    let Some(bytes) = crate::workspace::read_regular(&file) else { return false };
     self.search.add_patterns_buffer(&bytes, file, Some(&self.root), Ignore::default()).is_ok()
   }
 

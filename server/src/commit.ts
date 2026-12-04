@@ -69,6 +69,7 @@ export function decode(bytes: Uint8Array): Commit {
     const entry = kind === 0 ? null : { mode: u32(), id: take(32) };
     if (!pathOk(path)) throw new Error("a commit names a path no tree may have");
     if (entry && !MODES.includes(entry.mode)) throw new Error("a commit gives a path a mode no file has");
+    if (entry && modulesLink(utf8.decode(path).split("/").pop()!, entry.mode)) throw new Error("a commit sets a link where Git looks for .gitmodules, which no tree may have");
     changes.push({ path, entry });
   }
   if (at !== bytes.length) throw new Error("bytes after the end of a commit object");
@@ -185,6 +186,20 @@ function partOk(part: string): boolean {
   return folded !== ".git" && folded !== ".nv" && !/^(git|nv)~\d+$/.test(folded);
 }
 
+/// Whether an entry is a link at `.gitmodules` (`manifest::modules_link` on the other side), under
+/// any name a file system takes for it: in any case, with the characters HFS+ ignores, with what
+/// NTFS drops from the end, or as one of NTFS's short names (`GITMOD~1` to `~4`, and what is left
+/// of `gi7eb`, a `~` and digits, eight characters in all). Git reads that file from wherever a
+/// link leads, so it adds no such link and checks none out; a ref here is exported to Git.
+export function modulesLink(name: string, mode: number): boolean {
+  if (mode !== MODE_LINK) return false;
+  const stem = name.split("\\").pop()!.split(":")[0]!;
+  const folded = stem.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "").normalize("NFKC").toLowerCase().replace(/[. ]+$/, "");
+  const tilde = folded.indexOf("~");
+  const fallback = tilde >= 0 && folded.length === 8 && "gi7eb".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
+  return folded === ".gitmodules" || /^gitmod~[1-4]$/.test(folded) || fallback;
+}
+
 /// Whether a name may be an entry of a tree, and is text.
 export function nameOk(name: Uint8Array): boolean {
   if (name.length === 0 || name.includes(0)) return false;
@@ -216,8 +231,16 @@ export const folded = (text: string) =>
     .toLowerCase()
     .normalize("NFC");
 
-/// A ref's name: parts of letters, digits and `-_.`, with `/` between them.
-export const refOk = (name: string) => name.length <= 255 && name.split("/").every((part) => /^[A-Za-z0-9_.-]+$/.test(part) && part !== "." && part !== "..");
+/// A ref's name: parts of letters, digits and `-_.`, with `/` between them, and one Git can hold
+/// as a branch's, since a ref is exported to Git under its name: no part that begins with a dot
+/// or ends in `.lock`, no `..`, no dot at the end, not `HEAD`, and no `-` at the start.
+export const refOk = (name: string) =>
+  name.length <= 255 &&
+  name !== "HEAD" &&
+  !name.startsWith("-") &&
+  !name.endsWith(".") &&
+  !name.includes("..") &&
+  name.split("/").every((part) => /^[A-Za-z0-9_.-]+$/.test(part) && !part.startsWith(".") && !part.endsWith(".lock"));
 
 const KIND_BLOB = 1;
 

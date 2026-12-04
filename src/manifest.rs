@@ -189,6 +189,57 @@ fn reserved_folded(name: &[u8]) -> bool {
   trimmed == ".git" || trimmed == ".nv" || short("git") || short("nv")
 }
 
+/// Whether an entry is a link at `.gitmodules`, under any name a file system takes for it (in any
+/// case, with the characters HFS+ ignores, with what NTFS drops from the end, as one of NTFS's
+/// short names). Git reads that file to learn what to fetch and from where, and reads a link
+/// from wherever it leads: so Git adds no such link, checks none out, and a server that checks
+/// what it is pushed takes none. Neither does nv, where a commit or a tree is decoded
+/// (`modulesLink` on the server).
+pub fn modules_link(name: &[u8], mode: u32) -> bool {
+  use unicode_normalization::UnicodeNormalization;
+  if mode != MODE_LINK {
+    return false;
+  }
+  let part = name.rsplit(|&b| b == b'\\').next().unwrap_or(name);
+  let stem = part.split(|&b| b == b':').next().unwrap_or(part);
+  let ignorable = |c: &char| matches!(*c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff);
+  let folded: String =
+    String::from_utf8_lossy(stem).chars().filter(|c| !ignorable(c)).collect::<String>().nfkc().collect::<String>().to_lowercase();
+  let trimmed = folded.trim_end_matches(['.', ' ']).as_bytes();
+  // NTFS's short names of it: `GITMOD~1` to `~4`, and where those are taken, what is left of
+  // `gi7eb`, a `~` and digits, eight characters in all.
+  let fallback = || {
+    let Some(tilde) = trimmed.iter().position(|&b| b == b'~') else { return false };
+    trimmed.len() == 8
+      && b"gi7eb".starts_with(&trimmed[..tilde])
+      && trimmed[tilde + 1] != b'0'
+      && trimmed[tilde + 1..].iter().all(u8::is_ascii_digit)
+  };
+  trimmed == b".gitmodules" || matches!(trimmed, [b'g', b'i', b't', b'm', b'o', b'd', b'~', b'1'..=b'4']) || fallback()
+}
+
+/// Why a path could not be in a commit that is read again, if it could not: what `Commit::decode`
+/// refuses of one path. Asked of the paths a snapshot found changed before any of them is
+/// recorded, so that a file's name on disk never becomes an object nothing can read.
+pub fn unrecordable(path: &[u8], mode: Option<u32>) -> Option<String> {
+  if !path_ok(path) {
+    return Some(format!(
+      "`{}` is not a path a tree may have: a name in it is one a file system takes for `.git` or `.nv`, or for a directory above, or it is longer than {MAX_PATH} bytes",
+      String::from_utf8_lossy(path)
+    ));
+  }
+  let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+  mode.is_some_and(|mode| modules_link(name, mode)).then(|| modules_link_said(path))
+}
+
+/// What is said of an entry `modules_link` refuses.
+pub fn modules_link_said(path: &[u8]) -> String {
+  format!(
+    "`{}` is a link where Git looks for `.gitmodules`: Git reads that file from wherever a link leads, and adds or checks out no such link",
+    String::from_utf8_lossy(path)
+  )
+}
+
 /// The modes an entry may have: a file (with whatever permissions Git has ever
 /// written: 644, 755, and in its first weeks 664), a link, a directory, another
 /// repository's commit. What kind of thing it is must be one of those.
@@ -228,6 +279,9 @@ pub fn decode(mut bytes: &[u8]) -> Result<Dir> {
     }
     if !mode_ok(mode) {
       return Err(format!("a tree gives `{}` a mode no file has", String::from_utf8_lossy(&name)));
+    }
+    if modules_link(&name, mode) {
+      return Err(format!("a tree has an entry no tree may have: {}", modules_link_said(&name)));
     }
     // In order and once each, as every tree is written.
     if last.as_ref().is_some_and(|last| *last >= name) {
@@ -503,6 +557,50 @@ mod tests {
 
   fn change(path: &str, entry: Option<Entry>) -> Change {
     (path.as_bytes().to_vec(), entry)
+  }
+
+  /// `.gitmodules` as a link is what Git will not add, check out or take in a push that is
+  /// checked: Git reads the file to learn where to fetch from and what to run, and a link there
+  /// is read from wherever it leads. Under any name a file system takes for it; a file is fine.
+  #[test]
+  fn a_link_at_gitmodules_is_no_entry() {
+    for name in [
+      &b".gitmodules"[..],
+      b".GitModules",
+      b".gitmodules ",
+      b".gitmodules.",
+      b".gitmodules::$DATA",
+      b"GITMOD~1",
+      b"gitmod~4",
+      b"gi7eb~12",
+      b"sub\\.gitmodules",
+      ".git\u{200c}modules".as_bytes(),
+      ".\u{ff47}itmodules".as_bytes(),
+    ] {
+      assert!(modules_link(name, MODE_LINK), "{:?} was taken as a link", String::from_utf8_lossy(name));
+      assert!(!modules_link(name, 0o100644), "{:?} was refused as a file", String::from_utf8_lossy(name));
+    }
+    for name in [&b".gitmodule"[..], b".gitmodules2", b"gitmodules", b".gitignore", b"gitmod~5", b"~1", b"x.gitmodules"] {
+      assert!(!modules_link(name, MODE_LINK), "{:?} was refused", String::from_utf8_lossy(name));
+    }
+    let id = [7u8; 32];
+    let tree = |name: &[u8], mode: u32| encode(&Dir::from([(name.to_vec(), Entry { mode, id })]));
+    assert!(decode(&tree(b".gitmodules", MODE_LINK)).is_err_and(|e| e.contains(".gitmodules")));
+    assert!(decode(&tree(b".GITMODULES", MODE_LINK)).is_err());
+    assert!(decode(&tree(b".gitmodules", 0o100644)).is_ok());
+    assert!(decode(&tree(b".gitattributes", MODE_LINK)).is_ok());
+    let commit = |path: &[u8], mode: u32| {
+      crate::commit::Commit {
+        parents: vec![],
+        rest: b"author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n".to_vec(),
+        changes: vec![(path.to_vec(), Some(Entry { mode, id }))],
+      }
+      .encode()
+    };
+    assert!(crate::commit::Commit::decode(&commit(b"sub/.gitmodules", MODE_LINK)).is_err_and(|e| e.contains(".gitmodules")));
+    assert!(crate::commit::Commit::decode(&commit(b".gitmodules", MODE_LINK)).is_err());
+    assert!(crate::commit::Commit::decode(&commit(b".gitmodules", 0o100644)).is_ok());
+    assert!(crate::commit::Commit::decode(&commit(b".gitmodules/x", MODE_LINK)).is_ok());
   }
 
   /// Twelfth round: names Windows takes for `.git`, `.nv` or a parent directory were taken, and

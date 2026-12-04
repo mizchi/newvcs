@@ -27,43 +27,156 @@ pub enum How {
   Text { auto: bool, crlf: bool },
 }
 
-#[derive(Clone, Copy)]
-enum Text {
+/// What a line says of one attribute that bears on line endings, as far as it matters here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Said {
   Set,
   Unset,
-  Auto,
-  /// `!text`: as if no rule had spoken.
+  /// `!name`: as if no rule had spoken, and still said: no line below is asked.
   Unspecified,
+  /// `text=auto`.
+  Auto,
+  /// `text=input`: text, with LF in a workspace too.
+  Input,
+  /// `eol=crlf`, `eol=lf`.
+  Crlf,
+  Lf,
+  /// A value that means nothing to Git (`eol=bogus`): said all the same.
+  Other,
+}
+
+/// An attribute that bears on line endings: `text`, `eol`, or a macro that may set them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+  Text,
+  Eol,
+  /// A macro, by its place in `Macros`.
+  Macro(usize),
+}
+
+/// The macros that may set `text` or `eol`: Git's own `binary` (`-diff -merge -text`) first,
+/// then those the top `.gitattributes` defines (`[attr]<name> <attributes>`); Git takes them
+/// from there and from no file below it. A name defined twice is as its last definition.
+struct Macros {
+  names: Vec<String>,
+  said: Vec<Vec<(Name, Said)>>,
+}
+
+impl Macros {
+  fn of(top: &[u8]) -> Macros {
+    let mut names = vec!["binary".to_string()];
+    let lines: Vec<_> = gix_attributes::parse(top).flatten().collect();
+    for (kind, _, _) in &lines {
+      if let gix_attributes::parse::Kind::Macro(name) = kind
+        && !names.iter().any(|n| n == name.as_str())
+      {
+        names.push(name.as_str().to_string());
+      }
+    }
+    let mut macros = Macros { names, said: Vec::new() };
+    macros.said = vec![vec![(Name::Text, Said::Unset)]];
+    macros.said.resize(macros.names.len(), Vec::new());
+    for (kind, assignments, _) in lines {
+      if let gix_attributes::parse::Kind::Macro(name) = kind
+        && let Some(at) = macros.names.iter().position(|n| n == name.as_str())
+      {
+        macros.said[at] = macros.said_by(assignments);
+      }
+    }
+    macros
+  }
+
+  /// What a line's attributes say, of those that bear on line endings, in the line's order.
+  fn said_by(&self, assignments: gix_attributes::parse::Iter<'_>) -> Vec<(Name, Said)> {
+    let mut out = Vec::new();
+    for assignment in assignments.flatten() {
+      let name = match assignment.name.as_str() {
+        "text" => Name::Text,
+        "eol" => Name::Eol,
+        other => match self.names.iter().position(|n| n == other) {
+          Some(at) => Name::Macro(at),
+          None => continue,
+        },
+      };
+      let said = match assignment.state {
+        StateRef::Set => Said::Set,
+        StateRef::Unset => Said::Unset,
+        StateRef::Unspecified => Said::Unspecified,
+        StateRef::Value(value) => match (name, value.as_bstr().as_bytes()) {
+          (Name::Text, b"auto") => Said::Auto,
+          (Name::Text, b"input") => Said::Input,
+          (Name::Eol, b"crlf") => Said::Crlf,
+          (Name::Eol, b"lf") => Said::Lf,
+          _ => Said::Other,
+        },
+      };
+      out.push((name, said));
+    }
+    out
+  }
 }
 
 struct Rule {
   pattern: gix_glob::Pattern,
-  text: Option<Text>,
-  crlf: Option<bool>,
+  said: Vec<(Name, Said)>,
 }
 
 /// The rules of one attributes file that say something about line endings.
-fn rules(bytes: &[u8]) -> Vec<Rule> {
+fn rules(bytes: &[u8], macros: &Macros) -> Vec<Rule> {
   let mut out = Vec::new();
   for (kind, assignments, _) in gix_attributes::parse(bytes).flatten() {
     let gix_attributes::parse::Kind::Pattern(pattern) = kind else { continue };
-    let (mut text, mut crlf) = (None, None);
-    for assignment in assignments.flatten() {
-      match (assignment.name.as_str(), assignment.state) {
-        ("text", StateRef::Set) => text = Some(Text::Set),
-        ("text", StateRef::Unset) | ("binary", StateRef::Set) => text = Some(Text::Unset),
-        ("text", StateRef::Unspecified) => text = Some(Text::Unspecified),
-        ("text", StateRef::Value(value)) if value.as_bstr() == "auto" => text = Some(Text::Auto),
-        ("eol", StateRef::Value(value)) if value.as_bstr() == "crlf" => crlf = Some(true),
-        ("eol", StateRef::Value(value)) if value.as_bstr() == "lf" => crlf = Some(false),
-        _ => {}
-      }
-    }
-    if text.is_some() || crlf.is_some() {
-      out.push(Rule { pattern, text, crlf });
+    let said = macros.said_by(assignments);
+    if !said.is_empty() {
+      out.push(Rule { pattern, said });
     }
   }
   out
+}
+
+/// What has been said of a path so far, as Git fills attributes: each once, by the line of
+/// highest priority that names it; in a line, from its last attribute back; and a macro said
+/// as set says what it stands for, of what is not said yet, in its turn.
+#[derive(Default)]
+struct Filled {
+  text: Option<Said>,
+  eol: Option<Said>,
+  /// The macros said, by place: the first 64 in bits, more in a list made when there are any.
+  macros: u64,
+  more: Vec<usize>,
+}
+
+impl Filled {
+  fn has(&self, name: Name) -> bool {
+    match name {
+      Name::Text => self.text.is_some(),
+      Name::Eol => self.eol.is_some(),
+      Name::Macro(at) if at < 64 => self.macros & (1 << at) != 0,
+      Name::Macro(at) => self.more.contains(&at),
+    }
+  }
+
+  fn fill(&mut self, name: Name, said: Said, macros: &Macros, depth: usize) {
+    if self.has(name) {
+      return;
+    }
+    match name {
+      Name::Text => self.text = Some(said),
+      Name::Eol => self.eol = Some(said),
+      Name::Macro(at) => {
+        if at < 64 {
+          self.macros |= 1 << at;
+        } else {
+          self.more.push(at);
+        }
+        if said == Said::Set && depth < 8 {
+          for (name, said) in macros.said[at].iter().rev() {
+            self.fill(*name, *said, macros, depth + 1);
+          }
+        }
+      }
+    }
+  }
 }
 
 /// The line-ending rules of a tree, by the directory whose `.gitattributes`
@@ -73,6 +186,8 @@ pub struct Eols {
   /// `None`: every file there is was handed over at the start.
   root: Option<PathBuf>,
   dirs: HashMap<Vec<u8>, Vec<Rule>>,
+  /// The macros of the top file, once it was read.
+  macros: Option<Macros>,
   /// What a file no rule speaks of is: as it is, unless Git's `core.autocrlf` says otherwise.
   otherwise: How,
 }
@@ -94,13 +209,15 @@ fn configured(root: &Path) -> How {
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {
-    Eols { root: Some(root.to_path_buf()), dirs: HashMap::new(), otherwise: configured(root) }
+    Eols { root: Some(root.to_path_buf()), dirs: HashMap::new(), macros: None, otherwise: configured(root) }
   }
 
   /// The rules of the given `.gitattributes` files: `(directory, content)`.
   pub fn of_files(files: impl IntoIterator<Item = (Vec<u8>, Arc<Vec<u8>>)>) -> Self {
-    let dirs = files.into_iter().map(|(dir, bytes)| (dir, rules(&bytes))).filter(|(_, rules)| !rules.is_empty()).collect();
-    Eols { root: None, dirs, otherwise: How::AsIs }
+    let files: Vec<(Vec<u8>, Arc<Vec<u8>>)> = files.into_iter().collect();
+    let macros = Macros::of(files.iter().find(|(dir, _)| dir.is_empty()).map_or(&[][..], |(_, bytes)| bytes.as_slice()));
+    let dirs = files.into_iter().map(|(dir, bytes)| (dir, rules(&bytes, &macros))).filter(|(_, rules)| !rules.is_empty()).collect();
+    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs }
   }
 
   /// No file will be converted, whatever its path.
@@ -112,18 +229,25 @@ impl Eols {
   pub fn forget(&mut self) {
     if self.root.is_some() {
       self.dirs.clear();
+      self.macros = None;
     }
   }
 
-  fn rules_of(&mut self, dir: &[u8]) -> &[Rule] {
-    if let Some(root) = &self.root
-      && !self.dirs.contains_key(dir)
-    {
-      let file = root.join(crate::workspace::to_path(dir)).join(".gitattributes");
-      let found = std::fs::read(file).map(|bytes| rules(&bytes)).unwrap_or_default();
+  /// The rules of a directory's file, read when first asked for; the top file before any, since
+  /// its macros are what the others' lines are read with.
+  fn read(&mut self, dir: &[u8]) {
+    let Some(root) = &self.root else { return };
+    let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+    if self.macros.is_none() {
+      let top = file(b"").unwrap_or_default();
+      let macros = Macros::of(&top);
+      self.dirs.insert(Vec::new(), rules(&top, &macros));
+      self.macros = Some(macros);
+    }
+    if !self.dirs.contains_key(dir) {
+      let found = file(dir).map(|bytes| rules(&bytes, self.macros.as_ref().expect("read above"))).unwrap_or_default();
       self.dirs.insert(dir.to_vec(), found);
     }
-    self.dirs.get(dir).map_or(&[], Vec::as_slice)
   }
 
   pub fn how(&mut self, path: &[u8]) -> How {
@@ -132,30 +256,39 @@ impl Eols {
     }
     // The file's own directory first, the root last; in a file, the last line first.
     let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
-    let (mut text, mut crlf) = (None, None);
+    let mut filled = Filled::default();
     loop {
       let (dir, relative) = match ends.pop() {
         Some(end) => (&path[..end], &path[end + 1..]),
         None => (&path[..0], path),
       };
       let base = relative.rfind_byte(b'/').map(|at| at + 1);
-      for rule in self.rules_of(dir).iter().rev() {
-        let wanted = (text.is_none() && rule.text.is_some()) || (crlf.is_none() && rule.crlf.is_some());
-        if wanted
+      self.read(dir);
+      let Some(macros) = &self.macros else { break };
+      for rule in self.dirs.get(dir).map_or(&[][..], Vec::as_slice).iter().rev() {
+        // A line is matched only where it would say something not said yet.
+        if rule.said.iter().any(|(name, _)| !filled.has(*name))
           && rule.pattern.matches_repo_relative_path(relative.as_bstr(), base, Some(false), Case::Sensitive, Mode::NO_MATCH_SLASH_LITERAL)
         {
-          text = text.or(rule.text);
-          crlf = crlf.or(rule.crlf);
+          for (name, said) in rule.said.iter().rev() {
+            filled.fill(*name, *said, macros, 0);
+          }
         }
       }
-      if dir.is_empty() || (text.is_some() && crlf.is_some()) {
+      if dir.is_empty() || (filled.text.is_some() && filled.eol.is_some()) {
         break;
       }
     }
-    match (text, crlf) {
-      (Some(Text::Unset), _) => How::AsIs,
-      (Some(Text::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(false) },
-      (Some(Text::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
+    let crlf = match filled.eol {
+      Some(Said::Crlf) => Some(true),
+      Some(Said::Lf) => Some(false),
+      _ => None,
+    };
+    match (filled.text, crlf) {
+      (Some(Said::Unset), _) => How::AsIs,
+      (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(false) },
+      (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
+      (Some(Said::Input), _) => How::Text { auto: false, crlf: false },
       // `eol` alone makes a file text.
       (_, Some(crlf)) => How::Text { auto: false, crlf },
       _ => self.otherwise,
@@ -168,7 +301,7 @@ impl Eols {
 /// from the files on disk, as Git reads them in a working tree, and only for a path that is
 /// being merged: not part of looking at what changed, which this would slow.
 pub fn merges_by_union(root: &Path, path: &[u8]) -> bool {
-  crate::union::is_union(|dir| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok(), path)
+  crate::union::is_union(|dir| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")), path)
 }
 
 #[derive(Default)]
@@ -259,6 +392,34 @@ mod tests {
 
   fn eols(files: &[(&str, &str)]) -> Eols {
     Eols::of_files(files.iter().map(|(dir, text)| (dir.as_bytes().to_vec(), Arc::new(text.as_bytes().to_vec()))))
+  }
+
+  /// As Git fills attributes (case 72 has Git's own answers): a macro of the top file says what
+  /// it stands for; taken off or forgotten by a nearer line it says nothing, and the lines below
+  /// are not asked; a value that means nothing is said all the same; a macro in a file below the
+  /// top is no line.
+  #[test]
+  fn a_macro_says_what_it_stands_for_and_an_attribute_is_filled_once() {
+    let mut e = eols(&[
+      (
+        "",
+        "[attr]win text eol=crlf\n[attr]raw -text\n[attr]nest win\n*.bat win\n*.dat raw\n*.n nest\nkeep.bat -win\nlate.bat !win\n*.mix win -text\n*.mix2 -text win\n*.e eol=crlf\nx.e eol=bogus\n*.b2 text\nx.b2 binary\n*.in text=input eol=crlf\n",
+      ),
+      ("sub", "[attr]win -text\n*.cmd win\n"),
+    ]);
+    let crlf = How::Text { auto: false, crlf: true };
+    for path in [&b"a.bat"[..], b"a.n", b"a.mix2", b"a.e", b"sub/a.cmd", b"sub/b.bat"] {
+      assert_eq!(e.how(path), crlf, "{}", String::from_utf8_lossy(path));
+    }
+    for path in [&b"keep.bat"[..], b"late.bat", b"a.dat", b"a.mix", b"x.e", b"x.b2", b"other"] {
+      assert_eq!(e.how(path), How::AsIs, "{}", String::from_utf8_lossy(path));
+    }
+    assert_eq!(e.how(b"a.b2"), How::Text { auto: false, crlf: false });
+    assert_eq!(e.how(b"a.in"), How::Text { auto: false, crlf: false });
+    // A file below the top alone has rules, and no macro of its own making.
+    let mut below = eols(&[("sub", "[attr]win text eol=crlf\n*.bat win\n*.txt eol=crlf\n")]);
+    assert_eq!(below.how(b"sub/a.bat"), How::AsIs);
+    assert_eq!(below.how(b"sub/a.txt"), crlf);
   }
 
   #[test]

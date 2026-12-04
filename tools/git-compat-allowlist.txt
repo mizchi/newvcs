@@ -62,3 +62,15 @@
 60-aliases.sh
 61-no-verify.sh
 62-a-directory-and-a-link-change-places.sh
+63-a-switch-against-what-the-index-holds.sh
+64-a-name-that-is-two-things.sh
+65-the-empty-tree.sh
+66-what-a-merge-and-a-commit-say.sh
+67-said-from-where-it-is-run.sh
+68-rules-files-that-are-links.sh
+69-names-no-tree-may-have.sh
+70-a-branch-made-again.sh
+71-a-pull-that-clashes.sh
+73-a-merge-driver-that-is-killed.sh
+74-nothing-to-commit-on-a-branch-that-diverged.sh
+75-small-things-of-the-twelfth-round.sh
