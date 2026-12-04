@@ -2957,6 +2957,21 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   already here): `~/` is the home, `**/` is put before a pattern that
   starts nowhere, `**` after one that ends in a slash. For a workspace
   with no Git beside it the place is where its `.git` would be.
+- **`reset --hard` looks at the files once.** It asked three times what
+  state every file was in, and twice more what differed from the commit,
+  before it wrote anything: five walks of the tree. One look is now made
+  and handed to each (`merge --abort` the same). On the tree of 5,000
+  files and 43 commits above (4-core Linux VM, tmpfs, Git 2.43, medians
+  of 15 in two rounds, the three in turn, each reset followed by the one
+  back): to a commit 20 back, 2,000 files written, Git 40.5 and 44.6 ms,
+  nv 111.7 and 109.9 before and 82.7 and 85.1 after; with nothing to
+  write, Git 34.5 and 31.1, nv 45.9 and 45.5 before and 19.2 and 19.4
+  after. `switch` over the same 2,000 files made one walk already and is
+  as it was (70.7 and 78.4 before, 76.7 and 72.1 after; Git 56.6 and
+  53.5). What is left of the reset is in the writing: each file is made
+  beside and renamed into place, with three questions to the file system
+  around it, where Git writes over the file; and a file written a moment
+  ago is read, since its time says nothing yet.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the

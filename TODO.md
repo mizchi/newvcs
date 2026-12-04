@@ -14,8 +14,9 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
   "An object is read and written without making a zstd context for it"): `ls-tree -r` is twice
   Git's (a line costs a look into the table of Git ids and three allocations), `reset --hard`
-  1.9 times, `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and `fsck` are
-  ahead of Git.
+  twice where it writes 2,000 files (after it stopped walking the tree five times; ahead of Git
+  where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
+  `fsck` are ahead of Git.
 
 - [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
   directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a

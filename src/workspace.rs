@@ -4821,12 +4821,21 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
 /// is written again as it is, what was added (`going`, with what is on disk there) goes, and then
 /// the files go to `target`, if it is another commit; a file the index let go of (`let_go`) is
 /// left as it is, and only leaves the index where `target` has none.
-pub fn reset_plan(store: &mut Store, ws: &Workspace, target: Option<Id>, going: &[(Vec<u8>, Was)], let_go: &[Vec<u8>]) -> Result<Move> {
+///
+/// `found` is what a look at every file found (`status`), made by the command once and handed to
+/// whatever asks: on a tree of 5,000 files each look is 5,000 questions to the file system.
+pub fn reset_plan(
+  store: &mut Store,
+  ws: &Workspace,
+  target: Option<Id>,
+  going: &[(Vec<u8>, Was)],
+  let_go: &[Vec<u8>],
+  found: &[Difference],
+) -> Result<Move> {
   let mut files: std::collections::BTreeMap<Vec<u8>, (Was, Becomes)> = Default::default();
-  let (found, _) = status(ws, Look::Everywhere)?;
   for (path, new, old) in found {
-    let Some(old) = old.filter(|_| !let_go.contains(&path)) else { continue };
-    files.insert(path, (new.map(|(mode, bytes)| (mode, object_id(Kind::Blob, &bytes))), Becomes::File(old)));
+    let Some(old) = old.filter(|_| !let_go.contains(path)) else { continue };
+    files.insert(path.clone(), (new.as_ref().map(|(mode, bytes)| (*mode, object_id(Kind::Blob, bytes))), Becomes::File(old)));
   }
   for (path, was) in going {
     files.insert(path.clone(), (*was, Becomes::Gone));
@@ -4934,12 +4943,18 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
 /// What nv does not track and that stands in the way of putting every tracked file back as the
 /// workspace's commit has it and then going to `target`: found before a hard reset discards
 /// anything, so that it is done whole or not begun.
-pub fn hard_reset_blocked(store: &mut Store, ws: &Workspace, target: Option<Id>, going: &[Vec<u8>]) -> Result<Vec<String>> {
+/// `found` is what a look at every file found, as for `reset_plan`.
+pub fn hard_reset_blocked(
+  store: &mut Store,
+  ws: &Workspace,
+  target: Option<Id>,
+  going: &[Vec<u8>],
+  found: &[Difference],
+) -> Result<Vec<String>> {
   let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   let (from, to) = (tree(store, ws.head)?, tree(store, target.or(ws.head))?);
   // The tracked files that are not as committed: each is written again.
-  let (found, _) = status(ws, Look::Everywhere)?;
-  let mut changes: Vec<Change> = found.into_iter().filter_map(|(path, _, old)| old.map(|old| (path, Some(old)))).collect();
+  let mut changes: Vec<Change> = found.iter().filter_map(|(path, _, old)| old.map(|old| (path.clone(), Some(old)))).collect();
   let mut blocking = untracked_in_the_way(store, &ws.root, from, &changes)?;
   blocking.extend(in_the_way(&ws.root, &changes));
   // And what going to the target writes.

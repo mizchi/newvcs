@@ -755,8 +755,14 @@ impl Repo {
   /// `states`, looking on disk only at the files the index knows (`tracked`) and at
   /// what is at or below `under`. What the index itself says is always all there.
   fn states_at(&self, tracked: bool, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
-    let (staged, unmerged) = (self.staged(), self.unmerged());
     let (found, _) = workspace::status_at(&self.ws, tracked, under_)?;
+    self.states_of(found, under_)
+  }
+
+  /// `states`, from a look at the files that was already made (`found`): a command that asks
+  /// more than once what state the files are in looks at them once.
+  fn states_of(&self, found: Vec<workspace::Difference>, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
+    let (staged, unmerged) = (self.staged(), self.unmerged());
     let index = self.ws.load_index();
     let mut states = std::collections::BTreeMap::new();
     // On a file system that takes names differing in case for one, a file is found under the name
@@ -2605,16 +2611,21 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   match mode {
     "--hard" => {
-      // Nothing is discarded before it is known that the whole of it can be done.
+      // Nothing is discarded before it is known that the whole of it can be done. The files are
+      // looked at once for all of it: nothing is written before the move, which is the last step
+      // (five looks at every file made this 1.9 times Git's on 5,000 files).
+      let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
+      let states = repo.states_of(found.clone(), &[Vec::new()])?;
       let going: Vec<Vec<u8>> =
-        repo.states()?.into_iter().filter(|(_, state)| state.head.is_none() && state.staged().is_some()).map(|(path, _)| path).collect();
-      let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, target, &going)?;
+        states.iter().filter(|(_, state)| state.head.is_none() && state.staged().is_some()).map(|(path, _)| path.clone()).collect();
+      let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, target, &going, &found)?;
       // A file of HEAD's the index let go of (`rm --cached`) is not tracked: where the commit has
       // none it is left as it is, and where the commit has another, nv does not write over it.
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
-      for (path, state) in repo.states()? {
+      for (path, state) in &states {
         let (Some(_), None, Some((mode, bytes))) = (state.head, state.index, state.disk.clone()) else { continue };
+        let path = path.clone();
         let at = match target_root {
           Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
           None => None,
@@ -2638,8 +2649,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // The index and the files both become the commit, as one move noted before it starts. What
       // was added and is in no commit goes, with the directories it leaves empty, as Git removes
       // them; what was never added stays where it is; a file the index let go of stays as it is.
-      let going: Vec<(Vec<u8>, workspace::Was)> = repo
-        .states()?
+      let going: Vec<(Vec<u8>, workspace::Was)> = states
         .into_iter()
         .filter(|(_, state)| state.head.is_none() && state.staged().is_some())
         .map(|(path, state)| {
@@ -2652,7 +2662,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         })
         .collect();
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
-      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go)?;
+      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
       planned.meta =
         vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
       if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -5405,10 +5415,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
   let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).collect();
   paths.sort();
   paths.dedup();
-  let states = repo.states()?;
+  let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
+  let states = repo.states_of(found.clone(), &[Vec::new()])?;
   let going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
-  let blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going)?;
+  let blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &found)?;
   if let Some(first) = blocking.first() {
     return fatal(
       128,
