@@ -75,9 +75,9 @@ binary; each item gets a failing test or Git case before its fix.
   ref changed it (the staged copy is kept, and named).
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
-- [ ] A file being written when a command is killed is left under `.nv/writing`, and nothing
-  removes it; in a checkout to a new directory, killed before its `.nv` exists, it is left as
-  `.nv-<pid>-<n>` beside the file.
+- [ ] In a checkout to a new directory, a file being written when the command is killed before
+  the directory's `.nv` exists is left as `.nv-<pid>-<n>` beside the file. (Under `.nv/writing`
+  the next command that writes removes what a dead process left.)
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and not the
@@ -167,15 +167,16 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
 
 ## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
 
-- [ ] **A directory renamed only in case is recorded beside the old spelling** on a file system
+- [ ] (In part looked at again for mizchi/newvcs#9, on macOS in CI: a directory renamed only in
+  case is kept under one path by `nv commit` and `nv git`. The other ways in listed here, `nv
+  record` and the hook with another spelling, were not tried there.)
+  **A directory renamed only in case is recorded beside the old spelling** on a file system
   that folds case: `mkdir d; echo 1 > d/f; nv commit . c1; mv d D; echo 3 > D/n; nv commit . c2`
   publishes `D/n` and `d/f`, which `nv checkout` then refuses. Same through `nv record . D/n`
   and the claude hook with `…/Src/n` for `src`. A tracked file `a` replaced by a directory
   reported as `A/x` keeps both. A new file `a` reported as `A` is published as `A` (Git records
   `a`). With a watcher the spelling depends on the order of events. Take each component's
   spelling from the index or the disk, as Git with `core.ignorecase` does.
-- [ ] **`git rm way` then `nv git add WAY` (another case) stages nothing**, and the commit drops
-  the file (no Git). The round-ten fix covers the same spelling only.
 
 ## Logs and half-applied commands
 
@@ -204,8 +205,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   and of new files has to be gone through first.
 - [ ] `nv git diff --stat` 19.7 ms against Git's 14.2: what is left is a stat of every tracked file
   and the paths of the index (17,002 allocations).
-- [ ] `nv fork` of a workspace whose store is inside it (`nv git clone`) copies the store: 390 MB
-  and 10 s for oxc on ext4. It could share the store, as workspaces beside one another do.
 - [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and
   `git.map` likewise; `objects.idx` up to 512 objects.
 

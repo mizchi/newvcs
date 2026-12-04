@@ -507,6 +507,32 @@ fn a_file_under_a_filter_is_not_published_as_it_is_on_disk() {
 }
 
 /// Beside Git the commit is Git's, and so are the filters: nothing of this is refused there.
+/// A file being written when a command is killed is left under `.nv/writing`, in a directory
+/// named for the process, and nothing removed it. The next command that writes a file removes
+/// what processes that are gone left there, and leaves a living one's alone.
+#[test]
+fn what_a_killed_command_was_writing_is_removed_by_the_next_that_writes() {
+  let dir = fresh("writing-left");
+  ok(&dir, "$NV git init -q -b main . && echo a > a.txt && $NV commit . one");
+  // A process that has ended, for a number no living process has.
+  let gone = Command::new("true").spawn().and_then(|mut child| child.wait().map(|_| child.id())).unwrap();
+  let here = std::process::id();
+  ok(
+    &dir,
+    &format!(
+      "mkdir -p .nv/writing/{gone}-0 .nv/writing/{gone}-3 .nv/writing/{here}-0 && echo half > .nv/writing/{gone}-0/7 && echo half > .nv/writing/{here}-0/1"
+    ),
+  );
+  // A command that writes nothing leaves them, as it looks at nothing of the kind.
+  ok(&dir, "$NV status . >/dev/null");
+  assert!(dir.join(format!(".nv/writing/{gone}-0/7")).exists());
+  // One that writes a file removes the dead one's, and keeps the living one's.
+  ok(&dir, "echo edit > a.txt && $NV git checkout -q -- a.txt && cat a.txt");
+  assert!(!dir.join(format!(".nv/writing/{gone}-0")).exists(), "left by a process that is gone");
+  assert!(!dir.join(format!(".nv/writing/{gone}-3")).exists());
+  assert!(dir.join(format!(".nv/writing/{here}-0/1")).exists(), "a living process's is its own");
+}
+
 /// A limit given as something that is not a number was taken as not given: `NV_TIMEOUT=5m` ran
 /// with the default, half an hour, where five minutes were meant. A command given wrongly does
 /// nothing: it says which variable, and what it holds.

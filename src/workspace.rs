@@ -723,7 +723,27 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
     }
     let meta = root.join(META);
     let dir = if meta.is_dir() {
-      let dir = meta.join("writing").join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      let writing = meta.join("writing");
+      // What a command that was killed left there, half written: removed by the first write of
+      // the next command, once (thirteenth round: left for good). A directory is named for the
+      // process that made it; one whose process still lives is its own to remove.
+      static SWEPT: std::sync::Once = std::sync::Once::new();
+      SWEPT.call_once(|| {
+        for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
+          let name = entry.file_name().to_string_lossy().into_owned();
+          let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<i32>().ok());
+          // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+          let gone = owner.is_some_and(|owner| {
+            owner as u32 != pid
+              && unsafe { libc::kill(owner, 0) } == -1
+              && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+          });
+          if gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+          }
+        }
+      });
+      let dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
       let _ = std::fs::create_dir_all(&dir);
       Some(dir)
     } else {

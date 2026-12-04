@@ -2817,6 +2817,13 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
   against 40.7 and 44.6; `snapshot --recorded` of one file 1.52 and 1.56
   against 1.50 and 1.56.
 - A limit that is not a number is refused (see "How long nv waits").
+- **What a killed command was writing is removed.** A file is made under
+  `.nv/writing`, in a directory named for the process and thread, and
+  renamed into place; a kill left it there and nothing took it away. The
+  first write of the next command removes the directories of processes
+  that are gone. A checkout into a new directory, killed before the
+  directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
+  file it was making.
 
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 
