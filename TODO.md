@@ -51,9 +51,6 @@ binary; each item gets a failing test or Git case before its fix.
   pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
 - [ ] `git pull --rebase` with a new file staged went ahead once after a push whose answer was
   lost (nothing was written).
-- [ ] The state that keeps what a push's catching-up unstaged is refused by `nv restore <id>`
-  ("from before this workspace last caught up"); only `nv checkout` gets it back, and nothing
-  says so.
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 - [ ] A header with two spaces before the date is refused where Git 2.43 takes it (Git never
@@ -104,8 +101,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 - [ ] A push the server merged (`merge=union`) does not warn that the commit's message was
   written before the commit it now sits on; a sync does.
-- [ ] A command that finishes a killed sync says "nothing else came from the ref" while it
-  writes files, and does not say that it folded commits.
 - [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
 - [ ] A publish that stops over a file the developer removed and the other writer edited exits
   2, not 1, with advice a developer that never commits cannot follow.

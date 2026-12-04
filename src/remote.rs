@@ -660,12 +660,25 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
 /// change, the same message and the same files: only the other line's commits are not in the
 /// ref's history, which is one line. The commits after it stand on it as it was sent.
 pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool) -> Result<Pushed> {
+  let mut finished = None;
+  let mut done = push_on(store, ws, author, flatten, &mut finished)?;
+  // What an arrival cut short did when the push finished it is said with what the push did.
+  // Where the push landed there is no sync left to take back, of that arrival's either.
+  let landed = done.synced.before.is_none();
+  done.synced = std::mem::take(&mut done.synced).after(finished);
+  if landed {
+    done.synced.before = None;
+  }
+  Ok(done)
+}
+
+fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, finished: &mut Option<Synced>) -> Result<Pushed> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
   not_undoing(ws)?;
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
-  resume(store, ws, &url, author)?;
+  *finished = resume(store, ws, &url, author)?;
   settled(store, ws)?;
   let mut done = Pushed::default();
   // The last push was not heard back from, and may have landed: where the workspace stands is
@@ -968,12 +981,48 @@ pub struct Synced {
   pub unstaged: Vec<String>,
   /// The state that keeps what was staged of them.
   pub unstaged_kept: Option<Id>,
+  /// Some of this is what an arrival a kill cut short did when this command finished it.
+  pub finished: bool,
+}
+
+impl Synced {
+  /// What the command did, after what the arrival it finished first did (`first`), as one: a
+  /// command that finished an arrival and then found nothing new said that nothing came (twelfth
+  /// round), while it wrote files.
+  fn after(self, first: Option<Synced>) -> Synced {
+    let Some(mut all) = first else { return self };
+    all.finished = true;
+    all.own_landed += self.own_landed;
+    all.moved_under.extend(self.moved_under);
+    all.commits += self.commits;
+    all.written += self.written;
+    all.removed += self.removed;
+    all.contents_fetched += self.contents_fetched;
+    all.large_fetched += self.large_fetched;
+    all.outside_view += self.outside_view;
+    all.merged += self.merged;
+    all.conflicts.extend(self.conflicts);
+    all.before = all.before.or(self.before);
+    all.folded = all.folded.max(self.folded);
+    all.cancelled += self.cancelled;
+    all.superseded += self.superseded;
+    all.unstaged.extend(self.unstaged);
+    all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
+    all
+  }
 }
 
 /// Bring the workspace to the ref's tip, keeping its own unpushed work on
 /// top. One request for the commits, and one for the contents of the files
 /// that changed inside the view, if any did.
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
+  let mut finished = None;
+  let synced = sync_on(store, ws, author, &mut finished)?;
+  Ok(synced.after(finished))
+}
+
+/// `sync`; what an arrival cut short did when this finished it goes into `finished`.
+fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut Option<Synced>) -> Result<Synced> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
   // Nothing moves while an undo is cut short: its files are half what it goes back to (the
@@ -981,10 +1030,9 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   not_undoing(ws)?;
   // An arrival a kill cut short is finished first, and where it leaves files with both versions,
   // that is what this sync did.
-  if let Some(done) = resume(store, ws, &url, author)?
-    && !done.conflicts.is_empty()
-  {
-    return Ok(done);
+  *finished = resume(store, ws, &url, author)?;
+  if finished.as_ref().is_some_and(|done| !done.conflicts.is_empty()) {
+    return Ok(Synced::default());
   }
   settled(store, ws)?;
   let knew = ws.pushed;
@@ -994,7 +1042,9 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   if !joining && !find_place(store, ws, &url, &name)? {
     return Ok(Synced::default());
   }
-  resume(store, ws, &url, author)?;
+  if let Some(done) = resume(store, ws, &url, author)? {
+    *finished = Some(done.after(finished.take()));
+  }
   let after = if joining { "-1".to_string() } else { ws.seq.to_string() };
   let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={after}")), None)?;
   if joining && status == 404 {
@@ -1341,7 +1391,16 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
       let (_, name) = remote_of(ws)?;
       let name = name.to_string();
       find_place(store, ws, url, &name)?;
-      arrive_from(store, ws, url, Tip { id, seq }, author, true, Staging::Unstage).map(Some)
+      // How many commits it brings: those of the ref's one line between where the workspace
+      // stands on it and the tip the arrival was for.
+      let (stood, mut at, mut commits) = (ws.pushed, Some(id), 0);
+      while let Some(commit) = at.filter(|commit| Some(*commit) != stood && commits < 65536) {
+        commits += 1;
+        at = Commit::parents_of(store, &commit)?.first().copied();
+      }
+      let mut done = arrive_from(store, ws, url, Tip { id, seq }, author, true, Staging::Unstage)?;
+      done.commits = commits;
+      Ok(Some(done))
     }
     _ => arrival_done(ws).map(|_| None),
   }
@@ -1393,12 +1452,11 @@ enum Staging {
 
 /// Move the workspace to `tip`, whose commits the store already has.
 fn arrive(store: &mut Store, ws: &mut Workspace, url: &str, tip: Tip, author: &str, staging: Staging) -> Result<Synced> {
-  if let Some(done) = resume(store, ws, url, author)?
-    && !done.conflicts.is_empty()
-  {
-    return Ok(done);
+  let finished = resume(store, ws, url, author)?;
+  if finished.as_ref().is_some_and(|done| !done.conflicts.is_empty()) {
+    return Ok(Synced::default().after(finished));
   }
-  arrive_from(store, ws, url, tip, author, false, staging)
+  Ok(arrive_from(store, ws, url, tip, author, false, staging)?.after(finished))
 }
 
 /// Commits put on the tip one by one: what was made, the one a clash belongs to, and which

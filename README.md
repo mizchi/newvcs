@@ -2905,6 +2905,18 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
   went on as if nothing were the matter, where `add` and `commit` refuse;
   now they say on stderr what was cut short and which command finishes
   it, and show what there is.
+- **A command that finishes a sync that was cut short says so, and what
+  that sync did.** `nv sync`, `nv push` and `git pull --rebase` finish an
+  arrival a kill interrupted before they do anything else, and then said
+  only what they did after it: "nothing else came from the ref", while
+  files were written and the workspace's commits were put on the tip.
+  What the finished arrival did is now counted with the rest, under
+  "finished the sync that was cut short".
+- **A restore that is refused says how to have the files all the same.**
+  A state from before the workspace last caught up is not somewhere
+  `restore` goes, and only `nv checkout` of it into a directory of its own
+  gives its files back; the refusal now ends with that command, with the
+  store and the state's id filled in.
 - **An object is read and written without making a zstd context for
   it.** The reviewers' timings (a full `log` 16 times Git's, `fsck` 3.6
   times, a diff of two revisions 4 times) came down to one thing: the

@@ -3237,8 +3237,12 @@ fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
     // What only looks says that it is looking at half a sync.
     let (code, said) = run("w2", "$NV git status --porcelain 2>&1 >/dev/null");
     assert!(code == 0 && said.contains("a sync was cut short") && said.contains("git pull --rebase"), "{said}");
-    let (code, said) = run("w2", finish);
+    let (code, said) = run("w2", &format!("{finish} 2>&1"));
     assert_eq!(code, 0, "{finish}: {said}");
+    // It says that it finished a sync, and what that sync did (twelfth round: "nothing else came
+    // from the ref", while it wrote files).
+    assert!(said.contains("finished the sync that was cut short") && said.contains("caught up 1 commit"), "{finish}: {said}");
+    assert!(!said.contains("nothing else came"), "{finish}: {said}");
     let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
     assert!(text.contains("W1") && text.contains("W2"), "{finish}: the workspace's own commit was lost: {text}");
     let (_, head) = run("w2", "$NV git show HEAD:a.txt");
@@ -3909,6 +3913,14 @@ fn going_back_or_syncing_does_not_bring_back_or_write_over_what_others_did() {
   let refused = workspace::restore_to(&mut bob.store, &mut bob.ws, before, AUTHOR, Look::Everywhere).unwrap_err();
   assert!(refused.contains("restore <dir> before-sync"), "{refused}");
   assert_eq!(bob.read("ann.txt").as_deref(), Some("ann\n"));
+  // What the state had is still to be had, beside the workspace, and the refusal says how
+  // (third pass: only `nv checkout` got it back, and nothing said so).
+  let advised = format!("nv checkout {} {} <new-dir>", bob.store.dir.display(), newvcs::hex(&before));
+  assert!(refused.contains(&advised), "{refused}");
+  let beside = root.join("bob-before");
+  let _ = std::fs::remove_dir_all(&beside);
+  workspace::checkout(&mut bob.store, before, &beside, Vec::new()).unwrap();
+  assert_eq!(std::fs::read_to_string(beside.join("a.txt")).unwrap(), "bob's\n");
   bob.commit("b: a");
   bob.push().unwrap();
   ann.sync().unwrap();

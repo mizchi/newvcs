@@ -1356,10 +1356,15 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.moved_under.is_empty()
     && s.unstaged.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
-    return "nothing else came from the ref".to_string();
+    return if s.finished {
+      "finished the sync that was cut short: it had brought everything, and nothing else came from the ref".to_string()
+    } else {
+      "nothing else came from the ref".to_string()
+    };
   }
   let mut text = format!(
-    "caught up {}: {} files written, {} removed, {} contents fetched, {} changes outside the view left alone",
+    "{}caught up {}: {} files written, {} removed, {} contents fetched, {} changes outside the view left alone",
+    if s.finished { "finished the sync that was cut short; " } else { "" },
     counted(s.commits, "commit"),
     s.written,
     s.removed,

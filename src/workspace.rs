@@ -3158,12 +3158,21 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       at = Commit::parents_of(store, &id)?.first().copied();
     }
     if !within {
+      // Its files are still to be had, in a directory of their own, and nothing else said so
+      // (thirteenth round, third pass).
+      let beside = format!(
+        "To have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+        store.dir.display(),
+        hex(&target)
+      );
       return Err(if crate::colocated::shared(&ws.root) {
-        "that state is from before Git moved this directory to other commits (a pull, a merge, another branch, a commit made with Git). Going back to its files would undo, in the next commit, what those commits did.\nTo see what that state had: nv since <dir> <state>\nTo go back to it and what it stood on, move Git there first (git switch, git reset), then restore."
-          .to_string()
+        format!(
+          "that state is from before Git moved this directory to other commits (a pull, a merge, another branch, a commit made with Git). Going back to its files would undo, in the next commit, what those commits did.\nTo see what that state had: nv since <dir> <state>\n{beside}\nTo go back to it and what it stood on, move Git there first (git switch, git reset), then restore."
+        )
       } else {
-        "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\nTo undo the last catching-up itself, files and all: nv restore <dir> before-sync\nTo see what that state had: nv since <dir> <state>"
-          .to_string()
+        format!(
+          "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\nTo undo the last catching-up itself, files and all: nv restore <dir> before-sync\nTo see what that state had: nv since <dir> <state>\n{beside}"
+        )
       });
     }
     // The commit the state stood on, of those the walk went past: the first that is published,
