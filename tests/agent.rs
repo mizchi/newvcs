@@ -309,6 +309,30 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
 }
 
 #[test]
+fn a_write_through_another_name_of_a_file_is_not_missed() {
+  // mizchi/newvcs#23: a write through a second hard link is reported, if at all, under that name.
+  let dir = workspace("hard-links");
+  let outside = dir.with_extension("outside");
+  let _ = std::fs::remove_dir_all(&outside);
+  std::fs::create_dir_all(&outside).unwrap();
+  let out = outside.display();
+  // A name outside the workspace from before the watcher starts: its first look finds the file has two.
+  ok(&dir, &format!("$NV mark . start && ln b.txt {out}/b && $NV watch . --start"));
+  // A name inside, made and written through while watched: reported as the new file only.
+  ok(&dir, "ln a.txt d/a-too.txt && sleep 0.2 && echo through >> d/a-too.txt");
+  assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nA d/a-too.txt");
+  ok(&dir, &format!("echo outside >> {out}/b"));
+  assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nM b.txt\nA d/a-too.txt");
+  ok(&dir, "$NV snapshot . --recorded && $NV watch . --stop");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // With no watcher, a hook that reports the new name only: the other is found all the same.
+  ok(&dir, "ln d/x.txt x-too.txt && echo hooked >> x-too.txt && $NV record . x-too.txt");
+  assert_eq!(ok(&dir, "$NV snapshot . --recorded >/dev/null && $NV status . 2>/dev/null"), "");
+  assert!(ok(&dir, "$NV since . start --recorded").contains("M d/x.txt"));
+  std::fs::remove_dir_all(&outside).unwrap();
+}
+
+#[test]
 fn a_command_killed_at_any_moment_leaves_a_workspace_that_works() {
   let dir = workspace("killed");
   ok(&dir, "echo good > a.txt && $NV mark . green");
@@ -401,6 +425,296 @@ fn forks_that_commit_at_once_share_a_store_without_harming_it() {
   }
 }
 
+/// mizchi/newvcs#37: with no Git beside the workspace, an alias the user keeps in their own Git
+/// configuration is expanded as Git expands it, quotes and all.
+#[test]
+fn an_alias_of_the_users_own_configuration_is_expanded() {
+  let dir = fresh("alias");
+  std::fs::write(
+    dir.join("gitconfig"),
+    "[user]\n\tname = Al\n\temail = al@example.com\n[alias]\n\tlg = log --format=\\\"%s by %an\\\" # short\n\tsave = \"!f() { $NV git add -A && $NV git commit -q -m \\\"$1\\\"; }; f\"\n",
+  )
+  .unwrap();
+  let with = "export GIT_CONFIG_GLOBAL=$PWD/../gitconfig; unset GIT_AUTHOR_NAME GIT_COMMITTER_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL";
+  ok(&dir, &format!("mkdir ws && cd ws && {with} && $NV git init -q -b main . && echo a > a.txt && $NV git save 'the first one'"));
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git lg")), "the first one by Al");
+  // A command of Git's that nv does not speak is refused, whatever alias bears its name.
+  std::fs::write(dir.join("gitconfig"), "[alias]\n\tstash = status\n\tnope = frobnicate\n").unwrap();
+  for (words, wanted) in [("stash", "`git stash` is not supported"), ("nope", "`git frobnicate` is not supported")] {
+    let (code, said) = code_of(&dir, &format!("cd ws && {with} && $NV git {words}"));
+    assert_eq!(code, 125, "{said}");
+    assert!(said.contains(wanted), "{said}");
+  }
+}
+
+/// mizchi/newvcs#37: a pattern that is also the name of a file. Git before 2.50 asked the pattern
+/// about nothing after the file of that name; Git since adds everything the pattern matches, and
+/// so does nv. (Found by the macOS job, whose Git is 2.56 where the one here is 2.43: the two
+/// disagree, so no case of `tests/git-compat` can say it.)
+#[test]
+fn a_pattern_that_is_also_a_files_name_matches_what_it_matches() {
+  let dir = fresh("pattern-name");
+  ok(&dir, "mkdir ws && cd ws && $NV git init -q -b main . && echo a > 'w*.txt' && echo b > wx.txt && echo c > wy.txt && echo d > v.txt");
+  ok(&dir, "cd ws && $NV git add 'w*.txt'");
+  assert_eq!(ok(&dir, "cd ws && $NV git status --porcelain"), "A  w*.txt\nA  wx.txt\nA  wy.txt\n?? v.txt");
+}
+
+/// mizchi/newvcs#37: with no Git beside the workspace no filter is run, and a file under one
+/// (`filter=lfs`) was published as it was on disk, where Git publishes what the filter makes of
+/// it: the file itself, where a pointer belongs. Publishing such a file is refused now, by `nv
+/// commit` and by `nv git add`, and the path named; recording it is not, nor removing it.
+#[test]
+fn a_file_under_a_filter_is_not_published_as_it_is_on_disk() {
+  let dir = fresh("filters");
+  ok(
+    &dir,
+    "$NV git init -q -b main . && printf '[attr]big filter=lfs\\n*.bin filter=lfs\\n*.dat big\\n' > .gitattributes \
+     && mkdir sub && echo '*.bin -filter' > sub/.gitattributes && echo t > t.txt && $NV commit . attrs",
+  );
+  // By nv's own commit: refused, the path and the filter named, nothing committed, the file kept.
+  ok(&dir, "echo real > a.bin && echo plain > sub/x.bin && echo two >> t.txt");
+  let (code, said) = code_of(&dir, "$NV commit . one");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("a.bin") && said.contains("filter=lfs") && said.contains("nv adopt") && !said.contains("x.bin"), "{said}");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "attrs");
+  assert_eq!(ok(&dir, "cat a.bin && $NV git status --porcelain"), "real\n M t.txt\n?? a.bin\n?? sub/x.bin");
+  // Recording is not publishing: a snapshot takes it as any file.
+  ok(&dir, "$NV snapshot . >/dev/null");
+  // A macro that sets the filter is a filter too.
+  ok(&dir, "mv a.bin a.dat");
+  let (code, said) = code_of(&dir, "$NV commit . one");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("a.dat") && said.contains("filter=lfs"), "{said}");
+  // By `nv git`: `add`, and a commit that adds what is tracked, are refused as what is not spoken.
+  let (code, said) = code_of(&dir, "$NV git add a.dat");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("not supported") && said.contains("a.dat") && said.contains("filter=lfs"), "{said}");
+  let (code, said) = code_of(&dir, "$NV git add -A");
+  assert_eq!(code, 125, "{said}");
+  assert_eq!(ok(&dir, "echo is && $NV git status --porcelain"), "is\n M t.txt\n?? a.dat\n?? sub/x.bin", "nothing was staged");
+  // Without the file, the rest is published; a nearer rule that takes the filter off is heard.
+  ok(&dir, "mv a.dat ../agent-filters-kept && $NV commit . two");
+  assert_eq!(ok(&dir, "$NV git log --format=%s && $NV git status --porcelain"), "two\nattrs");
+  // The way through that is said: without the rule the file is published as it is. With the
+  // rule back, changing it is refused (`commit -a` too) and removing it is not.
+  ok(&dir, "mv ../agent-filters-kept a.bin && echo t > .gitattributes && $NV commit . three");
+  ok(&dir, "echo '*.bin filter=lfs' > .gitattributes && $NV commit . four && echo more >> a.bin");
+  let (code, said) = code_of(&dir, "$NV git commit -q -am five");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("a.bin"), "{said}");
+  ok(&dir, "rm a.bin && $NV commit . five");
+  assert_eq!(ok(&dir, "$NV git log --format=%s | head -1 && $NV git status --porcelain"), "five");
+}
+
+/// Beside Git the commit is Git's, and so are the filters: nothing of this is refused there.
+#[test]
+fn beside_git_a_file_under_a_filter_is_gits_to_filter() {
+  let dir = fresh("filters-beside-git");
+  ok(
+    &dir,
+    "git init -q -b main . && git config user.name t && git config user.email t@example.com \
+     && git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge cat \
+     && echo '*.up filter=up' > .gitattributes && git add -A && git commit -q -m attrs && $NV adopt . >/dev/null",
+  );
+  ok(&dir, "echo shout > a.up && $NV commit . one >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:a.up && git status --porcelain"), "SHOUT");
+}
+
+/// mizchi/newvcs#37: with no Git beside the workspace `nv git` runs no hooks, and went ahead as if
+/// there were none. Where the configuration names a directory of hooks and Git would run one of
+/// them, the command is now refused and says which: a commit nobody checked is not `git commit`.
+#[test]
+fn a_hook_git_would_run_is_not_passed_over_in_silence() {
+  let dir = fresh("hooks");
+  ok(
+    &dir,
+    "mkdir hooks ws && printf '#!/bin/sh\\necho ran >> \"$(dirname \"$0\")/../ran\"\\n' > hooks/pre-commit && chmod +x hooks/pre-commit",
+  );
+  // One that may not be run is no hook to Git.
+  ok(&dir, "cp hooks/pre-commit hooks/post-commit && chmod -x hooks/post-commit");
+  std::fs::write(dir.join("gitconfig"), format!("[core]\n\thooksPath = {}\n", dir.join("hooks").display())).unwrap();
+  let with = "export GIT_CONFIG_GLOBAL=$PWD/../gitconfig";
+  ok(&dir, &format!("cd ws && {with} && $NV git init -q -b main . && echo a > a.txt && $NV git add a.txt"));
+  let (code, said) = code_of(&dir, &format!("cd ws && {with} && $NV git commit -q -m one"));
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("pre-commit") && said.contains("--no-verify") && said.contains("core.hooksPath"), "{said}");
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git status --porcelain")), "A  a.txt", "nothing was committed");
+  // Told to leave out what `--no-verify` leaves out, it commits, as Git would.
+  ok(
+    &dir,
+    &format!(
+      "cd ws && {with} && $NV git commit --no-verify -q -m one && echo b > b.txt && $NV git add b.txt && $NV git commit -n -q -m two"
+    ),
+  );
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git log --format=%s")), "two\none");
+  // A hook `--no-verify` does not leave out is still in the way.
+  ok(&dir, "chmod +x hooks/post-commit");
+  let (code, said) =
+    code_of(&dir, &format!("cd ws && {with} && echo c > c.txt && $NV git add c.txt && $NV git commit --no-verify -q -m three"));
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("post-commit") && !said.contains("--no-verify"), "{said}");
+  // nv's own commands are not Git's, and never ran a hook.
+  ok(&dir, &format!("cd ws && {with} && $NV snapshot . >/dev/null && $NV status . >/dev/null"));
+  // And the workspace can say that none is to be run in it.
+  ok(&dir, &format!("cd ws && {with} && $NV git config core.hooksPath /dev/null && $NV git commit -q -m three"));
+  assert_eq!(ok(&dir, &format!("cd ws && {with} && $NV git log --format=%s")), "three\ntwo\none");
+  assert!(!dir.join("ran").exists(), "nv ran a hook");
+}
+
+/// mizchi/newvcs#35: where the file system has no clones, a fork copied the store that is inside
+/// the workspace, byte for byte (390 MB for oxc). What is only ever appended to is now one file
+/// under two names; the refs, which are each workspace's own, are not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_has_the_stores_bytes_once_and_refs_of_its_own() {
+  use std::os::unix::fs::MetadataExt;
+  let dir = fresh("fork-store");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && for i in $(seq 1 40); do echo \"line $i\" > f$i.txt; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  // On a file system that clones, the copy is a clone and nothing is to be shared.
+  let clones = sh_with(&dir, "echo x > probe && cp --reflink=always probe probe2 2>/dev/null", "").status.success();
+  ok(&dir, "$NV fork main copy >/dev/null");
+  let same = |name: &str| {
+    let at = |ws: &str| std::fs::metadata(dir.join(ws).join(".nv/store").join(name)).unwrap();
+    (at("main").ino(), at("main").dev()) == (at("copy").ino(), at("copy").dev())
+  };
+  if !clones {
+    for name in ["objects.seg", "git.map", "roots.map"] {
+      assert!(same(name), "{name} is copied, where it could be one file under two names");
+    }
+  }
+  assert!(!same("refs/heads/main"), "a branch is each workspace's own");
+  // Each goes on along its own line, under the same branch name, and sees its own commits.
+  ok(&dir, "echo main > main/f1.txt && $NV git -C main commit -q -am 'in main'");
+  ok(&dir, "echo copy > copy/f2.txt && $NV git -C copy commit -q -am 'in copy'");
+  ok(&dir, "echo more > copy/f3.txt && $NV git -C copy commit -q -am 'more in copy'");
+  assert_eq!(ok(&dir, "$NV git -C main log --format=%s"), "in main\nbase");
+  assert_eq!(ok(&dir, "$NV git -C copy log --format=%s"), "more in copy\nin copy\nbase");
+  for ws in ["main", "copy"] {
+    ok(&dir, &format!("$NV git -C {ws} fsck && $NV verify {ws}/.nv/store"));
+    assert_eq!(ok(&dir, &format!("$NV status {ws} 2>/dev/null")), "");
+  }
+  // A fork of the fork, and the first of them gone: what is left stands by itself.
+  ok(&dir, "$NV fork copy third >/dev/null && rm -rf main copy");
+  assert_eq!(ok(&dir, "$NV git -C third log --format=%s"), "more in copy\nin copy\nbase");
+  ok(&dir, "echo third > third/f4.txt && $NV git -C third commit -q -am 'in third' && $NV git -C third fsck && $NV verify third/.nv/store");
+  assert_eq!(ok(&dir, "$NV git -C third show HEAD~3:f1.txt"), "line 1");
+}
+
+#[test]
+fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
+  // mizchi/newvcs#24: between the look that brings the index up to date and the copy, a file is
+  // rewritten and given back its size and time. The fork has the new bytes; its index must not
+  // vouch for the old ones.
+  let dir = fresh("fork-race");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && echo aaaa > a.txt && echo b > b.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  // Written long ago, and looked at once since: the index vouches for both by their size and times.
+  ok(&dir, "touch -t 202009131226.40 main/a.txt main/b.txt && sleep 1 && $NV status main && $NV status main");
+  ok(
+    &dir,
+    "(NV_PAUSE_AT=fork-looked $NV fork main copy >/dev/null) & sleep 1 && cp -p main/a.txt was && echo bbbb > main/a.txt && touch -r was main/a.txt && wait",
+  );
+  assert_eq!(std::fs::read_to_string(dir.join("copy/a.txt")).unwrap(), "bbbb\n");
+  assert_eq!(ok(&dir, "$NV status copy 2>/dev/null"), "M a.txt");
+  assert_eq!(ok(&dir, "$NV status main 2>/dev/null"), "M a.txt");
+}
+
+#[test]
+fn going_back_gives_files_the_line_endings_they_had() {
+  // mizchi/newvcs#25: under `eol=crlf`, a file of LF lines, or of mixed ones, is recorded as Git
+  // stores it; going back to it wrote what the rule makes of that, not what was there.
+  let dir = fresh("line-endings");
+  ok(
+    &dir,
+    "$NV git init -q -b main . && printf '*.txt eol=crlf\\n' > .gitattributes && printf 'one\\r\\ntwo\\r\\n' > a.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  ok(
+    &dir,
+    "printf 'lf one\\nlf two\\n' > a.txt && $NV mark . lf && printf 'mixed\\r\\nlf\\n' > a.txt && $NV mark . mixed && printf 'later\\r\\n' > a.txt",
+  );
+  ok(&dir, "$NV restore . lf");
+  assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"lf one\nlf two\n");
+  ok(&dir, "$NV restore . mixed");
+  assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"mixed\r\nlf\n");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // What is published is what Git stores, whatever the file's line endings.
+  ok(&dir, "$NV restore . lf && $NV commit . lf");
+  assert_eq!(sh_with(&dir, "$NV git show HEAD:a.txt", "").stdout, b"lf one\nlf two\n");
+}
+
+/// Bytes cut from the end of a file, as a disk that filled or a copy cut short leaves it.
+fn cut(file: &Path, to: u64) {
+  std::fs::OpenOptions::new().write(true).open(file).unwrap().set_len(to).unwrap();
+}
+
+#[test]
+fn a_copy_of_the_store_takes_what_was_appended_and_gives_back_what_was_cut() {
+  // mizchi/newvcs#26: the store is one segment, and bytes cut from its end take the last commits.
+  let dir = workspace("store-copy");
+  let copy = dir.with_extension("copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  let to = copy.display();
+  ok(&dir, &format!("$NV mirror .nv/store {to}"));
+  let first = std::fs::metadata(copy.join("objects.seg")).unwrap().len();
+  assert_eq!(first, std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len());
+  // Again with nothing new: nothing is copied.
+  assert!(ok(&dir, &format!("$NV mirror .nv/store {to}")).contains("copied 0 bytes"));
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam two && $NV git branch side && echo a3 > a.txt && $NV git commit -qam three");
+  let said = ok(&dir, &format!("$NV mirror .nv/store {to}"));
+  let whole = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  assert!(said.contains(&format!("copied {} bytes", whole - first)), "{said}");
+  assert_eq!(std::fs::metadata(copy.join("objects.seg")).unwrap().len(), whole);
+  let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
+  // Bytes cut from the end of the store, the last of them half a record: the last commits are gone.
+  cut(&dir.join(".nv/store/objects.seg"), first + (whole - first) / 3);
+  let (code, _) = code_of(&dir, "$NV verify .nv/store");
+  assert_ne!(code, 0);
+  // A copy is never made shorter, or of something else.
+  let (code, said) = code_of(&dir, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("nv recover"), "{said}");
+  assert_eq!(std::fs::metadata(copy.join("objects.seg")).unwrap().len(), whole);
+  let other = fresh("store-copy-other");
+  ok(&other, "$NV git init -q -b main . && echo other > o.txt && $NV git add -A && $NV git commit -q -m other");
+  let (code, said) = code_of(&other, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  let (code, said) = code_of(&dir, &format!("mkdir -p {to}.junk && echo x > {to}.junk/x && $NV mirror .nv/store {to}.junk"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  // Given back from the copy: every commit, with its Git id, and the branches that name them.
+  let said = ok(&dir, &format!("$NV recover .nv/store {to}"));
+  assert!(said.contains("recovered"), "{said}");
+  ok(&dir, "$NV verify .nv/store");
+  assert_eq!(ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side"), log);
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  // And copied on from there as before.
+  ok(&dir, &format!("echo a4 > a.txt && $NV git commit -qam four && $NV mirror .nv/store {to}"));
+  ok(&dir, &format!("$NV verify {to}"));
+  // Cut again, and written to after the cut: the store is no longer what the copy begins with.
+  // What it lost is put back object by object; a copy of it is then made afresh.
+  let log = ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side");
+  let whole = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  cut(&dir.join(".nv/store/objects.seg"), whole - 200);
+  ok(
+    &dir,
+    "git init -q -b main ../store-copy-git && cd ../store-copy-git && echo g > g && git add g && git commit -qm g && $NV import . ../agent-store-copy/.nv/store >/dev/null",
+  );
+  let said = ok(&dir, &format!("$NV recover .nv/store {to}"));
+  assert!(said.contains("recovered"), "{said}");
+  ok(&dir, "$NV verify .nv/store");
+  assert_eq!(ok(&dir, "$NV git log --format='%H %s' main && $NV git log --format='%H %s' side"), log);
+  let (code, said) = code_of(&dir, &format!("$NV mirror .nv/store {to}"));
+  assert!(code != 0 && said.contains("not a copy of"), "{said}");
+  ok(&dir, &format!("$NV mirror .nv/store {to}.again && $NV verify {to}.again"));
+  let _ = std::fs::remove_dir_all(copy.with_extension("copy.again"));
+  let _ = std::fs::remove_dir_all(dir.with_file_name("store-copy-git"));
+  let _ = std::fs::remove_dir_all(&copy);
+  let _ = std::fs::remove_dir_all(copy.with_extension("copy.junk"));
+}
+
 #[test]
 fn files_written_outside_a_view_are_pointed_out() {
   let dir = fresh("outside-view");
@@ -441,7 +755,16 @@ fn a_command_given_wrongly_says_what_was_wrong_and_does_nothing() {
   assert_eq!(ok(&dir, "$NV log . | grep -c snapshot || true"), "0", "none of those recorded anything");
   // Help and version are answers, not errors.
   assert!(ok(&dir, "$NV --version").starts_with("nv "));
-  assert!(ok(&dir, "$NV help").contains("nv snapshot <dir>") && ok(&dir, "$NV --help").contains("nv commit <dir>"));
+  // `nv help` is what a writer reads first, and every turn after carries it: the everyday
+  // commands, in a few lines, and where the rest is (`eval/agent-bench`: 8 KB, read by every
+  // writer, was most of what nv's writers read beyond Git's).
+  let short = ok(&dir, "$NV help");
+  assert!(short.len() < 2000, "{} bytes", short.len());
+  for command in ["nv commit <dir>", "nv push <dir>", "nv sync <dir>", "nv pending <dir>", "nv restore <dir>", "nv help all"] {
+    assert!(short.contains(command), "{command}: {short}");
+  }
+  assert_eq!(ok(&dir, "$NV --help"), short);
+  assert!(ok(&dir, "$NV help all").contains("nv snapshot <dir> [--recorded | --tracked]"));
   assert_eq!(ok(&dir, "$NV snapshot --help | head -1"), "nv snapshot <dir> [--recorded | --tracked]");
   assert_eq!(ok(&dir, "$NV help snapshot | head -1"), "nv snapshot <dir> [--recorded | --tracked]");
   // States counted back reach behind the first one recorded here, to the commit the work began on.
@@ -450,6 +773,9 @@ fn a_command_given_wrongly_says_what_was_wrong_and_does_nothing() {
   ok(&dir, "$NV restore . '~2' >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt"), "a1");
   assert!(!sh_with(&dir, "$NV restore . '~40'", "").status.success());
+  // After `--`, a message may begin with `-` (mizchi/newvcs#14).
+  ok(&dir, "echo a4 > a.txt && $NV commit . -- -x >/dev/null");
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "-x");
 }
 
 #[test]
@@ -1287,6 +1613,10 @@ fn a_watched_writer_gets_a_commit_for_each_state_that_passes() {
   let waited = ok(&dir, "$NV pending . --wait");
   assert!(waited.contains("did not pass (unit did not)"), "{waited}");
   assert_eq!(waited.matches("checkpoint: unit passed").count(), 1, "{waited}");
+  // The runners it started are gone once they are done, not left for it to reap when it stops:
+  // a watcher left running for days would fill the process table with them.
+  std::thread::sleep(std::time::Duration::from_millis(500));
+  assert_eq!(ok(&dir, "ps -axo ppid=,stat= | awk -v w=$(cat .nv/watch.pid) '$1 == w && $2 ~ /Z/' | wc -l | tr -d ' '"), "0");
   ok(&dir, "$NV watch . --stop >/dev/null");
 }
 
@@ -1360,6 +1690,34 @@ fn a_note_names_the_next_commit_the_conditions_pass_on() {
   assert_eq!(ok(&dir, "$NV git show --name-only --format= HEAD"), "three");
   // A note is a line that says something.
   assert_ne!(code_of(&dir, "$NV note . '  ' 2>&1").0, 0);
+}
+
+/// A supervisor's line to a writer that runs no version control (`nv tell`): it reaches the writer
+/// the next time anything of nv's speaks to it there, once: `nv inbox`, `nv note`, or the hook
+/// behind each of a Claude Code session's tool calls.
+#[test]
+fn a_line_told_to_a_writer_reaches_it_once() {
+  let dir = workspace("inbox");
+  assert_eq!(ok(&dir, "$NV inbox ."), "nothing has been told here");
+  ok(&dir, "$NV tell . 'Leave README.md to me' && $NV tell . 'wrap goes first'");
+  assert_eq!(ok(&dir, "$NV inbox ."), "told: Leave README.md to me\ntold: wrap goes first");
+  assert_eq!(ok(&dir, "$NV inbox ."), "nothing has been told here");
+  // A note says what it did, and then what was told.
+  ok(&dir, "$NV tell . 'Stop after this step'");
+  let said = ok(&dir, "echo 2 > two && $NV note . 'Add two'");
+  assert!(said.ends_with("told: Stop after this step"), "{said}");
+  assert!(!ok(&dir, "$NV note . 'Add two again'").contains("told:"));
+  // The hook hands it to the session as context for its next turn.
+  ok(&dir, "$NV tell . 'Run the tests'");
+  let event = format!(r#"{{"tool_name":"Bash","tool_input":{{"command":"ls"}},"cwd":"{}"}}"#, dir.display());
+  let said = ok(&dir, &format!("printf '%s' '{event}' | $NV hook claude"));
+  let answer: serde_json::Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+  assert_eq!(answer["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+  assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("Run the tests"), "{said}");
+  assert_eq!(ok(&dir, "$NV inbox ."), "nothing has been told here");
+  // A line is one line that says something.
+  assert_ne!(code_of(&dir, "$NV tell . ' '").0, 0);
+  assert_ne!(code_of(&dir, "$NV tell . \"two\nlines\"").0, 0);
 }
 
 /// Every note a writer gives reaches a commit (twelfth round: 110 of 184 did not). A note waits
@@ -1450,4 +1808,37 @@ fn status_says_what_commits_what_is_recorded() {
   ok(&dir, "printf '[checks.unit]\\nrun = \"true\"\\n[commit]\\neach = true\\n' > nv.toml");
   let said = ok(&dir, "$NV snapshot . >/dev/null && $NV status . 2>&1");
   assert!(said.contains("committed as the conditions pass on them") && !said.contains("`nv commit` publishes them"), "{said}");
+}
+
+#[test]
+fn a_name_changed_only_in_case_is_one_change_whatever_the_file_system() {
+  // mizchi/newvcs#9. On a file system that folds case, `D` and `d` are one directory, and the
+  // tree has to say which spelling is on disk, once.
+  let dir = workspace("case-only");
+  ok(&dir, "$NV mark . before >/dev/null");
+  ok(&dir, "mv d tmp-d && mv tmp-d D && mv a.txt tmp-a && mv tmp-a A.txt");
+  let folds = ok(&dir, "test -e a.TXT && echo yes || echo no") == "yes";
+  ok(&dir, "$NV commit . 'case only' >/dev/null 2>&1 || true");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "$NV git status --porcelain"), "");
+  if folds {
+    // One file to the file system, one path to nv, under the name it had: as Git with
+    // `core.ignorecase` keeps it, whatever spelling the file has on disk now.
+    assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+    ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
+    assert_eq!(ok(&dir, "$NV since . before"), "M a.txt");
+    return;
+  }
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "A.txt\nD/x.txt\nb.txt");
+  // Going back writes the names as they were, removing the other spelling first.
+  ok(&dir, "$NV mark . after >/dev/null && $NV restore . before >/dev/null");
+  assert_eq!(ok(&dir, "ls | grep -v '^\\.' | tr '\\n' ' '"), "a.txt b.txt d");
+  assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "a1\nx1");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  ok(&dir, "$NV restore . after >/dev/null");
+  assert_eq!(ok(&dir, "ls | grep -v '^\\.' | tr '\\n' ' '"), "A.txt D b.txt");
+  assert_eq!(ok(&dir, "cat A.txt D/x.txt"), "a1\nx1");
+  // A snapshot of a file reported under the other spelling records the spelling on disk.
+  ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV since . after"), "M A.txt");
 }

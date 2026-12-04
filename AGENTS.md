@@ -53,7 +53,7 @@ the README or undone. "Tree" means the files of one commit.
 | Server push | paths in the push | how far behind the pusher is, how many commits the push has | 4–6 ms with one content; 74 ms for 1,000 paths and their contents |
 | Writes to the bucket for a push | 1, and 1 for each large file, and 1 more where the server merged a `merge=union` path | how many files the push has | 200 files: 1 write |
 | Linking a directory of another repository | nothing stored but one change | files and bytes of the directory | 464 bytes for 14,716 files, 119 MB |
-| Pushing a linked directory | its tree objects, and the files the server cannot find | bytes of files the repository it came from has | 833 ms for oxc, 1 content sent |
+| Pushing a linked directory | its tree objects, and the files the server cannot find | bytes of files the repository it came from has | 833 ms for oxc, 1 content sent (before the server walked the directory for its links) |
 | Three-way merge of a file | its lines | | 4.7 ms for 58,000 lines |
 
 `status` is the one place where the whole tree is walked, and only because
@@ -81,7 +81,10 @@ tracked asks about what is tracked.
 - **A tree is one object per directory**, and a directory's id says
   everything below it. That is what makes a view of part of the tree sound.
 - **The store is append-only.** Opening it writes nothing. Only a command
-  that appends may cut a torn end.
+  that appends may cut a torn end. A fork may have the store's logs as the
+  same files under a second name, so nothing writes one of them anywhere
+  but at its end, and what would rewrite one writes a new file in its
+  place.
 - **A snapshot is private and a commit is published.** Recording often must
   not make history noisy. A snapshot never reaches Git, a server or
   `nv git log`; to those it is an uncommitted change.
@@ -111,7 +114,9 @@ tracked asks about what is tracked.
   nothing twice. A tree is checked as strictly as a commit: a directory
   set whole is written where its names say. A server is not trusted to
   have checked, nor a client. An object read from the store is hashed
-  before it is used. The server keeps what kind of object each id it was
+  before it is used. A content that comes compressed is named by what is
+  in it, and held to the size it was said to be before it is unpacked:
+  16 MB at most, on a server and on a client. The server keeps what kind of object each id it was
   handed is, and takes only one line of commits for a ref. Paths are 1,024
   bytes at most, counted from where a directory is set and, on a client,
   from where the workspace is; two names a case-folding, normalizing file
@@ -122,6 +127,13 @@ tracked asks about what is tracked.
   writes through a link. A check is made at every arrival, not once per
   object. A ref only goes forward, as a client sees it, whether from a
   sync or from the answer to a push.
+- **The server knows who asks before it reads what they sent.** Every
+  request bears a key; one that may not write is refused before its body
+  is read, so nothing of it reaches the bucket. A key is kept as its hash
+  and said once. A server given no key of its own takes nothing. On a
+  client a key lives outside every workspace, goes only to the address it
+  was kept for, and never over plain http to another machine. A key taken
+  back is refused by the next request, not some seconds later.
 - **nv removes only what it can give back.** A file it tracks is recorded
   before it is written over. A file it does not track, or may not read,
   is never removed or written over to make way: the command refuses and

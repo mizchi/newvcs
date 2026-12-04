@@ -15,9 +15,12 @@
 //!
 //! - The index is kept as the paths where it differs from `HEAD`, not as a
 //!   list of every file.
-//! - A merge stops for someone to settle only where lines of text met. Other
-//!   conflicts (a file deleted on one side, a binary file) are refused.
-//! - `.gitattributes` is read for line endings only.
+//! - A merge stops for someone to settle where lines of text met, or where both sides changed a
+//!   file that is not merged by lines (a binary one, or one `.gitattributes` says so of). Other
+//!   conflicts (a file deleted on one side) are refused.
+//! - `.gitattributes` is read for line endings and for how a path is merged. No filter is run: a
+//!   file at a path under one (`filter=<name>`) is not staged from the disk, and the command is refused.
+//! - No hook is run: a command Git would run a configured one for is refused.
 //! - `clone`, `fetch`, `pull` and `push` work against a Git repository on
 //!   this machine, by reading and writing its objects.
 
@@ -41,6 +44,14 @@ struct Fail {
 }
 
 type Res<T> = std::result::Result<T, Fail>;
+
+/// What kind of ref a name was found to be.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Named {
+  Branch,
+  Tag,
+  Remote,
+}
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   // `what` is a command line, or one whose own closing mark is followed by words about it.
@@ -85,6 +96,7 @@ impl State {
       (a, b) if a == b => None,
       (None, _) => Some('A'),
       (_, None) => Some('D'),
+      (Some(a), Some(b)) if kind(a.mode) != kind(b.mode) => Some('T'),
       _ => Some('M'),
     }
   }
@@ -95,6 +107,9 @@ impl State {
       return Some('U');
     }
     match (self.index.is_some(), self.disk_is_index, self.on_disk()) {
+      (true, false, true) if self.index.zip(self.disk.as_ref()).is_some_and(|(index, (mode, _))| kind(index.mode) != kind(*mode)) => {
+        Some('T')
+      }
       (true, false, true) => Some('M'),
       (true, false, false) => Some('D'),
       _ => None,
@@ -108,6 +123,13 @@ impl State {
   fn untracked(&self) -> bool {
     self.index.is_none() && self.disk.is_some()
   }
+}
+
+/// What kind of thing a mode says is there (a file, a link, a commit of another repository),
+/// apart from whether it may run: a change of kind is what Git calls a type change
+/// (mizchi/newvcs#11: shown as modified).
+fn kind(mode: u32) -> u32 {
+  mode & 0o170000
 }
 
 /// The mode and bytes of a file at `path`, if a file (or a link) is there and can be read.
@@ -155,7 +177,7 @@ fn caught_up(store: &mut Store, ws: &Workspace) -> Res<()> {
   // Only forwards, and only along first parents: the commits this workspace made on the branch.
   let mut at = head;
   for _ in 0..4096 {
-    let Some(parent) = Commit::load(store, &at)?.parents.first().copied() else { break };
+    let Some(parent) = Commit::parents_of(store, &at)?.first().copied() else { break };
     if Some(parent) == tip {
       store.compare_and_set_ref(&format!("heads/{name}"), tip, head)?;
       store.flush()?;
@@ -170,7 +192,7 @@ fn caught_up(store: &mut Store, ws: &Workspace) -> Res<()> {
     let last = |id: &Id| logged.iter().rposition(|(_, what, at)| what == "commit" && *at == hex(id));
     if let (Some(replaced), Some(replacing)) = (last(&tip), last(&head))
       && replaced < replacing
-      && Commit::load(store, &tip)?.parents == Commit::load(store, &head)?.parents
+      && Commit::parents_of(store, &tip)? == Commit::parents_of(store, &head)?
     {
       store.compare_and_set_ref(&format!("heads/{name}"), Some(tip), head)?;
       store.flush()?;
@@ -251,17 +273,30 @@ impl Repo {
   }
 
   fn set_follows(&self, branch: &str) -> Res<()> {
-    if !self.follows(branch) {
-      let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-      text.push_str(&format!("{branch}\n"));
-      crate::write_whole(&self.meta("git-upstream"), text)?;
+    if let Some((name, Some(text))) = self.follows_noted(branch) {
+      crate::write_whole(&self.meta(&name), text)?;
     }
     Ok(())
+  }
+
+  /// `set_follows`, as a note of Git's state for a move to write.
+  fn follows_noted(&self, branch: &str) -> Option<(String, Option<Vec<u8>>)> {
+    if self.follows(branch) {
+      return None;
+    }
+    let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+    text.push_str(&format!("{branch}\n"));
+    Some(("git-upstream".to_string(), Some(text.into_bytes())))
   }
 
   fn set_branch(&self, name: &str) -> Res<()> {
     crate::write_whole(&self.meta("git-head"), format!("ref: {name}\n"))?;
     Ok(())
+  }
+
+  /// `set_branch`, as a note of Git's state for a move to write.
+  fn branch_noted(name: &str) -> (String, Option<Vec<u8>>) {
+    ("git-head".to_string(), Some(format!("ref: {name}\n").into_bytes()))
   }
 
   fn branch_tip(&self, name: &str) -> Option<Id> {
@@ -309,15 +344,51 @@ impl Repo {
     staged
   }
 
-  /// The paths a merge could not settle, until each is added.
+  /// The paths a merge could not settle, until each is added; and those a pull with --rebase
+  /// held out of the commit it stopped at, until each is added (eighth pass: one settled to the
+  /// other writer's version was taken as added, and `commit` ended the stop with nothing added).
   fn unmerged(&self) -> std::collections::BTreeSet<Vec<u8>> {
-    std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect()
+    let mut paths: std::collections::BTreeSet<Vec<u8>> =
+      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect();
+    if let Some((id, held)) = workspace::stopped_at(&self.ws.root) {
+      let settled = self.settled(&id);
+      paths.extend(held.into_iter().filter(|path| !settled.contains(path)));
+    }
+    paths
+  }
+
+  /// Of the files held out of the commit `id`, those added since: the note names the commit, so
+  /// that it is not taken for another stop's.
+  fn settled(&self, id: &Id) -> std::collections::BTreeSet<Vec<u8>> {
+    let text = std::fs::read_to_string(self.meta("git-settled")).unwrap_or_default();
+    let mut lines = text.lines();
+    match lines.next() == Some(hex(id).as_str()) {
+      true => lines.filter_map(unhex).collect(),
+      false => Default::default(),
+    }
   }
 
   fn set_unmerged(&self, paths: &std::collections::BTreeSet<Vec<u8>>) -> Res<()> {
-    let text: String = paths.iter().map(|p| format!("{}\n", hex(p))).collect();
-    crate::write_whole(&self.meta("git-unmerged"), text)?;
+    for (name, text) in self.unmerged_noted(paths) {
+      if let Some(text) = text {
+        crate::write_whole(&self.meta(&name), text)?;
+      }
+    }
     Ok(())
+  }
+
+  /// `set_unmerged`, as notes of Git's state for a move to write.
+  fn unmerged_noted(&self, paths: &std::collections::BTreeSet<Vec<u8>>) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut noted = Vec::new();
+    let held = workspace::stopped_at(&self.ws.root);
+    let held_paths: std::collections::BTreeSet<&Vec<u8>> = held.iter().flat_map(|(_, paths)| paths).collect();
+    if let Some((id, held)) = &held {
+      let settled: String = held.iter().filter(|path| !paths.contains(*path)).map(|p| format!("{}\n", hex(p))).collect();
+      noted.push(("git-settled".to_string(), Some(format!("{}\n{settled}", hex(id)).into_bytes())));
+    }
+    let text: String = paths.iter().filter(|path| !held_paths.contains(path)).map(|p| format!("{}\n", hex(p))).collect();
+    noted.push(("git-unmerged".to_string(), Some(text.into_bytes())));
+    noted
   }
 
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
@@ -333,6 +404,14 @@ impl Repo {
   }
 
   fn set_staged(&self, staged: &Staged) -> Res<()> {
+    if let (name, Some(text)) = Repo::staged_noted(staged) {
+      crate::write_whole(&self.meta(&name), text)?;
+    }
+    Ok(())
+  }
+
+  /// `set_staged`, as a note of Git's state for a move to write.
+  fn staged_noted(staged: &Staged) -> (String, Option<Vec<u8>>) {
     let mut text = String::new();
     for (path, entry) in staged {
       text.push_str(&match entry {
@@ -340,8 +419,16 @@ impl Repo {
         None => format!("{} -\n", hex(path)),
       });
     }
-    crate::write_whole(&self.meta("git-staged"), text)?;
-    Ok(())
+    ("git-staged".to_string(), Some(text.into_bytes()))
+  }
+
+  /// `advance`, as a branch for a move to move: refused now if the branch is not where it was.
+  fn advance_noted(&self, before: Option<Id>, to: Id) -> Res<Option<workspace::Moving>> {
+    let Some(name) = self.branch() else { return Ok(None) };
+    if self.branch_tip(&name) != before {
+      return fatal(128, format!("fatal: branch '{name}' moved while this command ran"));
+    }
+    Ok(Some((format!("heads/{name}"), Some(before), to)))
   }
 
   /// A path given on the command line, relative to the workspace root.
@@ -396,9 +483,79 @@ impl Repo {
     Ok(hex(&oid))
   }
 
+  /// `origin/<ref>` (or `origin`) where the workspace pushes to a ref of nv's: the ref's tip as
+  /// the workspace last saw it, from a sync, a push or a fetch.
+  fn ref_tip(&self, name: &str) -> Option<Id> {
+    let ref_name = self.ws.remote_ref.as_deref().filter(|_| self.ws.remote.is_some())?;
+    let name = name.strip_prefix("refs/").unwrap_or(name);
+    let name = name.strip_prefix("remotes/").unwrap_or(name);
+    let named = name == "origin" || name == "origin/HEAD" || name.strip_prefix("origin/") == Some(ref_name);
+    if named { crate::workspace::ref_as_seen(&self.ws) } else { None }
+  }
+
+  /// A ref by the name it is given, looked for in Git's order: `refs/<name>`, then a tag, a
+  /// branch and a branch of a remote's (third pass: a tag and a branch of one name was the
+  /// branch). Where more than one is found, Git's warning says so, and the first is taken.
+  fn named(&self, name: &str) -> Option<(Named, Id)> {
+    let found = self.all_named(name);
+    if found.len() > 1 {
+      eprintln!("warning: refname '{name}' is ambiguous.");
+    }
+    found.into_iter().next()
+  }
+
+  /// Every ref a name is found as, in Git's order.
+  fn all_named(&self, name: &str) -> Vec<(Named, Id)> {
+    let remote = |rest: &str| {
+      let rest = rest.to_string();
+      self.ref_tip(&rest).or_else(|| self.store.read_ref(&format!("remotes/{rest}"))).map(|tip| (Named::Remote, tip))
+    };
+    let of_kind = |rest: &str| -> Option<(Named, Id)> {
+      if let Some(branch) = rest.strip_prefix("heads/") {
+        self.branch_tip(branch).map(|tip| (Named::Branch, tip))
+      } else if let Some(tag) = rest.strip_prefix("tags/") {
+        self.store.read_ref(&format!("tags/{tag}")).map(|tip| (Named::Tag, tip))
+      } else if let Some(rest) = rest.strip_prefix("remotes/") {
+        remote(rest)
+      } else {
+        None
+      }
+    };
+    if let Some(rest) = name.strip_prefix("refs/") {
+      return of_kind(rest).into_iter().collect();
+    }
+    [
+      of_kind(name),
+      self.store.read_ref(&format!("tags/{name}")).map(|tip| (Named::Tag, tip)),
+      self.branch_tip(name).map(|tip| (Named::Branch, tip)),
+      remote(name),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+  }
+
+  /// A branch by the shortest name that finds it and nothing else, as Git shortens one.
+  fn short_branch(&self, branch: &str) -> String {
+    // Found as the branch and nothing else: not a ref by a full name (`refs/tags/y`), and not the
+    // name of a remote, whose HEAD Git finds by it (fifth pass: `origin`, `refs/tags/y`).
+    let found = self.all_named(branch);
+    let a_remote = !self.store.refs_under(&format!("remotes/{branch}")).is_empty();
+    if found.len() == 1 && found[0].0 == Named::Branch && !branch.starts_with("refs/") && !a_remote {
+      branch.to_string()
+    } else {
+      format!("heads/{branch}")
+    }
+  }
+
   /// A commit named the way Git names them: `HEAD`, a branch, a tag, a full id, with `^` and `~N` after.
   fn resolve(&mut self, spec: &str) -> Res<Id> {
     let id = self.resolve_any(spec)?;
+    // A tree or a file named where a commit is meant is refused, not read as a commit and found
+    // damaged (second pass: "a commit object is cut short", of a store `fsck` passes).
+    if matches!(self.store.kind_of(&id)?, Some(Kind::Tree | Kind::Blob)) {
+      return Err(Fail { code: UNSUPPORTED, message: format!("nv: a tree or a file (`{spec}`) where a commit is meant is not supported") });
+    }
     Ok(crate::git::peel(&mut self.store, id)?)
   }
 
@@ -454,19 +611,10 @@ impl Repo {
     };
     let cut = spec.find(['^', '~']).unwrap_or(spec.len());
     let (name, mut steps) = spec.split_at(cut);
-    let full = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("heads/"));
-    let mut at = if name == "HEAD" || name == "@" {
+    let at = if name == "HEAD" || name == "@" {
       self.ws.head
-    } else if let Some(tip) = full.and_then(|branch| self.branch_tip(branch)) {
+    } else if let Some((_, tip)) = self.named(name) {
       Some(tip)
-    } else if let Some(tag) = name.strip_prefix("refs/tags/").and_then(|tag| self.store.read_ref(&format!("tags/{tag}"))) {
-      Some(tag)
-    } else if let Some(tip) = self.branch_tip(name) {
-      Some(tip)
-    } else if let Some(tag) = self.store.read_ref(&format!("tags/{name}")) {
-      Some(tag)
-    } else if let Some(remote) = self.store.read_ref(&format!("remotes/{name}")) {
-      Some(remote)
     } else if name.len() == 40 {
       unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.store.of_git(&oid))
     } else if (4..40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -474,12 +622,32 @@ impl Repo {
       match self.store.of_git_beginning(&name.to_ascii_lowercase())[..] {
         [one] => Some(one),
         [] => None,
-        _ => return fatal(128, format!("error: short object ID {name} is ambiguous\nfatal: ambiguous argument '{name}': unknown revision or path not in the working tree.")),
+        _ => {
+          return fatal(
+            128,
+            format!(
+              "error: short object ID {name} is ambiguous\nfatal: ambiguous argument '{name}': unknown revision or path not in the working tree."
+            ),
+          );
+        }
       }
     } else {
       None
+    };
+    // What Git would find and nv does not look for is refused, not answered as Git's error for a
+    // name that is nothing (thirteenth round): a remote by itself (its HEAD), a ref by a full name
+    // under `refs/` nv keeps no other way, and steps other than `^`, `~` and their counts.
+    let spoken_steps = steps.bytes().all(|b| b == b'^' || b == b'~' || b.is_ascii_digit());
+    if !spoken_steps
+      || (at.is_none()
+        && (name == "origin"
+          || name.starts_with("origin/HEAD")
+          || name.starts_with("refs/")
+          || ["FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE"].contains(&name)))
+    {
+      return unsupported(format_args!("rev-parse {spec}` (a revision nv does not look for this way)"));
     }
-    .ok_or_else(unknown)?;
+    let mut at = at.ok_or_else(unknown)?;
     if peeled || !steps.is_empty() {
       at = crate::git::peel(&mut self.store, at)?;
     }
@@ -490,7 +658,7 @@ impl Repo {
         return unsupported(format_args!("rev-parse {spec}"));
       }
       for _ in 0..count {
-        at = Commit::load(&mut self.store, &at)?.parents.first().copied().ok_or_else(unknown)?;
+        at = Commit::parents_of(&mut self.store, &at)?.first().copied().ok_or_else(unknown)?;
       }
       steps = &steps[digits..];
     }
@@ -511,11 +679,40 @@ impl Repo {
 
   /// `states`, looking on disk only at the files the index knows (`tracked`) and at
   /// what is at or below `under`. What the index itself says is always all there.
-  fn states_at(&self, tracked: bool, under: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
+  fn states_at(&self, tracked: bool, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
     let (staged, unmerged) = (self.staged(), self.unmerged());
-    let (found, _) = workspace::status_at(&self.ws, tracked, under)?;
+    let (found, _) = workspace::status_at(&self.ws, tracked, under_)?;
     let index = self.ws.load_index();
     let mut states = std::collections::BTreeMap::new();
+    // On a file system that takes names differing in case for one, a file is found under the name
+    // the last commit has for it. Where the index no longer has that name (`git rm way`), the file
+    // there is what Git takes it for: a file under the name it has on disk (`WAY`).
+    let respelt: std::collections::HashMap<Vec<u8>, Vec<u8>> = if workspace::names_fold(&self.ws) {
+      staged
+        .iter()
+        .filter(|(path, entry)| entry.is_none() && index.get(path).is_some())
+        .filter_map(|(path, _)| Some((path.clone(), workspace::spelt_on_disk(&self.ws.root, path)?)))
+        .filter(|(path, spelt)| path != spelt)
+        .collect()
+    } else {
+      Default::default()
+    };
+    let mut found = found;
+    let mut also = Vec::new();
+    for (path, new, _) in found.iter_mut() {
+      if let Some(spelt) = respelt.get(path) {
+        also.push((spelt.clone(), new.take(), index.get(spelt).map(|known| known.entry)));
+      }
+    }
+    // Where the file is as the last commit had it, the look did not report it: what is under the
+    // name on disk is looked at here, where it was asked about.
+    for (path, spelt) in &respelt {
+      if !found.iter().any(|(found, ..)| found == path) && under(under_, spelt) && !staged.contains_key(spelt) {
+        let new = on_disk_as_is(&self.ws.root, spelt).map(|(mode, bytes)| (mode, std::sync::Arc::unwrap_or_clone(bytes)));
+        also.push((spelt.clone(), new, index.get(spelt).map(|known| known.entry)));
+      }
+    }
+    found.extend(also);
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
@@ -537,6 +734,8 @@ impl Repo {
       let (disk, disk_is_index) = match (head, entry) {
         // Taken out of the index (`rm --cached`) and still on disk as the commit has it: a file
         // Git does not track, unless its rules leave it out.
+        // Where a file is there under another spelling of the name, it is that name's.
+        (Some(_), None) if respelt.contains_key(&path) => (None, true),
         (Some(_), None) if !crate::ignore::is_ignored(&self.ws.root, &path) => (on_disk_as_is(&self.ws.root, &path), false),
         // Staged, and not reported by the look over the tree: under a directory the rules now
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
@@ -602,17 +801,23 @@ fn kind_name(entry: &Entry) -> &'static str {
 
 /// `author`/`committer` identity and date: from the environment, then from `git config`.
 fn identity(repo: &Repo, role: &str) -> Res<String> {
-  let var = |name: &str| std::env::var(format!("GIT_{role}_{name}")).ok().filter(|v| !v.is_empty());
+  let var = |name: &str| crate::git::ident_env(role, name);
   // The workspace's own setting, then the user's Git configuration, as Git itself would look.
   let set = |key: &str| repo.config(&format!("user.{key}")).or_else(|| crate::git::config_value(&repo.ws.root, "user", key));
   let (name, email) = (var("NAME").or_else(|| set("name")), var("EMAIL").or_else(|| set("email")));
   let (Some(name), Some(email)) = (name, email) else {
     return fatal(128, "fatal: unable to auto-detect email address: set user.name and user.email with `git config`");
   };
-  let date = match var("DATE") {
+  let (name, email) = (crate::git::ident_part(&name), crate::git::ident_part(&email));
+  if name.is_empty() {
+    return fatal(128, format!("fatal: empty ident name (for <{email}>) not allowed"));
+  }
+  let date = match var("DATE").filter(|date| !date.is_empty()) {
     Some(date) => match crate::git::stamp(&date) {
-      Some(stamp) => stamp,
-      None => {
+      crate::git::Stamp::Taken(stamp) => stamp,
+      // What Git refuses is refused as Git refuses it; the rest of what Git reads is not spoken.
+      crate::git::Stamp::Refused => return fatal(128, format!("fatal: invalid date format: {date}")),
+      crate::git::Stamp::NotRead => {
         return unsupported(format_args!("commit with GIT_{role}_DATE={date}` (seconds and a zone, or a date as ISO 8601 writes it)"));
       }
     },
@@ -676,11 +881,32 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
   ("mv", &[]),
   ("restore", &["--staged", "--"]),
   ("reset", &["-q", "--quiet", "--hard", "--soft", "--mixed", "--"]),
-  ("commit", &["-q", "--quiet", "-a", "--all", "--allow-empty", "--amend", "--no-edit", "-m=", "-am=", "-qm=", "-qam=", "-aqm="]),
-  ("status", &["--porcelain", "--short", "-s"]),
+  (
+    "commit",
+    &[
+      "-q",
+      "--quiet",
+      "-a",
+      "--all",
+      "--allow-empty",
+      "--amend",
+      "--no-edit",
+      "--no-verify",
+      "-n",
+      "-m=",
+      "-am=",
+      "-qm=",
+      "-qam=",
+      "-aqm=",
+      "-F=",
+      "--file=",
+      "--file=*",
+    ],
+  ),
+  ("status", &["--porcelain", "--short", "-s", "-b", "--branch", "-sb", "-bs"]),
   ("log", &["--oneline", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "-n=", "-n#", "-#"]),
   ("show", &["--name-status", "--name-only", "--stat", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "--"]),
-  ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--"]),
+  ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--diff-filter=*", "--"]),
   ("rev-parse", &["--short", "--abbrev-ref", "--show-toplevel"]),
   ("cat-file", &["-t", "-p", "-e"]),
   ("ls-tree", &["-r", "--name-only"]),
@@ -688,12 +914,13 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
   ("tag", &["-d", "-l", "--list", "-a", "-m="]),
   ("checkout", &["-q", "--quiet", "-b=", "--"]),
   ("switch", &["-q", "--quiet", "-c="]),
-  ("merge", &["-q", "--quiet", "--no-ff", "--ff-only", "--no-edit", "--abort", "-m="]),
+  ("merge", &["-q", "--quiet", "--no-ff", "--ff-only", "--no-edit", "--no-verify", "--abort", "-m="]),
   ("config", &["--get", "--local"]),
   ("fsck", &["--full", "--strict", "--no-dangling"]),
   ("fetch", &["-q", "--quiet"]),
+  ("remote", &["-v", "--verbose"]),
   ("pull", &["-q", "--quiet", "--ff-only", "--no-rebase"]),
-  ("push", &["-q", "--quiet"]),
+  ("push", &["-q", "--quiet", "--no-verify"]),
 ];
 
 /// Check an invocation against `SPOKEN`. Whatever passes is something a
@@ -728,6 +955,427 @@ fn permitted(command: &str, args: &[&str]) -> Res<()> {
     }
   }
   Ok(())
+}
+
+/// Short options run together (`-qa`, `-qaF <file>`, `-m<text>`) as the options they are, as Git's
+/// parser takes them: each letter one the command takes by itself, the last perhaps one that takes
+/// a value, from the rest of the word or else from the next. A word the table has as it is stays
+/// as it is, and so does one with a letter the command does not take: refused as it was written.
+fn unbundled(command: &str, args: &[&str]) -> Vec<String> {
+  let Some((_, options)) = SPOKEN.iter().find(|(name, _)| *name == command) else {
+    return args.iter().map(|a| a.to_string()).collect();
+  };
+  let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+  let as_written = |arg: &str| {
+    options.iter().find(|option| {
+      if let Some(prefix) = option.strip_suffix('*') {
+        arg.starts_with(prefix)
+      } else if let Some(prefix) = option.strip_suffix('#') {
+        arg.strip_prefix(prefix).is_some_and(digits)
+      } else {
+        option.strip_suffix('=').unwrap_or(option) == arg
+      }
+    })
+  };
+  let mut out = Vec::with_capacity(args.len());
+  let mut it = args.iter();
+  while let Some(&arg) = it.next() {
+    if arg == "--" {
+      out.push(arg.to_string());
+      out.extend(it.map(|a| a.to_string()));
+      break;
+    }
+    let takes_value = |option: &&&str| option.ends_with('=');
+    if let Some(option) = as_written(arg) {
+      out.push(arg.to_string());
+      if takes_value(&option)
+        && let Some(value) = it.next()
+      {
+        out.push(value.to_string());
+      }
+      continue;
+    }
+    let Some(letters) = arg.strip_prefix('-').filter(|l| l.len() > 1 && !l.starts_with('-')) else {
+      out.push(arg.to_string());
+      continue;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut wants_next = false;
+    let mut whole = true;
+    for (at, letter) in letters.char_indices() {
+      let flag = format!("-{letter}");
+      if options.contains(&flag.as_str()) {
+        parts.push(flag);
+      } else if options.iter().any(|o| o.strip_suffix('=') == Some(flag.as_str())) {
+        let rest = &letters[at + letter.len_utf8()..];
+        parts.push(flag);
+        if rest.is_empty() {
+          wants_next = true;
+        } else {
+          parts.push(rest.to_string());
+        }
+        break;
+      } else {
+        whole = false;
+        break;
+      }
+    }
+    if !whole {
+      out.push(arg.to_string());
+      continue;
+    }
+    out.extend(parts);
+    if wants_next && let Some(value) = it.next() {
+      out.push(value.to_string());
+    }
+  }
+  out
+}
+
+/// Git's own commands (`git --list-cmds=main`, 2.43). An alias never stands in for one of them,
+/// spoken here or not: Git looks for a command of its own first.
+const GITS_OWN: &[&str] = &[
+  "add",
+  "am",
+  "annotate",
+  "apply",
+  "archive",
+  "bisect",
+  "blame",
+  "branch",
+  "bugreport",
+  "bundle",
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "check-mailmap",
+  "check-ref-format",
+  "checkout",
+  "checkout--worker",
+  "checkout-index",
+  "cherry",
+  "cherry-pick",
+  "clean",
+  "clone",
+  "column",
+  "commit",
+  "commit-graph",
+  "commit-tree",
+  "config",
+  "count-objects",
+  "credential",
+  "credential-cache",
+  "credential-cache--daemon",
+  "credential-store",
+  "daemon",
+  "describe",
+  "diagnose",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+  "difftool",
+  "difftool--helper",
+  "fast-export",
+  "fast-import",
+  "fetch",
+  "fetch-pack",
+  "filter-branch",
+  "fmt-merge-msg",
+  "for-each-ref",
+  "for-each-repo",
+  "format-patch",
+  "fsck",
+  "fsck-objects",
+  "fsmonitor--daemon",
+  "gc",
+  "get-tar-commit-id",
+  "grep",
+  "hash-object",
+  "help",
+  "hook",
+  "http-backend",
+  "http-fetch",
+  "http-push",
+  "imap-send",
+  "index-pack",
+  "init",
+  "init-db",
+  "instaweb",
+  "interpret-trailers",
+  "log",
+  "ls-files",
+  "ls-remote",
+  "ls-tree",
+  "mailinfo",
+  "mailsplit",
+  "maintenance",
+  "merge",
+  "merge-base",
+  "merge-file",
+  "merge-index",
+  "merge-octopus",
+  "merge-one-file",
+  "merge-ours",
+  "merge-recursive",
+  "merge-recursive-ours",
+  "merge-recursive-theirs",
+  "merge-resolve",
+  "merge-subtree",
+  "merge-tree",
+  "mergetool",
+  "mktag",
+  "mktree",
+  "multi-pack-index",
+  "mv",
+  "name-rev",
+  "notes",
+  "pack-objects",
+  "pack-redundant",
+  "pack-refs",
+  "patch-id",
+  "pickaxe",
+  "prune",
+  "prune-packed",
+  "pull",
+  "push",
+  "quiltimport",
+  "range-diff",
+  "read-tree",
+  "rebase",
+  "receive-pack",
+  "reflog",
+  "remote",
+  "remote-ext",
+  "remote-fd",
+  "remote-ftp",
+  "remote-ftps",
+  "remote-http",
+  "remote-https",
+  "repack",
+  "replace",
+  "request-pull",
+  "rerere",
+  "reset",
+  "restore",
+  "rev-list",
+  "rev-parse",
+  "revert",
+  "rm",
+  "send-pack",
+  "sh-i18n--envsubst",
+  "shell",
+  "shortlog",
+  "show",
+  "show-branch",
+  "show-index",
+  "show-ref",
+  "sparse-checkout",
+  "stage",
+  "stash",
+  "status",
+  "stripspace",
+  "submodule",
+  "submodule--helper",
+  "subtree",
+  "switch",
+  "symbolic-ref",
+  "tag",
+  "unpack-file",
+  "unpack-objects",
+  "update-index",
+  "update-ref",
+  "update-server-info",
+  "upload-archive",
+  "upload-archive--writer",
+  "upload-pack",
+  "var",
+  "verify-commit",
+  "verify-pack",
+  "verify-tag",
+  "version",
+  "web--browse",
+  "whatchanged",
+  "worktree",
+  "write-tree",
+];
+
+/// The words of an alias, as Git splits them (`split_cmdline`): at blanks, but for what is
+/// between quotes; a backslash takes the next character as it is, except between single quotes.
+fn alias_words(value: &str) -> std::result::Result<Vec<String>, &'static str> {
+  let mut words = Vec::new();
+  let mut word = String::new();
+  let (mut quoted, mut begun) = (None, false);
+  let mut chars = value.trim().chars();
+  while let Some(c) = chars.next() {
+    match (quoted, c) {
+      (None, c) if c.is_ascii_whitespace() => {
+        if begun {
+          words.push(std::mem::take(&mut word));
+        }
+        begun = false;
+      }
+      (None, '\'' | '"') => (quoted, begun) = (Some(c), true),
+      (Some(open), c) if c == open => quoted = None,
+      (_, '\\') if quoted != Some('\'') => match chars.next() {
+        Some(next) => {
+          word.push(next);
+          begun = true;
+        }
+        None => return Err("cmdline ends with \\"),
+      },
+      (_, c) => {
+        word.push(c);
+        begun = true;
+      }
+    }
+  }
+  if quoted.is_some() {
+    return Err("unclosed quote");
+  }
+  if begun {
+    words.push(word);
+  }
+  Ok(words)
+}
+
+/// What `alias.<name>` is set to for a workspace with no Git beside it: in the workspace's own
+/// configuration (`nv git config alias.<name> ...`), the last one set, or else in the user's.
+fn alias_of(top: &Path, name: &str) -> Option<String> {
+  let own = std::fs::read_to_string(top.join(".nv").join("git-config")).unwrap_or_default();
+  let key = format!("alias.{name}=");
+  own
+    .lines()
+    .rev()
+    .find_map(|line| line.strip_prefix(key.as_str()).map(str::to_string))
+    .or_else(|| crate::git::config_value(top, "alias", name))
+}
+
+/// What a command line that begins with an alias comes to, as Git expands one: `Ok(Ok(words))`,
+/// the words of a command to run (the alias's, then what was typed after it, an alias among them
+/// expanded in its turn), or `Ok(Err(exit))` where the alias was a line for the shell and has
+/// been run. A name that is a command of Git's, or a program `git-<name>`, is no alias.
+fn expanded(top: &Path, at: &Path, typed: &[String]) -> Res<std::result::Result<Vec<String>, i32>> {
+  let mut words = typed.to_vec();
+  let mut seen: Vec<String> = Vec::new();
+  loop {
+    let name = words[0].clone();
+    let program = || {
+      let named = format!("git-{name}");
+      std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&named).is_file()))
+    };
+    if name.starts_with('-') || GITS_OWN.contains(&name.as_str()) || program() {
+      return Ok(Ok(words));
+    }
+    if seen.contains(&name) {
+      let trail: String = seen
+        .iter()
+        .enumerate()
+        .map(|(k, step)| {
+          format!(
+            "\n  {step} {}",
+            if k == 0 {
+              "<=="
+            } else if k + 1 == seen.len() {
+              "==>"
+            } else {
+              ""
+            }
+          )
+        })
+        .collect();
+      return fatal(
+        128,
+        format!("fatal: alias loop detected: expansion of '{}' does not terminate:{}", seen[0], trail.trim_end_matches(' ')),
+      );
+    }
+    let Some(value) = alias_of(top, &name) else { return Ok(Ok(words)) };
+    seen.push(name.clone());
+    if let Some(line) = value.strip_prefix('!') {
+      // Git hands the line to the shell with what was typed after the alias as its arguments,
+      // at the top of the tree, and says where the command was given from.
+      let prefix = std::fs::canonicalize(at).ok().and_then(|at| at.strip_prefix(top).ok().map(Path::to_path_buf)).unwrap_or_default();
+      let prefix = if prefix.as_os_str().is_empty() { String::new() } else { format!("{}/", prefix.display()) };
+      let mut shell = std::process::Command::new("sh");
+      shell.arg("-c").arg(format!("{line} \"$@\"")).arg(line).args(&words[1..]).current_dir(top).env("GIT_PREFIX", prefix);
+      let status = crate::limits::run(&mut shell, crate::limits::command(), &format!("the alias `{name}` (`{line}`)"))?;
+      return Ok(Err(status.code().unwrap_or(128)));
+    }
+    let alias = match alias_words(&value) {
+      Ok(alias) => alias,
+      Err(why) => return fatal(128, format!("fatal: bad alias.{name} string: {why}")),
+    };
+    match alias.first() {
+      None => return fatal(128, format!("fatal: empty alias for {name}")),
+      Some(first) if *first == name => return fatal(128, format!("fatal: recursive alias: {name}")),
+      // Options before the command are Git's own to read, not a command's.
+      Some(first) if first.starts_with('-') => return unsupported(format_args!("{name}` (an alias that begins with an option: {first})")),
+      Some(_) => {}
+    }
+    words.splice(0..1, alias);
+  }
+}
+
+/// The hooks Git runs for a command (as Git 2.43 was seen to), and whether `--no-verify` leaves
+/// each out.
+fn hooks_of(command: &str, args: &[&str]) -> Vec<(&'static str, bool)> {
+  let merge = [("pre-merge-commit", true), ("commit-msg", true), ("prepare-commit-msg", false), ("post-merge", false)];
+  let (refs, index) = (("reference-transaction", false), ("post-index-change", false));
+  match command {
+    "commit" => {
+      let mut hooks = vec![("pre-commit", true), ("commit-msg", true), ("prepare-commit-msg", false), ("post-commit", false), refs, index];
+      if has(args, "--amend") {
+        hooks.push(("post-rewrite", false));
+      }
+      hooks
+    }
+    "merge" => merge.into_iter().chain([refs, index]).collect(),
+    "pull" => merge.into_iter().chain([("pre-rebase", false), ("post-rewrite", false), ("post-checkout", false), refs, index]).collect(),
+    "checkout" | "switch" => vec![("post-checkout", false), refs, index],
+    "restore" => vec![("post-checkout", false), index],
+    "clone" => vec![("post-checkout", false), refs],
+    "push" => vec![("pre-push", true), refs],
+    "fetch" | "branch" | "tag" => vec![refs],
+    "reset" => vec![refs, index],
+    "add" | "rm" | "mv" => vec![index],
+    _ => Vec::new(),
+  }
+}
+
+/// With no Git beside a workspace nothing runs a hook. Where the configuration names a directory
+/// of hooks (`core.hooksPath`: the workspace's own, set through `nv git config`, or else the
+/// user's) and it holds one Git would run for this command, going ahead without it would be
+/// something other than the command asked for: refused, saying which hook and what says that
+/// none is wanted (mizchi/newvcs#37; they were passed over in silence).
+fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
+  let hooks = hooks_of(command, args);
+  if hooks.is_empty() {
+    return Ok(());
+  }
+  let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
+  let own = top.as_ref().and_then(|top| std::fs::read_to_string(top.join(".nv").join("git-config")).ok()).unwrap_or_default();
+  let set_here = own.lines().rev().find_map(|line| {
+    let (key, value) = line.split_once('=')?;
+    key.eq_ignore_ascii_case("core.hooksPath").then(|| value.to_string())
+  });
+  let root = top.clone().unwrap_or_else(|| at.to_path_buf());
+  let Some(named) = set_here.or_else(|| crate::git::config_value(&root, "core", "hookspath")).filter(|named| !named.is_empty()) else {
+    return Ok(());
+  };
+  // As Git reads the path: `~/` is the user's home, and one that is not absolute is from the top.
+  let dir = match named.strip_prefix("~/").and_then(|rest| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))) {
+    Some(home) => home,
+    None => root.join(&named),
+  };
+  use std::os::unix::fs::PermissionsExt;
+  let left_out = has(args, "--no-verify") || (command == "commit" && has(args, "-n"));
+  let runs = |name: &str| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+  let Some((hook, skippable)) = hooks.into_iter().find(|(name, skippable)| !(left_out && *skippable) && runs(name)) else { return Ok(()) };
+  let without = if skippable { "--no-verify leaves it out, as it does for Git, and " } else { "" };
+  unsupported(format_args!(
+    "{command}` (a {hook} hook is set in {}, and nv runs no hooks: {without}`nv git config core.hooksPath /dev/null` says none is to be run in this workspace)",
+    dir.display()
+  ))
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -782,9 +1430,60 @@ pub fn run(args: &[String]) -> i32 {
       }
     }
   }
+  // A name that is no command may be an alias, as it is to Git: looked for only then.
+  let aliased: Vec<String>;
+  let (command, rest) = match workspace::top_of(&at).filter(|_| !SPOKEN.iter().any(|(name, _)| name == command)) {
+    Some(top) => match std::fs::canonicalize(&top).map_err(|e| Fail::from(e.to_string())).and_then(|top| expanded(&top, &at, args)) {
+      Ok(Ok(words)) => {
+        aliased = words;
+        aliased.split_first().expect("an alias is a word at least")
+      }
+      Ok(Err(exit)) => return exit,
+      Err(fail) => {
+        if !fail.message.is_empty() {
+          eprintln!("{}", fail.message);
+        }
+        return fail.code;
+      }
+    },
+    None => (command, rest),
+  };
   let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-  let open = || Repo::open(&at);
-  let result = permitted(command, &rest).and_then(|()| match command.as_str() {
+  let rest = unbundled(command, &rest);
+  let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+  // An undo of a catching-up cut short has left files half written: nothing that writes goes on
+  // from them until it is finished (third pass).
+  let open = || {
+    let mut repo = Repo::open(&at)?;
+    let writes =
+      matches!(command.as_str(), "add" | "rm" | "mv" | "restore" | "reset" | "commit" | "checkout" | "switch" | "merge" | "pull" | "push");
+    // A move of the files cut short (`switch`, `reset --hard`, `merge`) is finished first by a
+    // command that writes, and said by one that only looks, which changes nothing.
+    if let Some(cut) = workspace::moved_half(&repo.ws) {
+      if writes {
+        workspace::finish_moving(&mut repo.store, &mut repo.ws)?;
+        eprintln!("nv: finished the `git {cut}` that was cut short while it was writing files here");
+      } else {
+        eprintln!(
+          "nv: a `git {cut}` was cut short while it was writing files here, and what is shown is half of it: the next command that changes anything finishes it"
+        );
+      }
+    }
+    if writes && workspace::undoing(&repo.ws).exists() {
+      return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
+    }
+    // Nor while an arrival is cut short: its files are half the ref's, and the sync that finishes
+    // it writes them again from what it noted (the oracle of formal/stop: `git add` there staged
+    // a file the arrival was still writing).
+    if writes && workspace::arriving(&repo.ws).exists() {
+      return fatal(
+        128,
+        "fatal: a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then",
+      );
+    }
+    Ok(repo)
+  };
+  let result = permitted(command, &rest).and_then(|()| unhooked(&at, command, &rest)).and_then(|()| match command.as_str() {
     "init" => init(&at, &rest),
     "clone" => clone(&at, &rest),
     "add" => add(open()?, &rest),
@@ -809,6 +1508,7 @@ pub fn run(args: &[String]) -> i32 {
     "fsck" => fsck(open()?),
     "fetch" => fetch(&mut open()?).map(|_| 0),
     "pull" => pull(open()?, &rest),
+    "remote" => remote(open()?, &rest),
     "push" => push(open()?, &rest),
     other => unsupported(other),
   });
@@ -970,6 +1670,33 @@ fn fetch(repo: &mut Repo) -> Res<crate::git::Refs> {
   Ok(refs)
 }
 
+/// `origin`, where there is one: the server and repository `nv remote` set, or else the Git
+/// repository this one was cloned from. Listed, or its URL asked for; nothing else is spoken.
+fn remote(repo: Repo, args: &[&str]) -> Res<i32> {
+  let url = match &repo.ws.remote {
+    Some(url) => Some(url.clone()),
+    None => std::fs::read_to_string(repo.meta("git-origin")).ok().map(|o| o.trim().to_string()),
+  };
+  match positional("remote", args)[..] {
+    [] => {
+      if let Some(url) = url {
+        if has(args, "-v") || has(args, "--verbose") {
+          println!("origin\t{url} (fetch)\norigin\t{url} (push)");
+        } else {
+          println!("origin");
+        }
+      }
+      Ok(0)
+    }
+    ["get-url", "origin"] if url.is_some() => {
+      println!("{}", url.unwrap_or_default());
+      Ok(0)
+    }
+    ["get-url", name] => fatal(2, format!("error: No such remote '{name}'")),
+    _ => unsupported(format_args!("remote {}` (only the list, and `get-url`)", args.join(" "))),
+  }
+}
+
 fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   let (source, dir) = match positional("clone", args)[..] {
     // Into a directory named after the source, without the `.git` a bare repository's name ends in.
@@ -988,10 +1715,16 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   } else {
     // Joined as text: Git keeps a `./` or `../` that was typed, and so must the message a pull writes.
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    // The directory as the shell names it, where that is this directory, as Git takes it: on
+    // macOS `/tmp` is `/private/tmp` to the system, and `/tmp` to whoever typed the path.
+    let here = std::env::var_os("PWD").map(PathBuf::from).filter(|pwd| pwd.is_absolute() && same_file(pwd, &here)).unwrap_or(here);
     let here = if at == Path::new(".") { here } else { here.join(at) };
     PathBuf::from(format!("{}/{source}", here.display()))
   };
   if !origin.is_dir() {
+    if source.starts_with("http://") || source.starts_with("https://") {
+      return unsupported(format_args!("clone {source}` (a ref of an nv server is taken with `nv clone <url> <ref> [<dir>]`)"));
+    }
     return unsupported(format_args!("clone {source}` (only a Git repository on this machine)"));
   }
   let root = at.join(dir);
@@ -1005,6 +1738,15 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
     let _ = if was_there { std::fs::remove_dir_all(root.join(".nv")) } else { std::fs::remove_dir_all(&root) };
   }
   done
+}
+
+/// Whether two paths are one directory or file to the file system.
+fn same_file(a: &Path, b: &Path) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  match (std::fs::metadata(a), std::fs::metadata(b)) {
+    (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+    _ => false,
+  }
 }
 
 fn cloned(root: &Path, origin: &Path) -> Res<i32> {
@@ -1028,7 +1770,17 @@ fn cloned(root: &Path, origin: &Path) -> Res<i32> {
 }
 
 fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
+  // A branch that follows nothing is not pulled into (thirteenth round: it was merged with the
+  // branch of its name on origin, a commit Git would not make).
   fetch(&mut repo)?;
+  if let Some(branch) = repo.branch().filter(|b| !repo.follows(b)) {
+    return fatal(
+      1,
+      format!(
+        "There is no tracking information for the current branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\nIf you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=origin/<branch> {branch}\n"
+      ),
+    );
+  }
   let Some(branch) = repo.branch() else { return fatal(1, "You are not currently on a branch.") };
   let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}")) else {
     return fatal(
@@ -1055,6 +1807,17 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   merge(repo, &forwarded)
 }
 
+/// Whether a name finds more than one ref for `git push`, as Git counts: more than one strong
+/// match (under heads or tags, or by a name from the top of refs), or no strong match and more
+/// than one weak one (a remote's, by a name that does not say so).
+fn ambiguous_to_push(repo: &Repo, named: &str) -> bool {
+  let found = repo.all_named(named);
+  let from_top = named.starts_with("refs/") || ["heads/", "tags/", "remotes/"].iter().any(|top| named.starts_with(top));
+  let weak = if from_top { 0 } else { found.iter().filter(|(kind, _)| *kind == Named::Remote).count() };
+  let strong = found.len() - weak;
+  strong > 1 || (strong == 0 && weak > 1)
+}
+
 /// Write this branch's commits into the Git repository it was cloned from
 /// and move the branch there, if that is a step forward for it.
 fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -1076,6 +1839,17 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
       );
     }
     [] | ["origin"] => {}
+    // A name that finds more than one ref here is not pushed, as Git will not choose (sixth pass:
+    // a branch with the name of a tag, or named like a remote's, made a branch on origin). As Git
+    // counts: a match under refs/remotes by a name that does not begin there is weak, and one
+    // strong match with any weak ones is no choice to make (seventh pass: a branch `origin/dev`
+    // beside origin's `dev` was refused).
+    ["origin", named] if named == branch && ambiguous_to_push(&repo, named) => {
+      return fatal(
+        1,
+        format!("error: src refspec {named} matches more than one\nerror: failed to push some refs to '{}'", origin.display()),
+      );
+    }
     ["origin", named] if named == branch => {}
     _ => return unsupported(format_args!("push {}` (only the current branch, to the branch of its name on origin)", args.join(" "))),
   }
@@ -1110,6 +1884,18 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // What Git would put through a filter on its way into the index is not put there as it is on
+  // disk (mizchi/newvcs#37): refused before anything is staged.
+  let from_disk = states
+    .iter()
+    .filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index))
+    .filter(|(_, state)| state.disk.as_ref().is_some_and(|(mode, _)| *mode != crate::manifest::MODE_LINK))
+    .map(|(path, _)| path.as_slice());
+  let filtered = crate::drivers::filtered(&repo.ws.root, from_disk);
+  if !filtered.is_empty() {
+    let (paths, why) = crate::drivers::filtered_said(&filtered);
+    return Err(Fail { code: UNSUPPORTED, message: format!("nv: adding {paths} to the index is not supported: {why}") });
+  }
   let mut staged = repo.staged();
   let mut unmerged = repo.unmerged();
   for (path, state) in states.iter().filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index)) {
@@ -1139,22 +1925,81 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
     }
   }
   repo.store.flush()?;
-  if repo.merging().is_some() {
+  if repo.merging().is_some() || workspace::stopped_at(&repo.ws.root).is_some() {
     repo.set_unmerged(&unmerged)?;
   }
   repo.set_staged(&staged)
 }
 
+/// A path argument with a wildcard in it (`*`, `?`, `[`, or a backslash that takes the next
+/// character as written), as Git matches one that has no magic: what stands before the first
+/// wildcard is compared as it is written, and the rest is matched by `wildmatch` with nothing
+/// held to one component of a path, so that `*` goes across directories. Its own name, and what
+/// is under a directory of its own name, match as a path's would.
+struct Pattern<'a> {
+  /// As it was given: what an error names.
+  given: &'a str,
+  /// From the top of the tree.
+  whole: Vec<u8>,
+  /// How much of `whole` is before its first wildcard.
+  literal: usize,
+}
+
+impl<'a> Pattern<'a> {
+  /// The pattern an argument is, if it is one. One that Git would read by rules not spoken here
+  /// (a step up, a directory only) is refused.
+  fn of(repo: &Repo, given: &'a str) -> Res<Option<Pattern<'a>>> {
+    let special = |b: &u8| matches!(b, b'*' | b'?' | b'[' | b'\\');
+    if !given.bytes().any(|b| special(&b)) {
+      return Ok(None);
+    }
+    if given.starts_with('/') || given.ends_with('/') || given.split('/').any(|part| part == "..") {
+      return unsupported(format_args!("add {given}` (a pattern that steps up, or names directories only)"));
+    }
+    let tail = given.split('/').filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/");
+    let whole = repo.rooted(given);
+    let plain = tail.bytes().position(|b| special(&b)).unwrap_or(tail.len());
+    let literal = whole.len() - tail.len() + plain;
+    Ok(Some(Pattern { given, whole, literal }))
+  }
+
+  /// The directory everything it can match is under.
+  fn root(&self) -> Vec<u8> {
+    let before = &self.whole[..self.literal];
+    before.iter().rposition(|&b| b == b'/').map_or(Vec::new(), |slash| before[..slash].to_vec())
+  }
+
+  /// Whether a path is the pattern's own name, to the letter.
+  fn names(&self, path: &[u8]) -> bool {
+    path == self.whole
+  }
+
+  fn matches(&self, path: &[u8]) -> bool {
+    let (whole, literal) = (&self.whole, self.literal);
+    self.names(path)
+      || (path.len() > whole.len() && path.starts_with(whole) && path[whole.len()] == b'/')
+      || (path.len() >= literal
+        && path[..literal] == whole[..literal]
+        && gix_glob::wildmatch(whole[literal..].into(), path[literal..].into(), gix_glob::wildmatch::Mode::empty()))
+  }
+}
+
 fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let given = positional("add", args);
-  // A pattern is Git's to expand, by rules not spoken here.
-  if let Some(pattern) =
-    given.iter().find(|a| a.contains(['*', '?', '[']) && !repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(a))).exists())
-  {
-    return unsupported(format_args!("add {pattern}` (a pattern)"));
+  // Git's other ways of reading a path (`:(glob)`, `:!`, `:/`) are not spoken.
+  if let Some(magic) = given.iter().find(|a| a.starts_with(':')) {
+    return unsupported(format_args!("add {magic}` (pathspec magic)"));
+  }
+  let mut patterns = Vec::new();
+  let mut plain = Vec::new();
+  for arg in given {
+    match Pattern::of(&repo, arg)? {
+      Some(pattern) => patterns.push(pattern),
+      None => plain.push(arg),
+    }
   }
   // What is nv's own is not a file of the tree, as `.git` is not to Git: named, it is passed over.
-  let given: Vec<&str> = given.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
+  let given: Vec<&str> = plain.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
   let mut paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
   for (path, arg) in paths.iter().zip(&given) {
     if workspace::link_on_the_way(&repo.ws.root, path).is_some() {
@@ -1165,7 +2010,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if (has(args, "-A") || has(args, "--all")) && paths.is_empty() {
     paths.push(Vec::new());
   }
-  if paths.is_empty() {
+  if paths.is_empty() && patterns.is_empty() {
     println!("Nothing specified, nothing added.");
     return Ok(0);
   }
@@ -1177,8 +2022,30 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
     }
   }
-  // Only what was named is looked at: adding a file does not walk the tree.
-  let states = repo.states_at(false, &paths)?;
+  // Only what was named is looked at: adding a file does not walk the tree. A pattern is looked
+  // for under the directory its beginning names, which for `*.rs` is all of it.
+  let looked: Vec<Vec<u8>> = paths.iter().cloned().chain(patterns.iter().map(Pattern::root)).collect();
+  let states = repo.states_at(false, &looked)?;
+  // What the patterns take of the files Git does not know yet. (Git before 2.50 asked a pattern
+  // that had met a file of its very name about none after it; Git since takes all it matches.)
+  let mut taken: std::collections::BTreeSet<&Vec<u8>> = Default::default();
+  let mut matched = vec![false; patterns.len()];
+  for (path, _) in states.iter().filter(|(_, state)| state.index.is_none() && state.disk.is_some()) {
+    for (k, pattern) in patterns.iter().enumerate() {
+      if pattern.matches(path) {
+        matched[k] = true;
+        taken.insert(path);
+      }
+    }
+  }
+  // A pattern, too, has to match something: a file found just now, one the index has, or (as
+  // Git lets pass) a file of its own name, whatever the rules say of it.
+  for (k, pattern) in patterns.iter().enumerate() {
+    let on_disk = || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&pattern.whole))).is_ok();
+    if !matched[k] && !known.iter().any(|k| pattern.matches(k)) && !on_disk() {
+      return fatal(128, format!("fatal: pathspec '{}' did not match any files", pattern.given));
+    }
+  }
   // Naming a file the rules ignore is refused; a directory that holds some just leaves them out.
   let ignored: Vec<&str> = paths
     .iter()
@@ -1187,7 +2054,9 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .filter(|(path, _)| crate::ignore::is_ignored(&repo.ws.root, path))
     .map(|(_, arg)| *arg)
     .collect();
-  stage(&mut repo, &states, &|path, _| under(&paths, path))?;
+  stage(&mut repo, &states, &|path, state| {
+    under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
+  })?;
   // A path inside what was a tracked file and is now a directory: the file is gone, and Git
   // stages that with the first thing added below it.
   let index = repo.ws.load_index();
@@ -1371,11 +2240,15 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(128, format!("fatal: not under version control, source={from_arg}, destination={to_arg}"));
   }
   let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
-  if to_arg.ends_with('/') && !full(&to).is_dir() {
+  // As Git looks: a link is what stands at its name, never what it leads to. A link to a
+  // directory is no directory to move into, and a link that leads nowhere is still in the way.
+  let here = |path: &[u8]| std::fs::symlink_metadata(full(path)).ok();
+  let a_directory = |path: &[u8]| here(path).is_some_and(|m| m.is_dir());
+  if to_arg.ends_with('/') && !a_directory(&to) {
     return fatal(128, "fatal: destination directory does not exist");
   }
   // Into a directory that is there, under its own name.
-  if full(&to).is_dir() {
+  if a_directory(&to) {
     let name = from.rsplit(|&b| b == b'/').next().unwrap_or(&from).to_vec();
     // The top of the tree is the empty path: its entries are their names alone. Joined with a
     // `/`, the name was a path from the root of the file system, and the file went there.
@@ -1384,7 +2257,10 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
     }
   }
-  if full(&to).exists() {
+  // Where the file system takes names differing in case for one, a name moved to another case
+  // of itself is not in its own way, as Git (`core.ignorecase`) compares the two.
+  let case_only = workspace::names_fold(&repo.ws) && from.eq_ignore_ascii_case(&to) && from != to;
+  if here(&to).is_some() && !case_only {
     return fatal(128, format!("fatal: destination exists, source={from_arg}, destination={to_arg}"));
   }
   if full(&to).parent().is_some_and(|parent| !parent.is_dir()) {
@@ -1426,6 +2302,19 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
 fn unstage(repo: &Repo, paths: &[Vec<u8>]) -> Res<()> {
   let mut staged = repo.staged();
   staged.retain(|path, _| !under(paths, path));
+  // A file of HEAD's back in the index takes the place of a file added where one of its
+  // directories is: the index holds a name as a file or as a directory, not both.
+  if staged.values().any(|entry| entry.is_some()) {
+    for (path, _) in repo.ws.load_index().entries() {
+      if under(paths, &path) {
+        for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+          if staged.get(&path[..at]).is_some_and(|entry| entry.is_some()) {
+            staged.remove(&path[..at]);
+          }
+        }
+      }
+    }
+  }
   repo.set_staged(&staged)?;
   if repo.merging().is_some() {
     let mut unmerged = repo.unmerged();
@@ -1455,7 +2344,7 @@ fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
     unstage(&repo, &paths)?;
     return Ok(0);
   }
-  put_back(&mut repo, &given, &paths)
+  put_back(&mut repo, &given, &paths).map(|_| 0)
 }
 
 /// The paths the index has now: HEAD's files and what was added, less what was taken out. A path
@@ -1468,8 +2357,9 @@ fn in_index(repo: &Repo) -> Vec<Vec<u8>> {
   known
 }
 
-/// Files back to what the index has for them: what was added, or else what HEAD has.
-fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<i32> {
+/// Files back to what the index has for them: what was added, or else what HEAD has. Says how
+/// many there were to write: the tree is looked over once, for the count and for the writing.
+fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
   let known = in_index(repo);
   for (path, arg) in paths.iter().zip(given) {
     if !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
@@ -1495,7 +2385,7 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<i32> {
     return fatal(1, format!("error: these are not tracked, and stand where a tracked file has to be written: {}", blocking.join(", ")));
   }
   workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
-  Ok(0)
+  Ok(wanted.len())
 }
 
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -1564,34 +2454,30 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
-      // The index and the files both become the commit. What was added and is in no commit goes;
-      // what was never added stays where it is.
-      for (path, state) in repo.states()? {
-        if state.head.is_none() && state.staged().is_some() {
-          // With the directories it leaves empty, as Git removes them.
-          workspace::unplace(&repo.ws.root, &path);
-        }
+      // The index and the files both become the commit, as one move noted before it starts. What
+      // was added and is in no commit goes, with the directories it leaves empty, as Git removes
+      // them; what was never added stays where it is; a file the index let go of stays as it is.
+      let going: Vec<(Vec<u8>, workspace::Was)> = repo
+        .states()?
+        .into_iter()
+        .filter(|(_, state)| state.head.is_none() && state.staged().is_some())
+        .map(|(path, state)| {
+          let was = match &state.disk {
+            _ if state.disk_is_index => state.index.map(|e| (e.mode, e.id)),
+            Some((mode, bytes)) => Some((*mode, crate::store::object_id(Kind::Blob, bytes))),
+            None => None,
+          };
+          (path, was)
+        })
+        .collect();
+      let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
+      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go)?;
+      planned.meta =
+        vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
+      if let (Some(name), Some(target)) = (repo.branch(), target) {
+        planned.refs.push((format!("heads/{name}"), None, target));
       }
-      repo.set_staged(&Staged::new())?;
-      repo.end_merge();
-      workspace::restore(&mut repo.store, &repo.ws, &[Vec::new()])?;
-      if let Some(target) = target.filter(|t| Some(*t) != before) {
-        workspace::switch(&mut repo.store, &mut repo.ws, target)?;
-      }
-      for (path, mode, bytes) in let_go {
-        use std::os::unix::fs::PermissionsExt;
-        let file = repo.ws.root.join(std::ffi::OsStr::from_bytes(&path));
-        if let Some(parent) = file.parent() {
-          std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        if mode == MODE_LINK {
-          std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&bytes), &file).map_err(|e| e.to_string())?;
-          continue;
-        }
-        std::fs::write(&file, bytes.as_slice()).map_err(|e| e.to_string())?;
-        let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string())?;
-      }
+      carry(&mut repo, planned)?;
     }
     "--soft" if repo.merging().is_some() => return fatal(128, "fatal: Cannot do a soft reset in the middle of a merge."),
     "--soft" => {
@@ -1656,6 +2542,24 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .collect();
   // Workspaces that share a store share its branches. A branch another of them has moved is not
   // one this workspace's commit can go on: said before the commit is made, not after.
+  // A branch behind this workspace's commit on its own line, left there by a command killed before
+  // it took the branch along (second pass), is taken along now: it is behind, not elsewhere.
+  if let Some(name) = repo.branch()
+    && let Some(tip) = repo.branch_tip(&name)
+    && let Some(head) = repo.ws.head.filter(|head| *head != tip)
+  {
+    let mut at = Some(head);
+    let mut walked = 0;
+    while let Some(id) = at.filter(|id| *id != tip && walked < 1_000) {
+      at = Commit::parents_of(&mut repo.store, &id)?.first().copied();
+      walked += 1;
+    }
+    // Or a commit this workspace itself was on, which only it could have left the branch at.
+    let was_here = || repo.ws.operations().iter().any(|(_, _, id)| *id == hex(&tip));
+    if at == Some(tip) || was_here() {
+      repo.store.compare_and_set_ref(&format!("heads/{name}"), Some(tip), head)?;
+    }
+  }
   if let Some(name) = repo.branch()
     && let Some(tip) = repo.branch_tip(&name)
     && repo.ws.head.is_some_and(|head| head != tip)
@@ -1667,15 +2571,58 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ),
     );
   }
-  if messages.len() > 1 {
-    return unsupported("commit` with more than one -m");
+  // A message from a file, or from standard input with `-`: as it is, but for the blank lines
+  // and comments Git cleans off, as off one given with -m.
+  let from_file = value(args, &["-F", "--file"]).or_else(|| args.iter().find_map(|a| a.strip_prefix("--file=")));
+  if from_file.is_some() && !messages.is_empty() {
+    return fatal(128, "fatal: options '-m' and '-F' cannot be used together");
   }
+  let file_message = match from_file {
+    Some("-") => {
+      let mut text = String::new();
+      std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+        .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
+      Some(text)
+    }
+    Some(file) => {
+      let path = Path::new(file);
+      let path =
+        if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
+      match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) => return fatal(128, format!("fatal: could not read log file '{file}': {e}")),
+      }
+    }
+    None => None,
+  };
+  // Each -m a paragraph of its own, as Git puts them.
+  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end()).collect::<Vec<_>>().join("\n\n"));
+  let messages: Vec<&str> = match (&file_message, &joined) {
+    (Some(text), _) => vec![text.as_str()],
+    (None, Some(joined)) => vec![joined.as_str()],
+    (None, None) => messages,
+  };
   if !positional("commit", args).is_empty() {
     return unsupported("commit` of named paths");
   }
   let merging = repo.merging();
+  // Refused before anything is staged (second pass: the markers were staged, and the next commit
+  // took them for the merge's result).
+  if merging.is_some() && amend {
+    return fatal(128, "fatal: You are in the middle of a merge -- cannot amend.");
+  }
+  // Who makes the commit, and when, is settled before anything is staged: a commit refused for
+  // it leaves the index as it was (fifth pass: `commit -a` refused for an empty name left every
+  // file staged, and the next commit of others published them).
+  identity(&repo, "COMMITTER")?;
+  if !amend {
+    identity(&repo, "AUTHOR")?;
+  }
   // With -a every tracked file goes in as it is on disk, which settles the ones a merge left unsettled.
-  if all && merging.is_some() {
+  // What -a changes in the notes of a stop is put back should no commit come of it.
+  let notes_before: Vec<(PathBuf, Option<Vec<u8>>)> =
+    ["git-staged", "git-unmerged", "git-settled"].iter().map(|name| (repo.meta(name), std::fs::read(repo.meta(name)).ok())).collect();
+  if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some()) {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some() || state.unmerged)?;
   }
@@ -1691,6 +2638,59 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   if merging.is_some() && amend {
     return fatal(128, "fatal: You are in the middle of a merge -- cannot amend.");
+  }
+  // A pull with --rebase that stopped at a commit of this workspace's own, whose files it held
+  // out of it until they are settled: as at Git's rebase stopped there, a commit is that commit,
+  // with the settling, under the message given or else its own; those after it go on top.
+  if workspace::settles_into(&repo.ws.root).is_some() {
+    if amend {
+      return fatal(
+        128,
+        "fatal: You are in the middle of a pull --rebase that stopped -- cannot amend.\nSettle the files, `git add` them, and `git rebase --continue`, or `git commit -m <message>`.",
+      );
+    }
+    let committer = identity(&repo, "COMMITTER")?;
+    let message = messages.first().map(|m| cleaned(m));
+    let reword = message.as_deref().map(|m| (m, committer.as_str()));
+    // Those after it are made again one for one: what it became is as far from the end.
+    let chain = workspace::pending(&mut repo.store, &repo.ws)?;
+    let after =
+      workspace::settles_into(&repo.ws.root).and_then(|into| chain.iter().position(|(id, _)| *id == into)).map(|at| chain.len() - 1 - at);
+    // What the index has against the commit: the settled files added, and whatever else was.
+    let known = repo.ws.load_index();
+    let staged: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
+    // Settled to what the commit below has, with nothing else: the commit would be empty. Git's
+    // `commit` there has nothing to commit; `rebase --continue` (given no message) drops it.
+    if message.is_some() && workspace::settling_empties(&mut repo.store, &repo.ws, &staged)? {
+      for (path, was) in &notes_before {
+        match was {
+          Some(bytes) => crate::write_whole(path, bytes)?,
+          None => {
+            let _ = std::fs::remove_file(path);
+          }
+        }
+      }
+      let (lines, untracked) = status_lines(&mut repo)?;
+      out(long_status(&mut repo, &lines, &untracked)?.as_bytes());
+      return Ok(1);
+    }
+    let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
+      Ok(done) => done,
+      Err(why) => return fatal(128, format!("fatal: {why}")),
+    };
+    if completed.is_some() {
+      repo.set_staged(&Staged::new())?;
+      if !silent {
+        let chain = workspace::pending(&mut repo.store, &repo.ws)?;
+        let made = after.and_then(|after| chain.len().checked_sub(after + 1)).and_then(|at| chain.get(at)).or(chain.last());
+        if let Some((id, made)) = made {
+          let branch = repo.branch().unwrap_or_else(|| "detached HEAD".into());
+          let oid = repo.git_oid(id)?;
+          println!("[{branch} {}] {}", &oid[..abbrev()], told(&made.rest).message.lines().next().unwrap_or_default());
+        }
+      }
+      return Ok(0);
+    }
   }
   // A ref only goes forward: a commit it has is not made again. After a sync that could not
   // merge, that is someone else's commit, with this workspace's work on top as changes to commit;
@@ -1732,6 +2732,27 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // What the index has that the last commit does not say: read off the index, with no look at the files.
   let known = repo.ws.load_index();
   let changes: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
+  // A file holding both versions between the markers a sync writes is not published, as `nv
+  // commit` does not publish it (the oracle of formal/stop: `commit -a` published them).
+  let mut marked = Vec::new();
+  for (path, entry) in &changes {
+    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
+    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
+    let lines = || bytes.split(|&b| b == b'\n');
+    if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+      marked.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  if !marked.is_empty() {
+    repo.set_staged(&staged_before)?;
+    return fatal(
+      128,
+      format!(
+        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit.",
+        marked.join(", ")
+      ),
+    );
+  }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
     repo.set_staged(&staged_before)?;
     // There is nothing to commit, and why is what status says.
@@ -1797,7 +2818,9 @@ struct Line {
 /// order, then what is untracked. In the index, a file gone and a file new
 /// that are mostly one content are one rename.
 fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
-  let states = repo.states()?;
+  // What Git tracks, looked at as `--tracked` looks; what it does not, by a look of its own that
+  // reads no file (mizchi/newvcs#13).
+  let states = repo.states_of_tracked()?;
   // What Git has in its index: the files of HEAD and what was added.
   // A file of HEAD's the index no longer has is not among them: those are few, and looked for
   // only where there are some.
@@ -1808,9 +2831,15 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
     tracked.retain(|p| !dropped.contains(p.as_slice()));
   }
   tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.clone()));
-  let holds_tracked = |dir: &[u8]| tracked.iter().any(|p| p.len() > dir.len() && p.starts_with(dir) && p[dir.len()] == b'/');
+  let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
+  let holding: std::collections::HashSet<&[u8]> =
+    tracked.iter().flat_map(|p| p.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &p[..at])).collect();
+  let holds_tracked = |dir: &[u8]| holding.contains(dir);
+  // A directory under the name of a file the index has is not listed, as Git, which asks the
+  // index about the name without its `/`, lists nothing for it.
+  let files: std::collections::HashSet<&[u8]> = tracked.iter().map(|p| p.as_slice()).collect();
+  untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
   let mut lines: Vec<Line> = Vec::new();
-  let mut untracked: std::collections::BTreeSet<Vec<u8>> = Default::default();
   for (path, state) in &states {
     if state.untracked() {
       // An untracked file is shown as the outermost directory that holds nothing tracked.
@@ -1867,7 +2896,11 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
       *path = repo.shown(path);
     }
   }
-  if !args.is_empty() {
+  // `-b` by itself is the long format, which says where the branch stands anyway.
+  if args.iter().any(|a| matches!(*a, "--porcelain" | "--short" | "-s" | "-sb" | "-bs")) {
+    if args.iter().any(|a| matches!(*a, "-b" | "--branch" | "-sb" | "-bs")) {
+      out(branch_line(&mut repo)?.as_bytes());
+    }
     for line in &lines {
       let from = line.from.as_ref().map(|f| [quoted(f, true).as_slice(), b" -> "].concat()).unwrap_or_default();
       out(&[[line.staged as u8, line.unstaged as u8, b' '].as_slice(), &from, &quoted(&line.path, true), b"\n"].concat());
@@ -1881,6 +2914,54 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
+/// What the branch publishes to, as Git names it, and how far apart the two are.
+struct Upstream {
+  name: String,
+  /// The server, where it is a ref of nv's.
+  server: Option<String>,
+  ahead: usize,
+  behind: usize,
+}
+
+/// The ref `nv remote` set, as this workspace last saw it, or else the branch it was cloned from.
+fn upstream(repo: &mut Repo) -> Res<Option<Upstream>> {
+  if let (Some(ours), Some(url), Some(name)) = (repo.ws.base, repo.ws.remote.clone(), repo.ws.remote_ref.clone()) {
+    let (ahead, behind) = match crate::workspace::ref_as_seen(&repo.ws) {
+      Some(theirs) => apart(&mut repo.store, ours, theirs)?,
+      None => (crate::workspace::pending(&mut repo.store, &repo.ws)?.len(), 0),
+    };
+    return Ok(Some(Upstream { name: format!("origin/{name}"), server: Some(url), ahead, behind }));
+  }
+  if let (Some(branch), Some(ours)) = (repo.branch(), repo.ws.head)
+    && repo.follows(&branch)
+    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}"))
+  {
+    let (ahead, behind) = apart(&mut repo.store, ours, theirs)?;
+    return Ok(Some(Upstream { name: format!("origin/{branch}"), server: None, ahead, behind }));
+  }
+  Ok(None)
+}
+
+/// The first line `git status -b` prints in the short formats.
+fn branch_line(repo: &mut Repo) -> Res<String> {
+  let Some(branch) = repo.branch() else { return Ok("## HEAD (no branch)\n".to_string()) };
+  if repo.ws.head.is_none() {
+    return Ok(format!("## No commits yet on {branch}\n"));
+  }
+  Ok(match upstream(repo)? {
+    None => format!("## {branch}\n"),
+    Some(Upstream { name, ahead, behind, .. }) => {
+      let apart = match (ahead, behind) {
+        (0, 0) => String::new(),
+        (ahead, 0) => format!(" [ahead {ahead}]"),
+        (0, behind) => format!(" [behind {behind}]"),
+        (ahead, behind) => format!(" [ahead {ahead}, behind {behind}]"),
+      };
+      format!("## {branch}...{name}{apart}\n")
+    }
+  })
+}
+
 /// `git status` in full, in Git's words.
 fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<String> {
   let mut text = match repo.branch() {
@@ -1891,43 +2972,38 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
   if unborn {
     text.push_str("\nNo commits yet\n\n");
   }
-  // Where the branch stands against what it publishes to: the ref `nv remote` set, as this
-  // workspace last saw it, or else the branch it was cloned from.
   let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-  if let (Some(ours), Some(url), Some(name)) = (repo.ws.base, repo.ws.remote.clone(), repo.ws.remote_ref.clone()) {
-    let theirs = repo.ws.pushed;
-    let (ahead, behind) = match theirs {
-      Some(theirs) => apart(&mut repo.store, ours, theirs)?,
-      None => (crate::workspace::pending(&mut repo.store, &repo.ws)?.len(), 0),
-    };
-    let there = format!("'{name}' at {url}");
-    text.push_str(&match (ahead, behind) {
-      (0, 0) => format!("Your branch is up to date with {there}, as last seen.\n"),
-      (ahead, 0) => format!("Your branch is ahead of {there} by {}, as last seen.\n  (use \"nv push\" to publish your local commits)\n", commits(ahead)),
-      (0, behind) => format!("Your branch is behind {there} by {}, as last seen.\n  (use \"nv sync\" to update your local branch)\n", commits(behind)),
-      (ahead, behind) => format!(
-        "Your branch and {there} have diverged, as last seen,\nand have {ahead} and {behind} different commits each, respectively.\n  (use \"nv sync\" to integrate the remote branch with yours)\n"
-      ),
-    });
-    text.push('\n');
-  } else if let (Some(branch), Some(ours)) = (repo.branch(), repo.ws.head)
-    && repo.follows(&branch)
-    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}"))
-  {
-    let (ahead, behind) = apart(&mut repo.store, ours, theirs)?;
-    text.push_str(&match (ahead, behind) {
-      (0, 0) => format!("Your branch is up to date with 'origin/{branch}'.\n"),
-      (ahead, 0) => format!("Your branch is ahead of 'origin/{branch}' by {}.\n  (use \"git push\" to publish your local commits)\n", commits(ahead)),
-      (0, behind) => format!("Your branch is behind 'origin/{branch}' by {}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)\n", commits(behind)),
-      (ahead, behind) => format!(
-        "Your branch and 'origin/{branch}' have diverged,\nand have {ahead} and {behind} different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n"
-      ),
-    });
-    text.push('\n');
+  match upstream(repo)? {
+    Some(Upstream { ahead, behind, server: Some(url), name }) => {
+      let name = name.strip_prefix("origin/").unwrap_or(&name);
+      let there = format!("'{name}' at {url}");
+      text.push_str(&match (ahead, behind) {
+        (0, 0) => format!("Your branch is up to date with {there}, as last seen.\n"),
+        (ahead, 0) => format!("Your branch is ahead of {there} by {}, as last seen.\n  (use \"nv push\" to publish your local commits)\n", commits(ahead)),
+        (0, behind) => format!("Your branch is behind {there} by {}, as last seen.\n  (use \"nv sync\" to update your local branch)\n", commits(behind)),
+        (ahead, behind) => format!(
+          "Your branch and {there} have diverged, as last seen,\nand have {ahead} and {behind} different commits each, respectively.\n  (use \"nv sync\" to integrate the remote branch with yours)\n"
+        ),
+      });
+      text.push('\n');
+    }
+    Some(Upstream { ahead, behind, server: None, name }) => {
+      text.push_str(&match (ahead, behind) {
+        (0, 0) => format!("Your branch is up to date with '{name}'.\n"),
+        (ahead, 0) => format!("Your branch is ahead of '{name}' by {}.\n  (use \"git push\" to publish your local commits)\n", commits(ahead)),
+        (0, behind) => format!("Your branch is behind '{name}' by {}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)\n", commits(behind)),
+        (ahead, behind) => format!(
+          "Your branch and '{name}' have diverged,\nand have {ahead} and {behind} different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n"
+        ),
+      });
+      text.push('\n');
+    }
+    None => {}
   }
   let label = |what: char| match what {
     'A' => "new file:   ",
     'M' => "modified:   ",
+    'T' => "typechange: ",
     'D' => "deleted:    ",
     _ => "renamed:    ",
   };
@@ -1989,7 +3065,8 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
     ["--show-toplevel"] => println!("{}", std::fs::canonicalize(&repo.ws.root).map_err(|e| e.to_string())?.display()),
     ["--abbrev-ref", "HEAD"] => match (repo.ws.head, repo.branch()) {
       (None, _) => return fatal(128, "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree."),
-      (_, Some(name)) => println!("{name}"),
+      // Shortened as Git shortens it: by a name that finds the branch and nothing else (fourth pass).
+      (_, Some(name)) => println!("{}", repo.short_branch(&name)),
       (_, None) => println!("HEAD"),
     },
     ["--short", spec] => {
@@ -2018,11 +3095,12 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
 
 /// One commit as `log` and `show` print it: in the given format, or Git's default.
 fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
-  let commit = Commit::load(&mut repo.store, id)?;
-  let said = told(&commit.rest);
+  // What a commit says, its changes unread: a line of a log costs nothing for what it changed.
+  let (its_parents, rest) = Commit::told(&mut repo.store, id)?;
+  let said = told(&rest);
   let oid = repo.git_oid(id)?;
   let mut parents = Vec::new();
-  for p in &commit.parents {
+  for p in &its_parents {
     parents.push(repo.git_oid(p)?);
   }
   let short = |oids: &[String]| oids.iter().map(|p| &p[..abbrev()]).collect::<Vec<_>>().join(" ");
@@ -2154,8 +3232,8 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut reached = 0;
   let mut push = |store: &mut Store, queue: &mut std::collections::BinaryHeap<_>, id: Id| -> Res<()> {
     if seen.insert(id) {
-      let commit = Commit::load(store, &id)?;
-      queue.push((who(&told(&commit.rest).committer).2, std::cmp::Reverse(reached), id));
+      let (_, rest) = Commit::told(store, &id)?;
+      queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), id));
       reached += 1;
     }
     Ok(())
@@ -2176,7 +3254,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       println!();
     }
     shown += 1;
-    for p in Commit::load(&mut repo.store, &id)?.parents {
+    for p in Commit::parents_of(&mut repo.store, &id)? {
       push(&mut repo.store, &mut queue, p)?;
     }
   }
@@ -2184,6 +3262,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
 }
 
 /// One side of a changed file: its mode, its bytes, and Git's id for them.
+#[derive(Clone)]
 struct Side {
   mode: u32,
   bytes: std::sync::Arc<Vec<u8>>,
@@ -2205,6 +3284,7 @@ impl FileChange {
       (_, _, Some(_)) => format!("R{:03}", self.score * 100 / textdiff::SAME),
       (None, _, _) => "A".to_string(),
       (_, None, _) => "D".to_string(),
+      (Some(old), Some(new), _) if kind(old.mode) != kind(new.mode) => "T".to_string(),
       _ => "M".to_string(),
     }
   }
@@ -2329,6 +3409,20 @@ fn say(text: &mut Vec<u8>, line: &[u8]) {
 fn patch(changes: &[FileChange]) -> Vec<u8> {
   let mut text = Vec::new();
   for change in changes {
+    // A change of kind is shown as Git shows it: the old thing removed, the new one added.
+    if let (Some(old), Some(new), None) = (&change.old, &change.new, &change.from)
+      && kind(old.mode) != kind(new.mode)
+    {
+      let half = |old: Option<&Side>, new: Option<&Side>| FileChange {
+        path: change.path.clone(),
+        from: None,
+        score: 0,
+        old: old.cloned(),
+        new: new.cloned(),
+      };
+      text.extend(patch(&[half(Some(old), None), half(None, Some(new))]));
+      continue;
+    }
     let name = |prefix: &str, path: &[u8]| quoted(&[prefix.as_bytes(), path].concat(), false);
     let (a, b) = (name("a/", change.from.as_ref().unwrap_or(&change.path)), name("b/", &change.path));
     say(&mut text, &[b"diff --git ".as_slice(), &a, b" ", &b].concat());
@@ -2637,6 +3731,42 @@ fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<
   Ok((positional(command, &args[..at]), Some(paths)))
 }
 
+/// Names given with no `--`, as Git takes them: those that are revisions first, then those that
+/// are files, each a path; a name that is both, or neither, is Git's error.
+fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'a str>, Option<Paths>)> {
+  let ambiguous = |name: &str, why: &str| -> Res<(Vec<&'a str>, Option<Paths>)> {
+    fatal(
+      128,
+      format!(
+        "fatal: ambiguous argument '{name}': {why}\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+      ),
+    )
+  };
+  let mut revisions = Vec::new();
+  let mut paths: Paths = Vec::new();
+  for name in names {
+    let file = repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(name))).exists();
+    // A revision nv does not speak is refused, not taken for a path that is not there.
+    if !file
+      && let Err(refusal) = repo.resolve(name)
+      && refusal.code == UNSUPPORTED
+    {
+      return Err(refusal);
+    }
+    if paths.is_empty() && repo.resolve(name).is_ok() {
+      if file {
+        return ambiguous(name, "both revision and filename");
+      }
+      revisions.push(name);
+    } else if file {
+      paths.push(repo.rooted(name));
+    } else {
+      return ambiguous(name, "unknown revision or path not in the working tree.");
+    }
+  }
+  Ok((revisions, (!paths.is_empty()).then_some(paths)))
+}
+
 fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let cached = has(args, "--cached") || has(args, "--staged");
   let root = |repo: &mut Repo, spec: &str| -> Res<Option<Id>> {
@@ -2644,7 +3774,33 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Ok(root_of(&mut repo.store, &id)?)
   };
   let (revisions, within) = revisions_and_paths(&repo, "diff", args)?;
+  let (revisions, within) = match within {
+    Some(within) => (revisions, Some(within)),
+    None => revisions_then_paths(&mut repo, revisions)?,
+  };
   let within = within.as_deref();
+  // `--diff-filter=<letters>`: only the changes of those kinds. `U`, the files a merge left
+  // unmerged, or a sync left with both versions, is a list of names, not of changes.
+  let filter = args.iter().find_map(|a| a.strip_prefix("--diff-filter="));
+  if let Some(letters) = filter {
+    if letters.is_empty() || !letters.bytes().all(|b| b"ACDMRTU".contains(&b)) {
+      return unsupported(format_args!("diff --diff-filter={letters}` (only the upper-case letters ACDMRTU are spoken)"));
+    }
+    if letters.contains('U') {
+      if letters != "U" || !(has(args, "--name-only") || has(args, "--name-status")) {
+        return unsupported("diff --diff-filter=U` but alone and with --name-only or --name-status");
+      }
+      let mut unmerged: Vec<Vec<u8>> = repo.unmerged().into_iter().collect();
+      unmerged.extend(workspace::unsettled(&repo.ws).into_iter().map(String::into_bytes));
+      unmerged.sort();
+      unmerged.dedup();
+      for path in unmerged.iter().filter(|p| within.is_none_or(|w| is_within(p, w))) {
+        let shown = quoted(path, false);
+        out(&[if has(args, "--name-status") { b"U\t".as_slice() } else { b"" }, &shown, b"\n"].concat());
+      }
+      return Ok(0);
+    }
+  }
   let changes = match revisions[..] {
     [a, b] if !cached => {
       for named in [a, b] {
@@ -2667,6 +3823,10 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     [] => on_disk(&mut repo, cached, within)?,
     _ => return unsupported("diff` with this combination of revisions and paths"),
+  };
+  let changes: Vec<FileChange> = match filter {
+    Some(letters) => changes.into_iter().filter(|c| c.letter().chars().next().is_some_and(|l| letters.contains(l))).collect(),
+    None => changes,
   };
   out(&rendered(args, &changes)?);
   Ok(0)
@@ -2697,6 +3857,17 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported("show` of a directory");
   }
   let named = repo.resolve_any(spec)?;
+  // A file named by its id is shown as it is; a directory is not something nv shows (third
+  // pass: both were read as a commit, and found "cut short").
+  match repo.store.kind_of(&named)? {
+    Some(Kind::Blob) if within.is_none() => {
+      out(&repo.store.get(&named)?.ok_or_else(|| "a file is missing from the store".to_string())?);
+      return Ok(0);
+    }
+    Some(Kind::Blob) => return unsupported("show` of a file, kept to paths"),
+    Some(Kind::Tree) => return unsupported("show` of a directory"),
+    _ => {}
+  }
   let tag = repo.store.kind_of(&named)? == Some(Kind::Tag);
   if within.is_some() && tag {
     return unsupported("show` of a tag, kept to paths");
@@ -2883,14 +4054,33 @@ fn cat_file(mut repo: Repo, args: &[&str]) -> Res<i32> {
     "-e" if spec.len() == 40 && spec.bytes().all(|b| b.is_ascii_hexdigit()) => Fail { code: 1, message: String::new() },
     _ => Fail { code: 128, message: format!("fatal: Not a valid object name {spec}") },
   };
+  // The empty tree is an object Git always has, though nothing stores it: the tree of a commit of
+  // no files, and known by its id (thirteenth round).
+  const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+  let empty = match spec.strip_suffix("^{tree}") {
+    Some(commit) => {
+      let commit = repo.resolve(commit)?;
+      root_of(&mut repo.store, &commit)?.is_none()
+    }
+    None => spec.eq_ignore_ascii_case(EMPTY_TREE),
+  };
+  if empty {
+    if *mode == "-t" {
+      println!("tree");
+    }
+    return Ok(0);
+  }
   // A commit by name, a tree as `<commit>^{tree}`, or any object by its full Git id.
   let id = if let Some(commit) = spec.strip_suffix("^{tree}") {
     let commit = repo.resolve(commit)?;
     root_of(&mut repo.store, &commit)?.ok_or_else(missing)?
-  } else if let Ok(named) = repo.resolve_any(spec) {
-    named
   } else {
-    unhex(spec).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid)).ok_or_else(missing)?
+    match repo.resolve_any(spec) {
+      Ok(named) => named,
+      // What nv does not look for is refused here as everywhere (second pass).
+      Err(refusal) if refusal.code == UNSUPPORTED => return Err(refusal),
+      Err(_) => unhex(spec).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid)).ok_or_else(missing)?,
+    }
   };
   let kind = repo.store.kind_of(&id)?.ok_or_else(missing)?;
   match (*mode, kind) {
@@ -2941,7 +4131,7 @@ fn apart(store: &mut Store, ours: Id, theirs: Id) -> crate::Result<(usize, usize
       if seen.len() > 20_000 {
         return Ok(None);
       }
-      let parents = Commit::load(store, &at)?.parents;
+      let parents = Commit::parents_of(store, &at)?;
       if parents.is_empty() {
         return Ok(None);
       }
@@ -2967,7 +4157,7 @@ fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashS
   let mut seen = std::collections::HashSet::from([id]);
   let mut todo = vec![id];
   while let Some(at) = todo.pop() {
-    for parent in Commit::load(store, &at)?.parents {
+    for parent in Commit::parents_of(store, &at)? {
       if seen.insert(parent) {
         todo.push(parent);
       }
@@ -3009,6 +4199,26 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         Some(head) => ancestors(&mut repo.store, head)?.contains(&tip),
         None => false,
       };
+      // A branch that follows one of origin's is merged when that branch has it, as Git asks:
+      // merged to HEAD is not enough while origin lacks its commits (third pass), and merged to
+      // origin's is enough without HEAD having them.
+      let upstream = if repo.follows(name) { repo.store.read_ref(&format!("remotes/origin/{name}")) } else { None };
+      let merged = match upstream {
+        Some(theirs) if !force => {
+          let to_upstream = ancestors(&mut repo.store, theirs)?.contains(&tip);
+          if to_upstream && !merged {
+            eprintln!(
+              "warning: deleting branch '{name}' that has been merged to\n         'refs/remotes/origin/{name}', but not yet merged to HEAD"
+            );
+          } else if !to_upstream && merged {
+            eprintln!(
+              "warning: not deleting branch '{name}' that is not yet merged to\n         'refs/remotes/origin/{name}', even though it is merged to HEAD"
+            );
+          }
+          to_upstream
+        }
+        _ => merged,
+      };
       if !force && !merged {
         return fatal(
           1,
@@ -3044,14 +4254,33 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
       {
         return unsupported(format_args!("tag -a {name} {named}` (a tag of a tag)"));
       }
-      let mut at = repo.resolve(rest.first().copied().unwrap_or("HEAD"))?;
+      let target = rest.first().copied().unwrap_or("HEAD");
+      let lightweight = !has(args, "-a") && value(args, &["-m"]).is_none();
+      // A tag with no message names what it is given as it is, an annotated tag included (fifth
+      // pass: it named the commit under it).
+      let named_as = repo.resolve_any(target)?;
+      let mut at =
+        if lightweight && matches!(repo.store.kind_of(&named_as)?, Some(Kind::Tag)) { named_as } else { repo.resolve(target)? };
       if repo.store.read_ref(&format!("tags/{name}")).is_some() {
         return fatal(128, format!("fatal: tag '{name}' already exists"));
       }
       // With a message it is an object of its own, naming the commit.
-      match value(args, &["-m"]) {
+      // Every -m, a paragraph each, as Git joins them; and Git's `strip` clean-up of a tag's
+      // message, which takes out lines that begin with `#` (second pass of the thirteenth round).
+      let given: Vec<&str> = args.iter().enumerate().filter(|(_, a)| **a == "-m").filter_map(|(i, _)| args.get(i + 1).copied()).collect();
+      let joined = (!given.is_empty()).then(|| given.iter().map(|m| m.trim_end()).collect::<Vec<_>>().join("\n\n"));
+      // Only a commit is tagged here: a tag says what it tags, and this one would say it wrongly.
+      if joined.is_some() && !matches!(repo.store.kind_of(&at)?, Some(Kind::Commit)) {
+        return unsupported(format_args!("tag -a {name} <a tree or a file>` (a tag of what is not a commit)"));
+      }
+      match joined.as_deref() {
         Some(message) => {
-          let rest = format!("type commit\ntag {name}\ntagger {}\n\n{}\n", identity(&repo, "COMMITTER")?, message.trim_end());
+          // Cleaned up as a commit's is, and nothing at all where that leaves nothing (thirteenth
+          // round: a blank message or runs of empty lines made another tag object than Git's).
+          let stripped: String = message.lines().filter(|line| !line.starts_with('#')).map(|line| format!("{line}\n")).collect();
+          let message = cleaned(&stripped);
+          let message = if message.is_empty() { String::new() } else { format!("{message}\n") };
+          let rest = format!("type commit\ntag {name}\ntagger {}\n\n{message}", identity(&repo, "COMMITTER")?);
           at = crate::git::put_tag(&mut repo.store, &at, rest.as_bytes())?;
           repo.store.flush()?;
         }
@@ -3071,6 +4300,91 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
 }
 
 /// `git checkout <branch>` and `git switch <branch>`, their `-b`/`-c` to make one first, and `checkout -- <paths>`.
+/// Paths whose index differs from HEAD where the commit gone to differs from HEAD too, and has
+/// not what the index has: Git will not move over them, whatever is on disk (third pass: a file
+/// staged as new and gone from disk was written over, as the other branch has it).
+fn staged_in_the_way(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
+  let staged = repo.staged();
+  if staged.is_empty() {
+    return Ok(Vec::new());
+  }
+  let from = match repo.ws.head {
+    Some(head) => root_of(&mut repo.store, &head)?,
+    None => None,
+  };
+  let to = root_of(&mut repo.store, &target)?;
+  let mut in_the_way = Vec::new();
+  for (path, entry) in staged {
+    let ours = match from {
+      Some(root) => crate::manifest::lookup(&mut repo.store, root, &path)?,
+      None => None,
+    };
+    let theirs = match to {
+      Some(root) => crate::manifest::lookup(&mut repo.store, root, &path)?,
+      None => None,
+    };
+    if entry != ours && ours != theirs && entry != theirs {
+      in_the_way.push(String::from_utf8_lossy(&path).into_owned());
+    }
+  }
+  Ok(in_the_way)
+}
+
+/// Files taken out of the index and still on disk, so untracked, that the commit gone to has not:
+/// moving would remove them, and Git will not (fourth pass: nv removed them).
+fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
+  let to = root_of(&mut repo.store, &target)?;
+  let mut removed = Vec::new();
+  for (path, entry) in repo.staged() {
+    if entry.is_some() || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_err() {
+      continue;
+    }
+    let theirs = match to {
+      Some(root) => crate::manifest::lookup(&mut repo.store, root, &path)?,
+      None => None,
+    };
+    if theirs.is_none() {
+      removed.push(String::from_utf8_lossy(&path).into_owned());
+    }
+  }
+  Ok(removed)
+}
+
+/// Make a move worked out whole: noted, done, and the note let go.
+fn carry(repo: &mut Repo, planned: workspace::Move) -> Res<()> {
+  workspace::carry_out(&mut repo.store, &mut repo.ws, &planned)?;
+  Ok(())
+}
+
+/// `workspace::switch_plan`, refused first where the index is in the way, as Git refuses it: the
+/// move, to which the branch it goes to is added.
+fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::Move> {
+  let in_the_way = staged_in_the_way(repo, target)?;
+  if !in_the_way.is_empty() {
+    return fatal(
+      1,
+      format!(
+        "error: Your local changes to the following files would be overwritten by checkout:\n\t{}\nPlease commit your changes or stash them before you switch branches.\nAborting",
+        in_the_way.join("\n\t")
+      ),
+    );
+  }
+  let removed = untracked_removed(repo, target)?;
+  if !removed.is_empty() {
+    return fatal(
+      1,
+      format!(
+        "error: The following untracked working tree files would be removed by checkout:\n\t{}\nPlease move or remove them before you switch branches.\nAborting",
+        removed.join("\n\t")
+      ),
+    );
+  }
+  match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], command) {
+    Ok(planned) => Ok(planned),
+    Err(refusal) => fatal(1, format!("error: {refusal}\nAborting")),
+  }
+}
+
 fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> Res<i32> {
   let plain = positional(command, args);
   let say = |text: String| {
@@ -3079,23 +4393,59 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     }
   };
   // Files put back as the index has them: after `--`, or, for `checkout`, when what is named is no branch.
+  // A name only origin has a branch of, and no file has, is that branch, made here (thirteenth round).
+  let only_origins = |repo: &Repo, name: &str| {
+    repo.store.read_ref(&format!("remotes/origin/{name}")).is_some() && std::fs::symlink_metadata(repo.ws.root.join(name)).is_err()
+  };
   let paths_meant = has(args, "--")
-    || (command == "checkout" && !plain.is_empty() && value(args, &[create_flag]).is_none() && repo.resolve_any(plain[0]).is_err());
+    || (command == "checkout"
+      && !plain.is_empty()
+      && value(args, &[create_flag]).is_none()
+      && repo.resolve_any(plain[0]).is_err()
+      && !(plain.len() == 1 && only_origins(&repo, plain[0])));
   if has(args, "--") && args.iter().position(|a| *a == "--").is_some_and(|at| positional(command, &args[..at]).len() == 1) {
     return unsupported(format_args!("{command} <revision> -- <paths>` (files as another commit has them)"));
   }
   if paths_meant {
     let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
-    let before = repo.states()?.iter().filter(|(path, state)| under(&paths, path) && !state.disk_is_index && state.index.is_some()).count();
-    let code = put_back(&mut repo, &plain, &paths)?;
+    let before = put_back(&mut repo, &plain, &paths)?;
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));
     }
-    return Ok(code);
+    return Ok(0);
   }
-  // A branch is not gone to, or made, in the middle of a merge.
-  if repo.merging().is_some() {
+  // A branch is not gone to, or made, in the middle of a merge; but `checkout -b <name>` makes one
+  // where HEAD is, as Git does (fifth pass): refused while a file is unmerged, and otherwise the
+  // merge is left behind, what was added staying added.
+  let here = command == "checkout" && value(args, &[create_flag]).is_some() && plain.is_empty();
+  if repo.merging().is_some() && !here {
     return fatal(128, "fatal: cannot switch branch while merging\nConsider \"git merge --quit\" or \"git worktree add\".");
+  }
+  if repo.merging().is_some() && here {
+    let unmerged = repo.unmerged();
+    // Git refuses it while a file is unmerged only when told to be quiet; otherwise it makes the
+    // branch and leaves the files unmerged there (sixth pass).
+    if !unmerged.is_empty() && quiet(args) {
+      // Git says which on its output, and that it will not on its errors.
+      for path in &unmerged {
+        out(&[path.as_slice(), b": needs merge\n"].concat());
+      }
+      return fatal(1, "error: you need to resolve your current index first");
+    }
+    if let Some(name) = value(args, &[create_flag]) {
+      repo.new_ref("heads", name)?;
+      if repo.branch_tip(name).is_some() {
+        return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+      }
+    }
+    // The merge is left behind; what is unmerged stays unmerged.
+    let _ = std::fs::remove_file(repo.meta("git-merge"));
+  } else if !repo.unmerged().is_empty() {
+    // Files left unmerged by a merge that was left behind: no branch is gone to over them.
+    for path in repo.unmerged() {
+      out(&[path.as_slice(), b": needs merge\n"].concat());
+    }
+    return fatal(1, "error: you need to resolve your current index first");
   }
   // Files that differ from the commit come along to wherever HEAD goes, and Git names them.
   let carried = |repo: &mut Repo| -> Res<()> {
@@ -3124,31 +4474,54 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       [start] => Some(repo.resolve(start)?),
       _ => return unsupported(format_args!("{command} {}", args.join(" "))),
     };
-    if let Some(start) = start {
-      if Some(start) != repo.ws.head
-        && let Err(refusal) = workspace::switch(&mut repo.store, &mut repo.ws, start)
-      {
-        return fatal(1, format!("error: {refusal}\nAborting"));
+    // Made from origin's branch of its name, it follows that branch, as Git sets it up (second
+    // pass: it followed nothing, and `pull` was refused on it).
+    let tracks = matches!(plain[..], [from]
+      if from == format!("origin/{name}") || from == format!("refs/remotes/origin/{name}") || from == format!("remotes/origin/{name}"));
+    match start {
+      Some(start) if Some(start) != repo.ws.head => {
+        let mut planned = switch_planned(&mut repo, start, command)?;
+        planned.refs.push((format!("heads/{name}"), Some(None), start));
+        planned.meta.push(Repo::branch_noted(name));
+        planned.meta.extend(repo.follows_noted(name).filter(|_| tracks));
+        carry(&mut repo, planned)?;
       }
-      repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
+      _ => {
+        if let Some(start) = start {
+          repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
+        }
+        repo.set_branch(name)?;
+        if tracks {
+          repo.set_follows(name)?;
+        }
+      }
     }
-    repo.set_branch(name)?;
+    if tracks && !quiet(args) {
+      println!("branch '{name}' set up to track 'origin/{name}'.");
+    }
     carried(&mut repo)?;
     say(format!("Switched to a new branch '{name}'"));
     return Ok(0);
   }
   let [name] = plain[..] else { return unsupported(format_args!("{command} {}", args.join(" "))) };
+  // A tag of that name, with no branch of it here, is the tag to Git, not origin's branch: `switch`
+  // wants a branch, and `checkout` would leave HEAD on none (fourth pass).
+  if repo.branch_tip(name).is_none() && repo.store.read_ref(&format!("tags/{name}")).is_some() {
+    if command == "switch" {
+      return fatal(128, format!("fatal: a branch is expected, got tag '{name}'"));
+    }
+    return unsupported(format_args!("{command} {name}` (a tag: HEAD on no branch)"));
+  }
   // Only a branch: a commit would leave HEAD on none.
   // A branch only the remote has is made here, following it, as Git does.
   if repo.branch_tip(name).is_none()
     && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{name}"))
   {
-    if let Err(refusal) = workspace::switch(&mut repo.store, &mut repo.ws, theirs) {
-      return fatal(1, format!("error: {refusal}\nAborting"));
-    }
-    repo.store.set_ref(&format!("heads/{name}"), theirs)?;
-    repo.set_branch(name)?;
-    repo.set_follows(name)?;
+    let mut planned = switch_planned(&mut repo, theirs, command)?;
+    planned.refs.push((format!("heads/{name}"), None, theirs));
+    planned.meta.push(Repo::branch_noted(name));
+    planned.meta.extend(repo.follows_noted(name));
+    carry(&mut repo, planned)?;
     carried(&mut repo)?;
     if !quiet(args) {
       println!("branch '{name}' set up to track 'origin/{name}'.");
@@ -3166,24 +4539,19 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     };
   };
   let already = repo.branch().as_deref() == Some(name);
-  if let Err(refusal) = workspace::switch(&mut repo.store, &mut repo.ws, tip) {
-    return fatal(1, format!("error: {refusal}\nAborting"));
-  }
-  repo.set_branch(name)?;
+  let mut planned = switch_planned(&mut repo, tip, command)?;
+  planned.meta.push(Repo::branch_noted(name));
+  carry(&mut repo, planned)?;
   carried(&mut repo)?;
   say(if already { format!("Already on '{name}'") } else { format!("Switched to branch '{name}'") });
   Ok(0)
 }
 
-/// Git's three-way merge of one file's text, by gitoxide: the merged bytes, and whether every change found its place.
-/// When not, the bytes hold both sides' lines between markers.
-fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], their_name: &str, union: bool) -> (Vec<u8>, bool) {
-  merge_text_named(base, ours, theirs, "HEAD", their_name, union)
-}
-
-/// Git's three-way merge of a text file: `crate::union::merge_text`, which the server runs too.
-pub(crate) fn merge_text_named(base: &[u8], ours: &[u8], theirs: &[u8], our_name: &str, their_name: &str, union: bool) -> (Vec<u8>, bool) {
-  crate::union::merge_text(base, ours, theirs, our_name, their_name, union)
+/// What `-m` says, every one of them, as Git takes it: each a paragraph, then cleaned (fifth pass:
+/// all but the first were dropped, and nothing was cleaned).
+fn given_message(args: &[&str]) -> Option<String> {
+  let given: Vec<&str> = args.iter().enumerate().filter(|(_, a)| **a == "-m").filter_map(|(i, _)| args.get(i + 1).copied()).collect();
+  (!given.is_empty()).then(|| cleaned(&given.join("\n\n")))
 }
 
 fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -3200,7 +4568,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   let [name] = positional("merge", args)[..] else { return unsupported("merge` of anything but one branch") };
-  let Ok(theirs) = repo.resolve(name) else { return fatal(1, format!("merge: {name} - not something we can merge")) };
+  // What nv does not look for is refused as everywhere else (third pass: `merge origin` was Git's
+  // "not something we can merge"); only what is nothing at all is Git's answer.
+  let theirs = match repo.resolve(name) {
+    Ok(theirs) => theirs,
+    Err(fail) if fail.code == UNSUPPORTED => return Err(fail),
+    Err(_) => return fatal(1, format!("merge: {name} - not something we can merge")),
+  };
   let Some(ours) = repo.ws.head else { return unsupported("merge` into a branch with no commits") };
   let behind = ancestors(&mut repo.store, ours)?;
   if behind.contains(&theirs) {
@@ -3255,18 +4629,25 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ),
     );
   }
+  // Git moves the files and not the branch for an empty message given to a merge that would
+  // only move it forward: not done here.
+  if ahead.contains(&ours) && !has(args, "--no-ff") && given_message(args).is_some_and(|given| given.is_empty()) {
+    return unsupported("merge -m ''` that only moves the branch forward (Git moves the files and not the branch)");
+  }
   if ahead.contains(&ours) && !has(args, "--no-ff") {
     // Nothing of ours that they lack: the branch just moves to where they are. What was staged
     // as they have it is, once there, no longer a difference from HEAD.
-    if let Err(refusal) = workspace::switch_over(&mut repo.store, &mut repo.ws, theirs, &brought_as_staged) {
-      return fatal(1, format!("error: {refusal}\nAborting"));
-    }
+    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, "merge") {
+      Ok(planned) => planned,
+      Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
+    };
     if !brought_as_staged.is_empty() {
       let mut staged = repo.staged();
       staged.retain(|path, _| !brought_as_staged.contains(path));
-      repo.set_staged(&staged)?;
+      planned.meta.push(Repo::staged_noted(&staged));
     }
-    repo.advance(Some(ours), theirs)?;
+    planned.refs.extend(repo.advance_noted(Some(ours), theirs)?);
+    carry(&mut repo, planned)?;
     if !quiet(args) {
       println!("Updating {}..{}\nFast-forward", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       brought(&mut repo, ours, theirs)?;
@@ -3285,7 +4666,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       base = Some(at);
       break;
     }
-    for parent in Commit::load(&mut repo.store, &at)?.parents {
+    for parent in Commit::parents_of(&mut repo.store, &at)? {
       if seen.insert(parent) {
         todo.push_back(parent);
       }
@@ -3310,6 +4691,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // `marked`: files whose changes met, with both sides' lines left in them.
   let (mut conflicts, mut merged_within) = (Vec::new(), Vec::new());
   let mut marked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+  // Files not merged line by line, changed on both sides: ours stays, and the file is to settle.
+  let mut kept_whole: Vec<Vec<u8>> = Vec::new();
   for (path, theirs) in &mut their_changes {
     let Some((_, ours)) = our_changes.iter().find(|(p, _)| p == path) else { continue };
     let base = match from {
@@ -3323,13 +4706,21 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         let binary = textdiff::binary(&b) || textdiff::binary(&o) || textdiff::binary(&t);
         // The mode goes with whichever side changed it.
         let mode = if ours.mode != base.mode { ours.mode } else { theirs.mode };
+        // A driver the configuration defines is given the file whatever it holds, as Git gives it.
+        let how = crate::drivers::merge_of(&repo.ws.root, path);
+        let driven = matches!(how, crate::union::Merge::Driver(ref d) if crate::drivers::command(&repo.ws.root, d).is_some());
         let content = if ours.id == theirs.id {
           Some(o.to_vec())
-        } else if binary {
-          None
+        } else if (binary && !driven) || how == crate::union::Merge::Binary {
+          // What holds no lines, or is said not to be merged (`-merge`, `binary`, `merge=binary`):
+          // Git keeps ours in the file and leaves the path to be settled.
+          merged_within.push(path.clone());
+          kept_whole.push(path.clone());
+          marked.push((path.clone(), o.to_vec()));
+          continue;
         } else {
           merged_within.push(path.clone());
-          let (bytes, settled) = merge_text(&b, &o, &t, name, crate::eol::merges_by_union(&repo.ws.root, path));
+          let (bytes, settled) = crate::drivers::merge_file(&repo.ws.root, path, &b, &o, &t, ["merged common ancestors", "HEAD", name])?;
           if !settled {
             marked.push((path.clone(), bytes));
             continue;
@@ -3356,6 +4747,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // knows the merge can be made, and not when it refuses to start.
   let say_merged = || {
     for path in &merged_within {
+      if kept_whole.contains(path) {
+        out(
+          &[b"warning: Cannot merge binary files: ".as_slice(), &quoted(path, false), format!(" (HEAD vs. {name})\n").as_bytes()].concat(),
+        );
+      }
       out(&[b"Auto-merging ".as_slice(), &quoted(path, false), b"\n"].concat());
       if marked.iter().any(|(p, _)| p == path) {
         out(&[b"CONFLICT (content): Merge conflict in ".as_slice(), &quoted(path, false), b"\n"].concat());
@@ -3365,18 +4761,28 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // What came out as ours already is no change to us.
   their_changes.retain(|change| !our_changes.contains(change));
   let into = repo.branch().filter(|b| b != "main" && b != "master").map(|b| format!(" into {b}")).unwrap_or_default();
-  // A tag that is not also a branch is merged as a tag, in Git's words; an annotated one brings its message.
-  let as_tag = match repo.store.read_ref(&format!("tags/{name}")).filter(|_| repo.branch_tip(name).is_none()) {
-    Some(tag) if repo.store.kind_of(&tag)? == Some(Kind::Tag) => {
-      let bytes = repo.store.get(&tag)?.ok_or_else(|| "a tag is missing from the store".to_string())?;
-      let text = String::from_utf8_lossy(crate::git::tag_parts(&bytes)?.1).into_owned();
-      let said = text.split_once("\n\n").map_or("", |(_, message)| message).trim_end().to_string();
-      Some(if said.is_empty() { format!("Merge tag '{name}'{into}") } else { format!("Merge tag '{name}'{into}\n\n{said}") })
-    }
-    Some(_) => Some(format!("Merge tag '{name}'{into}")),
-    None => None,
+  // A name is merged as what Git finds it to be: a tag (an annotated one brings its message), a
+  // branch, a branch of origin's as fetched; anything else, an id or a step back, is a commit
+  // (third pass: `tags/v1` and `remotes/origin/dev` were commits).
+  let found = if name.contains(['^', '~']) { None } else { repo.named(name) };
+  let as_tag = match found {
+    Some((Named::Tag, tag)) => match tag {
+      tag if repo.store.kind_of(&tag)? == Some(Kind::Tag) => {
+        let bytes = repo.store.get(&tag)?.ok_or_else(|| "a tag is missing from the store".to_string())?;
+        let text = String::from_utf8_lossy(crate::git::tag_parts(&bytes)?.1).into_owned();
+        let said = text.split_once("\n\n").map_or("", |(_, message)| message).trim_end().to_string();
+        Some(if said.is_empty() { format!("Merge tag '{name}'{into}") } else { format!("Merge tag '{name}'{into}\n\n{said}") })
+      }
+      _ => Some(format!("Merge tag '{name}'{into}")),
+    },
+    _ => None,
   };
-  let message = value(args, &["-m"]).map(str::to_string).or(as_tag).unwrap_or_else(|| format!("Merge branch '{name}'{into}"));
+  let kind = match found {
+    Some((Named::Remote, _)) => "remote-tracking branch",
+    Some((Named::Branch, _)) => "branch",
+    _ => "commit",
+  };
+  let message = given_message(args).or(as_tag).unwrap_or_else(|| format!("Merge {kind} '{name}'{into}"));
   if !marked.is_empty() {
     // The merge stops here: what could be merged is in the files and in the index, and the
     // rest is in the files for someone to settle, add and commit.
@@ -3401,25 +4807,21 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       );
     }
     say_merged();
-    let mut staged = repo.staged();
-    // What goes, first: a file may be written where a directory of files that go stood.
-    for (path, entry) in &their_changes {
-      if entry.is_none() {
-        workspace::unplace(&repo.ws.root, path);
-      }
-      staged.insert(path.clone(), *entry);
-    }
-    let placed: Vec<(Vec<u8>, Entry)> = their_changes.iter().filter_map(|(path, entry)| Some((path.clone(), (*entry)?))).collect();
-    workspace::write_entries(&mut repo.store, &repo.ws, &placed)?;
+    // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
+    // one move, the workspace's commit and its index left where they are.
+    let mut planned = stopped_merge(&mut repo, &their_changes)?;
     for (path, bytes) in &marked {
-      std::fs::write(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), bytes).map_err(|e| e.to_string())?;
+      let id = repo.store.put(Kind::Blob, bytes, None)?;
+      let was = repo.ws.load_index().get(path).map(|known| (known.entry.mode, known.entry.id));
+      planned.files.push((path.clone(), was, workspace::Becomes::Bytes(id)));
     }
     repo.store.flush()?;
-    repo.set_staged(&staged)?;
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
     let noted: String = marked.iter().map(|(path, _)| format!("#\t{}\n", String::from_utf8_lossy(path))).collect();
-    crate::write_whole(&repo.meta("git-merge"), format!("{}\n{}\n\n# Conflicts:\n{noted}", hex(&theirs), message.trim_end()))?;
-    repo.set_unmerged(&marked.iter().map(|(path, _)| path.clone()).collect())?;
+    let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end()) };
+    planned.meta.push(("git-merge".to_string(), Some(format!("{}\n{said}# Conflicts:\n{noted}", hex(&theirs)).into_bytes())));
+    planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
+    carry(&mut repo, planned)?;
     println!("Automatic merge failed; fix conflicts and then commit the result.");
     return Ok(1);
   }
@@ -3437,23 +4839,56 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ),
     );
   }
-  if let Err(refusal) = workspace::apply_changes(&mut repo.store, &repo.ws, &their_changes) {
-    return fatal(1, format!("error: {refusal}\nAborting"));
+  // A message given that is nothing once cleaned: the merge is made in the files and the index,
+  // and left for a commit to complete, as Git leaves it (fourth pass: it was committed empty).
+  if given_message(args).is_some_and(|given| given.is_empty()) {
+    let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
+    if !blocking.is_empty() {
+      return fatal(
+        1,
+        format!("error: The following untracked working tree files would be overwritten by merge:\n\t{}\nAborting", blocking.join("\n\t")),
+      );
+    }
+    say_merged();
+    let mut planned = stopped_merge(&mut repo, &their_changes)?;
+    planned.meta.push(("git-merge".to_string(), Some(format!("{}\n\n", hex(&theirs)).into_bytes())));
+    carry(&mut repo, planned)?;
+    return fatal(1, "error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.");
   }
+  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge") {
+    Ok(planned) => planned,
+    Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
+  };
   say_merged();
   let rest =
     format!("author {}\ncommitter {}\n\n{}\n", identity(&repo, "AUTHOR")?, identity(&repo, "COMMITTER")?, message.trim_end()).into_bytes();
   let id = Commit { parents: vec![ours, theirs], rest, changes: their_changes }.store(&mut repo.store)?;
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
-  (repo.ws.base, repo.ws.head) = (Some(id), Some(id));
-  repo.ws.save()?;
-  repo.advance(Some(ours), id)?;
+  // The commit is stored before the move that names it is noted.
+  planned.head = Some(id);
+  planned.refs.extend(repo.advance_noted(Some(ours), id)?);
+  carry(&mut repo, planned)?;
   if !quiet(args) {
     println!("Merge made by the 'ort' strategy.");
     brought(&mut repo, ours, id)?;
   }
   Ok(0)
+}
+
+/// A merge that stops, as a move: their files written (what goes, first), and staged as they have
+/// them; the workspace's commit and its index stay where they are.
+fn stopped_merge(repo: &mut Repo, their_changes: &[Change]) -> Res<workspace::Move> {
+  let mut staged = repo.staged();
+  let index = repo.ws.load_index();
+  let mut planned = workspace::Move { command: "merge".to_string(), keep_index: true, ..workspace::Move::default() };
+  for (path, entry) in their_changes {
+    staged.insert(path.clone(), *entry);
+    let was = index.get(path).map(|known| (known.entry.mode, known.entry.id));
+    planned.files.push((path.clone(), was, entry.map_or(workspace::Becomes::Gone, workspace::Becomes::File)));
+  }
+  planned.meta.push(Repo::staged_noted(&staged));
+  Ok(planned)
 }
 
 /// `git merge --abort`, which is Git's `reset --merge`: the files the merge wrote, and what was
@@ -3496,17 +4931,33 @@ fn brought(repo: &mut Repo, was: Id, now: Id) -> Res<()> {
   Ok(())
 }
 
+/// The keys `nv git config` sets: who commits, and Git's merge drivers (`merge.<name>.name`,
+/// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
+fn settable(key: &str) -> bool {
+  matches!(key, "user.name" | "user.email")
+    || key.eq_ignore_ascii_case("core.hooksPath")
+    || key.strip_prefix("alias.").is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    || key
+      .strip_prefix("merge.")
+      .and_then(|rest| rest.rsplit_once('.'))
+      .is_some_and(|(name, field)| !name.is_empty() && !name.contains(['\n', '=']) && matches!(field, "name" | "driver"))
+}
+
 fn config(repo: Repo, args: &[&str]) -> Res<i32> {
   match positional("config", args)[..] {
     [key] => match repo.config(key) {
       Some(value) => println!("{value}"),
       None => return Ok(1),
     },
-    [key @ ("user.name" | "user.email"), value] if !has(args, "--get") => {
+    [key, value] if !has(args, "--get") && settable(key) => {
       let mut file = std::fs::File::options().append(true).create(true).open(repo.meta("git-config")).map_err(|e| e.to_string())?;
       writeln!(file, "{key}={value}").map_err(|e| e.to_string())?;
     }
-    [key, _] => return unsupported(format_args!("config {key}` (only user.name and user.email can be set)")),
+    [key, _] => {
+      return unsupported(format_args!(
+        "config {key}` (only user.name, user.email, core.hooksPath, an alias and a merge driver's name and driver can be set)"
+      ));
+    }
     _ => return unsupported(format_args!("config {}", args.join(" "))),
   }
   Ok(0)
@@ -3585,6 +5036,21 @@ mod tests {
   }
 
   #[test]
+  fn short_options_run_together_are_taken_apart() {
+    let split = |command: &str, line: &str| unbundled(command, &line.split(' ').collect::<Vec<_>>()).join(" ");
+    assert_eq!(split("commit", "-qa -F -"), "-q -a -F -");
+    assert_eq!(split("commit", "-qaF file"), "-q -a -F file");
+    assert_eq!(split("commit", "-qmtext"), "-q -m text");
+    // As the table has it, and the value after an option that takes one, stay as written.
+    assert_eq!(split("commit", "-qam -qa"), "-qam -qa");
+    assert_eq!(split("commit", "-m -qa"), "-m -qa");
+    assert_eq!(split("log", "-n3 -5 -10"), "-n3 -5 -10");
+    // A letter the command does not take leaves the word whole, to be refused as it was written.
+    assert_eq!(split("commit", "-qS -m x"), "-qS -m x");
+    assert_eq!(split("rm", "-rq -- -qa"), "-r -q -- -qa");
+  }
+
+  #[test]
   fn what_is_in_the_table_passes_and_nothing_else_does() {
     for spoken in [
       "init -q -b main repo",
@@ -3609,7 +5075,7 @@ mod tests {
     for refused in [
       "rebase main",
       "frobnicate",
-      "status --branch",
+      "status --ignored",
       "log --graph",
       "log --formatted",
       "log -n",

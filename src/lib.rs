@@ -14,14 +14,17 @@
 pub mod checks;
 pub mod colocated;
 pub mod commit;
+pub mod drivers;
 pub mod eol;
 pub mod git;
 pub mod gitcli;
 pub mod ignore;
 pub mod index;
+pub mod keys;
 pub mod limits;
 pub mod links;
 pub mod manifest;
+pub mod mirror;
 pub mod remote;
 pub mod store;
 pub mod textdiff;
@@ -33,7 +36,13 @@ pub mod workspace;
 pub type Id = [u8; 32];
 
 pub fn hex(bytes: &[u8]) -> String {
-  bytes.iter().map(|b| format!("{b:02x}")).collect()
+  const DIGITS: &[u8; 16] = b"0123456789abcdef";
+  let mut text = String::with_capacity(bytes.len() * 2);
+  for &b in bytes {
+    text.push(DIGITS[(b >> 4) as usize] as char);
+    text.push(DIGITS[(b & 15) as usize] as char);
+  }
+  text
 }
 
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -58,4 +67,17 @@ pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()
     let _ = std::fs::remove_file(&temp);
     fail(e)
   })
+}
+
+#[cfg(test)]
+mod tests {
+  /// Every byte is written as the two digits `{:02x}` writes, and read back.
+  #[test]
+  fn hex_is_two_lowercase_digits_a_byte() {
+    let all: Vec<u8> = (0..=255).collect();
+    let wanted: String = all.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(super::hex(&all), wanted);
+    assert_eq!(super::unhex(&wanted), Some(all));
+    assert_eq!(super::hex(&[]), "");
+  }
 }

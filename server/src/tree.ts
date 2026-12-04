@@ -4,6 +4,9 @@
 import { folded, MODES, nameOk } from "./commit.ts";
 
 export const MODE_DIR = 0o40000;
+/// The most files a directory handed over may hold, all below it counted, and so all that a ref
+/// holds set whole: more than any client would write, and few enough that one could (2^22).
+export const MAX_FILES = 4_194_304;
 /// A commit of another repository. Its id is Git's and names nothing here.
 export const MODE_GITLINK = 0o160000;
 export const KIND_TREE = 2;

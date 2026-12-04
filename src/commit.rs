@@ -47,6 +47,61 @@ impl<'a> Cursor<'a> {
   }
 }
 
+/// What follows a commit's tree and parents in Git's commit (`restOk` on the server): an author
+/// line first, and in the header, up to the first empty line, no `tree` or `parent` line and no
+/// NUL. What else Git's header may hold (a committer, an encoding, a signature) is kept.
+pub fn rest_ok(rest: &[u8]) -> bool {
+  let end = rest.windows(2).position(|pair| pair == b"\n\n").unwrap_or(rest.len());
+  let header = &rest[..end];
+  header.starts_with(b"author ")
+    && !header.contains(&0)
+    && !header.split(|&b| b == b'\n').any(|line| line.starts_with(b"tree ") || line.starts_with(b"parent "))
+}
+
+/// Whether a commit's header is one Git's `fsck` takes, as Git checks an author or committer line
+/// (`fsck_ident`): a name, ` <email>`, a date of digits not padded with zeros, and a time zone of a
+/// sign and four digits, then the end of the line; the author first, the committer next, neither
+/// again, and the header ended. Asked of what a server hands over, not of what a store has: a
+/// history Git wrote is read as Git wrote it (second pass of the thirteenth round).
+pub fn header_as_git_takes(rest: &[u8]) -> bool {
+  let (header, ended) = match rest.windows(2).position(|pair| pair == b"\n\n") {
+    Some(end) => (&rest[..end + 1], true),
+    None => (rest, rest.ends_with(b"\n")),
+  };
+  if !ended || !rest_ok(rest) {
+    return false;
+  }
+  let lines: Vec<&[u8]> = header.strip_suffix(b"\n").unwrap_or(header).split(|&b| b == b'\n').collect();
+  let ident = |line: &[u8], field: &[u8]| -> bool {
+    let Some(p) = line.strip_prefix(field) else { return false };
+    let stop = |p: &[u8]| p.iter().position(|b| b"<>\n".contains(b)).unwrap_or(p.len());
+    if p.first() == Some(&b'<') {
+      return false;
+    }
+    let at = stop(p);
+    if p.get(at) != Some(&b'<') || at == 0 || p[at - 1] != b' ' {
+      return false;
+    }
+    let p = &p[at + 1..];
+    let at = stop(p);
+    if p.get(at) != Some(&b'>') {
+      return false;
+    }
+    let Some(p) = p[at + 1..].strip_prefix(b" ") else { return false };
+    let digits = p.iter().take_while(|b| b.is_ascii_digit()).count();
+    // At most what a 64-bit time_t holds: past it, Git's fsck finds the date overflows.
+    if digits == 0 || (p[0] == b'0' && digits > 1) || std::str::from_utf8(&p[..digits]).ok().and_then(|d| d.parse::<i64>().ok()).is_none() {
+      return false;
+    }
+    let Some(tz) = p[digits..].strip_prefix(b" ") else { return false };
+    tz.len() == 5 && (tz[0] == b'+' || tz[0] == b'-') && tz[1..].iter().all(u8::is_ascii_digit)
+  };
+  lines.len() >= 2
+    && ident(lines[0], b"author ")
+    && ident(lines[1], b"committer ")
+    && !lines[2..].iter().any(|line| line.starts_with(b"author ") || line.starts_with(b"committer "))
+}
+
 impl Commit {
   pub fn encode(&self) -> Vec<u8> {
     let mut out = Vec::new();
@@ -72,14 +127,41 @@ impl Commit {
     out
   }
 
-  pub fn decode(bytes: &[u8]) -> Result<Commit> {
-    let mut c = Cursor(bytes);
+  /// What a commit says before its changes: its parents, and who made it and why. Read from the
+  /// front of the object and held to what `decode` holds them to.
+  fn head(c: &mut Cursor) -> Result<(Vec<Id>, Vec<u8>)> {
     let mut parents = Vec::new();
     for _ in 0..c.u32()? {
       parents.push(c.take(32)?.try_into().unwrap());
     }
     let len = c.u32()?;
     let rest = c.take(len)?.to_vec();
+    // Git's commit is the tree, the parents, and then these bytes: a `parent` line among them would
+    // be a parent of the Git commit that the ref does not have (thirteenth round).
+    if !rest_ok(&rest) {
+      return Err("what a commit says of who made it and why is not a commit's header and message".to_string());
+    }
+    Ok((parents, rest))
+  }
+
+  /// A commit's parents and what it says of who made it and why, its changes left unread: what
+  /// a walk over history needs, at a cost that does not grow with what the commit changed
+  /// (mizchi/newvcs#34: a log over one commit of 20,000 files decoded and checked every path of
+  /// it three times). No path comes out of this, so none goes unchecked: whoever wants the
+  /// changes takes them from `load`.
+  pub fn told(store: &mut Store, id: &Id) -> Result<(Vec<Id>, Vec<u8>)> {
+    let bytes = store.get(id)?.ok_or_else(|| format!("commit {} is not in the store", crate::hex(id)))?;
+    Commit::head(&mut Cursor(&bytes))
+  }
+
+  /// A commit's parents, as `told` reads them.
+  pub fn parents_of(store: &mut Store, id: &Id) -> Result<Vec<Id>> {
+    Ok(Commit::told(store, id)?.0)
+  }
+
+  pub fn decode(bytes: &[u8]) -> Result<Commit> {
+    let mut c = Cursor(bytes);
+    let (parents, rest) = Commit::head(&mut c)?;
     let mut changes = Vec::new();
     for _ in 0..c.u32()? {
       let len = c.u32()?;
@@ -165,6 +247,178 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
 
 #[cfg(test)]
 mod tests {
+  const TEST_REST: &[u8] = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n";
+
+  /// mizchi/newvcs#34: the front of a commit read by itself is what the whole commit says there,
+  /// and is refused where the whole commit would be for what stands there.
+  #[test]
+  fn the_front_of_a_commit_is_read_as_the_whole_reads_it() {
+    let dir = std::env::temp_dir().join(format!("nv-commit-told-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let blob = store.put(Kind::Blob, b"x", None).unwrap();
+    let entry = crate::manifest::Entry { mode: 0o100644, id: blob };
+    let first =
+      Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(b"a/b.txt".to_vec(), Some(entry))] }.store(&mut store).unwrap();
+    let changes = (0..5000).map(|i| (format!("d/f{i:05}").into_bytes(), Some(entry))).collect();
+    let second = Commit { parents: vec![first, blob], rest: TEST_REST.to_vec(), changes }.store(&mut store).unwrap();
+    for id in [first, second] {
+      let whole = Commit::load(&mut store, &id).unwrap();
+      assert_eq!(Commit::told(&mut store, &id).unwrap(), (whole.parents.clone(), whole.rest));
+      assert_eq!(Commit::parents_of(&mut store, &id).unwrap(), whole.parents);
+    }
+    // A header no commit may have, and an object cut short in its front.
+    let mut bad = Vec::new();
+    put_u32(&mut bad, 0);
+    put_u32(&mut bad, 7);
+    bad.extend_from_slice(b"parent ");
+    put_u32(&mut bad, 0);
+    let bad = store.put(Kind::Commit, &bad, None).unwrap();
+    assert!(Commit::told(&mut store, &bad).is_err() && Commit::load(&mut store, &bad).is_err());
+    let short = store.put(Kind::Commit, &[1, 0, 0, 0, 9], None).unwrap();
+    assert!(Commit::told(&mut store, &short).is_err());
+    assert!(Commit::told(&mut store, &[7; 32]).is_err(), "a commit that is not there");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// Second pass: headers that pass `rest_ok` and that Git's `fsck` refuses.
+  #[test]
+  fn a_header_is_held_to_what_git_takes_where_a_server_hands_it_over() {
+    assert!(header_as_git_takes(TEST_REST));
+    assert!(header_as_git_takes(b"author a <a@b> 9223372036854775807 +0000\ncommitter a <a@b> 1 +0000\n\nm\n"));
+    assert!(header_as_git_takes(b"author  <a@b> 0 +0000\ncommitter c <c@d> 1700000000 -0500\nencoding latin1\n\nm\n"));
+    for rest in [
+      &b"author a <a@b> 1 +0000\n\nm\n"[..],
+      b"author a <a@b> 1 +0000\ncommitter garbage\n\nm\n",
+      b"author a <a@b> x +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 01 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 99999999999999999999999 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      // Past what a time_t holds, which Git's fsck calls an overflow (third pass).
+      b"author a <a@b> 9223372036854775808 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 18446744073709551615 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 1 +00\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 1 +0000\r\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 1 +0000\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author R\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a<a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a<b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
+      b"author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000",
+      b"author a <a@b> 1 +0000\nParent 0123\ncommitter a <a@b> 1 +0000\n\nm\n",
+    ] {
+      assert!(!header_as_git_takes(rest), "{}", String::from_utf8_lossy(rest));
+    }
+  }
+
+  /// The server and the client have to take the same headers: one the server takes and a client
+  /// refuses is a ref nobody can sync again (mizchi/newvcs#6). Both are held to one list of
+  /// headers and verdicts, `tests/header-cases.txt`, which `server/test/commit.test.ts` reads
+  /// too. Made from pieces put together by a fixed sequence; `NV_WRITE_CASES=1` writes it anew.
+  #[test]
+  fn the_server_and_the_client_take_the_same_headers() {
+    let mut seed: u64 = 0x9E3779B97F4A7C15;
+    let mut next = |n: usize| {
+      seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      ((seed >> 33) as usize) % n
+    };
+    let names: [&[u8]; 14] =
+      [b"a", b"A U Thor", b"", b" ", b"<", b"a>", b"\xe9", b"a\tb", b"a\rb", b" lead", b"trail ", b".", b"a b c", b"\x00"];
+    let mails: [&[u8]; 9] = [b"a@b", b"", b"a b", b"<", b">", b"a<b", b"\xff", b"a\nb", b" "];
+    let dates: [&[u8]; 14] = [
+      b"1",
+      b"0",
+      b"01",
+      b"00",
+      b"1700000000",
+      b"9223372036854775807",
+      b"9223372036854775808",
+      b"99999999999999999999999",
+      b"-1",
+      b"x",
+      b"",
+      b"1 ",
+      b" 1",
+      b"1.5",
+    ];
+    let zones: [&[u8]; 12] =
+      [b"+0000", b"-0500", b"+2400", b"+9999", b"+00", b"0000", b"+00000", b"+0a00", b" +0000", b"+0000 ", b"", b"\xb10000"];
+    let seps: [&[u8]; 6] = [b" ", b"", b"  ", b"\t", b"\n", b" <"];
+    let extras: [&[u8]; 10] = [
+      b"",
+      b"encoding latin1\n",
+      b"gpgsig -----BEGIN\n x\n",
+      b"author a <a@b> 1 +0000\n",
+      b"committer a <a@b> 1 +0000\n",
+      b"tree 0123\n",
+      b"parent 0123\n",
+      b"Parent 0123\n",
+      b" author a\n",
+      b"\r\n",
+    ];
+    let ends: [&[u8]; 7] = [b"\n\nm\n", b"\n", b"", b"\n\n", b"\n\nauthor x\nparent y\n", b"\r\n\r\nm\n", b"\n\n\n"];
+    let fields: [&[u8]; 8] = [b"author ", b"committer ", b"Author ", b"author", b"committer", b"", b"author  ", b"tagger "];
+    let mut listed = String::new();
+    for _ in 0..3000 {
+      // Mostly well formed, with one or two pieces out of place: what is nearly a header is
+      // where two readings of the rule would part.
+      let odd = |next: &mut dyn FnMut(usize) -> usize, n: usize| if next(5) == 0 { next(n) } else { 0 };
+      let mut rest = Vec::new();
+      for (role, field) in [(0, 0usize), (1, 1)] {
+        let field = if next(12) == 0 { next(fields.len()) } else { field };
+        rest.extend_from_slice(fields[field]);
+        rest.extend_from_slice(names[odd(&mut next, names.len())]);
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.push(b'<');
+        rest.extend_from_slice(mails[odd(&mut next, mails.len())]);
+        rest.push(b'>');
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.extend_from_slice(dates[if next(4) == 0 { next(dates.len()) } else { 4 }]);
+        rest.extend_from_slice(seps[odd(&mut next, seps.len())]);
+        rest.extend_from_slice(zones[odd(&mut next, zones.len())]);
+        if role == 0 {
+          if next(15) != 0 {
+            rest.push(b'\n');
+          }
+          rest.extend_from_slice(extras[odd(&mut next, extras.len())]);
+        }
+      }
+      if next(8) == 0 {
+        rest.push(b'\n');
+        rest.extend(extras[next(extras.len())].strip_suffix(b"\n").unwrap_or(b"x"));
+      }
+      rest.extend_from_slice(ends[odd(&mut next, ends.len())]);
+      listed.push_str(&format!("{} {} {}\n", crate::hex(&rest), rest_ok(&rest) as u8, header_as_git_takes(&rest) as u8));
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("header-cases.txt");
+    if std::env::var_os("NV_WRITE_CASES").is_some() {
+      std::fs::write(&file, &listed).unwrap();
+    }
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(
+      kept == listed,
+      "the verdicts on tests/header-cases.txt changed: both sides have to change together (NV_WRITE_CASES=1 writes the list anew)"
+    );
+    let taken = listed.lines().filter(|line| line.ends_with(" 1 1")).count();
+    assert!(taken > 150 && taken < 2700, "the cases are of both kinds: {taken} of 3000 taken");
+  }
+
+  /// Thirteenth round: what follows a commit's tree and parents in Git's commit was taken as any
+  /// bytes, and a `parent` line there gave every client a parent the ref did not have.
+  #[test]
+  fn a_commit_whose_header_is_not_one_is_refused() {
+    let with = |rest: &[u8]| Commit { parents: vec![], rest: rest.to_vec(), changes: vec![] }.encode();
+    for rest in [
+      &b"parent 0123456789012345678901234567890123456789\nauthor a <a> 1 +0000\ncommitter a <a> 1 +0000\n\nm\n"[..],
+      b"author a <a> 1 +0000\nparent 0123456789012345678901234567890123456789\ncommitter a <a> 1 +0000\n\nm\n",
+      b"author a <a> 1 +0000\ntree 0123456789012345678901234567890123456789\n\nm\n",
+      b"",
+      b"committer a <a> 1 +0000\n\nm\n",
+      b"author a\0 <a> 1 +0000\ncommitter a <a> 1 +0000\n\nm\n",
+    ] {
+      assert!(Commit::decode(&with(rest)).is_err(), "{}", String::from_utf8_lossy(rest));
+    }
+    // A message may say anything, a `parent` line included; and Git's other headers stay.
+    assert!(Commit::decode(&with(b"author a <a> 1 +0000\ncommitter a <a> 1 +0000\nencoding latin1\n\nparent of x\n")).is_ok());
+  }
   use super::*;
 
   /// Twelfth round: a commit that set `l` as a link and `l/x` as a file was served, and a client
@@ -173,7 +427,7 @@ mod tests {
   #[test]
   fn a_commit_that_sets_a_file_and_something_below_it_is_refused() {
     let set = |path: &[u8], mode: u32| (path.to_vec(), Some(Entry { mode, id: [1; 32] }));
-    let commit = |changes: Vec<Change>| Commit { parents: vec![], rest: b"r".to_vec(), changes }.encode();
+    let commit = |changes: Vec<Change>| Commit { parents: vec![], rest: TEST_REST.to_vec(), changes }.encode();
     for (first, mode) in [(&b"l"[..], 0o120000), (b"a", 0o100644), (b"s", 0o160000)] {
       let below = [first, b"/x"].concat();
       assert!(Commit::decode(&commit(vec![set(first, mode), set(&below, 0o100644)])).is_err(), "{:?}", String::from_utf8_lossy(first));
@@ -193,7 +447,7 @@ mod tests {
   #[test]
   fn a_commit_that_names_a_path_no_tree_may_have_is_refused() {
     let with = |path: &[u8], mode: u32| {
-      Commit { parents: vec![], rest: b"r".to_vec(), changes: vec![(path.to_vec(), Some(Entry { mode, id: [1; 32] }))] }.encode()
+      Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(path.to_vec(), Some(Entry { mode, id: [1; 32] }))] }.encode()
     };
     for path in [
       &b""[..],
@@ -230,7 +484,7 @@ mod tests {
       assert!(Commit::decode(&with(path, mode)).is_ok(), "{:?} was refused", String::from_utf8_lossy(path));
     }
     // One path, said twice.
-    let twice = Commit { parents: vec![], rest: b"r".to_vec(), changes: vec![(b"a".to_vec(), None), (b"a".to_vec(), None)] }.encode();
+    let twice = Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(b"a".to_vec(), None), (b"a".to_vec(), None)] }.encode();
     assert!(Commit::decode(&twice).is_err());
   }
 
@@ -263,11 +517,12 @@ mod tests {
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let file = |n: u8| Some(Entry { mode: 0o100644, id: [n; 32] });
-    let first = Commit { parents: vec![], rest: b"1".to_vec(), changes: vec![(b"a".to_vec(), file(1)), (b"d/b".to_vec(), file(2))] }
+    let first = Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(b"a".to_vec(), file(1)), (b"d/b".to_vec(), file(2))] }
       .store(&mut store)
       .unwrap();
-    let second = Commit { parents: vec![first], rest: b"2".to_vec(), changes: vec![(b"a".to_vec(), None)] }.store(&mut store).unwrap();
-    let third = Commit { parents: vec![second], rest: b"3".to_vec(), changes: vec![(b"d/b".to_vec(), None)] }.store(&mut store).unwrap();
+    let second = Commit { parents: vec![first], rest: TEST_REST.to_vec(), changes: vec![(b"a".to_vec(), None)] }.store(&mut store).unwrap();
+    let third =
+      Commit { parents: vec![second], rest: TEST_REST.to_vec(), changes: vec![(b"d/b".to_vec(), None)] }.store(&mut store).unwrap();
     // Asked for the newest first: the two before it are derived on the way.
     assert_eq!(root_of(&mut store, &third).unwrap(), None);
     let root = root_of(&mut store, &second).unwrap().unwrap();

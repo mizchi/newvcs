@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { blobIdOf, decode, encode, hex, idOf, unhex, type Commit } from "../src/commit.ts";
+import "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const repo = `t/e2e-${Date.now()}`;
@@ -76,6 +77,46 @@ const get = async (path: string) => (await fetch(`${server}/${path}`)).json();
   let frames = 0;
   for (let at = 0; at < answer.length; at += 4 + view.getUint32(at, true)) frames += 1;
   assert.equal(frames, 3, "the answer's head, and the content's id and bytes once");
+}
+
+// ---------------------------------------------------------------- pushes refused, over and over
+// A ref keeps the last 64 pushes it refused, and no more (#30: each stayed for ever, a row and
+// its commits, on a server whose writers are refused all day). What leaves takes its commits
+// with it, but for those a push still kept holds, and those a ref took.
+{
+  const name = `${repo}-aside`;
+  const root = await push(name, "main", commit(null, ["shared.txt"], "root"));
+  const tip = await push(name, "main", commit(root.commit, ["shared.txt"], "moved on"));
+  const chain = async (commits: Uint8Array[]) =>
+    (await (await fetch(`${server}/${name}/push/main?commits=${commits.length}`, { method: "POST", body: frame(...commits, ...commits.flatMap((c) => contents.get(c) ?? [])) })).json()) as Pushed;
+  const there = async (id: string) => (await fetch(`${server}/${name}/commits/${id}`)).status;
+  // The first refused push is two commits; the second is the same two and a third on them.
+  const a1 = commit(root.commit, ["a.txt"], "a 1");
+  const a2 = commit(hex(idOf(a1)), ["shared.txt"], "a 2");
+  const a3 = commit(hex(idOf(a2)), ["a3.txt"], "a 3");
+  assert.equal((await chain([a1, a2])).status, "conflict");
+  const refused: string[] = [];
+  for (let i = 0; i < 62; i++) {
+    const one = await push(name, "main", commit(root.commit, ["shared.txt"], `refused ${i}`));
+    assert.equal(one.status, "conflict");
+    refused.push(one.commit);
+  }
+  assert.equal((await chain([a1, a2, a3])).status, "conflict");
+  const aside = async () => ((await get(`${name}/divergent/main`)) as { id: string }[]).map((x) => x.id);
+  assert.equal((await aside()).length, 64);
+  // One more, and the oldest leaves: the push of two. Its commits are held by the push of three.
+  const more = await push(name, "main", commit(root.commit, ["shared.txt"], "one more"));
+  assert.deepEqual(await aside(), [...refused, hex(idOf(a3)), more.commit]);
+  assert.deepEqual([await there(hex(idOf(a1))), await there(hex(idOf(a2))), await there(hex(idOf(a3)))], [200, 200, 200]);
+  // Another, and the oldest of the single ones leaves with its commit. The ref's own stay.
+  await push(name, "main", commit(root.commit, ["shared.txt"], "and another"));
+  assert.equal((await aside()).length, 64);
+  assert.deepEqual([await there(refused[0]!), await there(refused[1]!), await there(root.commit), await there(tip.commit)], [404, 200, 200, 200]);
+  // Refused again, a push is the newest again and not kept twice.
+  assert.equal((await chain([a1, a2, a3])).status, "conflict");
+  assert.equal((await aside()).at(-1), hex(idOf(a3)));
+  assert.equal((await aside()).length, 64);
+  assert.deepEqual(await get(`${name}/refs/main`), { tip: tip.commit, seq: 2 });
 }
 
 // ---------------------------------------------------------------- a push of several commits
@@ -207,10 +248,11 @@ async function storm(writers: number, each: number, sharedEvery: number) {
     assert.equal(hex(idOf(bytes)), log[i]!.id);
     assert.equal(hex(decode(bytes).parents[0]!), log[i - 1]!.id);
   }
-  // Nothing was dropped: every push is in the history or kept aside.
+  // Nothing was dropped unsaid: every push is in the history or was refused, and of those refused
+  // the ref keeps the newest 64.
   const aside = ((await get(`${name}/divergent/main`)) as unknown[]).length;
-  assert.equal(aside, tally.conflict ?? 0);
-  assert.equal(accepted + aside, writers * each);
+  assert.equal(aside, Math.min(tally.conflict ?? 0, 64));
+  assert.equal(accepted + (tally.conflict ?? 0), writers * each);
 
   latencies.sort((a, b) => a - b);
   const pct = (p: number) => latencies[Math.floor((latencies.length - 1) * p)]!.toFixed(1);

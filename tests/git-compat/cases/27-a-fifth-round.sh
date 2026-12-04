@@ -6,11 +6,11 @@ git switch -q -c other && echo other-a > a.txt && rm -r d && echo 'd is a file n
 git switch -q main && echo precious > d/untracked
 git switch other >/dev/null 2>&1; echo "switch: $?"; git status --short; cat a.txt d/untracked; git branch --show-current
 rm d/untracked
-# Counts that are not numbers.
-git log -n abc >/dev/null 2>&1; echo "log -n abc: $?"
-git log -n 99999999999999999999 >/dev/null 2>&1; echo "log -n huge: $?"
+# Counts that are not numbers: Git 2.43 takes them and newer Git refuses them, as nv does
+# (tests/git_compat.rs; mizchi/newvcs#16).
 # Names that are not names.
-git branch - 2>&1; echo "branch -: $?"
+# Newer Git adds hints that older Git does not give.
+said=$(git branch - 2>&1); code=$?; printf '%s\n' "$said" | grep -v '^hint:'; echo "branch -: $code"
 git init -q -b 'a b' ../sub 2>&1; echo "init -b: $?"
 # A path that begins at the root is no path of a commit.
 git show HEAD:/a.txt 2>&1; echo "show: $?"

@@ -1,0 +1,138 @@
+--- a/crates/rtlc/src/safety.rs
++++ b/crates/rtlc/src/safety.rs
+@@ -108,6 +108,12 @@
+     options: SafetyOptions,
+     partial_order: Option<PartialOrder>,
+     validated: bool,
++    /// Variables that label a step and say nothing of the state (`IDEALIS_GRAPH_LABELS`): a state
++    /// is stored with them as the first state had them, and each edge keeps its own.
++    labels: Option<Vec<usize>>,
++    fill: Option<Vec<Option<Scalar>>>,
++    edge_labels: Vec<Vec<Vec<Scalar>>>,
++    root_labels: Vec<Vec<Scalar>>,
+ }
+ 
+ /// Concrete reachable states in program variable order. Successors are state indices
+@@ -117,6 +123,11 @@
+     pub states: Vec<Vec<Value>>,
+     pub initial: Vec<usize>,
+     pub successors: Vec<Vec<usize>>,
++    /// With `IDEALIS_GRAPH_LABELS`: the variables named, and their values on each edge (as
++    /// `successors`) and in each initial state (as `initial`). Empty otherwise.
++    pub labelled: Vec<usize>,
++    pub labels: Vec<Vec<Vec<Value>>>,
++    pub initial_labels: Vec<Vec<Value>>,
+ }
+ 
+ pub struct PreparedSafetyProgram {
+@@ -349,6 +360,19 @@
+             options,
+             partial_order: None,
+             validated: preparation.is_some(),
++            labels: graph_output
++                .is_some()
++                .then(|| std::env::var("IDEALIS_GRAPH_LABELS").ok())
++                .flatten()
++                .map(|names| {
++                    names
++                        .split(',')
++                        .filter_map(|name| self.variables.iter().position(|v| v == name.trim()))
++                        .collect()
++                }),
++            fill: None,
++            edge_labels: vec![],
++            root_labels: vec![],
+             result: SafetyResult {
+                 status: "complete".into(),
+                 reason: None,
+@@ -386,6 +410,24 @@
+                 .map(|i| search.portable(i, &arena))
+                 .collect::<Result<_, _>>()?;
+             output.initial = search.roots;
++            if let Some(labelled) = &search.labels {
++                output.labelled = labelled.clone();
++                output.labels = search
++                    .edge_labels
++                    .iter()
++                    .map(|edges| {
++                        edges
++                            .iter()
++                            .map(|labels| labels.iter().map(|v| arena.portable(*v)).collect::<Result<Vec<_>, _>>())
++                            .collect::<Result<Vec<_>, _>>()
++                    })
++                    .collect::<Result<_, _>>()?;
++                output.initial_labels = search
++                    .root_labels
++                    .iter()
++                    .map(|labels| labels.iter().map(|v| arena.portable(*v)).collect::<Result<Vec<_>, _>>())
++                    .collect::<Result<_, _>>()?;
++            }
+             output.successors = search
+                 .graph
+                 .expect("requested graph")
+@@ -938,6 +980,25 @@
+                 return Ok(());
+             }
+         }
++        // Labels: the state as stored has them as the first state had them; this step's are kept.
++        let mut step_labels = Vec::new();
++        let keyed;
++        let (values, hash) = if let Some(labelled) = &self.labels {
++            if self.fill.is_none() {
++                self.fill = Some(values.to_vec());
++            }
++            let fill = self.fill.as_ref().expect("filled");
++            let mut copy = values.to_vec();
++            for &i in labelled {
++                step_labels.push(values[i].expect("assigned"));
++                copy[i] = fill[i];
++            }
++            keyed = copy;
++            let hash = get_hash(&keyed).expect("assigned");
++            (&keyed[..], hash)
++        } else {
++            (values, hash)
++        };
+         let key = self
+             .symmetry
+             .as_ref()
+@@ -976,6 +1037,9 @@
+             if let Some(graph) = &mut self.graph {
+                 graph.push(vec![]);
+             }
++            if self.labels.is_some() {
++                self.edge_labels.push(vec![]);
++            }
+             self.result.states = self.nodes.len();
+             self.result.depth = self.result.depth.max(depth);
+             index
+@@ -986,9 +1050,15 @@
+                     target: index,
+                     action: Some(action),
+                 });
++                if self.labels.is_some() {
++                    self.edge_labels[parent].push(step_labels);
++                }
+             }
+         } else if !self.roots.contains(&index) {
+             self.roots.push(index);
++            if self.labels.is_some() {
++                self.root_labels.push(step_labels);
++            }
+         }
+         let checks_candidate = (existing.is_none() && !self.program.invariants.is_empty())
+             || if parent.is_some() {
+--- a/crates/idealis-connect/src/generator.rs
++++ b/crates/idealis-connect/src/generator.rs
+@@ -73,9 +73,9 @@
+                 "generator length must satisfy min <= max <= 128",
+             ));
+         }
+-        if self.states.len() > 1024 || self.states.values().map(Vec::len).sum::<usize>() > 10_000 {
++        if self.states.len() > 4096 || self.states.values().map(Vec::len).sum::<usize>() > 40_000 {
+             return Err(Error::resource(
+-                "generator exceeds 1024 states or 10000 edges; reduce model domains or use a verified state projection",
++                "generator exceeds 4096 states or 40000 edges; reduce model domains or use a verified state projection",
+             ));
+         }
+         if self.initial.is_empty()

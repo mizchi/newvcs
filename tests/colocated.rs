@@ -51,6 +51,30 @@ fn heads(dir: &Path) -> (String, String) {
   (ok(dir, "git rev-parse HEAD"), ok(dir, "$NV git rev-parse HEAD"))
 }
 
+/// mizchi/newvcs#33: a commit's id says everything behind it, so a clone that holds only the
+/// last commits cannot be given the ids the whole history gives. It is refused before anything
+/// is written, and says what makes it whole.
+#[test]
+fn a_shallow_clone_is_refused_whole_and_adopted_once_it_is_deepened() {
+  let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-shallow");
+  let _ = std::fs::remove_dir_all(&base);
+  std::fs::create_dir_all(base.join("full")).unwrap();
+  ok(&base.join("full"), "git init -q -b main . && for n in 1 2 3; do echo $n > a.txt && git add -A && git commit -q -m $n; done");
+  ok(&base, "git clone -q --depth 1 file://$PWD/full shallow");
+  let dir = base.join("shallow");
+  let before = ok(&dir, "find . -path ./.git/objects -prune -o -type f -print | sort | xargs cksum");
+  let refused = sh(&dir, "$NV adopt .");
+  assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+  let said = text(&refused);
+  assert!(said.contains("shallow") && said.contains("git fetch --unshallow"), "{said}");
+  assert!(!dir.join(".nv").exists(), "nothing of nv's is left in a directory it did not adopt");
+  assert_eq!(ok(&dir, "find . -path ./.git/objects -prune -o -type f -print | sort | xargs cksum"), before);
+  // Made whole, it is adopted as any other.
+  ok(&dir, "git fetch -q --unshallow && $NV adopt .");
+  assert_eq!(ok(&dir, "$NV check ."), "in step");
+  assert_eq!(heads(&dir).0, heads(&dir).1);
+}
+
 #[test]
 fn adopting_leaves_git_as_it_was_and_can_be_undone() {
   let dir = adopted("adopt");
@@ -405,8 +429,23 @@ fn a_publishing_that_is_killed_leaves_gits_index_with_gits_commit() {
   // A file the user took out of Git and wrote a rule for is not put back in by nv.
   ok(&dir, "rm .git/hooks/pre-commit && echo KEY=1 > .env && git add .env && git commit -q -m oops && $NV status . >/dev/null 2>&1");
   ok(&dir, "git rm -q --cached .env && echo .env >> .gitignore && echo KEY=secret2 >> .env && $NV commit . m4 >/dev/null");
-  // (Its removal from Git stays staged, the user's to commit.)
-  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain | tr ' ' _"), "A\t.gitignore\nD__.env");
+  // Its removal from Git is published with the rule, as `git commit` would publish it, and nothing
+  // is left staged (mizchi/newvcs#10: it stayed staged, and the file stayed in the commit).
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain | tr ' ' _"), "D\t.env\nA\t.gitignore");
+  assert_eq!(ok(&dir, "cat .env"), "KEY=1\nKEY=secret2", "the file stays on disk");
+  // A removal like it with nothing else to publish is published on its own, and nv does not take
+  // the file back in later: its rule leaves it out.
+  ok(&dir, "echo l > x.log && git add -f x.log && git commit -q -m log && echo '*.log' >> .gitignore && git commit -qam rule");
+  ok(&dir, "git rm -q --cached x.log && $NV commit . 'untrack the log' >/dev/null");
+  assert_eq!(ok(&dir, "git log -1 --format=%s --name-status; git status --porcelain"), "untrack the log\n\nD\tx.log");
+  assert_eq!(
+    ok(&dir, "echo more >> x.log && echo y >> a.txt && $NV commit . five >/dev/null && git show --format= --name-status HEAD"),
+    "M\ta.txt"
+  );
+  // With a change of nv's beside it, both are published in one commit.
+  ok(&dir, "echo l > y.log && git add -f y.log && git commit -q -m log2 && git rm -q --cached y.log");
+  ok(&dir, "echo z >> a.txt && $NV commit . six >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "M\ta.txt\nD\ty.log");
 }
 
 #[test]
@@ -545,4 +584,24 @@ fn what_an_eleventh_reviewer_found_beside_git_stays_fixed() {
     ),
     "a.txt\nu.txt"
   );
+}
+
+/// Found running the agent test's publishing many times at once: a file written again in the
+/// second Git's index last recorded it in, with the same size, was left out of nv's commit. Git
+/// compares times to the second, and takes such a file for unchanged unless its record is as new
+/// as the index file itself, when it reads the file. nv commits from a copy of Git's index, and a
+/// copy made in a later second lost that: Git read nothing, added nothing, and committed nothing.
+/// The times are set here as they fell (`core.trustctime` off, as ctime cannot be set).
+#[test]
+fn a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed() {
+  let dir = adopted("racily-clean");
+  ok(&dir, "git config core.trustctime false && echo a2 > a.txt && touch -d '2026-01-01 00:00:00.300' a.txt && git commit -q -am two");
+  // Git's index, as written in the second it recorded the file in: the file is racily clean to it.
+  ok(&dir, "touch -d '2026-01-01 00:00:00.900' .git/index");
+  // Nothing of Git's runs between the write and the commit: `git status` would mark the entry so
+  // that it is read (Git smudges a racily clean entry when it writes its index).
+  ok(&dir, "echo a9 > a.txt && touch -d '2026-01-01 00:00:00.600' a.txt");
+  let said = ok(&dir, "$NV commit . nine 2>&1");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "nine", "{said}");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "a9");
 }

@@ -399,7 +399,7 @@ fn notes_for(root: &Path, store: &mut Store, ws: &Workspace, state: &Id) -> Resu
       if Some(id) == stop || walked > 100_000 || left.is_empty() {
         break;
       }
-      at = crate::commit::Commit::load(store, &id)?.parents.first().copied();
+      at = crate::commit::Commit::parents_of(store, &id)?.first().copied();
     }
     Ok(found)
   };
@@ -504,6 +504,31 @@ fn rename_runner_commit(
     let _ = crate::write_whole(&runs_dir(root).join("committed"), hex(&id).as_bytes());
   }
   Ok(renamed)
+}
+
+/// A supervisor's lines for the writer of this workspace (`nv tell`), waiting to be read.
+fn inbox_file(root: &Path) -> PathBuf {
+  root.join(".nv").join("inbox")
+}
+
+/// Leave a line for the writer of this workspace: it is given the next time `nv inbox`, `nv note`
+/// or the hook behind its tool calls speaks to it there. Run with the workspace held.
+pub fn tell(root: &Path, text: &str) -> Result<()> {
+  let text = text.trim();
+  if text.is_empty() || text.contains('\n') {
+    return Err("what is told is one line that says something".to_string());
+  }
+  let mut lines = std::fs::read_to_string(inbox_file(root)).unwrap_or_default();
+  lines.push_str(text);
+  lines.push('\n');
+  crate::write_whole(&inbox_file(root), lines.as_bytes())
+}
+
+/// The lines told here and not yet read, which are read now: given once. Run with the workspace held.
+pub fn take_told(root: &Path) -> Vec<String> {
+  let Ok(text) = std::fs::read_to_string(inbox_file(root)) else { return Vec::new() };
+  let _ = std::fs::remove_file(inbox_file(root));
+  text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
 /// Whether this commit is one the conditions' runner made (`[commit] each`), as far as its note says.
@@ -775,7 +800,12 @@ pub fn start_behind(root: &Path) {
   // A session of its own: whoever started it may be gone long before the conditions are.
   // SAFETY: `setsid` is safe to call between fork and exec.
   unsafe { command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
-  let _ = command.spawn();
+  // Waited for by a thread of this process, so that a runner done is gone: a watcher, which
+  // starts runners for as long as it runs, would otherwise keep every one of them as a zombie.
+  // A command that ends first leaves the runner to be reaped as any orphan is.
+  if let Ok(mut child) = command.spawn() {
+    std::thread::spawn(move || child.wait());
+  }
 }
 
 #[cfg(test)]

@@ -145,6 +145,25 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String> {
   Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// The lines of commits that merges about to be sent flattened brought in are kept in Git under
+/// names of nv's (`refs/nv/merged/<commit>`). Once the merge is on the ref as one commit and Git
+/// is brought along to it, no branch of Git's may hold that line any more; what Git committed is
+/// not dropped for that. Made before the push is sent: a kill in between leaves a name too many.
+pub fn keep_merged(store: &mut Store, root: &Path, commits: &[Id]) -> Result<usize> {
+  let mut kept = 0;
+  for id in commits {
+    // One Git never had came from a server, and is nothing of Git's to lose.
+    if let Some(oid) = store.git_of(id) {
+      run_git(
+        root,
+        &["update-ref", "-m", "nv: a line merged, and pushed as one commit", &format!("refs/nv/merged/{}", hex(&oid)), &hex(&oid)],
+      )?;
+      kept += 1;
+    }
+  }
+  Ok(kept)
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
@@ -152,7 +171,7 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
     if at == wanted {
       return Ok(true);
     }
-    for parent in Commit::load(store, &at)?.parents {
+    for parent in Commit::parents_of(store, &at)? {
       if seen.insert(parent) {
         todo.push(parent);
       }
@@ -339,6 +358,9 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
         && !holds(store, theirs, mine)?
       {
         let name = format!("refs/heads/nv-kept-{}", &hex(&mine)[..8]);
+        // Git's id of a commit needs every version of a file the ref went through, where a sync
+        // fetched the last.
+        crate::remote::fetch_for_export(store, ws)?;
         crate::git::export(store, &mine, &root, &name)?;
         kept = Some(name);
       }
@@ -401,16 +423,24 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // where `git commit -a` commits it: those paths are looked at too. A look at reported writes
   // leaves the user's staging the user's.
   let staged_out =
-    git(&ws.root).args(["diff", "--cached", "--name-only", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  let staged_paths: std::collections::HashSet<Vec<u8>> =
-    staged_out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect();
+    git(&ws.root).args(["diff", "--cached", "--name-status", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  // Each a status, then its path.
+  let staged_list: Vec<(&[u8], Vec<u8>)> =
+    staged_out.stdout.split(|&b| b == 0).collect::<Vec<_>>().chunks_exact(2).map(|pair| (pair[0], pair[1].to_vec())).collect();
+  let staged_paths: std::collections::HashSet<Vec<u8>> = staged_list.iter().map(|(_, path)| path.clone()).collect();
   if look == Look::Tracked && !staged_paths.is_empty() {
     let mut paths: Vec<Vec<u8>> = staged_paths.iter().cloned().collect();
     paths.sort();
     ws.note(&paths)?;
   }
+  // A file the user took out of Git (`git rm --cached`) and that Git's rules now leave out: its
+  // removal is published with the rest, as `git commit` would publish it, though the file is still
+  // on disk (mizchi/newvcs#10: it was left staged, and the file stayed in every commit). One the
+  // rules do not leave out is not: nv would find it on disk and publish it again.
+  let removed: Vec<Vec<u8>> = staged_list.iter().filter(|(status, _)| *status == b"D").map(|(_, path)| path.clone()).collect();
+  let dropped = dropped_from_git(&ws.root, removed)?;
   workspace::snapshot(store, ws, author, look)?;
-  if ws.head == ws.base {
+  if ws.head == ws.base && dropped.is_empty() {
     return Ok(None);
   }
   // A file nv has recorded and that is no longer there, its going not looked at (nobody
@@ -428,7 +458,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     if !gone.is_empty() {
       ws.note(&gone)?;
       workspace::snapshot(store, ws, author, Look::Recorded)?;
-      if ws.head == ws.base {
+      if ws.head == ws.base && dropped.is_empty() {
         return Ok(None);
       }
     }
@@ -439,7 +469,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     None => Ok(None),
   };
   let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
-  let changed = crate::manifest::diff(store, from, to)?;
+  let mut changed = crate::manifest::diff(store, from, to)?;
+  // What nv recorded of such a file since (an edit) is not published: the file goes.
+  changed.retain(|(path, _)| !dropped.contains(path));
+  changed.extend(dropped.iter().map(|path| (path.clone(), None)));
   if changed.is_empty() {
     // The snapshots undid each other.
     ws.head = ws.base;
@@ -471,7 +504,19 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
   match std::fs::copy(&index, &own) {
-    Ok(_) => {}
+    // With the index's own time: Git takes a file whose record is as new as the index file for
+    // racily clean, and reads it, comparing times to the second. A copy made later is newer than
+    // every record, and a file written again in its record's second with the same size was taken
+    // for unchanged, and left out of the commit (found running the agent test's publishing at once
+    // many times over).
+    Ok(_) => {
+      let when = std::fs::metadata(&index).and_then(|meta| meta.modified()).map_err(|e| fail("read the time of", e))?;
+      std::fs::File::options()
+        .write(true)
+        .open(&own)
+        .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)))
+        .map_err(|e| fail("set the time of", e))?;
+    }
     // No index yet: a repository nothing was ever added in.
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       let _ = std::fs::remove_file(&own);
@@ -568,7 +613,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> = changed
     .into_iter()
     .filter(|(path, entry)| {
-      entry.is_some() || in_index.contains(&git_name(&dir, path)) || std::fs::symlink_metadata(dir.join(workspace::to_path(path))).is_err()
+      entry.is_some()
+        || in_index.contains(&git_name(&dir, path))
+        || dropped.contains(path)
+        || std::fs::symlink_metadata(dir.join(workspace::to_path(path))).is_err()
     })
     .collect();
   if changed.is_empty() {
@@ -577,11 +625,22 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   let to_add: Vec<&Vec<u8>> =
     changed.iter().filter(|(path, entry)| entry.is_some() || in_index.contains(&git_name(&dir, path))).map(|(path, _)| path).collect();
   let all: Vec<&Vec<u8>> = changed.iter().map(|(path, _)| path).collect();
+  // How much of the index the commit is: all of it (nothing of the user's staged), the paths given
+  // (`commit --only`), or, where a removal of a file still on disk goes in, which `--only` would
+  // take back from the disk, these paths over the commit Git is on, made in an index of their own.
+  let dropping = changed.iter().any(|(path, entry)| entry.is_none() && dropped.contains(path));
+  let how = if only_ours {
+    "all"
+  } else if dropping {
+    "these"
+  } else {
+    "some"
+  };
   let (_, before) = git_head(&dir);
   let before_text = before.clone().unwrap_or_else(|| "-".to_string());
   // What is about to be committed, on what, and whether all of the index is nv's to bring up to
   // the commit: should nobody live to do that, the next command does, from this.
-  let mut note = format!("{before_text} {} {}\n", if only_ours { "all" } else { "some" }, hex(message.trim().as_bytes())).into_bytes();
+  let mut note = format!("{before_text} {how} {}\n", hex(message.trim().as_bytes())).into_bytes();
   note.extend(
     std::fs::read(meta(&dir, "git-publishing"))
       .ok()
@@ -591,6 +650,14 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   );
   note.extend(listed(&all));
   crate::write_whole(&meta(&dir, "git-publishing"), note)?;
+  if how == "these" {
+    let fresh = git(&dir).env("GIT_INDEX_FILE", &own).args(["read-tree", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+    if !fresh.status.success() {
+      let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
+      let _ = std::fs::remove_file(&own);
+      return Err(format!("Git would not read its commit into an index, and its index is as it was:\n{}", said(&fresh)));
+    }
+  }
   if !to_add.is_empty() {
     let added = with_own(&["add", "-A", "--ignore-errors"], &listed(&to_add))?;
     // A path Git ignores is not an error here: it is simply not committed.
@@ -598,6 +665,16 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
       let _ = std::fs::remove_file(&own);
       return Err(format!("Git would not add the changes, and its index is as it was:\n{}", said(&added)));
+    }
+  }
+  let gone: Vec<&Vec<u8>> =
+    changed.iter().filter(|(path, entry)| entry.is_none() && dropped.contains(path)).map(|(path, _)| path).collect();
+  if how == "these" && !gone.is_empty() {
+    let removed = with_own(&["rm", "-q", "--cached", "--ignore-unmatch"], &listed(&gone))?;
+    if !removed.status.success() {
+      let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
+      let _ = std::fs::remove_file(&own);
+      return Err(format!("Git would not take the removals, and its index is as it was:\n{}", said(&removed)));
     }
   }
   // The commit, and Git's index brought up to it, are made by a process of their own, in a session
@@ -610,7 +687,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .arg("publish-step")
       .arg(std::fs::canonicalize(&dir).map_err(|e| e.to_string())?)
       .arg(&own)
-      .arg(if only_ours { "all" } else { "some" })
+      .arg(how)
       .arg(&before_text)
       .arg(message)
       .stdin(std::process::Stdio::piped())
@@ -649,6 +726,31 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
 }
 
 /// The lock the committing step of a publishing holds while it lives.
+/// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
+/// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
+fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
+  let on_disk: Vec<Vec<u8>> = removed
+    .into_iter()
+    .filter(|path| std::fs::symlink_metadata(root.join(workspace::to_path(path))).is_ok_and(|meta| !meta.is_dir()))
+    .collect();
+  if on_disk.is_empty() {
+    return Ok(Vec::new());
+  }
+  // (`check-ignore` takes no pathspec magic: the paths are its own, read as they are.)
+  let mut child = git(root)
+    .args(["check-ignore", "-z", "--stdin"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  let listing: Vec<u8> = on_disk.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
+  child.stdin.take().expect("piped").write_all(&listing).map_err(|e| e.to_string())?;
+  let ignored = child.wait_with_output().map_err(|e| e.to_string())?;
+  let ignored: std::collections::HashSet<&[u8]> = ignored.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).collect();
+  Ok(on_disk.into_iter().filter(|path| ignored.contains(path.as_slice())).collect())
+}
+
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
   use std::os::fd::AsRawFd;
   let file = std::fs::File::options().create(true).append(true).open(meta(root, "publishing.lock")).ok()?;
@@ -672,7 +774,7 @@ pub fn publish_step(args: &[String]) -> i32 {
   // A hook of this commit that runs nv on this workspace is told so, instead of waiting for ever
   // for the lock this publishing holds.
   commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).args(["commit", "-q", "-m", message]);
-  if how != "all" {
+  if how == "some" {
     commit.env("GIT_LITERAL_PATHSPECS", "1").args(["--only", "--pathspec-from-file=-", "--pathspec-file-nul"]);
   } else {
     commit.stdin(std::process::Stdio::null());
@@ -852,6 +954,15 @@ pub fn adopt(root: &Path) -> Result<String> {
   // An adoption that was cut short is finished here; one that was finished is not done twice.
   if meta(root, "workspace").exists() && read_point(root).is_some() {
     return Err("this directory is an nv workspace already: `nv check .` says how it stands with Git".into());
+  }
+  // A commit's id here says everything behind it. A clone that holds only the last commits
+  // cannot be given the ids the whole history gives, and what it was given would not be what
+  // anybody else has: refused, before a file is written.
+  if std::fs::read(root.join(".git").join("shallow")).is_ok_and(|cut| !cut.is_empty()) {
+    return Err(
+      "this is a shallow clone, and nv takes in the whole history behind the commit Git is on: `git fetch --unshallow`, then `nv adopt` again"
+        .into(),
+    );
   }
   // First of all, Git is told not to see nv's directory: whatever happens next, `git add -A` must not take it.
   let exclude = root.join(".git").join("info").join("exclude");

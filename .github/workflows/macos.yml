@@ -1,0 +1,35 @@
+# macOS, where the file system takes names that differ only in case for one name
+# (mizchi/newvcs#9). Linux CI cannot show what happens there.
+name: macos
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The file system folds case
+        run: |
+          touch fold-probe && test -e FOLD-PROBE && echo "folds" ; rm -f fold-probe
+      - name: Build
+        run: cargo build --release
+      - name: Git compatibility cases
+        run: |
+          mkdir -p "$RUNNER_TEMP/compat"
+          TMPDIR="$RUNNER_TEMP/compat" KEEP=1 tools/git-compat.sh target/release/nv
+      - name: What each side printed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-compat
+          path: ${{ runner.temp }}/compat
+          retention-days: 7
+      - name: Tests
+        if: always()
+        run: cargo test --release --no-fail-fast

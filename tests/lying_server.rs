@@ -22,6 +22,9 @@ const NV: &str = env!("CARGO_BIN_EXE_nv");
 /// `(method, path, status, body)` to the answer to send instead, or `None` to send it as it is.
 type Lie = Box<dyn Fn(&str, &str, u16, &[u8]) -> Option<(u16, Vec<u8>)> + Send>;
 
+/// The body of the request a lie is answering, for a lie that depends on what was asked.
+static REQUEST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// A server on a port of its own, passing requests on to `real` and answering as `lie` says.
 fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -38,20 +41,28 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
         let mut parts = line.split_whitespace();
         let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
         let mut length = 0usize;
+        // The key the client bears is passed on: the lies are about answers, not about who asks.
+        let mut key = None;
         loop {
           let mut header = String::new();
           if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
             break;
           }
-          if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-          {
-            length = value.trim().parse().unwrap_or(0);
+          if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+              length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+              key = Some(value.trim().to_string());
+            }
           }
         }
         let mut body = vec![0; length];
         let _ = reader.read_exact(&mut body);
         let request = ureq::request(&method, &format!("{real}{path}"));
+        let request = match &key {
+          Some(key) => request.set("Authorization", key),
+          None => request,
+        };
         let answer = if method == "GET" { request.call() } else { request.send_bytes(&body) };
         let (status, bytes) = match answer {
           Ok(r) | Err(ureq::Error::Status(_, r)) => {
@@ -62,6 +73,7 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
           }
           Err(_) => (502, Vec::new()),
         };
+        *REQUEST.lock().unwrap() = body.clone();
         let (status, bytes) = (lie.lock().unwrap())(&method, &path, status, &bytes).unwrap_or((status, bytes));
         let mut stream = stream;
         let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
@@ -70,6 +82,14 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
     }
   });
   address
+}
+
+/// A request the test makes itself, with the key the test was given for the server.
+fn keyed(request: ureq::Request) -> ureq::Request {
+  match std::env::var("NV_TOKEN") {
+    Ok(key) => request.set("Authorization", &format!("Bearer {key}")),
+    Err(_) => request,
+  }
 }
 
 fn sh(dir: &Path, script: &str) -> Output {
@@ -123,7 +143,7 @@ fn workspace(dir: &Path, name: &str, url: &str) {
 }
 
 fn tip(url: &str) -> (String, u64) {
-  let text = ureq::get(&format!("{url}/refs/main")).call().unwrap().into_string().unwrap();
+  let text = keyed(ureq::get(&format!("{url}/refs/main"))).call().unwrap().into_string().unwrap();
   let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
   (answer["tip"].as_str().unwrap().to_string(), answer["seq"].as_u64().unwrap())
 }
@@ -250,7 +270,7 @@ fn a_path_too_long_for_where_the_workspace_is_is_refused_before_anything_is_writ
     body.extend_from_slice(&(part.len() as u32).to_le_bytes());
     body.extend_from_slice(&part);
   }
-  assert_eq!(ureq::post(&format!("{real}/push/main?commits=1")).send_bytes(&body).map(|r| r.status()).unwrap_or(0), 200);
+  assert_eq!(keyed(ureq::post(&format!("{real}/push/main?commits=1"))).send_bytes(&body).map(|r| r.status()).unwrap_or(0), 200);
   for round in 0..2 {
     let (code, said) = code_of(&dir, "$NV sync b 2>&1");
     assert_eq!(code, 2, "round {round}: {said}");
@@ -361,4 +381,159 @@ fn a_push_the_server_merged_and_whose_answer_was_lost_is_known_as_ones_own() {
   assert!(ok(&dir, "$NV pending b").starts_with("nothing committed here that is not pushed"), "{said}");
   ok(&dir, "$NV sync a >/dev/null");
   assert_eq!(ok(&dir, "cat a/list"), "start\nb\na");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of the server): after a push
+/// not heard back from, the next push asks where the workspace stands. One lying answer to
+/// `locate` was saved as where the workspace saw the ref: the workspace's own newest commit,
+/// never pushed (A), or the push not heard back from as landed when the server had refused it
+/// (B). From then on, against an honest server, every push, sync and fetch refused, and the
+/// commits never reached the ref. An answer to `locate` is checked against the ref's own
+/// history; one it does not hold is refused, and nothing of it is saved.
+#[test]
+fn a_lying_answer_to_locate_is_not_taken() {
+  // A-log (the eighth pass): the log agrees with the lie, as a server lying about one can.
+  for case in ["A", "B", "A-log"] {
+    let Some((dir, real)) = setup(&format!("locate-{case}")) else { return };
+    let lie = Arc::new(Mutex::new(honest()));
+    let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+    let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+    workspace(&dir, "a", &url);
+    ok(&dir, "printf 'one\\ntwo\\n' > a/f && $NV commit a b >/dev/null && $NV push a >/dev/null");
+    if case == "B" {
+      // Another writer changes the same line first: the push of c is refused, and its answer lost.
+      workspace(&dir, "o", &real);
+      ok(&dir, "printf 'ONE\\ntwo\\n' > o/f && $NV commit o other >/dev/null && $NV push o >/dev/null");
+    }
+    ok(&dir, "printf 'one-c\\ntwo\\n' > a/f && $NV commit a c >/dev/null");
+    drop_next_push(&lie);
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_ne!(code, 0, "{case}: the answer was lost: {said}");
+    ok(&dir, "printf 'one-c\\ntwo-d\\n' > a/f && $NV commit a d >/dev/null");
+    // The lie: for A, the first commit asked about (the newest, never pushed), one position on
+    // from what the server found; for B, the second (the push it refused), likewise.
+    let pick = if case == "B" { 1 } else { 0 };
+    let told: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+    let agree = case == "A-log";
+    *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+      if agree && method == "GET" && path.contains("/log/") {
+        let (id, seq) = told.lock().unwrap().clone()?;
+        return Some((200, serde_json::json!([{ "seq": seq, "id": id }]).to_string().into_bytes()));
+      }
+      if method != "POST" || !path.contains("/locate/") || status != 200 {
+        return None;
+      }
+      let asked = REQUEST.lock().unwrap().clone();
+      let id = hex(asked.get(pick * 32..pick * 32 + 32)?);
+      let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
+      let seq = answer["seq"].as_u64()? + 1;
+      *told.lock().unwrap() = Some((id.clone(), seq));
+      Some((200, serde_json::json!({ "id": id, "seq": seq }).to_string().into_bytes()))
+    });
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    *lie.lock().unwrap() = honest();
+    assert_ne!(code, 0, "{case}: the lie was taken: {said}");
+    // Honest again: the workspace is heard, and every line reaches the ref.
+    let (code, said) = code_of(&dir, "$NV sync a 2>&1; $NV push a 2>&1");
+    assert!(!said.contains("only goes forward") && !said.contains("never was at"), "{case}: {said} ({code})");
+    if case == "B" {
+      // The other writer's line met this one's: settled, then pushed.
+      ok(&dir, "printf 'one-c\\ntwo-d\\n' > a/f && $NV commit a >/dev/null");
+    }
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_eq!(code, 0, "{case}: {said}");
+    workspace(&dir, "check", &real);
+    assert_eq!(ok(&dir, "cat check/f"), "one-c\ntwo-d", "{case}");
+  }
+}
+
+/// The frames of an answer, and frames made into an answer.
+fn frames_of(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+  let mut out = Vec::new();
+  while bytes.len() >= 4 {
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    out.push(bytes[4..4 + len].to_vec());
+    bytes = &bytes[4 + len..];
+  }
+  out
+}
+
+fn framed(parts: &[Vec<u8>]) -> Vec<u8> {
+  parts.iter().flat_map(|part| [(part.len() as u32).to_le_bytes().to_vec(), part.clone()].concat()).collect()
+}
+
+/// What a lie makes of a content's name and bytes, given what the content really is.
+type How = fn(&[u8], &[u8], &[u8]) -> (Vec<u8>, Vec<u8>);
+
+/// A content's name as a server gives it before a frame: its id, and how many bytes the frame holds.
+fn said_to_hold(name: &[u8], raw: u32) -> Vec<u8> {
+  [&name[..32], &raw.to_le_bytes()[..]].concat()
+}
+
+/// mizchi/newvcs#30: a server may hand a content over as a zstd frame and say how many bytes it
+/// holds. Nothing of that is believed: not the size, not that it is a frame, not that what it
+/// holds is the content asked for.
+#[test]
+fn a_content_handed_over_compressed_is_held_to_what_was_said_of_it() {
+  let Some((dir, real)) = setup("frames") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "seq 1 20000 > a/numbers.txt && $NV commit a numbers >/dev/null && $NV push a >/dev/null");
+  let wanted = std::fs::read(dir.join("a/numbers.txt")).unwrap();
+
+  // What the server would hand over, with the one content's name and frame changed by `how`.
+  let lying_frames = |how: How| -> Lie {
+    let wanted = wanted.clone();
+    Box::new(move |method, path, status, body| {
+      (method == "POST" && path.contains("/fetch/objects") && status == 200).then(|| {
+        let mut parts = frames_of(body);
+        assert_eq!(parts.len(), 3, "the head, and the one content's name and bytes");
+        assert_eq!(parts[1].len(), 36, "the server hands the content over as a frame");
+        let (name, bytes) = how(&parts[1], &parts[2], &wanted);
+        (parts[1], parts[2]) = (name, bytes);
+        (200, framed(&parts))
+      })
+    })
+  };
+  let cases: [(&str, How, &str); 6] = [
+    (
+      "said to hold more than a content sent compressed may",
+      |name, bytes, _| (said_to_hold(name, (16 << 20) + 1), bytes.to_vec()),
+      "16 MB",
+    ),
+    ("said to hold a byte more", |name, bytes, wanted| (said_to_hold(name, wanted.len() as u32 + 1), bytes.to_vec()), "not the zstd frame"),
+    ("said to hold a byte less", |name, bytes, wanted| (said_to_hold(name, wanted.len() as u32 - 1), bytes.to_vec()), "not the zstd frame"),
+    (
+      "eight megabytes of nothing, said to be the file",
+      |name, _, wanted| (said_to_hold(name, wanted.len() as u32), zstd::bulk::compress(&vec![0u8; 8 << 20], 3).unwrap()),
+      "not the zstd frame",
+    ),
+    ("no frame at all", |name, _, wanted| (said_to_hold(name, wanted.len() as u32), b"not a frame".to_vec()), "not the zstd frame"),
+    ("a name that is no name", |name, bytes, _| (name[..35].to_vec(), bytes.to_vec()), "names a content"),
+  ];
+  for (i, (what, how, why)) in cases.into_iter().enumerate() {
+    let b = format!("b{i}");
+    ok(&dir, &format!("$NV import seed st-{b} >/dev/null && $NV checkout st-{b} HEAD {b} >/dev/null && $NV remote {b} {url} main"));
+    *lie.lock().unwrap() = lying_frames(how);
+    let (code, said) = code_of(&dir, &format!("$NV sync {b} 2>&1"));
+    assert_eq!(code, 2, "{what}: {said}");
+    assert!(said.contains(why), "{what}: {said}");
+    assert!(!dir.join(&b).join("numbers.txt").exists(), "{what}: nothing was written");
+    // And with a server that says what is so, the same workspace has the file.
+    *lie.lock().unwrap() = honest();
+    ok(&dir, &format!("$NV sync {b} >/dev/null"));
+    assert_eq!(std::fs::read(dir.join(&b).join("numbers.txt")).unwrap(), wanted, "{what}");
+  }
+  // A frame of some other content, of the size it says: it is that other content, under its own
+  // name, and not the file that was asked for.
+  ok(&dir, &format!("$NV import seed st-c >/dev/null && $NV checkout st-c HEAD c >/dev/null && $NV remote c {url} main"));
+  *lie.lock().unwrap() = lying_frames(|name, _, wanted| {
+    let other = vec![b'x'; wanted.len()];
+    ([&name[..32], &(other.len() as u32).to_le_bytes()[..]].concat(), zstd::bulk::compress(&other, 3).unwrap())
+  });
+  let (code, said) = code_of(&dir, "$NV sync c 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(!dir.join("c/numbers.txt").exists(), "{said}");
 }

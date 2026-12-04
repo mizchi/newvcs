@@ -27,6 +27,28 @@ fn nv_speaks_the_everyday_git_commands_and_refuses_the_rest() {
   assert!(report.contains(&format!("refused  {} commands", listed("git-compat-unsupported.txt"))), "{report}");
 }
 
+/// Counts that are not numbers are refused, as newer Git refuses them: Git 2.43 takes them, so
+/// the case that compares nv with the Git on the machine cannot hold this (mizchi/newvcs#16).
+#[test]
+fn a_count_that_is_not_a_number_is_refused() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("count");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+  assert!(git(&["add", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+  for count in ["abc", "99999999999999999999"] {
+    assert_eq!(git(&["log", "-n", count]).status.code(), Some(128), "log -n {count}");
+  }
+}
+
 /// `git fsck` says nothing about a sound repository; this is the other half.
 #[test]
 fn fsck_finds_an_object_that_is_not_what_its_name_says() {
@@ -66,4 +88,195 @@ fn fsck_finds_an_object_that_is_not_what_its_name_says() {
   // Put right again, it is sound again.
   std::fs::write(&segment, &original).unwrap();
   assert!(git(&["fsck"]).status.success());
+}
+
+/// A tag of the name of a branch only origin has: Git checks the tag out with no branch, which nv
+/// does not do, and `switch` says a branch is expected (fourth pass: nv made the branch).
+#[test]
+fn a_tag_named_like_a_branch_of_origins_is_not_that_branch() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("tag-like-origin");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let setup = "git init -q --bare -b main o.git && git clone -q o.git s 2>/dev/null && cd s && echo a > a.txt && git add a.txt && git commit -qm a \
+    && git push -q origin main 2>/dev/null && git checkout -q -b dev && echo d > d.txt && git add d.txt && git commit -qm d && git push -q origin dev 2>/dev/null \
+    && cd .. && $NV git clone -q o.git w && cd w && $NV git tag dev main";
+  assert!(sh(setup).status.success());
+  let checkout = sh("cd w && $NV git checkout -q dev");
+  assert_eq!(checkout.status.code(), Some(125), "{checkout:?}");
+  let switch = sh("cd w && $NV git switch -q dev");
+  assert_eq!(switch.status.code(), Some(128), "{switch:?}");
+  assert!(String::from_utf8_lossy(&switch.stderr).contains("a branch is expected, got tag 'dev'"), "{switch:?}");
+  let after = sh("cd w && $NV git branch --show-current && $NV git branch && ls");
+  assert_eq!(String::from_utf8_lossy(&after.stdout), "main\n* main\na.txt\n");
+}
+
+/// A `commit -a` refused for a date nv does not read stages nothing, as one Git refuses does not
+/// (fifth pass: the files were left staged, and the next commit of others published them).
+#[test]
+fn a_refused_commit_stages_nothing() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("refused-commit-a");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  assert!(sh("$NV git init -q -b main && echo a > a.txt && $NV git add a.txt && $NV git commit -qm a && echo b >> a.txt").status.success());
+  let refused = sh("GIT_AUTHOR_DATE='Nov 14 2023 22:13:20 +0100' $NV git commit -qam b");
+  assert_eq!(refused.status.code(), Some(125), "{refused:?}");
+  assert_eq!(String::from_utf8_lossy(&sh("$NV git status --short").stdout), " M a.txt\n");
+}
+
+/// A file of the tree is made where no file of the tree can be, and put in place whole: a name as
+/// long as a file system takes is written, and a checkout killed part-way leaves nothing in the
+/// tree to be committed (sixth pass: a name beside the file was too long, and was left behind).
+#[test]
+fn a_file_is_made_out_of_the_tree_and_put_in_place() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("made-out-of-the-tree");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let long = "n".repeat(255);
+  let made = sh(&format!(
+    "$NV git init -q -b main && echo a > {long} && for k in $(seq 1 30); do head -c 400000 /dev/zero | tr '\\0' a > big$k; done && $NV git add -A && $NV git commit -qm a && $NV git branch o \
+     && echo b > {long} && for k in $(seq 1 30); do head -c 400000 /dev/zero | tr '\\0' b > big$k; done && $NV git commit -qam b && $NV git checkout -q o && cat {long} && $NV git checkout -q main && cat {long}"
+  ));
+  assert!(made.status.success(), "{made:?}");
+  assert_eq!(String::from_utf8_lossy(&made.stdout), "a\nb\n");
+  for round in 0..20 {
+    sh(&format!(
+      "$NV git checkout -q o >/dev/null 2>&1 & p=$!; perl -e 'select(undef,undef,undef,{}/1000)'; kill -9 $p 2>/dev/null; wait $p 2>/dev/null; true",
+      2 + round * 3
+    ));
+    let left = sh("ls -a | grep -v '^\\.nv$' | grep '^\\.' | grep -v '^\\.\\.\\?$'; true");
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "", "a killed checkout left this in the tree");
+    sh("$NV git reset -q --hard >/dev/null 2>&1; $NV git checkout -q main >/dev/null 2>&1; $NV git reset -q --hard >/dev/null 2>&1");
+  }
+}
+
+/// Killed half-way, `switch`, `reset --hard` and `merge` left some files of the other commit with
+/// nothing to say so, and a commit would have taken them for edits (mizchi/newvcs#12). Each now
+/// notes what it is going to do before its first file, and the next `nv git` command that writes
+/// finishes it, keeping an edit made in between; nothing is recorded until then.
+#[test]
+fn a_move_killed_half_way_is_finished_by_the_next_command() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-moves");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    // Killed, as a shell that waited for it says so: a shell that runs the command in its own
+    // place (macOS's) leaves only the signal.
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  // Two branches that differ in four files: one changed, one changed, one gone, one new.
+  ok(
+    "$NV git init -q -b main && echo 1 > a.txt && echo 1 > b.txt && echo 1 > c.txt && $NV git add -A && $NV git commit -qm one \
+      && $NV git switch -qc other && echo 2 > a.txt && echo 2 > b.txt && $NV git rm -q c.txt && echo 2 > d.txt && $NV git add -A \
+      && $NV git commit -qm two && $NV git switch -q main",
+  );
+  let files = || ok("for f in a b c d; do printf '%s:' $f; cat $f.txt 2>/dev/null || echo none; done");
+
+  // A switch killed once it removed the first file.
+  let (code, ..) = sh("NV_DIE_AT=git-move-file $NV git switch -q other");
+  assert_eq!(code, Some(137), "the switch was killed");
+  assert_eq!(files(), "a:1\nb:1\nc:none\nd:none\n", "half-way: the file that goes is gone, nothing else written");
+  // Nothing is recorded from the half-moved files, and a look says what happened.
+  let (code, _, err) = sh("$NV snapshot .");
+  assert_ne!(code, Some(0), "a snapshot of the half-moved files is refused");
+  assert!(err.contains("cut short"), "{err}");
+  let (_, _, err) = sh("$NV git status --porcelain");
+  assert!(err.contains("cut short"), "a look says so: {err}");
+  // An edit made in between stays, on top of where the switch went.
+  ok("echo mine > b.txt");
+  let (code, _, err) = sh("$NV git reset -q");
+  assert_eq!(code, Some(0), "{err}");
+  assert!(err.contains("finished"), "the next command says it finished the switch: {err}");
+  assert_eq!(files(), "a:2\nb:mine\nc:none\nd:2\n");
+  assert_eq!(ok("$NV git rev-parse --abbrev-ref HEAD"), "other\n");
+  assert_eq!(ok("$NV git status --porcelain"), " M b.txt\n");
+  ok("$NV git checkout -q -- b.txt && $NV git switch -q main");
+
+  // Killed after the workspace's commit was saved, before the branch moved.
+  let (code, ..) = sh("NV_DIE_AT=git-move-head $NV git switch -q other");
+  assert_eq!(code, Some(137));
+  ok("$NV git add -A");
+  assert_eq!(files(), "a:2\nb:2\nc:none\nd:2\n");
+  assert_eq!(ok("$NV git rev-parse --abbrev-ref HEAD"), "other\n");
+  assert_eq!(ok("$NV git status --porcelain"), "");
+  ok("$NV git switch -q main");
+
+  // A hard reset to the other branch, with an edit and an added file it discards.
+  ok("echo edit > a.txt && echo e > e.txt && $NV git add e.txt");
+  let main = ok("$NV git rev-parse main");
+  let other = ok("$NV git rev-parse other");
+  let (code, ..) = sh("NV_DIE_AT=git-move-file $NV git reset -q --hard other");
+  assert_eq!(code, Some(137));
+  assert_eq!(ok("$NV git rev-parse main"), main, "the branch has not moved yet");
+  ok("$NV git add -A");
+  assert_eq!(files(), "a:2\nb:2\nc:none\nd:2\n");
+  assert!(!dir.join("e.txt").exists(), "what was added and in no commit is gone");
+  assert_eq!(ok("$NV git rev-parse main"), other, "the branch moved where the reset meant");
+  assert_eq!(ok("$NV git status --porcelain"), "");
+  ok("$NV git reset -q --hard HEAD~1");
+
+  // A merge killed half-way: main has a commit of its own, so it is a merge commit.
+  ok("echo 3 > f.txt && $NV git add f.txt && $NV git commit -qm three");
+  let (code, ..) = sh("NV_DIE_AT=git-move-file $NV git merge -q other -m merged");
+  assert_eq!(code, Some(137));
+  ok("$NV git add -A");
+  assert_eq!(files(), "a:2\nb:2\nc:none\nd:2\n");
+  assert_eq!(ok("$NV git log -1 --format=%s%n%p | wc -w").trim(), "3", "the merge commit, with its two parents");
+  assert_eq!(ok("$NV git status --porcelain"), "");
 }

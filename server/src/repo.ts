@@ -24,12 +24,16 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, pathOk } from "./commit.ts";
-import { MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
+/// What a key may do in a repository. Writing includes reading.
+export type May = "read" | "write";
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
 /// in an object of its own when `pack` is null.
-export type Placed = { id: Uint8Array; pack: Uint8Array | null; at: number; length: number };
+/// Where a content is in the bucket: in a pack, from `at`, `length` bytes; or by itself. `raw`,
+/// where those bytes are a zstd frame a client sent: how large the content is that it holds.
+export type Placed = { id: Uint8Array; pack: Uint8Array | null; at: number; length: number; raw?: number };
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
 export type Landed = { status: "updated" | "rebased"; commit: string; commits: string[]; seq: number; behind: number; since: Step[]; merged?: string[] };
 export type PushResult =
@@ -59,10 +63,27 @@ const REGULAR = [0o100644, 0o100755, 0o100664];
 const attributeDirs = (path: string) => ["", ...[...path.matchAll(/\//g)].map((m) => path.slice(0, m.index))];
 const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattributes");
 
+/// How many pushes a ref keeps of those it refused: the newest. A refused push is its writer's
+/// to merge and send again; what is kept here is for whoever wants to see what was refused, and
+/// a ref with writers at work all day refuses all day.
+const ASIDE = 64;
+
 export class Repo extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec(`
+    // A repository nobody was given yet has nothing stored, and asking whether a key opens it
+    // (`may`) stores nothing: whoever has no key cannot make the server keep anything, not even
+    // an empty repository under every name they can think of.
+    if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'refs' ").toArray().length > 0) this.schema();
+  }
+
+  /// Whether the tables are there. Every way in but `may` sees to it that they are.
+  private made = false;
+
+  private schema(): void {
+    if (this.made) return;
+    this.made = true;
+    this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, tip BLOB NOT NULL, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history (ref TEXT NOT NULL, seq INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, seq));
       CREATE INDEX IF NOT EXISTS history_by_id ON history (ref, id);
@@ -78,7 +99,44 @@ export class Repo extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS live_by_path ON live (ref, path);
       CREATE TABLE IF NOT EXISTS path_index (ref TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, mode INTEGER, id BLOB, PRIMARY KEY (ref, path, seq)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS indexed (ref TEXT PRIMARY KEY, since INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS links_awaited (id BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS tree_links (tree BLOB NOT NULL, child BLOB NOT NULL, PRIMARY KEY (tree, child)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS tree_files (id BLOB PRIMARY KEY, files INTEGER NOT NULL, linked INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ref_dirs (ref TEXT NOT NULL, path TEXT NOT NULL, files INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
+      CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
     `);
+  }
+
+  /// What the bearer of a key may do here: the key is known by its hash, never kept itself.
+  may(hash: string): May | null {
+    if (!this.made) return null;
+    const [row] = this.ctx.storage.sql.exec("SELECT may FROM keys WHERE hash = ?", hash).toArray();
+    return row ? (row.may as May) : null;
+  }
+
+  /// A key under a label, in place of the one the label had: the old one opens nothing from here on.
+  grant(label: string, hash: string, may: May): void {
+    this.schema();
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
+  }
+
+  /// Whether there was a key under that label to take back.
+  revoke(label: string): boolean {
+    this.schema();
+    return this.ctx.storage.sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten > 0;
+  }
+
+  /// The labels, what each may do, and the hash its key is known by. Not the keys: nobody has
+  /// those but who was given them.
+  granted(): { label: string; may: May; hash: string; made: number }[] {
+    this.schema();
+    return this.ctx.storage.sql.exec("SELECT label, may, hash, made FROM keys ORDER BY label").toArray() as { label: string; may: May; hash: string; made: number }[];
   }
 
   /// The paths of `mine` that changed after position `since`, or that a
@@ -118,6 +176,7 @@ export class Repo extends DurableObject<Env> {
   /// Sent again, a push that landed gets the answer it got: a writer that
   /// never heard back can simply repeat it.
   push(ref: string, chain: Uint8Array[], after: number | null, contents: Placed[] = []): PushResult {
+    this.schema();
     const sql = this.ctx.storage.sql;
     const commits = chain.map(decode);
     const first = commits[0];
@@ -169,7 +228,17 @@ export class Repo extends DurableObject<Env> {
         // A chain with no parent was put on the tip as from the ref's start, as the first time.
         const base = parent ? sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0]?.seq : 0;
         const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
-        return { status: before.moved ? "rebased" : "updated", commit: hex(landed), commits: ids.map((r) => hex(new Uint8Array(r.id))), seq, behind, since: since() };
+        // And what the server merged of it, as it was told the first time (thirteenth round).
+        const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+        return {
+          status: before.moved ? "rebased" : "updated",
+          commit: hex(landed),
+          commits: ids.map((r) => hex(new Uint8Array(r.id))),
+          seq,
+          behind,
+          since: since(),
+          ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
+        };
       }
 
       const parent = first.parents[0] ?? null;
@@ -188,15 +257,36 @@ export class Repo extends DurableObject<Env> {
       const behind = at.seq - base;
       const clash = this.clashes(ref, paths, base);
       if (clash.length > 0) {
-        for (const bytes of chain) sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", idOf(bytes), bytes);
-        // Kept aside once, however often it is sent.
-        sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
+        // Kept aside once, however often it is sent, and the newest of those kept.
+        this.dropAside(ref, sent);
+        for (const bytes of chain) {
+          sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", idOf(bytes), bytes);
+          sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
+        }
         sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify(clash));
+        // And the oldest make way: a ref whose writers are refused all day does not grow by it.
+        const old = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM divergent WHERE ref = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?", ref, ASIDE).toArray();
+        for (const row of old) this.dropAside(ref, new Uint8Array(row.id));
         return { status: "conflict", commit: hex(sent), tip: hex(tip), paths: clash, behind };
       }
       // Nothing in the way: the same changes, on the tip.
       return accept(tip, "rebased", behind);
     });
+  }
+
+  /// A push kept aside leaves: its row, and those of its commits that no other push kept aside
+  /// holds and no ref took. One kept before commits were noted leaves its commits where they are.
+  private dropAside(ref: string, sent: Uint8Array): void {
+    const sql = this.ctx.storage.sql;
+    const held = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM aside WHERE ref = ? AND sent = ?", ref, sent).toArray();
+    sql.exec("DELETE FROM aside WHERE ref = ? AND sent = ?", ref, sent);
+    sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
+    for (const row of held) {
+      sql.exec(
+        "DELETE FROM commits WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM aside WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM refs JOIN history ON history.ref = refs.name AND history.id = ?1)",
+        row.id,
+      );
+    }
   }
 
   /// Put commits on the ref: `bytes(i, previous)` is the i-th as it lands, on `previous`.
@@ -233,11 +323,19 @@ export class Repo extends DurableObject<Env> {
         const path = decoder.decode(c.path);
         sql.exec("INSERT INTO changed (ref, path, seq) VALUES (?, ?, ?) ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq", ref, path, seq);
         sql.exec("INSERT OR REPLACE INTO path_index (ref, path, seq, mode, id) VALUES (?, ?, ?, ?, ?)", ref, path, seq, c.entry?.mode ?? null, c.entry?.id ?? null);
+        // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
+        sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+        if (c.entry?.mode === MODE_DIR) sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
         this.spell(ref, path, c.entry);
       }
       ids.push(id);
       previous = id;
     });
+    // All a ref holds set whole is bounded as one directory is: pushes one after another, each
+    // setting a large directory under one more name, grew it without end (seventh pass: 2^22 files
+    // more for each push of 160 bytes). Over it, nothing of the push is taken.
+    const held = sql.exec<{ files: number | null }>("SELECT SUM(files) AS files FROM ref_dirs WHERE ref = ?", ref).toArray()[0]?.files ?? 0;
+    if (held > MAX_FILES) throw new Error(`the directories set whole on this ref would hold more than ${MAX_FILES} files`);
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
@@ -260,6 +358,7 @@ export class Repo extends DurableObject<Env> {
   /// the pusher says can lose a line of anyone else's: a union keeps both sides). A reason in
   /// words where it cannot be.
   unionPlan(ref: string, chain: Uint8Array[], attested: Attested): UnionPlan | { why: string } {
+    this.schema();
     const sql = this.ctx.storage.sql;
     const commits = chain.map(decode);
     const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
@@ -333,6 +432,7 @@ export class Repo extends DurableObject<Env> {
   /// the plan was made at, with the union paths' merged contents, which are in `contents`.
   /// `{ moved: true }` if the ref moved since, for the merge to be made again.
   landMerged(ref: string, chain: Uint8Array[], merged: Uint8Array[], tipSeq: number, unionPaths: string[], contents: Placed[], after: number | null): PushResult | { moved: true } {
+    this.schema();
     const sql = this.ctx.storage.sql;
     const commits = chain.map(decode);
     const remade = merged.map(decode);
@@ -361,8 +461,12 @@ export class Repo extends DurableObject<Env> {
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");
       const base = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, commits[0]!.parents[0]!).toArray()[0]!.seq;
-      sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
       const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, remade, (i) => merged[i]!, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () => (after === null ? [] : this.steps(ref, after)));
+      if (result.status === "rebased" || result.status === "updated") {
+        // Landed, it is no longer a push kept aside.
+        this.dropAside(ref, sent);
+        sql.exec("INSERT OR REPLACE INTO landed_merged (ref, sent, paths) VALUES (?, ?, ?)", ref, sent, JSON.stringify(unionPaths));
+      }
       return result;
     });
   }
@@ -405,11 +509,16 @@ export class Repo extends DurableObject<Env> {
   private whole(dirs: Uint8Array[]): void {
     const sql = this.ctx.storage.sql;
     const seen = new Set<string>();
+    const walked: Uint8Array[] = [];
     const todo = [...dirs];
     while (todo.length > 0) {
       const dir = todo.pop()!;
       if (seen.has(hex(dir))) continue;
       seen.add(hex(dir));
+      // Found whole before, it is whole still: what the repository was sent it keeps (fifth pass:
+      // a directory set again unchanged was walked again).
+      if (sql.exec("SELECT 1 FROM trees_whole WHERE id = ?", dir).toArray().length > 0) continue;
+      walked.push(dir);
       for (const row of sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ?", dir).toArray()) {
         const child = new Uint8Array(row.child);
         if (row.dir) {
@@ -421,17 +530,28 @@ export class Repo extends DurableObject<Env> {
         }
       }
     }
+    for (const id of walked) sql.exec("INSERT OR IGNORE INTO trees_whole (id) VALUES (?)", id);
   }
 
   /// The longest path below a directory handed over, from its top.
   deepest(id: Uint8Array): number {
+    this.schema();
     return this.ctx.storage.sql.exec<{ deepest: number }>("SELECT deepest FROM tree_depth WHERE id = ?", id).toArray()[0]?.deepest ?? 0;
   }
 
   /// Note what a directory handed over holds, and the longest path below it.
-  describe(id: Uint8Array, entries: { name: string; child: Uint8Array; dir: boolean; gitlink: boolean }[], deepest: number): void {
+  describe(
+    id: Uint8Array,
+    entries: { name: string; child: Uint8Array; dir: boolean; gitlink: boolean; link: boolean }[],
+    deepest: number,
+    files: number,
+    linked: boolean,
+  ): void {
+    this.schema();
     const sql = this.ctx.storage.sql;
+    sql.exec("INSERT OR REPLACE INTO tree_files (id, files, linked) VALUES (?, ?, ?)", id, files, linked ? 1 : 0);
     for (const e of entries) {
+      if (e.link) sql.exec("INSERT OR IGNORE INTO tree_links (tree, child) VALUES (?, ?)", id, e.child);
       // Another repository's commit is neither: nothing below it is this repository's to have.
       sql.exec("INSERT OR IGNORE INTO tree_entries (tree, name, child, dir) VALUES (?, ?, ?, ?)", id, e.name, e.child, e.gitlink ? 2 : e.dir ? 1 : 0);
     }
@@ -440,18 +560,114 @@ export class Repo extends DurableObject<Env> {
 
   /// Note where contents are. One that is placed already stays where it is.
   place(contents: Placed[]): void {
+    this.schema();
+    const sql = this.ctx.storage.sql;
     for (const c of contents) {
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length);
+      // How it is kept goes with where it is kept: of a content placed already, neither changes.
+      if (sql.exec("SELECT 1 FROM placed WHERE id = ?", c.id).toArray().length > 0) continue;
+      sql.exec("INSERT INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length);
+      if (c.raw !== undefined) sql.exec("INSERT INTO framed (id, raw) VALUES (?, ?)", c.id, c.raw);
     }
+  }
+
+  /// For each of these directories handed over: how many files it holds, whether a link may be
+  /// below it, and its longest path. One handed over before files were counted is counted now,
+  /// once, from what it was described as, and taken to hold links, as nothing noted them then
+  /// (sixth pass: such a directory counted as none, and bounded nothing built on it). One call for
+  /// all of them: an adopt asked once for each, and paid a round trip each time.
+  sumsOf(ids: Uint8Array[]): Map<string, { files: number; linked: boolean; deepest: number }> {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const out = new Map<string, { files: number; linked: boolean; deepest: number }>();
+    const stack: { id: Uint8Array; children: Uint8Array[] | null }[] = ids.map((id) => ({ id, children: null }));
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const key = hex(top.id);
+      if (out.has(key)) {
+        stack.pop();
+        continue;
+      }
+      const known = this.sums(top.id);
+      if (known) {
+        out.set(key, { ...known, deepest: this.deepest(top.id) });
+        stack.pop();
+        continue;
+      }
+      // Not a directory handed over at all: nothing to count, and nothing to note of it.
+      if (this.trees([top.id]).size === 0) {
+        out.set(key, { files: 0, linked: true, deepest: 0 });
+        stack.pop();
+        continue;
+      }
+      if (top.children === null) {
+        const rows = sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ?", top.id).toArray();
+        top.children = rows.filter((r) => r.dir === 1).map((r) => new Uint8Array(r.child));
+        (top as { files?: number }).files = rows.filter((r) => r.dir !== 1).length;
+        for (const child of top.children) if (!out.has(hex(child))) stack.push({ id: child, children: null });
+        continue;
+      }
+      let files = (top as { files?: number }).files ?? 0;
+      for (const child of top.children) files += out.get(hex(child))?.files ?? 0;
+      sql.exec("INSERT OR REPLACE INTO tree_files (id, files, linked) VALUES (?, ?, 1)", top.id, files);
+      out.set(key, { files, linked: true, deepest: this.deepest(top.id) });
+      stack.pop();
+    }
+    return out;
+  }
+
+  /// How many files a directory handed over holds, and whether a link is below it; `null` for one
+  /// handed over before these were counted.
+  sums(id: Uint8Array): { files: number; linked: boolean } | null {
+    this.schema();
+    const row = this.ctx.storage.sql.exec<{ files: number; linked: number }>("SELECT files, linked FROM tree_files WHERE id = ?", id).toArray()[0];
+    return row ? { files: row.files, linked: row.linked === 1 } : null;
+  }
+
+  /// The contents of every link below these directories, walked as `whole` walks them: what a
+  /// push that sets one of them has to hold to what a link may be, however the content came.
+  linksBelow(dirs: Uint8Array[]): { links: Uint8Array[]; walked: Uint8Array[] } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const seen = new Set<string>();
+    const found = new Map<string, Uint8Array>();
+    const walked: Uint8Array[] = [];
+    const todo = [...dirs];
+    while (todo.length > 0) {
+      const dir = todo.pop()!;
+      if (seen.has(hex(dir))) continue;
+      seen.add(hex(dir));
+      // Nothing to look for below one with no link anywhere in it, nor below one whose links were
+      // found sound when it was set before: a link's content is what its id says (fifth pass: every
+      // tree of a large directory was walked at each push that set it).
+      if (this.sums(dir)?.linked === false) continue;
+      if (sql.exec("SELECT 1 FROM links_checked WHERE id = ?", dir).toArray().length > 0) continue;
+      walked.push(dir);
+      for (const row of sql.exec<{ child: ArrayBuffer }>("SELECT child FROM tree_links WHERE tree = ?", dir).toArray()) {
+        const child = new Uint8Array(row.child);
+        found.set(hex(child), child);
+      }
+      for (const row of sql.exec<{ child: ArrayBuffer }>("SELECT child FROM tree_entries WHERE tree = ? AND dir = 1", dir).toArray()) {
+        todo.push(new Uint8Array(row.child));
+      }
+    }
+    return { links: [...found.values()], walked };
+  }
+
+  /// Note directories whose links below were all found sound.
+  linksSound(dirs: Uint8Array[]): void {
+    this.schema();
+    for (const id of dirs) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO links_checked (id) VALUES (?)", id);
   }
 
   /// Note that these objects are directories: handed over as trees, and read as trees.
   markTrees(ids: Uint8Array[]): void {
+    this.schema();
     for (const id of ids) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO trees (id) VALUES (?)", id);
   }
 
   /// Of these ids, the ones this repository was handed as directories.
   trees(ids: Uint8Array[]): Set<string> {
+    this.schema();
     const found = new Set<string>();
     for (const id of ids) if (this.ctx.storage.sql.exec("SELECT 1 FROM trees WHERE id = ?", id).toArray().length > 0) found.add(hex(id));
     return found;
@@ -459,30 +675,42 @@ export class Repo extends DurableObject<Env> {
 
   /// Where each of these contents is, for those this repository has.
   where(ids: Uint8Array[]): Placed[] {
+    this.schema();
     const found: Placed[] = [];
     for (const id of ids) {
-      const row = this.ctx.storage.sql.exec<{ pack: ArrayBuffer | null; at: number; length: number }>("SELECT pack, at, length FROM placed WHERE id = ?", id).toArray()[0];
-      if (row) found.push({ id, pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length });
+      const row = this.ctx.storage.sql
+        .exec<{ pack: ArrayBuffer | null; at: number; length: number; raw: number | null }>(
+          "SELECT placed.pack, placed.at, placed.length, framed.raw FROM placed LEFT JOIN framed ON framed.id = placed.id WHERE placed.id = ?",
+          id,
+        )
+        .toArray()[0];
+      if (row) found.push({ id, pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length, ...(row.raw === null ? {} : { raw: row.raw }) });
     }
     return found;
   }
 
-  storage(): { contents: number; packs: number; direct: number; bytes: number } {
+  /// What the repository has: `bytes` as the bucket holds them, `raw` as they are unpacked.
+  storage(): { contents: number; packs: number; direct: number; bytes: number; raw: number } {
+    this.schema();
     const row = this.ctx.storage.sql
-      .exec<{ contents: number; packs: number; direct: number; bytes: number }>(
-        "SELECT COUNT(*) AS contents, COUNT(DISTINCT pack) AS packs, SUM(pack IS NULL) AS direct, COALESCE(SUM(length), 0) AS bytes FROM placed",
+      .exec<{ contents: number; packs: number; direct: number; bytes: number; raw: number }>(
+        `SELECT COUNT(*) AS contents, COUNT(DISTINCT placed.pack) AS packs, SUM(placed.pack IS NULL) AS direct, COALESCE(SUM(placed.length), 0) AS bytes,
+                COALESCE(SUM(COALESCE(framed.raw, placed.length)), 0) AS raw
+         FROM placed LEFT JOIN framed ON framed.id = placed.id`,
       )
       .toArray()[0]!;
-    return { contents: row.contents, packs: row.packs, direct: row.direct ?? 0, bytes: row.bytes };
+    return { contents: row.contents, packs: row.packs, direct: row.direct ?? 0, bytes: row.bytes, raw: row.raw };
   }
 
   head(ref: string): { tip: string; seq: number } | null {
+    this.schema();
     const at = this.ctx.storage.sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
     return at ? { tip: hex(new Uint8Array(at.tip)), seq: at.seq } : null;
   }
 
   /// The ref's tip and the commits it went through after position `after`.
   since(ref: string, after: number): { tip: string; seq: number; since: Step[] } | null {
+    this.schema();
     const head = this.head(ref);
     return head ? { ...head, since: this.steps(ref, after) } : null;
   }
@@ -490,6 +718,7 @@ export class Repo extends DurableObject<Env> {
   /// The first of `ids` that the ref's history holds, and its position.
   /// A workspace sends its newest commits first and learns where it stands.
   locate(ref: string, ids: Uint8Array[]): { id: string; seq: number } | null {
+    this.schema();
     for (const id of ids) {
       const row = this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, id).toArray()[0];
       if (row) return { id: hex(id), seq: row.seq };
@@ -498,16 +727,19 @@ export class Repo extends DurableObject<Env> {
   }
 
   log(ref: string, after: number): { seq: number; id: string }[] {
+    this.schema();
     const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer }>("SELECT seq, id FROM history WHERE ref = ? AND seq > ? ORDER BY seq", ref, after);
     return rows.toArray().map((r) => ({ seq: r.seq, id: hex(new Uint8Array(r.id)) }));
   }
 
   divergent(ref: string): { id: string; onto: string; paths: string[] }[] {
-    const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ?", ref);
+    this.schema();
+    const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);
     return rows.toArray().map((r) => ({ id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: JSON.parse(r.paths) }));
   }
 
   commit(id: Uint8Array): Uint8Array | null {
+    this.schema();
     const row = this.ctx.storage.sql.exec<{ bytes: ArrayBuffer }>("SELECT bytes FROM commits WHERE id = ?", id).toArray()[0];
     return row ? new Uint8Array(row.bytes) : null;
   }

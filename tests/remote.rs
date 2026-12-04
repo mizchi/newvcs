@@ -229,6 +229,67 @@ fn writers_who_all_start_the_ref_at_once_all_get_in() {
   }
 }
 
+/// mizchi/newvcs#30: the server kept every content as it is. What goes into a push is sent as a
+/// zstd frame where that is smaller, kept as the frame, and comes back as the frame.
+#[test]
+fn what_a_push_holds_goes_compressed_and_comes_back_whole() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-packed");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/packed-{}-{unique}", std::process::id());
+  let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
+  writer.commit_empty_is_none();
+  // Source as source is, bytes that do not compress, a file of nothing, one of two bytes.
+  let source: String = (0..12_000).map(|i| format!("  let value_{} = compute({i}, {});\n", i % 311, i % 7)).collect();
+  let mut noise = Vec::with_capacity(200_000);
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  while noise.len() < 200_000 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    noise.extend_from_slice(&state.to_le_bytes());
+  }
+  writer.write("src/lib.rs", &source);
+  std::fs::write(writer.dir.join("noise.bin"), &noise).unwrap();
+  writer.write("empty", "");
+  writer.write("tiny", "x\n");
+  // And three megabytes of a snapshot: large as a file, small as a frame, so it goes with the push.
+  let snapshot: String = (0..90_000).map(|i| format!("Passed: fixtures/case_{}.ts ({i})\n", i % 4000)).collect();
+  assert!(snapshot.len() > 3 << 20);
+  writer.write("tasks/all.snap", &snapshot);
+  writer.commit("five files");
+  let pushed = writer.push().unwrap();
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (5, 0), "a large file that compresses goes with the push");
+  let stored = || -> serde_json::Value {
+    serde_json::from_str(&sh(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap()
+  };
+  let raw = (source.len() + noise.len() + 2 + snapshot.len()) as u64;
+  assert_eq!((stored()["contents"].as_u64(), stored()["raw"].as_u64(), stored()["direct"].as_u64()), (Some(5), Some(raw), Some(0)));
+  // The source went as a frame a tenth its size; what does not compress, and what is too small
+  // to be worth it, went as it is.
+  let bytes = stored()["bytes"].as_u64().unwrap();
+  assert!(bytes > noise.len() as u64 && bytes < (noise.len() + (source.len() + snapshot.len()) / 10) as u64, "{bytes} bytes kept of {raw}");
+  // And they come back as they were, to a workspace that has none of them.
+  reader.sync().unwrap();
+  assert_eq!(reader.read("src/lib.rs").unwrap(), source);
+  assert_eq!(std::fs::read(reader.dir.join("noise.bin")).unwrap(), noise);
+  assert_eq!((reader.read("empty").unwrap().as_str(), reader.read("tiny").unwrap().as_str()), ("", "x\n"));
+  assert_eq!(reader.read("tasks/all.snap").unwrap(), snapshot);
+  // A change to the source is a frame again, and the reader has the new one.
+  writer.write("src/lib.rs", &source.replace("value_7 ", "seventh "));
+  writer.commit("renamed");
+  writer.push().unwrap();
+  reader.sync().unwrap();
+  assert_eq!(reader.read("src/lib.rs").unwrap(), source.replace("value_7 ", "seventh "));
+  assert!(stored()["bytes"].as_u64().unwrap() < bytes + source.len() as u64 / 10);
+}
+
 #[test]
 fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let Ok(server) = std::env::var("NV_SERVER") else {
@@ -239,7 +300,10 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let _ = std::fs::remove_dir_all(&root);
   std::fs::create_dir_all(root.join("repo")).unwrap();
   sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
-  let url = format!("{server}/t/large-{}", std::process::id());
+  // Not by the process's number alone: a server that keeps its repositories between runs has
+  // one of that name sooner or later, and the push meets a run of weeks ago.
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/large-{}-{unique}", std::process::id());
   let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
   writer.commit_empty_is_none();
   // Fifty small files and one of three megabytes that does not compress.
@@ -259,7 +323,8 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let pushed = writer.push().unwrap();
   assert_eq!((pushed.contents_sent, pushed.large_sent), (51, 1), "the large file went by itself");
   // The repository has fifty-one contents in two objects of the bucket: one pack, one large file.
-  let storage: serde_json::Value = serde_json::from_str(&sh(&root, &format!("curl -s {url}/storage/now"))).unwrap();
+  let storage: serde_json::Value =
+    serde_json::from_str(&sh(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap();
   assert_eq!(
     (storage["contents"].as_u64(), storage["packs"].as_u64(), storage["direct"].as_u64()),
     (Some(51), Some(1), Some(1)),
@@ -292,7 +357,16 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   for i in 0..30 {
     one.write(&format!("lib/src/f{i}.rs"), &format!("pub fn f{i}() {{}}\n"));
   }
-  let big: Vec<u8> = (0..(3u32 << 19)).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+  // Large as it is sent: bytes that do not compress (a megabyte and a half of a pattern is a
+  // frame of a few kilobytes, and goes with the push).
+  let mut big = Vec::with_capacity(3 << 19);
+  let mut state = 0x2545_F491_4F6C_DD1Du64;
+  while big.len() < 3 << 19 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    big.extend_from_slice(&state.to_le_bytes());
+  }
   std::fs::write(one.dir.join("lib/src/data.bin"), &big).unwrap();
   let lib_commit = one.commit("the library");
   assert_eq!(one.push().unwrap().contents_sent, 31);
@@ -474,6 +548,85 @@ fn the_same_lines_changed_on_both_sides_are_left_for_a_person_with_both_versions
   assert!(bob.read("shared.txt").unwrap().contains("ann's five"));
 }
 
+/// mizchi/newvcs#37: a path `.gitattributes` says is not to be merged (`-merge`) was merged line by
+/// line all the same. Changed on both sides it is now what a file without lines is: the sync says
+/// which, and touches nothing.
+#[test]
+fn a_file_said_not_to_be_merged_is_not_merged_by_a_sync() {
+  let Some((root, url)) = shared_file("not-merged") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write(".gitattributes", "shared.txt -merge\n");
+  ann.commit("the lock file is not for merging");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  // Lines far apart: as text, the two would merge cleanly.
+  replace_line(&ann, "shared.txt", 2, "ann's two");
+  ann.commit("ann");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 18, "bob's eighteen");
+  bob.write("other.txt", "other\n");
+  bob.commit("bob");
+  assert!(bob.push().is_err());
+  let refused = bob.sync().unwrap_err();
+  assert!(refused.contains("cannot be merged as text: shared.txt") && refused.contains("Nothing was touched"), "{refused}");
+  let text = bob.read("shared.txt").unwrap();
+  assert!(text.contains("bob's eighteen") && !text.contains("ann's two"), "{text}");
+  // A change on one side alone is taken as it is, as any file's.
+  let (mut cat, _) = (Peer::new(&root, "cat", &[], &url), ());
+  replace_line(&ann, "shared.txt", 3, "ann's three");
+  ann.commit("ann again");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  assert!(cat.read("shared.txt").unwrap().contains("ann's three"));
+}
+
+#[test]
+fn a_file_with_both_versions_is_not_pushed_whatever_became_of_the_note() {
+  // mizchi/newvcs#28: the note of what a sync left unsettled removed by hand.
+  let Some((root, url)) = shared_file("note-removed") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  replace_line(&ann, "shared.txt", 5, "ann's five");
+  ann.commit("ann");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&ann, "shared.txt", 10, "ann's ten");
+  ann.commit("ann again");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 10, "bob's ten");
+  bob.commit("bob");
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["shared.txt".to_string()]);
+  std::fs::remove_file(bob.dir.join(".nv").join("conflicts")).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let dir = bob.dir.to_str().unwrap();
+  // As the refusals say: the commit completed with no message, then a push.
+  let committed = common::bounded(Command::new(nv).args(["commit", dir]));
+  let pushed = common::bounded(Command::new(nv).args(["push", dir]));
+  let said = format!("{}{}", String::from_utf8_lossy(&committed.stderr), String::from_utf8_lossy(&pushed.stderr));
+  assert!(!committed.status.success() || !pushed.status.success(), "{said}");
+  assert!(said.contains("both versions"), "{said}");
+  ann.sync().unwrap();
+  assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"));
+  // The same through `nv git`.
+  for script in ["$NV git commit -qam 'with the markers'; $NV git push", "$NV git add -A; $NV git commit -qm m; $NV push ."] {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&bob.dir)
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", "b")
+        .env("GIT_AUTHOR_EMAIL", "b@example.com")
+        .env("GIT_COMMITTER_NAME", "b")
+        .env("GIT_COMMITTER_EMAIL", "b@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null"),
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("both versions"), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    ann.sync().unwrap();
+    assert!(!ann.read("shared.txt").unwrap().contains("<<<<<<<"), "{script}");
+  }
+}
+
 #[test]
 fn a_ref_started_with_several_commits_has_them_all() {
   let Some((root, url)) = shared_file("start-many") else { return };
@@ -536,17 +689,25 @@ fn a_push_or_sync_killed_at_any_moment_is_finished_by_the_next() {
       "echo {round} > $TWO/two-{round}.txt && echo {round} >> $TWO/shared.txt && $NV commit $TWO two-{round} && $NV push $TWO"
     ));
     assert!(fine, "round {round}, the other writer: {said}");
+    // With a file and an edit not committed (mizchi/newvcs#27: a killed push was once seen to leave
+    // an uncommitted edit as a commit).
     let (_, _) = run(&format!(
-      "echo {round} > $ONE/one-{round}.txt && $NV commit $ONE one-{round} >/dev/null; $NV push $ONE >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,0.002+rand(0.05))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; true"
+      "echo {round} > $ONE/one-{round}.txt && $NV commit $ONE one-{round} >/dev/null; echo u > $ONE/u.txt; echo edit >> $ONE/one-{round}.txt; $NV push $ONE >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,0.002+rand(0.05))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; true"
     ));
     let (fine, said) = run("$NV push $ONE || ($NV sync $ONE && $NV push $ONE)");
     assert!(fine, "round {round}, after the kill: {said}");
     let (fine, said) = run("$NV sync $TWO");
     assert!(fine, "round {round}, the other writer catching up: {said}");
+    let (_, said) = run(&format!(
+      "ls $TWO/u.txt 2>/dev/null; cat $TWO/one-{round}.txt; $NV since $ONE base 2>/dev/null; cat $ONE/u.txt $ONE/one-{round}.txt"
+    ));
+    assert_eq!(said, format!("{round}\nM one-{round}.txt\nA u.txt\nu\n{round}\nedit\n"), "round {round}: what was not committed stays so");
+    run(&format!("rm $ONE/u.txt && echo {round} > $ONE/one-{round}.txt"));
   }
   let (_, listing) = run("ls $ONE | grep -c . ; ls $TWO | grep -c . ; cmp $ONE/shared.txt $TWO/shared.txt && echo same");
   assert_eq!(listing, "83\n83\nsame\n", "both have forty files of each writer, the three they began with, and the same shared file");
-  let (fine, said) = run("$NV status $ONE 2>/dev/null; $NV status $TWO 2>/dev/null");
+  // The last round's clean-up, taking the uncommitted edit back, is recorded first.
+  let (fine, said) = run("$NV snapshot $ONE >/dev/null; $NV status $ONE 2>/dev/null; $NV status $TWO 2>/dev/null");
   assert!(fine && said.is_empty(), "nothing is left as a difference: {said}");
 }
 
@@ -1168,9 +1329,12 @@ fn what_a_tenth_reviewer_found_in_pushing_stays_fixed() {
   bob.sync().unwrap();
   assert!(bob.read("shared.txt").unwrap().contains("A1b\n"));
 
-  // A file with a sync's markers, committed with `nv git`, is not pushed.
-  a("printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers");
-  let refused = a("$NV push . 2>&1 || true");
+  // A file with a sync's markers is not committed with `nv git` (the oracle of formal/stop), nor pushed.
+  let refused = a(
+    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers 2>&1 || true",
+  );
+  assert!(refused.contains("markers"), "{refused}");
+  let refused = a("$NV commit . markers 2>&1 || true");
   assert!(refused.contains("markers"), "{refused}");
 }
 
@@ -1231,19 +1395,17 @@ fn what_an_eleventh_reviewer_found_in_syncing_stays_fixed() {
   let shared = bob.read("shared.txt").unwrap();
   assert_eq!(shared.lines().take(5).collect::<Vec<_>>(), ["A1 resolved", "line 2", "C1", "line 4", "A2"], "{shared}");
 
-  // Markers committed, and a commit after them: the push says what gets them out of the chain, and it does.
-  run(
-    "a",
-    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers",
-  );
-  run("a", "echo more > more.txt && $NV git add more.txt && $NV git commit -qm more");
-  let (code, said) = run("a", "$NV push . 2>&1");
-  assert_ne!(code, 0, "{said}");
-  assert!(said.contains("nv git reset --soft HEAD~2"), "{said}");
+  // Markers are not committed (the oracle of formal/stop: `nv git commit` took them, and only the
+  // push refused): the commit refuses, and what was staged stays staged.
   let (code, said) = run(
     "a",
-    "$NV git reset -q --soft HEAD~2 && echo settled > m.txt && $NV git add m.txt && $NV git commit -qm settled && $NV push . 2>&1",
+    "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > m.txt && $NV git add m.txt && $NV git commit -qm markers 2>&1",
   );
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("markers"), "{said}");
+  assert!(run("a", "$NV git diff --cached --name-only").1.contains("m.txt"));
+  run("a", "echo more > more.txt && $NV git add more.txt");
+  let (code, said) = run("a", "echo settled > m.txt && $NV git add m.txt && $NV git commit -qm settled && $NV push . 2>&1");
   assert_eq!(code, 0, "{said}");
   bob.sync().unwrap();
   assert_eq!((bob.read("m.txt").as_deref(), bob.read("more.txt").as_deref()), (Some("settled\n"), Some("more\n")));
@@ -1367,7 +1529,7 @@ fn what_a_committer_reads_names_the_ref_and_what_to_do_next() {
   // passing state is committed by itself.
   let (code, said) = run("bob", "$NV sync .");
   assert_eq!(code, 1, "{said}");
-  assert!(said.contains("once the conditions pass on them, they go into the commit of yours put on the tip"), "{said}");
+  assert!(said.contains("once the conditions pass on them, each commit of yours that changed them gets its own version"), "{said}");
   assert!(said.contains("caught up 1 commit:"), "{said}");
   // Until it is settled, `nv pending` says the file is in none of the commits it lists.
   let (_, said) = run("bob", "$NV pending .");
@@ -1562,7 +1724,13 @@ fn publish_makes_a_commit_at_each_note_and_pushes_them() {
   run("echo 'mine and theirs' > a && $NV checkpoint . >/dev/null");
   let (code, said) = run("$NV publish .");
   assert_eq!(code, 0, "{said}");
-  assert_eq!(run("$NV git log -1 --format=%B").1, "Change a\n\nwhy Change a\n1\n\n", "{said}");
+  // The body written once, and below it what was settled, against whose commit.
+  let theirs = run("cd ../other && $NV git log -1 --format=%h").1.trim().to_string();
+  assert_eq!(
+    run("$NV git log -1 --format=%B").1,
+    format!("Change a\n\nwhy Change a\n1\n\nSettled: a with {theirs} (Theirs)\n\n"),
+    "{said}"
+  );
   // A publish whose push the ref refused and whose sync merged by itself writes the body again,
   // of the change as it lands on the new tip: a body of the old base would say what may no
   // longer hold.
@@ -1659,6 +1827,11 @@ fn settling_a_clash_completes_the_commit_the_sync_left_it_out_of() {
   let (code, said) = run("bob", "$NV push .");
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("bob", "$NV git show --name-only --format=%s HEAD").1, "Add b\n\nREADME.md\nb.py\n");
+  // The history says what was settled, and against whose commit, through the rebuild: what a
+  // reader of it could not find out in the twelfth round's reader experiment.
+  let ann_add = run("ann", "$NV git log --format='%h %s' | grep 'Add a$' | cut -d' ' -f1").1.trim().to_string();
+  let said = run("bob", "$NV git log -1 --format=%B").1;
+  assert!(said.contains(&format!("Settled: README.md with {ann_add} (Add a)")), "{said}");
   // Cat clashes with nothing of his own committed: what he settles is a commit of his, on the
   // ref's tip, never a change to Bob's.
   let (code, said) = run("cat", "printf '# list\\n- cat\\n' > README.md && $NV sync .");
@@ -1666,6 +1839,10 @@ fn settling_a_clash_completes_the_commit_the_sync_left_it_out_of() {
   run("cat", "printf '# list\\n- ann\\n- bob\\n- cat\\n' > README.md && $NV checkpoint . >/dev/null");
   assert_eq!(run("cat", "$NV git log --format=%s -2").1, "checkpoint: unit passed\nAdd b\n");
   assert_eq!(run("cat", "$NV git show --name-only --format= HEAD~1").1, "README.md\nb.py\n", "Bob's commit is as he pushed it");
+  // A settling that is a commit of its own says what it settled too: against both of theirs.
+  let bob_add = run("cat", "$NV git log -1 --format=%h HEAD~1").1.trim().to_string();
+  let said = run("cat", "$NV git log -1 --format=%B").1;
+  assert!(said.contains(&format!("Settled: README.md with {ann_add} (Add a), {bob_add} (Add b)")), "{said}");
 }
 
 /// What a twelfth-round reviewer lost by killing a sync: an arrival cut short is finished by the
@@ -1925,8 +2102,23 @@ fn commits_a_sync_makes_one_keep_all_their_lines() {
   );
   let (code, said) = run("bob", "$NV push . ; $NV sync .");
   assert_eq!(code, 0, "{said}");
-  assert_eq!(run("bob", "$NV git log -2 --format=%s").1, "Step A; Step B\nAnn edits five\n", "{said}");
-  assert_eq!(run("bob", "$NV git log -1 --format=%b").1.trim(), "Why A.\n\nWhy B.");
+  // Put on the tip one by one, each with its message: a supervisor's commits stay as it made
+  // them (round 17: two noted steps came out of a sync as one).
+  assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Step B\nStep A\nAnn edits five\n", "{said}");
+  assert_eq!(run("bob", "$NV git log -1 --format=%b").1.trim(), "Why B.");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1.trim(), "f");
+  assert_eq!(run("bob", "cat f").1, "bob\n2\n3\n4\nann\n");
+  assert!(!said.contains("now one commit"), "{said}");
+  // Where they cannot be put on it one by one (the first clashes with theirs, the second takes
+  // it back), they are one commit as before, under the lines of all of them.
+  run("bob", "$NV push . >/dev/null");
+  run("ann", "$NV sync . >/dev/null; sed -i 's/^3$/ann3/' f && $NV commit . 'Ann edits three' >/dev/null && $NV push . >/dev/null");
+  let (code, said) = run(
+    "bob",
+    "sed -i 's/^3$/bob3/' f && $NV commit . 'Step C' >/dev/null && sed -i 's/^bob3$/3/' f && echo k > k && $NV commit . 'Step D' >/dev/null && $NV push . ; $NV sync .",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("bob", "$NV git log -2 --format=%s").1, "Step C; Step D\nAnn edits three\n", "{said}");
   assert!(said.contains("under the lines of all of them"), "{said}");
   // Commits that came are counted though the store, which Ann's fork shares, had them already
   // (twelfth round: "caught up 0 commits", from two reviewers).
@@ -1941,4 +2133,2148 @@ fn commits_a_sync_makes_one_keep_all_their_lines() {
   let (code, said) = run("bob", "$NV sync .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("caught up 1 commit"), "{said}");
+}
+
+/// A clash in a file only one of the commits put on the tip changed: the commits stay commits of
+/// their own, and the settling goes into the one that changed the file, with those after it made
+/// again on top (round 17: the supervisor's two commits were made one by the sync that clashed).
+#[test]
+fn a_settling_goes_into_the_commit_that_changed_the_file() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-settle-in-place");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/settle-in-place-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf '# list\n- (none yet)\n' > README.md
+      printf '[checks.unit]\nrun = "! grep -q none README.md && ! grep -q markers README.md"\n\n[commit]\neach = true\n' > nv.toml
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run(
+    "ann",
+    "printf '# list\\n- ann\\n' > README.md && echo a > a.py && $NV checkpoint . >/dev/null && $NV rebuild . 1 'Add a' >/dev/null && $NV push . >/dev/null",
+  );
+  run(
+    "bob",
+    "printf '# list\\n- bob\\n' > README.md && echo x > x.py && $NV checkpoint . >/dev/null && echo y > y.py && $NV checkpoint . >/dev/null \
+     && $NV rebuild . 1 'Add x' 2 'Add y' >/dev/null",
+  );
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(!said.contains("now one commit"), "{said}");
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("  git ").count(), 2, "still two commits: {said}");
+  // Settled, and committed as the conditions pass: into "Add x", which changed README.md.
+  run("bob", "printf '# list\\n- ann\\n- bob\\n' > README.md && $NV checkpoint . >/dev/null");
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("  git ").count(), 2, "{said}");
+  assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Add y\nAdd x\nAdd a\n", "{said}");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1, "README.md\nx.py\n", "{said}");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "y.py\n");
+  assert!(run("bob", "$NV git log -1 --format=%B HEAD~1").1.contains("Settled: README.md with"), "the trailer is on the commit it settled");
+  let (code, said) = run("bob", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// A path whose `.gitattributes` names a merge driver is merged by a sync as Git merges it: by the
+/// command the workspace's configuration gives that driver, and only where it is defined there.
+/// A driver that says it could not merge leaves what it wrote, held out as a file with both
+/// versions is, for whoever settles it.
+#[test]
+fn a_sync_merges_by_the_driver_the_attributes_name() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-merge-driver");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/merge-driver-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      printf 'cat "$2" "$3" | awk %s > "$2.new" && mv "$2.new" "$2"\n' "'!seen[\$0]++'" > both.sh
+      printf 'echo "could not" > "$1"; exit 1\n' > refuse.sh
+      git init -q -b main src && cd src && printf 'a\nb\n' > list.txt && echo one > hard.txt
+      printf 'list.txt merge=both\nhard.txt merge=refuse\n' > .gitattributes
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf 'a\\nb\\nann\\n' > list.txt && $NV commit . 'Ann lists' >/dev/null && $NV push . >/dev/null");
+  run("bob", "printf 'a\\nb\\nbob\\n' > list.txt && $NV commit . 'Bob lists' >/dev/null");
+  // Undefined here, the driver is no driver: the text merge, which leaves both versions.
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("both sides changed the same lines of: list.txt"), "{said}");
+  run("bob", "$NV restore . before-sync >/dev/null");
+  // Defined, it merges, and the sync is clean.
+  let (code, said) = run("bob", "$NV git config merge.both.driver 'sh ../both.sh %O %A %B' && $NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("bob/list.txt")).unwrap(), "a\nb\nbob\nann\n");
+  let (code, said) = run("bob", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  // A driver that says it could not merge and leaves no markers is not taken at its word: the
+  // file is merged as text, both versions between markers, held out until it is settled.
+  run("ann", "$NV sync . >/dev/null; echo 'one by ann' > hard.txt && $NV commit . 'Ann hard' >/dev/null && $NV push . >/dev/null");
+  run("bob", "echo 'one by bob' > hard.txt && $NV commit . 'Bob hard' >/dev/null");
+  let (code, said) = run("bob", "$NV git config merge.refuse.driver 'sh ../refuse.sh %A' && $NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("hard.txt"), "{said}");
+  assert!(std::fs::read_to_string(root.join("bob/hard.txt")).unwrap().starts_with("<<<<<<< yours\none by bob\n"));
+  let (code, said) = run("bob", "$NV commit . 'Bob hard, settled'");
+  assert_ne!(code, 0, "held out until it is settled: {said}");
+  assert!(said.contains("hard.txt"), "{said}");
+  // No file of the driver's is left behind in the workspace.
+  assert_eq!(run("bob", "ls .nv | grep -c '^merge-' || true").1.trim(), "0");
+}
+
+/// Without a runner behind writes, `nv commit` given no message is how a settling completes the
+/// commit it belongs to, as `git rebase --continue` keeps the message of the commit that stopped:
+/// no commit is left on the ref without the files the sync held out of it (`eval/agent-bench`,
+/// where a writer that gave a message made a commit of the settling after two that fail).
+#[test]
+fn a_commit_given_no_message_completes_the_commit_a_settling_belongs_to() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-settle-by-commit");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/settle-by-commit-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf '# list\n- (none yet)\n' > README.md
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf '# list\\n- ann\\n' > README.md && $NV commit . 'Add a' >/dev/null && $NV push . >/dev/null");
+  run(
+    "bob",
+    "printf '# list\\n- x\\n' > README.md && echo x > x.py && $NV commit . 'Add x' >/dev/null \
+     && printf '# list\\n- x\\n- y\\n' > README.md && echo y > y.py && $NV commit . 'Add y' >/dev/null",
+  );
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("`nv commit <dir>` with no message"), "the sync says how: {said}");
+  assert!(said.contains("each commit of yours that changed them"), "and what becomes of the commits: {said}");
+  // What each commit is held out of until the settling, and where the settling goes.
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("README.md (held out until it is settled)").count(), 2, "{said}");
+  assert!(
+    said.contains("each commit above that changed them gets its own version of them") && said.contains("Add y the settled one"),
+    "{said}"
+  );
+  // Given no message with nothing to complete, or with more than the settling, it still asks for one.
+  let (code, said) = run("bob", "printf '# list\\n- ann\\n- x\\n- y\\n' > README.md && echo z > z.py && $NV commit .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a commit needs a message") && said.contains("z.py"), "{said}");
+  let (code, said) = run("bob", "rm z.py && $NV commit .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("completes Add y"), "{said}");
+  assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Add y\nAdd x\nAdd a\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "README.md\ny.py\n");
+  assert!(run("bob", "$NV git log -1 --format=%B").1.contains("Settled: README.md with"));
+  // The earlier commit is not left without its line: it has the file as the settling has it, less
+  // what the later commit added, and says it was settled as well.
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1, "README.md\nx.py\n");
+  assert_eq!(run("bob", "$NV git show HEAD~1:README.md").1, "# list\n- ann\n- x\n");
+  assert!(run("bob", "$NV git log -1 --format=%B HEAD~1").1.contains("Settled: README.md with"));
+  assert_eq!(run("bob", "$NV git status --porcelain").1, "");
+  let (code, said) = run("bob", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  // With nothing left to complete, a commit needs a message as ever.
+  let (code, said) = run("bob", "echo w > w.py && $NV commit .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a commit needs a message"), "{said}");
+}
+
+/// Where a workspace pushes to a ref of nv's, Git's verbs for the ref are nv's: `nv git push` is
+/// `nv push` and `nv git pull --rebase` is `nv sync`, with what they say and Git's exit codes,
+/// and not a push to, or a pull from, the repository the workspace was cloned from, which is not
+/// where its work goes (`eval/agent-bench`: a writer that knows Git reached for `nv help` first).
+/// What nv cannot be (a pull that merges, a fetch) is refused, and says what to use.
+#[test]
+fn git_verbs_for_the_ref_are_nvs_push_and_sync() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-git-verbs");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/git-verbs-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf 'a\nb\n' > list && echo x > x
+      git add -A && git commit -q -m seed && cd ..
+      {nv} git clone -q src ann && {nv} remote ann {url} main && (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf 'a\\nb\\nann\\n' > list && $NV commit . 'Ann lists' >/dev/null && $NV git push");
+  run("bob", "printf 'A\\nb\\n' > list && $NV commit . 'Bob capitalises a' >/dev/null");
+  // Refused as `nv push` is (both changed `list`), with Git's exit code for a push refused.
+  let (code, said) = run("bob", "$NV git push");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("the push was refused"), "{said}");
+  // A pull that would merge is not what nv does with a ref: refused, saying what is.
+  let (code, said) = run("bob", "$NV git pull");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("not supported") && said.contains("git pull --rebase"), "{said}");
+  let (code, said) = run("bob", "$NV git pull --rebase");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("caught up 1 commit"), "{said}");
+  let (code, said) = run("bob", "$NV git push origin main");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit"), "{said}");
+  run("ann", "$NV git pull --rebase -q >/dev/null");
+  assert_eq!(run("ann", "$NV git log --format=%s").1, "Bob capitalises a\nAnn lists\nseed\n");
+  assert_eq!(std::fs::read_to_string(root.join("ann/list")).unwrap(), "A\nb\nann\n");
+  // A ref it does not push to is not this one.
+  let (code, said) = run("bob", "$NV git push origin other");
+  assert_eq!(code, 125, "{said}");
+  // A commit of nothing but a file that clashes, settled as Git's rebase is: `git add`, then
+  // `git rebase --continue`, which completes it under its own message.
+  run("bob", "$NV git pull --rebase -q >/dev/null");
+  run("ann", "printf 'ANN\\nb\\nann\\n' > list && $NV git commit -q -am 'Ann shouts' && $NV git push -q");
+  run("bob", "printf 'BOB\\nb\\nann\\n' > list && $NV git commit -q -am 'Bob shouts'");
+  let (code, said) = run("bob", "$NV git push");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run("bob", "$NV git pull --rebase");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("both sides changed the same lines of: list"), "{said}");
+  // The files it left with both versions are what Git's rebase would list as unmerged.
+  assert_eq!(run("bob", "$NV git diff --name-only --diff-filter=U").1, "list\n");
+  // Undone as Git's rebase is, to what was there before.
+  let (code, said) = run("bob", "$NV git rebase --abort");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("bob/list")).unwrap(), "BOB\nb\nann\n");
+  run("bob", "$NV git pull --rebase -q >/dev/null");
+  let (code, said) = run("bob", "printf 'ANN BOB\\nb\\nann\\n' > list && $NV git add list && $NV git rebase --continue");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("bob", "$NV git log -2 --format=%s").1, "Bob shouts\nAnn shouts\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "list\n");
+  let (code, said) = run("bob", "$NV git push");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// `git fetch` toward the ref brings the ref's commits into the store and changes no file and
+/// nothing the workspace stands on; `origin/<ref>` names the tip it fetched, for log, show, diff
+/// and status, until a sync or a push sees a newer one.
+#[test]
+fn git_fetch_names_the_refs_tip_without_touching_the_files() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-git-fetch");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/git-fetch-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf 'a\nb\n' > list && echo x > x
+      git add -A && git commit -q -m seed && cd ..
+      {nv} git clone -q src ann && {nv} remote ann {url} main && (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf 'a\\nb\\nann\\n' > list && $NV git commit -q -am 'Ann lists' && $NV git push -q");
+  // Before any fetch, `origin/main` is the ref as the workspace last saw it.
+  assert_eq!(run("ann", "$NV git log -1 --format=%s origin/main").1, "Ann lists\n");
+  assert_eq!(run("bob", "$NV git log --format=%s origin/main").1, "seed\n");
+  let (code, said) = run("bob", "$NV git fetch");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("main") && said.contains("origin/main"), "{said}");
+  // Nothing on disk, and nothing the workspace stands on, moved.
+  assert_eq!(std::fs::read_to_string(root.join("bob/list")).unwrap(), "a\nb\n");
+  assert_eq!(run("bob", "$NV git log --format=%s").1, "seed\n");
+  assert_eq!(run("bob", "$NV git status --porcelain").1, "");
+  // What it fetched is there to look at.
+  assert_eq!(run("bob", "$NV git log --format=%s origin/main").1, "Ann lists\nseed\n");
+  assert_eq!(run("bob", "$NV git show origin/main:list").1, "a\nb\nann\n");
+  assert_eq!(run("bob", "$NV git diff --name-only HEAD origin/main").1, "list\n");
+  let (_, said) = run("bob", "$NV git status");
+  assert!(said.contains("behind") && said.contains("by 1 commit"), "{said}");
+  run("bob", "printf 'A\\nb\\n' > list && $NV git commit -q -am 'Bob capitalises a'");
+  assert_eq!(run("bob", "$NV git status -sb").1, "## main...origin/main [ahead 1, behind 1]\n");
+  // A second fetch with nothing new says nothing and changes nothing.
+  let (code, said) = run("bob", "$NV git fetch -q origin");
+  assert_eq!((code, said.as_str()), (0, ""));
+  // Options it does not speak, and a ref it does not push to, are refused.
+  for line in ["$NV git fetch --all", "$NV git fetch origin other"] {
+    let (code, said) = run("bob", line);
+    assert_eq!(code, 125, "{line}: {said}");
+  }
+  // A sync takes the newer tip, and a push names it too.
+  let (code, said) = run("bob", "$NV git pull --rebase");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("bob", "$NV git status -sb").1, "## main...origin/main [ahead 1]\n");
+  run("bob", "$NV git push -q");
+  assert_eq!(run("bob", "$NV git log --format=%s origin/main").1, "Bob capitalises a\nAnn lists\nseed\n");
+  assert_eq!(run("bob", "$NV git status -sb").1, "## main...origin/main\n");
+}
+
+/// A `git pull --rebase` that stopped speaks Git's verbs for what comes next, and `git commit -m`
+/// there gives the commit the settling completes a message of its own, as at a rebase stopped at
+/// that commit, though commits of this workspace's came after it.
+#[test]
+fn git_commit_at_a_stopped_pull_gives_the_commit_it_completes_a_message() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-git-commit-stopped");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/git-commit-stopped-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf 'a\nb\n' > list && echo x > x
+      git add -A && git commit -q -m seed && cd ..
+      {nv} git clone -q src ann && {nv} remote ann {url} main && (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf 'ANN\\nb\\n' > list && $NV git commit -q -am 'Ann shouts' && $NV git push -q");
+  run("bob", "printf 'BOB\\nb\\n' > list && echo y > y && $NV git add -A && $NV git commit -q -m 'Bob shouts and adds y'");
+  run("bob", "echo z > z && $NV git add z && $NV git commit -q -m 'Bob adds z'");
+  let (code, said) = run("bob", "$NV git pull --rebase");
+  assert_eq!(code, 1, "{said}");
+  // Told in the verbs it was asked in.
+  assert!(said.contains("git add") && said.contains("git rebase --continue") && said.contains("git commit -m"), "{said}");
+  let (code, said) =
+    run("bob", "printf 'ANN BOB\\nb\\n' > list && $NV git add list && $NV git commit -q -m 'Bob shouts with Ann and adds y'");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("bob", "$NV git log --format=%s").1, "Bob adds z\nBob shouts with Ann and adds y\nAnn shouts\nseed\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1, "list\ny\n");
+  assert_eq!(run("bob", "$NV git log -1 --format=%an HEAD~1").1, "bob\n");
+  assert_eq!(run("bob", "$NV git status --porcelain").1, "");
+  let (code, said) = run("bob", "$NV git push");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Where a sync made the commits one, it says so, and not that each will get its version of the
+/// files it left with both versions.
+#[test]
+fn a_sync_that_folds_says_what_the_settling_completes() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-fold-and-clash");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/fold-and-clash-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf '1\n2\n3\n' > f && printf 'one\n' > g
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run("ann", "printf '1\\n2\\nann\\n' > f && echo 'one by ann' > g && $NV commit . 'Ann' >/dev/null && $NV push . >/dev/null");
+  run(
+    "bob",
+    "printf '1\\n2\\nbob\\n' > f && $NV commit . 'Bob tries' >/dev/null && printf '1\\n2\\n3\\n' > f && echo 'one by bob' > g && echo h > h && $NV commit . 'Bob instead' >/dev/null",
+  );
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("now one commit") && said.contains("both sides changed the same lines of: g"), "{said}");
+  assert!(!said.contains("each commit of yours"), "{said}");
+  assert!(said.contains("they complete the commit of yours"), "{said}");
+}
+
+#[test]
+fn a_settling_goes_into_the_last_commit_that_changed_the_file() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-settle-in-last");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/settle-in-last-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf '# list\n- (none yet)\n' > README.md
+      printf '[checks.unit]\nrun = "! grep -q none README.md && ! grep -q markers README.md"\n\n[commit]\neach = true\n' > nv.toml
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  run(
+    "ann",
+    "printf '# list\\n- ann\\n' > README.md && echo a > a.py && $NV checkpoint . >/dev/null && $NV rebuild . 1 'Add a' >/dev/null && $NV push . >/dev/null",
+  );
+  run(
+    "bob",
+    "printf '# list\\n- x\\n' > README.md && echo x > x.py && $NV checkpoint . >/dev/null \
+     && printf '# list\\n- x\\n- y\\n' > README.md && echo y > y.py && $NV checkpoint . >/dev/null \
+     && $NV rebuild . 1 'Add x' 2 'Add y' >/dev/null",
+  );
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(!said.contains("now one commit"), "{said}");
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("  git ").count(), 2, "still two commits: {said}");
+  // Both are held out of README.md until it is settled; the later is the one completed.
+  assert_eq!(said.matches("README.md (held out until it is settled)").count(), 2, "{said}");
+  assert!(said.contains("and Add y the settled one"), "{said}");
+  run("bob", "printf '# list\\n- ann\\n- x\\n- y\\n' > README.md && $NV checkpoint . >/dev/null");
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("  git ").count(), 2, "{said}");
+  assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Add y\nAdd x\nAdd a\n", "{said}");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1, "README.md\nx.py\n", "{said}");
+  assert_eq!(run("bob", "$NV git show HEAD~1:README.md").1, "# list\n- ann\n- x\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "README.md\ny.py\n");
+  assert!(run("bob", "$NV git log -1 --format=%B HEAD").1.contains("Settled: README.md with"), "the trailer is on the commit it settled");
+  assert!(run("bob", "$NV git log -1 --format=%B HEAD~1").1.contains("Settled: README.md with"));
+  let (code, said) = run("bob", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  // A commit that changed nothing but such a file is not folded into the others either: it is
+  // on the tip with nothing in it until the settling, which gives it its version, as a rebase
+  // stopped at it would have it settled (`eval/agent-bench`, `bst-cst`: a writer's commit of a
+  // shared lemma alone folded all its commits, in every round).
+  run(
+    "ann",
+    "$NV sync . >/dev/null; printf '# list\\n- ann2\\n' > README.md && $NV checkpoint . >/dev/null && $NV rebuild . 1 'Ann again' >/dev/null && $NV push . >/dev/null",
+  );
+  run(
+    "bob",
+    "printf '# list\\n- z\\n' > README.md && $NV checkpoint . >/dev/null && printf '# list\\n- z\\n- w\\n' > README.md && echo w > w.py && $NV checkpoint . >/dev/null \
+     && $NV rebuild . 1 'Note z' 2 'Add w' >/dev/null",
+  );
+  let (code, said) = run("bob", "$NV push . ; $NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(!said.contains("now one commit"), "{said}");
+  let (_, said) = run("bob", "$NV pending .");
+  assert_eq!(said.matches("  git ").count(), 2, "{said}");
+  assert_eq!(said.matches("README.md (held out until it is settled)").count(), 2, "{said}");
+  // Settled as a commit of its own, the first would be pushed with nothing in it: refused.
+  let (code, said) = run("bob", "printf '# list\\n- ann2\\n- z\\n- w\\n' > README.md && $NV commit . 'Settle the list'");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("Note z") && said.contains("with no message"), "{said}");
+  let (code, said) = run("bob", "$NV commit .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Add w\nNote z\nAnn again\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1, "README.md\n");
+  assert_eq!(run("bob", "$NV git show HEAD~1:README.md").1, "# list\n- ann2\n- z\n");
+  assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "README.md\nw.py\n");
+  let (code, said) = run("bob", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Two writers on a fresh ref, both made from one Git repository of a six-line `a.txt` and a
+/// `b.txt`, and a way to run a script in either, with what it printed, stderr and all.
+fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + use<>) {
+  let server = std::env::var("NV_SERVER").expect("NV_SERVER");
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("remote-{name}"));
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/{name}-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main seed && cd seed && printf '1\n2\n3\n4\n5\n6\n' > a.txt && echo x > b.txt
+      git add -A && git commit -q -m init && cd ..
+      {nv} git clone -q seed w1 && {nv} remote w1 {url} main && (cd w1 && {nv} push . >/dev/null)
+      {nv} git clone -q seed w2 && {nv} remote w2 {url} main && (cd w2 && {nv} sync . >/dev/null)
+      "##
+    ),
+  );
+  let at = root.clone();
+  let run = move |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(at.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  (root, run)
+}
+
+/// What a thirteenth reviewer found with several writers on one ref, through Git's verbs: what
+/// `git add` staged is not carried across a pull to be committed over what the pull brought; a
+/// pull that stopped is finished or undone before anything moves; undoing it undoes its staging;
+/// and finishing it commits what was staged, whatever else is in the directory.
+#[test]
+fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  // Staged, then pulled: Git refuses the pull, and so does nv, where the ref changed the file.
+  let (_, run) = two_writers("thirteenth-staged");
+  assert_eq!(run("w1", "sed -i 's/^1$/1 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^6$/6 by w2/' a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot pull with rebase: Your index contains uncommitted changes."), "{said}");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("staged") && said.contains("a.txt"), "{said}");
+  assert_eq!(run("w2", "cat a.txt").1, "1\n2\n3\n4\n5\n6 by w2\n");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "M  a.txt\n");
+  let (code, said) = run("w2", "$NV git commit -qm w2 && $NV git pull --rebase -q && $NV git push -q");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV git pull --rebase -q && cat a.txt").1, "1 by w1\n2\n3\n4\n5\n6 by w2\n");
+  // A file staged that the ref did not change is no reason to refuse nv's own sync: it stays staged.
+  assert_eq!(run("w2", "echo y > b.txt && $NV git add b.txt").0, 0);
+  assert_eq!(run("w1", "echo 7 >> a.txt && $NV git commit -qam seven && $NV git push -q").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "M  b.txt\n");
+
+  // A pull that stopped, settled and added: nothing moves until it is finished, and finishing it
+  // commits what was added, untracked files or not.
+  let (_, run) = two_writers("thirteenth-stopped");
+  assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
+  assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
+  assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt").0, 0);
+  assert_eq!(run("w1", "echo W1b >> b.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
+  // Settled on disk and not added: as unfinished as added and not committed.
+  for (what, step) in [("settled", ":"), ("added", "$NV git add a.txt")] {
+    assert_eq!(run("w2", step).0, 0);
+    for verb in ["$NV git pull --rebase", "$NV git push", "$NV push .", "$NV sync ."] {
+      let (code, said) = run("w2", verb);
+      assert_ne!(code, 0, "{what}: {verb}\n{said}");
+      assert!(said.contains("a.txt"), "{what}: {verb}\n{said}");
+    }
+  }
+  assert_eq!(run("w2", "$NV git log --format=%s").1, "w2a\nw1a\ninit\n");
+  assert_eq!(run("w2", "echo notes > u.txt && $NV git rebase --continue").0, 0);
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "?? u.txt\n");
+  assert_eq!(run("w2", "$NV git log --format=%s").1, "w2a\nw1a\ninit\n");
+  let (code, said) = run("w2", "$NV git pull --rebase -q && $NV git push -q");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV git pull --rebase -q && cat a.txt b.txt").1, "1\n2\n3\n4\n5\n6\nW2a\nW1a\nx\nW1b\n");
+
+  // And given a message there: that message, with only what was added.
+  let (_, run) = two_writers("thirteenth-reworded");
+  assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
+  assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
+  let (code, said) =
+    run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo notes > u.txt && $NV git commit -q -m 'w2a, settled'");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "?? u.txt\n");
+  assert_eq!(run("w2", "$NV git log --format=%s").1, "w2a, settled\nw1a\ninit\n");
+
+  // Undone instead: the files, HEAD and the index as they were before the pull.
+  for undo in ["$NV git rebase --abort", "$NV restore . before-sync"] {
+    let (_, run) = two_writers("thirteenth-undone");
+    assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
+    assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo n > n.txt && $NV git add n.txt").0, 0);
+    let (code, said) = run("w2", undo);
+    assert_eq!(code, 0, "{undo}: {said}");
+    let (_, status) = run("w2", "$NV git status --porcelain");
+    assert!(status.lines().all(|l| l.starts_with("??")), "{undo}: {status}");
+    assert_eq!(run("w2", "cat a.txt").1, "1\n2\n3\n4\n5\n6\nW2a\n", "{undo}");
+    assert_eq!(run("w2", "$NV git commit -qm next").0, 1, "{undo}");
+  }
+}
+
+/// A name with a newline in it is a name like any other to what a sync notes of the files it left
+/// with both versions: a push is refused while it holds them.
+#[test]
+fn a_file_left_unsettled_under_a_name_with_a_newline_is_still_unsettled() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("thirteenth-newline");
+  assert_eq!(run("w1", "printf 'a\\n' > 'new\nline.txt' && $NV commit . 'adds it' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "printf 'w1\\n' > 'new\nline.txt' && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "printf 'w2\\n' > 'new\nline.txt' && $NV commit . w2 >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV push .");
+  assert_ne!(code, 0, "{said}");
+  // Settled, it completes the commit the sync held it out of.
+  let (code, said) = run("w2", "printf 'w1 w2\\n' > 'new\nline.txt' && $NV commit .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "$NV sync . >/dev/null && cat 'new\nline.txt'").1, "w1 w2\n");
+}
+
+/// `git fetch` brings what `log origin/<ref>` needs to name each commit that came, and names the
+/// ref's tip even where the workspace learnt only then where it stands on it.
+#[test]
+fn git_fetch_gives_origin_every_commit_and_the_tip() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("thirteenth-fetch");
+  assert_eq!(
+    run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && echo W1b >> a.txt && $NV git commit -qam w1b && $NV git push -q").0,
+    0
+  );
+  let (code, said) = run("w2", "$NV git fetch -q && $NV git log --format=%s origin/main");
+  assert_eq!((code, said.as_str()), (0, "w1b\nw1a\ninit\n"));
+  assert_eq!(run("w2", "$NV git status -sb").1.lines().next().unwrap(), "## main...origin/main [behind 2]");
+  // A ref this workspace's own push started, whose answer it never heard: it does not yet know
+  // it stands on the ref, and the fetch is where it learns that.
+  let (_, run) = two_writers("thirteenth-fetch-unheard");
+  assert_eq!(run("w2", "echo W2 >> b.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i '/^pushed /d; s/^seq .*/seq 0/' .nv/workspace").0, 0);
+  let (code, said) = run("w2", "$NV git fetch -q && $NV git rev-parse origin/main && $NV git rev-parse HEAD");
+  assert_eq!(code, 0, "{said}");
+  let ids: Vec<&str> = said.lines().collect();
+  assert_eq!(ids[0], ids[1], "{said}");
+}
+
+/// `restore` names the state that keeps what it wrote over, whether that state was recorded by
+/// the restore or before it, by a push.
+#[test]
+fn restore_after_a_push_names_where_the_edit_is_kept() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("thirteenth-restore");
+  assert_eq!(
+    run("w2", "echo c >> a.txt && $NV git commit -qam c1 && $NV mark . m1 >/dev/null && echo EDIT >> b.txt && $NV git push -q").0,
+    0
+  );
+  let (code, said) = run("w2", "$NV restore . m1");
+  assert_eq!(code, 0, "{said}");
+  let id = said.split("kept as ").nth(1).map(str::trim).unwrap_or_else(|| panic!("{said}")).to_string();
+  assert_eq!(run("w2", &format!("$NV restore . {id} >/dev/null && cat b.txt")).1, "x\nEDIT\n");
+}
+
+/// What a thirteenth reviewer found of merge drivers under a sync: one that never returns is
+/// stopped with the command and writes nothing after it; one killed by a signal is no result; and
+/// markers a driver leaves are a file to settle, whatever it says.
+#[test]
+fn what_a_thirteenth_reviewer_found_in_drivers_stays_fixed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let clash = |name: &str, driver: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+      0
+    );
+    (root, run)
+  };
+  // Never returns, then writes: stopped with the sync, and with it, its writing.
+  let (root, run) = clash("thirteenth-driver-hangs", "sleep 3; echo LATE > b.txt; cat %B > %A");
+  let (code, said) = run("w2", "NV_TIMEOUT=1 $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(4));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+  // What it left of its own goes when a driver next runs.
+  assert_eq!(run("w2", "$NV git config merge.x.driver 'cat %B > %A' && $NV sync . >/dev/null && ls .nv | grep -c merge-").1, "0\n");
+
+  // Killed by a signal half way: the sync merges as text.
+  let (root, run) = clash("thirteenth-driver-killed", "echo half > %A; kill -9 $$");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+  assert!(text.contains("<<<<<<< yours") && text.contains("w1") && !text.contains("half"), "{text}");
+
+  // Out of its process group in a session of its own, and still stopped with it (second pass).
+  let (root, run) = clash("thirteenth-driver-setsid", "setsid sh -c 'sleep 2; echo LATE > b.txt' & sleep 100");
+  let (code, said) = run("w2", "NV_MERGE_DRIVER_TIMEOUT=1 $NV sync .");
+  assert_eq!(code, 2, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(3));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+
+  // Killed inside a shell, which says so by an exit above 128: no result, as Git has it.
+  let (root, run) = clash("thirteenth-driver-wrapped", "echo half > %A; exit 137");
+  let (code, said) = run(
+    "w2",
+    "$NV git checkout -q -b other HEAD~1 && sed -i 's/^1$/other/' a.txt && $NV git commit -qam other && $NV git checkout -q main && $NV git merge -q other",
+  );
+  assert_ne!(code, 0, "{said}");
+  let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+  assert!(!text.contains("half") && text.starts_with("w2\n"), "{text}");
+
+  // Exit 0 with markers: a file to settle, and no push until it is.
+  let (_, run) = clash("thirteenth-driver-marks", "printf '<<<<<<< yours\\nA\\n=======\\nB\\n>>>>>>> theirs\\n' > %A");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert_ne!(run("w2", "$NV push .").0, 0);
+}
+
+/// What the thirteenth round's second pass found with several writers: what was added at a pull
+/// that stopped stays committed whatever commit comes after; a completion by `nv commit` spends
+/// the staging; and what a push's catching-up unstages is kept.
+#[test]
+fn what_a_second_pass_found_with_many_writers_stays_fixed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stopped = |name: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a && echo W2b >> b.txt && $NV git commit -qam w2b").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
+    assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt").0, 0);
+    (root, run)
+  };
+  // Added to a file a later commit changed: committed, not taken back out by that commit.
+  for finish in ["$NV git rebase --continue", "$NV git commit -qm 'w2a again'"] {
+    let (_, run) = stopped("second-pass-added");
+    let (code, said) = run("w2", &format!("echo ADDED >> b.txt && $NV git add a.txt b.txt && {finish}"));
+    assert_eq!(code, 0, "{finish}: {said}");
+    assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "x\nW2b\nADDED\n", "{finish}");
+    assert_eq!(run("w2", "$NV git status --porcelain").1, "", "{finish}");
+  }
+  // Completed by `nv commit`, with files added on the way: nothing is left staged.
+  let (_, run) = stopped("second-pass-nv-commit");
+  assert_eq!(run("w2", "$NV git add a.txt && $NV commit . >/dev/null").0, 0);
+  assert_eq!(run("w1", "echo c > c.txt && $NV git add c.txt && $NV git commit -qm w1c && $NV git push -q").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase -q");
+  assert_eq!(code, 0, "{said}");
+
+  // Staged, then taken off disk, then a push that catches up on that file: the staged copy is kept.
+  let (_, run) = two_writers("second-pass-unstaged");
+  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(
+    run("w2", "echo y > b.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt && sed -i '/STAGED/d' a.txt").0,
+    0
+  );
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  let kept = said.split("is kept as ").nth(1).map(|t| t.split_whitespace().next().unwrap().to_string()).unwrap_or_else(|| panic!("{said}"));
+  assert!(!said.contains("before-sync"), "{said}");
+  let (_, shown) = run("w2", &format!("$NV since . {kept}"));
+  assert!(shown.contains("a.txt"), "{shown}");
+}
+
+#[test]
+fn what_a_third_pass_found_with_many_writers_stays_fixed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let killed = |undo: &str, pause: u32| {
+    format!(
+      "$NV {undo} >/dev/null 2>&1 & p=$!; perl -e 'select(undef,undef,undef,{pause}/1000)'; kill -9 $p 2>/dev/null; wait $p 2>/dev/null; true"
+    )
+  };
+  let undos = ["git rebase --abort", "restore . before-sync"];
+  // An undo at a stopped pull, killed while it writes files, then gone on from with Git's verbs:
+  // the other writer's committed lines stay on the ref, and the undo run again finishes it.
+  let files = "a.txt b.txt c.txt d.txt e.txt g.txt";
+  for round in 0..12u32 {
+    let undo = undos[round as usize % 2];
+    let (_, run) = two_writers(&format!("third-pass-killed-undo-{round}"));
+    assert_eq!(
+      run(
+        "w1",
+        &format!("for f in c d e g; do echo base > $f.txt; done && $NV git add {files} && $NV git commit -qm files && $NV git push -q")
+      )
+      .0,
+      0
+    );
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", &format!("for f in {files}; do echo W1-$f >> $f; done && $NV git commit -qam w1 && $NV git push -q")).0, 0);
+    assert_eq!(run("w2", &format!("for f in {files}; do echo W2-$f >> $f; done && $NV git commit -qam w2")).0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null").0, 1);
+    assert_eq!(run("w2", &format!("sed -i '/^[<=>]\\{{7\\}}/d' {files} && $NV git add {files}")).0, 0);
+    run("w2", &killed(undo, 1 + round % 9));
+    // Going on as the refusals say, settling and committing whatever is left, and pushing.
+    run(
+      "w2",
+      &format!(
+        "sed -i '/^[<=>]\\{{7\\}}/d' {files}; $NV git add {files}; $NV git commit -qm again || $NV git rebase --continue; $NV git push -q"
+      ),
+    );
+    assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+    let (_, missing) = run("w1", &format!("for f in {files}; do grep -qx W1-$f $f || echo W1-$f; done"));
+    assert_eq!(missing, "", "{undo} killed at {} ms: w1's committed lines gone from the ref", 1 + round % 9);
+    // Run again, the undo finishes: the files, HEAD and the index are as before the pull.
+    let (code, said) = run("w2", &format!("$NV {undo}"));
+    let (_, status) = run("w2", "$NV git status --porcelain");
+    let (_, head) = run("w2", "$NV git show HEAD:a.txt");
+    if code == 0 {
+      assert_eq!(status, "", "{undo} killed at {} ms, then run again: {said}", 1 + round % 9);
+      assert!(head.contains("W2-a.txt") && !head.contains("W1-a.txt"), "{head}");
+    } else {
+      // Or the kill came before it began, or after it was done, and what followed went on from there.
+      assert!(
+        said.contains("no catching-up to undo")
+          || said.contains("`git rebase` is not supported")
+          || said.contains("since it last caught up"),
+        "{said}"
+      );
+    }
+  }
+  // A staged path the ref did not touch, and more staged at the stop: the undo, killed and run
+  // again, gives back the index of before the pull.
+  for round in 0..12u32 {
+    let undo = undos[round as usize % 2];
+    let (_, run) = two_writers(&format!("third-pass-killed-undo-index-{round}"));
+    assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+    assert_eq!(
+      run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a && echo STAGED >> b.txt && $NV git add b.txt && echo UNSTAGED >> b.txt").0,
+      0
+    );
+    let before = run("w2", "$NV git status --porcelain && $NV git diff --cached").1;
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 1);
+    assert_eq!(
+      run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo MORE >> b.txt && $NV git add b.txt && echo n > n.txt && $NV git add n.txt").0,
+      0
+    );
+    run("w2", &killed(undo, 1 + round % 9));
+    let (code, said) = run("w2", &format!("$NV {undo}"));
+    let after = run("w2", "$NV git status --porcelain && $NV git diff --cached").1;
+    // Refused only as an undo already done is refused (a second one would go back past it).
+    assert!(
+      code == 0
+        || said.contains("no catching-up to undo")
+        || said.contains("`git rebase` is not supported")
+        || said.contains("since it last caught up"),
+      "{undo} killed at {} ms, run again: {said}",
+      1 + round % 9
+    );
+    assert_eq!(after, before, "{undo} killed at {} ms, run again: {said}", 1 + round % 9);
+  }
+}
+
+/// What the thirteenth round's third pass found of drivers: one is stopped with nv, however nv is
+/// stopped.
+#[test]
+fn a_driver_is_stopped_when_nv_is() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for signal in ["TERM", "INT", "HUP"] {
+    let (root, run) = two_writers(&format!("third-pass-driver-{signal}"));
+    assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run(
+        "w2",
+        "sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
+      )
+      .0,
+      0
+    );
+    let (code, said) = run("w2", &format!("timeout -s {signal} 1 $NV sync ."));
+    assert_ne!(code, 0, "{said}");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n", "stopped by SIG{signal}");
+  }
+  // A Ctrl-C goes to nv's process group, and not to the driver's: the driver is stopped all the same.
+  let (root, run) = two_writers("third-pass-driver-ctrl-c");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(
+    run(
+      "w2",
+      "sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
+    )
+    .0,
+    0
+  );
+  run("w2", "setsid sh -c 'echo $$ > ../pg; exec $NV sync . >/dev/null 2>&1' & sleep 1; kill -INT -$(cat ../pg); true");
+  std::thread::sleep(std::time::Duration::from_secs(3));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n", "Ctrl-C");
+}
+
+/// What the thirteenth round's fourth pass found with several writers: an edit made between a
+/// killed undo and the undo run again is kept, and the state named as kept has it.
+#[test]
+fn what_a_fourth_pass_found_with_many_writers_stays_fixed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let files = "a.txt b.txt c.txt d.txt e.txt g.txt";
+  let mut noted = 0;
+  for round in 0..24u32 {
+    let (root, run) = two_writers(&format!("fourth-pass-edit-after-kill-{round}"));
+    assert_eq!(
+      run(
+        "w1",
+        &format!("for f in c d e g; do echo base > $f.txt; done && $NV git add {files} && $NV git commit -qm files && $NV git push -q")
+      )
+      .0,
+      0
+    );
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", &format!("for f in {files}; do echo W1-$f >> $f; done && $NV git commit -qam w1 && $NV git push -q")).0, 0);
+    assert_eq!(run("w2", &format!("for f in {files}; do echo W2-$f >> $f; done && $NV git commit -qam w2")).0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null").0, 1);
+    assert_eq!(run("w2", &format!("sed -i '/^[<=>]\\{{7\\}}/d' {files} && $NV git add {files}")).0, 0);
+    let pause = 2 + round % 7;
+    run(
+      "w2",
+      &format!(
+        "$NV git rebase --abort >/dev/null 2>&1 & p=$!; perl -e 'select(undef,undef,undef,{pause}/1000)'; kill -9 $p 2>/dev/null; wait $p 2>/dev/null; true"
+      ),
+    );
+    if !root.join("w2/.nv/undoing").exists() {
+      continue;
+    }
+    noted += 1;
+    run("w2", "echo EDITED-AFTER-THE-KILL >> a.txt");
+    let (code, said) = run("w2", "$NV git rebase --abort");
+    assert_eq!(code, 0, "{said}");
+    let kept = said.split("kept as ").nth(1).map(|t| t.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap().to_string());
+    let kept = kept.unwrap_or_else(|| panic!("an edit written over, and nothing named as kept: {said}"));
+    let (code, out) = run("w2", &format!("$NV checkout .nv/store {kept} ../kept >/dev/null && cat ../kept/a.txt"));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("EDITED-AFTER-THE-KILL"), "the state named as kept lacks the edit: {out}");
+  }
+  eprintln!("{noted} of 24 kills left an undo cut short");
+}
+
+/// Found by the oracle of `formal/stop` (an arrival killed after its note, at `NV_DIE_AT`): a
+/// workspace that had never learnt where it stands on the ref, killed after noting an arrival, lost
+/// its own commit when the arrival was finished from the note: it was taken for the common point.
+#[test]
+fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for finish in ["$NV git pull --rebase", "$NV sync .", "$NV push ."] {
+    let (root, run) = two_writers_fresh(&format!("arrival-noted-{}", finish.len()));
+    assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+    assert!(root.join("w2/.nv/arriving").exists(), "the kill came after the note");
+    let (code, said) = run("w2", finish);
+    assert_eq!(code, 0, "{finish}: {said}");
+    let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+    assert!(text.contains("W1") && text.contains("W2"), "{finish}: the workspace's own commit was lost: {text}");
+    let (_, head) = run("w2", "$NV git show HEAD:a.txt");
+    assert!(head.contains("W2"), "{finish}: {head}");
+  }
+}
+
+/// Two writers on a fresh ref, the second never having synced or pushed: it has not learnt where
+/// it stands on the ref yet.
+fn two_writers_fresh(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + use<>) {
+  let server = std::env::var("NV_SERVER").expect("NV_SERVER");
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("remote-{name}"));
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/{name}-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main seed && cd seed && printf '1\n2\n3\n4\n5\n6\n' > a.txt && echo x > b.txt
+      git add -A && git commit -q -m init && cd ..
+      {nv} git clone -q seed w1 && {nv} remote w1 {url} main && (cd w1 && {nv} push . >/dev/null)
+      {nv} git clone -q seed w2 && {nv} remote w2 {url} main
+      "##
+    ),
+  );
+  let at = root.clone();
+  let run = move |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(at.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  (root, run)
+}
+
+/// Found by the oracle of `formal/stop`: with an arrival cut short (killed after it saved where the
+/// workspace stands, its note left), `git add` staged a file the arrival was still to write.
+#[test]
+fn nothing_is_staged_while_an_arrival_is_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("arrival-cut-short-add");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "NV_DIE_AT=arrive-head $NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/arriving").exists(), "the kill came before the note was removed");
+  let before = run("w2", "$NV git diff --cached").1;
+  let (code, said) = run("w2", "$NV git add a.txt");
+  assert_eq!(code, 128, "{said}");
+  assert_eq!(run("w2", "$NV git diff --cached").1, before);
+  let (code, said) = run("w2", "$NV git pull --rebase");
+  assert!(code == 0 || code == 1, "{said}");
+  assert!(!root.join("w2/.nv/arriving").exists());
+}
+
+/// Found by the oracle of `formal/stop`: a sync that merged an edit not committed with the ref's
+/// change to the same line left both versions in the file, and `git commit -a` published them.
+/// `nv commit` refuses there; so does `nv git commit`, with or without `-a`, staging nothing.
+#[test]
+fn a_commit_of_a_file_holding_both_versions_is_refused() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("commit-both-versions");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(run("w2", "cat a.txt").1.contains("<<<<<<< yours"), "the sync left both versions");
+  let head = run("w2", "$NV git rev-parse HEAD").1;
+  let staged = run("w2", "$NV git diff --cached").1;
+  for command in ["$NV git commit -qam both", "$NV git add a.txt && $NV git commit -qm both"] {
+    let (code, said) = run("w2", command);
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("both versions"), "{command}: {said}");
+    assert_eq!(run("w2", "$NV git rev-parse HEAD").1, head, "{command}");
+    run("w2", "$NV git reset -q a.txt");
+    assert_eq!(run("w2", "$NV git diff --cached").1, staged, "{command}");
+  }
+  // Settled, it is committed.
+  assert_eq!(run("w2", "printf 'W1W2\\n2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git commit -qam settled").0, 0);
+}
+
+/// Found by the oracle of `formal/stop`: an arrival killed after its note, the file edited, the
+/// arrival finished and killed again once it had merged the edit with what arrived, and then
+/// finished once more. The second took the first's merge for the writer's edit and merged it
+/// again: both versions within both versions.
+#[test]
+fn an_arrival_finished_twice_merges_an_edit_once() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("arrival-finished-twice");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase");
+  assert!(code == 0 || code == 1, "{said}");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("<<<<<<<")).count(), 1, "{text}");
+  assert_eq!(text.lines().filter(|l| l.starts_with(">>>>>>>")).count(), 1, "{text}");
+  assert!(text.contains("W1") && text.contains("W2"), "{text}");
+  assert!(run("w2", "$NV git status --short").1.contains("a.txt"));
+}
+
+/// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then
+/// another writer's push, then a push again. A workspace that had never synced asked where it
+/// stood, found its push on the ref and caught up; one that had synced sent the push again and
+/// could be left not knowing once more. A push after one not heard back from finds out first.
+#[test]
+fn a_push_after_one_not_heard_back_from_finds_out_first() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("push-after-unheard");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  run("w1", "NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(!root.join("w1/.nv/pushing").exists(), "it found out where it stands");
+  let text = run("w1", "cat a.txt").1;
+  assert!(text.contains("W1") && text.contains("W2"), "{text}");
+  assert!(!run("w1", "$NV git status -sb").1.contains("ahead"));
+}
+
+/// Found by the oracle of `formal/stop`: an undo of a sync killed once it had written the files
+/// back, and then a sync. The sync went ahead, found nothing new on the ref, and on the way forgot
+/// that the file the undo had not finished with was still to be settled. A sync and a push refuse
+/// while an undo is cut short, and change nothing; the undo, run again, finishes.
+#[test]
+fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("sync-while-undoing");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git pull --rebase >/dev/null 2>&1; true");
+  let conflicts = std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap();
+  assert!(conflicts.contains("a.txt"));
+  run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  for command in ["$NV git pull --rebase", "$NV sync .", "$NV git push", "$NV push ."] {
+    let (code, said) = run("w2", &format!("{command} 2>&1"));
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("undo"), "{command}: {said}");
+    assert_eq!(std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap_or_default(), conflicts, "{command}");
+    assert!(root.join("w2/.nv/undoing").exists(), "{command}");
+  }
+  assert_eq!(run("w2", "$NV git rebase --abort").0, 0);
+  assert!(!root.join("w2/.nv/undoing").exists());
+  assert!(run("w2", "cat a.txt").1.contains("W2"));
+}
+
+/// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then a
+/// push again with nothing new on the ref. It found its push on the ref and forgot the note, but
+/// not where the workspace stood: `git status` went on saying the commit was not pushed.
+#[test]
+fn a_push_that_finds_its_landing_keeps_where_it_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("push-finds-landing");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  let (code, said) = run("w1", "$NV git push 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("w1/.nv/pushing").exists());
+  let status = run("w1", "$NV git status -sb").1;
+  assert!(!status.contains("ahead"), "{status}");
+  let (code, said) = run("w1", "$NV git push 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("Everything up-to-date"), "{said}");
+}
+
+/// Found by the oracle of `formal/stop`: a commit that merges with the ref, and an edit not
+/// committed that does not. The sync stopped as if the commit's own change met the ref's, and its
+/// settling would have gone into the commit: an edit nobody committed, merged into a commit. It is
+/// a file with both versions over an edit not committed, as without the commit, and the commit
+/// stays what it was.
+#[test]
+fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("conflict-not-committed");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^6$/W2-committed/' a.txt && $NV git commit -qam w2 && sed -i 's/^1$/W2/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert!(text.contains("<<<<<<<") && text.contains("W2-committed"), "{text}");
+  let incomplete = std::fs::read_to_string(root.join("w2/.nv/incomplete")).unwrap_or_default();
+  assert!(incomplete.trim().is_empty(), "the sync stopped at the commit: {incomplete}");
+  // Settled and committed: a commit of its own, on top of the one that was there.
+  assert_eq!(run("w2", "printf 'W2\\n2\\n3\\n4\\n5\\nW2-committed\\n' > a.txt && $NV git commit -qam settled").0, 0);
+  let below = run("w2", "$NV git show HEAD~1 -- a.txt").1;
+  assert!(below.contains("+W2-committed") && !below.contains("+W2\n"), "{below}");
+}
+
+/// Found by the oracle of `formal/stop`: an edit not committed that meets the ref's change, a
+/// sync killed after its note (before it wrote a file), and another line edited by hand. The sync
+/// finished from its note took the file for one it had left with both versions and the writer
+/// had settled since: no markers were ever written, the ref's change was not in it, nothing said
+/// it was still to be settled, and `git commit -a` would have taken the ref's change back. The
+/// file is recorded as the writer's first and the arrival worked out again: both versions.
+#[test]
+fn an_arrival_finished_after_an_edit_shows_what_meets_the_refs_change() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("finished-after-an-edit");
+  assert_eq!(run("w1", "sed -i 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "sed -i 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i 's/^1$/W2-after/' a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert!(text.contains("<<<<<<<") && text.contains("W1") && text.contains("W2\n") && text.contains("W2-after"), "{text}");
+  let (code, said) = run("w2", "$NV git commit -qam taken-back 2>&1");
+  assert_ne!(code, 0, "{said}");
+}
+
+/// What `what_a_thirteenth_reviewer_found_in_drivers_stays_fixed` met under load: the command's
+/// time ran out between a merge driver being started and nv knowing it had to stop it with the
+/// command. Nothing was stopped, and the driver went on and wrote into the workspace after the
+/// sync had ended. Held there by `NV_PAUSE_AT`, the driver is stopped with the rest.
+#[test]
+fn a_driver_started_as_the_time_runs_out_is_stopped_with_the_command() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("driver-as-time-runs-out");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "sleep 3; echo LATE > b.txt; cat %B > %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=child-started $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(4));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+  // A driver that would end within the test's hold of two seconds is stopped all the same
+  // (mizchi/newvcs#8: the hold kept the stop from it, and it ran to its end).
+  let driver = "sleep 1.5; echo LATE > b.txt; cat %B > %A";
+  assert_eq!(run("w2", &format!("$NV git config merge.x.driver {driver:?}")).0, 0);
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=child-started $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  std::thread::sleep(std::time::Duration::from_secs(3));
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "x\n");
+}
+
+/// The other half of the same race: the command's time ran out while a merge driver ran, the
+/// driver was stopped, and before the process had ended the sync took the stopped driver for no
+/// result, merged the file as text and wrote it. Once a stop is under way the command does nothing
+/// more; held between the two by `NV_PAUSE_AT`, the files are as they were, and the code is 124.
+#[test]
+fn nothing_is_written_once_the_time_has_run_out() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("nothing-after-time-runs-out");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^6$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "sleep 3; cat %B > %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  let before = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+  let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=stopping $NV sync .");
+  assert_eq!(code, 124, "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("w2/a.txt")).unwrap(), before);
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewers of drivers and of many
+/// writers): a sync killed once it had written its files (`arrive-written`) and finished by the
+/// next took what it had written itself for the writer's edit, and merged it again: a line added
+/// next to the ref's change became a conflict with nothing, an edit to a file left with both
+/// versions put markers within markers, and a driver whose output differs from run to run had
+/// its merge twice. What the sync wrote before the kill is noted as it is written; finished, a
+/// file as it wrote it is done, and one edited since is the writer's, on top of what arrived.
+#[test]
+fn a_sync_finished_after_a_kill_knows_what_it_wrote_itself() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  // Merged cleanly, then a line added at the top, next to the ref's change.
+  let (_root, run) = two_writers("finished-knows-clean");
+  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^5$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "sed -i '1i top' a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat a.txt").1, "top\n1\nW1\n3\n4\nW2\n6\n");
+  // Left with both versions, then a line added: still one pair of markers.
+  let (_root, run) = two_writers("finished-knows-markers");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  assert!(run("w2", "cat a.txt").1.contains("<<<<<<<"));
+  assert_eq!(run("w2", "echo added >> a.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("<<<<<<<")).count(), 1, "{text}");
+  assert_eq!(text.lines().filter(|l| *l == "W1").count(), 1, "{text}");
+  // A driver whose output differs from run to run: its merge once.
+  let (_root, run) = two_writers("finished-knows-driver");
+  assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let driver = "cat %B > %A && echo merged-$(date +%N) >> %A";
+  assert_eq!(
+    run("w2", &format!("sed -i 's/^1$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    0
+  );
+  run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert!(code == 0 || code == 1, "{said}");
+  let text = run("w2", "cat a.txt").1;
+  assert_eq!(text.lines().filter(|l| l.starts_with("merged-")).count(), 1, "{text}");
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of drivers): a sync killed
+/// after writing a driver's merge, finished with another driver, kept the file as written but
+/// merged the commit again with the new driver, so the commit and the file disagreed: markers on
+/// disk were no longer held as unsettled and the push sent a merge never on disk, or a clean
+/// merge on disk was said to hold both versions. What was written decides the commit.
+#[test]
+fn a_sync_finished_with_another_driver_commits_what_it_wrote() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let text = "git merge-file -L yours -L base -L theirs %A %O %B";
+  let resolve = "printf '1\\nBOTH\\n3\\n4\\n5\\n6\\n' > %A";
+  for (first, then) in [(text, resolve), (resolve, text)] {
+    let (_root, run) = two_writers(&format!("finished-other-driver-{}", first.len()));
+    assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", &format!("sed -i 's/^2$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {first:?}")).0,
+      0
+    );
+    run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
+    let written = run("w2", "cat a.txt").1;
+    assert_eq!(run("w2", &format!("$NV git config merge.x.driver {then:?}")).0, 0);
+    let (code, said) = run("w2", "$NV sync . 2>&1");
+    assert_eq!(run("w2", "cat a.txt").1, written, "{said}");
+    if written.contains("<<<<<<<") {
+      assert_eq!(code, 1, "{said}");
+      let (code, said) = run("w2", "$NV push . 2>&1");
+      assert_ne!(code, 0, "{said}");
+    } else {
+      assert_eq!(code, 0, "{said}");
+      assert_eq!(run("w2", "$NV git show HEAD:a.txt").1, written);
+      assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+    }
+  }
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of many writers): finished
+/// after a kill, a sync left the index at what the files were before it for each file it had
+/// written before the kill, so `git status` showed changes nobody made and `git commit -a`
+/// published a commit that changed nothing.
+#[test]
+fn a_sync_finished_after_a_kill_leaves_nothing_to_commit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("finished-nothing-to-commit");
+  assert_eq!(run("w1", "echo W1a >> a.txt && echo W1b >> b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2 > c.txt && $NV git add c.txt && $NV git commit -qm w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  assert_eq!(run("w2", "$NV git diff").1, "");
+  assert_ne!(run("w2", "$NV git commit -qam again 2>&1").0, 0);
+  // Killed with the workspace saved where the sync went and the index not yet (the reviewer of
+  // drivers): the index is brought there too.
+  let (_root, run) = two_writers("finished-index-after-head");
+  assert_eq!(run("w1", "echo W1a >> a.txt && echo W1b >> b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2 > c.txt && $NV git add c.txt && $NV git commit -qm w2").0, 0);
+  run("w2", "NV_DIE_AT=head-saved $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  assert_eq!(run("w2", "$NV git diff").1, "");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of many writers): a file the
+/// ref changed, removed (or made a directory or a link) after a sync was killed, wedged the
+/// workspace for good: the sync that would finish refused it as a change that cannot be merged
+/// as text, and every command that could have put it back was refused while the sync was cut
+/// short. The writer's removal stands, on top of what arrived; the ref's change is in the commit.
+#[test]
+fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-noted", "arrive-written"] {
+    for edit in ["rm b.txt", "rm b.txt && mkdir b.txt && echo x > b.txt/in", "rm b.txt && ln -s a.txt b.txt"] {
+      let (_root, run) = two_writers(&format!("removed-after-kill-{point}-{}", edit.len()));
+      assert_eq!(run("w1", "echo B > b.txt && sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+      assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+      run("w2", &format!("NV_DIE_AT={point} $NV git pull --rebase >/dev/null 2>&1; true"));
+      assert_eq!(run("w2", edit).0, 0);
+      let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+      assert!(code == 0 || code == 1, "{point}, {edit}: {said}");
+      assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "B\n", "{point}, {edit}: the ref's change is in the commit");
+      assert!(run("w2", "$NV git show HEAD:a.txt").1.contains("W2"), "{point}, {edit}");
+      let (code, said) = run("w2", "$NV git status --porcelain 2>&1");
+      assert_eq!(code, 0, "{point}, {edit}: {said}");
+      assert!(said.contains("b.txt"), "{point}, {edit}: the writer's change stands: {said}");
+      let (code, said) = run("w2", "$NV git commit -qam taken && $NV git push -q 2>&1");
+      assert_eq!(code, 0, "{point}, {edit}: {said}");
+    }
+  }
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): a pull that
+/// stopped, settled by taking the other writer's version, could not be gone on from with Git's
+/// verbs: HEAD already had that version, so `git add` staged nothing, and `git rebase --continue`
+/// and `git commit` refused it as not added. Git takes `git add` as settling the path, whatever
+/// it holds. A file held out that is what HEAD has, with no markers, is settled.
+#[test]
+fn a_pull_settled_by_taking_theirs_goes_on() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("settled-to-theirs");
+  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  let (code, _) = run("w2", "$NV git pull --rebase >/dev/null 2>&1");
+  assert_eq!(code, 1);
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git rebase --continue 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(run("w2", "cat a.txt").1.contains("W1"));
+  assert!(run("w2", "$NV git status --porcelain").1.is_empty());
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of `nv git`): at a pull with
+/// --rebase that stopped, a file settled to the other writer's version was taken as added, so
+/// `git commit -m` with nothing added ended the stop (Git refuses: the file is unmerged until
+/// added); the message given was dropped for the commit's own; and `git commit -a`, which adds
+/// the settled files as Git's does, was refused.
+#[test]
+fn a_stopped_pull_is_committed_as_at_a_stopped_rebase() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stopped = |name: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && echo more > b.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
+    (root, run)
+  };
+  // Settled to theirs and not added: unmerged, as Git has it, and the stop can still be undone.
+  let (_root, run) = stopped("stopped-theirs-not-added");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("Committing is not possible because you have unmerged files"), "{said}");
+  let (code, said) = run("w2", "$NV git rebase --abort 2>&1");
+  assert_eq!(code, 0, "{said}");
+  // Settled to theirs and added: the commit is completed under the message given.
+  let (_root, run) = stopped("stopped-theirs-added");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "x\n");
+  assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "more\n");
+  // Settled and committed with -a: added as Git's -a adds it.
+  let (_root, run) = stopped("stopped-commit-a");
+  assert_eq!(run("w2", "printf '1\\nW1 W2\\n3\\n4\\n5\\n6\\n' > a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qam x 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "x\n");
+  assert_eq!(run("w2", "$NV git show HEAD:a.txt").1, "1\nW1 W2\n3\n4\n5\n6\n");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// mizchi/newvcs#4 and #5: at a pull with --rebase that stopped, a settling to the other
+/// writer's version that leaves the commit with nothing in it drops the commit, as Git's
+/// `rebase --continue` does, and `git commit -m` there has nothing to commit; and while the pull
+/// is stopped, a push is refused whatever the held files hold (it went through and ended the stop).
+#[test]
+fn a_settling_that_empties_the_commit_drops_it_and_nothing_is_pushed_before() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stopped = |name: &str| {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
+    assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt").0, 0);
+    (root, run)
+  };
+  // Not added: no push, with Git's verbs or nv's.
+  let (_root, run) = stopped("emptied-no-push");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV push . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git rebase --abort >/dev/null 2>&1").0, 0);
+  // Added: `commit -m` has nothing to commit; `rebase --continue` drops the commit.
+  let (_root, run) = stopped("emptied-dropped");
+  assert_eq!(run("w2", "$NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm x 2>&1");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("nothing to commit"), "{said}");
+  let (code, said) = run("w2", "$NV git rebase --continue 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "w1\n");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+  let (code, said) = run("w2", "$NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+  // With nv's verbs: `nv commit` given no message completes the stop, and the commit goes.
+  let (_root, run) = stopped("emptied-nv-commit");
+  let (code, said) = run("w2", "$NV commit . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log -1 --format=%s").1, "w1\n");
+  let (code, said) = run("w2", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): `git push -q`
+/// toward a server of nv's said what it pushed, and "Everything up-to-date" with nothing to push.
+/// Git's says nothing of either.
+#[test]
+fn git_push_quiet_says_nothing() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("push-quiet");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1").0, 0);
+  assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
+  assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
+  assert!(!run("w1", "$NV git push 2>&1").1.is_empty(), "without -q it says so");
+}
+
+/// Found by the seventh pass of the thirteenth round (the reviewer of the server): a push the
+/// server put on a newer tip, killed after the server took it, then a commit and a push again:
+/// refused as a conflict over the writer's own file, until a sync. The push not heard back from
+/// had landed with another id, which asking where the workspace stands could not find; the
+/// commits were sent again, and met themselves. A push after one not heard back from and not
+/// found catches up first, knowing its own commits by what they say and change.
+#[test]
+fn a_push_after_one_that_landed_on_a_newer_tip_unheard_goes_through() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-rebased");
+  assert_eq!(run("w1", "$NV sync . >/dev/null && echo one > f1 && $NV commit . one >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "echo two >> f1 && $NV commit . two >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo other > f2 && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  assert_eq!(run("w1", "echo three >> f1 && $NV commit . three >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  // Said before it wrote a file (mizchi/newvcs#7).
+  assert!(said.lines().next().is_some_and(|l| l.contains("catching up with the ref first")), "{said}");
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat f1").1, "one\ntwo\nthree\n");
+  assert_eq!(run("w2", "$NV git log --format=%s").1.lines().filter(|s| *s == "two").count(), 1);
+}
+
+/// Found by the eighth pass of the thirteenth round (the reviewer of the server): a workspace a
+/// lying server had told a false place on the ref never got out of it, the server honest again:
+/// every push, sync and fetch refused, as a ref only goes forward, and nothing said what to do.
+/// The refusal names the way out, and setting the remote again makes the workspace ask.
+#[test]
+fn a_workspace_told_a_false_place_on_the_ref_can_ask_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("false-place");
+  assert_eq!(run("w1", "echo x > x.txt && $NV commit . x >/dev/null && $NV push . >/dev/null && $NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null").0, 0);
+  // Where it stands, as a lie would have left it: its own commit, never pushed.
+  let file = root.join("w1/.nv/workspace");
+  let text = std::fs::read_to_string(&file).unwrap();
+  let base = text.lines().find_map(|l| l.strip_prefix("base ")).unwrap().to_string();
+  let mut text: String = text.lines().filter(|l| !l.starts_with("pushed ")).map(|l| format!("{l}\n")).collect();
+  text.push_str(&format!("pushed {base}\n"));
+  std::fs::write(&file, text).unwrap();
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv remote"), "the way out is named: {said}");
+  let url =
+    std::fs::read_to_string(root.join("w1/.nv/workspace")).unwrap().lines().find_map(|l| l.strip_prefix("remote ")).unwrap().to_string();
+  assert_eq!(run("w1", &format!("$NV remote . {url} main >/dev/null")).0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && head -1 a.txt").1, "W1\n");
+}
+
+#[test]
+fn going_back_or_syncing_does_not_bring_back_or_write_over_what_others_did() {
+  let Some((root, url)) = shared_file("going-back") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("start", "s\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  // mizchi/newvcs#18: the state from before a sync, named by its id, is not somewhere to go back
+  // to: its files on the new commits would undo Ann's.
+  bob.write("a.txt", "bob's\n");
+  let before = workspace::snapshot(&mut bob.store, &mut bob.ws, AUTHOR, Look::Everywhere).unwrap().unwrap();
+  ann.write("ann.txt", "ann\n");
+  ann.commit("a: ann");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  let refused = workspace::restore_to(&mut bob.store, &mut bob.ws, before, AUTHOR, Look::Everywhere).unwrap_err();
+  assert!(refused.contains("restore <dir> before-sync"), "{refused}");
+  assert_eq!(bob.read("ann.txt").as_deref(), Some("ann\n"));
+  bob.commit("b: a");
+  bob.push().unwrap();
+  ann.sync().unwrap();
+  // mizchi/newvcs#19: a file renamed and not committed, changed by Ann meanwhile, is not written
+  // back under its old name: the sync refuses and touches nothing.
+  bob.write("other.txt", "o\n");
+  bob.commit("b: other");
+  std::fs::rename(bob.dir.join("shared.txt"), bob.dir.join("moved.txt")).unwrap();
+  replace_line(&bob, "moved.txt", 3, "line 3 bob");
+  replace_line(&ann, "shared.txt", 15, "line 15 ann");
+  ann.commit("a: 15");
+  ann.push().unwrap();
+  let refused = bob.sync().unwrap_err();
+  assert!(refused.contains("shared.txt") && refused.contains("Nothing was touched"), "{refused}");
+  assert_eq!(bob.read("shared.txt"), None);
+  assert!(bob.read("moved.txt").is_some_and(|text| text.contains("line 3 bob") && !text.contains("<<<")));
+  assert_eq!(pending(&mut bob), ["A moved.txt", "D shared.txt"]);
+  // mizchi/newvcs#20: Cat edits a file of Ann's, goes back a commit (as `git reset --hard HEAD~1`)
+  // and then to the state with the edit. Cat stands on Ann's commit again, with the edit on it:
+  // not on the older commit with the file as Cat's own, which the next push would add back after
+  // Ann removed it.
+  let mut cat = Peer::new(&root, "cat", &[], &url);
+  cat.sync().unwrap();
+  let older = cat.ws.head.unwrap();
+  ann.write("f.txt", "f\n");
+  ann.commit("a: f");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  let with_f = cat.ws.base;
+  cat.write("f.txt", "f cat\n");
+  let edited = workspace::snapshot(&mut cat.store, &mut cat.ws, AUTHOR, Look::Everywhere).unwrap().unwrap();
+  workspace::switch(&mut cat.store, &mut cat.ws, older).unwrap();
+  assert_eq!(cat.read("f.txt"), None);
+  workspace::restore_to(&mut cat.store, &mut cat.ws, edited, AUTHOR, Look::Everywhere).unwrap();
+  assert_eq!(cat.read("f.txt").as_deref(), Some("f cat\n"));
+  assert_eq!(cat.ws.base, with_f);
+  assert_eq!(pending(&mut cat), ["M f.txt"]);
+  std::fs::remove_file(ann.dir.join("f.txt")).unwrap();
+  ann.commit("a: rm f");
+  ann.push().unwrap();
+  let refused = cat.sync().unwrap_err();
+  assert!(refused.contains("f.txt"), "{refused}");
+  assert_eq!(cat.read("f.txt").as_deref(), Some("f cat\n"));
+  // Cat's own commit, reset away and gone back to, is where Cat stands again too.
+  let mut dan = Peer::new(&root, "dan", &[], &url);
+  dan.sync().unwrap();
+  dan.write("d.txt", "d\n");
+  let committed = dan.commit("d: d");
+  let below = newvcs::commit::Commit::load(&mut dan.store, &committed).unwrap().parents[0];
+  workspace::switch(&mut dan.store, &mut dan.ws, below).unwrap();
+  workspace::restore_to(&mut dan.store, &mut dan.ws, committed, AUTHOR, Look::Everywhere).unwrap();
+  assert_eq!((dan.ws.base, dan.read("d.txt").as_deref()), (Some(committed), Some("d\n")));
+  assert!(pending(&mut dan).is_empty());
+  dan.push().unwrap();
+}
+
+/// A script in a directory, with `$NV` and an identity; its exit code and all it printed.
+fn script(dir: &Path, script: &str) -> (i32, String) {
+  let out = common::bounded(
+    Command::new("sh")
+      .arg("-c")
+      .arg(script)
+      .current_dir(dir)
+      .env("NV", env!("CARGO_BIN_EXE_nv"))
+      .env("GIT_AUTHOR_NAME", "a")
+      .env("GIT_AUTHOR_EMAIL", "a@example.com")
+      .env("GIT_COMMITTER_NAME", "c")
+      .env("GIT_COMMITTER_EMAIL", "c@example.com")
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .env("GIT_CONFIG_SYSTEM", "/dev/null"),
+  );
+  (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// A push from a workspace with no commit, to a ref the server does not have, sent nothing and
+/// said only that nothing else came from the ref, as after any push: read as the ref being
+/// there. It says now that there is no commit to push and that the ref does not exist.
+#[test]
+fn a_push_of_nothing_to_a_ref_that_is_not_says_so() {
+  let Some((root, url)) = shared_file("push-nothing") else { return };
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let (code, said) = script(&root.join("ann"), &format!("$NV git init -q -b main . && $NV remote . {url} main && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push") && said.contains("`main`") && said.contains("does not exist"), "{said}");
+  // With a commit it is pushed, and a push after that has nothing to say of a ref that is not.
+  let (code, said) = script(&root.join("ann"), "echo a > a.txt && $NV commit . one >/dev/null && $NV push . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("does not exist"), "{said}");
+  // The same of a workspace made at a commit imported from Git, with none of its own.
+  let other = format!("{url}-imported");
+  let zed = Peer::new(&root, "zed", &[], &other);
+  let (code, said) = script(&zed.dir, "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push") && said.contains("does not exist"), "{said}");
+}
+
+#[test]
+fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
+  let Some((root, url)) = shared_file("clone") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    let (code, said) = script(&root.join(dir), text);
+    assert_eq!(code, 0, "{text}\n{said}");
+    said
+  };
+  // A ref started from nothing: every commit of it is on the server.
+  run(
+    "ann",
+    &format!(
+      "$NV git init -q -b main . && echo one > a.txt && mkdir d && echo x > d/x.txt && $NV git add -A && $NV git commit -qm first \
+       && echo two > a.txt && $NV git commit -qam second && $NV remote . {url} main && $NV push . >/dev/null"
+    ),
+  );
+  // Taken whole by someone who has no commit of it: the files, the history, Git's ids.
+  let said = run(".", &format!("$NV clone {url} main bob"));
+  assert!(said.contains("caught up 2 commits"), "{said}");
+  assert_eq!(run("bob", "cat a.txt d/x.txt && $NV git status --porcelain"), "two\nx\n");
+  assert_eq!(run("bob", "$NV git log --format='%H %s'"), run("ann", "$NV git log --format='%H %s'"));
+  // And written to from there, as from anywhere.
+  run("bob", "echo three > a.txt && $NV git commit -qam third && $NV push . >/dev/null");
+  run("ann", "$NV sync . >/dev/null");
+  assert_eq!(run("ann", "cat a.txt && $NV git log --format=%s"), "three\nthird\nsecond\nfirst\n");
+  // Into the directory named after the repository, when none is given; never over files.
+  let name = url.rsplit('/').next().unwrap().to_string();
+  run(".", &format!("$NV clone {url} main >/dev/null && test -f {name}/a.txt"));
+  let (code, said) = script(&root, &format!("$NV clone {url} main bob"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("not an empty directory"), "{said}");
+  // A ref the server does not have, and an empty workspace asked to sync one that it has.
+  let (code, said) = script(&root, &format!("$NV clone {url} nowhere cat; ls cat 2>/dev/null"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("`nowhere` is not a ref of") && !root.join("cat").exists(), "{said}");
+  run("dan", &format!("$NV git init -q -b main . && $NV remote . {url} main && $NV sync . >/dev/null && test \"$(cat a.txt)\" = three"));
+  // With a file of its own under a name the ref has: kept, as any uncommitted change is.
+  let (code, said) = script(
+    &root,
+    &format!("mkdir eve && cd eve && $NV git init -q -b main . && echo mine > a.txt && $NV remote . {url} main && $NV sync .; cat a.txt"),
+  );
+  assert!(code == 0 || code == 1, "{said}");
+  assert!(said.contains("mine"), "what was there is not written over: {said}");
+
+  // A ref started on history imported from Git stands on a commit the server never had: said,
+  // with nothing left behind.
+  let other = format!("{url}-imported");
+  let mut zed = Peer::new(&root, "zed", &[], &other);
+  zed.write("a.txt", "zed\n");
+  zed.commit("zed");
+  zed.push().unwrap();
+  let (code, said) = script(&root, &format!("$NV clone {other} main fay; ls fay 2>/dev/null"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("which the server was never given") && said.contains("nv import") && !root.join("fay").exists(), "{said}");
+}
+
+#[test]
+fn a_ref_started_from_other_commits_says_how_it_is_taken() {
+  // mizchi/newvcs#32: two workspaces of one first commit; one makes that commit again and starts
+  // the ref with it. The other has no commit of the ref's, and is told what to do.
+  let Some((root, url)) = shared_file("strand") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    script(&root.join(dir), text)
+  };
+  let (code, said) =
+    run("ann", "$NV git init -q -b main . && echo one > a.txt && $NV git add -A && $NV git commit -qm first && $NV fork . ../bob");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("ann", &format!("echo more >> a.txt && $NV git commit -qa --amend -m 'first, again' && $NV remote . {url} main && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("bob", &format!("echo bob > b.txt && $NV git add -A && $NV git commit -qm bob && $NV remote . {url} main && $NV sync ."));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains(&format!("nv clone {url} main")), "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("bob/a.txt")).unwrap(), "one\n", "nothing was touched");
+  // As told: the ref in a new workspace, and bob's file brought over and pushed.
+  let (code, said) = run(
+    ".",
+    &format!(
+      "$NV clone {url} main bob2 >/dev/null && cp bob/b.txt bob2/ && cd bob2 && $NV git add -A && $NV git commit -qm bob && $NV push . && $NV git log --format=%s"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("bob\nfirst, again\n"), "{said}");
+}
+
+#[test]
+fn git_moved_on_after_a_sync_was_killed_is_followed_with_what_the_sync_never_fetched() {
+  // Found by tools/many-writers.py (seed 49, beside Git, with kills): a sync killed once nv had
+  // arrived and before Git was brought along, then a commit made with Git. Both moved; nv's side
+  // is given to Git under a name, and writing it needs every version of a file the ref went
+  // through, where a sync fetches the last. Every command of nv's then failed: "blob … is not in
+  // the store".
+  let Some((root, url)) = shared_file("killed-then-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("start", "s\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, point) in ["arrive-noted", "arrive-written", "arrive-head", "head-saved"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    // Two commits to one file arrive at once.
+    ann.write("a.txt", &format!("a1 {n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    ann.write("a.txt", &format!("a2 {n}\n"));
+    ann.commit("a2");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!("NV_DIE_AT={point} $NV sync . 2>&1; echo mine > mine{n}.txt && git add mine{n}.txt && git commit -qm mine; $NV reconcile ."),
+    );
+    let (code, after) = script(&root.join(&dir), "$NV sync . && $NV check . && $NV commit . 'mine too' ; $NV push . && $NV check .");
+    assert_eq!(code, 0, "killed at {point}: {said}\nthen: {after}");
+    ann.sync().unwrap();
+    assert_eq!(ann.read(&format!("mine{n}.txt")).as_deref(), Some("mine\n"), "killed at {point}: {said}\nthen: {after}");
+  }
+}
+
+#[test]
+fn a_repository_is_read_and_written_by_those_given_a_key() {
+  // mizchi/newvcs#29: the server took anything from anyone. A request bears a key now, kept by
+  // `nv key` outside every workspace; the server's own key makes the keys of a repository.
+  let Some((root, url)) = shared_file("keys") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  // Each of them a user with a keys file of their own, and no key from the environment.
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+
+  // Nobody: refused, told what to do, and nothing written.
+  let (code, said) = run("nobody", &format!("$NV clone {url} main nobody 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv key ") && said.contains(&url), "{said}");
+  assert!(!root.join("nobody").exists(), "{said}");
+
+  // The server's own key, kept for the whole server, makes two keys of the repository.
+  let (code, said) = run("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  assert_eq!(code, 0, "{said}");
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(root.join("keys-admin")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the keys are their owner's alone");
+  }
+  let (code, ann_key) = run("admin", &format!("$NV grant {url} ann write 2>/dev/null"));
+  assert_eq!(code, 0, "{ann_key}");
+  assert!(ann_key.starts_with("nv_") && ann_key.trim().len() == 67, "{ann_key}");
+  let (code, bob_key) = run("admin", &format!("$NV grant {url} bob read 2>/dev/null"));
+  assert_eq!(code, 0, "{bob_key}");
+  let (code, said) = run("admin", &format!("$NV keys {url}"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("write ann") && said.contains("read  bob"), "{said}");
+  assert!(!said.contains(ann_key.trim()) && !said.contains(bob_key.trim()), "the list says no key: {said}");
+
+  // Ann writes: she starts the ref.
+  let start = format!(
+    "git clone -q repo ann && cd ann && $NV adopt . >/dev/null && $NV remote . {url} main && echo a > ann.txt && git add ann.txt && git commit -qm ann && $NV push . 2>&1"
+  );
+  let (code, said) = run("ann", &format!("printf '%s' '{}' | $NV key {url} >/dev/null && {start}", ann_key.trim()));
+  assert_eq!(code, 0, "{said}");
+
+  // Bob reads, and may not write: his push is refused, and his commit is still his.
+  let (_, said) = run(
+    "bob",
+    &format!(
+      "printf '%s' '{}' | $NV key {url} >/dev/null && git clone -q repo bob && cd bob && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cat ann.txt && echo b > bob.txt && $NV commit . bob >/dev/null && $NV push . 2>&1; echo \"push $?\"; $NV pending . | head -3",
+      bob_key.trim()
+    ),
+  );
+  assert!(said.starts_with("a\n"), "bob read what ann wrote: {said}");
+  assert!(said.contains("may read") && said.contains("not write") && said.contains("push 2"), "{said}");
+  assert!(said.contains("bob"), "the commit is still pending: {said}");
+
+  // A keys file others may read is not used, and says how to mend it.
+  let (code, said) = run(
+    "bob",
+    "chmod 644 keys-bob && $NV sync bob 2>&1; echo \"sync $?\"; chmod 600 keys-bob && $NV sync bob >/dev/null 2>&1; echo \"then $?\"",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("chmod 600") && said.contains("sync 2") && said.contains("then 0"), "{said}");
+
+  // Taken back: Ann's key opens nothing; forgotten: she is nobody again.
+  let (code, said) = run("admin", &format!("$NV revoke {url} ann 2>&1 && $NV revoke {url} ann 2>&1"));
+  assert_ne!(code, 0, "a key is taken back once: {said}");
+  assert!(said.contains("no key labelled `ann`"), "{said}");
+  let (code, said) = run("ann", "$NV sync ann 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("refused the key") && said.contains("opens nothing"), "{said}");
+  let (code, said) = run("ann", &format!("$NV key {url} --forget && $NV sync ann 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv key "), "{said}");
+  let (code, said) = run("ann", &format!("$NV key {url} --forget 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("no key is kept"), "{said}");
+
+  // A key does not leave this machine but by https: refused before anything is sent.
+  let (code, said) = script(&root, "NV_TOKEN=some-key $NV clone http://example.com/a/b main elsewhere 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("not sent over http") && !root.join("elsewhere").exists(), "{said}");
+  let (code, said) = run("ann", "echo k | $NV key http://example.com/a/b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("https"), "{said}");
+}
+
+#[test]
+fn a_merge_is_pushed_as_one_commit_on_its_first_parent_when_asked() {
+  // mizchi/newvcs#31: a merge commit could not be pushed at all. A ref is one line of commits,
+  // and stays one: `--flatten` sends a merge as the commit it is on its first parent, which is
+  // what a commit says it changed. The other line's commits are not in the ref's history.
+  let Some((root, url)) = shared_file("flatten") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    script(&root.join(dir), &format!("{{ {text}; }} 2>&1"))
+  };
+  let merged = "$NV git switch -q -c side && echo s > side.txt && $NV git add side.txt && $NV git commit -qm 'on side' \
+    && $NV git switch -q main && echo m > main.txt && $NV git add main.txt && $NV git commit -qm 'on main' \
+    && $NV git merge -q side -m 'Merge side' && echo t > top.txt && $NV git add top.txt && $NV git commit -qm 'on top'";
+  for beside_git in [false, true] {
+    let (ann, bob) = if beside_git { ("ann-git", "bob-git") } else { ("ann", "bob") };
+    let name = if beside_git { "with-git" } else { "main" };
+    let start = if beside_git {
+      format!("git clone -q ../repo . && $NV adopt . >/dev/null && $NV remote . {url} {name}")
+    } else {
+      format!("$NV git clone -q ../repo . && $NV remote . {url} {name}")
+    };
+    let (code, said) =
+      run(ann, &format!("{start} && echo first > own.txt && $NV git add own.txt && $NV git commit -qm own && $NV push . && {merged}"));
+    assert_eq!(code, 0, "{said}");
+    let before = script(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/{name}")).1;
+
+    // As it is, refused; and told of the way.
+    let (code, said) = run(ann, "$NV push .");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("--flatten") && said.contains("Merge side"), "{said}");
+    assert_eq!(script(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/{name}")).1, before, "nothing was sent");
+
+    // Beside Git, with no branch left on the line that was merged: nv keeps it one.
+    if beside_git {
+      assert_eq!(run(ann, "git branch -q -D side").0, 0);
+    }
+    // Killed after it was sent, and sent again: it lands once.
+    let (_, said) = run(ann, "NV_DIE_AT=push-unheard $NV push . --flatten");
+    let (code, again) = run(ann, "$NV push . --flatten && $NV pending . && $NV git log --format=%s && $NV sync .");
+    assert_eq!(code, 0, "killed: {said}\nthen: {again}");
+    let subjects: Vec<&str> = again.lines().filter(|line| ["on top", "Merge side", "on main", "on side", "own"].contains(line)).collect();
+    assert_eq!(subjects, ["on top", "Merge side", "on main", "own"], "one line, the merge once, the other line not in it: {again}");
+    for (file, text) in [("side.txt", "s\n"), ("main.txt", "m\n"), ("top.txt", "t\n")] {
+      assert_eq!(std::fs::read_to_string(root.join(ann).join(file)).ok().as_deref(), Some(text), "{file}");
+    }
+    if beside_git {
+      // Git is where nv is, with nothing to commit; and the line that was merged is still Git's.
+      let (code, said) = run(
+        ann,
+        "git status --porcelain && git log --format=%s -4 && $NV reconcile . && git log --all --format=%s | grep -c 'on side' && git for-each-ref refs/nv/merged",
+      );
+      assert_eq!(code, 0, "{said}");
+      assert!(
+        said.starts_with("on top\nMerge side\non main\nown\n") && said.contains("in step") && said.contains("refs/nv/merged/"),
+        "{said}"
+      );
+    }
+
+    // Whoever takes the ref has the files of both lines.
+    let (code, said) = run(
+      bob,
+      &format!(
+        "$NV clone {url} {name} . >/dev/null 2>&1 || {{ $NV git clone -q ../repo . && $NV remote . {url} {name} && $NV sync . >/dev/null; }}; cat side.txt main.txt top.txt"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    assert!(said.ends_with("s\nm\nt\n"), "{said}");
+  }
 }
