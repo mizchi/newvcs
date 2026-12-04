@@ -345,10 +345,11 @@ fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_s
         # counted is not the size of the change.
         -e "../probed" or do {{ print "the reader was never told to go on\n"; exit 1 }};
         $all = 1; while ($r = read(STDIN, $b, 65536)) {{ $all += $r }} print "$all\n"' > ../counted 2>&1 &
-      reader=$!
       n=0; until [ -e ../read-some ] || [ $n -ge 600 ]; do n=$((n+1)); perl -e 'select(undef,undef,undef,0.05)'; done
       # A reader that read nothing in all that time: the test has nothing to say, and says so.
-      if [ ! -e ../read-some ]; then echo "the reader read nothing"; kill $reader 2>/dev/null || true; wait; exit 1; fi
+      # Both ends of the pipe are stopped with it, and this script: they are one process group
+      # (`tests/common`), and a `git diff` that never wrote would be waited for otherwise.
+      if [ ! -e ../read-some ]; then echo "the reader read nothing" >&2; kill -9 0; fi
       if NV_LOCK_TIMEOUT=1 {nv} record . sub/d1/a-file-with-a-name-of-some-length-1 >/dev/null 2>&1; then echo free; else echo held; fi
       : > ../probed; wait
       echo "$(cat ../counted) $(wc -c < ../whole-diff | tr -d ' ') $(cat ../diff-ended)"
@@ -541,6 +542,69 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &format!("mkdir -p placed/.nv placed/sub && echo 0 > placed/.nv/checking-out && {nv} checkout store HEAD placed 2>&1 || true"),
   );
   assert!(said.contains("stopped before it was done"), "{said}");
+}
+
+/// What a whole checkout makes beside its target is named for the target only where that name
+/// is text: one that is not was written out at three bytes for each of its own, and a name of
+/// 200 bytes became one no file system takes (a reviewer of the pull request). A command is not
+/// given such a name (the next test); `workspace::checkout` is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_whole_checkout_into_a_name_that_is_not_text_has_a_short_name_beside_it() {
+  use std::os::unix::ffi::OsStrExt;
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unnamed-checkout");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir repo
+      cd repo
+      git init -q -b main .
+      mkdir sub
+      echo a > sub/a
+      git add -A
+      git commit -q -m seed
+      cd ..
+      {nv} import repo store >/dev/null
+      {nv} checkout store HEAD warm >/dev/null
+      "##
+    ),
+  );
+  let mut store = newvcs::store::Store::open(&dir.join("store")).unwrap();
+  let commit = store.resolve("HEAD").unwrap();
+  let target = dir.join(std::ffi::OsStr::from_bytes(&[0xff; 200]));
+  newvcs::workspace::checkout(&mut store, commit, &target, Vec::new()).unwrap();
+  assert!(target.join(".nv").join("workspace").exists() && target.join("sub").join("a").exists());
+  let left: Vec<_> =
+    std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("nv-checkout")).collect();
+  assert!(left.is_empty(), "{left:?}");
+}
+
+/// An argument that is not text is refused as that, and nothing is done: it was a panic.
+#[test]
+fn an_argument_that_is_not_text_is_refused() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-text");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      name=$(perl -e 'print "\xff" x 5')
+      for command in "checkout store HEAD" "git init" "git add"; do
+        code=0
+        {nv} $command "$name" > said 2>&1 || code=$?
+        echo "$command: $code $(grep -c 'not UTF-8' said) $(grep -c panicked said)"
+      done
+      ls -A | grep -v '^said$' || true
+      "##
+    ),
+  );
+  assert_eq!(said, "checkout store HEAD: 2 1 0\ngit init: 125 1 0\ngit add: 125 1 0\n", "{said}");
 }
 
 /// A checkout that was stopped left a directory that said what it was, and that had to be removed

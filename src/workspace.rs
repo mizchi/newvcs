@@ -1517,10 +1517,10 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     // Named for the target while that leaves room for the rest of the name, and for a hash of
     // its name where it does not: a name as long as a name may be is a directory to check out
     // into, as it was when the clone was made straight into it (a reviewer of the pull request).
-    let own = if name.len() <= 200 {
-      format!(".{}.nv-checkout-", name.to_string_lossy())
-    } else {
-      format!(".nv-checkout-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16])
+    // And only where it is text: written out as text, each byte that is none is three.
+    let own = match name.to_str() {
+      Some(text) if text.len() <= 200 => format!(".{text}.nv-checkout-"),
+      _ => format!(".nv-checkout-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16]),
     };
     let clear = |beside: &Path| {
       let says = beside.join(CHECKING_OUT);

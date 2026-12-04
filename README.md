@@ -3212,8 +3212,12 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   that were there are counted as files: a link to another repository is
   a directory and none of them. And what a whole checkout makes beside
   its target is named for the target only while that leaves the name
-  room (200 bytes), and for a hash of its name beyond: a directory with
-  a name of 250 bytes could not be checked out into.
+  room (200 bytes) and is text, and for a hash of its name otherwise: a
+  directory with a name of 250 bytes could not be checked out into, nor,
+  through `workspace::checkout`, one with a name of 200 bytes that are
+  not UTF-8 (written out as text they are 600). A command is not given
+  such a name: an argument that is not UTF-8 is refused as that, exit 2
+  (125 for `nv git`), where it was a panic.
   Made to happen at each place a kill leaves something (`NV_DIE_AT`:
   the note written, the files written, the index written, the workspace
   said, a whole tree put in place), and
@@ -3603,6 +3607,11 @@ none of what it found, and says that too. Stopped by a signal, it writes
 none of it and says nothing: part of a listing reads as all of one.
 
 ## Not done
+
+- An argument that is not UTF-8 (a file name in another encoding) is
+  refused, by `nv git` as by the rest, and beside a Git repository too,
+  where Git itself would take it. Such a file in the tree is recorded
+  and committed as it is; it cannot be named on a command line.
 
 - On a file system that folds case, a file or directory renamed only in
   case with `mv` keeps its old name in nv's commits, as in Git's there;
