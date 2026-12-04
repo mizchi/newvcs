@@ -220,6 +220,19 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
   } else {
     cp.arg("-Rp");
   }
+  // The copy ends with the command that asked for it: one that went on after a kill wrote into
+  // a directory the next command was removing, or had taken for its own.
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `prctl` is safe to call between fork and exec.
+    unsafe {
+      cp.pre_exec(|| {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        Ok(())
+      })
+    };
+  }
   let status = cp.arg(from).arg(to).status()?;
   if status.success() { Ok(()) } else { Err(std::io::Error::other("cp failed")) }
 }
@@ -1429,11 +1442,42 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   }
   if let (true, true, Some(root)) = (prefixes.is_empty(), vacant, root_of(store, &commit)?) {
     let (tree, meta, written) = whole_tree(store, root)?;
-    let _ = std::fs::remove_dir(target);
-    if let Some(parent) = target.parent() {
-      std::fs::create_dir_all(parent).map_err(|e| fail("create", parent, e))?;
+    // The clone is made under a name of this process's own beside the directory, with a note of
+    // the checkout in it, and put in the directory's place whole: a kill leaves no directory, an
+    // empty one, or one that says what it is, and not some of the files with nothing of nv's
+    // (fourth pass of the thirteenth round). What a process that is gone left beside the
+    // directory is removed here, where the next checkout of it is made.
+    let (parent, name) = match (target.parent(), target.file_name()) {
+      (Some(parent), Some(name)) => {
+        (if parent.as_os_str().is_empty() { Path::new(".") } else { parent }.to_path_buf(), name.to_os_string())
+      }
+      _ => {
+        let whole = std::fs::canonicalize(target).map_err(|e| fail("find", target, e))?;
+        match (whole.parent(), whole.file_name()) {
+          (Some(parent), Some(name)) => (parent.to_path_buf(), name.to_os_string()),
+          _ => return Err(format!("{} is no directory a checkout can be made in", target.display())),
+        }
+      }
+    };
+    std::fs::create_dir_all(&parent).map_err(|e| fail("create", &parent, e))?;
+    let own = format!(".{}.nv-checkout-", name.to_string_lossy());
+    for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+      let left = entry.file_name();
+      if left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok()).is_some_and(process_gone) {
+        let _ = std::fs::remove_dir_all(entry.path());
+      }
     }
-    clone_tree(&tree, target).map_err(|e| fail("clone into", target, e))?;
+    let making = parent.join(format!("{own}{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&making);
+    clone_tree(&tree, &making).map_err(|e| fail("clone into", &making, e))?;
+    let noted = making.join(META);
+    std::fs::create_dir_all(&noted).map_err(|e| fail("create", &noted, e))?;
+    std::fs::write(noted.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &noted.join(CHECKING_OUT), e))?;
+    let _ = std::fs::remove_dir(target);
+    if let Err(e) = std::fs::rename(&making, target) {
+      let _ = std::fs::remove_dir_all(&making);
+      return Err(fail("put the files at", target, e));
+    }
     // The clone keeps each file's time, so the tree's index describes the
     // workspace too. Only the times of files written a moment ago are not
     // taken on trust, and those there are only in a tree just built.
@@ -1455,6 +1499,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       seq: 0,
     };
     ws.save()?;
+    let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
     let mut done = CheckedOut { materialised: written, ..CheckedOut::default() };
     for (_, indexed) in ws.load_index().entries() {
       if indexed.entry.mode != MODE_GITLINK {

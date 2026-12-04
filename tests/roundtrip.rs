@@ -408,6 +408,50 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
   let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
   assert!(counts[0] > 0, "no checkout of 6 was killed while the tree was built: {counted}");
   assert_eq!(counts[1], 0, "{counted}");
+  // With the store's copy there, a whole checkout is one clone of it. Killed on the way, it left
+  // the directory with some or all of the files and nothing of nv's: a directory that said
+  // nothing of what it was. The clone is made under a name of the process's own beside the
+  // directory, and put in its place whole, with a note of the checkout: what a kill leaves is
+  // no directory, an empty one, one that says it is a checkout that was stopped, or a workspace.
+  let counted = sh(
+    &dir,
+    &format!(
+      r##"
+      {nv} checkout store HEAD ready >/dev/null
+      bare=0; said=0; stopped=0
+      i=0; while [ $i -lt 30 ]; do i=$((i+1)); rm -rf whole .whole.nv-checkout-*
+        {nv} checkout store HEAD whole >/dev/null 2>&1 & pid=$!
+        perl -e 'select(undef,undef,undef,0.002+rand(0.05))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+        sleep 0.1
+        if [ -d whole ] && [ -n "$(ls -A whole)" ] && [ ! -e whole/.nv/workspace ]; then
+          stopped=$((stopped+1))
+          [ -e whole/.nv/checking-out ] || bare=$((bare+1))
+          {nv} checkout store HEAD whole > ../said 2>&1; grep -q 'stopped before it was done' ../said && said=$((said+1))
+        fi
+      done
+      # What a kill left beside the directory is removed by the next checkout made there.
+      rm -rf whole && {nv} checkout store HEAD whole >/dev/null && test -e whole/.nv/workspace && test ! -e whole/.nv/checking-out
+      echo "$bare $stopped $said $(ls -A | grep -c 'nv-checkout' || true) $(find whole/sub -type f | wc -l)"
+      "##
+    ),
+  );
+  let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
+  assert_eq!((counts[0], counts[3], counts[4]), (0, 0, 3001), "bare, stopped, said, left beside, files: {counted}");
+  assert_eq!(counts[1], counts[2], "each directory a kill left with files in it is refused as what it is: {counted}");
+  // Each of the two, as a kill leaves it: the clone under its own name, of a process gone, is
+  // removed by the next checkout of that directory; the directory put in place and not finished
+  // is refused as that.
+  sh(
+    &dir,
+    &format!(
+      "mkdir -p .beside.nv-checkout-999999999/sub && {nv} checkout store HEAD beside >/dev/null && test ! -e .beside.nv-checkout-999999999 && test -e beside/.nv/workspace"
+    ),
+  );
+  let said = sh(
+    &dir,
+    &format!("mkdir -p placed/.nv placed/sub && echo 0 > placed/.nv/checking-out && {nv} checkout store HEAD placed 2>&1 || true"),
+  );
+  assert!(said.contains("stopped before it was done"), "{said}");
 }
 
 #[test]

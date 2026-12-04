@@ -67,9 +67,9 @@ binary; each item gets a failing test or Git case before its fix.
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
-- [ ] A checkout into a new directory that was killed leaves the directory half made. Of part
-  of a tree it is refused as that by the next checkout, and has to be removed by hand; of a whole
-  tree (one clone of a directory) nothing in it says what it is.
+- [ ] A checkout into a new directory that was killed can leave the directory half made. It is
+  refused as that by the next checkout, and has to be removed by hand: the next checkout does not
+  finish it.
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
