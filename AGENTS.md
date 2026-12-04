@@ -111,9 +111,11 @@ tracked asks about what is tracked.
   commit and a tree are each decoded in one place on each side, and there
   every path and every entry name is held to what a tree may have: no
   `..`, no absolute path, nothing a file system takes for `.git` or `.nv`,
-  nothing twice. A tree is checked as strictly as a commit: a directory
-  set whole is written where its names say. A server is not trusted to
-  have checked, nor a client. An object read from the store is hashed
+  no link where Git looks for `.gitmodules`, nothing twice. A tree is
+  checked as strictly as a commit: a directory set whole is written where
+  its names say. A server is not trusted to have checked, nor a client.
+  What nv writes it can read: a file whose name no tree may have is
+  refused before it is recorded, never made a commit nothing decodes. An object read from the store is hashed
   before it is used. A content that comes compressed is named by what is
   in it, and held to the size it was said to be before it is unpacked:
   16 MB at most, on a server and on a client. The server keeps what kind of object each id it was

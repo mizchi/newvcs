@@ -67,3 +67,5 @@
 65-the-empty-tree.sh
 66-what-a-merge-and-a-commit-say.sh
 67-said-from-where-it-is-run.sh
+68-rules-files-that-are-links.sh
+69-names-no-tree-may-have.sh

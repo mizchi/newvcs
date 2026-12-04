@@ -578,6 +578,9 @@ pub struct Pushed {
   pub landed: Vec<Id>,
   /// The other parents of the merges sent as one commit on their first parent (`--flatten`).
   pub flattened: Vec<Id>,
+  /// The commit a ref this push started begins on, where the server was not given it: the
+  /// workspace stood on history from elsewhere (imported from Git), and sent what it made since.
+  pub begun_on: Option<Id>,
   pub synced: Synced,
 }
 
@@ -602,7 +605,8 @@ fn union_statement(store: &mut Store, chain: &[Commit]) -> Result<(Option<String
       return Ok(*found);
     }
     let file = if dir.is_empty() { b".gitattributes".to_vec() } else { [dir, b"/.gitattributes"].concat() };
-    let found = crate::manifest::lookup(store, root, &file)?.filter(|e| !e.is_dir());
+    // A regular file: one that is a link is no rules file (nor is what it leads to read).
+    let found = crate::manifest::lookup(store, root, &file)?.filter(|e| e.mode & 0o170000 == 0o100000);
     rules.insert(dir.to_vec(), found);
     Ok(found)
   };
@@ -845,7 +849,13 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
     let _ = std::fs::remove_file(&note);
   };
   match answer["status"].as_str() {
-    Some("updated") => done.updated += chain.len(),
+    Some("updated") => {
+      done.updated += chain.len();
+      // A ref that was not there begins where the first commit sent says it does.
+      if !known {
+        done.begun_on = chain.first().and_then(|commit| commit.parents.first().copied());
+      }
+    }
     Some("rebased") => {
       done.rebased += chain.len();
       done.merged_on_server = answer["merged"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect();

@@ -507,6 +507,69 @@ fn a_file_under_a_filter_is_not_published_as_it_is_on_disk() {
 }
 
 /// Beside Git the commit is Git's, and so are the filters: nothing of this is refused there.
+/// A file whose name no tree may have (one a file system takes for `.git`, a link at
+/// `.gitmodules`) is not recorded: the snapshot refuses and names it, where it used to write a
+/// commit that nothing could read again, and the workspace was stuck from then on even with the
+/// file gone. Renamed, removed or left out by `.gitignore`, the rest is recorded as ever.
+#[test]
+fn a_name_no_tree_may_have_is_refused_before_it_is_recorded() {
+  let dir = fresh("unnameable");
+  ok(&dir, "$NV git init -q -b main . && echo a > a.txt && $NV commit . one && echo more >> a.txt");
+  for (make, name) in [
+    ("mkdir sub && echo x > sub/git~1", "sub/git~1"),
+    ("mkdir sub && echo x > sub/.GIT", "sub/.GIT"),
+    ("mkdir -p sub/.Nv && echo x > sub/.Nv/f", "sub/.Nv/f"),
+    ("echo t > target && ln -s target .gitmodules", ".gitmodules"),
+    ("mkdir sub && ln -s ../a.txt sub/.GitModules", "sub/.GitModules"),
+  ] {
+    ok(&dir, make);
+    for command in ["$NV snapshot .", "$NV commit . two"] {
+      let (code, said) = code_of(&dir, command);
+      assert_eq!(code, 2, "{command} with {name}: {said}");
+      assert!(said.contains(name) && said.contains(".gitignore"), "{command} with {name}: {said}");
+    }
+    // To `nv git` it is a file that is not tracked and cannot be added, as it is to Git.
+    assert!(ok(&dir, "$NV git status --porcelain").starts_with("M a.txt\n?? "), "{name}");
+    let (code, said) = code_of(&dir, "$NV git add -A");
+    assert_eq!(code, 128, "{said}");
+    assert!(said.contains(&format!("error: invalid path '{name}'")), "{said}");
+    assert!(ok(&dir, "$NV git status --porcelain").starts_with("M a.txt\n?? "), "nothing was staged: {name}");
+    // Left out by a rule, it is in nobody's way.
+    ok(&dir, &format!("echo '/{name}' > .nv/exclude"));
+    assert_eq!(ok(&dir, "$NV snapshot . >/dev/null; echo is && $NV git status --porcelain | grep -v target"), "is\n M a.txt", "{name}");
+    // And gone, nothing is left of it: the workspace is where it was.
+    ok(&dir, ": > .nv/exclude && rm -rf sub target .gitmodules");
+    assert_eq!(ok(&dir, "echo is && $NV git status --porcelain && $NV git log --format=%s"), "is\n M a.txt\none", "{name}");
+  }
+  // A file at `.gitmodules` is a file like any other.
+  ok(&dir, "echo '[submodule]' > .gitmodules && $NV commit . modules");
+  assert_eq!(ok(&dir, "$NV git ls-tree --name-only HEAD"), ".gitmodules\na.txt");
+}
+
+/// A rules file that is a symbolic link is not followed: what it leads to may be outside the
+/// workspace, where nothing is read, and Git reads no such link either. Its rules are not rules.
+#[test]
+fn a_rules_file_that_is_a_link_is_not_read() {
+  let dir = fresh("linked-rules");
+  let out = dir.with_file_name("agent-linked-rules-out");
+  let _ = std::fs::remove_dir_all(&out);
+  std::fs::create_dir_all(&out).unwrap();
+  std::fs::write(out.join("ignore"), "ignored.log\n").unwrap();
+  std::fs::write(out.join("attrs"), "*.bin filter=lfs\n").unwrap();
+  ok(
+    &dir,
+    "$NV git init -q -b main . && ln -s ../agent-linked-rules-out/ignore .gitignore \
+     && ln -s ../agent-linked-rules-out/attrs .gitattributes && echo x > ignored.log && echo b > a.bin",
+  );
+  let status = ok(&dir, "$NV status .");
+  assert!(status.contains("ignored.log"), "the link's rules are not read: {status}");
+  // Published: the file a followed link would have left out, and the one it would have refused.
+  ok(&dir, "$NV commit . one");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), ".gitattributes\n.gitignore\na.bin\nignored.log");
+  assert_eq!(ok(&dir, "$NV git ls-tree HEAD .gitignore | cut -c1-6"), "120000");
+  let _ = std::fs::remove_dir_all(&out);
+}
+
 #[test]
 fn beside_git_a_file_under_a_filter_is_gits_to_filter() {
   let dir = fresh("filters-beside-git");

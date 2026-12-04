@@ -120,7 +120,7 @@ impl Eols {
       && !self.dirs.contains_key(dir)
     {
       let file = root.join(crate::workspace::to_path(dir)).join(".gitattributes");
-      let found = std::fs::read(file).map(|bytes| rules(&bytes)).unwrap_or_default();
+      let found = crate::workspace::read_regular(&file).map(|bytes| rules(&bytes)).unwrap_or_default();
       self.dirs.insert(dir.to_vec(), found);
     }
     self.dirs.get(dir).map_or(&[], Vec::as_slice)
@@ -168,7 +168,7 @@ impl Eols {
 /// from the files on disk, as Git reads them in a working tree, and only for a path that is
 /// being merged: not part of looking at what changed, which this would slow.
 pub fn merges_by_union(root: &Path, path: &[u8]) -> bool {
-  crate::union::is_union(|dir| std::fs::read(root.join(crate::workspace::to_path(dir)).join(".gitattributes")).ok(), path)
+  crate::union::is_union(|dir| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")), path)
 }
 
 #[derive(Default)]

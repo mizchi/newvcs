@@ -815,6 +815,7 @@ fn tree_eols(store: &mut Store, root: Id, found: &[(Vec<u8>, Entry)], prefixes: 
       let path = if dir.is_empty() { b".gitattributes".to_vec() } else { [dir, b"/.gitattributes"].concat() };
       if !files.iter().any(|(p, _)| *p == path)
         && let Some(entry) = crate::manifest::lookup(store, root, &path)?
+        && entry.mode & 0o170000 == 0o100000
       {
         files.push((path, entry));
       }
@@ -1136,8 +1137,10 @@ fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) 
 
 /// The bytes of a regular file at `path` itself: `None` for a link (not followed), a pipe or a
 /// device (not waited on), or anything that cannot be read. What is opened is what is checked,
-/// so a file replaced by a pipe in between is not read either.
-fn read_regular(path: &Path) -> Option<Vec<u8>> {
+/// so a file replaced by a pipe in between is not read either. This is how a rules file
+/// (`.gitignore`, `.gitattributes`) is read: one that is a link is no rules file, to Git as to
+/// nv, and what it leads to may be outside the workspace.
+pub(crate) fn read_regular(path: &Path) -> Option<Vec<u8>> {
   use std::io::Read;
   use std::os::unix::fs::OpenOptionsExt;
   let mut file = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
@@ -2455,6 +2458,16 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     let _ = std::fs::remove_file(journal);
     note_rules(ws, rules);
     return Ok((None, looked));
+  }
+  // A file whose name no tree may have is refused before anything is recorded: recorded, it
+  // would be a commit nothing reads again, and every command after it would stop there.
+  let unnameable: Vec<String> =
+    found.iter().filter_map(|(path, new, _)| crate::manifest::unrecordable(path, new.as_ref().map(|(mode, _)| *mode))).take(4).collect();
+  if !unnameable.is_empty() {
+    return Err(format!(
+      "{}\nNothing was recorded. Rename or remove it, or leave it out with a line in `.gitignore` (or in `.nv/exclude`, which is this workspace's alone).",
+      unnameable.join("\n")
+    ));
   }
   let mut index = ws.load_index();
   let mut changes: Vec<Change> = Vec::with_capacity(found.len());

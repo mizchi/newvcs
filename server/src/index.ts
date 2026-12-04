@@ -290,10 +290,21 @@ export default {
     } catch {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
-    const [owner, repository, what, ...rest] = parts;
+    const [owner, repository, what] = parts;
     // An owner or a repository is one part of the address: a `/` spelled `%2F` would make two addresses one repository.
     if (owner?.includes("/") || repository?.includes("/")) return json({ error: "an owner or a repository name has no `/` in it" }, 400);
-    const arg = rest.join("/");
+    // What is named after the operation is taken as it is written: an empty part is not dropped,
+    // so that `main/` and `a//b` are not `main` and `a/b` (twelfth round).
+    let arg: string;
+    try {
+      const raw = url.pathname.split("/");
+      let skipped = 0;
+      let at = 0;
+      for (; at < raw.length && skipped < 3; at++) if (raw[at]) skipped++;
+      arg = raw.slice(at).map(decodeURIComponent).join("/");
+    } catch {
+      return json({ error: "a part of that address is not a well-formed escape" }, 400);
+    }
     if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<owner>/<repo>/<operation>/<name>" }, 404);
     const name = `${owner}/${repository}`;
     // The generated binding type does not name the class behind it.

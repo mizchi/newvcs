@@ -2754,6 +2754,77 @@ else came from the ref`, as after any push. It says now that no commit was
 made in the workspace and that the ref does not exist until the first
 commit pushed makes it. Nothing else of the push changed.
 
+Fixed since, of names (what `TODO.md` kept of the twelfth and thirteenth
+rounds; cases 68 and 69):
+
+- **A ref has a name Git can hold.** A ref is exported to Git under its
+  name, and the server took names no Git branch has: `.a`, `a..b`,
+  `main.lock`, `-x`, `HEAD`, a name ending in a dot. It took `a/` and
+  `a//b` for `a` and `a/b`, so that one ref had several addresses. And it
+  took `a` beside `a/b`, and `main` beside `Main`, which no Git on any
+  file system holds together. All of these are refused now, by the server
+  where a ref is named and by `nv remote` before anything is sent; a new
+  ref is compared with the refs the repository has, folded as file names
+  are. A deployed server that already holds a ref under such a name no
+  longer answers for it: look at its refs before deploying this.
+- **A rules file that is a link is not read.** nv followed a `.gitignore`
+  or `.gitattributes` that was a symbolic link, and took its rules from
+  wherever it led, outside the workspace too; Git reads neither (since
+  2.32). So nv left out files Git adds, converted line endings Git leaves,
+  and merged by union where Git stops. The files are now opened without
+  following a link, in a working tree and in a tree alike, and a link
+  there is tracked as the link it is. Rules outside the tree
+  (`.nv/exclude`, `.git/info/exclude`, the user's own) are read as before.
+- **A link at `.gitmodules` is in no tree**, under any name a file system
+  takes for it (`.GITMODULES`, `GITMOD~1`, with what HFS+ ignores or NTFS
+  drops). Git reads that file from wherever a link leads, so it adds no
+  such link and checks none out. The server refuses a commit or a tree
+  with one, a client refuses one from a server, and `nv git add` refuses
+  it with Git's words and Git's exit code.
+- **A file whose name no tree may have is refused before it is recorded.**
+  A file named `git~1`, `.GIT` below the top, anything under a directory
+  `.Nv`, or a path over 1,024 bytes was taken by `nv snapshot` into a
+  commit that nothing could decode again: every later command stopped at
+  it, and removing the file did not help. The snapshot (and so `commit`,
+  the watcher and the hook) now refuses, names the file, and says the
+  ways out: rename it, remove it, or leave it out with a line in
+  `.gitignore` or `.nv/exclude`. To `nv git status` it is a file that is
+  not tracked, and `nv git add` refuses it, as Git does. Nothing nv
+  writes as a commit is written unless it can be read (`Commit::store`).
+  A workspace that an older nv left stuck this way is not repaired.
+
+Fixed since, of the server (what `TODO.md` kept of the same rounds):
+
+- **A ref whose whole history is on the server answers for what was
+  never there.** For a merge by union the server takes a path's entry at
+  the push's base from the ref's history, and from the pusher where the
+  history is silent: before the ref began, nobody else can say. A ref
+  begun by a commit with no parent has nothing before it, and the server
+  still believed the pusher: rules that were never on the ref made a
+  list union, and a file that was not at the base was merged from what
+  the push said it had been. Silence there is now absence, except below
+  a directory set whole, whose files the history does not list.
+- **A push that starts a ref on history the server lacks says so.** A
+  workspace that stands on commits imported from Git sends what it made
+  since, and the ref begins on a commit the server was never given: by
+  design, since a workspace with that history finds itself on the ref,
+  and one without it is refused the clone. The push that starts such a
+  ref now names the commit and says who can join.
+- The two merges by union the thirteenth round saw the server refuse (a
+  macro on a line ending in CRLF, `[attr]` again in a subdirectory) were
+  tried again, with two writers against a server, and are made. Which
+  change since made them so was not traced; each now has a test of how
+  the rules are read, on both sides.
+
+The checks are made of paths that changed, and a rules file costs one more
+question of the file it was opened as. On a 4-core Linux VM, tmpfs, a tree
+of 20,000 files in 2,000 directories with a `.gitignore` in each (medians
+of 40, two rounds, before and after): `nv status` 41.2 and 42.7 ms against
+41.7 and 43.1; `nv git status` 45.4 and 45.7 against 45.6 and 45.8;
+`snapshot --recorded` of one file 1.45 and 1.50 against 1.42 and 1.54; a
+snapshot that finds 1,000 changed files (medians of 10) 104 and 109 ms
+against 105 and 110.
+
 Fixed since (mizchi/newvcs#25): a file under an `eol` or `text` rule of
 `.gitattributes` was recorded as the rule says Git stores it, and came back
 from `mark` and `restore` as the rule says it is written: a file of LF lines

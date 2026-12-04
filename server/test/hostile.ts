@@ -55,6 +55,13 @@ for (const [what, path] of paths) {
   const refused = await push("main", commit(before.tip, [{ path, entry: { mode: 0o100644, id: blobIdOf(good) } }]), good);
   assert.equal(refused.status, 400, `a path that is ${what} was taken`);
 }
+// A link where Git looks for `.gitmodules`, under any name a file system takes for it (twelfth
+// round): Git reads that file from wherever a link leads, and every ref here is exported to Git.
+for (const path of [".gitmodules", "sub/.GITMODULES", "gitmod~1", ".gitmodules. "]) {
+  const refused = await push("main", commit(before.tip, [{ path: text(path), entry: { mode: 0o120000, id: blobIdOf(good) } }]), good);
+  assert.equal(refused.status, 400, `a link at ${path} was taken`);
+  assert.match(((await refused.json()) as { error: string }).error, /gitmodules/);
+}
 // A mode no file has, and one path named twice.
 assert.equal((await push("main", commit(before.tip, [{ path: text("m.txt"), entry: { mode: 0, id: blobIdOf(good) } }]), good)).status, 400);
 assert.equal((await push("main", commit(before.tip, [{ path: text("m.txt"), entry: { mode: 0o100777, id: blobIdOf(good) } }]), good)).status, 400);
@@ -331,6 +338,34 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   said = await pushStated(stated([["list", start]], [[".gitattributes", rules]]), mine, m.bytes, start.bytes, rules.bytes);
   const again = (await said.json()) as { status: string; merged?: string[]; commit?: string };
   assert.deepEqual([again.merged, again.commit], [["list"], (landed as { commit?: string }).commit]);
+}
+
+// A ref that began with a commit that has no parent has its whole history here: a path nothing in
+// it ever set was not there, and a push that says it was is not believed (thirteenth round: rules
+// that never were on the ref were taken on the pusher's word, and a list merged by them).
+{
+  const file = (s: string) => ({ bytes: text(s), id: blobIdOf(text(s)) });
+  const entry = (f: { id: Uint8Array }) => ({ mode: 0o100644, id: f.id });
+  const [rules, start, a, m] = [file("list merge=union\n"), file("start\n"), file("start\na\n"), file("start\nm\n")];
+  const stated = (union: [string, { id: Uint8Array } | null][], attributes: [string, { id: Uint8Array } | null][]) =>
+    text(JSON.stringify({ union: union.map(([path, f]) => ({ path, base: f && { mode: 0o100644, id: hex(f.id) } })), attributes: attributes.map(([path, f]) => ({ path, entry: f && { mode: 0o100644, id: hex(f.id) } })) }));
+  const pushStated = (ref: string, statement: Uint8Array, c: Uint8Array, ...contents: Uint8Array[]) =>
+    fetch(`${server}/${repo}/push/${ref}?commits=1&stated=1`, { method: "POST", body: frame(c, statement, ...contents) });
+  const begun = (await (await push("rooted", commit(null, [{ path: text("list"), entry: entry(start) }, { path: text("sub/list"), entry: entry(start) }]), start.bytes)).json()) as { commit: string };
+  for (const path of ["list", "sub/list"]) assert.equal((await push("rooted", commit(await (async () => ((await (await fetch(`${server}/${repo}/refs/rooted`)).json()) as { tip: string }).tip)(), [{ path: text(path), entry: entry(a) }]), a.bytes)).status, 200);
+  const mine = (path: string) => commit(begun.commit, [{ path: text(path), entry: entry(m) }]);
+  let said = await pushStated("rooted", stated([["list", start]], [[".gitattributes", rules]]), mine("list"), m.bytes, start.bytes, rules.bytes);
+  assert.equal(said.status, 409, "rules that were never on a ref whose whole history is here were believed");
+  said = await pushStated("rooted", stated([["sub/list", start]], [[".gitattributes", null], ["sub/.gitattributes", rules]]), mine("sub/list"), m.bytes, start.bytes, rules.bytes);
+  assert.equal(said.status, 409, "rules in a directory, that were never on the ref, were believed");
+  // Nor a file that was never there, said to have been: under rules that are the ref's, on a ref
+  // of its own, so that nothing else is in the way of the merge.
+  const [all, n] = [file("* merge=union\n"), file("n\n")];
+  const tipOf = async (ref: string) => ((await (await fetch(`${server}/${repo}/refs/${ref}`)).json()) as { tip: string }).tip;
+  const second = (await (await push("rooted2", commit(null, [{ path: text(".gitattributes"), entry: entry(all) }]), all.bytes)).json()) as { commit: string };
+  assert.equal((await push("rooted2", commit(await tipOf("rooted2"), [{ path: text("new"), entry: entry(a) }]), a.bytes)).status, 200);
+  said = await pushStated("rooted2", stated([["new", start]], [[".gitattributes", all]]), commit(second.commit, [{ path: text("new"), entry: entry(n) }]), n.bytes, start.bytes);
+  assert.equal(said.status, 409, "a file that was never at the base was merged from what the push said it was");
 }
 
 // ---------------------------------------------------------------- the thirteenth round

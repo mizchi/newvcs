@@ -85,15 +85,6 @@ binary; each item gets a failing test or Git case before its fix.
   branch).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
 
-### Server
-
-- [ ] On a ref whose first commit has no parent, the rules a union push states at its base are
-  believed though the ref's history shows there were none.
-- [ ] Ref names Git cannot hold (`a/`, `/a`, `a//b`, `.a`, `a..b`, `main.lock`, `-x`) are taken,
-  and `x/` is `x`, `p//q` is `p/q`.
-- [ ] Two union merges Git would make that the server refuses: a macro on a line that ends in
-  CRLF, and `[attr]` defined again in a subdirectory.
-
 ## From the twelfth round
 
 Found by the twelfth round of independent review and not fixed yet (the rest of what it found is
@@ -149,14 +140,6 @@ scripts against the binary; each item gets a failing test or Git case before its
   and said `runner.log` would say why the conditions were not run; it did not.
 
 ### Server
-
-- [ ] Ref names Git cannot hold together are taken: `a` beside `a/b`, `main` beside `Main`,
-  `x.lock`, `y..z`, `HEAD`; `a/` and `a//b` are `a` and `a/b`.
-- [ ] Symlinked `.gitmodules`, `.gitattributes` and `.gitignore` are taken; Git's fsck refuses the
-  first, and Git will not check out the others.
-- [ ] A ref's first commit may name a parent the server does not have (by design: a workspace on
-  that parent finds itself in the history), and then nobody without that parent can sync it.
-  Say so where a ref is started, or refuse where the parent is nobody's.
 
 - [ ] The names on a ref the server keeps for collisions (`live`) are folded as they were when
   each was written; the twelfth round's NTFS folding is newer. Before a server holding older refs

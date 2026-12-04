@@ -196,6 +196,24 @@ mod tests {
     assert_eq!(attribute_dirs(b"a/b/c"), vec![&b""[..], b"a", b"a/b"]);
   }
 
+  /// As `git check-attr merge` answers (thirteenth round): a line that ends in CRLF is the line
+  /// without it, a macro's too; and `[attr]` in a file below the top is no line at all, so the
+  /// top's macro stands and the lower file's defines nothing.
+  #[test]
+  fn a_macro_on_a_crlf_line_is_one_and_one_below_the_top_is_none() {
+    let files = |dir: &[u8]| match dir {
+      b"" => Some(b"[attr]u merge=union\r\n*.txt u\r\n*.md merge=union\r\n".to_vec()),
+      b"sub" => Some(b"[attr]u -merge\n[attr]v merge=union\n*.log v\n*.dat u\n".to_vec()),
+      _ => None,
+    };
+    let of = |path: &[u8]| merge_of(files, path);
+    assert_eq!(of(b"f.txt"), Merge::Union);
+    assert_eq!(of(b"f.md"), Merge::Union);
+    assert_eq!(of(b"sub/x.txt"), Merge::Union);
+    assert_eq!(of(b"sub/x.dat"), Merge::Union);
+    assert_eq!(of(b"sub/x.log"), Merge::Text);
+  }
+
   /// As `git check-attr filter` answers: a name, through a macro too; taken off by a nearer or
   /// later line; set without a name is no filter.
   #[test]

@@ -1903,6 +1903,19 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // A name no tree may have, to Git as to nv (one NTFS or HFS+ takes for `.git`, a link at
+  // `.gitmodules`): Git adds none of what it was asked to, and says which path.
+  let unnameable = states
+    .iter()
+    .filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index))
+    .find(|(path, state)| state.disk.as_ref().is_some_and(|(mode, _)| crate::manifest::unrecordable(path, Some(*mode)).is_some()));
+  if let Some((path, _)) = unnameable {
+    let path = String::from_utf8_lossy(path);
+    return Err(Fail {
+      code: 128,
+      message: format!("error: invalid path '{path}'\nerror: unable to add '{path}' to index\nfatal: adding files failed"),
+    });
+  }
   // What Git would put through a filter on its way into the index is not put there as it is on
   // disk (mizchi/newvcs#37): refused before anything is staged.
   let from_disk = states

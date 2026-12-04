@@ -1,7 +1,7 @@
 // A directory as nv stores it: for each name, in order, a mode, the name and the id of
 // what is there (`src/manifest.rs`). The server reads one only to learn what is below it.
 
-import { folded, MODES, nameOk } from "./commit.ts";
+import { folded, MODES, modulesLink, nameOk } from "./commit.ts";
 
 export const MODE_DIR = 0o40000;
 /// The most files a directory handed over may hold, all below it counted, and so all that a ref
@@ -28,6 +28,7 @@ export function decodeTree(bytes: Uint8Array): TreeEntry[] {
     const name = bytes.subarray(at + 8, at + 8 + length);
     if (!nameOk(name)) throw new Error("a tree names an entry no tree may have");
     if (!MODES.includes(mode)) throw new Error("a tree gives an entry a mode no file has");
+    if (modulesLink(text.decode(name), mode)) throw new Error("a tree has a link where Git looks for .gitmodules, which no tree may have");
     // In order and once each, as every tree is written.
     const last = entries[entries.length - 1];
     if (last && compare(last.name, name) >= 0) throw new Error("a tree has an entry out of order, or twice");

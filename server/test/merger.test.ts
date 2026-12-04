@@ -28,3 +28,13 @@ test("the nearest rule that speaks of merge decides", () => {
   assert.equal(merger.isUnion("sub/b.txt", files), true);
   assert.equal(merger.isUnion("plain", files), false);
 });
+
+test("a macro on a line that ends in CRLF is one, and one below the top is none", () => {
+  // Thirteenth round, the same as `union::tests::a_macro_on_a_crlf_line_is_one_and_one_below_the_top_is_none`.
+  const files = new Map([
+    ["", text("[attr]u merge=union\r\n*.txt u\r\n*.md merge=union\r\n")],
+    ["sub", text("[attr]u -merge\n[attr]v merge=union\n*.log v\n*.dat u\n")],
+  ]);
+  for (const path of ["f.txt", "f.md", "sub/x.txt", "sub/x.dat"]) assert.equal(merger.isUnion(path, files), true, path);
+  assert.equal(merger.isUnion("sub/x.log", files), false);
+});
