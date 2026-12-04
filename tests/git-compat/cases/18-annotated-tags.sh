@@ -20,3 +20,8 @@ git tag -d v1
 echo "--- after delete"; git tag
 git tag -a v2 -m again >/dev/null 2>&1; echo "tag twice: $?"
 git fsck --no-dangling; echo "fsck: $?"
+# A tag that says nothing (thirteenth round, fourth pass: a blank line was printed for its message).
+git tag -a -m '' silent; echo "tag with no message: $?"
+git show silent | head -12; echo "show: $?"
+git show --format=%s silent | head -5; echo "show, formatted: $?"
+git cat-file -p silent

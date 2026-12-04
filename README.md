@@ -2722,6 +2722,31 @@ and 40–52 ms after where no attributes file says `filter`, 40–49 ms before
 and 41–60 ms after where one does (about 5 µs a changed path, for reading
 the rules again for each).
 
+Fixed since, of `nv git` with no Git beside it (what `TODO.md` kept of the
+thirteenth round; cases 63 to 67, and 18):
+
+- **A switch goes by the index, as Git's does.** Where the index already
+  had what the branch gone to has, nv refused ("local changes would be
+  overwritten") or wrote the branch's file over the one on disk. The file
+  is now left as it is and nothing of it stays staged. A tracked file
+  gone from the disk is no longer in the way of writing it, and one that
+  HEAD and the branch both have stays gone.
+- **A name that is two things is refused as Git refuses it**: a revision
+  that is also a file's name, given without `--` to `show` and `reset`;
+  a branch made from a name a tag has too, the current branch's included
+  (`branch <new> <start>` is now spoken). `log <rev> --` and `show <rev>
+  --` take the bare `--`; the second printed nothing.
+- **The empty tree is known by its id** in `rev-parse`, `ls-tree`, `show`
+  and `diff`, not in `cat-file` alone.
+- **What is said**: a merge names files as they are, without quoting; a
+  message given to a merge that only moves the branch is said to be
+  ignored; nothing to commit is found before an empty message is; `switch
+  -c` with nothing to start from names no files; `status` and a commit
+  that finds nothing tell paths from where they are run, and the
+  directory itself is `./`; a path given twice to `rm` is removed once;
+  `add` with nothing given says so on its errors; a tag with an empty
+  message has no blank line for it.
+
 Fixed since, of a push with nothing to push: from a workspace with no
 commit of its own, to a ref the server did not have, `nv push` sent
 nothing, left the ref not existing, and said `0 file contents sent; nothing

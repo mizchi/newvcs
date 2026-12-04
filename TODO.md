@@ -14,17 +14,11 @@ binary; each item gets a failing test or Git case before its fix.
   commit's id.
 - [ ] A `pull` refused for a conflict that is not between lines has already fetched (Git fetches
   too, but the refusal should change nothing).
-- [ ] `show dev` where `dev` is a tracked file and a branch: Git refuses it as ambiguous.
 - [ ] A branch deleted and made again (`branch -D main; switch -c main`) still follows origin.
-- [ ] Output: `switch -c`/`checkout -b` print `M`/`D` lines Git does not; `status` inside an
-  untracked directory prints an empty name for `./`; `commit` with nothing to commit from a
-  subdirectory names paths from the top and adds `git pull`'s hint on a diverged branch; `rm a a`
-  says `rm 'a'` twice; `add` with no paths writes to stdout.
-- [ ] Exit codes where several things are wrong at once: an empty message with nothing to
-  commit, `--diff-filter=Z` with paths and no `--`, `rev-parse nosuch^{tree}`, `pull` printing
-  "Updating" before its error, `merge --ff-only` of a diverged branch over edits, `add` of a
-  staged file under a newly ignored directory.
-- [ ] "Auto-merging" and "CONFLICT" lines C-quote paths Git prints as they are.
+- [ ] Output: `commit` with nothing to commit adds `git pull`'s hint on a diverged branch.
+- [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
+  `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
+  edits, `add` of a staged file under a newly ignored directory.
 - [ ] A killed merge driver: `nv git merge` exits 128 where Git exits 2.
 - [ ] Speed, on 5,000 files and 43 commits: a full `log` 16 times Git's, `ls-tree -r` 8 times, a
   diff of two revisions and `show --stat` 4 times, `fsck` 3.6 times, `switch` and `reset --hard`
@@ -49,12 +43,8 @@ binary; each item gets a failing test or Git case before its fix.
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
   three pushes at once.
-- [ ] The empty tree by its id, or as the tree of a commit of no files, in `rev-parse`, `ls-tree`,
-  `show` and `diff` (only `cat-file` knows it).
-- [ ] `checkout <b>` where `b`
-  is origin's branch and also a path (Git refuses it as ambiguous); `reset <b> <path>` where `b`
-  is a branch and a file; `merge -m` that fast-forwards does not say the message was ignored; a
-  branch made from another of origin's branches (`-b x origin/y`) follows nothing.
+- [ ] `checkout <b>` where `b` is origin's branch and also a path (Git refuses it as ambiguous);
+  a branch made from another of origin's branches (`-b x origin/y`) follows nothing.
 - [ ] `NV_*` limits given a value that is not a number are taken as not given.
 
 ### From the third pass
@@ -77,14 +67,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
-- [ ] `switch` and `checkout` against what the index holds: where the index already has what the
-  target has (`-AAA`, `-ABA`, `AA-B`, `AB-B`, `ABBB`, `ABCB`, as HEAD/index/disk/target), nv refuses
-  where Git switches; with a file staged as the target has it and the disk as HEAD (`ABAB`), nv
-  writes the target's over the disk where Git keeps it; a file deleted on disk that HEAD and the
-  target have (`-A-A`) is written back.
-- [ ] `git branch <new>` on a branch whose name is also a tag's: Git fails ("ambiguous object
-  name"), nv makes the branch. `diff` of an ambiguous name warns three times; a ref whose name is
-  the start of an object's id is taken without Git's warning.
+- [ ] `diff` of an ambiguous name warns three times; a ref whose name is the start of an
+  object's id is taken without Git's warning.
 - [ ] While an undo cut short waits to be finished, `git status` says nothing of it.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
@@ -97,7 +81,6 @@ binary; each item gets a failing test or Git case before its fix.
   `.nv-<pid>-<n>` beside the file.
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
-- [ ] `show` of a tag with an empty message prints a blank line Git does not.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and not the
   branch).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).

@@ -62,3 +62,8 @@
 60-aliases.sh
 61-no-verify.sh
 62-a-directory-and-a-link-change-places.sh
+63-a-switch-against-what-the-index-holds.sh
+64-a-name-that-is-two-things.sh
+65-the-empty-tree.sh
+66-what-a-merge-and-a-commit-say.sh
+67-said-from-where-it-is-run.sh
