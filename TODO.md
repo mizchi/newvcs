@@ -56,7 +56,6 @@ binary; each item gets a failing test or Git case before its fix.
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 - [ ] A header with two spaces before the date is refused where Git 2.43 takes it (Git never
   writes one); 8 union merges in 1,100 random cases are refused where Git merges by union.
-- [ ] `merge origin` and other revisions nv does not look for are refused naming `rev-parse`.
 
 ### From the fourth pass
 

@@ -2884,6 +2884,10 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
   (the same case): `checkout docs` is refused as Git refuses it, where nv
   took it for the path and said nothing; `checkout docs --` makes the
   branch (it was refused as files of another commit).
+- A revision nv does not look for (`origin`, `HEAD@{1}`, `:/text`,
+  `HEAD^2`) is refused as that revision, whatever command it was given
+  to: `merge origin` was refused as `git rev-parse origin`, a command
+  nobody had run.
 - **A merge refused over what is staged writes back a file staged as new
   and then removed** (case 80), as Git does by setting the state aside
   and putting it back. Nothing else is touched: a file staged as changed

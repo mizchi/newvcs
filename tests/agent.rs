@@ -555,6 +555,21 @@ fn a_limit_that_is_not_a_number_is_refused() {
   ok(&dir, "NV_TIMEOUT=0 NV_LOCK_TIMEOUT= NV_HTTP_TIMEOUT=' 30 ' $NV snapshot .");
 }
 
+/// A revision nv does not look for is refused as that, whatever command it was given to: `merge
+/// origin` was refused as `git rev-parse origin`, a command nobody had run.
+#[test]
+fn a_revision_that_is_not_looked_for_is_refused_as_one() {
+  let dir = workspace("revisions-refused");
+  for (command, spec) in
+    [("merge origin", "origin"), ("log HEAD@{1}", "HEAD@{1}"), ("diff :/base", ":/base"), ("rev-parse HEAD^2", "HEAD^2")]
+  {
+    let (code, said) = code_of(&dir, &format!("$NV git {command}"));
+    assert_eq!(code, 125, "{command}: {said}");
+    assert!(said.contains(&format!("the revision `{spec}`")) && said.contains("not supported"), "{command}: {said}");
+    assert!(!said.contains("git rev-parse"), "{command}: {said}");
+  }
+}
+
 /// Beside a Git repository `nv git` hands the command to Git. Where the `git` it finds is nv
 /// itself (a shim of that name before Git on `PATH`, and nothing saying where the real one is),
 /// the command went from one to the other without end, each a new process with a limit of its

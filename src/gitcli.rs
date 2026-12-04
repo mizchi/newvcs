@@ -60,6 +60,12 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   Err(Fail { code: UNSUPPORTED, message: format!("nv: `git {what}{close} is not supported") })
 }
 
+/// A revision nv does not look for, refused as what it is: the command it was given to may be
+/// any (`merge origin` was refused as `git rev-parse origin`, which nobody had run).
+fn unsupported_revision<T>(spec: &str, why: &str) -> Res<T> {
+  Err(Fail { code: UNSUPPORTED, message: format!("nv: the revision `{spec}` ({why}) is not supported") })
+}
+
 /// The empty tree: an object Git always has, though nothing stores it. The tree of a commit of
 /// no files, and known by its id wherever a tree is named (thirteenth round).
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -632,15 +638,15 @@ impl Repo {
       });
     }
     if spec.contains("@{") {
-      return unsupported(format_args!("rev-parse {spec}` (where a ref was before)"));
+      return unsupported_revision(spec, "where a ref was before");
     }
     if spec.starts_with(":/") || spec.contains("^{/") || (spec.starts_with(':') && spec[1..].starts_with(|c: char| c.is_ascii_digit())) {
-      return unsupported(format_args!("rev-parse {spec}` (a commit found by its message, or a stage of the index)"));
+      return unsupported_revision(spec, "a commit found by its message, or a stage of the index");
     }
     // `<rev>:<path>` is what that commit has at the path: a file or a directory.
     if let Some((rev, path)) = spec.split_once(':') {
       if rev.is_empty() {
-        return unsupported(format_args!("rev-parse {spec}` (what the index has at a path)"));
+        return unsupported_revision(spec, "what the index has at a path");
       }
       let commit = self.resolve(rev)?;
       let missing = || Fail { code: 128, message: format!("fatal: path '{path}' does not exist in '{rev}'") };
@@ -704,7 +710,7 @@ impl Repo {
           || name.starts_with("refs/")
           || ["FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE"].contains(&name)))
     {
-      return unsupported(format_args!("rev-parse {spec}` (a revision nv does not look for this way)"));
+      return unsupported_revision(spec, "a name nv does not look for a commit by");
     }
     let mut at = at.ok_or_else(unknown)?;
     if peeled || !steps.is_empty() {
@@ -714,7 +720,7 @@ impl Repo {
       let digits = steps[1..].find(|c: char| !c.is_ascii_digit()).map_or(steps.len(), |i| i + 1);
       let count: usize = if digits == 1 { 1 } else { steps[1..digits].parse().map_err(|_| unknown())? };
       if steps.starts_with('^') && count != 1 {
-        return unsupported(format_args!("rev-parse {spec}"));
+        return unsupported_revision(spec, "a parent other than the first");
       }
       for _ in 0..count {
         at = Commit::parents_of(&mut self.store, &at)?.first().copied().ok_or_else(unknown)?;
