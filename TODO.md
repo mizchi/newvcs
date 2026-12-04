@@ -77,10 +77,6 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
   and not the branch, exit 0: looked at again, and left refused).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
-- [ ] The test `a_publishing_that_is_killed_leaves_gits_index_with_gits_commit` kills the command
-  0.2 s after it starts and expects Git's commit to be under way by then: with every test binary
-  running at once on four cores it was not, once (nothing was committed, and nothing was lost).
-  The test's timing, not nv's: to be made to wait for the hook to start.
 
 ## From the twelfth round
 

@@ -410,11 +410,13 @@ fn a_publishing_that_is_killed_leaves_gits_index_with_gits_commit() {
   // A slow hook: the command is killed while Git's commit is under way, as a tool's time limit would.
   ok(
     &dir,
-    "printf '#!/bin/sh\\nsleep 0.4\\necho hooked >> hooked.txt; git add hooked.txt\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+    "printf '#!/bin/sh\\n: > .git/hook-started\\nsleep 0.4\\necho hooked >> hooked.txt; git add hooked.txt\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
   );
+  // Killed once the hook has started, however long the machine took to get there (a fixed 0.2 s
+  // came before Git's commit had begun, once, with every test running at the same time).
   ok(
     &dir,
-    "echo x >> a.txt; echo n > n.txt; $NV commit . m >/dev/null 2>&1 & pid=$!; sleep 0.2; kill -9 $pid; wait $pid 2>/dev/null; sleep 1.2; true",
+    "echo x >> a.txt; echo n > n.txt; $NV commit . m >/dev/null 2>&1 & pid=$!; i=0; while [ ! -e .git/hook-started ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; test -e .git/hook-started && sleep 0.1; kill -9 $pid; wait $pid 2>/dev/null; sleep 1.5; true",
   );
   // The commit was made all the same, and Git's index knows of it: nothing is staged that would undo it.
   assert_eq!(ok(&dir, "git log -1 --format=%s; git status --porcelain"), "m");
