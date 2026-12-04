@@ -19,6 +19,12 @@ binary; each item gets a failing test or Git case before its fix.
   diff of two revisions and `show --stat` 4 times, `fsck` 3.6 times, `switch` and `reset --hard`
   twice.
 
+- [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
+  directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a
+  repository of its own; nv lists it and refuses to add it ("invalid path"). And `git add
+  .GITMODULES` of a link `.gitmodules` exits 0 there. Not looked into further: no such file
+  system was at hand.
+
 ### Merge drivers
 
 - [ ] Where Git defines a driver or an attribute that nv does not read: `include.path` in the
