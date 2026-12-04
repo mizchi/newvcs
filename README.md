@@ -2819,6 +2819,15 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
 - A limit that is not a number is refused (see "How long nv waits").
 - A merge whose driver is killed fails as Git's does, with exit 2 and
   nothing of it left (128 before; case 73).
+- A commit that finds nothing to commit, on a branch gone apart from the
+  one it follows, says so without the advice to pull, which Git keeps for
+  `status` (case 74).
+- Small things the twelfth round found said differently (case 75):
+  before the first commit, `reset HEAD -- <path>` takes the path out of
+  the index, where it was refused as an unknown revision; `commit -a`
+  that finds nothing says so of the index as the commit would have had
+  it; `ls-tree <rev> .` at the top lists the top; a commit that changed
+  nothing, shown with `--pretty=format:`, ends without a newline.
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The

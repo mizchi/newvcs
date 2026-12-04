@@ -10,7 +10,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] A failed `merge` (exit 2 both sides) where a file was staged as new and then deleted: Git
   writes it back from the index, nv leaves it deleted.
-- [ ] Output: `commit` with nothing to commit adds `git pull`'s hint on a diverged branch.
 - [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
   `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
   edits, `add` of a staged file under a newly ignored directory.
@@ -99,13 +98,6 @@ scripts against the binary; each item gets a failing test or Git case before its
   abbreviated by Git; a binary file whose mode alone changed is `Bin` without byte counts.
 - [ ] Quoting the other way round: the commit summary's `rename f => été` (Git quotes), and
   "Unstaged changes after reset:" (Git does not).
-- [ ] `ls-tree [-r] <rev> .` at the top prints an empty line or an empty name; `status` from
-  inside an untracked directory prints an empty name where Git says `./`; `commit` with nothing
-  to commit from a directory names paths from the top; `rm` of a path named twice says it twice;
-  `show --pretty=format:` of a commit with no changes adds a newline; `show` of an annotated tag
-  with a format drops the blank line after the tag message; `commit -a` before the first commit
-  with an `AD` file says another thing; before the first commit `reset -q HEAD -- f` fails and
-  `rev-parse 'HEAD^{tree}'` prints nothing.
 - [ ] `mv` goes ahead where Git refuses: a directory holding an `AD` entry ("bad source").
 - [ ] Refused where Git goes ahead (safe, but scripts break, and the README does not say): `rm`
   of an `AD` file, `rm --cached` of an `MD` file, `switch` over a tracked file deleted on disk or

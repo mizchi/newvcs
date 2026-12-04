@@ -2441,7 +2441,13 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A first argument that names a commit is the commit; the rest, or all after `--`, are paths.
   let mut given = positional("reset", args);
   let explicit = args.iter().position(|a| *a == "--");
-  let before_dashes = explicit.map_or(given.len(), |at| positional("reset", &args[..at]).len());
+  let mut before_dashes = explicit.map_or(given.len(), |at| positional("reset", &args[..at]).len());
+  // Before the first commit `HEAD` names nothing, and Git's reset takes it for a commit with no
+  // files: paths are taken out of the index (twelfth round: refused as an unknown revision).
+  if repo.ws.head.is_none() && before_dashes > 0 && given.first() == Some(&"HEAD") {
+    given.remove(0);
+    before_dashes -= 1;
+  }
   if let Some(Err(refusal)) = given.first().filter(|_| before_dashes > 0).map(|spec| repo.resolve(spec))
     && refusal.code == UNSUPPORTED
   {
@@ -2727,7 +2733,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
         }
       }
       let (lines, untracked) = status_lines(&mut repo)?;
-      out(long_status(&mut repo, &lines, &untracked)?.as_bytes());
+      out(as_commit_says(long_status(&mut repo, &lines, &untracked)?).as_bytes());
       return Ok(1);
     }
     let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
@@ -2807,8 +2813,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
-    repo.set_staged(&staged_before)?;
-    // There is nothing to commit, and why is what status says.
+    // There is nothing to commit, and why is what status says: of the index as the commit
+    // would have had it (with `-a`, a file added and then removed is in it no more), which is
+    // then put back as it was (twelfth round: said of the index as it was before).
     let (mut lines, mut untracked) = status_lines(&mut repo)?;
     // Told from where the command is run, as `status` tells them.
     for line in &mut lines {
@@ -2819,7 +2826,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       *path = repo.shown(path);
     }
     // What `status` calls "No commits yet", a commit that finds nothing calls the commit it is not.
-    out(long_status(&mut repo, &lines, &untracked)?.replacen("\nNo commits yet\n", "\nInitial commit\n", 1).as_bytes());
+    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("\nNo commits yet\n", "\nInitial commit\n", 1);
+    repo.set_staged(&staged_before)?;
+    out(said.as_bytes());
     return Ok(1);
   }
   // Asked after there is known to be something to commit, as Git asks (thirteenth round).
@@ -3026,6 +3035,13 @@ fn branch_line(repo: &mut Repo) -> Res<String> {
       format!("## {branch}...{name}{apart}\n")
     }
   })
+}
+
+/// What `status` says, as a commit that finds nothing to commit says it: of a branch that has
+/// gone apart from the one it follows, without the advice to pull, which Git gives in `status`
+/// alone (case 74).
+fn as_commit_says(status: String) -> String {
+  status.replacen("  (use \"git pull\" if you want to integrate the remote branch with yours)\n", "", 1)
 }
 
 /// `git status` in full, in Git's words.
@@ -4007,7 +4023,10 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   format_spoken(args)?;
   let format = format_of(args);
   out(described(&mut repo, &id, format)?.as_bytes());
-  if format.is_some_and(|format| !format.is_empty()) {
+  // A format that separates (`format:`) ends its line only where something follows: a commit
+  // that changed nothing is shown without a newline at its end (twelfth round).
+  let ends_later = format.is_some_and(|format| !format.is_empty()) && format_separates(args) && commit.parents.len() <= 1;
+  if format.is_some_and(|format| !format.is_empty()) && !ends_later {
     println!();
   }
   // A merge that needed no decisions has nothing of its own to show: an empty line stands for it.
@@ -4036,6 +4055,9 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
   };
   if !changes.is_empty() {
+    if ends_later {
+      println!();
+    }
     if spaced {
       println!();
     }
@@ -4085,7 +4107,7 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported("ls-tree` of a path above where it is run, or of `<rev>:<path>` from below the top");
   }
   // `.` is the directory the command was run in, listed: the same as no path at all.
-  let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "." && !repo.prefix.is_empty()));
+  let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "."));
   let top = if by_path {
     let id = repo.resolve_any(spec)?;
     if repo.store.kind_of(&id)? != Some(Kind::Tree) {
