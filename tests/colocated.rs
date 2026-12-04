@@ -459,6 +459,37 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
   assert_eq!(ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'"), "150");
 }
 
+/// The step that makes Git's commit outlives the command that started it, by design: killed, the
+/// command leaves the step committing. The next command waits for that step before it asks
+/// whether a Git is running: a lock of Git's that is there while the step lives is the step's
+/// Git, not somebody else's. (Seen once on macOS in CI as Git a commit ahead of nv, after a
+/// hundred killed commits and one that was refused over the ref's lock and said so to nobody.)
+#[test]
+fn a_commit_waits_for_the_step_a_killed_commit_left_committing() {
+  let dir = adopted("waits-for-the-step");
+  // A hook that holds Git's commit for a while, a lock of Git's there meanwhile, as one is while
+  // Git writes a ref.
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n: > .git/hook-started\\n: > .git/HEAD.lock\\nsleep 2\\nrm -f .git/HEAD.lock\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(
+    &dir,
+    "echo first >> a.txt; $NV commit . first >/dev/null 2>&1 & pid=$!; i=0; while [ ! -e .git/hook-started ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; test -e .git/hook-started && kill -9 $pid; wait $pid 2>/dev/null; test -e .git/HEAD.lock",
+  );
+  // The command is gone and its step is in the hook still. The next commit is made once the
+  // step's is, and on it.
+  let said = ok(&dir, "rm .git/hooks/pre-commit && echo second > new.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
+  // A lock of Git's with no step of nv's alive is somebody else's Git, or one that was stopped:
+  // refused at once, as before, with nothing touched.
+  let out = sh(&dir, ": > .git/HEAD.lock && echo third >> a.txt && $NV commit . third");
+  assert!(!out.status.success() && text(&out).contains("Git's lock `.git/HEAD.lock` is there"), "{}", text(&out));
+  assert_eq!(ok(&dir, "rm .git/HEAD.lock && git log --format=%s -1"), "second");
+}
+
 #[test]
 fn a_publishing_that_is_killed_leaves_gits_index_with_gits_commit() {
   let dir = adopted("killed-late");

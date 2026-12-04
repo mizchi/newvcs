@@ -199,9 +199,17 @@ fn busy(root: &Path) -> Option<&'static str> {
 /// A lock of Git's that is there: another Git is running, or one was stopped and left it. Git
 /// refuses to write what it locks, and nv refuses before writing anything, files included,
 /// rather than half-way through. The index, HEAD, and the branch HEAD is on.
+///
+/// The Git that the committing step of an earlier publishing runs is nv's own: that step
+/// outlives a command that was killed, and is waited for first, as long as a lock is. (Seen on
+/// macOS in CI: the commit after a killed one found the ref locked by the Git its step was still
+/// running, refused, and left Git a commit ahead once that step was done.)
 pub fn locked(root: &Path) -> Result<()> {
   if !shared(root) {
     return Ok(());
+  }
+  if let Ok(step) = std::fs::File::options().append(true).open(meta(root, "publishing.lock")) {
+    crate::limits::lock(&step, "an earlier publishing's commit")?;
   }
   let dir = root.join(".git");
   let mut locks = vec![PathBuf::from("index.lock"), PathBuf::from("HEAD.lock")];

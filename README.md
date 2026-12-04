@@ -3027,6 +3027,18 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   read: a commit of 5,000 changed files of 200 lines (4-core Linux VM,
   tmpfs, medians of 8 against the binary before, in turn) takes 155 ms
   before and 154 after as `nv git commit`, 247 and 225 as `nv commit`.
+- **A commit waits for the step a killed commit left committing.** Beside
+  Git, the commit is made by a step that outlives the command, so that a
+  kill does not leave a commit made and an index that has not heard of
+  it. The next `nv commit` asked whether a Git was running before it
+  waited for that step, and so could find the ref locked by the Git its
+  own step was running: refused ("another Git is running"), and Git a
+  commit ahead of nv once the step was done, until the next command took
+  it in. A step that lives is waited for first, as long as a lock is; a
+  lock of Git's with no step alive is refused at once, as before. Seen
+  once on macOS in CI, after a hundred killed commits (the test had not
+  kept what the refused commit said); made to happen with a hook that
+  holds the step, which is the test.
 - **A pager left open does not hold the workspace.** A command that only
   looks writes what it found after it has let go of the workspace (see
   "How long nv waits"): found while measuring `ls-tree`, by two listings
