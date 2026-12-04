@@ -21,7 +21,7 @@ fn sh(dir: &Path, script: &str) -> String {
       .env("GIT_CONFIG_GLOBAL", "/dev/null")
       .env("GIT_CONFIG_SYSTEM", "/dev/null"),
   );
-  assert!(out.status.success(), "{script}\n{}", String::from_utf8_lossy(&out.stderr));
+  assert!(out.status.success(), "{script}\nfailed ({}):\n{}", out.status, String::from_utf8_lossy(&out.stderr));
   String::from_utf8(out.stdout).unwrap()
 }
 
@@ -426,7 +426,8 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         if [ -d whole ] && [ -n "$(ls -A whole)" ] && [ ! -e whole/.nv/workspace ]; then
           stopped=$((stopped+1))
           [ -e whole/.nv/checking-out ] || bare=$((bare+1))
-          {nv} checkout store HEAD whole > ../said 2>&1; grep -q 'stopped before it was done' ../said && said=$((said+1))
+          {nv} checkout store HEAD whole > ../said 2>&1 || true
+          if grep -q 'stopped before it was done' ../said; then said=$((said+1)); fi
         fi
       done
       # What a kill left beside the directory is removed by the next checkout made there.
