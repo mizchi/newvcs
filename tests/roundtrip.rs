@@ -341,8 +341,14 @@ fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_s
       ( {nv} git diff; echo $? > ../diff-ended ) | perl -e '
         read(STDIN, $b, 1) or exit 1; open(F, ">", "../read-some"); close F;
         $n = 0; until (-e "../probed" || $n++ > 600) {{ select(undef, undef, undef, 0.05) }}
+        # Never told that the other command had asked: nothing more is read, and what is
+        # counted is not the size of the change.
+        -e "../probed" or do {{ print "the reader was never told to go on\n"; exit 1 }};
         $all = 1; while ($r = read(STDIN, $b, 65536)) {{ $all += $r }} print "$all\n"' > ../counted 2>&1 &
+      reader=$!
       n=0; until [ -e ../read-some ] || [ $n -ge 600 ]; do n=$((n+1)); perl -e 'select(undef,undef,undef,0.05)'; done
+      # A reader that read nothing in all that time: the test has nothing to say, and says so.
+      if [ ! -e ../read-some ]; then echo "the reader read nothing"; kill $reader 2>/dev/null || true; wait; exit 1; fi
       if NV_LOCK_TIMEOUT=1 {nv} record . sub/d1/a-file-with-a-name-of-some-length-1 >/dev/null 2>&1; then echo free; else echo held; fi
       : > ../probed; wait
       echo "$(cat ../counted) $(wc -c < ../whole-diff | tr -d ' ') $(cat ../diff-ended)"
@@ -371,10 +377,17 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &dir,
     &format!(
       r##"
-      mkdir repo && cd repo && git init -q -b main .
+      mkdir repo
+      cd repo
+      git init -q -b main .
       i=0; while [ $i -lt 3000 ]; do mkdir -p sub/d$((i%40)); echo "file $i" > sub/d$((i%40))/f$i; i=$((i+1)); done
-      git add -A && git commit -q -m seed && echo more > sub/more && git add -A && git commit -q -m more
-      cd .. && {nv} import repo store >/dev/null
+      git add -A
+      git commit -q -m seed
+      echo more > sub/more
+      git add -A
+      git commit -q -m more
+      cd ..
+      {nv} import repo store >/dev/null
       "##
     ),
   );
@@ -390,7 +403,7 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         if [ -d out ] && [ ! -e out/.nv/workspace ] && [ -n "$(ls -A out)" ]; then
           half=$((half+1))
           # Finished by the next checkout of it, and then what a checkout of it is.
-          if {nv} checkout store HEAD out sub > ../said 2>&1 && diff -r --no-dereference -x .nv out fresh >/dev/null; then said=$((said+1)); fi
+          if {nv} checkout store HEAD out sub > last.said 2>&1 && diff -r --no-dereference -x .nv out fresh >/dev/null; then said=$((said+1)); fi
           [ -z "$(find out -name '.nv-*' -not -path 'out/.nv/*')" ] || stray=$((stray+1))
         fi
       done; echo "$half $stray $said"
@@ -453,7 +466,8 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
         left=$((left + $(ls store/trees 2>/dev/null | grep -c "tmp$pid" || true)))
       done
-      rm -rf whole && {nv} checkout store $(git -C repo rev-parse HEAD~1) whole >/dev/null
+      rm -rf whole
+      {nv} checkout store $(git -C repo rev-parse HEAD~1) whole >/dev/null
       echo "$left $(ls store/trees | grep -c 'tmp' || true)"
       "##
     ),
@@ -479,11 +493,14 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         if [ -d whole ] && [ -n "$(ls -A whole)" ] && [ ! -e whole/.nv/workspace ]; then
           stopped=$((stopped+1))
           [ -e whole/.nv/checking-out ] || bare=$((bare+1))
-          if {nv} checkout store HEAD whole > ../said 2>&1 && diff -r --no-dereference -x .nv whole ready >/dev/null; then said=$((said+1)); fi
+          if {nv} checkout store HEAD whole > last.said 2>&1 && diff -r --no-dereference -x .nv whole ready >/dev/null; then said=$((said+1)); fi
         fi
       done
       # What a kill left beside the directory is removed by the next checkout made there.
-      rm -rf whole && {nv} checkout store HEAD whole >/dev/null && test -e whole/.nv/workspace && test ! -e whole/.nv/checking-out
+      rm -rf whole
+      {nv} checkout store HEAD whole >/dev/null
+      test -e whole/.nv/workspace
+      test ! -e whole/.nv/checking-out
       echo "$bare $stopped $said $(ls -A | grep -c 'nv-checkout' || true) $(find whole/sub -type f | wc -l)"
       "##
     ),
@@ -540,14 +557,29 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
     &dir,
     &format!(
       r##"
-      mkdir repo && cd repo && git init -q -b main .
+      mkdir repo
+      cd repo
+      git init -q -b main .
       i=0; while [ $i -lt 400 ]; do mkdir -p sub/d$((i%8)); echo "file $i" > sub/d$((i%8))/f$i; i=$((i+1)); done
       echo top > top
-      printf '#!/bin/sh\n' > sub/d0/run && chmod +x sub/d0/run && ln -s f0 sub/d0/link
-      echo '*.crlf text eol=crlf' > sub/.gitattributes && printf 'one\ntwo\n' > sub/d0/t.crlf
-      git add -A 2>/dev/null && git commit -q -m seed && echo more > sub/more && git add -A 2>/dev/null && git commit -q -m more
-      cd .. && {nv} import repo store >/dev/null
-      {nv} checkout store HEAD ref sub >/dev/null && {nv} checkout store HEAD ref-whole >/dev/null
+      printf '#!/bin/sh\n' > sub/d0/run
+      chmod +x sub/d0/run
+      ln -s f0 sub/d0/link
+      echo '*.crlf text eol=crlf' > sub/.gitattributes
+      printf 'one\ntwo\n' > sub/d0/t.crlf
+      git add -A 2>/dev/null
+      # A link to another repository: a directory in a checkout, and not one of its files.
+      git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,sub/d0/module
+      git commit -q -m seed
+      echo more > sub/more
+      git add sub/more
+      git commit -q -m more
+      test "$(git ls-tree HEAD sub/d0/module | cut -c1-6)" = 160000
+      cd ..
+      {nv} import repo store >/dev/null
+      {nv} checkout store HEAD ref sub >/dev/null
+      {nv} checkout store HEAD ref-whole >/dev/null
+      test -d ref/sub/d0/module
       test "$(od -An -c ref/sub/d0/t.crlf | tr -d ' \n')" = 'one\r\ntwo\r\n'
       "##
     ),
@@ -559,8 +591,10 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
       &format!(
         r##"
         if NV_DIE_AT=checkout-noted {nv} checkout store HEAD {name} sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
-        test -f {name}/.nv/checking-out && test ! -e {name}/.nv/workspace
-        mkdir -p {name}/sub && for d in {with}; do cp -a ref/sub/$d {name}/sub/; done
+        test -f {name}/.nv/checking-out
+        test ! -e {name}/.nv/workspace
+        mkdir -p {name}/sub
+        for d in {with}; do cp -a ref/sub/$d {name}/sub/; done
         "##
       ),
     )
@@ -571,9 +605,14 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
       &dir,
       &format!(
         r##"
-        diff -r --no-dereference -x .nv ref {name} && test -e {name}/.nv/workspace && test ! -e {name}/.nv/checking-out
-        test -x {name}/sub/d0/run && test "$(readlink {name}/sub/d0/link)" = f0
-        test -z "$({nv} status {name} 2>/dev/null)"
+        diff -r --no-dereference -x .nv ref {name}
+        test -e {name}/.nv/workspace
+        test ! -e {name}/.nv/checking-out
+        test -x {name}/sub/d0/run
+        test "$(readlink {name}/sub/d0/link)" = f0
+        # Nothing changed, said by a status that ended well: one that failed says nothing too.
+        changed=$({nv} status {name} 2>/dev/null)
+        test -z "$changed"
         "##
       ),
     )
@@ -610,8 +649,12 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
       &format!(
         r##"
         {spoil}
-        if {nv} checkout store HEAD {name} sub > ../said 2>&1; then echo "went ahead"; fi; cat ../said
-        test ! -e {name}/sub/d2 && test ! -e {name}/sub/more && test -f {name}/.nv/checking-out && test ! -e {name}/.nv/workspace
+        if {nv} checkout store HEAD {name} sub > last.said 2>&1; then echo "went ahead"; fi
+        cat last.said
+        test ! -e {name}/sub/d2
+        test ! -e {name}/sub/more
+        test -f {name}/.nv/checking-out
+        test ! -e {name}/.nv/workspace
         "##
       ),
     );
@@ -650,10 +693,17 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
     &dir,
     &format!(
       r##"
-      mkdir -p unsaid/.nv && : > unsaid/.nv/lock && {nv} checkout store HEAD unsaid sub >/dev/null
-      mkdir -p halfsaid/.nv && printf 'abc123' > halfsaid/.nv/checking-out && {nv} checkout store HEAD halfsaid sub >/dev/null
-      mkdir -p halfsaid-with/.nv halfsaid-with/sub && printf 'abc123' > halfsaid-with/.nv/checking-out && echo mine > halfsaid-with/sub/more
-      if {nv} checkout store HEAD halfsaid-with sub 2>&1; then echo "went ahead"; fi; test "$(cat halfsaid-with/sub/more)" = mine
+      mkdir -p unsaid/.nv
+      : > unsaid/.nv/lock
+      {nv} checkout store HEAD unsaid sub >/dev/null
+      mkdir -p halfsaid/.nv
+      printf 'abc123' > halfsaid/.nv/checking-out
+      {nv} checkout store HEAD halfsaid sub >/dev/null
+      mkdir -p halfsaid-with/.nv halfsaid-with/sub
+      printf 'abc123' > halfsaid-with/.nv/checking-out
+      echo mine > halfsaid-with/sub/more
+      if {nv} checkout store HEAD halfsaid-with sub 2>&1; then echo "went ahead"; fi
+      test "$(cat halfsaid-with/sub/more)" = mine
       "##
     ),
   );
@@ -669,16 +719,106 @@ fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
     ),
   );
   whole("twice");
+  // Two checkouts that both found the directory empty: the first is killed with its files
+  // written, and the second, which waited for it, finds what the first left and not the empty
+  // directory it had looked at. Of another commit, it refuses; it wrote its files over the
+  // first's, and left a workspace with files of both (a reviewer of the pull request).
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir raced
+      ( NV_PAUSE_AT=checkout-looked {nv} checkout store $(git -C repo rev-parse HEAD~1) raced sub > second.said 2>&1; echo $? > second.ended ) &
+      perl -e 'select(undef,undef,undef,0.3)'
+      if NV_DIE_AT=checkout-written {nv} checkout store HEAD raced sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      wait
+      cat second.said; echo "ended $(cat second.ended)"
+      test -e raced/sub/more
+      test ! -e raced/.nv/workspace
+      "##
+    ),
+  );
+  assert!(said.contains("of another commit") && !said.contains("ended 0"), "{said}");
+  // Of the same commit, the second finishes what the first left, having looked at each file.
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir raced-same
+      ( NV_PAUSE_AT=checkout-looked {nv} checkout store HEAD raced-same sub > second.said 2>&1; echo $? > second.ended ) &
+      perl -e 'select(undef,undef,undef,0.3)'
+      if NV_DIE_AT=checkout-written {nv} checkout store HEAD raced-same sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      wait
+      cat second.said
+      echo "ended $(cat second.ended)"
+      "##
+    ),
+  );
+  assert!(said.contains("finished") && said.contains("405 of them were there") && said.contains("ended 0"), "{said}");
+  whole("raced-same");
+  // Killed with its index written and before it was a workspace: still a checkout that was
+  // stopped, and finished as one.
+  sh(
+    &dir,
+    &format!(
+      r##"
+      if NV_DIE_AT=checkout-indexed {nv} checkout store HEAD indexed sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      test -f indexed/.nv/checking-out
+      test ! -e indexed/.nv/workspace
+      {nv} checkout store HEAD indexed sub >/dev/null
+      "##
+    ),
+  );
+  whole("indexed");
+  // Killed when it had become a workspace: one that knows its files, so that an edit is one to
+  // a look at what is tracked. (The workspace was said before its index was written: a kill
+  // between left one with no index, to which nothing it tracked had changed, and everything
+  // was new.)
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      if NV_DIE_AT=checkout-saved {nv} checkout store HEAD saved sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      test -e saved/.nv/workspace
+      test -f saved/.nv/checking-out
+      echo edited >> saved/sub/d1/f1
+      {nv} since saved base --tracked
+      {nv} status saved 2>/dev/null
+      # The note of its making, which the kill left, goes with the first thing recorded.
+      {nv} snapshot saved >/dev/null
+      test ! -e saved/.nv/checking-out
+      "##
+    ),
+  );
+  assert_eq!(said.trim_end(), "M sub/d1/f1\nM sub/d1/f1", "{said}");
+  // A name as long as a name may be: what is made beside the directory has a name of its own
+  // length, not the directory's and more.
+  sh(
+    &dir,
+    &format!(
+      r##"
+      long=$(perl -e 'print "n" x 250')
+      {nv} checkout store HEAD "$long" >/dev/null
+      test -e "$long/.nv/workspace"
+      test -z "$(ls -A | grep nv-checkout || true)"
+      "##
+    ),
+  );
   // A whole checkout, killed with its files in place and before it was a workspace.
   let said = sh(
     &dir,
     &format!(
       r##"
       if NV_DIE_AT=checkout-placed {nv} checkout store HEAD all >/dev/null 2>&1; then echo "not killed"; exit 1; fi
-      test -e all/top && test -f all/.nv/checking-out && test ! -e all/.nv/workspace
+      test -e all/top
+      test -f all/.nv/checking-out
+      test ! -e all/.nv/workspace
       {nv} checkout store HEAD all
-      diff -r --no-dereference -x .nv ref-whole all && test -e all/.nv/workspace && test ! -e all/.nv/checking-out
-      test -z "$({nv} status all 2>/dev/null)"
+      diff -r --no-dereference -x .nv ref-whole all
+      test -e all/.nv/workspace
+      test ! -e all/.nv/checking-out
+      changed=$({nv} status all 2>/dev/null)
+      test -z "$changed"
       "##
     ),
   );

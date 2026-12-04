@@ -1818,6 +1818,21 @@ fn a_publish_that_stopped_names_a_way_on_the_workspace_has() {
   );
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "tail -1 a.txt").1, "theirs again\n");
+  // Where the path is the file that declares the conditions, what it says here is not what it
+  // will say once it is as the ref has it: gone, there are none, and `nv checkpoint` has nothing
+  // to run. The way on is the command that commits whatever the file then says (the same
+  // reviewer, on that fix).
+  assert_eq!(run("w1", "$NV sync . >/dev/null && rm nv.toml && $NV commit . 'No conditions' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run(
+    "w2",
+    "printf '[checks.unit]\nrun = \"true\"\n\n[commit]\neach = true\n' > nv.toml && $NV commit . 'Each' >/dev/null && $NV publish .",
+  );
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("cannot be merged as text: nv.toml"), "{said}");
+  assert!(said.contains("`nv commit <dir> <message>`") && !said.contains("nv checkpoint"), "{said}");
+  let (code, said) =
+    run("w2", "$NV fetch . >/dev/null && rm nv.toml && $NV commit . 'As the ref has it: none' >/dev/null && $NV publish .");
+  assert_eq!(code, 0, "{said}");
 }
 
 /// A sync leaves out of the workspace's own commit a file it leaves holding both versions; the
@@ -3576,6 +3591,39 @@ fn a_file_left_to_settle_is_one_until_the_markers_it_was_given_are_gone() {
     );
     assert_eq!(code, 0, "{said}");
   }
+}
+
+/// The files a sync left to settle are listed, and the length of the markers each was given is
+/// noted beside the list. When one was settled the lengths were written without it and then the
+/// list: killed between the two, the file was still listed and had no length, so that its
+/// markers, put back, were looked for at the length the rules give now, not found, and the file
+/// taken for settled. A listed file has its length at every moment (a reviewer of the pull
+/// request).
+#[test]
+fn a_file_still_listed_as_left_to_settle_keeps_the_length_of_its_markers() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unsettled-order");
+  let theirs = "sed -i 's/^1$/W1/' a.txt && echo W1 > b.txt && echo '*.txt conflict-marker-size=11' > .gitattributes && $NV git add . && $NV git commit -qm w1 && $NV git push -q";
+  assert_eq!(run("w1", theirs).0, 0);
+  run("w2", "sed -i 's/^1$/W2/' a.txt; echo W2 > b.txt; $NV sync . >/dev/null 2>&1; true");
+  let both = run("w2", "cat a.txt b.txt").1;
+  // Written with the length the rules gave before the sync; the rules it brought give another.
+  assert_eq!(both.matches("<<<<<<< yours\n").count(), 2, "{both}");
+  assert_eq!(run("w2", "cat .gitattributes").1, "*.txt conflict-marker-size=11\n");
+  // One of the two is settled, and the command that takes it off the list is killed between
+  // the two notes.
+  let (code, said) =
+    run("w2", "cp a.txt ../a-both && printf 'W1W2\\n2\\n3\\n4\\n5\\n6\\n' > a.txt && NV_DIE_AT=unsettled-noted $NV commit . one-settled");
+  assert!(code != 0 && !said.contains("b.txt"), "killed where it was meant to be: {code} {said}");
+  // Its markers are put back: it is a file with both versions, to every command.
+  run("w2", "cp ../a-both a.txt");
+  let (code, said) = run("w2", "$NV commit . both");
+  assert!(code != 0 && said.contains("a.txt") && said.contains("b.txt"), "`nv commit` took a file with both versions: {said}");
+  let (code, said) = run("w2", "$NV git commit -qam both");
+  assert!(code != 0 && said.contains("both versions"), "`nv git commit` took a file with both versions: {said}");
 }
 
 /// Found by the oracle of `formal/stop`: an arrival killed after its note, the file edited, the

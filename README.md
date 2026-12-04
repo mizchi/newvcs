@@ -3129,6 +3129,25 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
     it is, not for its name.* A directory named as a checkout names its
     own (`.<name>.nv-checkout-<pid>`, of a process that is gone) was
     removed with everything in it, whoever had made it.
+  - *A file listed as left to settle has the length of its markers at
+    every moment.* When one of two such files was settled, the lengths
+    were written without it before the list was: a kill between the two
+    left it listed with no length, and its markers, put back, were then
+    looked for at the length the rules give now. The lengths are written
+    for the files listed until now and those to be listed, then the
+    list, then the lengths of the listed alone (`NV_DIE_AT` between).
+  - *The way on from a publish that stopped, where the file that
+    declares the conditions is the path that stopped it.* What `nv.toml`
+    says in the workspace is not what it says once it is as the ref has
+    it (gone there, it declares nothing, and `nv checkpoint` has nothing
+    to run): the way named is `nv commit`.
+  - *The copy of a tree does not start for a command that is gone.* On
+    Linux the `cp` a checkout runs asks to be killed with the command
+    that started it; a command killed before `cp` had asked was not
+    there to be told of. `cp` now looks, once it has asked, whether that
+    command is still its parent, and does not start otherwise. (No test
+    makes a kill fall between a fork and the two calls after it; the
+    kills of the checkout tests fall where they fall.)
   What is said still costs nothing that shows (the tree and history of
   the lines above, made again; 4-core Linux VM, tmpfs, medians of 61
   against the binary before, in turn, three rounds, read through a
@@ -3180,8 +3199,24 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   into it is refused, and says which commit it is of. While a checkout
   makes a directory it holds it, as a command holds a workspace: a
   second checkout of it waits, and then finds a workspace and refuses.
+  What the directory is, is asked once it is held, by both: of two
+  checkouts that found it empty, the second, where the first was killed
+  with files written, finishes what is there (the same commit) or
+  refuses (another), and does not write its files over them as it did
+  when the look before the wait was believed (a reviewer of the pull
+  request, as the next three). The directory becomes a workspace last,
+  with its index written: killed between the two it was a workspace
+  with no index, to which nothing it tracked had changed and every file
+  was new; it is a checkout that was stopped until then. The note a
+  kill after that leaves is removed by the first snapshot. The files
+  that were there are counted as files: a link to another repository is
+  a directory and none of them. And what a whole checkout makes beside
+  its target is named for the target only while that leaves the name
+  room (200 bytes), and for a hash of its name beyond: a directory with
+  a name of 250 bytes could not be checked out into.
   Made to happen at each place a kill leaves something (`NV_DIE_AT`:
-  the note written, the files written, a whole tree put in place), and
+  the note written, the files written, the index written, the workspace
+  said, a whole tree put in place), and
   in the random kills of the two tests before it: every directory a
   kill left with something in it is finished and is then the tree.
   Holding the directory costs a checkout nothing that shows (19,600
@@ -3192,7 +3227,16 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   after. Finishing a whole checkout of those files that was stopped
   with all of them there, each read and compared, takes 111 to 116 ms
   (five runs); one of the directory with 28 of its files there, 11 to
-  13 ms (three).
+  13 ms (three). Measured again with what the review changed, the same
+  tree made again on that VM on a slower day, against the same binary
+  before (medians of 15, in turn, two rounds, twice): a whole checkout
+  198.7, 230.3, 205.8 and 205.0 ms before, 203.7, 205.7, 206.5 and
+  192.4 after; the directory 16.3, 16.2, 14.7 and 16.3 ms before, 16.5,
+  16.4, 13.9 and 15.8 after; finishing the whole one 131 to 157 ms
+  (five), the directory's 13 to 17 ms (three). A trusting snapshot,
+  which now also takes away a note a killed checkout left (medians of
+  101, three rounds): 3.02, 2.96 and 2.94 ms before, 2.58, 2.51 and
+  2.68 after.
 - **Rules of what is left out that nothing was noted of are a reason to
   look once.** The rules that are not files of the tree (`.nv/exclude`,
   Git's `info/exclude`) are noted when a snapshot is taken, and a

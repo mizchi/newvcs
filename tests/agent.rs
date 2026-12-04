@@ -1797,7 +1797,7 @@ fn rules_outside_the_tree_that_nothing_was_noted_of_are_a_reason_to_look_once() 
   // reported, whether a checkout made it or `git init` (which made this one).
   ok(
     &dir,
-    "$NV checkout .nv/store $($NV git rev-parse HEAD) ../agent-rules-unnoted-co >/dev/null && cd ../agent-rules-unnoted-co && echo u > d/unreported && echo a2 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null",
+    "rm -rf ../agent-rules-unnoted-co && $NV checkout .nv/store $($NV git rev-parse HEAD) ../agent-rules-unnoted-co >/dev/null && cd ../agent-rules-unnoted-co && echo u > d/unreported && echo a2 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null",
   );
   assert_eq!(ok(&dir, "cd ../agent-rules-unnoted-co && $NV since . base --recorded"), "M a.txt");
   // And a rule made there before its first snapshot, and taken away again, is a change from none.

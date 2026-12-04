@@ -1413,7 +1413,11 @@ fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
   // Who commits it: the conditions, where the workspace declares some and has what passes them
   // committed (`[commit] each`). Where it declares none `nv checkpoint` has nothing to run and
   // says so, and where they only run it commits nothing: there the writer commits.
-  let conditions = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|config| !config.checks.is_empty() && config.commit_each);
+  // And where the file that declares them is itself one of the paths, what it says here is not
+  // what it says once it is as the ref has it (gone, it declares none): the writer commits.
+  let theirs = paths.rsplit(": ").next().is_some_and(|named| named.split(", ").any(|path| path == "nv.toml"));
+  let conditions =
+    !theirs && newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|config| !config.checks.is_empty() && config.commit_each);
   let committed = if conditions { "have that committed (`nv checkpoint <dir>`)" } else { "commit that (`nv commit <dir> <message>`)" };
   eprintln!(
     "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), {committed}, and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."

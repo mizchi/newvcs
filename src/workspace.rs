@@ -225,10 +225,17 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
   #[cfg(target_os = "linux")]
   {
     use std::os::unix::process::CommandExt;
-    // SAFETY: `prctl` is safe to call between fork and exec.
+    // A command killed before its child had asked to be told is not told: the child looks,
+    // once it has asked, whether the command is still its parent, and does not start the copy
+    // for one that is gone (a reviewer of the pull request).
+    let asked_by = std::process::id();
+    // SAFETY: `prctl` and `getppid` are safe to call between fork and exec, and nothing is
+    // allocated there.
     unsafe {
-      cp.pre_exec(|| {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+      cp.pre_exec(move || {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() as u32 != asked_by {
+          return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
         Ok(())
       })
     };
@@ -1414,6 +1421,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     Ok(entries) => entries.flatten().all(|entry| probe_left(&entry)),
     Err(_) => !target.exists(),
   };
+  crate::limits::pause_at("checkout-looked");
   // On a file system that takes `Link` and `link` for one name, a tree that has both cannot be
   // written as it is: one would be written through the other.
   if let Some(root) = root_of(store, &commit)? {
@@ -1445,40 +1453,42 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   // What a checkout that was stopped left: its files as far as it came, a note of the commit, and
   // no workspace. The next checkout of that commit finishes it (fourth pass of the thirteenth
   // round: it was refused, and had to be removed by hand).
-  let mut finishing = false;
-  let mut noted = false;
-  if !vacant {
+  // What the directory is, asked while it is held, and acted on while it is still held: `true`
+  // where it is a checkout of this commit that was stopped, to be finished; `false` where
+  // nothing is in it but what a checkout makes before it has said what it is. Anything else is
+  // not this checkout's to write into.
+  let stopped_here = || -> Result<bool> {
     let meta = target.join(META);
-    let note = meta.join(CHECKING_OUT);
-    if meta.join("workspace").exists() || !(note.is_file() || barely_begun(target)) {
-      return Err(taken());
-    }
-    held = Some(lock(target)?);
     if meta.join("workspace").exists() {
       return Err(taken());
     }
-    match std::fs::read(&note) {
-      Ok(of) if of == hex(&commit).as_bytes() => noted = true,
-      // Stopped while it said what it was: a note that is not all there is the last thing in a
-      // directory that has nothing else.
-      Ok(of) if of.len() < 64 && of.iter().all(u8::is_ascii_hexdigit) && barely_begun(target) => {}
-      Ok(of) if of.len() == 64 && of.iter().all(u8::is_ascii_hexdigit) => {
-        return Err(format!(
-          "{} holds a checkout of another commit that was stopped before it was done ({}). Check that commit out there again to finish it, or remove the directory and check out again.",
-          target.display(),
-          String::from_utf8_lossy(&of[..12])
-        ));
-      }
-      Ok(_) => {
-        return Err(format!(
-          "{} holds a checkout that was stopped before it was done, and is not a workspace: some of its files are there and nothing says of which commit. Remove the directory and check out again.",
-          target.display()
-        ));
-      }
-      // Stopped before it had said anything: nothing is there but what it made to say it in.
-      Err(_) => {}
+    match std::fs::read(meta.join(CHECKING_OUT)) {
+      Ok(of) if of == hex(&commit).as_bytes() => Ok(true),
+      // Stopped before it had said anything, or while it said it: a note that is not all there
+      // is the last thing in a directory that has nothing else.
+      Err(_) if barely_begun(target) => Ok(false),
+      Ok(of) if of.len() < 64 && of.iter().all(u8::is_ascii_hexdigit) && barely_begun(target) => Ok(false),
+      Ok(of) if of.len() == 64 && of.iter().all(u8::is_ascii_hexdigit) => Err(format!(
+        "{} holds a checkout of another commit that was stopped before it was done ({}). Check that commit out there again to finish it, or remove the directory and check out again.",
+        target.display(),
+        String::from_utf8_lossy(&of[..12])
+      )),
+      Ok(_) => Err(format!(
+        "{} holds a checkout that was stopped before it was done, and is not a workspace: some of its files are there and nothing says of which commit. Remove the directory and check out again.",
+        target.display()
+      )),
+      Err(_) => Err(taken()),
     }
-    finishing = true;
+  };
+  let mut finishing = false;
+  if !vacant {
+    // Said without waiting for anybody, where nothing of a checkout is there.
+    let meta = target.join(META);
+    if meta.join("workspace").exists() || !(meta.join(CHECKING_OUT).is_file() || barely_begun(target)) {
+      return Err(taken());
+    }
+    held = Some(lock(target)?);
+    finishing = stopped_here()?;
   }
   if let (true, true, Some(root)) = (prefixes.is_empty(), vacant, root_of(store, &commit)?) {
     let (tree, meta, written) = whole_tree(store, root)?;
@@ -1504,7 +1514,14 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       }
     };
     std::fs::create_dir_all(&parent).map_err(|e| fail("create", &parent, e))?;
-    let own = format!(".{}.nv-checkout-", name.to_string_lossy());
+    // Named for the target while that leaves room for the rest of the name, and for a hash of
+    // its name where it does not: a name as long as a name may be is a directory to check out
+    // into, as it was when the clone was made straight into it (a reviewer of the pull request).
+    let own = if name.len() <= 200 {
+      format!(".{}.nv-checkout-", name.to_string_lossy())
+    } else {
+      format!(".nv-checkout-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16])
+    };
     let clear = |beside: &Path| {
       let says = beside.join(CHECKING_OUT);
       let is_one = std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
@@ -1563,6 +1580,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     };
     ws.save()?;
     rules_unnoted(&ws);
+    crate::limits::die_at("checkout-saved");
     let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
     let mut done = CheckedOut { materialised: written, ..CheckedOut::default() };
     for (_, indexed) in ws.load_index().entries() {
@@ -1583,13 +1601,14 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   std::fs::create_dir_all(&meta_dir).map_err(|e| fail("create", &meta_dir, e))?;
   if held.is_none() {
     held = Some(lock(target)?);
-    // Another checkout made it a workspace while this one waited for it.
-    if meta_dir.join("workspace").exists() {
-      return Err(taken());
-    }
+    // The directory was empty when it was looked at, and that was before it was held: another
+    // checkout may have made it a workspace since, or been stopped half-way through one, of
+    // this commit or of another. What it is now is what is acted on (a reviewer of the pull
+    // request: the second of two wrote its files over what the first, killed, had left).
+    finishing = stopped_here()?;
   }
   // Said once: a note that says it already is not written again, where a kill could leave half of it.
-  if !noted {
+  if !finishing {
     std::fs::write(meta_dir.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &meta_dir.join(CHECKING_OUT), e))?;
   }
   crate::limits::die_at("checkout-noted");
@@ -1653,11 +1672,13 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   // What was there and is the commit's is left as it is, and known by the time it had before it
   // was read.
   let mut kept: Vec<(Vec<u8>, Indexed)> = Vec::new();
+  let mut were_there = 0usize;
   for (path, entry) in found {
     if let Some(&(size, mtime)) = there.get(&path) {
       if entry.mode != MODE_GITLINK {
         done.files += 1;
         done.bytes += if entry.mode == MODE_LINK { 0 } else { size };
+        were_there += 1;
       }
       kept.push((path, vouch(entry, size, mtime, looked)));
       continue;
@@ -1686,8 +1707,19 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   }
   flush(&mut jobs, &mut done)?;
   crate::limits::die_at("checkout-written");
-  done.finished = finishing.then_some(kept.len());
+  done.finished = finishing.then_some(were_there);
 
+  // The index, and then the workspace: a directory is a workspace once it knows its files.
+  // Killed between the two it is still a checkout that was stopped, which the next finishes;
+  // said to be a workspace first, a kill left one with no index, to which nothing it tracked
+  // had changed and every file was new (a reviewer of the pull request). Whether a time is too
+  // fresh to trust is judged now, with the last file written, not as each one was: only the
+  // files of the last moments are.
+  let now = now_nanos();
+  let written = index.into_iter().map(|(path, entry, size, mtime)| (path, vouch(entry, size, mtime, now)));
+  Index::create(&target.join(META), kept.into_iter().chain(written).collect())?;
+  note_here(target)?;
+  crate::limits::die_at("checkout-indexed");
   let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
   let ws = Workspace {
     root: target.to_path_buf(),
@@ -1703,14 +1735,9 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   };
   ws.save()?;
   rules_unnoted(&ws);
+  crate::limits::die_at("checkout-saved");
   // A workspace from here on: the note of its making goes.
   let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
-  // Whether a time is too fresh to trust is judged now, with the last file
-  // written, not as each one was: only the files of the last moments are.
-  let now = now_nanos();
-  let written = index.into_iter().map(|(path, entry, size, mtime)| (path, vouch(entry, size, mtime, now)));
-  Index::create(&target.join(META), kept.into_iter().chain(written).collect())?;
-  note_here(target)?;
   let _ = std::fs::remove_file(target.join(META).join("journal"));
   drop(held);
   Ok(done)
@@ -2759,6 +2786,9 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
 /// `snapshot`, saying also what its look found: which files may not be read, among others.
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
   interrupted(ws)?;
+  // A checkout killed after it had made this a workspace and before it took its note away left
+  // the note: it is of something done, and goes with the first thing recorded here.
+  let _ = std::fs::remove_file(ws.root.join(META).join(CHECKING_OUT));
   // The rules outside the tree as this look finds them, noted once what it found is recorded, when
   // it looked at every file (or there is nothing noted yet).
   let unnoted = std::fs::read_to_string(rules_seen(ws)).is_ok_and(|seen| seen.trim().is_empty());
@@ -4491,13 +4521,18 @@ pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String], given: &std::colle
     return Ok(());
   }
   let before = all_markers_noted(&ws.root);
-  let known: String = paths
-    .iter()
-    .filter_map(|p| Some((p, given.get(p.as_bytes()).or_else(|| before.get(p))?)))
-    .map(|(p, size)| format!("{}\t{size}\n", noted(p)))
-    .collect();
-  crate::write_whole(&lengths, known)?;
-  crate::write_whole(&unsettled_file(ws), paths.iter().map(|p| noted(p) + "\n").collect::<String>())
+  let known: Vec<(&String, usize)> = paths.iter().filter_map(|p| Some((p, *given.get(p.as_bytes()).or_else(|| before.get(p))?))).collect();
+  let lines = |of: &mut dyn Iterator<Item = (&String, usize)>| of.map(|(p, size)| format!("{}\t{size}\n", noted(p))).collect::<String>();
+  // The lengths of the files to be listed and of those listed until now, then the list, then
+  // the lengths of the listed alone: killed anywhere, a file that is listed has its length.
+  // (Written without the files that leave the list first, a kill before the list was written
+  // left such a file listed with no length: its markers, put back, were looked for at the
+  // length the rules give now. A reviewer of the pull request.)
+  let leaving = before.iter().filter(|(p, _)| !paths.contains(p)).map(|(p, size)| (p, *size));
+  crate::write_whole(&lengths, lines(&mut known.iter().copied().chain(leaving)))?;
+  crate::limits::die_at("unsettled-noted");
+  crate::write_whole(&unsettled_file(ws), paths.iter().map(|p| noted(p) + "\n").collect::<String>())?;
+  crate::write_whole(&lengths, lines(&mut known.iter().copied()))
 }
 
 /// The length of the markers of each file a sync left to settle, as noted with the files.
