@@ -795,7 +795,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("  {}  {subject}", git(&mut store, id));
       }
       if !done.merged_on_server.is_empty() {
-        println!("merged on the server (merge=union): {}", done.merged_on_server.join(", "));
+        println!("{}", merged_on_server(&done));
       }
       let tip = ws.pushed.map(|id| git(&mut store, &id)).unwrap_or_default();
       println!(
@@ -1176,7 +1176,7 @@ fn run(args: &[String]) -> Result<()> {
         );
       }
       if !done.merged_on_server.is_empty() && !quiet {
-        println!("merged on the server (merge=union): {}", done.merged_on_server.join(", "));
+        println!("{}", merged_on_server(&done));
       }
       // Said as what came of them: merged with, or sent in case and not needed.
       let for_merge = match (done.sent_for_merge, done.merged_on_server.is_empty()) {
@@ -1335,6 +1335,20 @@ fn run(args: &[String]) -> Result<()> {
     _ => return Err(USAGE.to_string()),
   }
   Ok(())
+}
+
+/// What the server merged of a push, and with whose commits: as a sync that merged says, the
+/// message of a commit put on them was written before them. The commit is on the ref, so there is
+/// no writing it again; what it left unsaid is for the next commit to say.
+fn merged_on_server(done: &remote::Pushed) -> String {
+  let mut text = format!("merged on the server (merge=union): {}", done.merged_on_server.join(", "));
+  if !done.merged_with.is_empty() {
+    text.push_str(&format!(
+      "; merged with what these commits did: {}. Your commit's message was written before them",
+      done.merged_with.join("; ")
+    ));
+  }
+  text
 }
 
 /// `1 commit`, `2 commits`.

@@ -1598,6 +1598,9 @@ fn entries_added_to_a_union_list_by_two_writers_are_both_kept_and_checked() {
     "what the base was, and the rules, are counted apart: {said}"
   );
   assert!(said.contains("caught up 1 commit:"), "Ann's, not Bob's own as it landed: {said}");
+  // And whose commit Bob's was merged with: his message was written before it (twelfth round: a
+  // sync that merges says so, a push the server merged did not).
+  assert!(said.contains("merged with what these commits did: Ann adds an entry. Your commit's message was written before them"), "{said}");
   assert!(said.contains("the conditions are run on what landed: `nv pending <dir> --wait` says how they end"), "{said}");
   assert_eq!(read("bob", "list"), "start\nbob\nann\n", "the workspace has what landed");
   let tip = run("bob", "$NV git log -1 --format=%h").1;

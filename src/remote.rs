@@ -569,6 +569,9 @@ pub struct Pushed {
   /// Paths `.gitattributes` merges by union that the ref had changed too: the server merged
   /// them, as a sync would have, and the push landed.
   pub merged_on_server: Vec<String>,
+  /// What the commits of others that changed those paths say of themselves: this workspace's
+  /// commits were merged with them, and their messages were written before them.
+  pub merged_with: Vec<String>,
   /// Contents sent for the server to merge with, beside those the commits name: what union
   /// paths were at the base, and the rules above them.
   pub sent_for_merge: usize,
@@ -914,6 +917,22 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     (ws.pushed, ws.seq) = (None, 0);
     ws.save()?;
     return Err(format!("the push landed, but {why}"));
+  }
+  // The commits the server merged this workspace's with: those of others, since the workspace
+  // last saw the ref, that change a path it merged.
+  if !done.merged_on_server.is_empty() {
+    let merged: std::collections::HashSet<&[u8]> = done.merged_on_server.iter().map(|path| path.as_bytes()).collect();
+    let (mut at, mut walked) = (Some(landed), 0);
+    while let Some(id) = at.filter(|id| Some(*id) != seen_before && walked < 100_000) {
+      let commit = Commit::load(store, &id)?;
+      if !done.landed.contains(&id) && commit.changes.iter().any(|(path, _)| merged.contains(path.as_slice())) {
+        let said = String::from_utf8_lossy(&commit.rest).into_owned();
+        done.merged_with.push(said.split_once("\n\n").and_then(|(_, message)| message.lines().next()).unwrap_or_default().to_string());
+      }
+      at = commit.parents.first().copied();
+      walked += 1;
+    }
+    done.merged_with.reverse();
   }
   let tip = Some(Tip { id: landed, seq: answer["seq"].as_u64().unwrap_or(0) });
   if let Some(tip) = tip {

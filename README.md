@@ -2139,17 +2139,16 @@ with a test or a Git case that failed first, most severe first:
 - Counts: "caught up 0 commits" where a fork's shared store had them;
   "0 of linked directories" where there are no links.
 
-Not fixed, and in `TODO.md`: what the twelfth round found of `nv git`'s
-output beside Git's (rename pairing and score, the order of mode lines in
-a rename, `--stat` names, quoting, several stderr wordings, `mv` and
-refusals that differ either way), a push the server merged not warning of
-a message written before the commits it now sits on, and the reviewers'
-timings: on a generated tree of 20,000 files, under other load, `nv git
-status` took 1.3 to 1.75 times `git status`, where on oxc it is ahead, and
-a history with one commit of 20,000 files makes every full `nv git log`
-take 33 ms against Git's 2.1 (since mizchi/newvcs#34 a log no longer reads
-a commit's changes, and since the store keeps its zstd contexts it is 3.7
-ms against Git's 2.4: see "Fixed since" there).
+Not fixed, and in `TODO.md`: several stderr wordings of `nv git` beside
+Git's, and one of the reviewers' timings: on a generated tree of 20,000
+files, under other load, `nv git status` took 1.3 to 1.75 times `git
+status`, where on oxc it is ahead. The rest of what this round left is
+fixed since, and listed under "Fixed since, of `nv git` and of rules":
+rename pairing and score, the order of mode lines in a rename, `--stat`
+names, quoting, `mv`, a push the server merged not saying whose commits
+it was merged with, and a full `nv git log` of a history with one commit
+of 20,000 files, which took 33 ms against Git's 2.1 and takes 3.7 against
+2.4.
 
 **The thirteenth round** was given the build that added Git's verbs toward
 a server's ref (`fetch`, `pull --rebase`, `rebase --continue`), commits put
@@ -2912,6 +2911,13 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
   files were written and the workspace's commits were put on the tip.
   What the finished arrival did is now counted with the rest, under
   "finished the sync that was cut short".
+- **A push the server merged says whose commits it was merged with.**
+  Where a path under `merge=union` was changed on the ref too, the server
+  merges and the push lands; a sync that merges says that the commit's
+  message was written before the commits it now sits on, and the push
+  said only which path was merged. It now names those commits by their
+  first lines. The commit is on the ref by then, so there is no writing
+  its message again: what it left unsaid is for the next commit to say.
 - **A restore that is refused says how to have the files all the same.**
   A state from before the workspace last caught up is not somewhere
   `restore` goes, and only `nv checkout` of it into a directory of its own

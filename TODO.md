@@ -99,8 +99,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Output
 
-- [ ] A push the server merged (`merge=union`) does not warn that the commit's message was
-  written before the commit it now sits on; a sync does.
 - [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
 - [ ] A publish that stops over a file the developer removed and the other writer edited exits
   2, not 1, with advice a developer that never commits cannot follow.
