@@ -43,12 +43,13 @@ pub enum Merge {
   Driver(String),
 }
 
-/// Whether `.gitattributes` gives a path Git's `union` merge. `attributes(dir)` is the content of
+/// Whether `.gitattributes` gives a path Git's `union` merge, by the files of the tree and no
+/// other: what the server can read, and so what a push may state. `attributes(dir)` is the content of
 /// the `.gitattributes` in that directory (`b""` for the top), if there is one. The file's own
 /// directory first, the top last; in a file, the last line first; the first rule that matches
 /// and says anything of `merge` decides, and `binary` says `-merge`.
 pub fn is_union(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> bool {
-  merge_of(attributes, path) == Merge::Union
+  merge_of(attributes, &Beyond::default(), path) == Merge::Union
 }
 
 /// What a line sets an attribute to: set, `-`, `!`, or a value.
@@ -117,8 +118,8 @@ fn macros_of(top: &[u8]) -> Vec<(String, Vec<(String, State)>)> {
 /// The `merge` attribute of a path, as `is_union` reads it: the lines that match it from the
 /// nearest file to the top, each file's from its last line up, each line's from its last
 /// attribute back, as Git fills them; `Text` where none says anything of `merge`.
-pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> Merge {
-  match state_of(attributes, path, "merge") {
+pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> Merge {
+  match state_of(attributes, beyond, path, "merge") {
     Some(State::Value(value)) => match value.as_str() {
       "union" => Merge::Union,
       "text" => Merge::Text,
@@ -132,8 +133,8 @@ pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -
 
 /// The filter `.gitattributes` names for a path (`filter=<name>`), read as `merge_of` reads
 /// `merge`. Set without a name, unset or unspecified is no filter, as to Git.
-pub fn filter_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) -> Option<String> {
-  match state_of(attributes, path, "filter") {
+pub fn filter_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> Option<String> {
+  match state_of(attributes, beyond, path, "filter") {
     Some(State::Value(name)) => Some(name),
     _ => None,
   }
@@ -141,17 +142,17 @@ pub fn filter_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8]) 
 
 /// What the attribute files say `want` is for a path; `None` where no line that matches the path
 /// says anything of it.
-fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8], want: &str) -> Option<State> {
+fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8], want: &str) -> Option<State> {
   let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
-  let macros = macros_of(&attributes(b"").unwrap_or_default());
+  // A macro is the one the file of highest priority defines: the user's file is asked last.
+  let mut macros = macros_of(beyond.below.as_deref().unwrap_or_default());
+  macros.extend(macros_of(&attributes(b"").unwrap_or_default()));
+  macros.extend(macros_of(beyond.above.as_deref().unwrap_or_default()));
   let mut filled = std::collections::HashSet::new();
-  loop {
-    let (dir, relative) = match ends.pop() {
-      Some(end) => (&path[..end], &path[end + 1..]),
-      None => (&path[..0], path),
-    };
-    let bytes = attributes(dir).unwrap_or_default();
-    let lines: Vec<_> = gix_attributes::parse(&bytes).flatten().collect();
+  // What a file's lines that match the path say of `want`, the path being `relative` to where
+  // the file is.
+  let mut said_in = |bytes: &[u8], relative: &[u8]| {
+    let lines: Vec<_> = gix_attributes::parse(bytes).flatten().collect();
     for (kind, assignments, _) in lines.into_iter().rev() {
       let gix_attributes::parse::Kind::Pattern(pattern) = kind else { continue };
       let base = relative.rfind_byte(b'/').map(|at| at + 1);
@@ -163,10 +164,33 @@ fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, path: &[u8], w
         return Some(state);
       }
     }
+    None
+  };
+  if let Some(state) = beyond.above.as_deref().and_then(|bytes| said_in(bytes, path)) {
+    return Some(state);
+  }
+  loop {
+    let (dir, relative) = match ends.pop() {
+      Some(end) => (&path[..end], &path[end + 1..]),
+      None => (&path[..0], path),
+    };
+    if let Some(state) = said_in(&attributes(dir).unwrap_or_default(), relative) {
+      return Some(state);
+    }
     if dir.is_empty() {
-      return None;
+      break;
     }
   }
+  beyond.below.as_deref().and_then(|bytes| said_in(bytes, path))
+}
+
+/// The attribute files Git reads that are not of the tree: one above every `.gitattributes`
+/// (`.git/info/attributes`), and one below them all (the user's own). Both speak of paths from
+/// the top, and both may define macros. The server has neither, and a push states none of them.
+#[derive(Default)]
+pub struct Beyond {
+  pub above: Option<Vec<u8>>,
+  pub below: Option<Vec<u8>>,
 }
 
 /// The directories whose `.gitattributes` can speak of a path, the top first: `b""`, then each
@@ -196,6 +220,45 @@ mod tests {
     assert_eq!(attribute_dirs(b"a/b/c"), vec![&b""[..], b"a", b"a/b"]);
   }
 
+  /// As `git check-attr merge` answers (Git 2.43) with a file in `.git/info/attributes` and one
+  /// of the user's: the first is above every `.gitattributes` and the second below them all,
+  /// both speak of paths from the top, and a macro is the one the highest of the three defines.
+  #[test]
+  fn the_files_that_are_not_of_the_tree_are_above_and_below_it() {
+    let files = |dir: &[u8]| {
+      match dir {
+      b"" => Some(
+        b"top.txt merge=top\n[attr]m merge=top-macro\n[attr]n merge=top-macro\nmac.txt m\nmac2.txt n\nmac3.txt only-below\nquiet.txt text\nunset.txt !merge\n"
+          .to_vec(),
+      ),
+      b"sub" => Some(b"a.txt -merge\ndeep.txt text\n".to_vec()),
+      _ => None,
+    }
+    };
+    let beyond = Beyond {
+      above: Some(b"sub/a.txt merge=above\n[attr]n merge=above-macro\n/top.txt merge=above\na.txt merge=above-any\n".to_vec()),
+      below: Some(
+        b"*.txt merge=below\n[attr]m merge=below-macro\n[attr]only-below merge=from-below\nsub/deep.txt merge=below-deep\n".to_vec(),
+      ),
+    };
+    let driver = |name: &str| Merge::Driver(name.to_string());
+    let of = |path: &[u8]| merge_of(files, &beyond, path);
+    assert_eq!(of(b"top.txt"), driver("above"));
+    assert_eq!(of(b"sub/a.txt"), driver("above-any"), "above the nearest file of the tree, the last line first");
+    assert_eq!(of(b"x/a.txt"), driver("above-any"));
+    assert_eq!(of(b"mac.txt"), driver("top-macro"));
+    assert_eq!(of(b"mac2.txt"), driver("above-macro"));
+    assert_eq!(of(b"mac3.txt"), driver("from-below"));
+    assert_eq!(of(b"quiet.txt"), driver("below"), "a line of the tree that says nothing of merge does not decide");
+    assert_eq!(of(b"unset.txt"), Merge::Text, "`!merge` in the tree is said, and the file below is not asked");
+    assert_eq!(of(b"other.txt"), driver("below"));
+    assert_eq!(of(b"sub/deep.txt"), driver("below-deep"));
+    assert_eq!(of(b"other.md"), Merge::Text);
+    // The tree's files alone, as the server reads them, say none of this.
+    assert_eq!(merge_of(files, &Beyond::default(), b"other.txt"), Merge::Text);
+    assert!(!is_union(files, b"sub/a.txt"));
+  }
+
   /// As `git check-attr merge` answers (thirteenth round): a line that ends in CRLF is the line
   /// without it, a macro's too; and `[attr]` in a file below the top is no line at all, so the
   /// top's macro stands and the lower file's defines nothing.
@@ -206,7 +269,7 @@ mod tests {
       b"sub" => Some(b"[attr]u -merge\n[attr]v merge=union\n*.log v\n*.dat u\n".to_vec()),
       _ => None,
     };
-    let of = |path: &[u8]| merge_of(files, path);
+    let of = |path: &[u8]| merge_of(files, &Beyond::default(), path);
     assert_eq!(of(b"f.txt"), Merge::Union);
     assert_eq!(of(b"f.md"), Merge::Union);
     assert_eq!(of(b"sub/x.txt"), Merge::Union);
@@ -223,7 +286,7 @@ mod tests {
       b"sub" => Some(b"*.bin -filter\n*.up filter=up\n".to_vec()),
       _ => None,
     };
-    let of = |path: &[u8]| filter_of(files, path);
+    let of = |path: &[u8]| filter_of(files, &Beyond::default(), path);
     assert_eq!(of(b"a.bin").as_deref(), Some("lfs"));
     assert_eq!(of(b"deep/er/a.bin").as_deref(), Some("lfs"));
     assert_eq!(of(b"a.dat").as_deref(), Some("lfs"));
@@ -246,7 +309,7 @@ mod tests {
       _ => None,
     }
     };
-    let of = |path: &[u8]| merge_of(files, path);
+    let of = |path: &[u8]| merge_of(files, &Beyond::default(), path);
     assert_eq!(of(b"f.txt"), Merge::Driver("x".into()));
     assert_eq!(of(b"g.txt"), Merge::Binary);
     assert_eq!(of(b"h.txt"), Merge::Binary);
@@ -262,10 +325,15 @@ mod tests {
       b"[attr]m merge=union\nf.txt m\n*.txt m=foo\n",
       b"[attr]m merge=x\n[attr]n m\nf.txt n\nf.txt -n\n",
     ] {
-      assert_eq!(merge_of(|dir: &[u8]| dir.is_empty().then(|| top.to_vec()), b"f.txt"), Merge::Text, "{}", String::from_utf8_lossy(top));
+      assert_eq!(
+        merge_of(|dir: &[u8]| dir.is_empty().then(|| top.to_vec()), &Beyond::default(), b"f.txt"),
+        Merge::Text,
+        "{}",
+        String::from_utf8_lossy(top)
+      );
     }
     let top = b"*.txt merge=union\nf.txt binary\nf.txt !binary\n".to_vec();
-    assert_eq!(merge_of(|dir: &[u8]| dir.is_empty().then(|| top.clone()), b"f.txt"), Merge::Union);
+    assert_eq!(merge_of(|dir: &[u8]| dir.is_empty().then(|| top.clone()), &Beyond::default(), b"f.txt"), Merge::Union);
   }
 
   #[test]

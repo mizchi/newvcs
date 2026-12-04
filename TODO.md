@@ -8,14 +8,15 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
-  `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
-  edits, `add` of a staged file under a newly ignored directory.
+- [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
+  then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
+  seen on a newer Git too (the CI's): it reads as something Git may stop doing.
 - [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
   "An object is read and written without making a zstd context for it"): `ls-tree -r` is twice
   Git's (a line costs a look into the table of Git ids and three allocations), `reset --hard`
-  1.9 times, `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and `fsck` are
-  ahead of Git.
+  twice where it writes 2,000 files (after it stopped walking the tree five times; ahead of Git
+  where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
+  `fsck` are ahead of Git.
 
 - [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
   directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a
@@ -25,9 +26,10 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Merge drivers
 
-- [ ] Where Git defines a driver or an attribute that nv does not read: `include.path` in the
-  user's configuration, `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, `~/.config/git/attributes`, and beside
-  Git, `.git/info/attributes`.
+- [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
+  `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
+  `eol` from `.git/info/attributes` or the user's attributes file (`merge` and `filter` are read
+  there).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
@@ -58,12 +60,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
-- [ ] `diff` of an ambiguous name warns three times; a ref whose name is the start of an
-  object's id is taken without Git's warning.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
-- [ ] A push of the workspace's own commit unstages a file staged after that commit, saying the
-  ref changed it (the staged copy is kept, and named).
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
 - [ ] In a checkout to a new directory, a file being written when the command is killed before

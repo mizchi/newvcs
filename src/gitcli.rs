@@ -564,7 +564,7 @@ impl Repo {
   fn named(&self, name: &str) -> Option<(Named, Id)> {
     let found = self.all_named(name);
     if found.len() > 1 {
-      eprintln!("warning: refname '{name}' is ambiguous.");
+      ambiguous(name);
     }
     found.into_iter().next()
   }
@@ -676,13 +676,23 @@ impl Repo {
     };
     let cut = spec.find(['^', '~']).unwrap_or(spec.len());
     let (name, mut steps) = spec.split_at(cut);
+    let hex = name.bytes().all(|b| b.is_ascii_hexdigit());
     let at = if name == "HEAD" || name == "@" {
       self.ws.head
-    } else if let Some((_, tip)) = self.named(name) {
-      Some(tip)
-    } else if name.len() == 40 {
+    } else if name.len() == 40 && hex {
+      // An id written out is that object, whatever ref was given the same name: Git ignores the
+      // ref there, and says so (fourth pass: the branch was taken).
+      if !self.all_named(name).is_empty() && ambiguous(name) {
+        eprintln!("{REF_NAMED_AS_AN_ID}");
+      }
       unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.store.of_git(&oid))
-    } else if (4..40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    } else if let Some((_, tip)) = self.named(name) {
+      // A ref whose name is also the start of one object's id is the ref, and Git warns.
+      if (4..40).contains(&name.len()) && hex && self.store.of_git_beginning(&name.to_ascii_lowercase()).len() == 1 {
+        ambiguous(name);
+      }
+      Some(tip)
+    } else if (4..40).contains(&name.len()) && hex {
       // The start of an id is the id, if only one object's begins so.
       match self.store.of_git_beginning(&name.to_ascii_lowercase())[..] {
         [one] => Some(one),
@@ -745,8 +755,14 @@ impl Repo {
   /// `states`, looking on disk only at the files the index knows (`tracked`) and at
   /// what is at or below `under`. What the index itself says is always all there.
   fn states_at(&self, tracked: bool, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
-    let (staged, unmerged) = (self.staged(), self.unmerged());
     let (found, _) = workspace::status_at(&self.ws, tracked, under_)?;
+    self.states_of(found, under_)
+  }
+
+  /// `states`, from a look at the files that was already made (`found`): a command that asks
+  /// more than once what state the files are in looks at them once.
+  fn states_of(&self, found: Vec<workspace::Difference>, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
+    let (staged, unmerged) = (self.staged(), self.unmerged());
     let index = self.ws.load_index();
     let mut states = std::collections::BTreeMap::new();
     // On a file system that takes names differing in case for one, a file is found under the name
@@ -872,7 +888,7 @@ fn kind_name(entry: &Entry) -> &'static str {
 fn identity(repo: &Repo, role: &str) -> Res<String> {
   let var = |name: &str| crate::git::ident_env(role, name);
   // The workspace's own setting, then the user's Git configuration, as Git itself would look.
-  let set = |key: &str| repo.config(&format!("user.{key}")).or_else(|| crate::git::config_value(&repo.ws.root, "user", key));
+  let set = |key: &str| crate::git::configured(&repo.ws.root, "user", key, || repo.config(&format!("user.{key}")));
   let (name, email) = (var("NAME").or_else(|| set("name")), var("EMAIL").or_else(|| set("email")));
   let (Some(name), Some(email)) = (name, email) else {
     return fatal(128, "fatal: unable to auto-detect email address: set user.name and user.email with `git config`");
@@ -996,6 +1012,14 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
 /// command was written to handle.
 fn permitted(command: &str, args: &[&str]) -> Res<()> {
   let Some((_, options)) = SPOKEN.iter().find(|(name, _)| *name == command) else { return unsupported(command) };
+  // A kind of change Git has no letter for is Git's error, before anything else that is wrong
+  // with the command (thirteenth round: refused as not spoken, or as a path that is not there).
+  if matches!(command, "diff" | "log" | "show")
+    && let Some(letters) = args.iter().take_while(|a| **a != "--").find_map(|a| a.strip_prefix("--diff-filter="))
+    && let Some(unknown) = letters.chars().find(|c| !"ACDMRTUXB*".contains(c.to_ascii_uppercase()))
+  {
+    return fatal(129, format!("error: unknown change class '{unknown}' in --diff-filter={letters}"));
+  }
   let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
   let mut it = args.iter();
   while let Some(&arg) = it.next() {
@@ -1313,11 +1337,7 @@ fn alias_words(value: &str) -> std::result::Result<Vec<String>, &'static str> {
 fn alias_of(top: &Path, name: &str) -> Option<String> {
   let own = std::fs::read_to_string(top.join(".nv").join("git-config")).unwrap_or_default();
   let key = format!("alias.{name}=");
-  own
-    .lines()
-    .rev()
-    .find_map(|line| line.strip_prefix(key.as_str()).map(str::to_string))
-    .or_else(|| crate::git::config_value(top, "alias", name))
+  crate::git::configured(top, "alias", name, || own.lines().rev().find_map(|line| line.strip_prefix(key.as_str()).map(str::to_string)))
 }
 
 /// What a command line that begins with an alias comes to, as Git expands one: `Ok(Ok(words))`,
@@ -1428,7 +1448,7 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
     key.eq_ignore_ascii_case("core.hooksPath").then(|| value.to_string())
   });
   let root = top.clone().unwrap_or_else(|| at.to_path_buf());
-  let Some(named) = set_here.or_else(|| crate::git::config_value(&root, "core", "hookspath")).filter(|named| !named.is_empty()) else {
+  let Some(named) = crate::git::configured(&root, "core", "hookspath", || set_here).filter(|named| !named.is_empty()) else {
     return Ok(());
   };
   // As Git reads the path: `~/` is the user's home, and one that is not absolute is from the top.
@@ -2591,16 +2611,21 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   match mode {
     "--hard" => {
-      // Nothing is discarded before it is known that the whole of it can be done.
+      // Nothing is discarded before it is known that the whole of it can be done. The files are
+      // looked at once for all of it: nothing is written before the move, which is the last step
+      // (five looks at every file made this 1.9 times Git's on 5,000 files).
+      let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
+      let states = repo.states_of(found.clone(), &[Vec::new()])?;
       let going: Vec<Vec<u8>> =
-        repo.states()?.into_iter().filter(|(_, state)| state.head.is_none() && state.staged().is_some()).map(|(path, _)| path).collect();
-      let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, target, &going)?;
+        states.iter().filter(|(_, state)| state.head.is_none() && state.staged().is_some()).map(|(path, _)| path.clone()).collect();
+      let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, target, &going, &found)?;
       // A file of HEAD's the index let go of (`rm --cached`) is not tracked: where the commit has
       // none it is left as it is, and where the commit has another, nv does not write over it.
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
-      for (path, state) in repo.states()? {
+      for (path, state) in &states {
         let (Some(_), None, Some((mode, bytes))) = (state.head, state.index, state.disk.clone()) else { continue };
+        let path = path.clone();
         let at = match target_root {
           Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
           None => None,
@@ -2624,8 +2649,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // The index and the files both become the commit, as one move noted before it starts. What
       // was added and is in no commit goes, with the directories it leaves empty, as Git removes
       // them; what was never added stays where it is; a file the index let go of stays as it is.
-      let going: Vec<(Vec<u8>, workspace::Was)> = repo
-        .states()?
+      let going: Vec<(Vec<u8>, workspace::Was)> = states
         .into_iter()
         .filter(|(_, state)| state.head.is_none() && state.staged().is_some())
         .map(|(path, state)| {
@@ -2638,7 +2662,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         })
         .collect();
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
-      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go)?;
+      let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
       planned.meta =
         vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
       if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -5113,7 +5137,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // as they have it is, once there, no longer a difference from HEAD.
     let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, &[], "merge") {
       Ok(planned) => planned,
-      Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
+      Err(refusal) => {
+        // Git says where it is going before it finds what is in the way.
+        if !quiet(args) {
+          println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
+        }
+        return fatal(1, format!("error: {refusal}\nAborting"));
+      }
     };
     if !brought_as_staged.is_empty() {
       let mut staged = repo.staged();
@@ -5385,10 +5415,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
   let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).collect();
   paths.sort();
   paths.dedup();
-  let states = repo.states()?;
+  let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
+  let states = repo.states_of(found.clone(), &[Vec::new()])?;
   let going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
-  let blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going)?;
+  let blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &found)?;
   if let Some(first) = blocking.first() {
     return fatal(
       128,
@@ -5417,6 +5448,30 @@ fn brought(repo: &mut Repo, was: Id, now: Id) -> Res<()> {
   Ok(())
 }
 
+/// Git's warning of a name that is more than one thing, once for a name however often a command
+/// looks it up (fourth pass: `diff` said it three times). Whether this was the first time.
+fn ambiguous(name: &str) -> bool {
+  static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+  let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+  let first = !said.iter().any(|n| n == name);
+  if first {
+    eprintln!("warning: refname '{name}' is ambiguous.");
+    said.push(name.to_string());
+  }
+  first
+}
+
+/// What Git says after that warning where the name is forty hex digits.
+const REF_NAMED_AS_AN_ID: &str = "Git normally never creates a ref that ends with 40 hex characters
+because it will be ignored when you just specify 40-hex. These refs
+may be created by mistake. For example,
+
+  git switch -c $br $(git rev-parse ...)
+
+where \"$br\" is somehow empty and a 40-hex ref is created. Please
+examine these refs and maybe delete them. Turn this message off by
+running \"git config advice.objectNameWarning false\"";
+
 /// The keys `nv git config` sets: who commits, and Git's merge drivers (`merge.<name>.name`,
 /// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
 fn settable(key: &str) -> bool {
@@ -5431,7 +5486,10 @@ fn settable(key: &str) -> bool {
 
 fn config(repo: Repo, args: &[&str]) -> Res<i32> {
   match positional("config", args)[..] {
-    [key] => match repo.config(key) {
+    // What is set here, or where Git would look next: the environment above it, the user's below.
+    [key] => match crate::git::config_key(key)
+      .and_then(|(section, name)| crate::git::configured(&repo.ws.root, &section, name, || repo.config(key)))
+    {
       Some(value) => println!("{value}"),
       None => return Ok(1),
     },

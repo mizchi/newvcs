@@ -79,3 +79,7 @@
 78-which-files-are-one-that-moved.sh
 79-a-branch-that-follows-another-of-origins.sh
 80-a-merge-refused-over-what-is-staged.sh
+81-where-a-driver-and-an-attribute-are-defined.sh
+82-a-branch-named-as-an-id.sh
+83-what-git-says-first.sh
+84-an-include-under-a-condition.sh
