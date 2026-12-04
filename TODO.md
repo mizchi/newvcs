@@ -63,6 +63,13 @@ binary; each item gets a failing test or Git case before its fix.
   saying only that it had taken in Git's commits, with no error
   (`a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed`). Every way out of that
   command that is not a signal says why; the tests now say how a command that failed ended.
+- [ ] Seen once on macOS in CI, the same day, and not in 30 runs under load on Linux: after a
+  hundred `nv commit` beside Git killed part-way and one more left to finish, Git was a commit
+  ahead of nv (`a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole`; `nv check`
+  said so, and the next command would have taken it in). Not shown, and a guess: the step that
+  makes Git's commit outlives a killed command by design and holds its lock only once it has
+  started, so a command that begins in between does not wait for it. The test now says how the
+  last commit ended.
 
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.

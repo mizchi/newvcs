@@ -262,8 +262,18 @@ fn a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole() {
     &to,
     "i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo \"edit $i\" >> a.txt; echo $i > k$i.txt; $NV commit . \"c $i\" >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.03))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; rm -f .git/index.lock; done; true",
   );
-  ok(&to, "git fsck --strict && $NV commit . 'the rest' >/dev/null; git status --porcelain");
-  assert_eq!(ok(&to, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // (What the commit of the rest said is kept for the assertion after it: once, on macOS in CI,
+  // Git was a commit ahead of nv here, and nothing said how that commit had ended.)
+  let rest = sh(&to, "git fsck --strict && $NV commit . 'the rest' >/dev/null; code=$?; git status --porcelain; exit $code");
+  let stands = sh(&to, "git status --porcelain; $NV status . 2>/dev/null; $NV check .");
+  assert!(
+    stands.status.success() && String::from_utf8_lossy(&stands.stdout).trim() == "in step",
+    "{}\nafter the commit of the rest ended with {}:\n{}\n{}",
+    text(&stands),
+    rest.status,
+    text(&rest),
+    text(&sh(&to, "git log --format='%h %s' -5; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp; true"))
+  );
   assert_eq!(ok(&to, "git show HEAD:a.txt | tail -1; git ls-files | grep -c '^k'"), "edit 100\n100");
 }
 
