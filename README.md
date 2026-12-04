@@ -327,14 +327,17 @@ all of Git has it by keeping Git in the directory.
   environment (`GIT_CONFIG_COUNT` with its keys and values), the
   repository's `.git/config` beside Git or what `nv git config` set where
   there is none, then the user's files, and with each the files it
-  includes (`include.path`), read where they are named. The attribute is
+  includes (`include.path`, and `includeIf` where the repository is at a
+  place `gitdir:` or `gitdir/i:` names or on a branch `onbranch:` names),
+  read where they are named. The attribute is
   looked for in `.git/info/attributes` beside Git, then in the
   `.gitattributes` on disk from the file's directory up, then in the
   user's own file (`core.attributesFile`, or `git/attributes` under
   `$XDG_CONFIG_HOME` or `~/.config`). Only the tree's `.gitattributes`
   decide what the server merges: it cannot read the other two, and a push
-  states neither. `includeIf` is not followed and the system's files
-  (`/etc/gitconfig`, `/etc/gitattributes`) are not read; and line endings
+  states neither. An `includeIf` under `hasconfig:` is not followed and
+  the system's files (`/etc/gitconfig`, `/etc/gitattributes`) are not
+  read; and line endings
   (`text`, `eol`) are still taken from the tree's `.gitattributes` alone,
   not from those two files outside it. `nv sync`
   runs a driver as `git merge` does, but there is no index to hold a path
@@ -799,8 +802,9 @@ has moved, and what it then lists is against the commit nv knows. Only the histo
 more when Git goes elsewhere. A file stored through a filter is known to
 be as committed only until it is touched; after that nv, which compares
 bytes, calls it changed where Git would run the filter and call it the
-same. Of Git's configuration, `includeIf` is not followed and the system's
-file is not read; `include.path` and `GIT_CONFIG_COUNT` are.
+same. Of Git's configuration the system's file is not read, nor an
+`includeIf` under `hasconfig:`; `include.path`, the other kinds of
+`includeIf` and `GIT_CONFIG_COUNT` are.
 
 ## The model
 
@@ -2812,7 +2816,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 83):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2944,6 +2948,15 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 83):
   A branch named as the start of an id is still the branch, with Git's
   warning; and a name that is two things is warned of once in a command,
   not once for each time the command looked it up (`diff` said it thrice).
+- **A file the user's configuration includes under a condition is read
+  where the condition holds** (case 84): `includeIf "gitdir:~/work/"`,
+  which is how one person commits under one name at work and another at
+  home, `gitdir/i:` and `onbranch:`. Without it a commit made in a
+  workspace with no Git beside it was signed with the name set for
+  everywhere. The patterns are matched as Git matches them (`gix-glob`,
+  already here): `~/` is the home, `**/` is put before a pattern that
+  starts nowhere, `**` after one that ends in a slash. For a workspace
+  with no Git beside it the place is where its `.git` would be.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the

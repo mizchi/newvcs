@@ -25,9 +25,10 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Merge drivers
 
-- [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` and the
-  system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and `eol` from
-  `.git/info/attributes` or the user's attributes file (`merge` and `filter` are read there).
+- [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
+  `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
+  `eol` from `.git/info/attributes` or the user's attributes file (`merge` and `filter` are read
+  there).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
