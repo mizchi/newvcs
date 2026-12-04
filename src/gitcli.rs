@@ -2997,8 +2997,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   for (path, entry) in &changes {
     let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
     let Some(bytes) = repo.store.get(&entry.id)? else { continue };
-    let lines = || bytes.split(|&b| b == b'\n');
-    if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
       marked.push(String::from_utf8_lossy(path).into_owned());
     }
   }
@@ -3007,8 +3006,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(
       128,
       format!(
-        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit.",
-        marked.join(", ")
+        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
+        marked.join(", "),
+        crate::drivers::MEANT
       ),
     );
   }

@@ -3400,6 +3400,64 @@ fn a_commit_of_a_file_holding_both_versions_is_refused() {
   assert_eq!(run("w2", "printf 'W1W2\\n2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git commit -qam settled").0, 0);
 }
 
+/// The markers a sync writes are as long as Git's attribute `conflict-marker-size` says for the
+/// path, as Git's are, and a driver is told that length (`%L`). And since a file is taken for
+/// unsettled by the markers it holds, the attribute is also how a file that is meant to hold
+/// such lines (documentation of them) says so, as it does to Git: lines of seven there are text.
+/// (Second pass of the thirteenth round: the attribute was not read, and a file with an example
+/// of a sync's markers could not be committed or pushed at all.)
+#[test]
+fn the_markers_of_a_sync_are_as_long_as_the_attributes_say() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("marker-size");
+  // A file that shows what a sync leaves: refused as one a sync left, with a word of the way out.
+  let example = "printf 'A sync leaves:\\n\\n<<<<<<< yours\\none\\n=======\\ntwo\\n>>>>>>> theirs\\n' > doc.md";
+  let (code, said) = run("w1", &format!("{example} && $NV git add doc.md && $NV git commit -qm doc"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("both versions") && said.contains("conflict-marker-size"), "{said}");
+  let (code, said) = run("w1", "$NV git reset -q doc.md; $NV commit . doc");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("both versions") && said.contains("conflict-marker-size"), "{said}");
+  // Said to hold markers of another length, its lines of seven are text: committed and pushed.
+  let attributes =
+    "printf 'doc.md conflict-marker-size=32\\na.txt conflict-marker-size=11\\nb.txt merge=d conflict-marker-size=5\\n' > .gitattributes";
+  let (code, said) = run("w1", &format!("{attributes} && $NV git add . && $NV git commit -qm doc && $NV git push -q"));
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV git show HEAD:doc.md | grep -c -e '^<<<<<<< yours$' -e '^>>>>>>> theirs$'").1, "2\n");
+
+  // Both change the same line of two files: the markers are of the lengths asked for, and the
+  // driver that says it could not merge was told the length for its path.
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && echo w1 > b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV git config merge.d.driver 'echo %L > ../given; exit 1' && sed -i 's/^1$/W2/' a.txt && echo w2 > b.txt").0, 0);
+  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  let a = run("w2", "cat a.txt").1;
+  assert!(a.contains("<<<<<<<<<<< yours\nW2\n===========\nW1\n>>>>>>>>>>> theirs\n"), "{a}");
+  assert_eq!(std::fs::read_to_string(root.join("given")).unwrap_or_default(), "5\n");
+  let b = run("w2", "cat b.txt").1;
+  assert_eq!(b, "<<<<< yours\nw2\n=====\nw1\n>>>>> theirs\n");
+  // They are files a sync left to settle, to every command that asks.
+  let (code, said) = run("w2", "$NV git commit -qam both");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("both versions"), "{said}");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a.txt") && said.contains("b.txt"), "{said}");
+  // One settled and one not: still not committed.
+  let (code, said) = run("w2", "echo settled > b.txt && $NV commit . both");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a.txt") && !said.contains("b.txt"), "{said}");
+  // Settled, they are committed and pushed; a line of seven in one of them is text by then.
+  let (code, said) = run(
+    "w2",
+    "printf 'W1W2\\n2\\n<<<<<<< yours\\n>>>>>>> theirs\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git commit -qam settled && $NV git push -q",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV sync . >/dev/null && cat b.txt && sed -n 3p a.txt").1, "settled\n<<<<<<< yours\n");
+}
+
 /// Found by the oracle of `formal/stop`: an arrival killed after its note, the file edited, the
 /// arrival finished and killed again once it had merged the edit with what arrived, and then
 /// finished once more. The second took the first's merge for the writer's edit and merged it

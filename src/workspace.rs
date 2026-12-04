@@ -1151,8 +1151,7 @@ fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) 
         None => continue,
       },
     };
-    let lines = || bytes.split(|&b| b == b'\n');
-    if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+    if crate::drivers::holds_both(&ws.root, &path, &bytes) {
       found.push(String::from_utf8_lossy(&path).into_owned());
     }
   }
@@ -1160,8 +1159,9 @@ fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) 
     return Ok(());
   }
   Err(format!(
-    "these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit.",
-    found.join(", ")
+    "these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
+    found.join(", "),
+    crate::drivers::MEANT
   ))
 }
 
@@ -4071,7 +4071,7 @@ pub fn complete_settling_staged(
   let mut as_below = std::collections::HashSet::new();
   for path in &paths {
     let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { continue };
-    let marked = bytes.split(|&b| b == b'\n').any(|line| line.starts_with(b"<<<<<<< yours") || line.starts_with(b">>>>>>> theirs"));
+    let marked = crate::drivers::holds_a_marker(&ws.root, path, &bytes);
     let there = match below {
       Some(root) => crate::manifest::lookup(store, root, path)?,
       None => None,
@@ -4239,10 +4239,8 @@ pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String]) -> Result<()> {
 /// A file that no longer does is settled, and forgotten here.
 pub fn unsettled(ws: &Workspace) -> Vec<String> {
   let listed = std::fs::read_to_string(unsettled_file(ws)).unwrap_or_default();
-  let marked = |path: &&str| {
-    std::fs::read(ws.root.join(path))
-      .is_ok_and(|bytes| bytes.split(|&b| b == b'\n').any(|line| line.starts_with(b"<<<<<<< yours") || line.starts_with(b">>>>>>> theirs")))
-  };
+  let marked =
+    |path: &&str| std::fs::read(ws.root.join(path)).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes));
   let left: Vec<String> = listed.lines().map(unnoted).filter(|p| marked(&p.as_str())).collect();
   let _ = set_unsettled(ws, &left);
   left

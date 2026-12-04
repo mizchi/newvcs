@@ -32,6 +32,59 @@ pub fn merge_of(root: &Path, path: &[u8]) -> Merge {
   crate::union::merge_of(file, &beyond(root), path)
 }
 
+/// How long the conflict markers of a path are (`conflict-marker-size`), by the same files.
+pub fn marker_size(root: &Path, path: &[u8]) -> usize {
+  let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+  crate::union::marker_size_of(file, &beyond(root), path)
+}
+
+/// The lengths of the markers of one side that the text has: lines that are `fill`, some number
+/// of times, a space and the side's name (and, where not `whole`, anything after).
+fn markers(bytes: &[u8], fill: u8, name: &[u8], whole: bool) -> Vec<usize> {
+  let mut found = Vec::new();
+  for line in bytes.split(|&b| b == b'\n') {
+    if line.first() != Some(&fill) {
+      continue;
+    }
+    let length = line.iter().take_while(|&&b| b == fill).count();
+    let named = line[length..].strip_prefix(b" ").and_then(|rest| rest.strip_prefix(name));
+    if named.is_some_and(|after| !whole || after.is_empty()) && !found.contains(&length) {
+      found.push(length);
+    }
+  }
+  found
+}
+
+/// Whether a file's text holds both versions between the markers a sync writes for its path:
+/// a line that is the marker before `yours` and one that is the marker after `theirs`, of the
+/// length the attributes give the path. A file with no such line of any length is not asked
+/// about: nearly all are none, and their attributes are not read.
+pub fn holds_both(root: &Path, path: &[u8], bytes: &[u8]) -> bool {
+  let yours = markers(bytes, b'<', b"yours", true);
+  if yours.is_empty() {
+    return false;
+  }
+  let theirs = markers(bytes, b'>', b"theirs", true);
+  if theirs.is_empty() {
+    return false;
+  }
+  let size = marker_size(root, path);
+  yours.contains(&size) && theirs.contains(&size)
+}
+
+/// Whether a file a sync left to settle still has a line that begins as one of its markers does.
+pub fn holds_a_marker(root: &Path, path: &[u8], bytes: &[u8]) -> bool {
+  let (yours, theirs) = (markers(bytes, b'<', b"yours", false), markers(bytes, b'>', b"theirs", false));
+  if yours.is_empty() && theirs.is_empty() {
+    return false;
+  }
+  let size = marker_size(root, path);
+  yours.contains(&size) || theirs.contains(&size)
+}
+
+/// What a refusal over `holds_both` adds: how a file that is meant to hold such lines says so.
+pub const MEANT: &str = "A file that is meant to hold such lines says so as it does to Git: `<path> conflict-marker-size=<another length>` in `.gitattributes`, and markers of seven are text there.";
+
 /// The attribute files that are not of the tree: Git's own beside the workspace, and the user's
 /// (`core.attributesFile`, or `git/attributes` where the user's configuration is kept).
 fn beyond(root: &Path) -> crate::union::Beyond {
@@ -92,7 +145,16 @@ pub fn merge_file(root: &Path, path: &[u8], base: &[u8], ours: &[u8], theirs: &[
   {
     return run(root, &command, path, base, ours, theirs, names);
   }
-  Ok(crate::union::merge_text(base, ours, theirs, names[1], names[2], merge == Merge::Union))
+  Ok(crate::union::merge_text(base, ours, theirs, names[1], names[2], text_of(root, path, &merge)))
+}
+
+/// How the text merge of a path is made: by union where its attributes say so, else with
+/// markers of the length they give.
+fn text_of(root: &Path, path: &[u8], merge: &Merge) -> crate::union::Text {
+  match merge {
+    Merge::Union => crate::union::Text::Union,
+    _ => crate::union::Text::Marked(marker_size(root, path)),
+  }
 }
 
 /// `merge_file` for a sync, where a file is unsettled for as long as it holds markers (there is
@@ -107,7 +169,8 @@ pub fn merge_file_marked(root: &Path, path: &[u8], base: &[u8], ours: &[u8], the
     Err(why) if why.contains(KILLED) => (Vec::new(), false),
     other => other?,
   };
-  let marked = text.split(|&b| b == b'\n').any(|line| line.starts_with(b"<<<<<<< yours"));
+  let before_yours = [vec![b'<'; marker_size(root, path)], b" yours".to_vec()].concat();
+  let marked = text.split(|&b| b == b'\n').any(|line| line.starts_with(&before_yours));
   // Markers are what a sync leaves to settle by, whatever the driver said of them (thirteenth
   // round: a driver that left them and exited 0 had them committed, and the push refused).
   if marked {
@@ -116,8 +179,7 @@ pub fn merge_file_marked(root: &Path, path: &[u8], base: &[u8], ours: &[u8], the
   if clean {
     return Ok((text, true));
   }
-  let union = merge_of(root, path) == Merge::Union;
-  Ok(crate::union::merge_text(base, ours, theirs, names[1], names[2], union))
+  Ok(crate::union::merge_text(base, ours, theirs, names[1], names[2], text_of(root, path, &merge_of(root, path))))
 }
 
 /// What the error of a driver killed by a signal says, for a sync to know it by.
@@ -171,7 +233,7 @@ fn run(root: &Path, command: &str, path: &[u8], base: &[u8], ours: &[u8], theirs
         Some('O') => line.push_str(&quoted(&o)),
         Some('A') => line.push_str(&quoted(&a)),
         Some('B') => line.push_str(&quoted(&b)),
-        Some('L') => line.push('7'),
+        Some('L') => line.push_str(&marker_size(root, path).to_string()),
         Some('P') => line.push_str(&quoted(&path_text)),
         Some('S') => line.push_str(&quoted(names[0])),
         Some('X') => line.push_str(&quoted(names[1])),
@@ -208,6 +270,28 @@ fn run(root: &Path, command: &str, path: &[u8], base: &[u8], ours: &[u8], theirs
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A file holds both versions by the markers of the length its attributes give, and a line
+  /// that only looks like one (another length, another name, text before it) is text.
+  #[test]
+  fn a_marker_is_one_of_the_length_the_path_was_given() {
+    let root = std::env::temp_dir().join(format!("nv-drivers-markers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let seven = b"a\n<<<<<<< yours\nb\n=======\nc\n>>>>>>> theirs\nd\n";
+    let three = b"a\n<<< yours\nb\n===\nc\n>>> theirs\nd\n";
+    assert!(holds_both(&root, b"f.txt", seven) && holds_a_marker(&root, b"f.txt", seven));
+    assert!(!holds_both(&root, b"f.txt", three) && !holds_a_marker(&root, b"f.txt", three));
+    std::fs::write(root.join(".gitattributes"), "*.md conflict-marker-size=3\n").unwrap();
+    assert!(holds_both(&root, b"f.md", three) && !holds_both(&root, b"f.md", seven));
+    assert!(holds_a_marker(&root, b"f.md", b"<<< yours and more\n") && !holds_a_marker(&root, b"f.md", b"<<<<<<< yours\n"));
+    // One marker of the two is a file being settled still, and not one a commit refuses.
+    assert!(!holds_both(&root, b"f.txt", b"<<<<<<< yours\nb\n") && holds_a_marker(&root, b"f.txt", b"x\n>>>>>>> theirs\n"));
+    for text in [&b"<<<<<<< mine\n>>>>>>> theirs\n"[..], b" <<<<<<< yours\n>>>>>>> theirs\n", b"<<<<<<<yours\n>>>>>>> theirs\n", b""] {
+      assert!(!holds_both(&root, b"f.txt", text), "{}", String::from_utf8_lossy(text));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+  }
 
   /// Beside Git, `.git/info/attributes` is read, above the `.gitattributes` on disk: whatever
   /// the user's own file says, which is below both.

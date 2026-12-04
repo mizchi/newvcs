@@ -37,9 +37,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the second pass
 
-- [ ] `conflict-marker-size` is not read: a driver is given `%L` 7, and nv writes markers of 7.
-- [ ] A file whose text holds an example of a sync's markers at the start of lines (documentation)
-  can be committed with `nv git commit` and never pushed.
 - [ ] A `git pull --rebase` that clashes only with an edit not committed speaks nv's verbs, and
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after

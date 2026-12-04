@@ -1048,9 +1048,15 @@ before:
   still holds the markers. A file that has both a line `<<<<<<< yours` and
   a line `>>>>>>> theirs` is taken for one whoever wrote them: text that
   shows a sync's markers at the start of lines (documentation of nv) is
-  not committed or pushed until the lines are indented or otherwise not
-  what a sync writes. Git's way out of that for its own markers, the
-  attribute `conflict-marker-size`, is not read. What cannot be merged as text (a file one side
+  not committed or pushed as it is. The way out is Git's, for its own
+  markers: the attribute `conflict-marker-size`. The markers of a path are
+  as long as it says (`doc.md conflict-marker-size=32` in
+  `.gitattributes`), for a sync and for `nv git merge`, a driver is told
+  that length (`%L`), and a file is taken for unsettled by markers of that
+  length only: lines of seven are text there. The refusals say so. The
+  attribute is read from the files on disk, as `merge` is, when a command
+  writes or looks for markers, and a marker is 255 long at most (the
+  merge borrowed from gitoxide counts in a byte; Git has no limit). What cannot be merged as text (a file one side
   removed, a binary file, a file `.gitattributes` says is not merged)
   stops the sync with nothing touched. The way on
   from there is `nv restore <dir> pushed`: the workspace goes to the ref
@@ -2829,7 +2835,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -3010,6 +3016,17 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   1,400 directories, each hashed and each of its names checked and put
   in a map (half of the command), and the look for each blob's Git id
   (an eighth).
+- **Markers are as long as `conflict-marker-size` says** (case 85). The
+  attribute was not read: `nv git merge` wrote markers of seven where Git
+  writes the length asked for, a driver was told 7, and a file showing an
+  example of a sync's markers could not be committed or pushed at all.
+  Read as Git reads it (the digits a value begins with; a value that is
+  no number above zero means seven), where markers are written and
+  wherever they are looked for. A file with no line that could be a
+  marker of any length is not asked about, so its attributes are not
+  read: a commit of 5,000 changed files of 200 lines (4-core Linux VM,
+  tmpfs, medians of 8 against the binary before, in turn) takes 155 ms
+  before and 154 after as `nv git commit`, 247 and 225 as `nv commit`.
 - **A pager left open does not hold the workspace.** A command that only
   looks writes what it found after it has let go of the workspace (see
   "How long nv waits"): found while measuring `ls-tree`, by two listings

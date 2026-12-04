@@ -11,23 +11,44 @@ use gix_glob::wildmatch::Mode;
 /// Git's three-way merge of a text file, by gitoxide. `false` when the two sides changed the
 /// same lines: the text then holds both, between Git's markers. With `union` (`merge=union`),
 /// it holds both without markers, ours first, and is merged.
-pub fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], our_name: &str, their_name: &str, union: bool) -> (Vec<u8>, bool) {
+pub fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], our_name: &str, their_name: &str, how: Text) -> (Vec<u8>, bool) {
   use gix_merge::blob::{Resolution, builtin_driver::text};
   let mut merged = Vec::new();
   let mut input = imara_diff::InternedInput::default();
   let labels = text::Labels { ancestor: None, current: Some(our_name.into()), other: Some(their_name.into()) };
   let mut options = text::Options::default();
-  if union {
-    options.conflict = text::Conflict::ResolveWithUnion;
+  match how {
+    Text::Union => options.conflict = text::Conflict::ResolveWithUnion,
+    Text::Marked(size) => {
+      if let text::Conflict::Keep { marker_size, .. } = &mut options.conflict
+        && let Some(size) = std::num::NonZeroU8::new(size.min(MARKER_AT_MOST) as u8)
+      {
+        *marker_size = size;
+      }
+    }
   }
   let how = text(&mut merged, &mut input, labels, ours, base, theirs, options);
   (merged, how != Resolution::Conflict)
 }
 
+/// What a text merge does with lines both sides changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Text {
+  /// Both sides' lines, ours first, and merged (`merge=union`).
+  Union,
+  /// Both between markers of this length, and not merged.
+  Marked(usize),
+}
+
+/// The length of Git's conflict markers where no attribute gives another.
+pub const MARKER: usize = 7;
+/// The longest marker written: what the merge borrowed from gitoxide counts in.
+pub const MARKER_AT_MOST: usize = 255;
+
 /// The union merge of a file, as a sync makes it: the names on markers do not matter, since
 /// there are none.
 pub fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
-  merge_text(base, ours, theirs, "yours", "theirs", true).0
+  merge_text(base, ours, theirs, "yours", "theirs", Text::Union).0
 }
 
 /// What `.gitattributes` says of how a path is merged: Git's `merge` attribute.
@@ -128,6 +149,22 @@ pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyon
     },
     Some(State::Unset) => Merge::Binary,
     Some(State::Set | State::Unspecified) | None => Merge::Text,
+  }
+}
+
+/// How long the conflict markers of a path are: Git's attribute `conflict-marker-size`, read as
+/// Git reads it (the digits a value begins with; anything that is not a number above zero is the
+/// usual seven), and `MARKER_AT_MOST` at most.
+pub fn marker_size_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> usize {
+  let Some(State::Value(value)) = state_of(attributes, beyond, path, "conflict-marker-size") else { return MARKER };
+  let digits = value.trim_start().trim_start_matches('+');
+  let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
+  match digits.parse::<usize>() {
+    Ok(0) => MARKER,
+    Ok(size) => size.min(MARKER_AT_MOST),
+    // No digits; or more of them than a number here holds.
+    Err(_) if digits.is_empty() => MARKER,
+    Err(_) => MARKER_AT_MOST,
   }
 }
 
@@ -275,6 +312,20 @@ mod tests {
     assert_eq!(of(b"sub/x.txt"), Merge::Union);
     assert_eq!(of(b"sub/x.dat"), Merge::Union);
     assert_eq!(of(b"sub/x.log"), Merge::Text);
+  }
+
+  #[test]
+  fn the_length_of_markers_is_the_number_a_value_begins_with() {
+    for (value, size) in
+      [("=10", 10), ("=3x", 3), ("=+12", 12), ("=0", MARKER), ("=-4", MARKER), ("=abc", MARKER), ("", MARKER), ("=300", 255)]
+    {
+      let rules = format!("f.txt conflict-marker-size{value}\n").into_bytes();
+      let read = |dir: &[u8]| dir.is_empty().then(|| rules.clone());
+      assert_eq!(marker_size_of(read, &Beyond::default(), b"f.txt"), size, "{value}");
+    }
+    assert_eq!(marker_size_of(|_: &[u8]| None, &Beyond::default(), b"f.txt"), MARKER);
+    let marked = merge_text(b"1\n", b"a\n", b"b\n", "yours", "theirs", Text::Marked(3));
+    assert_eq!(marked, (b"<<< yours\na\n===\nb\n>>> theirs\n".to_vec(), false));
   }
 
   /// As `git check-attr filter` answers: a name, through a macro too; taken off by a nearer or

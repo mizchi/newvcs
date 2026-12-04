@@ -752,14 +752,14 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     for (path, entry) in &commit.changes {
       let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK) else { continue };
       let Some(bytes) = store.get(&entry.id)? else { continue };
-      let lines = || bytes.split(|&b| b == b'\n');
-      if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+      if crate::drivers::holds_both(&ws.root, path, &bytes) {
         // A commit after it does not take the markers out of the one that has them: the commits
         // not pushed are made one again, with the file settled.
         let back = chain.len();
         return Err(format!(
-          "`{}` holds both versions between the markers a sync leaves, in a commit not pushed yet. Nothing was sent.\nA commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again.",
-          String::from_utf8_lossy(path)
+          "`{}` holds both versions between the markers a sync leaves, in a commit not pushed yet. Nothing was sent.\nA commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again. {}",
+          String::from_utf8_lossy(path),
+          crate::drivers::MEANT
         ));
       }
     }
@@ -1794,15 +1794,12 @@ fn arrive_from(
     let (disk_mode, bytes) = workspace::content_at(&ws.root, path).ok()??;
     (disk_mode == mode && crate::store::object_id(Kind::Blob, &bytes) == id).then_some((mode, bytes))
   };
-  let holds_both = |bytes: &[u8]| {
-    let mut lines = bytes.split(|&b| b == b'\n');
-    lines.any(|line| line.starts_with(b"<<<<<<<")) && lines.any(|line| line.starts_with(b">>>>>>>"))
-  };
+  let holds_both = |path: &[u8], bytes: &[u8]| crate::drivers::holds_a_marker(&ws_root, path, bytes);
   for (path, ours) in &published {
     match theirs.iter().find(|(other, _)| other == path) {
       Some((_, their)) => match (file(ours), file(their)) {
         (Some(ours), Some(_)) if let Some((mode, bytes)) = as_written(path) => {
-          if holds_both(&bytes) {
+          if holds_both(path, &bytes) {
             unsettled.insert(path.clone());
           } else {
             merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &bytes, Some(ours.id))? });
