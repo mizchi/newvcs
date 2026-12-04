@@ -28,8 +28,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
   `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
-  `eol` from `.git/info/attributes` or the user's attributes file (`merge` and `filter` are read
-  there).
+  `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
+  is a clone of a tree written by the tree's rules; beside Git both files are read).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
@@ -64,9 +64,9 @@ binary; each item gets a failing test or Git case before its fix.
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
-- [ ] In a checkout to a new directory, a file being written when the command is killed before
-  the directory's `.nv` exists is left as `.nv-<pid>-<n>` beside the file. (Under `.nv/writing`
-  the next command that writes removes what a dead process left.)
+- [ ] A checkout into a new directory that was killed leaves the directory half made. Of part
+  of a tree it is refused as that by the next checkout, and has to be removed by hand; of a whole
+  tree (one clone of a directory) nothing in it says what it is.
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
@@ -98,8 +98,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 ### Output
 
 - [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
-- [ ] A publish that stops over a file the developer removed and the other writer edited exits
-  2, not 1, with advice a developer that never commits cannot follow.
 - [ ] With a writer that never stops, `nv pending --wait` said "settled" while writes still came,
   and said `runner.log` would say why the conditions were not run; it did not.
 

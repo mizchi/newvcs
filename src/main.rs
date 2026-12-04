@@ -685,7 +685,7 @@ fn run(args: &[String]) -> Result<()> {
       // The last push was not heard back from, and may have landed: where the workspace stands is
       // found out first, as `nv sync` finds it, so that nothing is made again that the ref has.
       if workspace::unheard_push(&ws).is_some() {
-        let synced = remote::sync(&mut store, &mut ws, AUTHOR)?;
+        let synced = caught_up(&mut store, &mut ws)?;
         println!("{}", describe(&synced, &ws.root));
         if !synced.conflicts.is_empty() {
           eprintln!("nv: settle those files, then `nv publish` again");
@@ -757,7 +757,7 @@ fn run(args: &[String]) -> Result<()> {
               .iter()
               .map(|id| newvcs::commit::Commit::load(&mut store, id).map(|c| message_of(&c).lines().next().unwrap_or_default().to_string()))
               .collect::<Result<_>>()?;
-            let synced = remote::sync(&mut store, &mut ws, AUTHOR)?;
+            let synced = caught_up(&mut store, &mut ws)?;
             // Put on a newer tip, the commits' change is not what their bodies were written of:
             // written again, of the change as it will land.
             if synced.conflicts.is_empty()
@@ -1359,6 +1359,26 @@ fn counted(n: usize, what: &str) -> String {
 /// Whether the command was asked for in Git's words (`nv git pull --rebase`), and should say what
 /// comes next in them.
 static AS_GIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The sync a publish makes on the way. Where the ref and the commits changed a path in ways
+/// that are not text to merge (a file gone on one side and edited on the other), the sync
+/// touches nothing and says to commit, which a writer whose commits the conditions make does
+/// not do. To a publish that is a stop for the writer, as a clash is: exit 1, the commits kept,
+/// and the way on in the commands such a writer has.
+fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
+  let why = match remote::sync(store, ws, AUTHOR) {
+    Ok(synced) => return Ok(synced),
+    Err(why) => why,
+  };
+  // Beside Git a publish rebuilds nothing, and the writer there commits: the sync's own words.
+  let Some(paths) = remote::unmergeable(&why).filter(|_| !newvcs::colocated::shared(&ws.root)) else { return Err(why) };
+  println!("{paths}");
+  let name = ws.remote_ref.as_deref().unwrap_or("<ref>");
+  eprintln!(
+    "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), have that committed (`nv checkpoint <dir>`), and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
+  );
+  std::process::exit(1);
+}
 
 fn describe(s: &remote::Synced, root: &Path) -> String {
   let nothing = s.commits == 0

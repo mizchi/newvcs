@@ -1748,6 +1748,32 @@ fn publish_makes_a_commit_at_each_note_and_pushes_them() {
   assert_eq!(code, 0, "{said}");
   assert_eq!(std::fs::read_to_string(root.join("ws/bodies.log")).unwrap().lines().filter(|l| *l == "Add lines").count(), 2, "{said}");
   assert_eq!(run("cat lines").1, "x\n2\nmine\n");
+  // A file removed here and edited on the ref is not text to merge, and the sync inside the
+  // publish touches nothing. That is a stop for the writer as a clash is, not a command that
+  // failed: exit 1, the commits made and kept, and a way on for a writer whose commits the
+  // conditions make, which "commit" is not.
+  sh(
+    &root,
+    &format!(
+      "cd other && {nv} sync . >/dev/null && echo 'theirs again' > a && {nv} commit . 'Theirs again' >/dev/null && {nv} push . >/dev/null"
+    ),
+  );
+  run("rm bodies.log a && $NV note . 'Remove a' && $NV checkpoint . >/dev/null");
+  let (code, said) = run("$NV publish .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("cannot be merged as text: a"), "{said}");
+  assert!(said.contains("the commits are made, and not pushed") && said.contains("nothing was touched"), "{said}");
+  assert!(said.contains("`nv git show origin/main:<path> > <path>`") && said.contains("`nv checkpoint"), "{said}");
+  assert!(!said.contains("and commit,"), "{said}");
+  assert!(!root.join("ws/a").exists() && run("$NV pending .").1.contains("Remove a"), "{said}");
+  // The way it names is one that works: the path as the ref has it, a publish, the change on top.
+  let (code, said) = run("$NV fetch . >/dev/null && $NV git show origin/main:a > a && $NV checkpoint . >/dev/null && $NV publish .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("published 2 commits as 0 commits"), "{said}");
+  assert_eq!(run("cat a").1, "theirs again\n");
+  let (code, said) = run("rm a && $NV note . 'Remove a' && $NV checkpoint . >/dev/null && $NV publish .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("$NV git log --format=%s -2").1, "Remove a\nTheirs again\n", "{said}");
 }
 
 /// A sync leaves out of the workspace's own commit a file it leaves holding both versions; the

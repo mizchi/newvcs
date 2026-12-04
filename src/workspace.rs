@@ -36,6 +36,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) const META: &str = ".nv";
+/// In a directory's `.nv` while a checkout writes its files there one by one, and until the
+/// directory is a workspace.
+const CHECKING_OUT: &str = "checking-out";
 /// Never tracked: this tool's and Git's own directories, and the usual build output.
 /// Never part of a workspace, whatever the ignore rules say.
 const SKIPPED: &[&str] = &[META, ".git"];
@@ -731,14 +734,8 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
       SWEPT.call_once(|| {
         for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
           let name = entry.file_name().to_string_lossy().into_owned();
-          let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<i32>().ok());
-          // SAFETY: signal 0 sends nothing; it asks whether the process is there.
-          let gone = owner.is_some_and(|owner| {
-            owner as u32 != pid
-              && unsafe { libc::kill(owner, 0) } == -1
-              && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-          });
-          if gone {
+          let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
+          if owner.is_some_and(process_gone) {
             let _ = std::fs::remove_dir_all(entry.path());
           }
         }
@@ -762,6 +759,16 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
       return name;
     }
   }
+}
+
+/// Whether the process of that number is another than this one and is not there any more: what
+/// it left under its number is nobody's.
+fn process_gone(pid: u32) -> bool {
+  // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+  pid != std::process::id()
+    && i32::try_from(pid).is_ok_and(|pid| {
+      pid > 0 && unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 fn shared_dirs(files_dir: &Path) -> Result<()> {
@@ -1238,12 +1245,20 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   if tree.is_dir() && meta.join("index").exists() {
     return Ok((tree, meta, 0));
   }
-  // The trees there are, newest first.
+  // The trees there are, newest first. And what a command killed while it built one left
+  // under its own name (`<id>.tmp<pid>`, `<id>.meta.tmp<pid>`): removed here, where the next
+  // tree is built, once its process is gone. Nothing else took them away, and a store kept one
+  // for every kill.
   let mut others: Vec<(std::time::SystemTime, Id)> = Vec::new();
   for entry in std::fs::read_dir(&trees).map_err(|e| fail("list", &trees, e))?.flatten() {
-    let id = entry.file_name().to_str().and_then(unhex).and_then(|b| Id::try_from(b).ok());
+    let name = entry.file_name();
+    let id = name.to_str().and_then(unhex).and_then(|b| Id::try_from(b).ok());
     if let (Some(id), Ok(meta)) = (id, entry.metadata()) {
       others.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), id));
+    } else if let Some(owner) = name.to_str().and_then(|name| name.rsplit_once(".tmp")).and_then(|(_, pid)| pid.parse::<u32>().ok())
+      && process_gone(owner)
+    {
+      let _ = std::fs::remove_dir_all(entry.path());
     }
   }
   others.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -1390,6 +1405,14 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     }
   }
   if !vacant {
+    // What a checkout that was killed left: its files as far as it came, and no workspace.
+    let meta = target.join(META);
+    if meta.join(CHECKING_OUT).is_file() && !meta.join("workspace").exists() {
+      return Err(format!(
+        "{} holds a checkout that was stopped before it was done, and is not a workspace: some of its files are there and nothing says which. Remove the directory and check out again.",
+        target.display()
+      ));
+    }
     return Err(format!(
       "{} is there already and is not empty: a checkout makes a workspace, it does not write over files. To go to another commit in a workspace, use `nv restore` or `nv git switch` there; or check out into a new directory.",
       target.display()
@@ -1434,7 +1457,13 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   }
   let files_dir = store.dir.join("files");
   shared_dirs(&files_dir)?;
-  std::fs::create_dir_all(target).map_err(|e| fail("create", target, e))?;
+  // The directory's `.nv` before any file, and in it a note of what is being made: a file is
+  // then made under `.nv/writing` as in a workspace, never under a name of its own among the
+  // files, and a directory left half made by a kill says what it is (fourth pass of the
+  // thirteenth round: `.nv-<pid>-<n>` beside the files, in a directory that said nothing).
+  let meta_dir = target.join(META);
+  std::fs::create_dir_all(&meta_dir).map_err(|e| fail("create", &meta_dir, e))?;
+  std::fs::write(meta_dir.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &meta_dir.join(CHECKING_OUT), e))?;
   let mut found: Vec<(Vec<u8>, Entry)> = Vec::new();
   if let Some(root) = root_of(store, &commit)? {
     walk(store, root, &prefixes, &mut |path, entry| {
@@ -1511,6 +1540,8 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     seq: 0,
   };
   ws.save()?;
+  // A workspace from here on: the note of its making goes.
+  let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
   // Whether a time is too fresh to trust is judged now, with the last file
   // written, not as each one was: only the files of the last moments are.
   let now = now_nanos();

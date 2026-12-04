@@ -204,6 +204,51 @@ fn what_git_would_not_commit_nv_does_not_either() {
   let _ = std::fs::remove_file(dir.join("../colocated-rules-global-ignore"));
 }
 
+/// Line endings Git is asked for outside the tree: by its own attributes file beside the
+/// repository, which is read before the tree's, and by the user's, read after. Git wrote the
+/// files by those rules and stores them by those rules; nv read the tree's files only, and
+/// called every such file changed for as long as it stayed.
+#[test]
+fn line_endings_asked_for_outside_the_tree_are_read_as_git_reads_them() {
+  let dir = adopted("eol-beyond");
+  let crlf = |file: &str| std::fs::read(dir.join(file)).unwrap().windows(2).filter(|w| w == b"\r\n").count();
+  // Git's own file: the files are written with CRLF by Git, and are not changed.
+  ok(&dir, "printf '*.txt text eol=crlf\n' > .git/info/attributes && rm a.txt d/x.txt && git checkout -- . && git status --porcelain");
+  assert_eq!((crlf("a.txt"), crlf("d/x.txt")), (3, 1));
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null; $NV since . base"), "");
+  // An edit is stored as Git stores it, and nv's record of it is the commit's.
+  ok(&dir, "printf 'one\r\ntwo\r\nthree\r\nfour\r\n' > a.txt && $NV commit . 'four' >/dev/null");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:a.txt | od -An -c | tr -s ' \n' ' '"), "o n e \\n t w o \\n t h r e e \\n f o u r \\n");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // It is above the tree's files: what they say of the same path does not count.
+  ok(&dir, "printf '*.txt -text\n' > .gitattributes && $NV commit . 'the tree says otherwise' >/dev/null");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // The user's file is below them, and a macro defined beside the repository is known in the tree.
+  ok(
+    &dir,
+    "printf '*.md text eol=crlf\n*.txt text eol=lf\n' > ../colocated-eol-beyond-attributes && git config core.attributesFile \"$PWD/../colocated-eol-beyond-attributes\"",
+  );
+  // And one the tree's top file defines is known beside the repository.
+  ok(
+    &dir,
+    "printf '[attr]win text eol=crlf\n*.txt text eol=crlf\n*.ini dos\n' > .git/info/attributes && printf '[attr]dos text eol=crlf\n*.txt -text\n*.cfg win\nplain.md -text\n' > .gitattributes",
+  );
+  ok(
+    &dir,
+    "printf 'a\r\nb\r\n' > n.md && printf 'a\r\nb\r\n' > plain.md && printf 'k\r\n' > k.cfg && printf 's\r\n' > s.ini && $NV commit . 'four kinds' >/dev/null",
+  );
+  assert_eq!(
+    ok(&dir, "for f in n.md plain.md k.cfg s.ini; do git cat-file -p HEAD:$f | od -An -c | tr -s ' \n' ' '; echo; done"),
+    "a \\n b \\n \n a \\r \\n b \\r \\n \n k \\n \n s \\n"
+  );
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // What nv writes there, it writes by the same rules: a file brought back has Git's bytes.
+  ok(&dir, "$NV mark . kept >/dev/null && printf 'changed\r\n' > n.md && $NV restore . kept >/dev/null");
+  assert_eq!(crlf("n.md"), 2);
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null"), "");
+  let _ = std::fs::remove_file(dir.join("../colocated-eol-beyond-attributes"));
+}
+
 #[test]
 fn a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole() {
   let dir = adopted("moved-from");

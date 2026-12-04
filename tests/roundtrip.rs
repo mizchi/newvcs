@@ -273,6 +273,77 @@ fn a_writer_that_reports_its_writes_is_not_walked_after() {
   assert_eq!(found[0].0, b"README.md");
 }
 
+/// A checkout of part of a tree writes its files into the new directory one by one. Killed on
+/// the way, it left the name a file had while it was made (`.nv-<pid>-<n>`) among the files, and
+/// the next checkout said only that the directory was not empty. The names are under the
+/// directory's `.nv` from the first file on, and what the directory is, is said.
+#[test]
+fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the_files() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-checkout");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir repo && cd repo && git init -q -b main .
+      i=0; while [ $i -lt 3000 ]; do mkdir -p sub/d$((i%40)); echo "file $i" > sub/d$((i%40))/f$i; i=$((i+1)); done
+      git add -A && git commit -q -m seed && echo more > sub/more && git add -A && git commit -q -m more
+      cd .. && {nv} import repo store >/dev/null
+      "##
+    ),
+  );
+  let counted = sh(
+    &dir,
+    &format!(
+      r##"
+      half=0; stray=0; said=0
+      i=0; while [ $i -lt 40 ]; do i=$((i+1)); rm -rf out
+        {nv} checkout store HEAD out sub >/dev/null 2>&1 & pid=$!
+        perl -e 'select(undef,undef,undef,0.002+rand(0.04))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+        if [ -d out ] && [ ! -e out/.nv/workspace ] && [ -n "$(ls -A out)" ]; then
+          half=$((half+1))
+          [ -z "$(find out -name '.nv-*' -not -path 'out/.nv/*')" ] || stray=$((stray+1))
+          if {nv} checkout store HEAD out sub 2>&1 | grep -q 'stopped before it was done'; then said=$((said+1)); fi
+        fi
+      done; echo "$half $stray $said"
+      "##
+    ),
+  );
+  let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
+  let (half, stray, said) = (counts[0], counts[1], counts[2]);
+  assert!(half > 0, "no checkout of 40 was killed on the way: {counted}");
+  assert_eq!((stray, said), (0, half), "of {half} killed on the way: {counted}");
+  // Removed, as the refusal says, the directory is checked out whole.
+  sh(
+    &dir,
+    &format!(
+      "rm -rf out && {nv} checkout store HEAD out sub >/dev/null && test $(find out/sub -type f | wc -l) -eq 3001 && test ! -e out/.nv/checking-out"
+    ),
+  );
+  // A checkout of a whole tree is a clone of the store's copy of it, which is built under a
+  // name of the process's own: killed while it is built, the half-built copy stayed in the
+  // store for good, one for every kill. The next tree built removes those of processes gone.
+  let counted = sh(
+    &dir,
+    &format!(
+      r##"
+      i=0; while [ $i -lt 6 ]; do i=$((i+1)); rm -rf whole
+        {nv} checkout store HEAD whole >/dev/null 2>&1 & pid=$!
+        perl -e 'select(undef,undef,undef,0.002+rand(0.02))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+      done
+      left=$(ls store/trees 2>/dev/null | grep -c 'tmp' || true)
+      rm -rf whole && {nv} checkout store $(git -C repo rev-parse HEAD~1) whole >/dev/null
+      echo "$left $(ls store/trees | grep -c 'tmp' || true)"
+      "##
+    ),
+  );
+  let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
+  assert!(counts[0] > 0, "no checkout of 6 was killed while the tree was built: {counted}");
+  assert_eq!(counts[1], 0, "{counted}");
+}
+
 #[test]
 fn a_whole_checkout_is_cloned_from_a_tree_the_store_keeps_or_derives() {
   let dir = repository("trees");

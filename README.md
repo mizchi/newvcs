@@ -337,9 +337,13 @@ all of Git has it by keeping Git in the directory.
   decide what the server merges: it cannot read the other two, and a push
   states neither. An `includeIf` under `hasconfig:` is not followed and
   the system's files (`/etc/gitconfig`, `/etc/gitattributes`) are not
-  read; and line endings
-  (`text`, `eol`) are still taken from the tree's `.gitattributes` alone,
-  not from those two files outside it. `nv sync`
+  read. Line endings (`text`, `eol`) are asked of the same three places
+  where Git shares the directory: there Git wrote the files by those
+  rules and stores them by those rules, and nv reading the tree's files
+  alone called such a file changed for as long as it stayed. With no Git
+  beside it, a workspace's files are clones of a tree written by the
+  tree's `.gitattributes` alone, and they are read by those alone: the
+  user's attributes file does not change line endings there. `nv sync`
   runs a driver as `git merge` does, but there is no index to hold a path
   unmerged, and a file is unsettled for as long as it holds markers: a
   driver that says it could not merge and leaves no `<<<<<<< yours` line
@@ -643,6 +647,15 @@ again before anyone else sees them:
   the change as it now lands, and pushes again; where catching up leaves
   a file with both versions, it stops with exit 1 and says so, and the
   note of a commit the files held is kept for when they are settled.
+  Where the ref and the commits changed a path in ways that are not text
+  to merge (a file removed here and edited there), the sync touches
+  nothing and the publish stops with exit 1 as well, the commits kept,
+  and names a way on for a writer whose commits the conditions make:
+  `nv fetch <dir>`, the path made what the ref has
+  (`nv git show origin/<ref>:<path> > <path>`), `nv checkpoint <dir>`,
+  `nv publish` again (which then has nothing of that path to send), and
+  the change made again on top. It used to leave as a command that
+  failed, exit 2, with the sync's advice to commit.
 
 A file a sync left with both versions is held out of the commit of the
 workspace's own that changed it, and its settling completes that commit:
@@ -2972,6 +2985,18 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   beside and renamed into place, with three questions to the file system
   around it, where Git writes over the file; and a file written a moment
   ago is read, since its time says nothing yet.
+- **Line endings asked for outside the tree are read beside Git.** A
+  rule for `text` or `eol` in `.git/info/attributes` or in the user's
+  attributes file was not read: Git wrote such a file with CRLF and
+  stored it with LF, `nv status` listed it as changed and went on
+  listing it, and nv's record of a commit held other bytes than the
+  commit. Both files are read now where Git shares the directory, Git's
+  own before the tree's and the user's after, with a macro known across
+  the three. It costs one more lookup in Git's configuration for each
+  command that asks about a line ending, 30 µs on a 4-core Linux VM:
+  beside Git on 20,000 files (tmpfs, 300 runs each, the two binaries in
+  turn), `snapshot --recorded` says 1.10 ms before and after at the
+  median, and takes 3.33 and 3.35 ms with the start of the process.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the
@@ -2983,9 +3008,20 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
   first write of the next command removes the directories of processes
-  that are gone. A checkout into a new directory, killed before the
-  directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
-  file it was making.
+  that are gone. A checkout of part of a tree into a new directory,
+  killed before the directory was a workspace, left its `.nv-<pid>-<n>`
+  beside the file it was making (in 27 of 35 kills that landed on the
+  way, of 3,000 files), and the next checkout said only that the
+  directory was not empty. The directory's `.nv` is made before its
+  first file now, with a note of the checkout in it: a file being made
+  is under `.nv/writing` there too, and a directory left half made is
+  refused as that, to be removed and checked out again. It is not
+  finished by the next checkout: nothing says which of its files are
+  whole and the checkout's own. And a checkout of a whole tree, killed
+  while the store's copy of that tree was built, left the half-built
+  copy in the store (`trees/<id>.tmp<pid>`) for good, one for every kill
+  (30 after 30 kills): the next tree built removes those whose process
+  is gone.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;

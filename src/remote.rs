@@ -247,9 +247,18 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
   ))
 }
 
+const CANNOT_MERGE: &str = "the ref and this workspace both changed, in ways that cannot be merged as text: ";
+
+/// The line of a sync's refusal that names the paths that cannot be merged as text, where
+/// that is what it refused over: for a command that has the sync made on the way, and whose
+/// writer goes on in other words than the sync's.
+pub fn unmergeable(why: &str) -> Option<&str> {
+  why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
+}
+
 fn cannot_merge(paths: &[String]) -> String {
   format!(
-    "the ref and this workspace both changed, in ways that cannot be merged as text: {}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
