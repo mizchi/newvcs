@@ -555,6 +555,60 @@ fn a_limit_that_is_not_a_number_is_refused() {
   ok(&dir, "NV_TIMEOUT=0 NV_LOCK_TIMEOUT= NV_HTTP_TIMEOUT=' 30 ' $NV snapshot .");
 }
 
+/// A revision nv does not look for is refused as that, whatever command it was given to: `merge
+/// origin` was refused as `git rev-parse origin`, a command nobody had run.
+#[test]
+fn a_revision_that_is_not_looked_for_is_refused_as_one() {
+  let dir = workspace("revisions-refused");
+  for (command, spec) in
+    [("merge origin", "origin"), ("log HEAD@{1}", "HEAD@{1}"), ("diff :/base", ":/base"), ("rev-parse HEAD^2", "HEAD^2")]
+  {
+    let (code, said) = code_of(&dir, &format!("$NV git {command}"));
+    assert_eq!(code, 125, "{command}: {said}");
+    assert!(said.contains(&format!("the revision `{spec}`")) && said.contains("not supported"), "{command}: {said}");
+    assert!(!said.contains("git rev-parse"), "{command}: {said}");
+  }
+}
+
+/// Beside a Git repository `nv git` hands the command to Git. Where the `git` it finds is nv
+/// itself (a shim of that name before Git on `PATH`, and nothing saying where the real one is),
+/// the command went from one to the other without end, each a new process with a limit of its
+/// own. It is counted, and refused once it has plainly come back to itself.
+#[test]
+fn a_git_that_is_nv_itself_is_not_handed_to_without_end() {
+  let dir = fresh("git-is-nv");
+  ok(&dir, "git init -q -b main . && mkdir shim && printf '#!/bin/sh\\nexec %s git \"$@\"\\n' \"$NV\" > shim/git && chmod +x shim/git");
+  for command in ["status --porcelain", "--version", "--git-dir=.git status"] {
+    let (code, said) = code_of(&dir, &format!("unset NV_REAL_GIT; PATH=\"$PWD/shim:$PATH\" $NV git {command}"));
+    assert_eq!(code, 128, "{command}: {said}");
+    assert!(said.contains("NV_REAL_GIT") && said.contains("nv itself"), "{command}: {said}");
+  }
+  // Told where Git is, the same shim answers; and Git calling the shim from a hook is no loop.
+  let real = ok(&dir, "command -v git");
+  let real = real.trim();
+  assert_eq!(ok(&dir, &format!("NV_REAL_GIT={real} PATH=\"$PWD/shim:$PATH\" $NV git rev-parse --is-inside-work-tree")).trim(), "true");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\ngit rev-parse --is-inside-work-tree > hook.out\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(
+    &dir,
+    &format!(
+      "echo a > a.txt && NV_REAL_GIT={real} PATH=\"$PWD/shim:$PATH\" $NV git add a.txt && NV_REAL_GIT={real} PATH=\"$PWD/shim:$PATH\" $NV git -c user.name=a -c user.email=a@example.com commit -q -m one"
+    ),
+  );
+  assert_eq!(ok(&dir, "cat hook.out").trim(), "true");
+  // The shim that comes with nv finds the real Git for itself: the next `git` on PATH.
+  let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/git-shim/bin");
+  let said = ok(
+    &dir,
+    &format!(
+      "unset NV_REAL_GIT; NV_BIN=\"$NV\" PATH=\"{shim}:$PATH\" git --version && NV_BIN=\"$NV\" PATH=\"{shim}:$PATH\" git log --format=%s"
+    ),
+  );
+  assert!(said.starts_with("git version ") && said.ends_with("one"), "{said}");
+}
+
 /// A file whose name no tree may have (one a file system takes for `.git`, a link at
 /// `.gitmodules`) is not recorded: the snapshot refuses and names it, where it used to write a
 /// commit that nothing could read again, and the workspace was stuck from then on even with the
@@ -1402,7 +1456,10 @@ fn nothing_waits_for_ever() {
   let started = std::time::Instant::now();
   let (code, said) = code_of(
     &dir,
-    "perl -e 'use Fcntl qw(:flock); open(my $f, \">>\", \".nv/lock\") or die; flock($f, LOCK_EX) or die; sleep 30' & holder=$!; sleep 0.3; NV_LOCK_TIMEOUT=1 $NV snapshot . 2>&1; code=$?; kill $holder; exit $code",
+    // The command is started once the lock is held, however long that takes on a busy machine.
+    "perl -e 'use Fcntl qw(:flock); open(my $f, \">>\", \".nv/lock\") or die; flock($f, LOCK_EX) or die; open(my $g, \">\", \"$ENV{PWD}.held\") or die; close($g); sleep 30' & holder=$!; \
+     n=0; until [ -e \"$PWD.held\" ] || [ $n -ge 400 ]; do sleep 0.05; n=$((n+1)); done; \
+     NV_LOCK_TIMEOUT=1 $NV snapshot . 2>&1; code=$?; kill $holder; rm -f \"$PWD.held\"; exit $code",
   );
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("gave up waiting") && started.elapsed().as_secs() < 10, "{said}");

@@ -74,3 +74,8 @@
 73-a-merge-driver-that-is-killed.sh
 74-nothing-to-commit-on-a-branch-that-diverged.sh
 75-small-things-of-the-twelfth-round.sh
+76-mv-and-rm-of-what-is-added-and-gone.sh
+77-renames-as-git-writes-them.sh
+78-which-files-are-one-that-moved.sh
+79-a-branch-that-follows-another-of-origins.sh
+80-a-merge-refused-over-what-is-staged.sh

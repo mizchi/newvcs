@@ -1598,6 +1598,9 @@ fn entries_added_to_a_union_list_by_two_writers_are_both_kept_and_checked() {
     "what the base was, and the rules, are counted apart: {said}"
   );
   assert!(said.contains("caught up 1 commit:"), "Ann's, not Bob's own as it landed: {said}");
+  // And whose commit Bob's was merged with: his message was written before it (twelfth round: a
+  // sync that merges says so, a push the server merged did not).
+  assert!(said.contains("merged with what these commits did: Ann adds an entry. Your commit's message was written before them"), "{said}");
   assert!(said.contains("the conditions are run on what landed: `nv pending <dir> --wait` says how they end"), "{said}");
   assert_eq!(read("bob", "list"), "start\nbob\nann\n", "the workspace has what landed");
   let tip = run("bob", "$NV git log -1 --format=%h").1;
@@ -3234,8 +3237,15 @@ fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
     assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
     run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
     assert!(root.join("w2/.nv/arriving").exists(), "the kill came after the note");
-    let (code, said) = run("w2", finish);
+    // What only looks says that it is looking at half a sync.
+    let (code, said) = run("w2", "$NV git status --porcelain 2>&1 >/dev/null");
+    assert!(code == 0 && said.contains("a sync was cut short") && said.contains("git pull --rebase"), "{said}");
+    let (code, said) = run("w2", &format!("{finish} 2>&1"));
     assert_eq!(code, 0, "{finish}: {said}");
+    // It says that it finished a sync, and what that sync did (twelfth round: "nothing else came
+    // from the ref", while it wrote files).
+    assert!(said.contains("finished the sync that was cut short") && said.contains("caught up 1 commit"), "{finish}: {said}");
+    assert!(!said.contains("nothing else came"), "{finish}: {said}");
     let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
     assert!(text.contains("W1") && text.contains("W2"), "{finish}: the workspace's own commit was lost: {text}");
     let (_, head) = run("w2", "$NV git show HEAD:a.txt");
@@ -3395,6 +3405,14 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
   assert!(conflicts.contains("a.txt"));
   run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
   assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  // A command that only looks says that what it shows is half an undo (fourth pass: `git status`
+  // said nothing of it), on its second channel, and changes nothing.
+  for command in ["$NV git status --porcelain", "$NV git diff --stat", "$NV git log -1 --oneline"] {
+    let (code, said) = run("w2", &format!("{command} 2>&1 >/dev/null"));
+    assert_eq!(code, 0, "{command}: {said}");
+    assert!(said.contains("an undo of the last catching-up was cut short") && said.contains("git rebase --abort"), "{command}: {said}");
+    assert!(root.join("w2/.nv/undoing").exists(), "{command}");
+  }
   for command in ["$NV git pull --rebase", "$NV sync .", "$NV git push", "$NV push ."] {
     let (code, said) = run("w2", &format!("{command} 2>&1"));
     assert_ne!(code, 0, "{command}: {said}");
@@ -3898,6 +3916,14 @@ fn going_back_or_syncing_does_not_bring_back_or_write_over_what_others_did() {
   let refused = workspace::restore_to(&mut bob.store, &mut bob.ws, before, AUTHOR, Look::Everywhere).unwrap_err();
   assert!(refused.contains("restore <dir> before-sync"), "{refused}");
   assert_eq!(bob.read("ann.txt").as_deref(), Some("ann\n"));
+  // What the state had is still to be had, beside the workspace, and the refusal says how
+  // (third pass: only `nv checkout` got it back, and nothing said so).
+  let advised = format!("nv checkout {} {} <new-dir>", bob.store.dir.display(), newvcs::hex(&before));
+  assert!(refused.contains(&advised), "{refused}");
+  let beside = root.join("bob-before");
+  let _ = std::fs::remove_dir_all(&beside);
+  workspace::checkout(&mut bob.store, before, &beside, Vec::new()).unwrap();
+  assert_eq!(std::fs::read_to_string(beside.join("a.txt")).unwrap(), "bob's\n");
   bob.commit("b: a");
   bob.push().unwrap();
   ann.sync().unwrap();

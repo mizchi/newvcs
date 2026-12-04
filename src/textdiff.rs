@@ -216,41 +216,77 @@ pub const SAME: u32 = 60_000;
 /// From this score up, Git calls a removed file and an added file a rename.
 pub const RENAME: u32 = 30_000;
 
-/// How much of `from` is still in `to`, the way Git estimates it when it
-/// looks for renames: both are cut into spans (a line, or 64 bytes of one),
-/// and the score is the bytes of `from`'s spans that `to` has too, over the
-/// larger of the two sizes.
+/// A content cut into spans as Git cuts it when it looks for renames (a line, or 64 bytes of
+/// one), each as Git's hash of it and its length, in the order of the hashes, the lengths of one
+/// hash added up. Two spans of one hash are one span to Git, and so they are here.
+pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
+  let text = !binary(bytes);
+  let mut all: Vec<(u32, u32)> = Vec::new();
+  let (mut first, mut second, mut length) = (0u32, 0u32, 0u32);
+  for (i, &b) in bytes.iter().enumerate() {
+    // A carriage return before a line feed is not part of a text line.
+    if text && b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+      continue;
+    }
+    let was = first;
+    first = ((first << 7) ^ (second >> 25)).wrapping_add(b as u32);
+    second = (second << 7) ^ (was >> 25);
+    length += 1;
+    if length < 64 && b != b'\n' {
+      continue;
+    }
+    all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
+    (first, second, length) = (0, 0, 0);
+  }
+  if length > 0 {
+    all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
+  }
+  all.sort_unstable_by_key(|span| span.0);
+  all.dedup_by(|later, kept| {
+    let same = later.0 == kept.0;
+    if same {
+      kept.1 = kept.1.saturating_add(later.1);
+    }
+    same
+  });
+  all
+}
+
+/// Whether two contents of these sizes can reach `least`, whatever they hold.
+pub fn sizes_allow(from: usize, to: usize, least: u32) -> bool {
+  let (larger, smaller) = (from.max(to) as u64, from.min(to) as u64);
+  larger * (SAME - least) as u64 >= (larger - smaller) * SAME as u64
+}
+
+/// Git's score for `from` having become `to`, from their spans and sizes: the bytes of `from`'s
+/// spans that `to` has too, over the larger of the two sizes.
+pub fn score(from: &[(u32, u32)], to: &[(u32, u32)], from_size: usize, to_size: usize) -> u32 {
+  if to_size == 0 {
+    return 0;
+  }
+  let (mut copied, mut at) = (0u64, 0);
+  for (hash, length) in from {
+    while at < to.len() && to[at].0 < *hash {
+      at += 1;
+    }
+    if at < to.len() && to[at].0 == *hash {
+      copied += (*length).min(to[at].1) as u64;
+      at += 1;
+    }
+  }
+  (copied * SAME as u64 / from_size.max(to_size) as u64) as u32
+}
+
+/// How much of `from` is still in `to`, the way Git estimates it when it looks for renames.
 pub fn similarity(from: &[u8], to: &[u8]) -> u32 {
-  let (larger, smaller) = (from.len().max(to.len()), from.len().min(to.len()));
-  if larger == 0 {
+  if from.is_empty() && to.is_empty() {
     return SAME;
   }
   // Too different in size to reach the threshold whatever they hold.
-  if (larger as u64) * ((SAME - RENAME) as u64) < ((larger - smaller) as u64) * SAME as u64 {
+  if !sizes_allow(from.len(), to.len(), RENAME) {
     return 0;
   }
-  let spans = |bytes: &[u8]| {
-    let text = !binary(bytes);
-    let mut counts: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-    let mut span = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
-      // A carriage return before a line feed is not part of a text line.
-      if text && b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-        continue;
-      }
-      span.push(b);
-      if b == b'\n' || span.len() == 64 {
-        *counts.entry(std::mem::take(&mut span)).or_default() += 1;
-      }
-    }
-    if !span.is_empty() {
-      *counts.entry(span).or_default() += 1;
-    }
-    counts
-  };
-  let (ours, theirs) = (spans(from), spans(to));
-  let copied: usize = ours.iter().map(|(span, n)| span.len() * (*n).min(theirs.get(span).copied().unwrap_or(0))).sum();
-  (copied as u64 * SAME as u64 / larger as u64) as u32
+  score(&spans(from), &spans(to), from.len(), to.len())
 }
 
 /// Content Git would not show a text diff for.
@@ -321,6 +357,9 @@ mod tests {
     // A tenth the size cannot be a rename, without looking inside.
     assert_eq!(similarity(b"x\n", &b"x\n".repeat(10)), 0);
     assert!(similarity(b"a\r\nb\r\n", b"a\nb\n") >= RENAME);
+    // The order of lines is nothing to the score, and the hash of a span is Git's.
+    assert_eq!(spans(b"one\ntwo\n"), spans(b"two\none\n"));
+    assert_eq!(spans(b"a\n"), vec![(12_426, 2)]);
   }
 
   #[test]

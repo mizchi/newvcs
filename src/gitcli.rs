@@ -60,6 +60,12 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   Err(Fail { code: UNSUPPORTED, message: format!("nv: `git {what}{close} is not supported") })
 }
 
+/// A revision nv does not look for, refused as what it is: the command it was given to may be
+/// any (`merge origin` was refused as `git rev-parse origin`, which nobody had run).
+fn unsupported_revision<T>(spec: &str, why: &str) -> Res<T> {
+  Err(Fail { code: UNSUPPORTED, message: format!("nv: the revision `{spec}` ({why}) is not supported") })
+}
+
 /// The empty tree: an object Git always has, though nothing stores it. The tree of a commit of
 /// no files, and known by its id wherever a tree is named (thirteenth round).
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -285,36 +291,67 @@ impl Repo {
     text.trim().strip_prefix("ref: ").map(str::to_string)
   }
 
-  /// Whether the branch follows the branch of its name on `origin`: it was cloned, or made from it.
+  /// The branch of `origin` this branch follows, if it follows one: the branch of its own name
+  /// where it was cloned or made from that, another where it was made from another. One line a
+  /// branch in `git-upstream`: its name, and after a tab the name of origin's where that differs.
+  fn followed(&self, branch: &str) -> Option<String> {
+    let text = std::fs::read_to_string(self.meta("git-upstream")).ok()?;
+    text.lines().find_map(|line| match line.split_once('\t') {
+      Some((ours, theirs)) => (ours == branch).then(|| theirs.to_string()),
+      None => (line == branch).then(|| branch.to_string()),
+    })
+  }
+
   fn follows(&self, branch: &str) -> bool {
-    std::fs::read_to_string(self.meta("git-upstream")).is_ok_and(|text| text.lines().any(|line| line == branch))
+    self.followed(branch).is_some()
   }
 
   fn set_follows(&self, branch: &str) -> Res<()> {
-    if let Some((name, Some(text))) = self.follows_noted(branch) {
+    self.set_follows_as(branch, branch)
+  }
+
+  fn set_follows_as(&self, branch: &str, theirs: &str) -> Res<()> {
+    if let Some((name, Some(text))) = self.follows_noted_as(branch, theirs) {
       crate::write_whole(&self.meta(&name), text)?;
     }
     Ok(())
   }
 
+  /// `git-upstream` without the line of this branch.
+  fn upstreams_but(&self, branch: &str) -> String {
+    let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+    text.lines().filter(|line| line.split_once('\t').map_or(*line, |(ours, _)| ours) != branch).map(|line| format!("{line}\n")).collect()
+  }
+
   /// The branch follows nothing any more: it is being deleted.
   fn unfollow(&self, branch: &str) -> Res<()> {
     if self.follows(branch) {
-      let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-      let kept: String = text.lines().filter(|line| *line != branch).map(|line| format!("{line}\n")).collect();
-      crate::write_whole(&self.meta("git-upstream"), kept)?;
+      crate::write_whole(&self.meta("git-upstream"), self.upstreams_but(branch))?;
     }
     Ok(())
   }
 
   /// `set_follows`, as a note of Git's state for a move to write.
   fn follows_noted(&self, branch: &str) -> Option<(String, Option<Vec<u8>>)> {
-    if self.follows(branch) {
+    self.follows_noted_as(branch, branch)
+  }
+
+  /// `set_follows_as`, as a note of Git's state for a move to write.
+  fn follows_noted_as(&self, branch: &str, theirs: &str) -> Option<(String, Option<Vec<u8>>)> {
+    if self.followed(branch).as_deref() == Some(theirs) {
       return None;
     }
-    let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-    text.push_str(&format!("{branch}\n"));
+    let mut text = self.upstreams_but(branch);
+    text.push_str(&if theirs == branch { format!("{branch}\n") } else { format!("{branch}\t{theirs}\n") });
     Some(("git-upstream".to_string(), Some(text.into_bytes())))
+  }
+
+  /// The branch of origin's that a name to start a branch from is, where it is that and nothing
+  /// else: Git has a branch made from one follow it.
+  fn origins_branch(&self, start: &str) -> Option<String> {
+    let name = ["refs/remotes/origin/", "remotes/origin/", "origin/"].iter().find_map(|prefix| start.strip_prefix(prefix))?;
+    let found = self.all_named(start);
+    (!found.is_empty() && found.iter().all(|(kind, _)| *kind == Named::Remote)).then(|| name.to_string())
   }
 
   fn set_branch(&self, name: &str) -> Res<()> {
@@ -601,15 +638,15 @@ impl Repo {
       });
     }
     if spec.contains("@{") {
-      return unsupported(format_args!("rev-parse {spec}` (where a ref was before)"));
+      return unsupported_revision(spec, "where a ref was before");
     }
     if spec.starts_with(":/") || spec.contains("^{/") || (spec.starts_with(':') && spec[1..].starts_with(|c: char| c.is_ascii_digit())) {
-      return unsupported(format_args!("rev-parse {spec}` (a commit found by its message, or a stage of the index)"));
+      return unsupported_revision(spec, "a commit found by its message, or a stage of the index");
     }
     // `<rev>:<path>` is what that commit has at the path: a file or a directory.
     if let Some((rev, path)) = spec.split_once(':') {
       if rev.is_empty() {
-        return unsupported(format_args!("rev-parse {spec}` (what the index has at a path)"));
+        return unsupported_revision(spec, "what the index has at a path");
       }
       let commit = self.resolve(rev)?;
       let missing = || Fail { code: 128, message: format!("fatal: path '{path}' does not exist in '{rev}'") };
@@ -673,7 +710,7 @@ impl Repo {
           || name.starts_with("refs/")
           || ["FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE"].contains(&name)))
     {
-      return unsupported(format_args!("rev-parse {spec}` (a revision nv does not look for this way)"));
+      return unsupported_revision(spec, "a name nv does not look for a commit by");
     }
     let mut at = at.ok_or_else(unknown)?;
     if peeled || !steps.is_empty() {
@@ -683,7 +720,7 @@ impl Repo {
       let digits = steps[1..].find(|c: char| !c.is_ascii_digit()).map_or(steps.len(), |i| i + 1);
       let count: usize = if digits == 1 { 1 } else { steps[1..digits].parse().map_err(|_| unknown())? };
       if steps.starts_with('^') && count != 1 {
-        return unsupported(format_args!("rev-parse {spec}"));
+        return unsupported_revision(spec, "a parent other than the first");
       }
       for _ in 0..count {
         at = Commit::parents_of(&mut self.store, &at)?.first().copied().ok_or_else(unknown)?;
@@ -814,8 +851,12 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
 fn git_ordered(store: &mut Store, dir: &Id) -> Res<Vec<(Vec<u8>, Entry)>> {
-  let mut entries: Vec<(Vec<u8>, Entry)> = load(store, dir)?.into_iter().collect();
-  entries.sort_by_cached_key(|(name, e)| [name.as_slice(), if e.is_dir() { b"/" } else { b"" }].concat());
+  let mut entries: Vec<(Vec<u8>, Entry)> = store.dir(dir)?.iter().map(|(name, entry)| (name.clone(), *entry)).collect();
+  fn as_git<'a>((name, entry): &'a (Vec<u8>, Entry)) -> impl Iterator<Item = u8> + 'a {
+    name.iter().copied().chain(entry.is_dir().then_some(b'/'))
+  }
+  // They come in the order of their names, which is Git's wherever no directory is compared.
+  entries.sort_by(|a, b| if a.1.is_dir() || b.1.is_dir() { as_git(a).cmp(as_git(b)) } else { a.0.cmp(&b.0) });
   Ok(entries)
 }
 
@@ -1423,7 +1464,18 @@ pub fn run(args: &[String]) -> i32 {
   // Which Git this stands in for is a question about Git: tools ask it before anything else.
   if matches!(command.as_str(), "--version" | "version" | "--help" | "help") {
     let real = std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into());
-    return std::process::Command::new(real).args(args).status().map_or(127, |status| status.code().unwrap_or(1));
+    let handed = match crate::limits::handed_on() {
+      Ok(handed) => handed,
+      Err(why) => {
+        eprintln!("fatal: {why}");
+        return 128;
+      }
+    };
+    return std::process::Command::new(real)
+      .env("NV_GIT_HANDED_ON", handed)
+      .args(args)
+      .status()
+      .map_or(127, |status| status.code().unwrap_or(1));
   }
   // The table itself, for whoever wants to know before running a script.
   if command == "--spoken" {
@@ -1437,7 +1489,15 @@ pub fn run(args: &[String]) -> i32 {
   let real_git = |at: &Path| -> i32 {
     use std::os::unix::process::CommandExt;
     let real = std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into());
-    let failed = std::process::Command::new(real).arg("-C").arg(at).args(args).exec();
+    // A `git` that is nv again would hand this back, and so on without end.
+    let handed = match crate::limits::handed_on() {
+      Ok(handed) => handed,
+      Err(why) => {
+        eprintln!("fatal: {why}");
+        return 128;
+      }
+    };
+    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(args).exec();
     eprintln!("nv: cannot run git: {failed}");
     127
   };
@@ -1497,17 +1557,23 @@ pub fn run(args: &[String]) -> i32 {
         );
       }
     }
-    if writes && workspace::undoing(&repo.ws).exists() {
-      return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
+    if workspace::undoing(&repo.ws).exists() {
+      if writes {
+        return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
+      }
+      // One that only looks goes on, and says what it is looking at (fourth pass: `git status`
+      // said nothing of it).
+      eprintln!("nv: {}; what is shown is half of it", workspace::UNDO_CUT_SHORT);
     }
     // Nor while an arrival is cut short: its files are half the ref's, and the sync that finishes
     // it writes them again from what it noted (the oracle of formal/stop: `git add` there staged
     // a file the arrival was still writing).
-    if writes && workspace::arriving(&repo.ws).exists() {
-      return fatal(
-        128,
-        "fatal: a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then",
-      );
+    if workspace::arriving(&repo.ws).exists() {
+      const CUT_SHORT: &str = "a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then";
+      if writes {
+        return fatal(128, format!("fatal: {CUT_SHORT}"));
+      }
+      eprintln!("nv: {CUT_SHORT}; what is shown is half of it");
     }
     Ok(repo)
   };
@@ -1811,10 +1877,12 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   let Some(branch) = repo.branch() else { return fatal(1, "You are not currently on a branch.") };
-  let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}")) else {
+  // The branch of origin's this one follows: its own name, or the one it was made from.
+  let followed = repo.followed(&branch).unwrap_or_else(|| branch.clone());
+  let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{followed}")) else {
     return fatal(
       1,
-      format!("Your configuration specifies to merge with the ref 'refs/heads/{branch}'\nfrom the remote, but no such ref was fetched."),
+      format!("Your configuration specifies to merge with the ref 'refs/heads/{followed}'\nfrom the remote, but no such ref was fetched."),
     );
   };
   // Where both sides have commits the other lacks, Git wants to be told how to join them.
@@ -1829,7 +1897,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Git names where it pulled from without the `.git` a repository's directory may end in.
   let from = origin.trim();
   let from = from.strip_suffix(".git").unwrap_or(from);
-  let message = format!("Merge branch '{branch}' of {from}{into}");
+  let message = format!("Merge branch '{followed}' of {from}{into}");
   // The commit that was fetched is merged by its id, as Git's pull hands it to its merge: the
   // id is what the markers of a file with both versions name.
   let target = repo.git_oid(&theirs)?;
@@ -1866,6 +1934,17 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
         128,
         format!(
           "fatal: The current branch {branch} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream origin {branch}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n"
+        ),
+      );
+    }
+    // A branch that follows one of another name is not pushed by Git's default (`simple`)
+    // without being told where to.
+    [] | ["origin"] if repo.followed(&branch).is_some_and(|theirs| theirs != branch) => {
+      let theirs = repo.followed(&branch).unwrap_or_default();
+      return fatal(
+        128,
+        format!(
+          "fatal: The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push origin HEAD:{theirs}\n\nTo push to the branch of the same name on the remote, use\n\n    git push origin HEAD\n\nTo choose either option permanently, see push.default in 'git help config'.\n\nTo avoid automatically configuring an upstream branch when its name\nwon't match the local branch, see option 'simple' of branch.autoSetupMerge\nin 'git help config'.\n"
         ),
       );
     }
@@ -2097,8 +2176,23 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .zip(&given)
     .filter(|(path, _)| !path.is_empty() && !known.iter().any(|k| under(std::slice::from_ref(path), k)))
     .filter(|(path, _)| crate::ignore::is_ignored(&repo.ws.root, path))
-    .map(|(_, arg)| *arg)
-    .collect();
+    .map(|(path, arg)| {
+      // Git names the directory the rules leave out, not the file in it that was asked for.
+      let slashes: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
+      let below =
+        slashes.iter().position(|&at| crate::ignore::is_ignored(&repo.ws.root, &path[..at])).map_or(0, |first| slashes.len() - first);
+      let mut said = arg.trim_end_matches('/');
+      for _ in 0..below {
+        said = said.rfind('/').map_or(said, |at| said[..at].trim_end_matches('/'));
+      }
+      said
+    })
+    .fold(Vec::new(), |mut said, one| {
+      if !said.contains(&one) {
+        said.push(one);
+      }
+      said
+    });
   stage(&mut repo, &states, &|path, state| {
     under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
   })?;
@@ -2171,11 +2265,15 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
   doomed.retain(|path| once.insert(path.clone()));
   // With `--cached` the file stays where it is, and only the index forgets it.
   let cached = has(args, "--cached");
+  // A file that is gone has nothing in it to lose: Git asks about none of these, and neither
+  // about a name where a directory now stands.
+  let gone =
+    |path: &Vec<u8>| !std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir());
   if cached && !has(args, "-f") && !has(args, "--force") {
     // What is staged is lost only where it is in neither the file nor the last commit.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| states.get(*p).is_some_and(|s| !s.unmerged && s.staged().is_some() && s.unstaged().is_some()))
+      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && s.staged().is_some() && s.unstaged().is_some()))
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {
@@ -2192,7 +2290,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     // Git will not throw away what is in neither the last commit nor, for the file's edits, the index.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
+      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {
@@ -2304,6 +2402,13 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     if to == from {
       return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
     }
+  }
+  // A file the index has and the directory does not is no source, alone or among the files of a
+  // directory: Git moves nothing then, where a rename of the directory would have taken the
+  // entry along to a name with no file.
+  if let Some((path, _)) = moving.iter().find(|(path, _)| !here(path).is_some_and(|m| !m.is_dir())) {
+    let dest = [to.as_slice(), &path[from.len()..]].concat();
+    return fatal(128, format!("fatal: bad source, source={}, destination={}", shown(path), shown(&dest)));
   }
   // Where the file system takes names differing in case for one, a name moved to another case
   // of itself is not in its own way, as Git (`core.ignorecase`) compares the two.
@@ -2585,7 +2690,8 @@ fn report_unstaged(repo: &Repo) -> Res<()> {
   if !left.is_empty() {
     println!("Unstaged changes after reset:");
     for (path, what) in left {
-      out(&[format!("{what}\t").as_bytes(), &quoted(&path, false), b"\n"].concat());
+      // The one list of paths Git writes as they are, unquoted.
+      out(&[format!("{what}\t").as_bytes(), &path, b"\n"].concat());
     }
   }
   Ok(())
@@ -2932,19 +3038,21 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
       lines.push(Line { path: path.clone(), from: None, staged, unstaged });
     }
   }
-  let gone: Vec<(Vec<u8>, Id)> =
-    states.iter().filter(|(_, s)| s.staged() == Some('D')).filter_map(|(p, s)| Some((p.clone(), s.head?.id))).collect();
-  let came: Vec<(Vec<u8>, Id)> =
-    states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?.id))).collect();
+  let gone: Vec<(Vec<u8>, Entry)> =
+    states.iter().filter(|(_, s)| s.staged() == Some('D')).filter_map(|(p, s)| Some((p.clone(), s.head?))).collect();
+  let came: Vec<(Vec<u8>, Entry)> =
+    states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?))).collect();
   let (mut before, mut after) = (Vec::new(), Vec::new());
-  for (_, id) in &gone {
-    before.push(repo.blob(id)?);
+  for (_, entry) in &gone {
+    before.push(repo.blob(&entry.id)?);
   }
-  for (_, id) in &came {
-    after.push(repo.blob(id)?);
+  for (_, entry) in &came {
+    after.push(repo.blob(&entry.id)?);
   }
-  let pairs =
-    rename_pairs(&before.iter().map(|b| b.as_slice()).collect::<Vec<_>>(), &after.iter().map(|b| b.as_slice()).collect::<Vec<_>>());
+  fn moved<'a>(sides: &'a [(Vec<u8>, Entry)], bytes: &'a [std::sync::Arc<Vec<u8>>]) -> Vec<Moved<'a>> {
+    sides.iter().zip(bytes).map(|((path, entry), bytes)| Moved { path, mode: entry.mode, content: &entry.id, bytes }).collect()
+  }
+  let pairs = rename_pairs(&moved(&gone, &before), &moved(&came, &after));
   for (i, j, _) in pairs {
     let (from, to) = (&gone[i].0, &came[j].0);
     lines.retain(|l| l.path != *from);
@@ -3008,11 +3116,11 @@ fn upstream(repo: &mut Repo) -> Res<Option<Upstream>> {
     return Ok(Some(Upstream { name: format!("origin/{name}"), server: Some(url), ahead, behind }));
   }
   if let (Some(branch), Some(ours)) = (repo.branch(), repo.ws.head)
-    && repo.follows(&branch)
-    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}"))
+    && let Some(followed) = repo.followed(&branch)
+    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{followed}"))
   {
     let (ahead, behind) = apart(&mut repo.store, ours, theirs)?;
-    return Ok(Some(Upstream { name: format!("origin/{branch}"), server: None, ahead, behind }));
+    return Ok(Some(Upstream { name: format!("origin/{followed}"), server: None, ahead, behind }));
   }
   Ok(None)
 }
@@ -3381,23 +3489,142 @@ impl FileChange {
   }
 }
 
-/// Which removed things and added things are one thing that moved: the
-/// pairs Git would make, best match first, each side used once.
-fn rename_pairs(removed: &[&[u8]], added: &[&[u8]]) -> Vec<(usize, usize, u32)> {
-  let mut scored: Vec<(u32, usize, usize)> = Vec::new();
-  for (i, from) in removed.iter().enumerate() {
-    for (j, to) in added.iter().enumerate() {
-      let score = textdiff::similarity(from, to);
-      if score >= textdiff::RENAME {
-        scored.push((score, i, j));
+/// A file that is gone, or one that came: one side of what may be a file that moved.
+struct Moved<'a> {
+  path: &'a [u8],
+  mode: u32,
+  /// What names its content: the same for two files of the same bytes.
+  content: &'a [u8],
+  bytes: &'a [u8],
+}
+
+/// Which removed things and added things are one thing that moved: the pairs Git makes
+/// (`diffcore-rename`), each side used once, as `(removed, added, score)`. In Git's order:
+///
+/// 1. The same bytes. For each added file in the order of paths, the first removed one of its
+///    content, one of its name before any other. A link or a submodule moves this way alone,
+///    and only as what it is.
+/// 2. The same name, where one removed file and one added file bear it and three quarters of
+///    the one is in the other (half way between a rename and the same).
+/// 3. The most alike: for each added file the four removed ones most like it are kept, and
+///    the pairs are made from the most alike down, the same name first among equals. An
+///    added file whose four are all taken goes without, as in Git.
+///
+/// More than a million pairs to score are not scored, as with Git's `diff.renameLimit` of 1,000.
+fn rename_pairs(removed: &[Moved], added: &[Moved]) -> Vec<(usize, usize, u32)> {
+  const KEPT: usize = 4;
+  const LIMIT: usize = 1000 * 1000;
+  let regular = |mode: u32| mode & 0o170000 == 0o100000;
+  let base = |path: &[u8]| path.rsplit(|&b| b == b'/').next().unwrap_or(path).to_vec();
+  let by_path = |all: &[Moved]| {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|&i| all[i].path);
+    order
+  };
+  let (sources, dests) = (by_path(removed), by_path(added));
+  let (mut used, mut done, mut pairs) = (vec![false; removed.len()], vec![false; added.len()], Vec::new());
+
+  let mut of_content: std::collections::HashMap<&[u8], Vec<usize>> = std::collections::HashMap::new();
+  for &i in &sources {
+    of_content.entry(removed[i].content).or_default().push(i);
+  }
+  for &j in &dests {
+    let (mut best, mut looked) = (None, 0);
+    for &i in of_content.get(added[j].content).map_or(&[][..], |same| same) {
+      if used[i] || ((!regular(removed[i].mode) || !regular(added[j].mode)) && removed[i].mode != added[j].mode) {
+        continue;
+      }
+      if base(removed[i].path) == base(added[j].path) {
+        best = Some(i);
+        break;
+      }
+      best = best.or(Some(i));
+      // Among very many of the same bytes Git stops looking.
+      looked += 1;
+      if looked == 100 {
+        break;
       }
     }
+    if let Some(i) = best {
+      (used[i], done[j]) = (true, true);
+      pairs.push((i, j, textdiff::SAME));
+    }
   }
-  scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-  let (mut used_from, mut used_to, mut pairs) = (vec![false; removed.len()], vec![false; added.len()], Vec::new());
-  for (score, i, j) in scored {
-    if !used_from[i] && !used_to[j] {
-      (used_from[i], used_to[j]) = (true, true);
+
+  // A file is cut into spans once, when it is first compared.
+  type Spans = Vec<Option<Vec<(u32, u32)>>>;
+  let (mut gone, mut came): (Spans, Spans) = (vec![None; removed.len()], vec![None; added.len()]);
+  let mut alike = |i: usize, j: usize, least: u32| -> u32 {
+    let (from, to) = (&removed[i], &added[j]);
+    if !regular(from.mode) || !regular(to.mode) || !textdiff::sizes_allow(from.bytes.len(), to.bytes.len(), least) {
+      return 0;
+    }
+    let before = gone[i].get_or_insert_with(|| textdiff::spans(from.bytes));
+    let after = came[j].get_or_insert_with(|| textdiff::spans(to.bytes));
+    textdiff::score(before, after, from.bytes.len(), to.bytes.len())
+  };
+
+  // A name is gone by only where one file each side bears it.
+  let named = |all: &[Moved], order: &[usize], taken: &[bool]| {
+    let mut names: std::collections::HashMap<Vec<u8>, Option<usize>> = std::collections::HashMap::new();
+    for &i in order.iter().filter(|&&i| !taken[i]) {
+      names.entry(base(all[i].path)).and_modify(|one| *one = None).or_insert(Some(i));
+    }
+    names
+  };
+  let (source_names, dest_names) = (named(removed, &sources, &used), named(added, &dests, &done));
+  let by_name = textdiff::RENAME + (textdiff::SAME - textdiff::RENAME) / 2;
+  for &i in &sources {
+    let name = base(removed[i].path);
+    let (Some(Some(_)), Some(Some(j))) = (source_names.get(&name), dest_names.get(&name).copied()) else { continue };
+    if used[i] || done[j] {
+      continue;
+    }
+    let score = alike(i, j, by_name);
+    if score >= by_name {
+      (used[i], done[j]) = (true, true);
+      pairs.push((i, j, score));
+    }
+  }
+
+  let left: Vec<usize> = sources.iter().copied().filter(|&i| !used[i]).collect();
+  let open: Vec<usize> = dests.iter().copied().filter(|&j| !done[j]).collect();
+  if left.is_empty() || open.is_empty() || left.len().saturating_mul(open.len()) > LIMIT {
+    return pairs;
+  }
+  // `(score, the same name, removed, added)`, the better the earlier.
+  type Scored = (u32, bool, usize, usize);
+  let better = |a: &Scored, b: &Scored| (a.0, a.1) > (b.0, b.1);
+  let mut table: Vec<Scored> = Vec::new();
+  for &j in &open {
+    let mut kept: Vec<Scored> = Vec::with_capacity(KEPT);
+    for &i in &left {
+      let scored = (alike(i, j, textdiff::RENAME), base(removed[i].path) == base(added[j].path), i, j);
+      if kept.len() < KEPT {
+        kept.push(scored);
+        continue;
+      }
+      // The worst of the four makes way, the first of them where several are as bad.
+      let mut worst = 0;
+      for at in 1..KEPT {
+        if better(&kept[worst], &kept[at]) {
+          worst = at;
+        }
+      }
+      if better(&scored, &kept[worst]) {
+        kept[worst] = scored;
+      }
+    }
+    table.extend(kept);
+  }
+  // Stable, as Git's sort here is: among equals the order of the table stands.
+  table.sort_by_key(|scored| std::cmp::Reverse((scored.0, scored.1)));
+  for (score, _, i, j) in table {
+    if score < textdiff::RENAME {
+      break;
+    }
+    if !used[i] && !done[j] {
+      (used[i], done[j]) = (true, true);
       pairs.push((i, j, score));
     }
   }
@@ -3411,15 +3638,17 @@ fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
 
 /// A file removed and a file added that are mostly the same content are one file that moved.
 fn pair_renames(mut changes: Vec<FileChange>) -> Vec<FileChange> {
-  let regular = |side: &Option<Side>| side.as_ref().filter(|s| s.mode != MODE_LINK && s.mode != MODE_GITLINK).map(|s| s.bytes.clone());
-  let removed: Vec<(usize, std::sync::Arc<Vec<u8>>)> =
-    changes.iter().enumerate().filter(|(_, c)| c.new.is_none()).filter_map(|(i, c)| Some((i, regular(&c.old)?))).collect();
-  let added: Vec<(usize, std::sync::Arc<Vec<u8>>)> =
-    changes.iter().enumerate().filter(|(_, c)| c.old.is_none()).filter_map(|(i, c)| Some((i, regular(&c.new)?))).collect();
-  let pairs = rename_pairs(
-    &removed.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(),
-    &added.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(),
-  );
+  let removed: Vec<(usize, Side)> =
+    changes.iter().enumerate().filter(|(_, c)| c.new.is_none()).filter_map(|(i, c)| Some((i, c.old.clone()?))).collect();
+  let added: Vec<(usize, Side)> =
+    changes.iter().enumerate().filter(|(_, c)| c.old.is_none()).filter_map(|(i, c)| Some((i, c.new.clone()?))).collect();
+  fn moved<'a>(changes: &'a [FileChange], sides: &'a [(usize, Side)]) -> Vec<Moved<'a>> {
+    sides
+      .iter()
+      .map(|(i, side)| Moved { path: &changes[*i].path, mode: side.mode, content: side.oid.as_bytes(), bytes: &side.bytes })
+      .collect()
+  }
+  let pairs = rename_pairs(&moved(&changes, &removed), &moved(&changes, &added));
   let mut gone = Vec::new();
   for (i, j, score) in pairs {
     let (from, to) = (removed[i].0, added[j].0);
@@ -3520,6 +3749,11 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
     let none = "0000000";
     match (&change.old, &change.new) {
       (Some(old), Some(new)) => {
+        // A change of mode is said first, a rename after it.
+        if old.mode != new.mode {
+          say(&mut text, format!("old mode {:06o}", old.mode).as_bytes());
+          say(&mut text, format!("new mode {:06o}", new.mode).as_bytes());
+        }
         if let Some(from) = &change.from {
           say(&mut text, format!("similarity index {}%", change.score * 100 / textdiff::SAME).as_bytes());
           say(&mut text, &[b"rename from ".as_slice(), &quoted(from, false)].concat());
@@ -3529,8 +3763,6 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
           continue;
         }
         if old.mode != new.mode {
-          say(&mut text, format!("old mode {:06o}", old.mode).as_bytes());
-          say(&mut text, format!("new mode {:06o}", new.mode).as_bytes());
           if old.oid == new.oid {
             continue;
           }
@@ -3571,9 +3803,16 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
   text
 }
 
-/// A rename as Git writes it where space matters: what the two paths share, once, around what differs.
+/// A rename as Git writes it where space matters: what the two paths share, once, around what
+/// differs. The shared start ends in a slash and the shared end begins with one, and the two may
+/// share a slash between them, so that a directory taken out or put in leaves one side of the
+/// braces empty (`d1/{s => }/b`). A name Git quotes is written whole, each side quoted for itself.
 fn rename_name(from: &[u8], to: &[u8]) -> String {
-  // The shared start up to a slash, and the shared end from a slash.
+  let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+  let (quoted_from, quoted_to) = (quoted(from, false), quoted(to, false));
+  if quoted_from != from || quoted_to != to {
+    return format!("{} => {}", text(&quoted_from), text(&quoted_to));
+  }
   let mut prefix = 0;
   for (i, (a, b)) in from.iter().zip(to).enumerate() {
     if a != b {
@@ -3583,17 +3822,18 @@ fn rename_name(from: &[u8], to: &[u8]) -> String {
       prefix = i + 1;
     }
   }
+  // The end may begin with the slash the start ends with, and no further back.
+  let least = prefix.saturating_sub(1);
   let mut suffix = 0;
   for (i, (a, b)) in from.iter().rev().zip(to.iter().rev()).enumerate() {
-    if a != b || i >= from.len() - prefix || i >= to.len() - prefix {
+    if a != b || i >= from.len() - least || i >= to.len() - least {
       break;
     }
     if *a == b'/' {
       suffix = i + 1;
     }
   }
-  let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-  let (a, b) = (&from[prefix..from.len() - suffix], &to[prefix..to.len() - suffix]);
+  let (a, b) = (&from[prefix..(from.len() - suffix).max(prefix)], &to[prefix..(to.len() - suffix).max(prefix)]);
   if prefix + suffix == 0 {
     format!("{} => {}", text(a), text(b))
   } else {
@@ -3717,7 +3957,12 @@ fn diffstat(changes: &[FileChange]) -> String {
       None => {
         let change = &changes[index];
         let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
-        text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
+        // Bytes that are as they were (a mode changed, a file moved) are not counted.
+        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid) {
+          text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin"));
+        } else {
+          text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
+        }
       }
     }
   }
@@ -4090,7 +4335,10 @@ fn entry_line(repo: &mut Repo, path: &[u8], entry: &Entry) -> Res<Vec<u8>> {
     MODE_GITLINK => hex(&entry.id[..20]),
     _ => repo.blob_oid(&entry.id)?,
   };
-  Ok([format!("{:06o} {} {oid}\t", entry.mode, kind_name(entry)).as_bytes(), &quoted(path, false), b"\n"].concat())
+  let mut line = format!("{:06o} {} {oid}\t", entry.mode, kind_name(entry)).into_bytes();
+  line.extend_from_slice(&quoted(path, false));
+  line.push(b'\n');
+  Ok(line)
 }
 
 fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -4155,15 +4403,23 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => true,
     Some(only) => path == only || (below && path.len() > only.len() && path.starts_with(only) && path[only.len()] == b'/'),
   };
+  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
+  let mut lines = Vec::new();
   for (path, entry) in entries.iter().filter(|(p, _)| wanted(p)) {
     // A path that was asked for by name is told from where the command was run, as Git tells it.
     let path = if only.is_some() && !by_path { repo.shown(path) } else { path.clone() };
     if names {
-      out(&[quoted(&path, false).as_slice(), b"\n"].concat());
+      lines.extend_from_slice(&quoted(&path, false));
+      lines.push(b'\n');
     } else {
-      out(&entry_line(&mut repo, &path, entry)?);
+      lines.extend_from_slice(&entry_line(&mut repo, &path, entry)?);
+    }
+    if lines.len() >= 64 << 10 {
+      out(&lines);
+      lines.clear();
     }
   }
+  out(&lines);
   Ok(0)
 }
 
@@ -4312,11 +4568,14 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         eprintln!("warning: refname '{from}' is ambiguous.");
         return fatal(128, format!("fatal: ambiguous object name: '{from}'"));
       }
-      // Made from one of origin's branches Git has it follow that branch: not done here.
+      // Made from one of origin's branches it follows that branch, as Git sets it up. One of
+      // another remote's, or origin's by a name that does not say so, is not made here.
+      let tracked = names.get(1).and_then(|start| repo.origins_branch(start));
       if let Some(start) = names.get(1)
+        && tracked.is_none()
         && matches!(repo.all_named(start).first(), Some((Named::Remote, _)))
       {
-        return unsupported(format_args!("branch {name} {start}` (a branch that follows another of origin's)"));
+        return unsupported(format_args!("branch {name} {start}` (a branch that follows one a remote has, not named as origin's)"));
       }
       let head = match names.get(1) {
         Some(start) => repo.resolve(start)?,
@@ -4324,6 +4583,10 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
         return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+      }
+      if let Some(theirs) = tracked {
+        repo.set_follows_as(name, &theirs)?;
+        println!("branch '{name}' set up to track 'origin/{theirs}'.");
       }
     }
     (Some(force), [name]) => {
@@ -4338,7 +4601,7 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // A branch that follows one of origin's is merged when that branch has it, as Git asks:
       // merged to HEAD is not enough while origin lacks its commits (third pass), and merged to
       // origin's is enough without HEAD having them.
-      let upstream = if repo.follows(name) { repo.store.read_ref(&format!("remotes/origin/{name}")) } else { None };
+      let upstream = repo.followed(name).and_then(|theirs| repo.store.read_ref(&format!("remotes/origin/{theirs}")));
       let merged = match upstream {
         Some(theirs) if !force => {
           let to_upstream = ancestors(&mut repo.store, theirs)?.contains(&tip);
@@ -4568,13 +4831,35 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   let only_origins = |repo: &Repo, name: &str| {
     repo.store.read_ref(&format!("remotes/origin/{name}")).is_some() && std::fs::symlink_metadata(repo.ws.root.join(name)).is_err()
   };
-  let paths_meant = has(args, "--")
+  // One name before `--` and nothing after is a branch and no path, said so.
+  let before_dashes = args.iter().position(|a| *a == "--").map(|at| positional(command, &args[..at]).len());
+  let said_a_branch = before_dashes == Some(1) && plain.len() == 1;
+  // A name origin has a branch of and the directory a file of, with no branch of it here, is
+  // not guessed at: Git asks for `--`.
+  if command == "checkout"
+    && before_dashes.is_none()
+    && plain.len() == 1
+    && value(args, &[create_flag]).is_none()
+    && repo.resolve_any(plain[0]).is_err()
+    && repo.store.read_ref(&format!("remotes/origin/{}", plain[0])).is_some()
+    && std::fs::symlink_metadata(repo.ws.root.join(plain[0])).is_ok()
+  {
+    return fatal(
+      128,
+      format!(
+        "fatal: '{}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate",
+        plain[0]
+      ),
+    );
+  }
+  let paths_meant = (has(args, "--") && !said_a_branch)
     || (command == "checkout"
       && !plain.is_empty()
+      && before_dashes.is_none()
       && value(args, &[create_flag]).is_none()
       && repo.resolve_any(plain[0]).is_err()
       && !(plain.len() == 1 && only_origins(&repo, plain[0])));
-  if has(args, "--") && args.iter().position(|a| *a == "--").is_some_and(|at| positional(command, &args[..at]).len() == 1) {
+  if before_dashes == Some(1) && !said_a_branch {
     return unsupported(format_args!("{command} <revision> -- <paths>` (files as another commit has them)"));
   }
   if paths_meant {
@@ -4645,16 +4930,18 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       [start] => Some(repo.resolve(start)?),
       _ => return unsupported(format_args!("{command} {}", args.join(" "))),
     };
-    // Made from origin's branch of its name, it follows that branch, as Git sets it up (second
-    // pass: it followed nothing, and `pull` was refused on it).
-    let tracks = matches!(plain[..], [from]
-      if from == format!("origin/{name}") || from == format!("refs/remotes/origin/{name}") || from == format!("remotes/origin/{name}"));
+    // Made from one of origin's branches, it follows that branch, as Git sets it up, whatever
+    // its own name (second pass: it followed nothing, and `pull` was refused on it).
+    let tracked = match plain[..] {
+      [from] => repo.origins_branch(from),
+      _ => None,
+    };
     match start {
       Some(start) if Some(start) != repo.ws.head => {
         let mut planned = switch_planned(&mut repo, start, command)?;
         planned.refs.push((format!("heads/{name}"), Some(None), start));
         planned.meta.push(Repo::branch_noted(name));
-        planned.meta.extend(repo.follows_noted(name).filter(|_| tracks));
+        planned.meta.extend(tracked.as_ref().and_then(|theirs| repo.follows_noted_as(name, theirs)));
         carry(&mut repo, planned)?;
       }
       _ => {
@@ -4662,13 +4949,13 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
           repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
         }
         repo.set_branch(name)?;
-        if tracks {
-          repo.set_follows(name)?;
+        if let Some(theirs) = &tracked {
+          repo.set_follows_as(name, theirs)?;
         }
       }
     }
-    if tracks && !quiet(args) {
-      println!("branch '{name}' set up to track 'origin/{name}'.");
+    if let Some(theirs) = tracked.filter(|_| !quiet(args)) {
+      println!("branch '{name}' set up to track 'origin/{theirs}'.");
     }
     // A branch made where HEAD is, with nothing named to start from, moves no file, and Git
     // does not go over the files to name those that differ.
@@ -4796,6 +5083,18 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Git merges into the last commit, not into what has been added since: with anything staged it will not start.
   let staged: Vec<String> = repo.staged().keys().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
   if !staged.is_empty() && !(ahead.contains(&ours) && !has(args, "--no-ff")) {
+    // Git sets the state aside before it tries and puts it back after, and putting it back
+    // writes a file the index alone has: one staged as new and then removed is there again.
+    let back: Vec<(Vec<u8>, Entry)> = repo
+      .states()?
+      .into_iter()
+      .filter(|(_, state)| state.staged() == Some('A') && state.unstaged() == Some('D'))
+      .filter_map(|(path, state)| Some((path, state.index?)))
+      .collect();
+    let changes: Vec<Change> = back.iter().map(|(path, entry)| (path.clone(), Some(*entry))).collect();
+    if !back.is_empty() && workspace::blocked(&mut repo.store, &repo.ws, &changes)?.is_empty() {
+      workspace::write_entries(&mut repo.store, &repo.ws, &back)?;
+    }
     return fatal(
       2,
       format!(

@@ -8,14 +8,14 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] A failed `merge` (exit 2 both sides) where a file was staged as new and then deleted: Git
-  writes it back from the index, nv leaves it deleted.
 - [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
   `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
   edits, `add` of a staged file under a newly ignored directory.
-- [ ] Speed, on 5,000 files and 43 commits: a full `log` 16 times Git's, `ls-tree -r` 8 times, a
-  diff of two revisions and `show --stat` 4 times, `fsck` 3.6 times, `switch` and `reset --hard`
-  twice.
+- [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
+  "An object is read and written without making a zstd context for it"): `ls-tree -r` is twice
+  Git's (a line costs a look into the table of Git ids and three allocations), `reset --hard`
+  1.9 times, `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and `fsck` are
+  ahead of Git.
 
 - [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
   directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a
@@ -41,8 +41,6 @@ binary; each item gets a failing test or Git case before its fix.
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
   three pushes at once.
-- [ ] `checkout <b>` where `b` is origin's branch and also a path (Git refuses it as ambiguous);
-  a branch made from another of origin's branches (`-b x origin/y`) follows nothing.
 
 ### From the third pass
 
@@ -53,20 +51,15 @@ binary; each item gets a failing test or Git case before its fix.
   pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
 - [ ] `git pull --rebase` with a new file staged went ahead once after a push whose answer was
   lost (nothing was written).
-- [ ] The state that keeps what a push's catching-up unstaged is refused by `nv restore <id>`
-  ("from before this workspace last caught up"); only `nv checkout` gets it back, and nothing
-  says so.
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 - [ ] A header with two spaces before the date is refused where Git 2.43 takes it (Git never
   writes one); 8 union merges in 1,100 random cases are refused where Git merges by union.
-- [ ] `merge origin` and other revisions nv does not look for are refused naming `rev-parse`.
 
 ### From the fourth pass
 
 - [ ] `diff` of an ambiguous name warns three times; a ref whose name is the start of an
   object's id is taken without Git's warning.
-- [ ] While an undo cut short waits to be finished, `git status` says nothing of it.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] A push of the workspace's own commit unstages a file staged after that commit, saying the
@@ -78,8 +71,8 @@ binary; each item gets a failing test or Git case before its fix.
   the next command that writes removes what a dead process left.)
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
-- [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and not the
-  branch).
+- [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
+  and not the branch, exit 0: looked at again, and left refused).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
 
 ## From the twelfth round
@@ -90,39 +83,22 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Differs from Git (`nv git`, no Git beside it)
 
-- [ ] Rename pairing: Git pairs files with the same base name first, nv in order; and one pair
-  Git scores below 50% nv takes as `R052`. Changes `status`, `diff`, `show`, `--name-only`.
-- [ ] A rename that also changes mode: Git prints `old mode`/`new mode` before `similarity
-  index`, nv after `rename to`.
-- [ ] `--stat`: `d1/{s => }/b` where nv writes `d1/{s/b => b}`; a quoted name is not
-  abbreviated by Git; a binary file whose mode alone changed is `Bin` without byte counts.
-- [ ] Quoting the other way round: the commit summary's `rename f => été` (Git quotes), and
-  "Unstaged changes after reset:" (Git does not).
-- [ ] `mv` goes ahead where Git refuses: a directory holding an `AD` entry ("bad source").
-- [ ] Refused where Git goes ahead (safe, but scripts break, and the README does not say): `rm`
-  of an `AD` file, `rm --cached` of an `MD` file, `switch` over a tracked file deleted on disk or
-  over an ignored untracked file. (`reset --hard` over an untracked file the commit has is
-  refused on purpose: nv writes over nothing it does not track.)
 - [ ] stderr wording: `bad revision` against "ambiguous argument", the "Use '--'" lines, `rm`'s
   and `mv`'s particular refusals, `show A:path` "exists on disk, but not in", and the refusal of
   an outside path, which names no command.
-- [ ] `add` of a path in an ignored directory names the file where Git names the directory, and
-  prints a newer Git's hint; `checkout <dir>` whose files are all staged removals exits 0.
+- [ ] `add` of an ignored path prints a newer Git's hint (one line, where Git 2.43 prints two).
 
 ### Slower than Git
 
-- [ ] A history with one commit of 20,000 files: every full `nv git log` takes 33–42 ms against
-  Git's 2.1–2.7 (`log -n 20` that stops short of it, 2.6). `ls-tree -r HEAD` 4.4 times Git's.
+- [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
+  Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
+  Git's (19–24 ms against 9).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
   `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
   hardware before the claim in "What must hold" is called held.
 
 ### Output
 
-- [ ] A push the server merged (`merge=union`) does not warn that the commit's message was
-  written before the commit it now sits on; a sync does.
-- [ ] A command that finishes a killed sync says "nothing else came from the ref" while it
-  writes files, and does not say that it folded commits.
 - [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
 - [ ] A publish that stops over a file the developer removed and the other writer edited exits
   2, not 1, with advice a developer that never commits cannot follow.

@@ -102,6 +102,19 @@ pub enum Kind {
   Tag = 4,
 }
 
+impl Kind {
+  /// The kind a record's first byte says it is.
+  fn said_by(byte: u8) -> Option<Kind> {
+    match byte {
+      1 => Some(Kind::Blob),
+      2 => Some(Kind::Tree),
+      3 => Some(Kind::Commit),
+      4 => Some(Kind::Tag),
+      _ => None,
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
   /// Where the stored bytes start in the segment.
@@ -621,13 +634,7 @@ impl Store {
     } else {
       self.segment.read_exact_at(&mut byte, at).map_err(|e| format!("cannot read the segment: {e}"))?;
     }
-    Ok(match byte[0] {
-      1 => Some(Kind::Blob),
-      2 => Some(Kind::Tree),
-      3 => Some(Kind::Commit),
-      4 => Some(Kind::Tag),
-      _ => None,
-    })
+    Ok(Kind::said_by(byte[0]))
   }
 
   /// The object Git knows by this id.
@@ -716,10 +723,14 @@ impl Store {
     result
   }
 
+  fn forget(&mut self) {
+    self.cache.clear();
+    self.cache_bytes = 0;
+  }
+
   fn remember(&mut self, id: Id, bytes: std::sync::Arc<Vec<u8>>) {
     if self.cache_bytes > CACHE_BYTES {
-      self.cache.clear();
-      self.cache_bytes = 0;
+      self.forget();
     }
     self.cache_bytes += bytes.len();
     self.cache.insert(id, bytes);
@@ -788,22 +799,36 @@ impl Store {
     Ok(id)
   }
 
-  fn stored_bytes(&self, slot: &Slot) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; slot.stored as usize];
-    if slot.offset >= self.flushed {
-      let at = (slot.offset - self.flushed) as usize;
-      // An index that says an object is beyond the end of the segment is damaged.
-      let Some(bytes) = at.checked_add(slot.stored as usize).and_then(|end| self.pending.get(at..end)) else {
-        return Err("the store's index names bytes the segment does not have".to_string());
-      };
-      out.copy_from_slice(bytes);
-    } else {
-      self.segment.read_exact_at(&mut out, slot.offset).map_err(|e| format!("cannot read the segment: {e}"))?;
+  /// What a record holds of an object: the byte that says its kind, and its bytes as stored.
+  /// One read for both, of a record that is not large.
+  fn stored_bytes(&self, slot: &Slot) -> Result<(u8, Vec<u8>)> {
+    const AT_ONCE: usize = 64 << 10;
+    // An index that says an object is beyond the end of the segment, or before its start, is damaged.
+    let damaged = || "the store's index names bytes the segment does not have".to_string();
+    let head = HEADER + if slot.flags & F_DELTA != 0 { BASE } else { 0 };
+    let from = slot.offset.checked_sub(head as u64).ok_or_else(damaged)?;
+    let stored = slot.stored as usize;
+    // A record is in one place whole, and it is where its first byte is: an object of no bytes
+    // on disk ends where what is not yet written begins.
+    if from >= self.flushed {
+      let at = (from - self.flushed) as usize;
+      let record = at.checked_add(head + stored).and_then(|end| self.pending.get(at..end)).ok_or_else(damaged)?;
+      return Ok((record[0], record[head..].to_vec()));
     }
-    Ok(out)
+    let cannot = |e: std::io::Error| format!("cannot read the segment: {e}");
+    if stored <= AT_ONCE {
+      let mut record = vec![0u8; head + stored];
+      self.segment.read_exact_at(&mut record, from).map_err(cannot)?;
+      let kind = record[0];
+      record.drain(..head);
+      return Ok((kind, record));
+    }
+    let (mut kind, mut out) = ([0u8; 1], vec![0u8; stored]);
+    self.segment.read_exact_at(&mut kind, from).map_err(cannot)?;
+    self.segment.read_exact_at(&mut out, slot.offset).map_err(cannot)?;
+    Ok((kind[0], out))
   }
 
-  /// The bytes of an object, or `None` if the store does not hold it.
   /// The directory `id`, read and checked as `manifest::load` reads it, and kept for the next
   /// time it is asked for: an id names the same directory for as long as the process runs. What
   /// is kept is bounded by its entries, so that a walk of everything holds no more than this.
@@ -822,6 +847,9 @@ impl Store {
     Ok(dir)
   }
 
+  /// The bytes of an object, or `None` if the store does not hold it. Every object is hashed as
+  /// it is read, a delta's base as well, though the object made of it is hashed too: leaving the
+  /// bases out took a fifth off a diff of 2,000 files, and was not done.
   pub fn get(&mut self, id: &Id) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
     if let Some(hit) = self.cache.get(id) {
       return Ok(Some(hit.clone()));
@@ -835,15 +863,16 @@ impl Store {
         slot
       }
     };
-    let stored = self.stored_bytes(&slot)?;
-    let kind = self.kind_of(id)?.ok_or_else(|| format!("{} is damaged in the store: it does not say what it is", crate::hex(id)))?;
+    let (kind, stored) = self.stored_bytes(&slot)?;
+    let kind = Kind::said_by(kind).ok_or_else(|| format!("{} is damaged in the store: it does not say what it is", crate::hex(id)))?;
     let bytes = if slot.flags & F_RAW != 0 {
       stored
     } else if slot.flags & F_DELTA != 0 {
       let base = self.get(&slot.base)?.ok_or_else(|| format!("the base of {} is missing", crate::hex(id)))?;
       apply_delta(&base, &stored, slot.raw as usize, &|bytes| object_id(kind, bytes) == *id)?
     } else {
-      zstd::bulk::decompress(&stored, slot.raw as usize).map_err(|e| format!("cannot decompress an object: {e}"))?
+      unpacked(slot.raw as usize, |d, out| d.decompress(out, &stored))
+        .map_err(|code| format!("cannot decompress an object: {}", zstd::zstd_safe::get_error_name(code)))?
     };
     // What is handed out is what was asked for, or nothing: bytes the disk gave back changed
     // would otherwise be written into a workspace and published as if they were the file.
@@ -1036,6 +1065,7 @@ impl Store {
   /// Read every object and hash it: `(objects read, what is wrong)`. An
   /// object is wrong if it cannot be read or is not what its name says.
   pub fn check(&mut self) -> Result<(usize, Vec<String>)> {
+    const HELD_BY_A_CHECK: usize = 32 << 20;
     let ids = self.ids();
     let mut wrong = Vec::new();
     if self.unread > 0 {
@@ -1051,9 +1081,11 @@ impl Store {
         (_, Err(e)) => wrong.push(format!("{}: {e}", crate::hex(id))),
         _ => wrong.push(format!("{}: is not the object its name says", crate::hex(id))),
       }
-      // Reading everything must not mean holding everything.
-      self.cache.clear();
-      self.cache_bytes = 0;
+      // Reading everything must not mean holding everything; and holding nothing meant reading
+      // every chain of deltas from its start for each object on it.
+      if self.cache_bytes > HELD_BY_A_CHECK {
+        self.forget();
+      }
     }
     // What names an object has to name one that is there: a Git id, a ref.
     for (id, oid) in self.with_git_ids() {
@@ -1123,6 +1155,7 @@ const KEPT_UP_TO: usize = 8 << 20;
 /// archive) are then not compressed whole only to be thrown away, which took as much memory
 /// again as the object.
 fn compressed(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+  use zstd::zstd_safe::compress_bound;
   const SAMPLED_FROM: usize = 16 << 20;
   const SAMPLE: usize = 256 << 10;
   if bytes.len() >= SAMPLED_FROM {
@@ -1130,13 +1163,92 @@ fn compressed(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     for start in [0, bytes.len() / 2 - SAMPLE / 2, bytes.len() - SAMPLE] {
       sample.extend_from_slice(&bytes[start..start + SAMPLE]);
     }
-    let tried = zstd::bulk::compress(&sample, LEVEL).map_err(|e| e.to_string())?;
+    let tried = packed(sample.len(), |c, out| {
+      out.reserve_exact(compress_bound(sample.len()));
+      c.compress2(out, &sample)
+    })?;
     if tried.len() * 100 >= sample.len() * 99 {
       return Ok(None);
     }
   }
-  let z = zstd::bulk::compress(bytes, LEVEL).map_err(|e| e.to_string())?;
+  let z = packed(bytes.len(), |c, out| {
+    out.reserve_exact(compress_bound(bytes.len()));
+    c.compress2(out, bytes)
+  })?;
   Ok((z.len() < bytes.len()).then_some(z))
+}
+
+thread_local! {
+  /// The thread's zstd contexts, made once and used for one frame after another: making one and
+  /// letting it go took 15 µs each time, fifty times what reading a small object out of one takes
+  /// and twelve times what writing one does. One that is in use is not in here.
+  static PACKER: std::cell::Cell<Option<zstd::zstd_safe::CCtx<'static>>> = const { std::cell::Cell::new(None) };
+  static UNPACKER: std::cell::Cell<Option<zstd::zstd_safe::DCtx<'static>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A context that worked on this much is let go: what it grew to for a large file is not held
+/// for the small ones after it.
+const CONTEXT_KEPT_UP_TO: usize = 1 << 20;
+
+/// One frame compressed by the thread's context, at the level the store uses. `frame` sets what
+/// else the frame needs (a window, a prefix, a dictionary) and compresses into what it is given;
+/// `size` is how many bytes it reads, with what it compresses against.
+fn packed<'p>(
+  size: usize,
+  frame: impl FnOnce(&mut zstd::zstd_safe::CCtx<'p>, &mut Vec<u8>) -> zstd::zstd_safe::SafeResult,
+) -> Result<Vec<u8>> {
+  use zstd::zstd_safe::{CCtx, CParameter, ResetDirective, get_error_name};
+  let fail = |code: usize| format!("cannot compress an object: {}", get_error_name(code));
+  let mut kept = match PACKER.take() {
+    Some(kept) => kept,
+    None => CCtx::try_create().ok_or("no memory to compress an object")?,
+  };
+  /// The context for as long as it is borrowed, as one that may look at what lives for `'p`.
+  ///
+  /// SAFETY: only the lifetime of what the context may be handed to look at (a prefix) is
+  /// changed. The caller resets the context, which makes it forget, before it keeps it; a
+  /// context that cannot be reset, or whose frame panicked, is dropped.
+  unsafe fn lent<'a, 'p>(kept: &'a mut CCtx<'static>) -> &'a mut CCtx<'p> {
+    unsafe { std::mem::transmute::<&'a mut CCtx<'static>, &'a mut CCtx<'p>>(kept) }
+  }
+  let done = {
+    // SAFETY: `kept` is reset below before it is kept.
+    let lent = unsafe { lent(&mut kept) };
+    lent.set_parameter(CParameter::CompressionLevel(LEVEL)).and_then(|_| {
+      let mut out = Vec::new();
+      frame(lent, &mut out).map(|_| out)
+    })
+  };
+  if size <= CONTEXT_KEPT_UP_TO && kept.reset(ResetDirective::SessionAndParameters).is_ok() {
+    PACKER.set(Some(kept));
+  }
+  done.map_err(fail)
+}
+
+/// One frame of `raw` bytes decompressed by the thread's context; `frame` as for `packed`.
+fn unpacked<'p>(
+  raw: usize,
+  frame: impl FnOnce(&mut zstd::zstd_safe::DCtx<'p>, &mut Vec<u8>) -> zstd::zstd_safe::SafeResult,
+) -> std::result::Result<Vec<u8>, usize> {
+  use zstd::zstd_safe::{DCtx, ResetDirective};
+  let mut kept = match UNPACKER.take() {
+    Some(kept) => kept,
+    None => DCtx::try_create().ok_or(0usize)?,
+  };
+  /// SAFETY: as in `packed`.
+  unsafe fn lent<'a, 'p>(kept: &'a mut DCtx<'static>) -> &'a mut DCtx<'p> {
+    unsafe { std::mem::transmute::<&'a mut DCtx<'static>, &'a mut DCtx<'p>>(kept) }
+  }
+  let done = {
+    // SAFETY: `kept` is reset below before it is kept.
+    let lent = unsafe { lent(&mut kept) };
+    let mut out = Vec::with_capacity(raw);
+    frame(lent, &mut out).map(|_| out)
+  };
+  if kept.reset(ResetDirective::SessionAndParameters).is_ok() {
+    UNPACKER.set(Some(kept));
+  }
+  done
 }
 
 /// A base as long as this, or longer, is matched against over long distances, and used where
@@ -1152,23 +1264,23 @@ const DICTIONARY: [u8; 4] = [0x37, 0xa4, 0x30, 0xec];
 
 /// `new` compressed with `base` as what came before it: what `zstd --patch-from` does.
 fn compress_against(base: &[u8], new: &[u8]) -> Result<Vec<u8>> {
-  use zstd::zstd_safe::{CCtx, CParameter, compress_bound, get_error_name};
-  let fail = |code: usize| format!("cannot compress an object against the one before it: {}", get_error_name(code));
-  let mut c = CCtx::try_create().ok_or("no memory to compress an object")?;
-  c.set_parameter(CParameter::CompressionLevel(LEVEL)).map_err(fail)?;
-  // A window wide enough to reach all of the base.
-  let window = (base.len() + new.len()).max(1 << 10).next_power_of_two().trailing_zeros().clamp(10, 31);
-  c.set_parameter(CParameter::WindowLog(window)).map_err(fail)?;
-  if base.len() >= FAR_FROM {
-    c.set_parameter(CParameter::EnableLongDistanceMatching(true)).map_err(fail)?;
-    c.ref_prefix(base).map_err(fail)?;
-  } else if base.starts_with(&DICTIONARY) {
-    c.ref_prefix(base).map_err(fail)?;
-  } else {
-    c.load_dictionary(base).map_err(fail)?;
-  }
-  let mut out = Vec::with_capacity(compress_bound(new.len()));
-  c.compress2(&mut out, new).map_err(fail)?;
+  use zstd::zstd_safe::{CParameter, compress_bound};
+  let out = packed(base.len() + new.len(), |c, out| {
+    // A window wide enough to reach all of the base.
+    let window = (base.len() + new.len()).max(1 << 10).next_power_of_two().trailing_zeros().clamp(10, 31);
+    c.set_parameter(CParameter::WindowLog(window))?;
+    if base.len() >= FAR_FROM {
+      c.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
+      c.ref_prefix(base)?;
+    } else if base.starts_with(&DICTIONARY) {
+      c.ref_prefix(base)?;
+    } else {
+      c.load_dictionary(base)?;
+    }
+    out.reserve_exact(compress_bound(new.len()));
+    c.compress2(out, new)
+  });
+  let mut out = out.map_err(|why| why.replacen("an object", "an object against the one before it", 1))?;
   out.shrink_to_fit();
   Ok(out)
 }
@@ -1177,18 +1289,17 @@ fn compress_against(base: &[u8], new: &[u8]) -> Result<Vec<u8>> {
 /// mizchi/newvcs#36 against bytes that begin as a zstd dictionary does was made with them read
 /// as one: where reading them as plain bytes does not give the object `is` knows, that is tried.
 fn apply_delta(base: &[u8], delta: &[u8], raw: usize, is: &dyn Fn(&[u8]) -> bool) -> Result<Vec<u8>> {
-  use zstd::zstd_safe::{DCtx, DParameter, get_error_name};
+  use zstd::zstd_safe::{DParameter, get_error_name};
   let apply = |as_dictionary: bool| -> std::result::Result<Vec<u8>, usize> {
-    let mut d = DCtx::try_create().ok_or(0usize)?;
-    d.set_parameter(DParameter::WindowLogMax(31))?;
-    if as_dictionary {
-      d.load_dictionary(base)?;
-    } else {
-      d.ref_prefix(base)?;
-    }
-    let mut out = Vec::with_capacity(raw);
-    d.decompress(&mut out, delta)?;
-    Ok(out)
+    unpacked(raw, |d, out| {
+      d.set_parameter(DParameter::WindowLogMax(31))?;
+      if as_dictionary {
+        d.load_dictionary(base)?;
+      } else {
+        d.ref_prefix(base)?;
+      }
+      d.decompress(out, delta)
+    })
   };
   let plain = apply(false);
   // Whether it is the object is the caller's to check, as of every object; here it is asked
@@ -1451,6 +1562,79 @@ mod tests {
     assert!(store.sorted.is_none() && store.stats.objects < before.objects);
     assert_eq!(store.get(&ids[0]).unwrap().unwrap().as_slice(), versions[0].as_slice());
     assert!(store.get(&[7; 32]).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A base that is damaged where the delta made against it does not look is still not handed
+  /// out, before the delta is read through it or after.
+  #[test]
+  fn a_damaged_base_is_not_handed_out_after_a_delta_was_read_through_it() {
+    let dir = temp("base");
+    // Bytes that do not compress, so that the base is stored as it is and a byte of it can be
+    // changed on disk where the delta does not look.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = |n: usize| -> Vec<u8> {
+      (0..n)
+        .map(|_| {
+          seed ^= seed << 13;
+          seed ^= seed >> 7;
+          seed ^= seed << 17;
+          seed as u8
+        })
+        .collect()
+    };
+    let base = noise(8192);
+    let new = [&base[..4096], noise(64).as_slice()].concat();
+    let (base_id, new_id, at) = {
+      let mut store = Store::create(&dir).unwrap();
+      let base_id = store.put(Kind::Blob, &base, None).unwrap();
+      let new_id = store.put(Kind::Blob, &new, Some(base_id)).unwrap();
+      let (slot, delta) = (store.slot(&base_id).unwrap(), store.slot(&new_id).unwrap());
+      assert!(slot.flags & F_RAW != 0 && delta.flags & F_DELTA != 0, "the test needs a plain base and a delta against it");
+      (base_id, new_id, slot.offset + slot.stored as u64 - 1)
+    };
+    let segment = std::fs::File::options().read(true).write(true).open(dir.join("objects.seg")).unwrap();
+    let mut byte = [0u8; 1];
+    segment.read_exact_at(&mut byte, at).unwrap();
+    segment.write_all_at(&[byte[0] ^ 0xff], at).unwrap();
+    drop(segment);
+    for delta_first in [true, false] {
+      let mut store = Store::create(&dir).unwrap();
+      if delta_first {
+        // The object is whole whatever became of the end of its base, or it is not handed out.
+        if let Ok(Some(bytes)) = store.get(&new_id) {
+          assert_eq!(bytes.as_slice(), new.as_slice());
+        }
+      }
+      for _ in 0..2 {
+        let read = store.get(&base_id);
+        assert!(read.as_ref().is_err_and(|e| e.contains("damaged")), "{:?}", read.map(|b| b.map(|b| b.len())));
+      }
+      let (_, wrong) = store.check().unwrap();
+      assert!(wrong.iter().any(|line| line.starts_with(&crate::hex(&base_id))), "{wrong:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// An object of no bytes ends where its record does: read once that record is on disk, with
+  /// nothing after it and with something, it is found there and not looked for in what is not
+  /// written yet.
+  #[test]
+  fn an_object_of_no_bytes_is_read_from_where_its_record_is() {
+    let dir = temp("empty");
+    let mut store = Store::create(&dir).unwrap();
+    let empty = store.put(Kind::Blob, b"", None).unwrap();
+    store.flush().unwrap();
+    store.forget();
+    assert_eq!(store.get(&empty).unwrap().unwrap().len(), 0);
+    let after = store.put(Kind::Blob, b"not empty", None).unwrap();
+    store.forget();
+    assert_eq!(store.get(&empty).unwrap().unwrap().len(), 0);
+    assert_eq!(store.get(&after).unwrap().unwrap().as_slice(), b"not empty");
+    drop(store);
+    let mut store = Store::create(&dir).unwrap();
+    assert_eq!(store.get(&empty).unwrap().unwrap().len(), 0);
+    assert_eq!(store.kind_of(&empty).unwrap(), Some(Kind::Blob));
     let _ = std::fs::remove_dir_all(&dir);
   }
 

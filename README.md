@@ -130,9 +130,9 @@ refused as it was written:
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
 | `cat-file` | `-t` `-p` `-e` for commits, trees, blobs and tags, by revision or `<rev>:<path>` |
 | `ls-tree` | `-r` `--name-only`, a revision or `<rev>:<path>`, one path (`dir/` lists what is in it) |
-| `branch` | list, create, `--show-current`, `-d`, `-D` |
+| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current`, `-d`, `-D` |
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
-| `checkout`, `switch` | a branch (one only `origin` has is made, following it), `-b` / `-c` with a start point, `checkout [--] <paths>` |
+| `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
 | `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
 | `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
 | `fsck` | `--full` `--strict` `--no-dangling` |
@@ -2139,16 +2139,16 @@ with a test or a Git case that failed first, most severe first:
 - Counts: "caught up 0 commits" where a fork's shared store had them;
   "0 of linked directories" where there are no links.
 
-Not fixed, and in `TODO.md`: what the twelfth round found of `nv git`'s
-output beside Git's (rename pairing and score, the order of mode lines in
-a rename, `--stat` names, quoting, several stderr wordings, `mv` and
-refusals that differ either way), a push the server merged not warning of
-a message written before the commits it now sits on, and the reviewers'
-timings: on a generated tree of 20,000 files, under other load, `nv git
-status` took 1.3 to 1.75 times `git status`, where on oxc it is ahead, and
-a history with one commit of 20,000 files makes every full `nv git log`
-take 33 ms against Git's 2.1 (since mizchi/newvcs#34 a log no longer reads
-a commit's changes: see "Fixed since" there).
+Not fixed, and in `TODO.md`: several stderr wordings of `nv git` beside
+Git's, and one of the reviewers' timings: on a generated tree of 20,000
+files, under other load, `nv git status` took 1.3 to 1.75 times `git
+status`, where on oxc it is ahead. The rest of what this round left is
+fixed since, and listed under "Fixed since, of `nv git` and of rules":
+rename pairing and score, the order of mode lines in a rename, `--stat`
+names, quoting, `mv`, a push the server merged not saying whose commits
+it was merged with, and a full `nv git log` of a history with one commit
+of 20,000 files, which took 33 ms against Git's 2.1 and takes 3.7 against
+2.4.
 
 **The thirteenth round** was given the build that added Git's verbs toward
 a server's ref (`fetch`, `pull --rebase`, `rebase --continue`), commits put
@@ -2793,7 +2793,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2828,6 +2828,70 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
   that finds nothing says so of the index as the commit would have had
   it; `ls-tree <rev> .` at the top lists the top; a commit that changed
   nothing, shown with `--pretty=format:`, ends without a newline.
+- **A file the index has and the directory does not** (case 76): `mv` of
+  it, or of a directory with one in it, is refused as Git refuses it
+  ("bad source"), where nv renamed the directory and took the entry along
+  to a name with no file; `rm` of one, and `rm --cached` of one whose
+  staged content is in neither the file nor the last commit, go ahead as
+  Git's do, since no file is there to lose anything from. One difference
+  is kept on purpose: `switch` to a branch that has a file where an
+  ignored, untracked one stands is refused, where Git writes over the
+  ignored file without a word. nv writes over nothing it does not track.
+- **A rename is written as Git writes it** (case 77). What the two paths
+  share is said once around what differs, and the shared start and end
+  may meet in one slash, so that a directory taken out is `d1/{s => }/b`
+  (`d1/{s/b => b}` before); a name Git quotes is written whole, each side
+  quoted for itself, in `--stat` and in the summary of a commit; a change
+  of mode is said before the similarity; a binary file whose bytes are as
+  they were (its mode changed, or it moved) is `Bin` with no byte counts;
+  and the list after a `reset` has its paths as they are, unquoted, as
+  Git's has.
+- **Which files are one file that moved is decided as Git decides it**
+  (case 78; it changes `status`, `diff`, `show` and the summary of a
+  commit). nv scored every removed file against every added one and took
+  the best pairs first. Git goes in three steps, and nv now takes the
+  same: the same bytes first, by the same name where there is a choice (a
+  link and a file with nothing in it move this way, and were never paired
+  before); then two files of one name, where one file on each side bears
+  it and three quarters of the one is in the other; then the most alike,
+  of the four removed files most like each added one, and no more than a
+  million pairs. The score is Git's to the number: a span of a file is
+  known by Git's hash of it, so that two spans Git takes for one are one
+  here. A random tester with Git beside it (`tools/rename-tester.sh`; 2
+  to 21 files moved, edited, copied and removed at random; `status`,
+  `diff --cached --name-status`, `--stat` and `show` compared) found no
+  difference in 700 runs, where the
+  binary from before differed in 12 of the first 60 and in 31 of 61 with
+  families of similar files. Scoring is also what took the time: a span
+  was kept as its bytes, and cut again for every pair. On a 4-core Linux
+  VM, tmpfs, 400 files of 200 lines moved to another directory with 40
+  lines of each changed (160,000 pairs; medians of 7, two rounds),
+  `nv git status` took 10.1 and 9.9 s before and 356 and 353 ms after,
+  `diff --cached --stat` 10.0 and 9.9 s before and 362 and 365 ms after;
+  Git 2.43 takes 345 and 344 ms for the one, 373 and 373 for the other.
+- `add` of a file in a directory the rules leave out names the directory
+  in its refusal, as Git does (the file before).
+- **A branch made from one of origin's follows that branch, whatever its
+  own name** (case 79): `checkout -b mine origin/feature`, `switch -c`
+  and `branch mine origin/feature` (which was refused). `status` says how
+  far the two are apart, `pull` merges `origin/feature`, `branch -d` asks
+  whether that branch has the commits, and `push` with nothing named is
+  refused, as Git's default refuses it where the names differ. What a
+  branch follows is one line in `.nv/git-upstream`: its name, and after a
+  tab the name of origin's where that is another. A line an older nv
+  wrote is read as before.
+- **A name that is origin's branch and a file here is not guessed at**
+  (the same case): `checkout docs` is refused as Git refuses it, where nv
+  took it for the path and said nothing; `checkout docs --` makes the
+  branch (it was refused as files of another commit).
+- A revision nv does not look for (`origin`, `HEAD@{1}`, `:/text`,
+  `HEAD^2`) is refused as that revision, whatever command it was given
+  to: `merge origin` was refused as `git rev-parse origin`, a command
+  nobody had run.
+- **A merge refused over what is staged writes back a file staged as new
+  and then removed** (case 80), as Git does by setting the state aside
+  and putting it back. Nothing else is touched: a file staged as changed
+  and removed stays removed, in Git too.
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
@@ -2835,6 +2899,83 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
   that are gone. A checkout into a new directory, killed before the
   directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
   file it was making.
+- **A command that only looks says that an undo or a sync was cut
+  short.** `git status`, `diff`, `log` and the others that write nothing
+  went on as if nothing were the matter, where `add` and `commit` refuse;
+  now they say on stderr what was cut short and which command finishes
+  it, and show what there is.
+- **A command that finishes a sync that was cut short says so, and what
+  that sync did.** `nv sync`, `nv push` and `git pull --rebase` finish an
+  arrival a kill interrupted before they do anything else, and then said
+  only what they did after it: "nothing else came from the ref", while
+  files were written and the workspace's commits were put on the tip.
+  What the finished arrival did is now counted with the rest, under
+  "finished the sync that was cut short".
+- **A push the server merged says whose commits it was merged with.**
+  Where a path under `merge=union` was changed on the ref too, the server
+  merges and the push lands; a sync that merges says that the commit's
+  message was written before the commits it now sits on, and the push
+  said only which path was merged. It now names those commits by their
+  first lines. The commit is on the ref by then, so there is no writing
+  its message again: what it left unsaid is for the next commit to say.
+- **A restore that is refused says how to have the files all the same.**
+  A state from before the workspace last caught up is not somewhere
+  `restore` goes, and only `nv checkout` of it into a directory of its own
+  gives its files back; the refusal now ends with that command, with the
+  store and the state's id filled in.
+- **An object is read and written without making a zstd context for
+  it.** The reviewers' timings (a full `log` 16 times Git's, `fsck` 3.6
+  times, a diff of two revisions 4 times) came down to one thing: the
+  store made a compression context for each object it read or wrote and
+  let it go again, and on Linux that is 15 µs each time, where taking a
+  30-line file out of a context already made is 0.3 µs and putting one in
+  1.3 µs. Each thread now keeps one of each kind and resets it between
+  frames; one that worked on more than a megabyte is let go. Three
+  smaller things with it: `fsck` and `nv verify` threw away what they had
+  read after every object, and so read each chain of deltas from its
+  start for every link of it (they now hold 32 MB at most); an object's
+  kind and its bytes are one read, not two; `ls-tree` wrote each line by
+  itself. Every object read is still hashed, a delta's base too: leaving
+  the bases out took another fifth off the diff below, and "an object
+  read from the store is hashed before it is used" is worth more.
+
+  On a 4-core Linux VM, tmpfs, Git 2.43, no Git beside nv; medians of 15
+  runs, the three taken in turn, in two rounds. The first tree is 5,000
+  files of 30 lines in 50 directories and 42 commits that each change 100
+  of them; the second 20,000 files in 200 directories, committed at once,
+  and 40 commits of one file each.
+
+  | 5,000 files, 43 commits | Git | nv before | nv after |
+  | --- | ---: | ---: | ---: |
+  | `log` | 3.5, 2.3 ms | 5.3, 3.7 ms | 4.2, 2.9 ms |
+  | `ls-tree -r HEAD` | 4.8, 3.6 ms | 22.8, 17.0 ms | 11.8, 9.0 ms |
+  | `show --stat HEAD` | 7.9, 6.6 ms | 22.9, 20.7 ms | 11.3, 9.2 ms |
+  | `diff --stat HEAD~5 HEAD` | 21.6, 15.1 ms | 48.6, 36.7 ms | 14.2, 11.4 ms |
+  | `diff HEAD~20 HEAD` (2,000 files) | 74.6, 54.4 ms | 139.4, 127.2 ms | 37.8, 28.8 ms |
+  | `fsck` | 212, 206 ms | 1,025, 966 ms | 101, 93 ms |
+
+  | 20,000 files, 41 commits | Git | nv before | nv after |
+  | --- | ---: | ---: | ---: |
+  | `log` | 2.3, 2.4 ms | 4.3, 4.6 ms | 3.6, 3.8 ms |
+  | `ls-tree -r HEAD` | 9.3, 9.1 ms | 28.7, 25.1 ms | 24.3, 18.9 ms |
+  | `show --stat HEAD` | 2.3, 1.9 ms | 3.5, 2.9 ms | 3.3, 2.7 ms |
+  | `diff HEAD~20 HEAD` | 3.5, 3.6 ms | 6.0, 5.9 ms | 4.2, 4.4 ms |
+  | `fsck` | 61, 57 ms | 65, 68 ms | 40, 41 ms |
+
+  On the first tree, medians of 7, each in a copy of its own: `switch` to
+  a branch 20 commits back and forth again 94 ms before and 67 after
+  (Git 52), `reset --hard` over the same 113 and 80 (Git 43), and the
+  first checkout of the 5,000 files from a store that has made none 240
+  ms before and 83 after. With the 222 commits this checkout of newvcs
+  has, three rounds: `nv import` 814 to 981 ms before and 762 to 911
+  after, `nv verify` 909 to 1,118 and 276 to 289, the first `nv checkout`
+  of its tree 62 to 91 and 48 to 57, publishing 53 snapshots of one file
+  7 to 8 and 4 to 5; `snapshot --recorded` 5 ms both ways. What is still
+  behind Git: `ls-tree -r`, at about twice, `reset --hard` at 1.9 times,
+  `switch` at 1.3, and the 0.5 to 1 ms more that starting nv takes.
+  Every other number in this README for an operation that reads or
+  writes objects is older than this change, and was not measured again:
+  oxc and the other repositories were not at hand.
 
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 
@@ -3055,11 +3196,21 @@ was meant, as one killed at any moment does.
 | A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
+| A command handed from `nv git` to Git and back (Git runs a hook, the hook runs `git`, which is nv) | 32 deep | | exit 128, saying that the `git` it hands to is nv itself |
 
 A limit is a whole number. A variable set to anything else (`NV_TIMEOUT=5m`)
 was taken as not given, and the default stood where another limit was
 meant; the command now names the variable and does nothing (exit 2, or
 128 as `nv git`). Empty is not given.
+
+The last of these is no wait, and was found as one: with nv under the
+name `git` before Git on `PATH`, and no `NV_REAL_GIT` to say where the
+real one is, `nv git` beside a Git repository handed the command to `git`,
+which was nv, which handed it on, each a new process with a new 1,800 s.
+The hand-overs are counted in the environment now, and the thirty-third is
+refused. `tools/git-shim/bin/git` was such a `git` unless whoever used it
+set `NV_REAL_GIT`, as the test harness does: it now looks for the next
+`git` on `PATH` after itself.
 
 A watcher (`nv watch <dir>`) is no command but a process that stays, and
 has no limit. A hook's write is noted before the hook waits for the
