@@ -564,7 +564,7 @@ fn a_git_that_is_nv_itself_is_not_handed_to_without_end() {
   let dir = fresh("git-is-nv");
   ok(&dir, "git init -q -b main . && mkdir shim && printf '#!/bin/sh\\nexec %s git \"$@\"\\n' \"$NV\" > shim/git && chmod +x shim/git");
   for command in ["status --porcelain", "--version", "--git-dir=.git status"] {
-    let (code, said) = code_of(&dir, &format!("unset NV_REAL_GIT; PATH=\"$PWD/shim:$PATH\" timeout 60 $NV git {command}"));
+    let (code, said) = code_of(&dir, &format!("unset NV_REAL_GIT; PATH=\"$PWD/shim:$PATH\" $NV git {command}"));
     assert_eq!(code, 128, "{command}: {said}");
     assert!(said.contains("NV_REAL_GIT") && said.contains("nv itself"), "{command}: {said}");
   }
