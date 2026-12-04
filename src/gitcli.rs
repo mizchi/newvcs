@@ -285,36 +285,67 @@ impl Repo {
     text.trim().strip_prefix("ref: ").map(str::to_string)
   }
 
-  /// Whether the branch follows the branch of its name on `origin`: it was cloned, or made from it.
+  /// The branch of `origin` this branch follows, if it follows one: the branch of its own name
+  /// where it was cloned or made from that, another where it was made from another. One line a
+  /// branch in `git-upstream`: its name, and after a tab the name of origin's where that differs.
+  fn followed(&self, branch: &str) -> Option<String> {
+    let text = std::fs::read_to_string(self.meta("git-upstream")).ok()?;
+    text.lines().find_map(|line| match line.split_once('\t') {
+      Some((ours, theirs)) => (ours == branch).then(|| theirs.to_string()),
+      None => (line == branch).then(|| branch.to_string()),
+    })
+  }
+
   fn follows(&self, branch: &str) -> bool {
-    std::fs::read_to_string(self.meta("git-upstream")).is_ok_and(|text| text.lines().any(|line| line == branch))
+    self.followed(branch).is_some()
   }
 
   fn set_follows(&self, branch: &str) -> Res<()> {
-    if let Some((name, Some(text))) = self.follows_noted(branch) {
+    self.set_follows_as(branch, branch)
+  }
+
+  fn set_follows_as(&self, branch: &str, theirs: &str) -> Res<()> {
+    if let Some((name, Some(text))) = self.follows_noted_as(branch, theirs) {
       crate::write_whole(&self.meta(&name), text)?;
     }
     Ok(())
   }
 
+  /// `git-upstream` without the line of this branch.
+  fn upstreams_but(&self, branch: &str) -> String {
+    let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+    text.lines().filter(|line| line.split_once('\t').map_or(*line, |(ours, _)| ours) != branch).map(|line| format!("{line}\n")).collect()
+  }
+
   /// The branch follows nothing any more: it is being deleted.
   fn unfollow(&self, branch: &str) -> Res<()> {
     if self.follows(branch) {
-      let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-      let kept: String = text.lines().filter(|line| *line != branch).map(|line| format!("{line}\n")).collect();
-      crate::write_whole(&self.meta("git-upstream"), kept)?;
+      crate::write_whole(&self.meta("git-upstream"), self.upstreams_but(branch))?;
     }
     Ok(())
   }
 
   /// `set_follows`, as a note of Git's state for a move to write.
   fn follows_noted(&self, branch: &str) -> Option<(String, Option<Vec<u8>>)> {
-    if self.follows(branch) {
+    self.follows_noted_as(branch, branch)
+  }
+
+  /// `set_follows_as`, as a note of Git's state for a move to write.
+  fn follows_noted_as(&self, branch: &str, theirs: &str) -> Option<(String, Option<Vec<u8>>)> {
+    if self.followed(branch).as_deref() == Some(theirs) {
       return None;
     }
-    let mut text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
-    text.push_str(&format!("{branch}\n"));
+    let mut text = self.upstreams_but(branch);
+    text.push_str(&if theirs == branch { format!("{branch}\n") } else { format!("{branch}\t{theirs}\n") });
     Some(("git-upstream".to_string(), Some(text.into_bytes())))
+  }
+
+  /// The branch of origin's that a name to start a branch from is, where it is that and nothing
+  /// else: Git has a branch made from one follow it.
+  fn origins_branch(&self, start: &str) -> Option<String> {
+    let name = ["refs/remotes/origin/", "remotes/origin/", "origin/"].iter().find_map(|prefix| start.strip_prefix(prefix))?;
+    let found = self.all_named(start);
+    (!found.is_empty() && found.iter().all(|(kind, _)| *kind == Named::Remote)).then(|| name.to_string())
   }
 
   fn set_branch(&self, name: &str) -> Res<()> {
@@ -1423,7 +1454,18 @@ pub fn run(args: &[String]) -> i32 {
   // Which Git this stands in for is a question about Git: tools ask it before anything else.
   if matches!(command.as_str(), "--version" | "version" | "--help" | "help") {
     let real = std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into());
-    return std::process::Command::new(real).args(args).status().map_or(127, |status| status.code().unwrap_or(1));
+    let handed = match crate::limits::handed_on() {
+      Ok(handed) => handed,
+      Err(why) => {
+        eprintln!("fatal: {why}");
+        return 128;
+      }
+    };
+    return std::process::Command::new(real)
+      .env("NV_GIT_HANDED_ON", handed)
+      .args(args)
+      .status()
+      .map_or(127, |status| status.code().unwrap_or(1));
   }
   // The table itself, for whoever wants to know before running a script.
   if command == "--spoken" {
@@ -1437,7 +1479,15 @@ pub fn run(args: &[String]) -> i32 {
   let real_git = |at: &Path| -> i32 {
     use std::os::unix::process::CommandExt;
     let real = std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into());
-    let failed = std::process::Command::new(real).arg("-C").arg(at).args(args).exec();
+    // A `git` that is nv again would hand this back, and so on without end.
+    let handed = match crate::limits::handed_on() {
+      Ok(handed) => handed,
+      Err(why) => {
+        eprintln!("fatal: {why}");
+        return 128;
+      }
+    };
+    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(args).exec();
     eprintln!("nv: cannot run git: {failed}");
     127
   };
@@ -1811,10 +1861,12 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   let Some(branch) = repo.branch() else { return fatal(1, "You are not currently on a branch.") };
-  let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}")) else {
+  // The branch of origin's this one follows: its own name, or the one it was made from.
+  let followed = repo.followed(&branch).unwrap_or_else(|| branch.clone());
+  let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{followed}")) else {
     return fatal(
       1,
-      format!("Your configuration specifies to merge with the ref 'refs/heads/{branch}'\nfrom the remote, but no such ref was fetched."),
+      format!("Your configuration specifies to merge with the ref 'refs/heads/{followed}'\nfrom the remote, but no such ref was fetched."),
     );
   };
   // Where both sides have commits the other lacks, Git wants to be told how to join them.
@@ -1829,7 +1881,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Git names where it pulled from without the `.git` a repository's directory may end in.
   let from = origin.trim();
   let from = from.strip_suffix(".git").unwrap_or(from);
-  let message = format!("Merge branch '{branch}' of {from}{into}");
+  let message = format!("Merge branch '{followed}' of {from}{into}");
   // The commit that was fetched is merged by its id, as Git's pull hands it to its merge: the
   // id is what the markers of a file with both versions name.
   let target = repo.git_oid(&theirs)?;
@@ -1866,6 +1918,17 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
         128,
         format!(
           "fatal: The current branch {branch} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream origin {branch}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n"
+        ),
+      );
+    }
+    // A branch that follows one of another name is not pushed by Git's default (`simple`)
+    // without being told where to.
+    [] | ["origin"] if repo.followed(&branch).is_some_and(|theirs| theirs != branch) => {
+      let theirs = repo.followed(&branch).unwrap_or_default();
+      return fatal(
+        128,
+        format!(
+          "fatal: The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push origin HEAD:{theirs}\n\nTo push to the branch of the same name on the remote, use\n\n    git push origin HEAD\n\nTo choose either option permanently, see push.default in 'git help config'.\n\nTo avoid automatically configuring an upstream branch when its name\nwon't match the local branch, see option 'simple' of branch.autoSetupMerge\nin 'git help config'.\n"
         ),
       );
     }
@@ -3037,11 +3100,11 @@ fn upstream(repo: &mut Repo) -> Res<Option<Upstream>> {
     return Ok(Some(Upstream { name: format!("origin/{name}"), server: Some(url), ahead, behind }));
   }
   if let (Some(branch), Some(ours)) = (repo.branch(), repo.ws.head)
-    && repo.follows(&branch)
-    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{branch}"))
+    && let Some(followed) = repo.followed(&branch)
+    && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{followed}"))
   {
     let (ahead, behind) = apart(&mut repo.store, ours, theirs)?;
-    return Ok(Some(Upstream { name: format!("origin/{branch}"), server: None, ahead, behind }));
+    return Ok(Some(Upstream { name: format!("origin/{followed}"), server: None, ahead, behind }));
   }
   Ok(None)
 }
@@ -4478,11 +4541,14 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         eprintln!("warning: refname '{from}' is ambiguous.");
         return fatal(128, format!("fatal: ambiguous object name: '{from}'"));
       }
-      // Made from one of origin's branches Git has it follow that branch: not done here.
+      // Made from one of origin's branches it follows that branch, as Git sets it up. One of
+      // another remote's, or origin's by a name that does not say so, is not made here.
+      let tracked = names.get(1).and_then(|start| repo.origins_branch(start));
       if let Some(start) = names.get(1)
+        && tracked.is_none()
         && matches!(repo.all_named(start).first(), Some((Named::Remote, _)))
       {
-        return unsupported(format_args!("branch {name} {start}` (a branch that follows another of origin's)"));
+        return unsupported(format_args!("branch {name} {start}` (a branch that follows one a remote has, not named as origin's)"));
       }
       let head = match names.get(1) {
         Some(start) => repo.resolve(start)?,
@@ -4490,6 +4556,10 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
         return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+      }
+      if let Some(theirs) = tracked {
+        repo.set_follows_as(name, &theirs)?;
+        println!("branch '{name}' set up to track 'origin/{theirs}'.");
       }
     }
     (Some(force), [name]) => {
@@ -4504,7 +4574,7 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // A branch that follows one of origin's is merged when that branch has it, as Git asks:
       // merged to HEAD is not enough while origin lacks its commits (third pass), and merged to
       // origin's is enough without HEAD having them.
-      let upstream = if repo.follows(name) { repo.store.read_ref(&format!("remotes/origin/{name}")) } else { None };
+      let upstream = repo.followed(name).and_then(|theirs| repo.store.read_ref(&format!("remotes/origin/{theirs}")));
       let merged = match upstream {
         Some(theirs) if !force => {
           let to_upstream = ancestors(&mut repo.store, theirs)?.contains(&tip);
@@ -4734,13 +4804,35 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   let only_origins = |repo: &Repo, name: &str| {
     repo.store.read_ref(&format!("remotes/origin/{name}")).is_some() && std::fs::symlink_metadata(repo.ws.root.join(name)).is_err()
   };
-  let paths_meant = has(args, "--")
+  // One name before `--` and nothing after is a branch and no path, said so.
+  let before_dashes = args.iter().position(|a| *a == "--").map(|at| positional(command, &args[..at]).len());
+  let said_a_branch = before_dashes == Some(1) && plain.len() == 1;
+  // A name origin has a branch of and the directory a file of, with no branch of it here, is
+  // not guessed at: Git asks for `--`.
+  if command == "checkout"
+    && before_dashes.is_none()
+    && plain.len() == 1
+    && value(args, &[create_flag]).is_none()
+    && repo.resolve_any(plain[0]).is_err()
+    && repo.store.read_ref(&format!("remotes/origin/{}", plain[0])).is_some()
+    && std::fs::symlink_metadata(repo.ws.root.join(plain[0])).is_ok()
+  {
+    return fatal(
+      128,
+      format!(
+        "fatal: '{}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate",
+        plain[0]
+      ),
+    );
+  }
+  let paths_meant = (has(args, "--") && !said_a_branch)
     || (command == "checkout"
       && !plain.is_empty()
+      && before_dashes.is_none()
       && value(args, &[create_flag]).is_none()
       && repo.resolve_any(plain[0]).is_err()
       && !(plain.len() == 1 && only_origins(&repo, plain[0])));
-  if has(args, "--") && args.iter().position(|a| *a == "--").is_some_and(|at| positional(command, &args[..at]).len() == 1) {
+  if before_dashes == Some(1) && !said_a_branch {
     return unsupported(format_args!("{command} <revision> -- <paths>` (files as another commit has them)"));
   }
   if paths_meant {
@@ -4811,16 +4903,18 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       [start] => Some(repo.resolve(start)?),
       _ => return unsupported(format_args!("{command} {}", args.join(" "))),
     };
-    // Made from origin's branch of its name, it follows that branch, as Git sets it up (second
-    // pass: it followed nothing, and `pull` was refused on it).
-    let tracks = matches!(plain[..], [from]
-      if from == format!("origin/{name}") || from == format!("refs/remotes/origin/{name}") || from == format!("remotes/origin/{name}"));
+    // Made from one of origin's branches, it follows that branch, as Git sets it up, whatever
+    // its own name (second pass: it followed nothing, and `pull` was refused on it).
+    let tracked = match plain[..] {
+      [from] => repo.origins_branch(from),
+      _ => None,
+    };
     match start {
       Some(start) if Some(start) != repo.ws.head => {
         let mut planned = switch_planned(&mut repo, start, command)?;
         planned.refs.push((format!("heads/{name}"), Some(None), start));
         planned.meta.push(Repo::branch_noted(name));
-        planned.meta.extend(repo.follows_noted(name).filter(|_| tracks));
+        planned.meta.extend(tracked.as_ref().and_then(|theirs| repo.follows_noted_as(name, theirs)));
         carry(&mut repo, planned)?;
       }
       _ => {
@@ -4828,13 +4922,13 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
           repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
         }
         repo.set_branch(name)?;
-        if tracks {
-          repo.set_follows(name)?;
+        if let Some(theirs) = &tracked {
+          repo.set_follows_as(name, theirs)?;
         }
       }
     }
-    if tracks && !quiet(args) {
-      println!("branch '{name}' set up to track 'origin/{name}'.");
+    if let Some(theirs) = tracked.filter(|_| !quiet(args)) {
+      println!("branch '{name}' set up to track 'origin/{theirs}'.");
     }
     // A branch made where HEAD is, with nothing named to start from, moves no file, and Git
     // does not go over the files to name those that differ.
@@ -4962,6 +5056,18 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Git merges into the last commit, not into what has been added since: with anything staged it will not start.
   let staged: Vec<String> = repo.staged().keys().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
   if !staged.is_empty() && !(ahead.contains(&ours) && !has(args, "--no-ff")) {
+    // Git sets the state aside before it tries and puts it back after, and putting it back
+    // writes a file the index alone has: one staged as new and then removed is there again.
+    let back: Vec<(Vec<u8>, Entry)> = repo
+      .states()?
+      .into_iter()
+      .filter(|(_, state)| state.staged() == Some('A') && state.unstaged() == Some('D'))
+      .filter_map(|(path, state)| Some((path, state.index?)))
+      .collect();
+    let changes: Vec<Change> = back.iter().map(|(path, entry)| (path.clone(), Some(*entry))).collect();
+    if !back.is_empty() && workspace::blocked(&mut repo.store, &repo.ws, &changes)?.is_empty() {
+      workspace::write_entries(&mut repo.store, &repo.ws, &back)?;
+    }
     return fatal(
       2,
       format!(

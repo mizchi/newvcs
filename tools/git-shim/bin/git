@@ -6,10 +6,24 @@
 # this one cannot: the two keep their data in different places. A command nv
 # does not implement fails, and says so.
 #
-#   NV_BIN     the nv binary (required)
-#   SHIM_LOG   if set, every invocation is appended to this file
+#   NV_BIN       the nv binary (required)
+#   NV_REAL_GIT  the real Git, for what nv hands to it: `--version`, a directory that is a Git
+#                repository, a Git repository cloned from or pushed to. Not given, it is the
+#                next `git` on PATH after this one; with none, nv is left to say so.
+#   SHIM_LOG     if set, every invocation is appended to this file
 set -eu
 : "${NV_BIN:?NV_BIN must point at the nv binary}"
+if [ -z "${NV_REAL_GIT:-}" ]; then
+  # Without it nv would look for `git` on PATH, and find this file.
+  rest=$PATH:
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}; rest=${rest#*:}
+    if [ -n "$dir" ] && [ -x "$dir/git" ] && [ ! -d "$dir/git" ] && ! [ "$dir/git" -ef "$0" ]; then
+      NV_REAL_GIT=$dir/git; export NV_REAL_GIT
+      break
+    fi
+  done
+fi
 if [ -n "${SHIM_LOG:-}" ]; then
   printf '%s\n' "$*" >> "$SHIM_LOG"
 fi

@@ -8,8 +8,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] A failed `merge` (exit 2 both sides) where a file was staged as new and then deleted: Git
-  writes it back from the index, nv leaves it deleted.
 - [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
   `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
   edits, `add` of a staged file under a newly ignored directory.
@@ -41,8 +39,6 @@ binary; each item gets a failing test or Git case before its fix.
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
   three pushes at once.
-- [ ] `checkout <b>` where `b` is origin's branch and also a path (Git refuses it as ambiguous);
-  a branch made from another of origin's branches (`-b x origin/y`) follows nothing.
 
 ### From the third pass
 
@@ -78,9 +74,13 @@ binary; each item gets a failing test or Git case before its fix.
   the next command that writes removes what a dead process left.)
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
-- [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and not the
-  branch).
+- [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
+  and not the branch, exit 0: looked at again, and left refused).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
+- [ ] The test `a_publishing_that_is_killed_leaves_gits_index_with_gits_commit` kills the command
+  0.2 s after it starts and expects Git's commit to be under way by then: with every test binary
+  running at once on four cores it was not, once (nothing was committed, and nothing was lost).
+  The test's timing, not nv's: to be made to wait for the hook to start.
 
 ## From the twelfth round
 

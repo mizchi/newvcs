@@ -60,6 +60,22 @@ pub fn git_commit() -> Option<Duration> {
   seconds("NV_GIT_TIMEOUT", 300)
 }
 
+/// How many times a command may be handed from `nv git` to Git, one inside the other: Git runs
+/// a hook, the hook runs `git`, and that is nv again where nv stands in for it. A few deep is
+/// ordinary. A `git` that is nv itself, with nothing saying where the real one is, hands the
+/// command back for ever, each time a new process with limits of its own: this is the limit that
+/// outlives them. The count so far is in `NV_GIT_HANDED_ON`; what comes back is the next.
+pub fn handed_on() -> Result<String> {
+  const DEEPEST: u32 = 32;
+  let so_far = std::env::var("NV_GIT_HANDED_ON").ok().and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(0);
+  if so_far >= DEEPEST {
+    return Err(format!(
+      "the `git` this command is handed to is nv itself: it came back {so_far} times. Set NV_REAL_GIT to where the real Git is (as `tools/git-shim/bin/git` does), or take nv's `git` off PATH."
+    ));
+  }
+  Ok((so_far + 1).to_string())
+}
+
 /// How long a merge driver may take on one file (`NV_MERGE_DRIVER_TIMEOUT`, 120 s).
 pub fn merge_driver() -> Option<Duration> {
   seconds("NV_MERGE_DRIVER_TIMEOUT", 120)

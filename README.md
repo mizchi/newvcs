@@ -130,9 +130,9 @@ refused as it was written:
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
 | `cat-file` | `-t` `-p` `-e` for commits, trees, blobs and tags, by revision or `<rev>:<path>` |
 | `ls-tree` | `-r` `--name-only`, a revision or `<rev>:<path>`, one path (`dir/` lists what is in it) |
-| `branch` | list, create, `--show-current`, `-d`, `-D` |
+| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current`, `-d`, `-D` |
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
-| `checkout`, `switch` | a branch (one only `origin` has is made, following it), `-b` / `-c` with a start point, `checkout [--] <paths>` |
+| `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
 | `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
 | `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
 | `fsck` | `--full` `--strict` `--no-dangling` |
@@ -2793,7 +2793,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 78):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2871,6 +2871,23 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 78):
   Git 2.43 takes 345 and 344 ms for the one, 373 and 373 for the other.
 - `add` of a file in a directory the rules leave out names the directory
   in its refusal, as Git does (the file before).
+- **A branch made from one of origin's follows that branch, whatever its
+  own name** (case 79): `checkout -b mine origin/feature`, `switch -c`
+  and `branch mine origin/feature` (which was refused). `status` says how
+  far the two are apart, `pull` merges `origin/feature`, `branch -d` asks
+  whether that branch has the commits, and `push` with nothing named is
+  refused, as Git's default refuses it where the names differ. What a
+  branch follows is one line in `.nv/git-upstream`: its name, and after a
+  tab the name of origin's where that is another. A line an older nv
+  wrote is read as before.
+- **A name that is origin's branch and a file here is not guessed at**
+  (the same case): `checkout docs` is refused as Git refuses it, where nv
+  took it for the path and said nothing; `checkout docs --` makes the
+  branch (it was refused as files of another commit).
+- **A merge refused over what is staged writes back a file staged as new
+  and then removed** (case 80), as Git does by setting the state aside
+  and putting it back. Nothing else is touched: a file staged as changed
+  and removed stays removed, in Git too.
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
@@ -3098,11 +3115,21 @@ was meant, as one killed at any moment does.
 | A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
+| A command handed from `nv git` to Git and back (Git runs a hook, the hook runs `git`, which is nv) | 32 deep | | exit 128, saying that the `git` it hands to is nv itself |
 
 A limit is a whole number. A variable set to anything else (`NV_TIMEOUT=5m`)
 was taken as not given, and the default stood where another limit was
 meant; the command now names the variable and does nothing (exit 2, or
 128 as `nv git`). Empty is not given.
+
+The last of these is no wait, and was found as one: with nv under the
+name `git` before Git on `PATH`, and no `NV_REAL_GIT` to say where the
+real one is, `nv git` beside a Git repository handed the command to `git`,
+which was nv, which handed it on, each a new process with a new 1,800 s.
+The hand-overs are counted in the environment now, and the thirty-third is
+refused. `tools/git-shim/bin/git` was such a `git` unless whoever used it
+set `NV_REAL_GIT`, as the test harness does: it now looks for the next
+`git` on `PATH` after itself.
 
 A watcher (`nv watch <dir>`) is no command but a process that stays, and
 has no limit. A hook's write is noted before the hook waits for the
