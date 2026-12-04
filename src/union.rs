@@ -153,18 +153,16 @@ pub fn merge_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyon
 }
 
 /// How long the conflict markers of a path are: Git's attribute `conflict-marker-size`, read as
-/// Git reads it (the digits a value begins with; anything that is not a number above zero is the
-/// usual seven), and `MARKER_AT_MOST` at most.
+/// Git reads it. A value that is not a whole number above zero is the usual seven (a newer Git
+/// says so of `3x`, where Git 2.43 read the 3: nv does as the newer), and a marker is
+/// `MARKER_AT_MOST` at most.
 pub fn marker_size_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> usize {
-  let Some(State::Value(value)) = state_of(attributes, beyond, path, "conflict-marker-size") else { return MARKER };
-  let digits = value.trim_start().trim_start_matches('+');
-  let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
-  match digits.parse::<usize>() {
-    Ok(0) => MARKER,
-    Ok(size) => size.min(MARKER_AT_MOST),
-    // No digits; or more of them than a number here holds.
-    Err(_) if digits.is_empty() => MARKER,
-    Err(_) => MARKER_AT_MOST,
+  match state_of(attributes, beyond, path, "conflict-marker-size") {
+    Some(State::Value(value)) => match value.parse::<i32>() {
+      Ok(size) if size > 0 => (size as usize).min(MARKER_AT_MOST),
+      _ => MARKER,
+    },
+    _ => MARKER,
   }
 }
 
@@ -315,10 +313,18 @@ mod tests {
   }
 
   #[test]
-  fn the_length_of_markers_is_the_number_a_value_begins_with() {
-    for (value, size) in
-      [("=10", 10), ("=3x", 3), ("=+12", 12), ("=0", MARKER), ("=-4", MARKER), ("=abc", MARKER), ("", MARKER), ("=300", 255)]
-    {
+  fn the_length_of_markers_is_the_whole_number_a_value_is() {
+    for (value, size) in [
+      ("=10", 10),
+      ("=3x", MARKER),
+      ("=+12", 12),
+      ("=0", MARKER),
+      ("=-4", MARKER),
+      ("=abc", MARKER),
+      ("", MARKER),
+      ("=300", 255),
+      ("=99999999999", MARKER),
+    ] {
       let rules = format!("f.txt conflict-marker-size{value}\n").into_bytes();
       let read = |dir: &[u8]| dir.is_empty().then(|| rules.clone());
       assert_eq!(marker_size_of(read, &Beyond::default(), b"f.txt"), size, "{value}");

@@ -308,6 +308,27 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   assert!(ok(&dir, "$NV check .").contains("no Git repository"));
 }
 
+/// A number in `watch.pid` is a watcher's only while that watcher lives: one a dead watcher left
+/// (killed, or from before the machine was started again) may be any process's by now. A watcher
+/// that starts removes it before anything else, so that stopping the watcher while it takes its
+/// first look sends nothing to a process that is not it.
+#[test]
+fn stopping_a_watcher_signals_nobody_a_dead_watcher_left_named() {
+  let dir = workspace("watch-stale-pid");
+  // Enough to look at that the watcher's first look takes a while.
+  ok(&dir, "mkdir many && i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo \"file $i of many\" > many/f$i.txt; done");
+  let said = ok(
+    &dir,
+    "sleep 60 & other=$!; echo $other > .nv/watch.pid
+     $NV watch . >/dev/null 2>&1 & watcher=$!
+     i=0; while ! $NV watch . --status | grep -q 'watched by' && [ $i -lt 200 ]; do i=$((i+1)); done
+     $NV watch . --stop >/dev/null 2>&1
+     kill -0 $other 2>/dev/null && echo 'the other process lives' || echo 'the other process was signalled'
+     kill $other $watcher 2>/dev/null; wait 2>/dev/null; true",
+  );
+  assert_eq!(said, "the other process lives");
+}
+
 #[test]
 fn a_write_through_another_name_of_a_file_is_not_missed() {
   // mizchi/newvcs#23: a write through a second hard link is reported, if at all, under that name.

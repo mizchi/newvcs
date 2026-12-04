@@ -3020,9 +3020,10 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   attribute was not read: `nv git merge` wrote markers of seven where Git
   writes the length asked for, a driver was told 7, and a file showing an
   example of a sync's markers could not be committed or pushed at all.
-  Read as Git reads it (the digits a value begins with; a value that is
-  no number above zero means seven), where markers are written and
-  wherever they are looked for. A file with no line that could be a
+  Read as Git reads it (a value that is no whole number above zero
+  means seven; `3x` is 3 to Git 2.43 and seven to a newer Git, and nv
+  does as the newer), where markers are written and wherever they are
+  looked for. A file with no line that could be a
   marker of any length is not asked about, so its attributes are not
   read: a commit of 5,000 changed files of 200 lines (4-core Linux VM,
   tmpfs, medians of 8 against the binary before, in turn) takes 155 ms
@@ -3039,6 +3040,24 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   once on macOS in CI, after a hundred killed commits (the test had not
   kept what the refused commit said); made to happen with a hook that
   holds the step, which is the test.
+- **Asking whether a watcher lives is not being one.** A command asked
+  by taking the watcher's own lock for a moment, so two commands asking
+  at the same instant could each take the other for a watcher: one that
+  was gone was then not started again, a command waited two seconds for
+  an answer nobody was there to give and then looked at every file, and
+  `nv watch --stop` sent its signal to whatever process had the number
+  in `watch.pid`. That number outlives a watcher that was killed, and a
+  restart of the machine: a watcher run by hand (`nv watch <dir>`) left
+  it there through its first look at every file, and stopping it then
+  signalled the process that had the number (the test: a `sleep` was
+  ended). Commands ask with a lock they can hold together, a watcher
+  that starts removes the number before anything else, and one that
+  finds the lock held tries again for 300 ms before it says the
+  workspace is watched. The instant is short: eight threads asking in a
+  loop got 13,890 wrong answers of 32,000, and eight writers at once
+  making 320 snapshots of reported writes in a workspace with no watcher
+  got none before or after (0.50–0.62 s before, 0.53–0.67 after, two
+  runs each, 4-core Linux VM, tmpfs).
 - **A pager left open does not hold the workspace.** A command that only
   looks writes what it found after it has let go of the workspace (see
   "How long nv waits"): found while measuring `ls-tree`, by two listings
