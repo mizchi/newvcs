@@ -1355,6 +1355,8 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
       index.into_iter().map(|(path, entry, size, mtime)| (path, Indexed { entry, size, mtime, ctime: 0 })).collect(),
     )?;
   }
+  // (For a test to have the command killed here, with the tree built and under no name but its own.)
+  crate::limits::pause_at("tree-built");
   // Into place under its name. If another process got there first, its tree is as good.
   if std::fs::rename(&tree_tmp, &tree).is_ok() {
     let _ = std::fs::remove_dir_all(&meta);
@@ -1445,11 +1447,15 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   }
   if let (true, true, Some(root)) = (prefixes.is_empty(), vacant, root_of(store, &commit)?) {
     let (tree, meta, written) = whole_tree(store, root)?;
-    // The clone is made under a name of this process's own beside the directory, with a note of
-    // the checkout in it, and put in the directory's place whole: a kill leaves no directory, an
+    // The clone is made in a directory of this process's own beside the target, and put in the
+    // target's place whole, with a note of the checkout in it: a kill leaves no directory, an
     // empty one, or one that says what it is, and not some of the files with nothing of nv's
-    // (fourth pass of the thirteenth round). What a process that is gone left beside the
-    // directory is removed here, where the next checkout of it is made.
+    // (fourth pass of the thirteenth round). The directory beside says what it is before
+    // anything is cloned into it (`checking-out`, the commit), and the clone is `files` in it.
+    // What a process that is gone left there is removed here, where the next checkout of the
+    // target is made: the two things a checkout puts in such a directory, where it says it is
+    // one, and the directory if nothing else is in it. A directory that only has the name is
+    // somebody's, and so is anything else in one: nv removes what it made.
     let (parent, name) = match (target.parent(), target.file_name()) {
       (Some(parent), Some(name)) => {
         (if parent.as_os_str().is_empty() { Path::new(".") } else { parent }.to_path_buf(), name.to_os_string())
@@ -1464,23 +1470,40 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     };
     std::fs::create_dir_all(&parent).map_err(|e| fail("create", &parent, e))?;
     let own = format!(".{}.nv-checkout-", name.to_string_lossy());
+    let clear = |beside: &Path| {
+      let says = beside.join(CHECKING_OUT);
+      let is_one = std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
+        && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file())
+        && std::fs::read(&says).is_ok_and(|id| id.len() == 64 && id.iter().all(u8::is_ascii_hexdigit));
+      if is_one {
+        // The note last: killed here, what is left still says what it is.
+        let _ = std::fs::remove_dir_all(beside.join("files"));
+        let _ = std::fs::remove_file(&says);
+      }
+      // Only where nothing is in it, which is all `remove_dir` removes.
+      let _ = std::fs::remove_dir(beside);
+    };
+    let me = std::process::id();
     for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
       let left = entry.file_name();
-      if left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok()).is_some_and(process_gone) {
-        let _ = std::fs::remove_dir_all(entry.path());
+      let whose = left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok());
+      if whose.is_some_and(|pid| pid == me || process_gone(pid)) {
+        clear(&entry.path());
       }
     }
-    let making = parent.join(format!("{own}{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&making);
-    clone_tree(&tree, &making).map_err(|e| fail("clone into", &making, e))?;
-    let noted = making.join(META);
-    std::fs::create_dir_all(&noted).map_err(|e| fail("create", &noted, e))?;
-    std::fs::write(noted.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &noted.join(CHECKING_OUT), e))?;
-    let _ = std::fs::remove_dir(target);
-    if let Err(e) = std::fs::rename(&making, target) {
-      let _ = std::fs::remove_dir_all(&making);
-      return Err(fail("put the files at", target, e));
-    }
+    let beside = parent.join(format!("{own}{me}"));
+    let making = beside.join("files");
+    std::fs::create_dir(&beside).map_err(|e| fail("create", &beside, e))?;
+    std::fs::write(beside.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &beside.join(CHECKING_OUT), e))?;
+    let placed = clone_tree(&tree, &making).map_err(|e| fail("clone into", &making, e)).and_then(|()| {
+      let noted = making.join(META);
+      std::fs::create_dir_all(&noted).map_err(|e| fail("create", &noted, e))?;
+      std::fs::write(noted.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &noted.join(CHECKING_OUT), e))?;
+      let _ = std::fs::remove_dir(target);
+      std::fs::rename(&making, target).map_err(|e| fail("put the files at", target, e))
+    });
+    clear(&beside);
+    placed?;
     // The clone keeps each file's time, so the tree's index describes the
     // workspace too. Only the times of files written a moment ago are not
     // taken on trust, and those there are only in a tree just built.

@@ -334,17 +334,27 @@ fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_s
       r##"
       echo small > big.txt && {nv} git add big.txt && {nv} git commit -q -m big
       yes 'a line of some forty characters, over and over' | head -c 20000000 > big.txt
-      ( {nv} git diff | ( sleep 3; wc -c ) ) > ../counted 2>&1 &
-      perl -e 'select(undef,undef,undef,1.5)'
+      {nv} git diff > ../whole-diff
+      rm -f ../read-some ../probed ../diff-ended
+      # The reader takes one byte, says so, and reads no more until the other command has asked
+      # for the workspace: no moment of the test is a guess at how long something takes.
+      ( {nv} git diff; echo $? > ../diff-ended ) | perl -e '
+        read(STDIN, $b, 1) or exit 1; open(F, ">", "../read-some"); close F;
+        $n = 0; until (-e "../probed" || $n++ > 600) {{ select(undef, undef, undef, 0.05) }}
+        $all = 1; while ($r = read(STDIN, $b, 65536)) {{ $all += $r }} print "$all\n"' > ../counted 2>&1 &
+      n=0; until [ -e ../read-some ] || [ $n -ge 600 ]; do n=$((n+1)); perl -e 'select(undef,undef,undef,0.05)'; done
       if NV_LOCK_TIMEOUT=1 {nv} record . sub/d1/a-file-with-a-name-of-some-length-1 >/dev/null 2>&1; then echo free; else echo held; fi
-      wait; cat ../counted
+      : > ../probed; wait
+      echo "$(cat ../counted) $(wc -c < ../whole-diff | tr -d ' ') $(cat ../diff-ended)"
       "##
     ),
   );
   let mut lines = said.lines();
   assert_eq!(lines.next(), Some("free"), "`nv git diff` of 20 MB held the workspace while nobody read what it said");
-  let bytes: usize = lines.next_back().unwrap_or_default().trim().parse().unwrap_or(0);
-  assert!(bytes > 20_000_000, "`nv git diff` said {bytes} bytes: {said}");
+  // All of it, as it is written to a file, and the command ended well.
+  let counts: Vec<&str> = lines.next_back().unwrap_or_default().split_whitespace().collect();
+  assert!(counts.len() == 3 && counts[0] == counts[1] && counts[2] == "0", "read, written to a file, exit status: {said}");
+  assert!(counts[1].parse::<usize>().unwrap_or(0) > 20_000_000, "{said}");
 }
 
 /// A checkout of part of a tree writes its files into the new directory one by one. Killed on
@@ -432,13 +442,16 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &dir,
     &format!(
       r##"
-      i=0; left=0; while [ $i -lt 6 ]; do i=$((i+1)); rm -rf whole
+      i=0; left=0; while [ $i -lt 3 ]; do i=$((i+1)); rm -rf whole
         # Each from a store with no copy of the tree: one that was built before a kill fell
         # would be found by every checkout after it, and none of those would build anything.
         for made in store/trees/*; do case "$made" in *tmp*) ;; *) rm -rf "$made" ;; esac; done
-        {nv} checkout store HEAD whole >/dev/null 2>&1 & pid=$!
-        perl -e 'select(undef,undef,undef,0.002+rand(0.02))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
-        left=$((left + $(ls store/trees 2>/dev/null | grep -c 'tmp' || true)))
+        # Killed where it is meant to be: the tree built under the process's name, and not yet
+        # under its own. The command waits there, and the kill waits for the tree to be there.
+        NV_PAUSE_AT=tree-built {nv} checkout store HEAD whole >/dev/null 2>&1 & pid=$!
+        n=0; until ls store/trees 2>/dev/null | grep -q "tmp$pid" || [ $n -ge 200 ]; do n=$((n+1)); perl -e 'select(undef,undef,undef,0.02)'; done
+        kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+        left=$((left + $(ls store/trees 2>/dev/null | grep -c "tmp$pid" || true)))
       done
       rm -rf whole && {nv} checkout store $(git -C repo rev-parse HEAD~1) whole >/dev/null
       echo "$left $(ls store/trees | grep -c 'tmp' || true)"
@@ -446,7 +459,7 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     ),
   );
   let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
-  assert!(counts[0] > 0, "no checkout of 6 was killed while the tree was built: {counted}");
+  assert!(counts[0] >= 3, "a checkout killed with its tree built left none of it: {counted}");
   assert_eq!(counts[1], 0, "{counted}");
   // With the store's copy there, a whole checkout is one clone of it. Killed on the way, it left
   // the directory with some or all of the files and nothing of nv's: a directory that said
@@ -485,7 +498,22 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
   sh(
     &dir,
     &format!(
-      "mkdir -p .beside.nv-checkout-999999999/sub && {nv} checkout store HEAD beside >/dev/null && test ! -e .beside.nv-checkout-999999999 && test -e beside/.nv/workspace"
+      "mkdir -p .beside.nv-checkout-999999999/files/sub && printf '%064d' 0 > .beside.nv-checkout-999999999/checking-out && {nv} checkout store HEAD beside >/dev/null && test ! -e .beside.nv-checkout-999999999 && test -e beside/.nv/workspace"
+    ),
+  );
+  // Only that: a directory by such a name that does not say it is a checkout's is somebody's,
+  // whatever the number in its name, and so is what is in one beside the two things a checkout
+  // puts there (a reviewer of the pull request: removed with all its files, by its name).
+  sh(
+    &dir,
+    &format!(
+      "mkdir -p .named.nv-checkout-999999999/sub && echo mine > .named.nv-checkout-999999999/sub/mine && {nv} checkout store HEAD named >/dev/null && test \"$(cat .named.nv-checkout-999999999/sub/mine)\" = mine && test -e named/.nv/workspace"
+    ),
+  );
+  sh(
+    &dir,
+    &format!(
+      "mkdir -p .mixed.nv-checkout-999999999/files && printf '%064d' 0 > .mixed.nv-checkout-999999999/checking-out && echo mine > .mixed.nv-checkout-999999999/mine && {nv} checkout store HEAD mixed >/dev/null && test \"$(cat .mixed.nv-checkout-999999999/mine)\" = mine && test -e mixed/.nv/workspace"
     ),
   );
   let said = sh(

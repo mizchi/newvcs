@@ -1799,6 +1799,25 @@ fn a_publish_that_stopped_names_a_way_on_the_workspace_has() {
   );
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "tail -1 a.txt").1, "theirs\n");
+  // Conditions that do not commit what passes them (`[commit] each` is not set): `nv
+  // checkpoint` runs them and commits nothing, and following the way on to the letter left the
+  // commits as they were, to stop the next publish the same way (the same reviewer, on the fix).
+  assert_eq!(
+    run("w1", "$NV sync . >/dev/null && echo 'theirs again' >> a.txt && $NV commit . 'Theirs again' >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  let (code, said) = run(
+    "w2",
+    "printf '[checks.unit]\\nrun = \"true\"\\n' > nv.toml && $NV commit . 'Conditions' >/dev/null && rm a.txt && $NV commit . 'Remove a again' >/dev/null && $NV publish .",
+  );
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("`nv commit <dir> <message>`") && !said.contains("nv checkpoint"), "{said}");
+  let (code, said) = run(
+    "w2",
+    "$NV fetch . >/dev/null && $NV git show origin/main:a.txt > a.txt && $NV commit . 'As the ref has it again' >/dev/null && $NV publish .",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "tail -1 a.txt").1, "theirs again\n");
 }
 
 /// A sync leaves out of the workspace's own commit a file it leaves holding both versions; the

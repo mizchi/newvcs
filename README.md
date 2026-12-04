@@ -3044,15 +3044,20 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   is one clone of the store's copy of the tree, made straight into the
   new directory: killed on the way, it left some or all of the files and
   nothing of nv's, and on Linux the `cp` that makes the clone went on
-  after the kill. The clone is made under a name of the process's own
-  beside the directory (`.<name>.nv-checkout-<pid>`), with a note of the
-  checkout in it, and put in the directory's place whole; `cp` ends with
-  the command that started it. A kill leaves no directory, an empty one,
-  or one the next checkout refuses as a checkout that was stopped, and
-  what it left beside the directory is removed by the next checkout made
-  there. A checkout of 19,600 files of a tree the store has (4-core Linux
-  VM, tmpfs, medians of 15 against the binary before, in turn, two
-  rounds): 184.5 and 180.3 ms before, 175.1 and 186.0 after.
+  after the kill. The clone is made in a directory of the process's own
+  beside the target (`.<name>.nv-checkout-<pid>`, which says what it is
+  before anything is cloned into it), with a note of the checkout in it,
+  and put in the target's place whole; `cp` ends with the command that
+  started it. A kill leaves no directory, an empty one, or one the next
+  checkout refuses as a checkout that was stopped, and what it left
+  beside the target is removed by the next checkout made there: what a
+  checkout puts in such a directory, where the directory says it is one.
+  A directory that only has the name is somebody's, and stays. A checkout
+  of 19,600 files of a tree the store has (4-core Linux VM, tmpfs,
+  medians of 15 against the binary before, in turn, two rounds): 184.5
+  and 180.3 ms before, 175.1 and 186.0 after (measured before the clone
+  was made inside a directory of its own, which added four calls to the
+  file system).
 - **Asking whether a watcher lives is not being one.** A command asked
   by taking the watcher's own lock for a moment, so two commands asking
   at the same instant could each take the other for a watcher: one that
@@ -3115,8 +3120,13 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
     from the top.
   - *The way on from a publish that stopped is one the workspace has.*
     It named `nv checkpoint` for every workspace; where no conditions
-    are declared that command has nothing to run, and the way on is
-    `nv commit`.
+    are declared that command has nothing to run, and where they are
+    declared and what passes them is not committed (`[commit] each` is
+    not set) it commits nothing: there the way on is `nv commit`.
+  - *What a killed checkout left beside its target is removed for what
+    it is, not for its name.* A directory named as a checkout names its
+    own (`.<name>.nv-checkout-<pid>`, of a process that is gone) was
+    removed with everything in it, whoever had made it.
   What is said still costs nothing that shows (the tree and history of
   the lines above, made again; 4-core Linux VM, tmpfs, medians of 61
   against the binary before, in turn, three rounds, read through a
