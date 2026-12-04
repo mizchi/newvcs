@@ -1562,6 +1562,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       seq: 0,
     };
     ws.save()?;
+    rules_unnoted(&ws);
     let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
     let mut done = CheckedOut { materialised: written, ..CheckedOut::default() };
     for (_, indexed) in ws.load_index().entries() {
@@ -1701,6 +1702,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     seq: 0,
   };
   ws.save()?;
+  rules_unnoted(&ws);
   // A workspace from here on: the note of its making goes.
   let _ = std::fs::remove_file(target.join(META).join(CHECKING_OUT));
   // Whether a time is too fresh to trust is judged now, with the last file
@@ -2735,10 +2737,19 @@ fn note_rules(ws: &Workspace, rules: Option<String>) {
   }
 }
 
-/// Whether those rules changed since the last look at every file. Nothing noted yet is nothing
-/// changed: the first snapshot notes them.
+/// Whether those rules changed since they were last noted, as far as anything says. A workspace
+/// says when it is made that nothing was recorded in it yet (`rules_unnoted`), and the first
+/// snapshot notes the rules as it finds them: until then nothing was kept out that a report was
+/// spent on. Where nothing says anything at all (a workspace made before they were noted, which
+/// may have had a rule since taken away), what that rule kept out is nobody's to report: it is a
+/// reason to look at everything, once, and the look notes them.
 fn rules_outside_changed(ws: &Workspace) -> bool {
-  std::fs::read_to_string(rules_seen(ws)).is_ok_and(|seen| seen.trim() != rules_outside(ws))
+  std::fs::read_to_string(rules_seen(ws)).map_or(true, |seen| !seen.trim().is_empty() && seen.trim() != rules_outside(ws))
+}
+
+/// Say, of a workspace just made, that no snapshot was taken in it yet.
+fn rules_unnoted(ws: &Workspace) {
+  let _ = crate::write_whole(&rules_seen(ws), String::new());
 }
 
 pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Option<Id>> {
@@ -2750,7 +2761,8 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   interrupted(ws)?;
   // The rules outside the tree as this look finds them, noted once what it found is recorded, when
   // it looked at every file (or there is nothing noted yet).
-  let rules = (look == Look::Everywhere || rules_outside_changed(ws) || !rules_seen(ws).exists()).then(|| rules_outside(ws));
+  let unnoted = std::fs::read_to_string(rules_seen(ws)).is_ok_and(|seen| seen.trim().is_empty());
+  let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
   let (found, looked) = status(ws, look)?;
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
@@ -4710,6 +4722,7 @@ pub fn init(root: &Path) -> Result<Workspace> {
     seq: 0,
   };
   ws.save()?;
+  rules_unnoted(&ws);
   Ok(ws)
 }
 

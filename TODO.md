@@ -157,8 +157,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   the target in one twin (3 times in a random campaign, 0 in 300 isolated tries). A push after
   an unheard push answered "0 commits taken" with exit 0 once.
 - [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
-- [ ] A change to `.nv/exclude` made before a workspace's first snapshot by this version is not
-  seen by `--recorded` until something walks: nothing was noted to compare it with.
 
 ## Speed (oxc, 4-core Linux VM; see "Tuning on Linux" in the README)
 

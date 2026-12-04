@@ -3193,6 +3193,24 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   with all of them there, each read and compared, takes 111 to 116 ms
   (five runs); one of the directory with 28 of its files there, 11 to
   13 ms (three).
+- **Rules of what is left out that nothing was noted of are a reason to
+  look once.** The rules that are not files of the tree (`.nv/exclude`,
+  Git's `info/exclude`) are noted when a snapshot is taken, and a
+  trusting look (`--recorded`) that finds them changed looks at
+  everything. In a workspace with no such note (one made before they
+  were noted) nothing said they had changed, and the first trusting
+  snapshot noted them as it found them: a file a rule had kept out, and
+  that no rule keeps out any more, was not seen until something walked.
+  No note is now a reason to look at everything, once. A workspace says
+  when it is made that no snapshot was taken in it yet, so in one made
+  by this version the first trusting look is at what was reported, as
+  before: nothing was kept out there that a report was spent on.
+  A trusting snapshot of one reported file among 19,600 (4-core Linux
+  VM, tmpfs, process start included, medians of 101 against the binary
+  before, in turn, three rounds): 2.68, 2.85 and 3.29 ms before, 2.49,
+  2.60 and 3.07 after; the first one after a checkout 3.26 ms before and
+  2.82 after (once each). With the note taken away, the one that looks
+  at everything took 69.4 ms, and the next 3.2.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;

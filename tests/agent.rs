@@ -1776,6 +1776,38 @@ fn what_an_eleventh_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "$NV since . base | grep log; true"), "A x.log");
 }
 
+/// The rules of what is left out that are not files of the tree are noted when every file was
+/// looked at, and a trusting look that finds them changed looks at everything. Where nothing was
+/// noted (a workspace made before they were, or one whose note is gone), nothing said they had
+/// changed, and the trusting look noted them as it found them: a file a rule had kept out, and
+/// that no rule keeps out any more, was not seen until something walked. Nothing noted is a
+/// reason to look at everything, once. A workspace says when it is made that no snapshot was
+/// taken in it yet, and its first trusting look is at what was reported, as before.
+#[test]
+fn rules_outside_the_tree_that_nothing_was_noted_of_are_a_reason_to_look_once() {
+  let dir = workspace("rules-unnoted");
+  ok(&dir, "echo '*.tmp' > .nv/exclude && mkdir deep && echo t > deep/x.tmp && $NV snapshot . >/dev/null && test -s .nv/exclude.seen");
+  // As a workspace nothing was noted in: the rule goes, and with it what said there had been one.
+  ok(&dir, "rm .nv/exclude .nv/exclude.seen && echo a2 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV since . base --recorded"), "M a.txt\nA deep/x.tmp");
+  // Once: they are noted now, and a write nobody reported is nobody's to find.
+  ok(&dir, "echo u > deep/unreported && echo a3 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV since . base --recorded"), "M a.txt\nA deep/x.tmp");
+  // In a workspace just made nothing was kept out yet: its first trusting look is at what was
+  // reported, whether a checkout made it or `git init` (which made this one).
+  ok(
+    &dir,
+    "$NV checkout .nv/store $($NV git rev-parse HEAD) ../agent-rules-unnoted-co >/dev/null && cd ../agent-rules-unnoted-co && echo u > d/unreported && echo a2 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null",
+  );
+  assert_eq!(ok(&dir, "cd ../agent-rules-unnoted-co && $NV since . base --recorded"), "M a.txt");
+  // And a rule made there before its first snapshot, and taken away again, is a change from none.
+  ok(
+    &dir,
+    "rm -rf ../agent-rules-unnoted-co && $NV checkout .nv/store $($NV git rev-parse HEAD) ../agent-rules-unnoted-co >/dev/null && cd ../agent-rules-unnoted-co && echo '*.tmp' > .nv/exclude && echo t > d/y.tmp && echo a2 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null && rm .nv/exclude && echo a3 > a.txt && $NV record . a.txt && $NV snapshot . --recorded >/dev/null",
+  );
+  assert_eq!(ok(&dir, "cd ../agent-rules-unnoted-co && $NV since . base --recorded"), "M a.txt\nA d/y.tmp");
+}
+
 /// A writer that never commits: each state its conditions pass on is committed by nv, under a
 /// provisional message, and the commits are made again, fewer and better said, before a push.
 #[test]
