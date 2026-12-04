@@ -2793,7 +2793,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 78):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2828,6 +2828,49 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
   that finds nothing says so of the index as the commit would have had
   it; `ls-tree <rev> .` at the top lists the top; a commit that changed
   nothing, shown with `--pretty=format:`, ends without a newline.
+- **A file the index has and the directory does not** (case 76): `mv` of
+  it, or of a directory with one in it, is refused as Git refuses it
+  ("bad source"), where nv renamed the directory and took the entry along
+  to a name with no file; `rm` of one, and `rm --cached` of one whose
+  staged content is in neither the file nor the last commit, go ahead as
+  Git's do, since no file is there to lose anything from. One difference
+  is kept on purpose: `switch` to a branch that has a file where an
+  ignored, untracked one stands is refused, where Git writes over the
+  ignored file without a word. nv writes over nothing it does not track.
+- **A rename is written as Git writes it** (case 77). What the two paths
+  share is said once around what differs, and the shared start and end
+  may meet in one slash, so that a directory taken out is `d1/{s => }/b`
+  (`d1/{s/b => b}` before); a name Git quotes is written whole, each side
+  quoted for itself, in `--stat` and in the summary of a commit; a change
+  of mode is said before the similarity; a binary file whose bytes are as
+  they were (its mode changed, or it moved) is `Bin` with no byte counts;
+  and the list after a `reset` has its paths as they are, unquoted, as
+  Git's has.
+- **Which files are one file that moved is decided as Git decides it**
+  (case 78; it changes `status`, `diff`, `show` and the summary of a
+  commit). nv scored every removed file against every added one and took
+  the best pairs first. Git goes in three steps, and nv now takes the
+  same: the same bytes first, by the same name where there is a choice (a
+  link and a file with nothing in it move this way, and were never paired
+  before); then two files of one name, where one file on each side bears
+  it and three quarters of the one is in the other; then the most alike,
+  of the four removed files most like each added one, and no more than a
+  million pairs. The score is Git's to the number: a span of a file is
+  known by Git's hash of it, so that two spans Git takes for one are one
+  here. A random tester with Git beside it (`tools/rename-tester.sh`; 2
+  to 21 files moved, edited, copied and removed at random; `status`,
+  `diff --cached --name-status`, `--stat` and `show` compared) found no
+  difference in 700 runs, where the
+  binary from before differed in 12 of the first 60 and in 31 of 61 with
+  families of similar files. Scoring is also what took the time: a span
+  was kept as its bytes, and cut again for every pair. On a 4-core Linux
+  VM, tmpfs, 400 files of 200 lines moved to another directory with 40
+  lines of each changed (160,000 pairs; medians of 7, two rounds),
+  `nv git status` took 10.1 and 9.9 s before and 356 and 353 ms after,
+  `diff --cached --stat` 10.0 and 9.9 s before and 362 and 365 ms after;
+  Git 2.43 takes 345 and 344 ms for the one, 373 and 373 for the other.
+- `add` of a file in a directory the rules leave out names the directory
+  in its refusal, as Git does (the file before).
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The

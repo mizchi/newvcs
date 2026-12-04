@@ -90,24 +90,10 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Differs from Git (`nv git`, no Git beside it)
 
-- [ ] Rename pairing: Git pairs files with the same base name first, nv in order; and one pair
-  Git scores below 50% nv takes as `R052`. Changes `status`, `diff`, `show`, `--name-only`.
-- [ ] A rename that also changes mode: Git prints `old mode`/`new mode` before `similarity
-  index`, nv after `rename to`.
-- [ ] `--stat`: `d1/{s => }/b` where nv writes `d1/{s/b => b}`; a quoted name is not
-  abbreviated by Git; a binary file whose mode alone changed is `Bin` without byte counts.
-- [ ] Quoting the other way round: the commit summary's `rename f => été` (Git quotes), and
-  "Unstaged changes after reset:" (Git does not).
-- [ ] `mv` goes ahead where Git refuses: a directory holding an `AD` entry ("bad source").
-- [ ] Refused where Git goes ahead (safe, but scripts break, and the README does not say): `rm`
-  of an `AD` file, `rm --cached` of an `MD` file, `switch` over a tracked file deleted on disk or
-  over an ignored untracked file. (`reset --hard` over an untracked file the commit has is
-  refused on purpose: nv writes over nothing it does not track.)
 - [ ] stderr wording: `bad revision` against "ambiguous argument", the "Use '--'" lines, `rm`'s
   and `mv`'s particular refusals, `show A:path` "exists on disk, but not in", and the refusal of
   an outside path, which names no command.
-- [ ] `add` of a path in an ignored directory names the file where Git names the directory, and
-  prints a newer Git's hint; `checkout <dir>` whose files are all staged removals exits 0.
+- [ ] `add` of an ignored path prints a newer Git's hint (one line, where Git 2.43 prints two).
 
 ### Slower than Git
 

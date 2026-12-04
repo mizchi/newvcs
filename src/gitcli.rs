@@ -2097,8 +2097,23 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .zip(&given)
     .filter(|(path, _)| !path.is_empty() && !known.iter().any(|k| under(std::slice::from_ref(path), k)))
     .filter(|(path, _)| crate::ignore::is_ignored(&repo.ws.root, path))
-    .map(|(_, arg)| *arg)
-    .collect();
+    .map(|(path, arg)| {
+      // Git names the directory the rules leave out, not the file in it that was asked for.
+      let slashes: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
+      let below =
+        slashes.iter().position(|&at| crate::ignore::is_ignored(&repo.ws.root, &path[..at])).map_or(0, |first| slashes.len() - first);
+      let mut said = arg.trim_end_matches('/');
+      for _ in 0..below {
+        said = said.rfind('/').map_or(said, |at| said[..at].trim_end_matches('/'));
+      }
+      said
+    })
+    .fold(Vec::new(), |mut said, one| {
+      if !said.contains(&one) {
+        said.push(one);
+      }
+      said
+    });
   stage(&mut repo, &states, &|path, state| {
     under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
   })?;
@@ -2171,11 +2186,15 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
   doomed.retain(|path| once.insert(path.clone()));
   // With `--cached` the file stays where it is, and only the index forgets it.
   let cached = has(args, "--cached");
+  // A file that is gone has nothing in it to lose: Git asks about none of these, and neither
+  // about a name where a directory now stands.
+  let gone =
+    |path: &Vec<u8>| !std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir());
   if cached && !has(args, "-f") && !has(args, "--force") {
     // What is staged is lost only where it is in neither the file nor the last commit.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| states.get(*p).is_some_and(|s| !s.unmerged && s.staged().is_some() && s.unstaged().is_some()))
+      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && s.staged().is_some() && s.unstaged().is_some()))
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {
@@ -2192,7 +2211,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     // Git will not throw away what is in neither the last commit nor, for the file's edits, the index.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
+      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {
@@ -2304,6 +2323,13 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     if to == from {
       return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
     }
+  }
+  // A file the index has and the directory does not is no source, alone or among the files of a
+  // directory: Git moves nothing then, where a rename of the directory would have taken the
+  // entry along to a name with no file.
+  if let Some((path, _)) = moving.iter().find(|(path, _)| !here(path).is_some_and(|m| !m.is_dir())) {
+    let dest = [to.as_slice(), &path[from.len()..]].concat();
+    return fatal(128, format!("fatal: bad source, source={}, destination={}", shown(path), shown(&dest)));
   }
   // Where the file system takes names differing in case for one, a name moved to another case
   // of itself is not in its own way, as Git (`core.ignorecase`) compares the two.
@@ -2585,7 +2611,8 @@ fn report_unstaged(repo: &Repo) -> Res<()> {
   if !left.is_empty() {
     println!("Unstaged changes after reset:");
     for (path, what) in left {
-      out(&[format!("{what}\t").as_bytes(), &quoted(&path, false), b"\n"].concat());
+      // The one list of paths Git writes as they are, unquoted.
+      out(&[format!("{what}\t").as_bytes(), &path, b"\n"].concat());
     }
   }
   Ok(())
@@ -2932,19 +2959,21 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
       lines.push(Line { path: path.clone(), from: None, staged, unstaged });
     }
   }
-  let gone: Vec<(Vec<u8>, Id)> =
-    states.iter().filter(|(_, s)| s.staged() == Some('D')).filter_map(|(p, s)| Some((p.clone(), s.head?.id))).collect();
-  let came: Vec<(Vec<u8>, Id)> =
-    states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?.id))).collect();
+  let gone: Vec<(Vec<u8>, Entry)> =
+    states.iter().filter(|(_, s)| s.staged() == Some('D')).filter_map(|(p, s)| Some((p.clone(), s.head?))).collect();
+  let came: Vec<(Vec<u8>, Entry)> =
+    states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?))).collect();
   let (mut before, mut after) = (Vec::new(), Vec::new());
-  for (_, id) in &gone {
-    before.push(repo.blob(id)?);
+  for (_, entry) in &gone {
+    before.push(repo.blob(&entry.id)?);
   }
-  for (_, id) in &came {
-    after.push(repo.blob(id)?);
+  for (_, entry) in &came {
+    after.push(repo.blob(&entry.id)?);
   }
-  let pairs =
-    rename_pairs(&before.iter().map(|b| b.as_slice()).collect::<Vec<_>>(), &after.iter().map(|b| b.as_slice()).collect::<Vec<_>>());
+  fn moved<'a>(sides: &'a [(Vec<u8>, Entry)], bytes: &'a [std::sync::Arc<Vec<u8>>]) -> Vec<Moved<'a>> {
+    sides.iter().zip(bytes).map(|((path, entry), bytes)| Moved { path, mode: entry.mode, content: &entry.id, bytes }).collect()
+  }
+  let pairs = rename_pairs(&moved(&gone, &before), &moved(&came, &after));
   for (i, j, _) in pairs {
     let (from, to) = (&gone[i].0, &came[j].0);
     lines.retain(|l| l.path != *from);
@@ -3381,23 +3410,142 @@ impl FileChange {
   }
 }
 
-/// Which removed things and added things are one thing that moved: the
-/// pairs Git would make, best match first, each side used once.
-fn rename_pairs(removed: &[&[u8]], added: &[&[u8]]) -> Vec<(usize, usize, u32)> {
-  let mut scored: Vec<(u32, usize, usize)> = Vec::new();
-  for (i, from) in removed.iter().enumerate() {
-    for (j, to) in added.iter().enumerate() {
-      let score = textdiff::similarity(from, to);
-      if score >= textdiff::RENAME {
-        scored.push((score, i, j));
+/// A file that is gone, or one that came: one side of what may be a file that moved.
+struct Moved<'a> {
+  path: &'a [u8],
+  mode: u32,
+  /// What names its content: the same for two files of the same bytes.
+  content: &'a [u8],
+  bytes: &'a [u8],
+}
+
+/// Which removed things and added things are one thing that moved: the pairs Git makes
+/// (`diffcore-rename`), each side used once, as `(removed, added, score)`. In Git's order:
+///
+/// 1. The same bytes. For each added file in the order of paths, the first removed one of its
+///    content, one of its name before any other. A link or a submodule moves this way alone,
+///    and only as what it is.
+/// 2. The same name, where one removed file and one added file bear it and three quarters of
+///    the one is in the other (half way between a rename and the same).
+/// 3. The most alike: for each added file the four removed ones most like it are kept, and
+///    the pairs are made from the most alike down, the same name first among equals. An
+///    added file whose four are all taken goes without, as in Git.
+///
+/// More than a million pairs to score are not scored, as with Git's `diff.renameLimit` of 1,000.
+fn rename_pairs(removed: &[Moved], added: &[Moved]) -> Vec<(usize, usize, u32)> {
+  const KEPT: usize = 4;
+  const LIMIT: usize = 1000 * 1000;
+  let regular = |mode: u32| mode & 0o170000 == 0o100000;
+  let base = |path: &[u8]| path.rsplit(|&b| b == b'/').next().unwrap_or(path).to_vec();
+  let by_path = |all: &[Moved]| {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|&i| all[i].path);
+    order
+  };
+  let (sources, dests) = (by_path(removed), by_path(added));
+  let (mut used, mut done, mut pairs) = (vec![false; removed.len()], vec![false; added.len()], Vec::new());
+
+  let mut of_content: std::collections::HashMap<&[u8], Vec<usize>> = std::collections::HashMap::new();
+  for &i in &sources {
+    of_content.entry(removed[i].content).or_default().push(i);
+  }
+  for &j in &dests {
+    let (mut best, mut looked) = (None, 0);
+    for &i in of_content.get(added[j].content).map_or(&[][..], |same| same) {
+      if used[i] || ((!regular(removed[i].mode) || !regular(added[j].mode)) && removed[i].mode != added[j].mode) {
+        continue;
+      }
+      if base(removed[i].path) == base(added[j].path) {
+        best = Some(i);
+        break;
+      }
+      best = best.or(Some(i));
+      // Among very many of the same bytes Git stops looking.
+      looked += 1;
+      if looked == 100 {
+        break;
       }
     }
+    if let Some(i) = best {
+      (used[i], done[j]) = (true, true);
+      pairs.push((i, j, textdiff::SAME));
+    }
   }
-  scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-  let (mut used_from, mut used_to, mut pairs) = (vec![false; removed.len()], vec![false; added.len()], Vec::new());
-  for (score, i, j) in scored {
-    if !used_from[i] && !used_to[j] {
-      (used_from[i], used_to[j]) = (true, true);
+
+  // A file is cut into spans once, when it is first compared.
+  type Spans = Vec<Option<Vec<(u32, u32)>>>;
+  let (mut gone, mut came): (Spans, Spans) = (vec![None; removed.len()], vec![None; added.len()]);
+  let mut alike = |i: usize, j: usize, least: u32| -> u32 {
+    let (from, to) = (&removed[i], &added[j]);
+    if !regular(from.mode) || !regular(to.mode) || !textdiff::sizes_allow(from.bytes.len(), to.bytes.len(), least) {
+      return 0;
+    }
+    let before = gone[i].get_or_insert_with(|| textdiff::spans(from.bytes));
+    let after = came[j].get_or_insert_with(|| textdiff::spans(to.bytes));
+    textdiff::score(before, after, from.bytes.len(), to.bytes.len())
+  };
+
+  // A name is gone by only where one file each side bears it.
+  let named = |all: &[Moved], order: &[usize], taken: &[bool]| {
+    let mut names: std::collections::HashMap<Vec<u8>, Option<usize>> = std::collections::HashMap::new();
+    for &i in order.iter().filter(|&&i| !taken[i]) {
+      names.entry(base(all[i].path)).and_modify(|one| *one = None).or_insert(Some(i));
+    }
+    names
+  };
+  let (source_names, dest_names) = (named(removed, &sources, &used), named(added, &dests, &done));
+  let by_name = textdiff::RENAME + (textdiff::SAME - textdiff::RENAME) / 2;
+  for &i in &sources {
+    let name = base(removed[i].path);
+    let (Some(Some(_)), Some(Some(j))) = (source_names.get(&name), dest_names.get(&name).copied()) else { continue };
+    if used[i] || done[j] {
+      continue;
+    }
+    let score = alike(i, j, by_name);
+    if score >= by_name {
+      (used[i], done[j]) = (true, true);
+      pairs.push((i, j, score));
+    }
+  }
+
+  let left: Vec<usize> = sources.iter().copied().filter(|&i| !used[i]).collect();
+  let open: Vec<usize> = dests.iter().copied().filter(|&j| !done[j]).collect();
+  if left.is_empty() || open.is_empty() || left.len().saturating_mul(open.len()) > LIMIT {
+    return pairs;
+  }
+  // `(score, the same name, removed, added)`, the better the earlier.
+  type Scored = (u32, bool, usize, usize);
+  let better = |a: &Scored, b: &Scored| (a.0, a.1) > (b.0, b.1);
+  let mut table: Vec<Scored> = Vec::new();
+  for &j in &open {
+    let mut kept: Vec<Scored> = Vec::with_capacity(KEPT);
+    for &i in &left {
+      let scored = (alike(i, j, textdiff::RENAME), base(removed[i].path) == base(added[j].path), i, j);
+      if kept.len() < KEPT {
+        kept.push(scored);
+        continue;
+      }
+      // The worst of the four makes way, the first of them where several are as bad.
+      let mut worst = 0;
+      for at in 1..KEPT {
+        if better(&kept[worst], &kept[at]) {
+          worst = at;
+        }
+      }
+      if better(&scored, &kept[worst]) {
+        kept[worst] = scored;
+      }
+    }
+    table.extend(kept);
+  }
+  // Stable, as Git's sort here is: among equals the order of the table stands.
+  table.sort_by_key(|scored| std::cmp::Reverse((scored.0, scored.1)));
+  for (score, _, i, j) in table {
+    if score < textdiff::RENAME {
+      break;
+    }
+    if !used[i] && !done[j] {
+      (used[i], done[j]) = (true, true);
       pairs.push((i, j, score));
     }
   }
@@ -3411,15 +3559,17 @@ fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
 
 /// A file removed and a file added that are mostly the same content are one file that moved.
 fn pair_renames(mut changes: Vec<FileChange>) -> Vec<FileChange> {
-  let regular = |side: &Option<Side>| side.as_ref().filter(|s| s.mode != MODE_LINK && s.mode != MODE_GITLINK).map(|s| s.bytes.clone());
-  let removed: Vec<(usize, std::sync::Arc<Vec<u8>>)> =
-    changes.iter().enumerate().filter(|(_, c)| c.new.is_none()).filter_map(|(i, c)| Some((i, regular(&c.old)?))).collect();
-  let added: Vec<(usize, std::sync::Arc<Vec<u8>>)> =
-    changes.iter().enumerate().filter(|(_, c)| c.old.is_none()).filter_map(|(i, c)| Some((i, regular(&c.new)?))).collect();
-  let pairs = rename_pairs(
-    &removed.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(),
-    &added.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(),
-  );
+  let removed: Vec<(usize, Side)> =
+    changes.iter().enumerate().filter(|(_, c)| c.new.is_none()).filter_map(|(i, c)| Some((i, c.old.clone()?))).collect();
+  let added: Vec<(usize, Side)> =
+    changes.iter().enumerate().filter(|(_, c)| c.old.is_none()).filter_map(|(i, c)| Some((i, c.new.clone()?))).collect();
+  fn moved<'a>(changes: &'a [FileChange], sides: &'a [(usize, Side)]) -> Vec<Moved<'a>> {
+    sides
+      .iter()
+      .map(|(i, side)| Moved { path: &changes[*i].path, mode: side.mode, content: side.oid.as_bytes(), bytes: &side.bytes })
+      .collect()
+  }
+  let pairs = rename_pairs(&moved(&changes, &removed), &moved(&changes, &added));
   let mut gone = Vec::new();
   for (i, j, score) in pairs {
     let (from, to) = (removed[i].0, added[j].0);
@@ -3520,6 +3670,11 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
     let none = "0000000";
     match (&change.old, &change.new) {
       (Some(old), Some(new)) => {
+        // A change of mode is said first, a rename after it.
+        if old.mode != new.mode {
+          say(&mut text, format!("old mode {:06o}", old.mode).as_bytes());
+          say(&mut text, format!("new mode {:06o}", new.mode).as_bytes());
+        }
         if let Some(from) = &change.from {
           say(&mut text, format!("similarity index {}%", change.score * 100 / textdiff::SAME).as_bytes());
           say(&mut text, &[b"rename from ".as_slice(), &quoted(from, false)].concat());
@@ -3529,8 +3684,6 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
           continue;
         }
         if old.mode != new.mode {
-          say(&mut text, format!("old mode {:06o}", old.mode).as_bytes());
-          say(&mut text, format!("new mode {:06o}", new.mode).as_bytes());
           if old.oid == new.oid {
             continue;
           }
@@ -3571,9 +3724,16 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
   text
 }
 
-/// A rename as Git writes it where space matters: what the two paths share, once, around what differs.
+/// A rename as Git writes it where space matters: what the two paths share, once, around what
+/// differs. The shared start ends in a slash and the shared end begins with one, and the two may
+/// share a slash between them, so that a directory taken out or put in leaves one side of the
+/// braces empty (`d1/{s => }/b`). A name Git quotes is written whole, each side quoted for itself.
 fn rename_name(from: &[u8], to: &[u8]) -> String {
-  // The shared start up to a slash, and the shared end from a slash.
+  let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+  let (quoted_from, quoted_to) = (quoted(from, false), quoted(to, false));
+  if quoted_from != from || quoted_to != to {
+    return format!("{} => {}", text(&quoted_from), text(&quoted_to));
+  }
   let mut prefix = 0;
   for (i, (a, b)) in from.iter().zip(to).enumerate() {
     if a != b {
@@ -3583,17 +3743,18 @@ fn rename_name(from: &[u8], to: &[u8]) -> String {
       prefix = i + 1;
     }
   }
+  // The end may begin with the slash the start ends with, and no further back.
+  let least = prefix.saturating_sub(1);
   let mut suffix = 0;
   for (i, (a, b)) in from.iter().rev().zip(to.iter().rev()).enumerate() {
-    if a != b || i >= from.len() - prefix || i >= to.len() - prefix {
+    if a != b || i >= from.len() - least || i >= to.len() - least {
       break;
     }
     if *a == b'/' {
       suffix = i + 1;
     }
   }
-  let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-  let (a, b) = (&from[prefix..from.len() - suffix], &to[prefix..to.len() - suffix]);
+  let (a, b) = (&from[prefix..(from.len() - suffix).max(prefix)], &to[prefix..(to.len() - suffix).max(prefix)]);
   if prefix + suffix == 0 {
     format!("{} => {}", text(a), text(b))
   } else {
@@ -3717,7 +3878,12 @@ fn diffstat(changes: &[FileChange]) -> String {
       None => {
         let change = &changes[index];
         let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
-        text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
+        // Bytes that are as they were (a mode changed, a file moved) are not counted.
+        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid) {
+          text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin"));
+        } else {
+          text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
+        }
       }
     }
   }
