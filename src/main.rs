@@ -1603,6 +1603,12 @@ fn main() -> ExitCode {
   // SAFETY: called once, before any thread or output exists.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
   let args: Vec<String> = std::env::args().skip(1).collect();
+  // A limit that is not a number is not taken as the default: said, and nothing done.
+  if let Some(why) = newvcs::limits::given_wrongly() {
+    let as_git = args.first().is_some_and(|a| a == "git");
+    eprintln!("{}{why}", if as_git { "fatal: " } else { "nv: " });
+    return ExitCode::from(if as_git { 128 } else { 2 });
+  }
   // Every command has a limit to how long it runs. A watcher is no command but a process that
   // stays; the step that makes a commit beside Git has its own limit, on Git.
   let stays = args.first().is_some_and(|a| a == "watch") && args.len() == 2;

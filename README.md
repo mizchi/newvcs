@@ -2793,6 +2793,31 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 72):
+
+- **A branch deleted and made again follows nothing.** nv kept what a
+  branch followed under its name, so `branch -D main; switch -c main`
+  made a branch that pushed to origin's `main`, where Git's new branch
+  has no upstream and its push is refused.
+- **A pull that clashes names the fetched commit by its id** in the
+  markers it leaves, as Git's does (`>>>>>>> origin/main` before).
+- **Line endings asked for by way of a macro are given.** `[attr]win
+  text eol=crlf` and `*.bat win` stored and wrote such a file as it was,
+  where Git stores LF and writes CRLF: macros were read for `merge`
+  alone. The rules of line endings are now filled as Git fills
+  attributes: each once, by the line of highest priority that names it,
+  a macro saying what it stands for in its turn. With that, a macro
+  taken off by a nearer line (`keep.bat -win`) says nothing, and a value
+  that means nothing (`eol=bogus`) is still the last word on `eol`,
+  where nv went on to the line below. `text=input` is read. Measured
+  with the binary from before on a 4-core Linux VM, tmpfs, 20,000 files
+  under `* text=auto` with a rules file in each of 200 directories
+  (medians, two rounds): writing all 20,000 back 495 and 499 ms before,
+  521 and 496 after; a snapshot of 1,000 changed files 41.8 and 43.4
+  against 40.7 and 44.6; `snapshot --recorded` of one file 1.52 and 1.56
+  against 1.50 and 1.56.
+- A limit that is not a number is refused (see "How long nv waits").
+
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 
 - **A ref whose whole history is on the server answers for what was
@@ -3012,6 +3037,11 @@ was meant, as one killed at any moment does.
 | A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
+
+A limit is a whole number. A variable set to anything else (`NV_TIMEOUT=5m`)
+was taken as not given, and the default stood where another limit was
+meant; the command now names the variable and does nothing (exit 2, or
+128 as `nv git`). Empty is not given.
 
 A watcher (`nv watch <dir>`) is no command but a process that stays, and
 has no limit. A hook's write is noted before the hook waits for the

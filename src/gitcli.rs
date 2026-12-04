@@ -297,6 +297,16 @@ impl Repo {
     Ok(())
   }
 
+  /// The branch follows nothing any more: it is being deleted.
+  fn unfollow(&self, branch: &str) -> Res<()> {
+    if self.follows(branch) {
+      let text = std::fs::read_to_string(self.meta("git-upstream")).unwrap_or_default();
+      let kept: String = text.lines().filter(|line| *line != branch).map(|line| format!("{line}\n")).collect();
+      crate::write_whole(&self.meta("git-upstream"), kept)?;
+    }
+    Ok(())
+  }
+
   /// `set_follows`, as a note of Git's state for a move to write.
   fn follows_noted(&self, branch: &str) -> Option<(String, Option<Vec<u8>>)> {
     if self.follows(branch) {
@@ -1820,7 +1830,9 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let from = origin.trim();
   let from = from.strip_suffix(".git").unwrap_or(from);
   let message = format!("Merge branch '{branch}' of {from}{into}");
-  let target = format!("origin/{branch}");
+  // The commit that was fetched is merged by its id, as Git's pull hands it to its merge: the
+  // id is what the markers of a file with both versions name.
+  let target = repo.git_oid(&theirs)?;
   let mut forwarded: Vec<&str> = args.iter().copied().filter(|a| *a == "-q" || *a == "--quiet" || *a == "--ff-only").collect();
   forwarded.extend(["-m", &message, &target]);
   merge(repo, &forwarded)
@@ -4329,6 +4341,9 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
+      // What it followed goes with it, and first: a branch made again under the name is a new
+      // one and follows nothing (thirteenth round: it pushed to origin's, as the old one had).
+      repo.unfollow(name)?;
       repo.store.delete_ref(&format!("heads/{name}"));
       println!("Deleted branch {name} (was {}).", &repo.git_oid(&tip)?[..abbrev()]);
     }

@@ -69,3 +69,5 @@
 67-said-from-where-it-is-run.sh
 68-rules-files-that-are-links.sh
 69-names-no-tree-may-have.sh
+70-a-branch-made-again.sh
+71-a-pull-that-clashes.sh

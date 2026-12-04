@@ -17,6 +17,27 @@ fn seconds(name: &str, default: u64) -> Option<Duration> {
   (value > 0).then(|| Duration::from_secs(value))
 }
 
+/// The limits the environment gives that are not limits: a variable set to something that is not
+/// a whole number (`NV_TIMEOUT=5m`). Taken as not given, a limit somebody set would silently be
+/// the default; the command says which, and does nothing. Empty is not given.
+pub fn given_wrongly() -> Option<String> {
+  let names = ["NV_TIMEOUT", "NV_LOCK_TIMEOUT", "NV_HTTP_TIMEOUT", "NV_GIT_TIMEOUT", "NV_MERGE_DRIVER_TIMEOUT", "NV_ANSWER_MB"];
+  let wrong: Vec<String> = names
+    .iter()
+    .filter_map(|name| {
+      let value = std::env::var_os(name)?;
+      let text = value.to_string_lossy();
+      (!text.trim().is_empty() && text.trim().parse::<u64>().is_err()).then(|| format!("{name}={text}"))
+    })
+    .collect();
+  (!wrong.is_empty()).then(|| {
+    format!(
+      "{} is not a limit: a whole number is (of seconds, or of megabytes for NV_ANSWER_MB; 0 is no limit), and nothing was done",
+      wrong.join(", ")
+    )
+  })
+}
+
 /// How long a command waits for a lock another nv command holds (`NV_LOCK_TIMEOUT`, 60 s).
 pub fn lock_wait() -> Option<Duration> {
   seconds("NV_LOCK_TIMEOUT", 60)

@@ -507,6 +507,28 @@ fn a_file_under_a_filter_is_not_published_as_it_is_on_disk() {
 }
 
 /// Beside Git the commit is Git's, and so are the filters: nothing of this is refused there.
+/// A limit given as something that is not a number was taken as not given: `NV_TIMEOUT=5m` ran
+/// with the default, half an hour, where five minutes were meant. A command given wrongly does
+/// nothing: it says which variable, and what it holds.
+#[test]
+fn a_limit_that_is_not_a_number_is_refused() {
+  let dir = fresh("limits");
+  ok(&dir, "$NV git init -q -b main . && echo a > a.txt");
+  for name in ["NV_TIMEOUT", "NV_LOCK_TIMEOUT", "NV_HTTP_TIMEOUT", "NV_GIT_TIMEOUT", "NV_MERGE_DRIVER_TIMEOUT", "NV_ANSWER_MB"] {
+    for value in ["5m", "-1", "1.5", "ten"] {
+      let (code, said) = code_of(&dir, &format!("{name}={value} $NV snapshot ."));
+      assert_eq!(code, 2, "{name}={value}: {said}");
+      assert!(said.contains(name) && said.contains(value) && said.contains("number"), "{name}={value}: {said}");
+    }
+  }
+  let (code, said) = code_of(&dir, "NV_TIMEOUT=soon $NV git status --porcelain");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("NV_TIMEOUT"), "{said}");
+  // Nothing was recorded by any of them; a number, nothing, or 0 for no limit, is taken.
+  assert_eq!(ok(&dir, "$NV log . | wc -l").trim(), "0");
+  ok(&dir, "NV_TIMEOUT=0 NV_LOCK_TIMEOUT= NV_HTTP_TIMEOUT=' 30 ' $NV snapshot .");
+}
+
 /// A file whose name no tree may have (one a file system takes for `.git`, a link at
 /// `.gitmodules`) is not recorded: the snapshot refuses and names it, where it used to write a
 /// commit that nothing could read again, and the workspace was stuck from then on even with the

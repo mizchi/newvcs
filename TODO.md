@@ -10,11 +10,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] A failed `merge` (exit 2 both sides) where a file was staged as new and then deleted: Git
   writes it back from the index, nv leaves it deleted.
-- [ ] `pull --no-rebase` conflict markers end `>>>>>>> origin/main` where Git writes the fetched
-  commit's id.
-- [ ] A `pull` refused for a conflict that is not between lines has already fetched (Git fetches
-  too, but the refusal should change nothing).
-- [ ] A branch deleted and made again (`branch -D main; switch -c main`) still follows origin.
 - [ ] Output: `commit` with nothing to commit adds `git pull`'s hint on a diverged branch.
 - [ ] Exit codes where several things are wrong at once: `--diff-filter=Z` with paths and no
   `--`, `pull` printing "Updating" before its error, `merge --ff-only` of a diverged branch over
@@ -29,7 +24,6 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] Where Git defines a driver or an attribute that nv does not read: `include.path` in the
   user's configuration, `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, `~/.config/git/attributes`, and beside
   Git, `.git/info/attributes`.
-- [ ] Macros are read for `merge` only: `text`, `eol` and `binary` by way of a macro are not.
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
@@ -45,7 +39,6 @@ binary; each item gets a failing test or Git case before its fix.
   three pushes at once.
 - [ ] `checkout <b>` where `b` is origin's branch and also a path (Git refuses it as ambiguous);
   a branch made from another of origin's branches (`-b x origin/y`) follows nothing.
-- [ ] `NV_*` limits given a value that is not a number are taken as not given.
 
 ### From the third pass
 
