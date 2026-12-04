@@ -3052,7 +3052,9 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   checkout refuses as a checkout that was stopped, and what it left
   beside the target is removed by the next checkout made there: what a
   checkout puts in such a directory, where the directory says it is one.
-  A directory that only has the name is somebody's, and stays. A checkout
+  A directory that only has the name is somebody's, and stays. (The
+  directory that says it is a checkout that was stopped is finished by
+  the next checkout of that commit: see below.) A checkout
   of 19,600 files of a tree the store has (4-core Linux VM, tmpfs,
   medians of 15 against the binary before, in turn, two rounds): 184.5
   and 180.3 ms before, 175.1 and 186.0 after (measured before the clone
@@ -3153,10 +3155,9 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   way, of 3,000 files), and the next checkout said only that the
   directory was not empty. The directory's `.nv` is made before its
   first file now, with a note of the checkout in it: a file being made
-  is under `.nv/writing` there too, and a directory left half made is
-  refused as that, to be removed and checked out again. It is not
-  finished by the next checkout: nothing says which of its files are
-  whole and the checkout's own. And a checkout of a whole tree, killed
+  is under `.nv/writing` there too, and a directory left half made says
+  what it is (and is finished by the next checkout of that commit: the
+  next item). And a checkout of a whole tree, killed
   while the store's copy of that tree was built, left the half-built
   copy in the store (`trees/<id>.tmp<pid>`) for good, one for every kill
   (30 after 30 kills): the next tree built removes those whose process
@@ -3164,6 +3165,34 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   names with (`.nv-case-probe-<pid>`), left in the new directory by a
   kill, made the next checkout refuse the directory as not empty: it is
   removed, once its process is gone, and the checkout goes on.
+- **A checkout that was stopped is finished by the next checkout of that
+  commit.** A directory a killed checkout left was refused as that by
+  the next one, and had to be removed by hand. The note in it names the
+  commit; a checkout of that commit into it looks at everything that is
+  there before it writes anything, links not followed, and what is there
+  has to be what the commit has there: the same bytes (as the line
+  endings asked for write them), the same mode, a link to the same
+  place. A file that is not, or one the commit does not have, is named,
+  and nothing is written: nv writes over no file it cannot give back,
+  and the files of a checkout that never became a workspace are recorded
+  nowhere. Otherwise what is missing is written, what is there stays as
+  it is, and the directory is a workspace. A checkout of another commit
+  into it is refused, and says which commit it is of. While a checkout
+  makes a directory it holds it, as a command holds a workspace: a
+  second checkout of it waits, and then finds a workspace and refuses.
+  Made to happen at each place a kill leaves something (`NV_DIE_AT`:
+  the note written, the files written, a whole tree put in place), and
+  in the random kills of the two tests before it: every directory a
+  kill left with something in it is finished and is then the tree.
+  Holding the directory costs a checkout nothing that shows (19,600
+  files of 30 lines in 1,400 directories, 4-core Linux VM, tmpfs,
+  medians of 15 against the binary before, in turn, two rounds): a
+  whole checkout 174.0 and 173.6 ms before, 174.7 and 171.1 after; one
+  directory of 1,400 files 12.0 and 12.2 ms before, 12.1 and 12.4
+  after. Finishing a whole checkout of those files that was stopped
+  with all of them there, each read and compared, takes 111 to 116 ms
+  (five runs); one of the directory with 28 of its files there, 11 to
+  13 ms (three).
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
@@ -3690,8 +3719,10 @@ none of it and says nothing: part of a listing reads as all of one.
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
   files the store's ready copies take 517 MB where `.git` is 16 MB.
-- A checkout killed half-way leaves a directory that is not a workspace,
-  to be removed by hand.
+- A checkout killed half-way leaves a directory that is not a workspace.
+  The next checkout of the same commit into it finishes it; one of
+  another commit, or one that finds a file there that is not the
+  commit's, refuses and says which.
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.

@@ -382,15 +382,15 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &dir,
     &format!(
       r##"
+      {nv} checkout store HEAD fresh sub >/dev/null
       half=0; stray=0; said=0
       i=0; while [ $i -lt 40 ]; do i=$((i+1)); rm -rf out
         {nv} checkout store HEAD out sub >/dev/null 2>&1 & pid=$!
         perl -e 'select(undef,undef,undef,0.002+rand(0.04))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
         if [ -d out ] && [ ! -e out/.nv/workspace ] && [ -n "$(ls -A out)" ]; then
           half=$((half+1))
-          # Refused as what it is; or, with nothing there but the file the file system was
-          # asked about names with, gone on with.
-          if {nv} checkout store HEAD out sub > ../said 2>&1 || grep -q 'stopped before it was done' ../said; then said=$((said+1)); fi
+          # Finished by the next checkout of it, and then what a checkout of it is.
+          if {nv} checkout store HEAD out sub > ../said 2>&1 && diff -r --no-dereference -x .nv out fresh >/dev/null; then said=$((said+1)); fi
           [ -z "$(find out -name '.nv-*' -not -path 'out/.nv/*')" ] || stray=$((stray+1))
         fi
       done; echo "$half $stray $said"
@@ -401,7 +401,7 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
   let (half, stray, said) = (counts[0], counts[1], counts[2]);
   assert!(half > 0, "no checkout of 40 was killed on the way: {counted}");
   assert_eq!((stray, said), (0, half), "of {half} killed on the way: {counted}");
-  // Removed, as the refusal says, the directory is checked out whole.
+  // Removed, the directory is checked out whole.
   sh(
     &dir,
     &format!(
@@ -479,8 +479,7 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         if [ -d whole ] && [ -n "$(ls -A whole)" ] && [ ! -e whole/.nv/workspace ]; then
           stopped=$((stopped+1))
           [ -e whole/.nv/checking-out ] || bare=$((bare+1))
-          {nv} checkout store HEAD whole > ../said 2>&1 || true
-          if grep -q 'stopped before it was done' ../said; then said=$((said+1)); fi
+          if {nv} checkout store HEAD whole > ../said 2>&1 && diff -r --no-dereference -x .nv whole ready >/dev/null; then said=$((said+1)); fi
         fi
       done
       # What a kill left beside the directory is removed by the next checkout made there.
@@ -491,10 +490,14 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
   );
   let counts: Vec<usize> = counted.split_whitespace().map(|n| n.parse().unwrap()).collect();
   assert_eq!((counts[0], counts[3], counts[4]), (0, 0, 3001), "bare, stopped, said, left beside, files: {counted}");
-  assert_eq!(counts[1], counts[2], "each directory a kill left with files in it is refused as what it is: {counted}");
+  assert_eq!(
+    counts[1], counts[2],
+    "each directory a kill left with files in it is finished by the next checkout, and is the tree: {counted}"
+  );
   // Each of the two, as a kill leaves it: the clone under its own name, of a process gone, is
   // removed by the next checkout of that directory; the directory put in place and not finished
-  // is refused as that.
+  // is refused where it does not say of which commit it is (and finished where it does: the
+  // test after this one).
   sh(
     &dir,
     &format!(
@@ -521,6 +524,180 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &format!("mkdir -p placed/.nv placed/sub && echo 0 > placed/.nv/checking-out && {nv} checkout store HEAD placed 2>&1 || true"),
   );
   assert!(said.contains("stopped before it was done"), "{said}");
+}
+
+/// A checkout that was stopped left a directory that said what it was, and that had to be removed
+/// by hand: the next checkout refused it and finished nothing. The next checkout of the commit
+/// the directory says it is of finishes it: what is there has to be what the commit has there,
+/// which is found out before anything is written, and what is missing is written.
+#[test]
+fn a_checkout_that_was_stopped_is_finished_by_the_next_of_that_commit() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("finished-checkout");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir repo && cd repo && git init -q -b main .
+      i=0; while [ $i -lt 400 ]; do mkdir -p sub/d$((i%8)); echo "file $i" > sub/d$((i%8))/f$i; i=$((i+1)); done
+      echo top > top
+      printf '#!/bin/sh\n' > sub/d0/run && chmod +x sub/d0/run && ln -s f0 sub/d0/link
+      echo '*.crlf text eol=crlf' > sub/.gitattributes && printf 'one\ntwo\n' > sub/d0/t.crlf
+      git add -A 2>/dev/null && git commit -q -m seed && echo more > sub/more && git add -A 2>/dev/null && git commit -q -m more
+      cd .. && {nv} import repo store >/dev/null
+      {nv} checkout store HEAD ref sub >/dev/null && {nv} checkout store HEAD ref-whole >/dev/null
+      test "$(od -An -c ref/sub/d0/t.crlf | tr -d ' \n')" = 'one\r\ntwo\r\n'
+      "##
+    ),
+  );
+  // A directory as a kill leaves it, made to order: the note, and of the files what `$1` names.
+  let stopped = |name: &str, with: &str| {
+    sh(
+      &dir,
+      &format!(
+        r##"
+        if NV_DIE_AT=checkout-noted {nv} checkout store HEAD {name} sub >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+        test -f {name}/.nv/checking-out && test ! -e {name}/.nv/workspace
+        mkdir -p {name}/sub && for d in {with}; do cp -a ref/sub/$d {name}/sub/; done
+        "##
+      ),
+    )
+  };
+  // As the commit has it, and a workspace with nothing changed in it.
+  let whole = |name: &str| {
+    sh(
+      &dir,
+      &format!(
+        r##"
+        diff -r --no-dereference -x .nv ref {name} && test -e {name}/.nv/workspace && test ! -e {name}/.nv/checking-out
+        test -x {name}/sub/d0/run && test "$(readlink {name}/sub/d0/link)" = f0
+        test -z "$({nv} status {name} 2>/dev/null)"
+        "##
+      ),
+    )
+  };
+  // With nothing but the note; and with some of the files, which are left as they are.
+  stopped("bare", "");
+  sh(&dir, &format!("{nv} checkout store HEAD bare sub"));
+  whole("bare");
+  stopped("some", "d0 d1 d2 .gitattributes");
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      before=$(ls -i some/sub/d0/f0 some/sub/d0/t.crlf some/sub/d2/f2 | awk '{{print $1}}' | tr '\n' ' ')
+      {nv} checkout store HEAD some sub
+      test "$before" = "$(ls -i some/sub/d0/f0 some/sub/d0/t.crlf some/sub/d2/f2 | awk '{{print $1}}' | tr '\n' ' ')"
+      "##
+    ),
+  );
+  assert!(said.contains("finished") && said.contains("154 of them were there"), "{said}");
+  whole("some");
+  // A file that is not what the commit has there, one the commit does not have, one that lost
+  // its mode, a link where a file is: each is named, and nothing is written, the note included.
+  for (name, spoil, named) in [
+    ("edited", "echo mine >> edited/sub/d1/f1", "sub/d1/f1"),
+    ("added", "echo mine > added/sub/d1/mine", "sub/d1/mine"),
+    ("mode", "chmod -x mode/sub/d0/run", "sub/d0/run"),
+    ("linked", "rm linked/sub/d1/f9 && ln -s f1 linked/sub/d1/f9", "sub/d1/f9"),
+    ("outside", "echo mine > outside/mine", "mine"),
+  ] {
+    stopped(name, "d0 d1");
+    let said = sh(
+      &dir,
+      &format!(
+        r##"
+        {spoil}
+        if {nv} checkout store HEAD {name} sub > ../said 2>&1; then echo "went ahead"; fi; cat ../said
+        test ! -e {name}/sub/d2 && test ! -e {name}/sub/more && test -f {name}/.nv/checking-out && test ! -e {name}/.nv/workspace
+        "##
+      ),
+    );
+    assert!(
+      !said.contains("went ahead") && said.contains(&format!("`{named}`")) && said.contains("stopped before it was done"),
+      "{name}: {said}"
+    );
+  }
+  // Put right, it is finished: the file as the commit has it again, or gone and written.
+  sh(&dir, &format!("cp ref/sub/d1/f1 edited/sub/d1/f1 && {nv} checkout store HEAD edited sub >/dev/null"));
+  whole("edited");
+  sh(&dir, &format!("rm added/sub/d1/mine linked/sub/d1/f9 && for d in added linked; do {nv} checkout store HEAD $d sub >/dev/null; done"));
+  whole("added");
+  whole("linked");
+  // A link where a directory of the commit is: nothing is written beyond it.
+  stopped("beyond", "d0");
+  let said = sh(
+    &dir,
+    &format!(
+      "mkdir elsewhere && ln -s ../../elsewhere beyond/sub/d1 && if {nv} checkout store HEAD beyond sub 2>&1; then echo 'went ahead'; fi; test -z \"$(ls -A elsewhere)\""
+    ),
+  );
+  assert!(!said.contains("went ahead") && said.contains("`sub/d1`"), "{said}");
+  // Of another commit, it is not this checkout to finish; and of more of the tree than is asked
+  // for, the rest of it is in the way.
+  stopped("other", "d0");
+  let said = sh(
+    &dir,
+    &format!("if {nv} checkout store $(git -C repo rev-parse HEAD~1) other sub 2>&1; then echo 'went ahead'; fi; test ! -e other/sub/d1"),
+  );
+  assert!(!said.contains("went ahead") && said.contains("of another commit"), "{said}");
+  // Stopped before it had said what it was, or half-way through saying it: nothing is there but
+  // what it made to say it in, and the next checkout makes the workspace. With a file there as
+  // well, half a note says nothing, and nothing is written.
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir -p unsaid/.nv && : > unsaid/.nv/lock && {nv} checkout store HEAD unsaid sub >/dev/null
+      mkdir -p halfsaid/.nv && printf 'abc123' > halfsaid/.nv/checking-out && {nv} checkout store HEAD halfsaid sub >/dev/null
+      mkdir -p halfsaid-with/.nv halfsaid-with/sub && printf 'abc123' > halfsaid-with/.nv/checking-out && echo mine > halfsaid-with/sub/more
+      if {nv} checkout store HEAD halfsaid-with sub 2>&1; then echo "went ahead"; fi; test "$(cat halfsaid-with/sub/more)" = mine
+      "##
+    ),
+  );
+  assert!(!said.contains("went ahead") && said.contains("stopped before it was done"), "{said}");
+  whole("unsaid");
+  whole("halfsaid");
+  // Killed again with its files written and no workspace yet, and finished by the next.
+  stopped("twice", "d0");
+  sh(
+    &dir,
+    &format!(
+      "if NV_DIE_AT=checkout-written {nv} checkout store HEAD twice sub >/dev/null 2>&1; then exit 1; fi; test -e twice/sub/more && test ! -e twice/.nv/workspace && {nv} checkout store HEAD twice sub >/dev/null"
+    ),
+  );
+  whole("twice");
+  // A whole checkout, killed with its files in place and before it was a workspace.
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      if NV_DIE_AT=checkout-placed {nv} checkout store HEAD all >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      test -e all/top && test -f all/.nv/checking-out && test ! -e all/.nv/workspace
+      {nv} checkout store HEAD all
+      diff -r --no-dereference -x .nv ref-whole all && test -e all/.nv/workspace && test ! -e all/.nv/checking-out
+      test -z "$({nv} status all 2>/dev/null)"
+      "##
+    ),
+  );
+  assert!(said.contains("finished"), "{said}");
+  // While one checkout makes a directory, another of it waits, and then finds a workspace: it
+  // does not finish what is not stopped.
+  let said = sh(
+    &dir,
+    &format!(
+      r##"
+      NV_PAUSE_AT=checkout-noted {nv} checkout store HEAD both sub >/dev/null 2>&1 & first=$!
+      n=0; until [ -f both/.nv/checking-out ] || [ $n -ge 200 ]; do n=$((n+1)); perl -e 'select(undef,undef,undef,0.02)'; done
+      if {nv} checkout store HEAD both sub 2>&1; then echo "went ahead"; fi
+      wait $first
+      "##
+    ),
+  );
+  assert!(!said.contains("went ahead") && said.contains("is there already"), "{said}");
+  whole("both");
 }
 
 #[test]

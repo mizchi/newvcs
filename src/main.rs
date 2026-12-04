@@ -478,6 +478,9 @@ fn run(args: &[String]) -> Result<()> {
         done.materialised,
         ms(started)
       );
+      if let Some(there) = done.finished {
+        println!("finished a checkout that was stopped there: {there} of them were there, as the commit has them");
+      }
     }
     "status" => {
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
