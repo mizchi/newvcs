@@ -39,13 +39,15 @@ pub fn marker_size(root: &Path, path: &[u8]) -> usize {
 }
 
 /// The lengths of the markers of one side that the text has: lines that are `fill`, some number
-/// of times, a space and the side's name (and, where not `whole`, anything after).
+/// of times, a space and the side's name (and, where not `whole`, anything after). A line of a
+/// file written with CRLF ends before the CR, as it does in what is stored of it.
 fn markers(bytes: &[u8], fill: u8, name: &[u8], whole: bool) -> Vec<usize> {
   let mut found = Vec::new();
   for line in bytes.split(|&b| b == b'\n') {
     if line.first() != Some(&fill) {
       continue;
     }
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let length = line.iter().take_while(|&&b| b == fill).count();
     let named = line[length..].strip_prefix(b" ").and_then(|rest| rest.strip_prefix(name));
     if named.is_some_and(|after| !whole || after.is_empty()) && !found.contains(&length) {
@@ -68,8 +70,7 @@ pub fn holds_both(root: &Path, path: &[u8], bytes: &[u8]) -> bool {
   if theirs.is_empty() {
     return false;
   }
-  let size = marker_size(root, path);
-  yours.contains(&size) && theirs.contains(&size)
+  lengths(root, path).into_iter().flatten().any(|size| yours.contains(&size) && theirs.contains(&size))
 }
 
 /// Whether a file a sync left to settle still has a line that begins as one of its markers does.
@@ -78,8 +79,20 @@ pub fn holds_a_marker(root: &Path, path: &[u8], bytes: &[u8]) -> bool {
   if yours.is_empty() && theirs.is_empty() {
     return false;
   }
-  let size = marker_size(root, path);
-  yours.contains(&size) || theirs.contains(&size)
+  lengths(root, path).into_iter().flatten().any(|size| yours.contains(&size) || theirs.contains(&size))
+}
+
+/// `holds_a_marker`, of markers of one length: the one a sync noted it wrote them with.
+pub fn holds_a_marker_of(bytes: &[u8], size: usize) -> bool {
+  markers(bytes, b'<', b"yours", false).contains(&size) || markers(bytes, b'>', b"theirs", false).contains(&size)
+}
+
+/// The lengths a path's markers are looked for with: the one the attributes give it now, and,
+/// while it is a file a sync left to settle, the one that sync wrote them with. The attributes
+/// may say another by then (a `.gitattributes` that came with the same sync, or was edited
+/// since), and the file is still the one the sync left.
+fn lengths(root: &Path, path: &[u8]) -> [Option<usize>; 2] {
+  [Some(marker_size(root, path)), crate::workspace::markers_noted(root, path)]
 }
 
 /// What a refusal over `holds_both` adds: how a file that is meant to hold such lines says so.

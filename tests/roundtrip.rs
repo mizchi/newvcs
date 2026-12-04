@@ -326,6 +326,25 @@ fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_s
     let bytes: usize = lines.next_back().unwrap_or_default().trim().parse().unwrap_or(0);
     assert!(bytes > 100_000, "`nv {looking}` said {bytes} bytes: {said}");
   }
+  // However much it is: past 16 MB what was said was written while the workspace was held, as
+  // all had been (a reviewer of the pull request). A change of 20 MB, shown as Git shows it.
+  let said = sh(
+    &dir.join("ws"),
+    &format!(
+      r##"
+      echo small > big.txt && {nv} git add big.txt && {nv} git commit -q -m big
+      yes 'a line of some forty characters, over and over' | head -c 20000000 > big.txt
+      ( {nv} git diff | ( sleep 3; wc -c ) ) > ../counted 2>&1 &
+      perl -e 'select(undef,undef,undef,1.5)'
+      if NV_LOCK_TIMEOUT=1 {nv} record . sub/d1/a-file-with-a-name-of-some-length-1 >/dev/null 2>&1; then echo free; else echo held; fi
+      wait; cat ../counted
+      "##
+    ),
+  );
+  let mut lines = said.lines();
+  assert_eq!(lines.next(), Some("free"), "`nv git diff` of 20 MB held the workspace while nobody read what it said");
+  let bytes: usize = lines.next_back().unwrap_or_default().trim().parse().unwrap_or(0);
+  assert!(bytes > 20_000_000, "`nv git diff` said {bytes} bytes: {said}");
 }
 
 /// A checkout of part of a tree writes its files into the new directory one by one. Killed on
@@ -388,18 +407,39 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
       "mkdir probed && : > probed/.nv-case-probe-999999999 && {nv} checkout store HEAD probed sub >/dev/null && test ! -e probed/.nv-case-probe-999999999 && test -e probed/.nv/workspace"
     ),
   );
+  // Only that file: one by its name that holds something is somebody's, and stays, and the
+  // directory is not empty. And nothing is looked for beyond a link: a checkout through one is
+  // refused before the directory it leads to is listed (a reviewer of the pull request: the
+  // file was removed in both cases, by its name alone).
+  sh(
+    &dir,
+    &format!(
+      "mkdir held && echo mine > held/.nv-case-probe-999999999 && if {nv} checkout store HEAD held sub >/dev/null 2>&1; then exit 1; fi && test \"$(cat held/.nv-case-probe-999999999)\" = mine"
+    ),
+  );
+  sh(
+    &dir,
+    &format!(
+      "mkdir beyond && : > beyond/.nv-case-probe-999999999 && ln -s beyond linked && if {nv} checkout store HEAD linked sub >/dev/null 2>&1; then exit 1; fi && test -e beyond/.nv-case-probe-999999999"
+    ),
+  );
   // A checkout of a whole tree is a clone of the store's copy of it, which is built under a
   // name of the process's own: killed while it is built, the half-built copy stayed in the
   // store for good, one for every kill. The next tree built removes those of processes gone.
+  // (What is left is counted after every kill: counted once at the end, a build that got done
+  // before its kill left nothing to count, on a machine quick enough, a reviewer said.)
   let counted = sh(
     &dir,
     &format!(
       r##"
-      i=0; while [ $i -lt 6 ]; do i=$((i+1)); rm -rf whole
+      i=0; left=0; while [ $i -lt 6 ]; do i=$((i+1)); rm -rf whole
+        # Each from a store with no copy of the tree: one that was built before a kill fell
+        # would be found by every checkout after it, and none of those would build anything.
+        for made in store/trees/*; do case "$made" in *tmp*) ;; *) rm -rf "$made" ;; esac; done
         {nv} checkout store HEAD whole >/dev/null 2>&1 & pid=$!
         perl -e 'select(undef,undef,undef,0.002+rand(0.02))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+        left=$((left + $(ls store/trees 2>/dev/null | grep -c 'tmp' || true)))
       done
-      left=$(ls store/trees 2>/dev/null | grep -c 'tmp' || true)
       rm -rf whole && {nv} checkout store $(git -C repo rev-parse HEAD~1) whole >/dev/null
       echo "$left $(ls store/trees | grep -c 'tmp' || true)"
       "##

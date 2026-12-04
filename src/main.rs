@@ -1407,8 +1407,12 @@ fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
   let Some(paths) = remote::unmergeable(&why).filter(|_| !newvcs::colocated::shared(&ws.root)) else { return Err(why) };
   println!("{paths}");
   let name = ws.remote_ref.as_deref().unwrap_or("<ref>");
+  // Who commits it: the conditions, where the workspace declares some; where it declares none,
+  // `nv checkpoint` has nothing to run and says so, and the writer commits.
+  let conditions = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|config| !config.checks.is_empty());
+  let committed = if conditions { "have that committed (`nv checkpoint <dir>`)" } else { "commit that (`nv commit <dir> <message>`)" };
   eprintln!(
-    "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), have that committed (`nv checkpoint <dir>`), and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
+    "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), {committed}, and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
   );
   std::process::exit(1);
 }
@@ -1835,8 +1839,14 @@ fn main() -> ExitCode {
     newvcs::output::keep();
   }
   let done = run(&args);
+  // (For a test to have the command's time run out here, with what it found not yet written.)
+  newvcs::limits::pause_at("found");
   drop(_lock);
-  newvcs::output::settle();
+  // What it said and could not write is how it ends, where it had otherwise done what was asked.
+  let done = match (done, newvcs::output::settle()) {
+    (Ok(()), Err(why)) => Err(why),
+    (done, _) => done,
+  };
   match done {
     Ok(()) => ExitCode::SUCCESS,
     // Git's push says it was refused with 1, as its other failures to do what was asked.

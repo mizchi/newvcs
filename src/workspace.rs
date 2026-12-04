@@ -1394,19 +1394,22 @@ fn make_dirs(root: &Path, files: &[(Vec<u8>, Entry)]) -> Result<()> {
 /// copy of its content.
 pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<u8>>) -> Result<CheckedOut> {
   let fail = |what: &str, path: &Path, e: std::io::Error| format!("cannot {what} {}: {e}", path.display());
+  // Nothing is listed, and nothing removed, beyond a link: this is said before the directory is looked into.
+  if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    return Err(format!("{} is a symbolic link: a checkout makes a workspace in a directory, not through a link to one", target.display()));
+  }
   // Empty, or with nothing in it but the file an earlier checkout asked the file system about
-  // names with, which a kill kept it from removing: that is nobody's file, and goes.
+  // names with, which a kill kept it from removing: that is nobody's file, and goes. It is a
+  // file with nothing in it; one by its name that holds something is not it, and is not removed
+  // for its name.
   let probe_left = |entry: &std::fs::DirEntry| {
     let left = entry.file_name().to_str().and_then(|name| name.strip_prefix(CASE_PROBE)?.parse::<u32>().ok()).is_some_and(process_gone);
-    left && std::fs::remove_file(entry.path()).is_ok()
+    left && entry.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0) && std::fs::remove_file(entry.path()).is_ok()
   };
   let vacant = match std::fs::read_dir(target) {
     Ok(entries) => entries.flatten().all(|entry| probe_left(&entry)),
     Err(_) => !target.exists(),
   };
-  if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-    return Err(format!("{} is a symbolic link: a checkout makes a workspace in a directory, not through a link to one", target.display()));
-  }
   // On a file system that takes `Link` and `link` for one name, a tree that has both cannot be
   // written as it is: one would be written through the other.
   if let Some(root) = root_of(store, &commit)? {
@@ -3650,7 +3653,7 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   (ws.base, ws.pushed, ws.seq) = (was.base, was.pushed, was.seq);
   ws.save()?;
   take_branch_along(store, ws, based)?;
-  set_unsettled(ws, &[])?;
+  set_unsettled(ws, &[], &Default::default())?;
   set_settling(ws, &[])?;
   set_incomplete(ws, None, &[])?;
   crate::limits::die_at("undo-head");
@@ -3697,7 +3700,7 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   (ws.base, ws.head) = (Some(pushed), Some(pushed));
   ws.save()?;
   take_branch_along(store, ws, based)?;
-  set_unsettled(ws, &[])?;
+  set_unsettled(ws, &[], &Default::default())?;
   set_settling(ws, &[])?;
   set_incomplete(ws, None, &[])?;
   // Staged against commits the workspace is no longer on.
@@ -4160,7 +4163,7 @@ pub fn complete_settling_staged(
     commit_state_with(store, ws, state, Vec::new(), author, reword, Completion { with_others: true, as_below: !as_below.is_empty() })?;
   if made.is_some() && !as_below.is_empty() {
     let left: Vec<String> = unsettled(ws).into_iter().filter(|path| !as_below.contains(path.as_bytes())).collect();
-    set_unsettled(ws, &left)?;
+    set_unsettled(ws, &left, &Default::default())?;
   }
   Ok(made)
 }
@@ -4271,13 +4274,38 @@ pub fn unstage(root: &Path, paths: &[Vec<u8>]) -> Result<()> {
   crate::write_whole(&file, kept)
 }
 
-/// Note the files a sync left holding both versions between markers.
-pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String]) -> Result<()> {
+/// Note the files a sync left holding both versions between markers, and of what length each
+/// one's markers are: `given` for those the sync has just written, as noted before for the rest.
+/// The lengths are a file of their own, written first and removed last: a list of files with no
+/// length for one of them says to ask the attributes, which may have changed since.
+pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String], given: &std::collections::HashMap<Vec<u8>, usize>) -> Result<()> {
+  let lengths = unsettled_file(ws).with_file_name("conflicts-markers");
   if paths.is_empty() {
     let _ = std::fs::remove_file(unsettled_file(ws));
+    let _ = std::fs::remove_file(lengths);
     return Ok(());
   }
+  let before = all_markers_noted(&ws.root);
+  let known: String = paths
+    .iter()
+    .filter_map(|p| Some((p, given.get(p.as_bytes()).or_else(|| before.get(p))?)))
+    .map(|(p, size)| format!("{}\t{size}\n", noted(p)))
+    .collect();
+  crate::write_whole(&lengths, known)?;
   crate::write_whole(&unsettled_file(ws), paths.iter().map(|p| noted(p) + "\n").collect::<String>())
+}
+
+/// The length of the markers of each file a sync left to settle, as noted with the files.
+fn all_markers_noted(root: &Path) -> std::collections::HashMap<String, usize> {
+  let noted = std::fs::read_to_string(root.join(META).join("conflicts-markers")).unwrap_or_default();
+  noted.lines().filter_map(|line| line.rsplit_once('\t')).filter_map(|(path, size)| Some((unnoted(path), size.parse().ok()?))).collect()
+}
+
+/// The length of the markers a sync left `path` with, while it is one of the files left to settle.
+pub fn markers_noted(root: &Path, path: &[u8]) -> Option<usize> {
+  let path = std::str::from_utf8(path).ok()?;
+  let listed = std::fs::read_to_string(root.join(META).join("conflicts")).ok()?;
+  listed.lines().any(|line| unnoted(line) == path).then(|| all_markers_noted(root).get(path).copied())?
 }
 
 /// The files a sync left for someone to settle that still hold its markers.
@@ -4287,7 +4315,7 @@ pub fn unsettled(ws: &Workspace) -> Vec<String> {
   let marked =
     |path: &&str| std::fs::read(ws.root.join(path)).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes));
   let left: Vec<String> = listed.lines().map(unnoted).filter(|p| marked(&p.as_str())).collect();
-  let _ = set_unsettled(ws, &left);
+  let _ = set_unsettled(ws, &left, &Default::default());
   left
 }
 

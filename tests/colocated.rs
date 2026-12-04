@@ -247,6 +247,17 @@ fn line_endings_asked_for_outside_the_tree_are_read_as_git_reads_them() {
   assert_eq!(crlf("n.md"), 2);
   assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null"), "");
   let _ = std::fs::remove_file(dir.join("../colocated-eol-beyond-attributes"));
+  // A file named from the top of the working tree (with the rules the files here were written
+  // by, and one more), as Git reads the name, wherever the command
+  // was started (a reviewer of the pull request: read from where the command stood, it was not
+  // found from anywhere else, and a file Git stores with LF was one nv took for changed).
+  ok(
+    &dir,
+    "printf '*.md text eol=crlf\n*.txt text eol=lf\n*.rel text eol=crlf\n' > .git/attributes-of-mine && git config core.attributesFile .git/attributes-of-mine",
+  );
+  ok(&dir, "printf 'r\r\ns\r\n' > r.rel && here=$PWD && cd .. && $NV commit \"$here\" 'a relative name' >/dev/null");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:r.rel | od -An -c | tr -s ' \n' ' '"), "r \\n s \\n");
+  assert_eq!(ok(&dir, "git status --porcelain; here=$PWD && cd .. && $NV status \"$here\" 2>/dev/null; $NV check \"$here\""), "in step");
 }
 
 #[test]

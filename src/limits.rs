@@ -307,8 +307,11 @@ pub fn watch_the_clock(what: &str) {
   let what = what.to_string();
   std::thread::spawn(move || {
     std::thread::sleep(limit);
+    // A command that only looks keeps what it found until it lets go of its workspace: stopped
+    // before that, it has written none of it, and part of an answer is not written as one.
+    let found = if crate::output::unwritten() { " What it had found was not written: it was not all of an answer." } else { "" };
     eprintln!(
-      "nv: `{what}` was still running after {} s and was stopped. What it had done is kept as far as it went, as for any command stopped part-way. (NV_TIMEOUT sets the limit; 0 is none.)",
+      "nv: `{what}` was still running after {} s and was stopped. What it had done is kept as far as it went, as for any command stopped part-way.{found} (NV_TIMEOUT sets the limit; 0 is none.)",
       limit.as_secs()
     );
     let running = stopping_now();

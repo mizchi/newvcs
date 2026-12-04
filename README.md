@@ -3084,6 +3084,48 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   which keeps nothing, 2.44 and 2.61, 2.50 and 2.65. A whole `nv git log`
   read through a pipe went from 9.4 and 9.5 ms to 5.8 and 6.0: it was
   written a line at a time.
+- **Found by a review of the pull request these came in with**, each
+  made to happen in a test first:
+  - *A file left to settle is one until the markers it was given are
+    gone.* Every command after a sync asked the attributes again how
+    long a path's markers are. A `.gitattributes` that came with the
+    same sync, or was edited since, gave another length: the file with
+    both versions was then settled to every command without an edit, and
+    was committed and pushed. The length is noted with the file
+    (`.nv/conflicts-markers`), and in the sync's own note of what it
+    wrote, for the sync that finishes one that was killed.
+  - *A marker at the end of a CRLF line is a marker.* Under `eol=crlf`,
+    `nv commit` read the file where the index vouched for it, found
+    `<<<<<<< yours` followed by a CR, and took the line for text.
+  - *What could not be written is a failure.* With what is said going
+    through one place, a write that failed was no longer looked at:
+    `nv git log > /dev/full` ended with 0 where it had ended in a panic.
+    See "How long nv waits". And what is said past 16 MB no longer
+    holds the workspace while it is written.
+  - *A checkout removes only the file it asked the file system with.*
+    The file a killed checkout left in an empty directory
+    (`.nv-case-probe-<pid>`) was removed by its name: one of that name
+    that held something went with it, and one beyond a link was removed
+    before the link was refused. It is removed where it is empty, and
+    the link is refused before the directory is looked into.
+  - *The user's attributes file, named from the top of the working
+    tree.* `core.attributesFile` (and `core.excludesFile`) with a name
+    that does not say where it starts was read from where the command
+    was started, and not found from anywhere but the top: Git reads it
+    from the top.
+  - *The way on from a publish that stopped is one the workspace has.*
+    It named `nv checkpoint` for every workspace; where no conditions
+    are declared that command has nothing to run, and the way on is
+    `nv commit`.
+  What is said still costs nothing that shows (the tree and history of
+  the lines above, made again; 4-core Linux VM, tmpfs, medians of 61
+  against the binary before, in turn, three rounds, read through a
+  pipe): `nv git ls-tree -r HEAD` 14.3, 15.4 and 14.8 ms before, 15.1,
+  14.5 and 14.0 after; `nv git log` 5.8, 6.0 and 5.5, then 5.8, 5.7 and
+  5.6; `nv git rev-parse HEAD` 1.9, 2.1 and 2.0, then 2.0, 2.0 and 2.2.
+  A `nv git diff` of a change of 20 MB, which goes through the file
+  (medians of 9, two rounds; the file on ext4): 138.6 and 140.0 ms
+  before, 144.0 and 143.8 after.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the
@@ -3446,9 +3488,18 @@ command but those that change files or commits (`add`, `rm`, `mv`,
 it once they have let go of the workspace, a line on stderr in its place
 among those on stdout. `nv git log` lets go as soon as it knows where it
 starts: from there it reads only the store, as any number may at once,
-and writes as it goes, 64 KB at a time. What is kept is 16 MB at most: a
-command that says more than that writes it while it holds the workspace,
-as all did.
+and writes as it goes, 64 KB at a time. What is kept in memory is 16 MB
+at most: what a command says past that is kept in a file with no name,
+where files of the moment go (`TMPDIR`), and written from there once the
+workspace is let go of. Where no such file can be made, it is written
+while the workspace is held, as all was.
+
+What a command said and could not write is how it ends: `nv: what the
+command said was not written, or not all of it`, with the system's
+reason, exit 2, and 128 under `nv git`, where Git ends so. A command
+stopped at its time limit before it let go of the workspace has written
+none of what it found, and says that too. Stopped by a signal, it writes
+none of it and says nothing: part of a listing reads as all of one.
 
 ## Not done
 

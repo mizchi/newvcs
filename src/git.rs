@@ -526,13 +526,14 @@ pub fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// A file of the user's that `core.<key>` names, or else `git/<name>` where the user's
-/// configuration is kept.
+/// configuration is kept. A name that does not say where it starts is read from the top of the
+/// working tree, where Git stands when it opens it, and not from where this command was started.
 fn users_file(root: &Path, key: &str, name: &str) -> Option<std::path::PathBuf> {
   let home = home();
   match config_value(root, "core", key) {
     Some(path) => Some(match (path.strip_prefix("~/"), &home) {
       (Some(rest), Some(home)) => home.join(rest),
-      _ => path.into(),
+      _ => root.join(path),
     }),
     None => {
       let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.map(|h| h.join(".config")))?;

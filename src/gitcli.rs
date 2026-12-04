@@ -1525,9 +1525,16 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
 
 pub fn run(args: &[String]) -> i32 {
   let code = answered(args);
-  // Whatever held the workspace has let go of it: what was kept to be said is said.
-  crate::output::settle();
-  code
+  // Whatever held the workspace has let go of it: what was kept to be said is said. Where it
+  // could not be written, the command that had otherwise done what was asked did not answer:
+  // 128, as Git ends on a write to its output that failed.
+  match crate::output::settle() {
+    Err(why) => {
+      eprintln!("{why}");
+      if code == 0 { 128 } else { code }
+    }
+    Ok(()) => code,
+  }
 }
 
 /// The commands that change the workspace: they say what they say as they go.

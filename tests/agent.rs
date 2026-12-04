@@ -321,7 +321,7 @@ fn stopping_a_watcher_signals_nobody_a_dead_watcher_left_named() {
     &dir,
     "sleep 60 & other=$!; echo $other > .nv/watch.pid
      $NV watch . >/dev/null 2>&1 & watcher=$!
-     i=0; while ! $NV watch . --status | grep -q 'watched by' && [ $i -lt 200 ]; do i=$((i+1)); done
+     i=0; until $NV watch . --status | grep -q 'watched by'; do i=$((i+1)); [ $i -lt 400 ] || { echo 'the watcher never said it watches'; break; }; sleep 0.05; done
      $NV watch . --stop >/dev/null 2>&1
      kill -0 $other 2>/dev/null && echo 'the other process lives' || echo 'the other process was signalled'
      kill $other $watcher 2>/dev/null; wait 2>/dev/null; true",
@@ -831,6 +831,82 @@ fn going_back_gives_files_the_line_endings_they_had() {
   // What is published is what Git stores, whatever the file's line endings.
   ok(&dir, "$NV restore . lf && $NV commit . lf");
   assert_eq!(sh_with(&dir, "$NV git show HEAD:a.txt", "").stdout, b"lf one\nlf two\n");
+}
+
+/// Under `eol=crlf` the lines a sync leaves in a file end in CR on disk. `nv commit` reads the file
+/// where the index vouches for it, and took a marker's line for one with something after the
+/// name: the file was committed with both versions in it (a reviewer of the pull request).
+#[test]
+fn a_marker_at_the_end_of_a_crlf_line_is_a_marker() {
+  let dir = fresh("crlf-markers");
+  ok(
+    &dir,
+    "$NV git init -q -b main . && printf '*.txt text eol=crlf\\n' > .gitattributes && printf 'one\\r\\n' > a.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  // Recorded, and a while ago: the index says the file is what was recorded, and it is read.
+  ok(
+    &dir,
+    "printf '<<<<<<< yours\\r\\none\\r\\n=======\\r\\ntwo\\r\\n>>>>>>> theirs\\r\\n' > a.txt && $NV snapshot . >/dev/null && sleep 1.2 && $NV status . >/dev/null 2>&1",
+  );
+  for commit in ["$NV commit . both", "$NV git commit -qam both"] {
+    let out = sh_with(&dir, commit, "");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("both versions") && said.contains("a.txt"), "`{commit}` took the file: {said}");
+  }
+  // A line that goes on after the name is not one of a sync's.
+  ok(&dir, "printf '<<<<<<< yours truly\\r\\n>>>>>>> theirs too\\r\\n' > a.txt && $NV commit . text");
+}
+
+/// What a command found and could not write is not an answer given. A write that failed was
+/// not looked at once what is said went through one place: a listing sent to a disk that was
+/// full ended as if it had been written, where it had ended in a panic before (a reviewer of
+/// the pull request). It ends as a failure that says so, with 128 where Git would.
+#[test]
+fn what_could_not_be_written_is_a_failure_that_says_so() {
+  let dir = workspace("not-written");
+  ok(
+    &dir,
+    "i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo $i >> a.txt; $NV git commit -qam \"commit number $i of thirty, with a line to say so\"; done",
+  );
+  // A file that may be no longer than a block: what is past it is refused, and the signal that
+  // comes with the refusal is one the command was started not to hear.
+  let (code, said) = code_of(&dir, "trap '' XFSZ; ulimit -f 1; $NV git log > ../agent-not-written.out");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("nv: ") && said.contains("not written"), "{said}");
+  // And where the system has a device that is always full.
+  if Path::new("/dev/full").exists() {
+    ok(&dir, "echo more >> b.txt");
+    for (looking, failed) in [
+      ("git status --short", 128),
+      ("git show HEAD:a.txt", 128),
+      ("git rev-parse HEAD", 128),
+      ("git ls-tree HEAD", 128),
+      ("status .", 2),
+      ("since . base", 2),
+      ("log .", 2),
+    ] {
+      let (code, said) = code_of(&dir, &format!("$NV {looking} > /dev/full"));
+      assert_eq!(code, failed, "`nv {looking}`: {said}");
+      assert!(said.contains("not written"), "`nv {looking}`: {said}");
+    }
+  }
+}
+
+/// A command that only looks keeps what it found until it has let go of the workspace. Stopped
+/// at its time limit before that, it wrote none of it and said only that what it had done was
+/// kept (a reviewer of the pull request). It says that what it found was not written.
+#[test]
+fn a_looking_command_stopped_at_its_limit_says_its_answer_was_not_written() {
+  let dir = workspace("limit-not-written");
+  // One that has nothing to say has nothing to say of it.
+  let out = sh_with(&dir, "NV_PAUSE_AT=found NV_TIMEOUT=1 $NV since . base", "");
+  let said = String::from_utf8_lossy(&out.stderr);
+  assert_eq!(out.status.code(), Some(124), "{said}");
+  assert!(!said.contains("not written"), "{said}");
+  let out = sh_with(&dir, "echo more >> b.txt && NV_PAUSE_AT=found NV_TIMEOUT=1 $NV status .", "");
+  let said = String::from_utf8_lossy(&out.stderr);
+  assert_eq!(out.status.code(), Some(124), "{said}");
+  assert!(out.stdout.is_empty() && said.contains("found was not written"), "{said}");
 }
 
 /// Bytes cut from the end of a file, as a disk that filled or a copy cut short leaves it.
