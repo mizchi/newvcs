@@ -273,6 +273,61 @@ fn a_writer_that_reports_its_writes_is_not_walked_after() {
   assert_eq!(found[0].0, b"README.md");
 }
 
+/// A command that only looks holds the workspace while it reads, and used to hold it for as
+/// long as it wrote too: with its output in a pager left open (`nv git log | less`), every
+/// other command there, the hook after a tool's write among them, waited for the lock and gave
+/// up. What such a command says is written once it has let go of the workspace.
+#[test]
+fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_says() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("held-by-a-pager");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  // 3,000 files with long names, and 1,500 commits: each listing is several times what a pipe holds.
+  sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir repo && cd repo && git init -q -b main .
+      i=0; while [ $i -lt 3000 ]; do mkdir -p sub/d$((i%40)); echo "file $i" > sub/d$((i%40))/a-file-with-a-name-of-some-length-$i; i=$((i+1)); done
+      git add -A && git commit -q -m seed
+      {{ i=0; while [ $i -lt 1500 ]; do i=$((i+1))
+          printf 'commit refs/heads/main\ncommitter c <c@example.com> %d +0000\ndata <<EOM\na commit with a line of some length to say what it is, number %d\nEOM\n' $((1700000000+i)) $i
+          [ $i -gt 1 ] || printf 'from refs/heads/main^0\n'
+          printf 'M 644 inline counter\ndata <<EOD\n%d\nEOD\n\n' $i
+        done; }} | git fast-import --quiet && git reset -q --hard
+      cd .. && {nv} git clone -q repo ws
+      "##
+    ),
+  );
+  // Each in turn: its output goes to a reader that reads nothing for three seconds, and in the
+  // meantime another command wants the workspace, and waits two seconds for it at most.
+  for looking in ["git ls-tree -r HEAD", "git log", "git show --stat HEAD~1500", "status ."] {
+    if looking == "status ." {
+      sh(
+        &dir.join("ws"),
+        "i=0; while [ $i -lt 3000 ]; do echo new > sub/d$((i%40))/an-untracked-file-with-a-name-of-some-length-$i; i=$((i+1)); done",
+      );
+    }
+    let said = sh(
+      &dir.join("ws"),
+      &format!(
+        r##"
+        ( {nv} {looking} | ( sleep 3; wc -c ) ) > ../counted 2>&1 & 
+        perl -e 'select(undef,undef,undef,0.7)'
+        if NV_LOCK_TIMEOUT=2 {nv} record . sub/d1/a-file-with-a-name-of-some-length-1 >/dev/null 2>&1; then echo free; else echo held; fi
+        wait; cat ../counted
+        "##
+      ),
+    );
+    let mut lines = said.lines();
+    assert_eq!(lines.next(), Some("free"), "`nv {looking}` held the workspace while nobody read what it said");
+    // And all of what it had to say was said: more than a pipe holds.
+    let bytes: usize = lines.next_back().unwrap_or_default().trim().parse().unwrap_or(0);
+    assert!(bytes > 100_000, "`nv {looking}` said {bytes} bytes: {said}");
+  }
+}
+
 /// A checkout of part of a tree writes its files into the new directory one by one. Killed on
 /// the way, it left the name a file had while it was made (`.nv-<pid>-<n>`) among the files, and
 /// the next checkout said only that the directory was not empty. The names are under the
@@ -304,8 +359,10 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
         perl -e 'select(undef,undef,undef,0.002+rand(0.04))'; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
         if [ -d out ] && [ ! -e out/.nv/workspace ] && [ -n "$(ls -A out)" ]; then
           half=$((half+1))
+          # Refused as what it is; or, with nothing there but the file the file system was
+          # asked about names with, gone on with.
+          if {nv} checkout store HEAD out sub > ../said 2>&1 || grep -q 'stopped before it was done' ../said; then said=$((said+1)); fi
           [ -z "$(find out -name '.nv-*' -not -path 'out/.nv/*')" ] || stray=$((stray+1))
-          if {nv} checkout store HEAD out sub 2>&1 | grep -q 'stopped before it was done'; then said=$((said+1)); fi
         fi
       done; echo "$half $stray $said"
       "##
@@ -320,6 +377,15 @@ fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the
     &dir,
     &format!(
       "rm -rf out && {nv} checkout store HEAD out sub >/dev/null && test $(find out/sub -type f | wc -l) -eq 3001 && test ! -e out/.nv/checking-out"
+    ),
+  );
+  // The file a checkout asks the file system about names with, left by a kill in a directory
+  // that has nothing else, is nobody's: the next checkout removes it and goes on (seen once in
+  // the kills above: "is there already and is not empty").
+  sh(
+    &dir,
+    &format!(
+      "mkdir probed && : > probed/.nv-case-probe-999999999 && {nv} checkout store HEAD probed sub >/dev/null && test ! -e probed/.nv-case-probe-999999999 && test -e probed/.nv/workspace"
     ),
   );
   // A checkout of a whole tree is a clone of the store's copy of it, which is built under a

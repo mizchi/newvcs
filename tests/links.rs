@@ -21,7 +21,13 @@ fn sh(dir: &Path, script: &str) -> Output {
 
 fn ok(dir: &Path, script: &str) -> String {
   let out = sh(dir, script);
-  assert!(out.status.success(), "`{script}` failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert!(
+    out.status.success(),
+    "`{script}` failed ({}):\n{}{}",
+    out.status,
+    String::from_utf8_lossy(&out.stdout),
+    String::from_utf8_lossy(&out.stderr)
+  );
   String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 

@@ -5,6 +5,39 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+// Everything said on stdout goes through `output`, which keeps what a command that only looks
+// says until the workspace is let go of: these stand where the standard ones would.
+macro_rules! println {
+  () => {
+    newvcs::output::say(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    newvcs::output::say(line.as_bytes())
+  }};
+}
+macro_rules! print {
+  ($($arg:tt)*) => {
+    newvcs::output::say(format!($($arg)*).as_bytes())
+  };
+}
+macro_rules! eprintln {
+  () => {
+    newvcs::output::say_aside(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    newvcs::output::say_aside(line.as_bytes())
+  }};
+}
+macro_rules! eprint {
+  ($($arg:tt)*) => {
+    newvcs::output::say_aside(format!($($arg)*).as_bytes())
+  };
+}
+
 const USAGE: &str = "\
 nv: an experiment in keeping Git's object ids without Git's storage
 
@@ -1795,7 +1828,16 @@ fn main() -> ExitCode {
     }
     _ => None,
   };
-  match run(&args) {
+  // A command that only looks, and may say a great deal, holds the workspace while it reads and
+  // not while somebody reads what it says (a pager left open held it against every other
+  // command): what it says is kept, and written when the workspace is let go of.
+  if matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
+    newvcs::output::keep();
+  }
+  let done = run(&args);
+  drop(_lock);
+  newvcs::output::settle();
+  match done {
     Ok(()) => ExitCode::SUCCESS,
     // Git's push says it was refused with 1, as its other failures to do what was asked.
     Err(e) => {

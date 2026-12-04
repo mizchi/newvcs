@@ -2997,6 +2997,32 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   beside Git on 20,000 files (tmpfs, 300 runs each, the two binaries in
   turn), `snapshot --recorded` says 1.10 ms before and after at the
   median, and takes 3.33 and 3.35 ms with the start of the process.
+- **A line of `ls-tree` is written where it goes.** Each line was made
+  by `format!` around a hex string of its own and then copied, after the
+  directory's names had been copied to be put in Git's order and each
+  path copied once more: five allocations a line, a third of the
+  command. A line is written digit by digit into the piece that is
+  printed, and a directory's names are ordered where they were read. On
+  20,000 files in 1,400 directories (4-core Linux VM, tmpfs, Git 2.43,
+  no Git beside nv, medians of 25 in two rounds, the output compared
+  byte for byte with the binary before): `ls-tree -r HEAD` 27.9 and 30.4
+  ms before, 22.4 and 20.4 after, Git 11. What is left is reading the
+  1,400 directories, each hashed and each of its names checked and put
+  in a map (half of the command), and the look for each blob's Git id
+  (an eighth).
+- **A pager left open does not hold the workspace.** A command that only
+  looks writes what it found after it has let go of the workspace (see
+  "How long nv waits"): found while measuring `ls-tree`, by two listings
+  compared through pipes that waited on each other for a minute. Keeping
+  what is said costs nothing that shows (19,600 files in 1,400
+  directories, 301 commits, 4-core Linux VM, tmpfs, medians of 31 against
+  the binary before, in turn, two rounds): `nv git status` 36.0 and 37.2
+  ms before, 35.7 and 36.4 after; `nv status` 36.6 and 36.7, 35.4 and
+  36.6; `nv git diff` 13.9 and 13.8, 14.0 and 13.8; `nv git rev-parse
+  HEAD` 2.0 and 2.3, 2.0 and 2.2; `snapshot --recorded` after one write,
+  which keeps nothing, 2.44 and 2.61, 2.50 and 2.65. A whole `nv git log`
+  read through a pipe went from 9.4 and 9.5 ms to 5.8 and 6.0: it was
+  written a line at a time.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the
@@ -3021,7 +3047,10 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   while the store's copy of that tree was built, left the half-built
   copy in the store (`trees/<id>.tmp<pid>`) for good, one for every kill
   (30 after 30 kills): the next tree built removes those whose process
-  is gone.
+  is gone. And the empty file a checkout asks the file system about
+  names with (`.nv-case-probe-<pid>`), left in the new directory by a
+  kill, made the next checkout refuse the directory as not empty: it is
+  removed, once its process is gone, and the checkout goes on.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
@@ -3343,6 +3372,22 @@ takes it in.
 Until these limits were put in, a command that found the workspace's lock
 held went on without it once its wait failed: two writers at once. It now
 stops.
+
+A command that only looks holds the workspace while it reads, and not
+while what it found is read. It used to: a listing longer than a pipe
+holds, with a pager left open behind it (`nv git log | less`), held the
+workspace for as long as the pager stayed open, and every other command
+there, the hook after a tool's write among them, waited its 60 s and gave
+up. `nv status`, `since`, `log` and `pending`, and under `nv git` every
+command but those that change files or commits (`add`, `rm`, `mv`,
+`restore`, `reset`, `commit`, `checkout`, `switch`, `merge`, `pull`,
+`push`) and `init`, `clone` and `fetch`, now keep what they say and write
+it once they have let go of the workspace, a line on stderr in its place
+among those on stdout. `nv git log` lets go as soon as it knows where it
+starts: from there it reads only the store, as any number may at once,
+and writes as it goes, 64 KB at a time. What is kept is 16 MB at most: a
+command that says more than that writes it while it holds the workspace,
+as all did.
 
 ## Not done
 

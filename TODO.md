@@ -12,8 +12,9 @@ binary; each item gets a failing test or Git case before its fix.
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
 - [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
-  "An object is read and written without making a zstd context for it"): `ls-tree -r` is twice
-  Git's (a line costs a look into the table of Git ids and three allocations), `reset --hard`
+  "An object is read and written without making a zstd context for it"): `ls-tree -r` is 1.8 to
+  2 times Git's (after a line stopped costing five allocations: what is left is reading the
+  directories, each hashed and each name checked and put in a map), `reset --hard`
   twice where it writes 2,000 files (after it stopped walking the tree five times; ahead of Git
   where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
   `fsck` are ahead of Git.
@@ -60,6 +61,12 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
+- [ ] Seen once in a run of every test at once, as one user, and not again in 15 runs of that
+  suite and 150 of the test under load: `nv commit` beside Git ended without success after
+  saying only that it had taken in Git's commits, with no error
+  (`a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed`). Every way out of that
+  command that is not a signal says why; the tests now say how a command that failed ended.
+
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
@@ -90,7 +97,7 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
-  Git's (19–24 ms against 9).
+  Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
   `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
   hardware before the claim in "What must hold" is called held.

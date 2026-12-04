@@ -153,10 +153,13 @@ fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<String> 
   found
 }
 
+/// The name of the file the file system is asked with, before the number of the process asking.
+const CASE_PROBE: &str = ".nv-case-probe-";
+
 /// Whether the file system `dir` is on takes names that differ in case for one name. Asked of
 /// the file system itself, with a file made and looked for under another case.
 pub fn folds_names(dir: &Path) -> bool {
-  let probe = dir.join(format!(".nv-case-probe-{}", std::process::id()));
+  let probe = dir.join(format!("{CASE_PROBE}{}", std::process::id()));
   if std::fs::write(&probe, b"").is_err() {
     return cfg!(target_os = "macos");
   }
@@ -1378,8 +1381,14 @@ fn make_dirs(root: &Path, files: &[(Vec<u8>, Entry)]) -> Result<()> {
 /// copy of its content.
 pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<u8>>) -> Result<CheckedOut> {
   let fail = |what: &str, path: &Path, e: std::io::Error| format!("cannot {what} {}: {e}", path.display());
+  // Empty, or with nothing in it but the file an earlier checkout asked the file system about
+  // names with, which a kill kept it from removing: that is nobody's file, and goes.
+  let probe_left = |entry: &std::fs::DirEntry| {
+    let left = entry.file_name().to_str().and_then(|name| name.strip_prefix(CASE_PROBE)?.parse::<u32>().ok()).is_some_and(process_gone);
+    left && std::fs::remove_file(entry.path()).is_ok()
+  };
   let vacant = match std::fs::read_dir(target) {
-    Ok(mut entries) => entries.next().is_none(),
+    Ok(entries) => entries.flatten().all(|entry| probe_left(&entry)),
     Err(_) => !target.exists(),
   };
   if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
