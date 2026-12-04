@@ -3039,6 +3039,38 @@ fn what_a_second_pass_found_with_many_writers_stays_fixed() {
   assert!(shown.contains("a.txt"), "{shown}");
 }
 
+/// What a workspace published is its own on the ref (fourth pass of the thirteenth round): a
+/// file staged after a commit of the workspace's own that changed it stays staged when that
+/// commit is pushed, as it was or put on a newer tip that left the file alone. The catching-up
+/// after the push took the workspace's own change for the ref's, and unstaged the file. Staged
+/// over what someone else did to the file, it is in the way as before.
+#[test]
+fn a_file_staged_after_ones_own_commit_stays_staged_when_the_commit_lands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("own-commit-then-staged");
+  assert_eq!(run("w2", "sed -i 's/^6$/w2/' a.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt").0, 0);
+  let (code, said) = run("w2", "$NV git push");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("unstaged"), "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "M  a.txt\n");
+  // On a tip someone else made since, who did not touch the file.
+  assert_eq!(run("w1", "echo y > b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  let (code, said) = run("w2", "$NV git commit -qm w2b && echo AGAIN >> a.txt && $NV git add a.txt && $NV git push");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("put on a newer tip") && !said.contains("unstaged"), "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain; cat b.txt; $NV git diff --cached | grep '^[+-][A-Z]'").1, "M  a.txt\ny\n+AGAIN\n");
+  // Someone else's change to the file is not the workspace's own: what is staged over it would
+  // take it out again, and the sync is refused before anything is touched.
+  assert_eq!(run("w1", "$NV git pull --rebase -q && sed -i 's/^1$/w1/' a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a.txt") && said.contains("staged"), "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain; head -n 1 a.txt").1, "M  a.txt\n1\n");
+}
+
 #[test]
 fn what_a_third_pass_found_with_many_writers_stays_fixed() {
   if std::env::var("NV_SERVER").is_err() {

@@ -42,11 +42,78 @@ pub fn git(repo: &Path) -> Command {
   c
 }
 
-/// A value of Git's configuration for the repository in `root`: its own
-/// `.git/config`, then the user's. Read from the files; no process is
-/// started. Includes are not followed.
+/// A value of Git's configuration for the repository in `root`, from where Git takes one and in
+/// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values), the repository's
+/// `.git/config`, then the user's. Read from the files; no process is started. A file one of
+/// them includes (`include.path`) is read where it is named; `includeIf` is not followed, nor is
+/// the system's file read.
 pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
-  let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+  configured(root, section, key, || None)
+}
+
+/// As `config_value`, with what nv keeps of its own for a workspace with no Git beside it
+/// (`own`) where Git has the repository's file: under the environment, over the user's files.
+pub fn configured(root: &Path, section: &str, key: &str, own: impl FnOnce() -> Option<String>) -> Option<String> {
+  config_env(section, key).or_else(own).or_else(|| config_files(root, section, key))
+}
+
+/// A key as `git config` takes one (`core.autocrlf`, `merge.<name>.driver`), as the section a
+/// file writes it under and the key in it.
+pub fn config_key(dotted: &str) -> Option<(String, &str)> {
+  let (section, rest) = dotted.split_once('.')?;
+  Some(match rest.rsplit_once('.') {
+    Some((sub, key)) => (format!("{section} \"{sub}\""), key),
+    None => (section.to_string(), rest),
+  })
+}
+
+fn home() -> Option<std::path::PathBuf> {
+  std::env::var_os("HOME").map(std::path::PathBuf::from)
+}
+
+/// A path as a configuration names one: `~/` is the user's home, and one that is not absolute
+/// is beside the file that names it (`beside`; the environment has no such place, and names
+/// nothing with one).
+fn config_path(named: &str, beside: Option<&Path>) -> Option<std::path::PathBuf> {
+  match named.strip_prefix("~/") {
+    Some(rest) => Some(home()?.join(rest)),
+    None if Path::new(named).is_absolute() => Some(named.into()),
+    None => Some(beside?.join(named)),
+  }
+}
+
+/// What the environment sets: pair `n` of `GIT_CONFIG_COUNT` is `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>`, a later pair is said after an earlier one, and a pair that includes a
+/// file says what the file says.
+fn config_env(section: &str, key: &str) -> Option<String> {
+  let count: u64 = std::env::var("GIT_CONFIG_COUNT").ok()?.trim().parse().ok()?;
+  // One look over the environment, however many pairs the count claims.
+  let mut pairs: Vec<(u64, String)> = std::env::vars_os()
+    .filter_map(|(name, value)| {
+      let n: u64 = name.to_str()?.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok()?;
+      (n < count).then_some((n, value.into_string().ok()?))
+    })
+    .collect();
+  pairs.sort();
+  pairs.into_iter().rev().find_map(|(n, named)| {
+    let value = std::env::var(format!("GIT_CONFIG_VALUE_{n}")).ok()?;
+    let (in_section, name) = config_key(&named)?;
+    if in_section.eq_ignore_ascii_case("include") && name.eq_ignore_ascii_case("path") {
+      return config_in_file(&config_path(&value, None)?, section, key, 1);
+    }
+    (same_section(&in_section, section) && name.eq_ignore_ascii_case(key)).then_some(value)
+  })
+}
+
+/// Whether two sections are one to Git: the name whatever its case, the part in quotes as written.
+fn same_section(a: &str, b: &str) -> bool {
+  let parts = |s: &str| s.split_once(' ').map_or((s.to_string(), String::new()), |(name, sub)| (name.to_string(), sub.trim().to_string()));
+  let ((a, a_sub), (b, b_sub)) = (parts(a), parts(b));
+  a.eq_ignore_ascii_case(&b) && a_sub == b_sub
+}
+
+fn config_files(root: &Path, section: &str, key: &str) -> Option<String> {
+  let home = home();
   let global = match std::env::var_os("GIT_CONFIG_GLOBAL") {
     Some(file) => vec![std::path::PathBuf::from(file)],
     None => {
@@ -54,24 +121,50 @@ pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
       home.iter().map(|h| h.join(".gitconfig")).chain(xdg.map(|x| x.join("git").join("config"))).collect()
     }
   };
-  std::iter::once(root.join(".git").join("config"))
-    .chain(global)
-    .find_map(|file| config_in(&std::fs::read_to_string(file).ok()?, section, key))
+  std::iter::once(root.join(".git").join("config")).chain(global).find_map(|file| config_in_file(&file, section, key, 0))
+}
+
+/// How deep Git follows a file that includes a file that includes a file.
+const INCLUDES_DEEP: usize = 10;
+
+/// The last value a configuration file gives, what it includes read where it includes it. A
+/// file that is not there says nothing, as to Git.
+fn config_in_file(file: &Path, section: &str, key: &str, depth: usize) -> Option<String> {
+  included_in(file, section, key, &mut vec![std::path::PathBuf::new(); depth])
+}
+
+/// `within` is the files on the way here. One of them is not read again from inside itself (Git
+/// stops with an error there, at the tenth; this says what the files say without the circle),
+/// so that a file naming itself several times is read once and not once for every way round.
+fn included_in(file: &Path, section: &str, key: &str, within: &mut Vec<std::path::PathBuf>) -> Option<String> {
+  // The file it is, however it was named: `more/../top` is `top`.
+  let file = &std::fs::canonicalize(file).ok()?;
+  if within.len() > INCLUDES_DEEP || within.contains(file) {
+    return None;
+  }
+  let text = std::fs::read_to_string(file).ok()?;
+  within.push(file.clone());
+  let found = config_in(&text, section, key, &mut |named| included_in(&config_path(named, file.parent())?, section, key, within));
+  within.pop();
+  found
 }
 
 /// The last value a configuration file's text gives `key` in `section` (`core`, or
-/// `merge "name"` with a subsection as the file writes it).
-fn config_in(text: &str, section: &str, key: &str) -> Option<String> {
-  let mut inside = false;
+/// `merge "name"` with a subsection as the file writes it). A file it includes is asked through
+/// `included`, where the line that names it stands: what it says is said there.
+fn config_in(text: &str, section: &str, key: &str, included: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+  let (mut inside, mut including) = (false, false);
   let mut found = None;
   let mut lines = text.lines();
   while let Some(line) = lines.next() {
     let line = line.trim_start();
     if let Some(header) = line.strip_prefix('[') {
-      inside = header.split(']').next().unwrap_or_default().trim().eq_ignore_ascii_case(section);
+      let header = header.split(']').next().unwrap_or_default().trim();
+      inside = same_section(header, section);
+      including = header.eq_ignore_ascii_case("include");
       continue;
     }
-    if !inside || line.starts_with(['#', ';']) {
+    if !(inside || including) || line.starts_with(['#', ';']) {
       continue;
     }
     let (name, mut value) = match line.split_once('=') {
@@ -87,7 +180,10 @@ fn config_in(text: &str, section: &str, key: &str) -> Option<String> {
         None => break,
       }
     }
-    if name.eq_ignore_ascii_case(key) {
+    if including && name.eq_ignore_ascii_case("path") {
+      found = included(&config_text(&value)).or(found);
+    }
+    if inside && name.eq_ignore_ascii_case(key) {
       found = Some(config_text(&value));
     }
   }
@@ -357,15 +453,26 @@ pub fn ident_env(role: &str, key: &str) -> Option<String> {
 
 /// The file of patterns Git ignores in every repository of this user's.
 pub fn global_excludes(root: &Path) -> Option<std::path::PathBuf> {
-  let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-  match config_value(root, "core", "excludesfile") {
+  users_file(root, "excludesfile", "ignore")
+}
+
+/// The file of attributes Git reads for every repository of this user's, below the tree's own.
+pub fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
+  users_file(root, "attributesfile", "attributes")
+}
+
+/// A file of the user's that `core.<key>` names, or else `git/<name>` where the user's
+/// configuration is kept.
+fn users_file(root: &Path, key: &str, name: &str) -> Option<std::path::PathBuf> {
+  let home = home();
+  match config_value(root, "core", key) {
     Some(path) => Some(match (path.strip_prefix("~/"), &home) {
       (Some(rest), Some(home)) => home.join(rest),
       _ => path.into(),
     }),
     None => {
       let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.map(|h| h.join(".config")))?;
-      Some(xdg.join("git").join("ignore"))
+      Some(xdg.join("git").join(name))
     }
   }
 }
@@ -1091,7 +1198,7 @@ pub fn export(store: &mut Store, id: &Id, repo: &Path, refname: &str) -> Result<
 
 #[cfg(test)]
 mod config_tests {
-  use super::{config_in, config_text};
+  use super::{config_in, config_in_file, config_key, config_text};
 
   /// A value is read as Git reads it (mizchi/newvcs#37: an alias with quotes in it lost one).
   #[test]
@@ -1112,12 +1219,45 @@ mod config_tests {
       assert_eq!(config_text(raw), wanted, "{raw}");
     }
     let text = "[user]\n\tname = A # me\n[Alias]\n\tco = checkout\n\tlong = log \\\n  --oneline\n; note\n\tco = switch\n[merge \"both\"]\n\tdriver = sh x %A\n[core]\n\tbare\n";
-    assert_eq!(config_in(text, "alias", "co").as_deref(), Some("switch"));
-    assert_eq!(config_in(text, "alias", "long").as_deref(), Some("log   --oneline"));
-    assert_eq!(config_in(text, "user", "name").as_deref(), Some("A"));
-    assert_eq!(config_in(text, "merge \"both\"", "driver").as_deref(), Some("sh x %A"));
-    assert_eq!(config_in(text, "core", "bare").as_deref(), Some("true"));
-    assert_eq!(config_in(text, "alias", "none"), None);
+    assert_eq!(config_in(text, "alias", "co", &mut |_| None).as_deref(), Some("switch"));
+    assert_eq!(config_in(text, "alias", "long", &mut |_| None).as_deref(), Some("log   --oneline"));
+    assert_eq!(config_in(text, "user", "name", &mut |_| None).as_deref(), Some("A"));
+    assert_eq!(config_in(text, "merge \"both\"", "driver", &mut |_| None).as_deref(), Some("sh x %A"));
+    assert_eq!(config_in(text, "core", "bare", &mut |_| None).as_deref(), Some("true"));
+    assert_eq!(config_in(text, "alias", "none", &mut |_| None), None);
+    // The part in quotes is a name as written; the section's own is one whatever its case.
+    assert_eq!(config_in(text, "Merge \"both\"", "Driver", &mut |_| None).as_deref(), Some("sh x %A"));
+    assert_eq!(config_in(text, "merge \"Both\"", "driver", &mut |_| None), None);
+    assert_eq!(config_key("merge.a.b.driver"), Some(("merge \"a.b\"".to_string(), "driver")));
+    assert_eq!(config_key("core.autocrlf"), Some(("core".to_string(), "autocrlf")));
+    assert_eq!(config_key("core"), None);
+  }
+
+  /// A file a configuration includes says what it says where it is included: before what
+  /// follows the line, after what precedes it. One that includes itself, however often, is
+  /// read once and the lookup ends; one that is not there says nothing.
+  #[test]
+  fn an_included_file_is_read_where_it_is_named_and_a_circle_ends() {
+    let dir = std::env::temp_dir().join(format!("nv-config-includes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("more")).unwrap();
+    let around = "\tpath = top\n\tpath = more/inner\n".repeat(6);
+    std::fs::write(
+      dir.join("top"),
+      format!("[a]\n\tearly = top\n\tlate = early in top\n[include]\n\tpath = nowhere\n{around}[a]\n\tlate = top\n"),
+    )
+    .unwrap();
+    std::fs::write(
+      dir.join("more").join("inner"),
+      format!("[a]\n\tearly = inner\n\tlate = inner\n\tonly = inner\n[include]\n\tpath = ../top\n{around}"),
+    )
+    .unwrap();
+    let of = |key: &str| config_in_file(&dir.join("top"), "a", key, 0);
+    assert_eq!(of("early").as_deref(), Some("inner"));
+    assert_eq!(of("late").as_deref(), Some("top"));
+    assert_eq!(of("only").as_deref(), Some("inner"));
+    assert_eq!(of("none"), None);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }
 

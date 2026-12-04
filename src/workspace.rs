@@ -2636,8 +2636,9 @@ pub fn signature(ws: &Workspace, role: &str) -> Result<String> {
   let own =
     |key: &str| config.lines().rev().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).map(str::to_string);
   let from_env = |key: &str| crate::git::ident_env(role, key);
-  let name = from_env("NAME").or_else(|| own("user.name")).or_else(|| crate::git::config_value(&ws.root, "user", "name"));
-  let email = from_env("EMAIL").or_else(|| own("user.email")).or_else(|| crate::git::config_value(&ws.root, "user", "email"));
+  let set = |key: &str| crate::git::configured(&ws.root, "user", key, || own(&format!("user.{key}")));
+  let name = from_env("NAME").or_else(|| set("name"));
+  let email = from_env("EMAIL").or_else(|| set("email"));
   // A commit is published under somebody's name. Git refuses to make one up, and so does this.
   let (Some(name), Some(email)) = (name, email) else {
     return Err(format!(

@@ -5,9 +5,11 @@
 //! three sides (`%S`, `%X`, `%Y`); it leaves the result in `%A`, and exits 0 where that is clean.
 //! A name the configuration does not define is the text merge, as with Git.
 //!
-//! The configuration is the workspace's own (`nv git config merge.<name>.driver <command>`),
-//! then Git's beside it and the user's: never the repository's files, so that what a merge runs
-//! is what whoever merges chose to run. The server runs none: a path a driver merges is a path
+//! The configuration is, as Git orders it, the environment's (`GIT_CONFIG_COUNT`), the workspace's
+//! own (`nv git config merge.<name>.driver <command>`) or Git's beside it, then the user's, each
+//! with the files it includes: never the repository's files, so that what a merge runs is what
+//! whoever merges chose to run. The attribute that names a driver is read where Git reads one:
+//! `.git/info/attributes` beside Git, the tree's `.gitattributes`, then the user's own file. The server runs none: a path a driver merges is a path
 //! whose push is refused when the ref changed it too, and the sync that follows runs the driver.
 
 use crate::Result;
@@ -18,35 +20,45 @@ use std::path::Path;
 pub fn command(root: &Path, name: &str) -> Option<String> {
   let key = format!("merge.{name}.driver");
   let own = std::fs::read_to_string(root.join(".nv").join("git-config")).unwrap_or_default();
-  own
-    .lines()
-    .rev()
-    .find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix('=').map(str::to_string))
-    .or_else(|| crate::git::config_value(root, &format!("merge \"{name}\""), "driver"))
+  crate::git::configured(root, &format!("merge \"{name}\""), "driver", || {
+    own.lines().rev().find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix('=').map(str::to_string))
+  })
 }
 
-/// How `.gitattributes` in the workspace says a path is merged.
+/// How a path in the workspace is merged, by the attributes Git would read for it there:
+/// `.git/info/attributes`, the `.gitattributes` on disk, the user's own file.
 pub fn merge_of(root: &Path, path: &[u8]) -> Merge {
-  crate::union::merge_of(|dir| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")), path)
+  let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+  crate::union::merge_of(file, &beyond(root), path)
 }
 
-/// The files among `paths` that `.gitattributes` in the workspace puts under a filter
-/// (`filter=<name>`), with the filter's name. Each attributes file is read once.
+/// The attribute files that are not of the tree: Git's own beside the workspace, and the user's
+/// (`core.attributesFile`, or `git/attributes` where the user's configuration is kept).
+fn beyond(root: &Path) -> crate::union::Beyond {
+  crate::union::Beyond {
+    above: std::fs::read(root.join(".git").join("info").join("attributes")).ok(),
+    below: crate::git::global_attributes(root).and_then(|file| std::fs::read(file).ok()),
+  }
+}
+
+/// The files among `paths` that the attributes Git would read in the workspace put under a
+/// filter (`filter=<name>`), with the filter's name. Each attributes file is read once.
 pub fn filtered<'a>(root: &Path, paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<(&'a [u8], String)> {
   use bstr::ByteSlice;
   let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
   // Only a file that says `filter`, or one that may set a macro the top file defines, can put a
   // path under one: the others are not parsed for every path, as nearly all are neither.
   let top = file(b"");
-  let macros = top.as_ref().is_some_and(|bytes| bytes.find(b"[attr]").is_some());
+  let mut beyond = beyond(root);
+  let macros = [&top, &beyond.above, &beyond.below].into_iter().flatten().any(|bytes| bytes.find(b"[attr]").is_some());
+  let speaks = |bytes: &Vec<u8>| macros || bytes.find(b"filter").is_some();
+  (beyond.above, beyond.below) = (beyond.above.filter(speaks), beyond.below.filter(speaks));
   let mut read: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = std::collections::HashMap::new();
   read.insert(Vec::new(), top);
   let mut found = Vec::new();
   for path in paths {
-    let attributes = |dir: &[u8]| {
-      read.entry(dir.to_vec()).or_insert_with(|| file(dir)).as_ref().filter(|bytes| macros || bytes.find(b"filter").is_some()).cloned()
-    };
-    if let Some(name) = crate::union::filter_of(attributes, path) {
+    let attributes = |dir: &[u8]| read.entry(dir.to_vec()).or_insert_with(|| file(dir)).as_ref().filter(|bytes| speaks(bytes)).cloned();
+    if let Some(name) = crate::union::filter_of(attributes, &beyond, path) {
       found.push((path, name));
     }
   }
@@ -191,4 +203,24 @@ fn run(root: &Path, command: &str, path: &[u8], base: &[u8], ours: &[u8], theirs
   })();
   let _ = std::fs::remove_dir_all(&at);
   done
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Beside Git, `.git/info/attributes` is read, above the `.gitattributes` on disk: whatever
+  /// the user's own file says, which is below both.
+  #[test]
+  fn gits_own_attributes_file_is_read_beside_it() {
+    let root = std::env::temp_dir().join(format!("nv-drivers-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git").join("info")).unwrap();
+    std::fs::write(root.join(".gitattributes"), "list.txt -merge\nplain.txt merge=tree\n").unwrap();
+    assert_eq!(merge_of(&root, b"list.txt"), Merge::Binary);
+    std::fs::write(root.join(".git").join("info").join("attributes"), "list.txt merge=union\n").unwrap();
+    assert_eq!(merge_of(&root, b"list.txt"), Merge::Union);
+    assert_eq!(merge_of(&root, b"plain.txt"), Merge::Driver("tree".to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+  }
 }

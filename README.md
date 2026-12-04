@@ -322,7 +322,21 @@ all of Git has it by keeping Git in the directory.
   in Git (`%O %A %B %L %P %S %X %Y`, the result left in `%A`, exit 0 where
   it is clean), wherever the workspace's configuration (`nv git config
   merge.<name>.driver <command>`) or Git's defines it, never the
-  repository's files; a name nobody defined is the text merge. `nv sync`
+  repository's files; a name nobody defined is the text merge. Git's
+  configuration is read where Git reads it and in its order: the
+  environment (`GIT_CONFIG_COUNT` with its keys and values), the
+  repository's `.git/config` beside Git or what `nv git config` set where
+  there is none, then the user's files, and with each the files it
+  includes (`include.path`), read where they are named. The attribute is
+  looked for in `.git/info/attributes` beside Git, then in the
+  `.gitattributes` on disk from the file's directory up, then in the
+  user's own file (`core.attributesFile`, or `git/attributes` under
+  `$XDG_CONFIG_HOME` or `~/.config`). Only the tree's `.gitattributes`
+  decide what the server merges: it cannot read the other two, and a push
+  states neither. `includeIf` is not followed and the system's files
+  (`/etc/gitconfig`, `/etc/gitattributes`) are not read; and line endings
+  (`text`, `eol`) are still taken from the tree's `.gitattributes` alone,
+  not from those two files outside it. `nv sync`
   runs a driver as `git merge` does, but there is no index to hold a path
   unmerged, and a file is unsettled for as long as it holds markers: a
   driver that says it could not merge and leaves no `<<<<<<< yours` line
@@ -785,7 +799,8 @@ has moved, and what it then lists is against the commit nv knows. Only the histo
 more when Git goes elsewhere. A file stored through a filter is known to
 be as committed only until it is touched; after that nv, which compares
 bytes, calls it changed where Git would run the filter and call it the
-same. Includes in Git's configuration are not followed.
+same. Of Git's configuration, `includeIf` is not followed and the system's
+file is not read; `include.path` and `GIT_CONFIG_COUNT` are.
 
 ## The model
 
@@ -1013,7 +1028,12 @@ before:
   between Git's markers, as a change not yet recorded, unless
   `.gitattributes` gives it `merge=union` (below); the sync exits 1,
   as `git pull` does, and `nv commit` refuses while a file from that sync
-  still holds the markers. What cannot be merged as text (a file one side
+  still holds the markers. A file that has both a line `<<<<<<< yours` and
+  a line `>>>>>>> theirs` is taken for one whoever wrote them: text that
+  shows a sync's markers at the start of lines (documentation of nv) is
+  not committed or pushed until the lines are indented or otherwise not
+  what a sync writes. Git's way out of that for its own markers, the
+  attribute `conflict-marker-size`, is not read. What cannot be merged as text (a file one side
   removed, a binary file, a file `.gitattributes` says is not merged)
   stops the sync with nothing touched. The way on
   from there is `nv restore <dir> pushed`: the workspace goes to the ref
@@ -2214,8 +2234,7 @@ a test or a Git case that failed first, most severe first:
 
 Not fixed, and in `TODO.md`: the rest of what the Git reviewer found of
 output and exit codes, a failed `merge` that leaves a staged file deleted
-where Git writes it back, places Git defines a driver that nv does not read
-(`include.path`, `GIT_CONFIG_COUNT`, `~/.config/git/attributes`), a ref
+where Git writes it back, a ref
 whose first commit has no rules taking the rules a union push states, ref
 names Git cannot hold, and the reviewer's timings: on 5,000 files and 43
 commits, a full `nv git log` takes 16 times Git's, `ls-tree -r` 8 times
@@ -2793,7 +2812,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 83):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2892,6 +2911,46 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
   and then removed** (case 80), as Git does by setting the state aside
   and putting it back. Nothing else is touched: a file staged as changed
   and removed stays removed, in Git too.
+- **A driver and the attribute that names it are found where Git finds
+  them** (case 81). nv read `.git/config`, the user's file and the
+  `.gitattributes` of the tree, and nothing else: a driver defined in a
+  file the user's configuration includes, or by `GIT_CONFIG_COUNT`, was
+  no driver, and a path given `merge=<name>` by the user's attributes
+  file or by `.git/info/attributes` was merged as text, where Git ran the
+  driver. All of Git's configuration that nv reads comes through the same
+  lookup, so the same holds of `user.name`, an alias, `core.autocrlf`,
+  `core.excludesFile` and `core.hooksPath`; and `nv git config <key>`
+  prints what the user's configuration says where the workspace says
+  nothing, as `git config` does (it printed nothing and exited 1). A file
+  that includes itself is read once; Git stops with an error there.
+  The lookup is one more variable of the environment asked for and the
+  real path of each file: on 20,000 files (4-core Linux VM, tmpfs, medians
+  of 15 in two rounds, the two binaries in turn) `nv status` took 29 and
+  32 ms before and 30 and 31 after, `snapshot --recorded` of one file 5.6
+  and 5.2 ms before and 5.1 and 4.9 after, starting Python included.
+- **A file staged after one's own commit stays staged when that commit
+  is pushed.** The catching-up that follows a push unstages what was
+  staged of a path the ref changed, since a commit of the staged copy
+  would take the ref's change out again. It counted the workspace's own
+  commit, now on the ref, as the ref's change: `git commit -am one`, an
+  edit, `git add`, `git push` left the file unstaged, with a line saying
+  the ref had changed it. What the workspace published is taken out
+  before the staged paths are looked at, as it already was before the
+  files are merged; a path someone else changed is in the way as before.
+- **A name of forty hex digits is the object of that id** (case 82),
+  whatever branch was given the same name: Git ignores the ref there and
+  warns, and nv took the branch, so `rev-parse`, `log` and `diff` of a
+  commit's id answered for another commit once a branch was named as it.
+  A branch named as the start of an id is still the branch, with Git's
+  warning; and a name that is two things is warned of once in a command,
+  not once for each time the command looked it up (`diff` said it thrice).
+- **What Git says first, where more than one thing is wrong** (case 83).
+  A `--diff-filter` with a letter Git has no kind of change for is Git's
+  error and exit 129, for `diff`, `log` and `show`, whatever else the
+  command names (it was refused as not spoken, exit 125, or answered as a
+  name that is nothing, 128). And a `merge` or `pull` that would only
+  move the branch forward prints `Updating <from>..<to>` before it finds
+  an edited or untracked file in the way, as Git does.
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The

@@ -1581,29 +1581,6 @@ fn arrive_from(
   let mut whole = workspace::whole_since(store, Some(tip), common)?;
   whole.extend(workspace::whole_since(store, ws.head, common)?);
   let mut theirs = diff_keeping(store, from, tip_root, &whole)?;
-  // What `nv git add` staged of a path the ref changed would be committed over what the ref
-  // brings (thirteenth round): refused, or, where it is too late for that, unstaged.
-  let staged = workspace::staged_apart(store, ws)?;
-  let hit: Vec<Vec<u8>> = staged.into_iter().filter(|p| theirs.iter().any(|(t, _)| paths_conflict(t, p))).collect();
-  if !hit.is_empty() {
-    let named = hit.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>();
-    if staging == Staging::Refuse && !resuming {
-      return Err(format!(
-        "these are staged with `nv git add`, and the ref changed them: {}. Nothing was touched.\nThe staged copy would not have what the ref brings, and a commit of it would take that out again: commit them first (`nv git commit`), or unstage them (`nv git restore --staged <path>`), then sync.",
-        named.join(", ")
-      ));
-    }
-    // What was staged is kept, as a state of its own, before it is unstaged: a staged copy that is
-    // not what is on disk would otherwise be in no file, index or state (second pass).
-    let entries = workspace::staged_entries(&ws.root, &hit);
-    let kept = Commit { parents: ws.head.into_iter().collect(), rest: rest_of_staged(author), changes: entries }.store(store)?;
-    root_of(store, &kept)?;
-    store.flush()?;
-    ws.log("unstaged", &kept)?;
-    workspace::unstage(&ws.root, &hit)?;
-    done.unstaged = named;
-    done.unstaged_kept = Some(kept);
-  }
   if published_from.is_some() {
     // A change of this workspace's landed commits, as the ref still has it, is no change of theirs.
     theirs.retain(|change| !own_on_ref.contains(change));
@@ -1629,6 +1606,31 @@ fn arrive_from(
   let landed: Vec<Change> = published.iter().filter(|p| theirs.contains(p)).cloned().collect();
   published.retain(|p| !landed.contains(p));
   theirs.retain(|t| !landed.contains(t));
+  // What `nv git add` staged of a path the ref changed would be committed over what the ref
+  // brings (thirteenth round): refused, or, where it is too late for that, unstaged. A change of
+  // this workspace's own that landed is not the ref's: what was staged after it stands on it
+  // (fourth pass: a push of one's own commit unstaged the file staged since).
+  let staged = workspace::staged_apart(store, ws)?;
+  let hit: Vec<Vec<u8>> = staged.into_iter().filter(|p| theirs.iter().any(|(t, _)| paths_conflict(t, p))).collect();
+  if !hit.is_empty() {
+    let named = hit.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>();
+    if staging == Staging::Refuse && !resuming {
+      return Err(format!(
+        "these are staged with `nv git add`, and the ref changed them: {}. Nothing was touched.\nThe staged copy would not have what the ref brings, and a commit of it would take that out again: commit them first (`nv git commit`), or unstage them (`nv git restore --staged <path>`), then sync.",
+        named.join(", ")
+      ));
+    }
+    // What was staged is kept, as a state of its own, before it is unstaged: a staged copy that is
+    // not what is on disk would otherwise be in no file, index or state (second pass).
+    let entries = workspace::staged_entries(&ws.root, &hit);
+    let kept = Commit { parents: ws.head.into_iter().collect(), rest: rest_of_staged(author), changes: entries }.store(store)?;
+    root_of(store, &kept)?;
+    store.flush()?;
+    ws.log("unstaged", &kept)?;
+    workspace::unstage(&ws.root, &hit)?;
+    done.unstaged = named;
+    done.unstaged_kept = Some(kept);
+  }
   if !published.is_empty() {
     // Commits published here and not pushed come out of this as one commit: said, not done silently.
     done.folded = chain(store)?;
