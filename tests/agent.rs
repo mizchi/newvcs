@@ -1456,7 +1456,10 @@ fn nothing_waits_for_ever() {
   let started = std::time::Instant::now();
   let (code, said) = code_of(
     &dir,
-    "perl -e 'use Fcntl qw(:flock); open(my $f, \">>\", \".nv/lock\") or die; flock($f, LOCK_EX) or die; sleep 30' & holder=$!; sleep 0.3; NV_LOCK_TIMEOUT=1 $NV snapshot . 2>&1; code=$?; kill $holder; exit $code",
+    // The command is started once the lock is held, however long that takes on a busy machine.
+    "perl -e 'use Fcntl qw(:flock); open(my $f, \">>\", \".nv/lock\") or die; flock($f, LOCK_EX) or die; open(my $g, \">\", \"$ENV{PWD}.held\") or die; close($g); sleep 30' & holder=$!; \
+     n=0; until [ -e \"$PWD.held\" ] || [ $n -ge 400 ]; do sleep 0.05; n=$((n+1)); done; \
+     NV_LOCK_TIMEOUT=1 $NV snapshot . 2>&1; code=$?; kill $holder; rm -f \"$PWD.held\"; exit $code",
   );
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("gave up waiting") && started.elapsed().as_secs() < 10, "{said}");

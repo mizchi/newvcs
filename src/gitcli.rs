@@ -851,8 +851,12 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
 fn git_ordered(store: &mut Store, dir: &Id) -> Res<Vec<(Vec<u8>, Entry)>> {
-  let mut entries: Vec<(Vec<u8>, Entry)> = load(store, dir)?.into_iter().collect();
-  entries.sort_by_cached_key(|(name, e)| [name.as_slice(), if e.is_dir() { b"/" } else { b"" }].concat());
+  let mut entries: Vec<(Vec<u8>, Entry)> = store.dir(dir)?.iter().map(|(name, entry)| (name.clone(), *entry)).collect();
+  fn as_git<'a>((name, entry): &'a (Vec<u8>, Entry)) -> impl Iterator<Item = u8> + 'a {
+    name.iter().copied().chain(entry.is_dir().then_some(b'/'))
+  }
+  // They come in the order of their names, which is Git's wherever no directory is compared.
+  entries.sort_by(|a, b| if a.1.is_dir() || b.1.is_dir() { as_git(a).cmp(as_git(b)) } else { a.0.cmp(&b.0) });
   Ok(entries)
 }
 
@@ -1553,17 +1557,23 @@ pub fn run(args: &[String]) -> i32 {
         );
       }
     }
-    if writes && workspace::undoing(&repo.ws).exists() {
-      return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
+    if workspace::undoing(&repo.ws).exists() {
+      if writes {
+        return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
+      }
+      // One that only looks goes on, and says what it is looking at (fourth pass: `git status`
+      // said nothing of it).
+      eprintln!("nv: {}; what is shown is half of it", workspace::UNDO_CUT_SHORT);
     }
     // Nor while an arrival is cut short: its files are half the ref's, and the sync that finishes
     // it writes them again from what it noted (the oracle of formal/stop: `git add` there staged
     // a file the arrival was still writing).
-    if writes && workspace::arriving(&repo.ws).exists() {
-      return fatal(
-        128,
-        "fatal: a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then",
-      );
+    if workspace::arriving(&repo.ws).exists() {
+      const CUT_SHORT: &str = "a sync was cut short while it was writing files here: `nv sync <dir>` (or `git pull --rebase`) finishes it, and nothing is staged or committed until then";
+      if writes {
+        return fatal(128, format!("fatal: {CUT_SHORT}"));
+      }
+      eprintln!("nv: {CUT_SHORT}; what is shown is half of it");
     }
     Ok(repo)
   };
@@ -4325,7 +4335,10 @@ fn entry_line(repo: &mut Repo, path: &[u8], entry: &Entry) -> Res<Vec<u8>> {
     MODE_GITLINK => hex(&entry.id[..20]),
     _ => repo.blob_oid(&entry.id)?,
   };
-  Ok([format!("{:06o} {} {oid}\t", entry.mode, kind_name(entry)).as_bytes(), &quoted(path, false), b"\n"].concat())
+  let mut line = format!("{:06o} {} {oid}\t", entry.mode, kind_name(entry)).into_bytes();
+  line.extend_from_slice(&quoted(path, false));
+  line.push(b'\n');
+  Ok(line)
 }
 
 fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -4390,15 +4403,23 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => true,
     Some(only) => path == only || (below && path.len() > only.len() && path.starts_with(only) && path[only.len()] == b'/'),
   };
+  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
+  let mut lines = Vec::new();
   for (path, entry) in entries.iter().filter(|(p, _)| wanted(p)) {
     // A path that was asked for by name is told from where the command was run, as Git tells it.
     let path = if only.is_some() && !by_path { repo.shown(path) } else { path.clone() };
     if names {
-      out(&[quoted(&path, false).as_slice(), b"\n"].concat());
+      lines.extend_from_slice(&quoted(&path, false));
+      lines.push(b'\n');
     } else {
-      out(&entry_line(&mut repo, &path, entry)?);
+      lines.extend_from_slice(&entry_line(&mut repo, &path, entry)?);
+    }
+    if lines.len() >= 64 << 10 {
+      out(&lines);
+      lines.clear();
     }
   }
+  out(&lines);
   Ok(0)
 }
 

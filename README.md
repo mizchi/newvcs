@@ -2148,7 +2148,8 @@ timings: on a generated tree of 20,000 files, under other load, `nv git
 status` took 1.3 to 1.75 times `git status`, where on oxc it is ahead, and
 a history with one commit of 20,000 files makes every full `nv git log`
 take 33 ms against Git's 2.1 (since mizchi/newvcs#34 a log no longer reads
-a commit's changes: see "Fixed since" there).
+a commit's changes, and since the store keeps its zstd contexts it is 3.7
+ms against Git's 2.4: see "Fixed since" there).
 
 **The thirteenth round** was given the build that added Git's verbs toward
 a server's ref (`fetch`, `pull --rebase`, `rebase --continue`), commits put
@@ -2899,6 +2900,64 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 80):
   that are gone. A checkout into a new directory, killed before the
   directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
   file it was making.
+- **A command that only looks says that an undo or a sync was cut
+  short.** `git status`, `diff`, `log` and the others that write nothing
+  went on as if nothing were the matter, where `add` and `commit` refuse;
+  now they say on stderr what was cut short and which command finishes
+  it, and show what there is.
+- **An object is read and written without making a zstd context for
+  it.** The reviewers' timings (a full `log` 16 times Git's, `fsck` 3.6
+  times, a diff of two revisions 4 times) came down to one thing: the
+  store made a compression context for each object it read or wrote and
+  let it go again, and on Linux that is 15 µs each time, where taking a
+  30-line file out of a context already made is 0.3 µs and putting one in
+  1.3 µs. Each thread now keeps one of each kind and resets it between
+  frames; one that worked on more than a megabyte is let go. Three
+  smaller things with it: `fsck` and `nv verify` threw away what they had
+  read after every object, and so read each chain of deltas from its
+  start for every link of it (they now hold 32 MB at most); an object's
+  kind and its bytes are one read, not two; `ls-tree` wrote each line by
+  itself. Every object read is still hashed, a delta's base too: leaving
+  the bases out took another fifth off the diff below, and "an object
+  read from the store is hashed before it is used" is worth more.
+
+  On a 4-core Linux VM, tmpfs, Git 2.43, no Git beside nv; medians of 15
+  runs, the three taken in turn, in two rounds. The first tree is 5,000
+  files of 30 lines in 50 directories and 42 commits that each change 100
+  of them; the second 20,000 files in 200 directories, committed at once,
+  and 40 commits of one file each.
+
+  | 5,000 files, 43 commits | Git | nv before | nv after |
+  | --- | ---: | ---: | ---: |
+  | `log` | 3.5, 2.3 ms | 5.3, 3.7 ms | 4.2, 2.9 ms |
+  | `ls-tree -r HEAD` | 4.8, 3.6 ms | 22.8, 17.0 ms | 11.8, 9.0 ms |
+  | `show --stat HEAD` | 7.9, 6.6 ms | 22.9, 20.7 ms | 11.3, 9.2 ms |
+  | `diff --stat HEAD~5 HEAD` | 21.6, 15.1 ms | 48.6, 36.7 ms | 14.2, 11.4 ms |
+  | `diff HEAD~20 HEAD` (2,000 files) | 74.6, 54.4 ms | 139.4, 127.2 ms | 37.8, 28.8 ms |
+  | `fsck` | 212, 206 ms | 1,025, 966 ms | 101, 93 ms |
+
+  | 20,000 files, 41 commits | Git | nv before | nv after |
+  | --- | ---: | ---: | ---: |
+  | `log` | 2.3, 2.4 ms | 4.3, 4.6 ms | 3.6, 3.8 ms |
+  | `ls-tree -r HEAD` | 9.3, 9.1 ms | 28.7, 25.1 ms | 24.3, 18.9 ms |
+  | `show --stat HEAD` | 2.3, 1.9 ms | 3.5, 2.9 ms | 3.3, 2.7 ms |
+  | `diff HEAD~20 HEAD` | 3.5, 3.6 ms | 6.0, 5.9 ms | 4.2, 4.4 ms |
+  | `fsck` | 61, 57 ms | 65, 68 ms | 40, 41 ms |
+
+  On the first tree, medians of 7, each in a copy of its own: `switch` to
+  a branch 20 commits back and forth again 94 ms before and 67 after
+  (Git 52), `reset --hard` over the same 113 and 80 (Git 43), and the
+  first checkout of the 5,000 files from a store that has made none 240
+  ms before and 83 after. With the 222 commits this checkout of newvcs
+  has, three rounds: `nv import` 814 to 981 ms before and 762 to 911
+  after, `nv verify` 909 to 1,118 and 276 to 289, the first `nv checkout`
+  of its tree 62 to 91 and 48 to 57, publishing 53 snapshots of one file
+  7 to 8 and 4 to 5; `snapshot --recorded` 5 ms both ways. What is still
+  behind Git: `ls-tree -r`, at about twice, `reset --hard` at 1.9 times,
+  `switch` at 1.3, and the 0.5 to 1 ms more that starting nv takes.
+  Every other number in this README for an operation that reads or
+  writes objects is older than this change, and was not measured again:
+  oxc and the other repositories were not at hand.
 
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 

@@ -3234,6 +3234,9 @@ fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
     assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
     run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
     assert!(root.join("w2/.nv/arriving").exists(), "the kill came after the note");
+    // What only looks says that it is looking at half a sync.
+    let (code, said) = run("w2", "$NV git status --porcelain 2>&1 >/dev/null");
+    assert!(code == 0 && said.contains("a sync was cut short") && said.contains("git pull --rebase"), "{said}");
     let (code, said) = run("w2", finish);
     assert_eq!(code, 0, "{finish}: {said}");
     let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
@@ -3395,6 +3398,14 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
   assert!(conflicts.contains("a.txt"));
   run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
   assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  // A command that only looks says that what it shows is half an undo (fourth pass: `git status`
+  // said nothing of it), on its second channel, and changes nothing.
+  for command in ["$NV git status --porcelain", "$NV git diff --stat", "$NV git log -1 --oneline"] {
+    let (code, said) = run("w2", &format!("{command} 2>&1 >/dev/null"));
+    assert_eq!(code, 0, "{command}: {said}");
+    assert!(said.contains("an undo of the last catching-up was cut short") && said.contains("git rebase --abort"), "{command}: {said}");
+    assert!(root.join("w2/.nv/undoing").exists(), "{command}");
+  }
   for command in ["$NV git pull --rebase", "$NV sync .", "$NV git push", "$NV push ."] {
     let (code, said) = run("w2", &format!("{command} 2>&1"));
     assert_ne!(code, 0, "{command}: {said}");
