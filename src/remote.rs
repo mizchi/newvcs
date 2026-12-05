@@ -2574,7 +2574,15 @@ compared
   let based = ws.base;
   (ws.pushed, ws.seq, ws.base, ws.head) = (Some(tip), seq, Some(base), Some(head));
   placed.into_index(&mut index);
+  // The commits that came, then where the workspace stands and its log, on the disk before the
+  // note goes: on a file system that keeps renames in no order, the note's removal could reach
+  // the disk and the workspace's file not, and the workspace stand where it was before the sync,
+  // its files the arrival's: a change of its own that would undo the others' work
+  // (`formal/crash`, the weak file system).
+  store.durable()?;
+  ws.published.store(true, std::sync::atomic::Ordering::Relaxed);
   ws.adopt(&mut index)?;
+  ws.sync_log()?;
   workspace::take_branch_along(store, ws, based)?;
   crate::limits::die_at("arrive-head");
   let _ = arrival_done(ws);

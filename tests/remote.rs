@@ -5137,3 +5137,24 @@ fn an_arrival_finished_after_the_machine_went_down_writes_its_files_again() {
     assert!(!status.contains("other.txt"), "{point}: {status}");
   }
 }
+
+/// A file system that keeps renames in no order may keep the removal of the note of an arrival
+/// and leave the workspace's file empty. The copy kept of it says where the sync went, not where
+/// the workspace stood before it: else the arrival's files are a change of its own, and its next
+/// commit undoes the others' work (`formal/crash`, the weak file system).
+#[test]
+fn a_workspace_file_a_crash_emptied_after_a_sync_stands_where_the_sync_went() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("emptied-after-a-sync");
+  assert_eq!(run("w1", "echo theirs > other.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w2", "test ! -e .nv/arriving && : > .nv/workspace").0, 0);
+  let (code, said) = run("w2", "$NV git status --short");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("other.txt"), "the arrival is not a change of this workspace's: {said}");
+  let (code, said) = run("w2", "$NV git log --format=%s -1");
+  assert_eq!((code, said.lines().last().unwrap_or_default()), (0, "w1"), "{said}");
+}

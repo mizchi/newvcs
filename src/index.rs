@@ -114,6 +114,13 @@ impl Seen {
 impl Index {
   /// Open the index kept in a workspace's metadata directory. A missing or
   /// damaged file is an empty index: everything is then looked at afresh.
+  /// Whether the index in `dir` was written in another boot of the machine: the machine went
+  /// down since, and the index may be ahead of where the workspace's file says it stands.
+  pub fn of_another_boot(dir: &Path) -> bool {
+    (dir.join("index").exists() || dir.join("index.log").exists())
+      && crate::boot_id().is_some_and(|now| std::fs::read_to_string(dir.join(BOOT)).map_or(true, |then| then.trim() != now))
+  }
+
   /// An index that vouches for nothing, written whole when it is saved.
   pub fn empty(dir: &Path) -> Index {
     Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), in_doubt: true }

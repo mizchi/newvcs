@@ -2382,3 +2382,18 @@ fn a_workspace_file_a_crash_left_empty_is_taken_from_the_last_commit() {
   ok(&dir, "$NV commit . third >/dev/null");
   assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
 }
+
+/// A file system that keeps writes in no order (APFS) may keep the index's log of a snapshot and
+/// lose the workspace's file that named it: after the restart the index is ahead of the head, and
+/// a file it calls unchanged is an edit the head does not have (`tools/crash-states.py`, the weak
+/// model, `nv snapshot`).
+#[test]
+fn an_index_a_crash_left_ahead_of_the_head_is_made_the_heads_again() {
+  let dir = workspace("crash-index-ahead");
+  ok(&dir, "$NV status . >/dev/null && cp .nv/workspace .nv/ws.before");
+  ok(&dir, "echo edited > d/x.txt && $NV snapshot . >/dev/null");
+  // What the crash kept: the index and its log, the workspace's file as it was, a restart.
+  ok(&dir, "mv .nv/ws.before .nv/workspace && echo a-boot-before-the-crash > .nv/index.boot");
+  assert_eq!(ok(&dir, "$NV git status --short"), "M d/x.txt");
+  assert_eq!(ok(&dir, "$NV git diff --stat | tail -1"), "1 file changed, 1 insertion(+), 1 deletion(-)");
+}

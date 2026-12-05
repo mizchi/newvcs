@@ -481,6 +481,12 @@ impl Workspace {
       crate::write_durable(&self.root.join(META).join("workspace"), &text)?;
       crate::write_synced(&self.root.join(META).join(KEPT_WORKSPACE), &text)
     } else {
+      // A workspace that has not committed, pushed or synced yet has its copy all the same: where
+      // it was made.
+      let kept = self.root.join(META).join(KEPT_WORKSPACE);
+      if !kept.exists() {
+        crate::write_synced(&kept, &text)?;
+      }
       crate::write_whole(&self.root.join(META).join("workspace"), text)
     }
   }
@@ -5091,7 +5097,10 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
 pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   let missing = |store: &Store, id: Option<Id>| id.is_some_and(|id| !store.contains(&id));
   let gone = missing(store, ws.head) || missing(store, ws.base);
-  if !gone && !ws.fell_back {
+  // A file system that keeps writes in no order (APFS) may have kept the index's log and lost the
+  // workspace's file that named the snapshot it was written for: what the index says a file holds
+  // is then not what the head has.
+  if !gone && !ws.fell_back && !Index::of_another_boot(&ws.root.join(META)) {
     return Ok(());
   }
   let lost = ws.head.or(ws.base);
