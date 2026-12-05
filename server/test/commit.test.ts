@@ -60,6 +60,25 @@ test("names Windows takes for others are refused, or folded together", () => {
   }
 });
 
+test("the check of .git folds as the check of two names does, and both leave out what HFS+ does", () => {
+  // Round 15, the same as the end of `manifest::tests` on reserved names: `.gıt/hooks/x` was taken
+  // where `d/git` and `d/gıt` were one name, and a link `x\u200c` was taken beside `x/f`.
+  for (const name of [".g\u0131t", ".G\u0131T"]) assert.ok(!nameOk(text(name)), name);
+  assert.ok(modulesLink(".g\u0131tmodules", 0o120000));
+  for (const [one, other] of [["x", "x\u200c"], ["x", "\ufeffX"], ["git", "g\u0131t"], ["a\u202ab", "AB"], ["d/x", "d/x\u206a"]]) {
+    assert.equal(folded(one!), folded(other!), `${one} and ${other}`);
+  }
+});
+
+test("a commit may remove a name and set the one a case-folding file system takes for it", () => {
+  // Round 15: a rename only in case in one commit was refused.
+  const id = new Uint8Array(32).fill(5);
+  const renamed = { ...pinned, changes: [{ path: text("README"), entry: null }, { path: text("readme"), entry: { mode: 0o100644, id } }] };
+  assert.deepEqual(decode(encode(renamed)).changes.length, 2);
+  const both = { ...pinned, changes: [{ path: text("README"), entry: { mode: 0o100644, id } }, { path: text("readme"), entry: { mode: 0o100644, id } }] };
+  assert.throws(() => decode(encode(both)), /differ only in case/);
+});
+
 test("moving a commit to another parent changes its id and nothing else", () => {
   const moved = { ...pinned, parents: [new Uint8Array(32).fill(0x33)] };
   assert.notEqual(hex(idOf(encode(moved))), hex(idOf(encode(pinned))));

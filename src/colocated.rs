@@ -16,7 +16,6 @@
 //! The one way nv moves first is by catching up with a server (`nv sync`).
 //! Git is then brought along (`mirror`).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::commit::{Commit, root_of};
@@ -264,7 +263,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run git: {e}"))?;
-      child.stdin.take().expect("piped").write_all(&lines).map_err(|e| e.to_string())?;
+      feed(&mut child, &lines)?;
       if !child.wait().map_err(|e| e.to_string())?.success() {
         return Err("git would not take the changes into its index".into());
       }
@@ -542,7 +541,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .stderr(std::process::Stdio::piped())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
-    child.stdin.take().expect("piped").write_all(paths).map_err(|e| e.to_string())?;
+    feed(&mut child, paths)?;
     child.wait_with_output().map_err(|e| e.to_string())
   };
   // Whether the user has anything staged of their own. If not, the commit is the plain one, of the
@@ -606,8 +605,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
     let listing: Vec<u8> = unknown.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    child.stdin.take().expect("piped").write_all(&listing).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    feed(&mut child, &listing)?;
+    let out = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
     left_out.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
   }
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> =
@@ -704,7 +703,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     // SAFETY: `setsid` is safe to call between fork and exec.
     unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
-    child.stdin.take().expect("piped").write_all(&listed(&all)).map_err(|e| e.to_string())?;
+    feed(&mut child, &listed(&all))?;
     child.wait_with_output().map_err(|e| e.to_string())?
   };
   let (branch, after) = git_head(&dir);
@@ -753,10 +752,38 @@ fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> 
     .spawn()
     .map_err(|e| format!("cannot run git: {e}"))?;
   let listing: Vec<u8> = on_disk.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-  child.stdin.take().expect("piped").write_all(&listing).map_err(|e| e.to_string())?;
-  let ignored = child.wait_with_output().map_err(|e| e.to_string())?;
+  feed(&mut child, &listing)?;
+  let ignored = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
   let ignored: std::collections::HashSet<&[u8]> = ignored.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).collect();
   Ok(on_disk.into_iter().filter(|path| ignored.contains(path.as_slice())).collect())
+}
+
+/// What `git check-ignore` said, which exits 0 where it names some, and 1 where it names none:
+/// anything else is no answer, and a file taken for not left out because of it would be published.
+fn answered(out: std::process::Output) -> Result<std::process::Output> {
+  match out.status.code() {
+    Some(0 | 1) => Ok(out),
+    _ => Err(format!("git check-ignore did not answer ({})", out.status)),
+  }
+}
+
+/// What a Git command is handed on its input. One that stopped reading (it failed, or found its
+/// lock taken) closes the pipe: that is said by its exit and what it wrote, which the caller
+/// reads, not by a signal that ends nv with nothing said (a test under load: exit 141 after
+/// "took in Git's commits").
+fn feed(child: &mut std::process::Child, bytes: &[u8]) -> Result<()> {
+  use std::io::Write;
+  let Some(mut input) = child.stdin.take() else { return Ok(()) };
+  // SAFETY: the disposition of SIGPIPE is put back as it was once the write is done.
+  let was = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+  let wrote = input.write_all(bytes);
+  drop(input);
+  // SAFETY: as above.
+  unsafe { libc::signal(libc::SIGPIPE, was) };
+  match wrote {
+    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+    other => other.map_err(|e| e.to_string()),
+  }
 }
 
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
@@ -901,7 +928,7 @@ fn bring_index_up(root: &Path, ours: bool) -> Result<()> {
       .stderr(std::process::Stdio::null())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
-    child.stdin.take().expect("piped").write_all(&paths).map_err(|e| e.to_string())?;
+    feed(&mut child, &paths)?;
     child.wait().map_err(|e| e.to_string())?;
   }
   let _ = std::fs::remove_file(note);

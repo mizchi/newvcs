@@ -89,12 +89,17 @@ pub fn start(root: &Path) -> Result<String> {
   // A session of its own: closing the terminal it was started from does not stop it.
   // SAFETY: `setsid` is safe to call between fork and exec.
   unsafe { command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
-  let child = command.spawn().map_err(|e| format!("cannot start a watcher: {e}"))?;
+  let mut child = command.spawn().map_err(|e| format!("cannot start a watcher: {e}"))?;
   let asked = Instant::now();
-  let ready = || std::fs::read_to_string(meta.join("watch.pid")).is_ok_and(|pid| pid.trim() == child.id().to_string());
+  let id = child.id().to_string();
+  let ready = || std::fs::read_to_string(meta.join("watch.pid")).is_ok_and(|pid| pid.trim() == id);
   while !ready() {
     if asked.elapsed() > Duration::from_secs(30) {
       return Err(format!("the watcher did not come up; see {}", meta.join("watch.log").display()));
+    }
+    // One that ended before it was ready never will be (fifteenth round: waited for all the same).
+    if let Ok(Some(ended)) = child.try_wait() {
+      return Err(format!("the watcher ended as it started ({ended}); see {}", meta.join("watch.log").display()));
     }
     std::thread::sleep(Duration::from_millis(2));
   }
@@ -185,7 +190,9 @@ pub fn caught_up(root: &Path, within: Duration) -> Caught {
   ensure(root);
   let meta = root.join(".nv");
   if !alive(root) {
-    return Caught::Unwatched;
+    // Meant to be running and not: nobody has reported what was written since it stopped
+    // (fifteenth round: taken for a workspace nobody watches, and every write believed reported).
+    return if expected(root) { Caught::Behind } else { Caught::Unwatched };
   }
   let question = meta.join(format!("asked-{}", std::process::id()));
   if std::fs::write(&question, b"").is_err() {

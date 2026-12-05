@@ -1499,6 +1499,47 @@ content and refuses every push of a new client ("names contents this
 repository was not sent"), and the client says so; a new server takes
 both.
 
+### What a ref may hold, and what a push looks like
+
+What the fifteenth round's server reviewer asked to have written down:
+
+- **Names.** Two names are one on a ref, and the second is refused, when
+  a file system that folds them takes them for one: case folded in full
+  (`ß` and `SS`, `ı` and `I`), composed and decomposed characters (APFS,
+  HFS+), the characters HFS+ leaves out of a name (U+200C to U+200F,
+  U+202A to U+202E, U+206A to U+206F, U+FEFF), and what NTFS drops or
+  stops at (dots and spaces at the end, a `:` and what follows). The check
+  of `.git`, `.nv` and a link at `.gitmodules` folds further, through
+  Unicode compatibility (`ｇｉｔ`) and NTFS's short names (`GIT~1`),
+  since a name that is any of those to some program is refused whether or
+  not a file system takes it so; two names of one ref are compared only
+  as file systems compare them. A backslash, a `:` stream, and NTFS's
+  reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
+  Windows, and Git takes them.
+- **A file where a directory is to be.** A change at `x/y` where the ref
+  has a file `x` replaces the file: `x` is gone from the tree that
+  follows, as when Git writes a directory where a file was.
+- **A rename only in case** (`README` to `readme`) in one commit is a
+  removal and an addition, and is pushed as one; two commits that each
+  hold one of the spellings, the first never removed, are refused.
+- **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
+  its body frames (a little-endian u32 of the length, then the bytes):
+  the `M` commits, oldest first, each on the one before; with
+  `stated=1`, one frame of JSON saying, for the paths the commits change
+  that `.gitattributes` merges by union, what each was at the chain's
+  base and the rules above it, so that the server can merge them; then
+  the contents the commits name. With `z=1` each content is a byte, 0 for
+  the bytes as they are or 1 for a zstd frame, which then follows a u32
+  of its length. A frame is one zstd frame with nothing after it, no
+  dictionary, no checksum, a window of 16 MB at most, and exactly the
+  bytes it said it holds; anything else is refused (`server/unpacker`).
+  A client takes a frame the server hands it when it unpacks to exactly
+  the bytes it was said to hold, 16 MB at most, and those hash to the
+  content's name; what the server took, a client can read.
+- **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
+  the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
+  where no key has that label.
+
 ## Against Git, with writers in each other's way
 
 Sixteen working copies of playwright, each committing to its own file and
@@ -3768,6 +3809,98 @@ again in the second Git's index had recorded it in, with the same size,
 was left out of `nv commit`, because nv's copy of Git's index was newer
 than its records and Git took the file for unchanged.
 
+### The fifteenth round, and a model of going back
+
+Four reviewers who had not written the code: one at the server with its
+address alone, one driving syncs between writers at random, one
+recording at random against a model of the files of its own, one with
+real Git in a twin directory. Beside them, `formal/loss`: a model in TLA+
+of recording, committing, pushing, syncing, setting aside and going back,
+with a kill inside each command that writes files, and three invariants:
+no edit of anyone's is lost, nothing someone else pushed is undone without
+`before-sync`, and nothing written is lost to what a command left half
+done. Its README says what it holds, how far it was checked, and which of
+nv's choices each counterexample needs. Each fix below has a test that
+failed first.
+
+Found by the model and the sync reviewer together:
+
+- **A workspace whose own records reach the root went back past a sync.**
+  The writer of a ref's first commit, or any workspace that recorded
+  every state below one, could restore a state from before its last sync:
+  its files on top of what came were a revert of the other writers' work
+  that nobody asked for. Whether a state is the workspace's own to go back
+  to now counts what it made, never what a sync brought, and reaching the
+  root is not enough.
+- **A setting aside killed half-way left the ref's files on the
+  workspace's own commit.** `nv restore <dir> pushed` killed after the
+  files were written left the head where it was; the next snapshot took
+  the ref's files for a change of the workspace's. It is now one write:
+  a note before the first file, the head and the index after the last.
+- **A restore killed half-way was recorded as it stood.** The next
+  snapshot took the half-written files for an edit of the old head, and a
+  later restore over it undid someone else's work. A restore notes what
+  it goes to before it writes (`.nv/restoring`); until the same restore
+  is run again and finishes, nothing is recorded, and every command says
+  how to finish it. An edit made in between is kept, as a state of its
+  own, by the restore that finishes.
+
+Found by the sync reviewer:
+
+- **A stop after a push that never reached the server outlived its
+  settling.** A push killed before it was sent, another writer's change to
+  the same line, and a sync that stopped there: the commit the sync stopped
+  at was not taken for one to complete, since a push not heard back from
+  might have carried it, though the sync had made it again on top of the
+  ref. `git commit -m` made a commit of its own, and the notes of the stop
+  stayed, to name old commits in a later settling's trailer. Only a commit
+  that push carried is held back now.
+- **A push not heard back from left no way out where the ref had removed
+  its file.** Push and sync advised setting the work aside, which was
+  refused while the push might still land, and stayed refused. A push now
+  sends the push not heard back from again, as it was, after the same
+  position: the server answers one that landed with where it landed, and
+  checks one that did not against everything since, which only grows. A
+  refusal means it never lands, and the note goes; landed, it is found on
+  the ref as before.
+
+Found by the server reviewer:
+
+- **Names HFS+ takes for one were two on a ref.** HFS+ leaves out of a
+  name the characters Unicode ignores (U+200C to U+200F, U+202A to
+  U+202E, U+206A to U+206F, U+FEFF), and `ı` folds to `i` after NFKC there;
+  `.gıt` was a name a tree could have and macOS writes as `.git`. Both
+  sides fold them out now (`manifest::fold_name`, `folded` in
+  `server/src/commit.ts`, fold version 3, which a server applies to a
+  ref's kept names the first time it opens it).
+- **A rename only in case within one commit was refused** by the server's
+  decoder, which took the removal and the addition for two spellings on
+  one ref. A removal is not a spelling.
+- **A content whose zstd frame carries a wrong checksum was taken.** The
+  server's unpacker does not read a checksum; the client's does, and
+  refused the content on every clone of the ref after it. A client never
+  makes one (a content's name is its checksum), and the server now refuses
+  a frame that says it has one.
+
+Found by the reviewer recording at random:
+
+- **A copy made with `cp -a` lost an edit** whose size and time had been
+  put back (below, under "Not done").
+- **`--recorded` trusted a watcher that could not be started.** One meant
+  to run that would not start (a directory nv may not list) was taken for
+  no watcher at all: every write was believed reported, after half a
+  minute of waiting for it, and a mark named a state without an edit on
+  disk. Such a watcher is not believed now, and the command walks; one
+  that ends as it starts is not waited for.
+- **A restore stopped half-way at a directory it could list and not go
+  into** (mode 644): what came before it was written. Such a directory is
+  found before the first file now, as one that cannot be listed is.
+- **A checkout of part of a tree refused its commit's id**, where `base`
+  named it. What `base` and `pushed` name is taken by id too.
+
+What the round left as it is: commands that only look write caches and
+notes in `.nv` (under "Not done").
+
 ## Why these choices
 
 Measured on real histories before any of this was written (the tools are
@@ -3911,7 +4044,9 @@ none of it and says nothing: part of a listing reads as all of one.
 - After a push that was not heard back from, `restore pushed`, `restore before-sync` and
   `nv git commit --amend` are refused until the workspace knows where it stands: a push that
   is answered, or a sync that finds the push's commits on the ref. A push that never reached
-  the server is known only by pushing again.
+  the server is known only by pushing again, which sends it again as it was and hears whether
+  it lands or is refused; a sync does not send it, and leaves the workspace unsure. A commit
+  a sync made again on top of the ref is not one the push carried, and settles as any.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case both
@@ -4025,9 +4160,32 @@ none of it and says nothing: part of a listing reads as all of one.
   workspace, is.
 - `nv fork` fails when the tree holds a file or directory that may not be
   read.
-- A file rewritten with its size and time put back *while* a copy of the
-  workspace is made by something other than `nv fork` (`cp -a`) can go
-  unseen in the copy.
+- A command given `--recorded` waits at most 2 s for a running watcher to
+  say it has caught up, and up to 30 s for one it starts (less when the
+  watcher ends as it starts); a watcher that does not answer, or one meant
+  to run that cannot be started, is not believed, and the command looks
+  at every file. `--tracked` waits for nobody: it looks at every file the
+  index knows itself. A reported `.gitignore` or `.nv/exclude` makes the
+  next look a look at everything, since what is left out changed.
+- A file nv tracks that it may no longer read is kept in each new state
+  as it was last recorded, and said on stderr; it is not taken for gone.
+- A copy of the workspace made by something other than `nv fork` (`cp -a`)
+  reads every file the first time it is looked at, as Git does in a copy:
+  its index says nothing anybody brought up to date, and a file edited with
+  its size and time put back is told apart only by the time it last
+  changed, which a copy does not keep (fifteenth round: one copy in eight
+  lost such an edit). A fork brings its index up to date before it copies,
+  and trusts it.
+- A command that only looks leaves what is recorded as it was, and may
+  still write in `.nv` what can be worked out again from it: the tree of a
+  commit (`objects.seg`, `roots.map`), Git's id of an object (`git.map`),
+  the times of files the index learnt by looking (`index.log`), the store's
+  `.idx` files, and, under `nv git`, the note of snapshots set aside to
+  show them as Git would (`folded`), which nv's own commands take up again.
+  `since --recorded` starts a watcher that should be running. None of it
+  is a state, a change or a ref; all of it is a cache or a note, and a
+  store copied before and after holds the same states, though not the
+  same bytes.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
@@ -4065,7 +4223,23 @@ none of it and says nothing: part of a listing reads as all of one.
   (the macOS job's Git and the Linux one's disagreed, which is how it was
   found).
 - `~N` counts recorded states, not restores: a restore is undone with the
-  id it printed, not with `~1`.
+  id it printed, not with `~1`. Nor syncs: `~0` is the newest state the
+  workspace recorded, which after a sync is not where it stands, so that
+  after two snapshots and a sync `~1` is the first snapshot.
+- A push that had to catch up first (its commits put on a newer tip by
+  the server, or a sync before it) leaves no sync to undo: `before-sync`
+  undoes `nv sync` and `git pull`, and says there is nothing after a
+  push. Undoing a sync moves what the workspace believes of the ref back
+  with it (`origin/<ref>` included); it is the one way a ref goes back as
+  a workspace sees it, and only to where that workspace saw it before.
+- A state set aside by `nv restore <dir> pushed` holds the commits that
+  were not pushed: restoring it puts the workspace back on them, its last
+  commit included, as it was before it set them aside, and an amended
+  commit set aside comes back as it was set aside.
+- After `nv sync` stops, Git's verbs go on as at a `pull --rebase` that
+  stopped: `git add` the settled file and `git rebase --continue`, or
+  `git commit -m <message>`; while a file is not yet added both refuse,
+  with Git's words for a commit with unmerged files.
 - The server keeps each content compressed by itself (35 MB where Git's
   pack is 17, for 300 commits of oxc): the delta chains of the local store
   do not exist there, a large file sent by itself is kept as it is, and

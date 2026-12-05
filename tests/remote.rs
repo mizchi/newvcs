@@ -4901,3 +4901,194 @@ fn git_pull_rebase_over_changes_not_committed_is_refused_as_git_refuses_it() {
   let (code, said) = run("w2", "echo n > new.txt && $NV git pull --rebase -q && cat a.txt new.txt");
   assert_eq!((code, said.as_str()), (0, "1\n2\n3\n4\n5\n6 by w1\nn\n"));
 }
+
+/// The data loss the eleventh round saw once and nobody made again, found by reading the walk
+/// `restore` makes for `formal/loss`: a workspace that made the ref's first commit itself, and so
+/// had logged every commit below an old state (its own, and the tips it synced to), was let go
+/// back to that state after catching up, and its files undid what another writer had pushed.
+#[test]
+fn the_writer_of_the_first_commit_does_not_go_back_past_a_sync_either() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-first-writer");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/first-writer-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "w@example.com"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let made = "$NV git init -q . && echo s > shared.txt && echo a > a.txt && $NV commit . first >/dev/null \
+              && $NV remote . $URL main >/dev/null && $NV push . >/dev/null";
+  assert_eq!(run("ann", made), (0, String::new()));
+  assert_eq!(run(".", "$NV clone $URL main bob >/dev/null").0, 0);
+  let (code, state) = run("ann", "echo draft > a.txt && $NV snapshot . | cut -d' ' -f1 && echo a > a.txt");
+  assert_eq!(code, 0, "{state}");
+  assert_eq!(run("bob", "echo bob > shared.txt && $NV commit . bob >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("ann", "$NV sync . >/dev/null && cat shared.txt"), (0, "bob\n".to_string()));
+  let (code, said) = run("ann", &format!("$NV restore . {}", state.trim()));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("before-sync"), "{said}");
+  assert_eq!(run("ann", "cat shared.txt a.txt"), (0, "bob\na\n".to_string()));
+}
+
+/// Found by `formal/loss`: `restore pushed` killed once the files were the ref's and before the
+/// workspace stood on the ref's commit left it on its own commits with the ref's files, neither
+/// what was nor what was meant: the next commit undid the commits set aside, and a push published
+/// them and their undoing.
+#[test]
+fn a_setting_aside_killed_half_way_leaves_what_was_or_what_was_meant() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("aside-killed");
+  assert_eq!(run("w1", "sed -i 's/^1$/mine/' a.txt && $NV commit . mine >/dev/null").0, 0);
+  run("w1", "NV_DIE_AT=set-aside-restored $NV restore . pushed >/dev/null 2>&1; true");
+  assert_eq!(run("w1", "head -1 a.txt").1, "1\n");
+  let (code, said) = run("w1", "$NV pending .");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("mine"), "the commit set aside is not still to be pushed: {said}");
+  assert_eq!(run("w1", "echo n > n.txt && $NV commit . n >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV git log --format=%s").1, "n\ninit\n");
+  // Killed while it writes the files: nothing is recorded until `restore pushed` finishes it.
+  assert_eq!(run("w1", "sed -i 's/^2$/again/' a.txt && $NV commit . again >/dev/null && echo u > u.txt").0, 0);
+  run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; true");
+  let (code, said) = run("w1", "$NV commit . more");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short") && said.contains("nv restore <dir> pushed"), "{said}");
+  let (code, said) = run("w1", "$NV restore . pushed");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("set aside as"), "what was set aside is named: {said}");
+  assert_eq!(
+    run("w1", "sed -n 2p a.txt; ls u.txt 2>&1 >/dev/null | wc -l; $NV pending .").1,
+    "2\n1\nnothing committed here that is not pushed\n"
+  );
+}
+
+/// Found by `formal/loss`: a restore killed after it wrote the files and before it said where the
+/// workspace was left it saying it was at the state it went from. The next sync recorded the files
+/// written as a change of that state's, and once that state was the ref's commit (gone to after a
+/// sync was undone), the change was the undoing of another writer's push, and a restore of it a
+/// way to publish that. A restore cut short is now finished before anything is recorded.
+#[test]
+fn a_restore_killed_half_way_is_finished_before_anything_is_recorded() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("restore-killed");
+  assert_eq!(run("w2", "echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, tip) = run("w1", "$NV sync . >/dev/null && sed -n 's/^base //p' .nv/workspace");
+  assert_eq!(code, 0, "{tip}");
+  let tip = tip.trim();
+  assert_eq!(run("w1", &format!("$NV restore . before-sync >/dev/null && $NV restore . {tip} >/dev/null && cat b.txt")).1, "theirs\n");
+  run("w1", "NV_DIE_AT=restore-written $NV restore . base >/dev/null 2>&1; true");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short") && said.contains("nv restore"), "{said}");
+  let (code, said) = run("w1", "$NV restore . base && cat b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("x\n"), "{said}");
+  assert_eq!(run("w1", "$NV sync . >/dev/null && cat b.txt"), (0, "theirs\n".to_string()));
+  let (_, log) = run("w1", "$NV log .");
+  for state in log.lines().filter_map(|l| l.split_whitespace().nth(2)) {
+    let (code, said) = run("w1", &format!("$NV restore . {state} >/dev/null 2>&1; echo $?; cat b.txt"));
+    assert_eq!(code, 0);
+    if said.starts_with("0\n") {
+      assert!(said.ends_with("theirs\n"), "a restore of {state} undid the other writer's push: {said}");
+    }
+  }
+}
+
+/// Round 15 (the reviewer of the server): a file renamed only in case in one commit was refused
+/// as two paths a case-folding file system takes for one, though no tree ever held both, and the
+/// workspace had no way on. What a commit removes is not a name it holds.
+#[test]
+fn a_rename_only_in_case_in_one_commit_is_pushed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("case-rename");
+  let (code, said) = run("w1", "mv b.txt B.txt && $NV commit . rename >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && ls"), (0, "B.txt\na.txt\n".to_string()));
+  // Two names that are one to such a file system, both set, are still refused.
+  let (code, said) = run("w1", "echo y > b.txt && $NV commit . both >/dev/null && $NV push .");
+  assert_ne!(code, 0, "{said}");
+}
+
+/// Fifteenth round: a push killed before it was sent, another writer's push to the same line, and
+/// a sync that stopped there. The settling was not taken for the completion of the commit the
+/// sync stopped at, as a push not heard back from might have carried it, though the sync had made
+/// it again on top of the ref: `git commit -m` made a commit of its own, and the notes of the stop
+/// outlived it, into a later settling's trailer.
+#[test]
+fn a_stop_after_a_push_not_sent_is_settled_like_any() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("stop-after-unsent");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "echo g > g.txt && $NV git add g.txt && $NV git commit -qm w1g && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && sed -i 's/^1$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1");
+  assert_eq!(run("w1", "$NV sync . >/dev/null 2>&1").0, 1, "the same line on both sides");
+  let (code, said) = run(
+    "w1",
+    "sed -i '/^[<=>|]/d; s/^W[12]$/BOTH/' a.txt && sort -u a.txt -o a.txt && $NV git add a.txt && $NV git commit -qm settled 2>&1",
+  );
+  assert_eq!(code, 0, "{said}");
+  for note in ["settling", "conflicts", "incomplete"] {
+    assert!(!root.join("w1/.nv").join(note).exists(), "{note} outlived the settling");
+  }
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let top = run("w1", "$NV git log -n1 --format='%s%n%b' && $NV git show --stat --format= HEAD").1;
+  assert!(top.starts_with("settled\n") && top.contains("Settled: a.txt") && top.contains(" a.txt "), "{top}");
+  assert!(!run("w1", "$NV git log --format=%s").1.lines().any(|s| s == "w1"), "the commit stopped at is the settled one");
+}
+
+/// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
+/// changed. Push and sync advised setting the work aside, which was refused while the push was
+/// not heard back from, and that was refused for ever after. A push sends it again and hears.
+#[test]
+fn a_push_not_heard_back_from_is_heard_by_sending_it_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("unsent-then-removed");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && $NV git rm -q a.txt && $NV git commit -qm gone && $NV git push -q").0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(!root.join("w1/.nv/pushing").exists(), "refused when sent again, it never lands: {said}");
+  assert_ne!(run("w1", "$NV sync . 2>&1").0, 0);
+  let (code, said) = run("w1", "$NV restore . pushed 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("w1/a.txt").exists());
+}

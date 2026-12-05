@@ -102,10 +102,11 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
 
 ## Data loss
 
-- [ ] **(seen once) `nv restore <set-aside id>` taken long after the setting aside, after many
-  catch-ups, two `git commit -a --amend` and a killed `nv restore pushed`, wrote that old state
-  back**, and the next commit undid others' pushed values. In the simple case the same restore
-  is refused ("from before this workspace last caught up"). Not reproduced in 30 variants.
+Nothing known. The one seen once (an old set-aside state restored after a killed `nv restore
+pushed`, and the next commit undid others' values) needs what the fifteenth round fixed: a
+setting aside killed half-way left the ref's files on the workspace's own commit, and a restore
+killed half-way was recorded as it stood (README, "The fifteenth round"). `formal/loss` finds
+both, and nothing else, within its bounds.
 
 ## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
 
@@ -126,10 +127,11 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 ## Smaller
 
-- [ ] (unconfirmed) After a killed `nv restore`, `nv since base` and `nv git status` listed
-  files that equal HEAD, once until the next sync. A killed restore run again left a file not in
-  the target in one twin (3 times in a random campaign, 0 in 300 isolated tries). A push after
-  an unheard push answered "0 commits taken" with exit 0 once.
+- [ ] (unconfirmed) A push after an unheard push answered "0 commits taken" with exit 0 once.
+  (What was seen of killed restores is what the restore's note now finishes.)
+- [ ] (fifteenth round, not made again) A hook given a path that does not exist removed an
+  ancestor file from the state; the first state a hook makes in a fresh workspace holds only the
+  reported file, so the rest shows as added since.
 - [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
 
 ## Speed (oxc, 4-core Linux VM; see "Tuning on Linux" in the README)
@@ -151,6 +153,15 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   refs, partial views, links, Git beside nv, a push of a chain longer than two.
 - [ ] Drive the implementation from it (idealis's conformance driver): the counterexamples were
   turned into nv commands by hand.
+
+## The model of going back (`formal/loss`)
+
+- [ ] Bounds: one file of the workspace's and one of others', one edit, one commit of others, five
+  objects. Six did not finish in the time it was given.
+- [ ] Not in it: pushes not heard back from (the fifteenth round's resending is in `formal/stop`'s
+  ground, not checked there either), snapshots set aside by `nv git`, Git beside nv, forks
+  sharing a store, more than one ref.
+- [ ] The probes `StandsOnRef` and `PendingOwn` are written and not in a configuration.
 
 ## Checkpoints
 

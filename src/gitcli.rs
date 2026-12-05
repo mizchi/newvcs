@@ -3412,7 +3412,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push('\n');
   }
   if staged.is_empty() {
-    text.push_str(match (unstaged.is_empty(), untracked.is_empty(), unborn) {
+    // A path not merged is a change in the files too: not a clean tree (fifteenth round).
+    text.push_str(match (unstaged.is_empty() && unmerged.is_empty(), untracked.is_empty(), unborn) {
       (false, _, _) => "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
       (true, false, _) => "nothing added to commit but untracked files present (use \"git add\" to track)\n",
       (true, true, true) => "nothing to commit (create/copy files and use \"git add\" to track)\n",

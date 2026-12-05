@@ -89,8 +89,12 @@ export function decode(bytes: Uint8Array): Commit {
   }
   // Nor two paths that macOS and Windows take for one: one would be written on, or through, the other.
   // The directories on the way count as well: `Link` and `link/x` are a link and something through it.
+  // What the commit removes is not a name it holds: `README` removed and `readme` set is a rename
+  // (round 15: refused, and the workspace had no way on). Whether the tree it leaves holds two
+  // such names is the ref's to check, against what it has.
   const spelled = new Map<string, string>();
   for (const c of changes) {
+    if (!c.entry) continue;
     const parts = utf8.decode(c.path).split("/");
     for (let n = 1; n <= parts.length; n++) {
       const text = parts.slice(0, n).join("/");
@@ -185,13 +189,17 @@ function windowsOk(name: string): boolean {
   });
 }
 
+/// What HFS+ leaves out of a name when it compares two (`manifest::hfs_ignorable`).
+const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
 /// One name, an entry of a directory (`manifest::name_ok` on the other side): not empty, not `.`
 /// or `..`, and not a name some file system takes for `.git` or `.nv` — in any case, with the
 /// characters HFS+ ignores, with the dots and spaces NTFS drops, as NTFS's short name, or in
 /// letters that are those once Unicode compatibility folding is done.
 function partOk(part: string): boolean {
   if (part === "" || part === "." || part === ".." || part.includes("/") || part.includes("\0") || new TextEncoder().encode(part).length > 255) return false;
-  const folded = part.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "").normalize("NFKC").toLowerCase().replace(/[. ]+$/, "");
+  // Folded as `folded` folds two names, through capitals: `ı` is `i` (round 15).
+  const folded = part.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
   return folded !== ".git" && folded !== ".nv" && !/^(git|nv)~\d+$/.test(folded);
 }
 
@@ -203,7 +211,7 @@ function partOk(part: string): boolean {
 export function modulesLink(name: string, mode: number): boolean {
   if (mode !== MODE_LINK) return false;
   const stem = name.split("\\").pop()!.split(":")[0]!;
-  const folded = stem.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "").normalize("NFKC").toLowerCase().replace(/[. ]+$/, "");
+  const folded = stem.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
   const tilde = folded.indexOf("~");
   const fallback = tilde >= 0 && folded.length === 8 && "gi7eb".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
   return folded === ".gitmodules" || /^gitmod~[1-4]$/.test(folded) || fallback;
@@ -229,6 +237,9 @@ export const MAX_PATH = 1024;
 /// together what lower case alone leaves apart.
 export const folded = (text: string) =>
   text
+    // Without what HFS+ leaves out, as the check of `.git` leaves it out (round 15: a link `x` and
+    // a zero-width joiner was taken beside `x/f`).
+    .replace(HFS_IGNORED, "")
     .split("/")
     // To NTFS a name ends at a `:` and without the dots and spaces at its end: `a`, `a.`, `a ` and
     // `a::$DATA` are one file (`manifest::fold_name` on the other side).
@@ -242,8 +253,9 @@ export const folded = (text: string) =>
 
 /// Which fold `folded` is. Raised whenever what `folded` returns changes for any name: a server
 /// opening a repository whose table of spellings (`live`) was folded by another folds it again.
-/// 1 folded case alone; 2 added NTFS's dots, spaces and streams (twelfth round).
-export const FOLD_VERSION = 2;
+/// 1 folded case alone; 2 added NTFS's dots, spaces and streams (twelfth round); 3 left out what
+/// HFS+ leaves out (fifteenth round).
+export const FOLD_VERSION = 3;
 
 /// A ref's name: parts of letters, digits and `-_.`, with `/` between them, and one Git can hold
 /// as a branch's, since a ref is exported to Git under its name: no part that begins with a dot

@@ -723,6 +723,12 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // tip, as other commits than the ones sent. The workspace catches up first, as a sync knows its
   // own commits on the ref by what they say and change, and pushes what is left (seventh pass:
   // sent again, they met themselves on the ref, and the push was refused until a sync).
+  // Not found, it may still land: the same push is sent again, which gets the answer it got, or
+  // the one it would have. Refused, it never lands, the first sending neither (fifteenth round:
+  // the workspace stayed unsure, and the setting aside a refused sync advised was refused for it).
+  if known && unheard.is_some() {
+    ask_again(store, ws, &url, &name)?;
+  }
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
     // Said before a file is written: what the files become is a sync's doing, which was not asked
     // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
@@ -800,71 +806,13 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     ws.pushed = chain[0].parents.first().copied();
   }
   let seen_before = ws.pushed;
-  // Where linked directories came from is in a file of the latest published commit.
-  let links_root = match ws.base {
-    Some(base) => root_of(store, &base)?,
-    None => None,
-  };
-  // One request for all of them: they land together or not at all, checked
-  // against everything the ref took since this workspace last looked.
-  let mut body = Vec::new();
-  for commit in &chain {
-    frame(&mut body, &commit.encode());
-  }
-  // Of the paths it changes that `.gitattributes` merges by union, as the chain's base has them:
-  // what each was there, and the rules above it, so that the server can merge them if the ref
-  // changed them too. Their contents go with the push.
-  let (stated, for_merge, stated_paths) = union_statement(store, &chain)?;
-  done.stated_paths = stated_paths;
-  let mut named: Vec<Id> = Vec::new();
-  if let Some(stated) = &stated {
-    frame(&mut body, stated.as_bytes());
-  }
-  // What goes with the commits: the contents they name, and for a directory one sets
-  // whole, the contents below it that the server could not find for itself.
-  for (path, entry) in chain.iter().flat_map(|commit| &commit.changes) {
-    match entry {
-      Some(dir) if dir.is_dir() => {
-        let (adopted, missing) = hand_over(store, &url, links_root, path, dir.id)?;
-        done.adopted += adopted;
-        named.extend(missing);
-      }
-      Some(entry) if entry.mode != MODE_GITLINK => named.push(entry.id),
-      _ => {}
-    }
-  }
-  named.sort_unstable();
-  named.dedup();
-  // What the server would merge with goes too, counted apart: what the paths were at the base,
-  // and the rules above them.
-  let mut merge_with: Vec<Id> = for_merge.into_iter().filter(|id| named.binary_search(id).is_err()).collect();
-  merge_with.sort_unstable();
-  merge_with.dedup();
-  done.sent_for_merge = merge_with.len();
-  let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
-  for id in named.into_iter().chain(merge_with) {
-    let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
-    // Large is what is large as it is sent: three megabytes of text that are a frame of a
-    // hundred kilobytes go with the push like any other content.
-    let packed = packed_for_push(&bytes, &mut packer)?;
-    if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
-      // By itself and ahead of the push: it is streamed into the bucket and never passes
-      // through the object that orders the ref, which could not hold it.
-      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
-      if status != 204 {
-        return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
-      }
-      done.large_sent += 1;
-    } else {
-      frame_content(&mut body, &bytes, packed.as_deref());
-    }
-    done.contents_sent += 1;
-  }
-  done.contents_sent -= done.sent_for_merge;
+  let (body, stated) = push_body(store, ws, &url, &chain, &mut done)?;
   // From here until an answer is heard, the push may land without this workspace knowing.
   let last = object_id(Kind::Commit, &chain.last().expect("a push carries a commit").encode());
-  crate::write_whole(&workspace::unheard(ws), format!("{} {}\n", chain.len(), hex(&last)))?;
-  let stated_flag = if stated.is_some() { "&stated=1" } else { "" };
+  // And after where it was sent: sent again so, it gets the answer it got, or the one it would.
+  crate::write_whole(&workspace::unheard(ws), format!("{} {} {}\n", chain.len(), hex(&last), ws.seq))?;
+  crate::limits::die_at("push-noted");
+  let stated_flag = if stated { "&stated=1" } else { "" };
   let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
   let answer = json(&answer)?;
@@ -973,6 +921,98 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   workspace::Standing::forget(ws);
   done.synced.before = None;
   Ok(done)
+}
+
+/// The push not heard back from, sent again as it was: the same commits after the same position.
+/// The server answers a push that landed with where it landed; one that did not is checked now,
+/// against everything the ref took since that position, which only grows. Refused, it never
+/// lands, and the note goes. Landed, the note stays until the catching up finds it on the ref.
+fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Result<()> {
+  let Some((count, last, Some(after))) = workspace::unheard_sent(ws) else { return Ok(()) };
+  let mut chain = Vec::new();
+  let mut at = Some(last);
+  while let Some(id) = at.filter(|_| chain.len() < count) {
+    let commit = Commit::load(store, &id)?;
+    at = commit.parents.first().copied();
+    chain.push(commit);
+  }
+  if chain.len() != count {
+    return Ok(());
+  }
+  chain.reverse();
+  let (body, stated) = push_body(store, ws, url, &chain, &mut Pushed::default())?;
+  let stated_flag = if stated { "&stated=1" } else { "" };
+  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
+  if matches!(json(&answer)?["status"].as_str(), Some("conflict" | "unknown-base")) {
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+  }
+  Ok(())
+}
+
+/// One request for all of a push's commits, as it is sent: they land together or not at all,
+/// checked against everything the ref took since this workspace last looked. Whether it states
+/// paths merged by union goes beside it.
+fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], done: &mut Pushed) -> Result<(Vec<u8>, bool)> {
+  // Where linked directories came from is in a file of the latest published commit.
+  let links_root = match ws.base {
+    Some(base) => root_of(store, &base)?,
+    None => None,
+  };
+  let mut body = Vec::new();
+  for commit in chain {
+    frame(&mut body, &commit.encode());
+  }
+  // Of the paths it changes that `.gitattributes` merges by union, as the chain's base has them:
+  // what each was there, and the rules above it, so that the server can merge them if the ref
+  // changed them too. Their contents go with the push.
+  let (stated, for_merge, stated_paths) = union_statement(store, chain)?;
+  done.stated_paths = stated_paths;
+  let mut named: Vec<Id> = Vec::new();
+  if let Some(stated) = &stated {
+    frame(&mut body, stated.as_bytes());
+  }
+  // What goes with the commits: the contents they name, and for a directory one sets
+  // whole, the contents below it that the server could not find for itself.
+  for (path, entry) in chain.iter().flat_map(|commit| &commit.changes) {
+    match entry {
+      Some(dir) if dir.is_dir() => {
+        let (adopted, missing) = hand_over(store, url, links_root, path, dir.id)?;
+        done.adopted += adopted;
+        named.extend(missing);
+      }
+      Some(entry) if entry.mode != MODE_GITLINK => named.push(entry.id),
+      _ => {}
+    }
+  }
+  named.sort_unstable();
+  named.dedup();
+  // What the server would merge with goes too, counted apart: what the paths were at the base,
+  // and the rules above them.
+  let mut merge_with: Vec<Id> = for_merge.into_iter().filter(|id| named.binary_search(id).is_err()).collect();
+  merge_with.sort_unstable();
+  merge_with.dedup();
+  done.sent_for_merge = merge_with.len();
+  let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
+  for id in named.into_iter().chain(merge_with) {
+    let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
+    // Large is what is large as it is sent: three megabytes of text that are a frame of a
+    // hundred kilobytes go with the push like any other content.
+    let packed = packed_for_push(&bytes, &mut packer)?;
+    if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
+      // By itself and ahead of the push: it is streamed into the bucket and never passes
+      // through the object that orders the ref, which could not hold it.
+      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
+      if status != 204 {
+        return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
+      }
+      done.large_sent += 1;
+    } else {
+      frame_content(&mut body, &bytes, packed.as_deref());
+    }
+    done.contents_sent += 1;
+  }
+  done.contents_sent -= done.sent_for_merge;
+  Ok((body, stated.is_some()))
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]

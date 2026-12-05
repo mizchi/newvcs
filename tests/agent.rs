@@ -308,6 +308,26 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   assert!(ok(&dir, "$NV check .").contains("no Git repository"));
 }
 
+/// Fifteenth round: a watcher meant to be running that could not be started again (there, a
+/// directory nv may not list). A command given `--recorded` waited for it half a minute, said it
+/// could not be started, and went on as if every write had been reported: a mark named a state
+/// without an edit on disk. Not believed, the watcher is a walk; and a watcher that dies as it
+/// starts is not waited for.
+#[test]
+fn a_watcher_that_cannot_be_started_again_is_a_walk() {
+  let dir = workspace("watch-cannot-start");
+  ok(&dir, "$NV mark . start");
+  ok(&dir, "$NV watch . --start");
+  ok(&dir, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && rm .nv/watch.log && mkdir .nv/watch.log && echo unreported > fresh.txt");
+  let started = std::time::Instant::now();
+  let out = sh_with(&dir, "$NV since . start --recorded", "");
+  assert!(text(&out).contains("could not be started"), "{}", text(&out));
+  assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "A fresh.txt");
+  ok(&dir, "echo more > c.txt && $NV mark . green --recorded");
+  assert_eq!(ok(&dir, "$NV since . green"), "");
+  assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for a watcher that never came", started.elapsed());
+}
+
 /// A number in `watch.pid` is a watcher's only while that watcher lives: one a dead watcher left
 /// (killed, or from before the machine was started again) may be any process's by now. A watcher
 /// that starts removes it before anything else, so that stopping the watcher while it takes its
@@ -1588,6 +1608,16 @@ fn what_a_ninth_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
   ok(&dir, "$NV restore . x >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
+  // wrote what came before it, then stopped half-way.
+  ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
+  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+  ok(&dir, "chmod 755 e/d");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("e/d"), "{said}");
+  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
+  ok(&dir, "$NV restore . x >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
   // A file put back with a sync's markers in it is not committed.
   ok(&dir, "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > b.txt");
   let (code, said) = code_of(&dir, "$NV commit . 'with markers' 2>&1");
@@ -2200,4 +2230,49 @@ fn an_include_by_a_remotes_address_holds_for_a_clones_origin() {
      && git -C by-git config user.name && cd by-nv && $NV git config user.name",
   );
   assert_eq!(both, "From The Clone\nFrom The Clone");
+}
+
+/// Fifteenth round: a checkout of one directory refused the id of the commit it was made at,
+/// which `base` named.
+#[test]
+fn a_checkout_of_part_of_a_tree_takes_its_commit_by_id() {
+  let dir = workspace("part-by-id");
+  ok(&dir, "mkdir a && echo 1 > a/f");
+  let commit = id_of(&ok(&dir, "$NV commit . first"));
+  let part = dir.with_extension("part");
+  let _ = std::fs::remove_dir_all(&part);
+  ok(&dir, &format!("$NV checkout .nv/store {commit} {} a >/dev/null", part.display()));
+  ok(&part, "echo 3 > a/f");
+  let (code, said) = code_of(&part, &format!("$NV restore . {commit} 2>&1"));
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&part, "cat a/f"), "1");
+  let _ = std::fs::remove_dir_all(&part);
+}
+
+/// Fifteenth round: a file edited with its size and time put back, which only the time it last
+/// changed tells apart, and then a copy of the workspace made with `cp -a`, the files before
+/// `.nv`. The copy took the index's word for the file, and a restore wrote over the edit, which
+/// no state held. A copy nv did not make reads every file once.
+#[test]
+fn a_copy_nv_did_not_make_does_not_take_the_index_on_its_word() {
+  let dir = workspace("copied-by-hand");
+  ok(
+    &dir,
+    "echo zero-version-is-longer > b.txt && $NV mark . zero >/dev/null && echo first-version > b.txt && touch -d '1 hour ago' b.txt && $NV mark . one >/dev/null",
+  );
+  ok(
+    &dir,
+    "python3 -c \"import os; st=os.stat('b.txt'); open('b.txt','r+b').write(b'E'); os.utime('b.txt', ns=(st.st_atime_ns, st.st_mtime_ns))\"",
+  );
+  assert_eq!(ok(&dir, "$NV status ."), "M b.txt");
+  let copy = dir.with_extension("copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  std::fs::create_dir_all(&copy).unwrap();
+  ok(&dir, &format!("cp -a a.txt b.txt d {0}/ && cp -a .nv {0}/", copy.display()));
+  assert_eq!(ok(&copy, "$NV status ."), "M b.txt");
+  let said = ok(&copy, "$NV restore . zero");
+  assert_eq!(ok(&copy, "cat b.txt"), "zero-version-is-longer");
+  let kept = id_of(&said[said.find("kept as").expect("the restore says what it kept")..]);
+  assert_eq!(ok(&copy, &format!("$NV restore . {kept} >/dev/null && cat b.txt")), "Eirst-version");
+  let _ = std::fs::remove_dir_all(&copy);
 }
