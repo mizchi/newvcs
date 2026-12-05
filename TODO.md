@@ -95,7 +95,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 - [ ] Through a proxy that dropped answers, a fork that synced cleanly then could not `nv git log`:
   "blob … is not in the store", gone after later syncs; and `nv pending` printed a Git id as
   `-------` once. Perhaps one cause: a commit in a shared store naming content it lacks.
-- [ ] Two `.workspace.tmp*` files left in one workspace by kills, past "one at most of each kind".
 
 ## From the eleventh round
 
@@ -123,11 +122,6 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
   reported as `A/x` keeps both. A new file `a` reported as `A` is published as `A` (Git records
   `a`). With a watcher the spelling depends on the order of events. Take each component's
   spelling from the index or the disk, as Git with `core.ignorecase` does.
-
-## Logs and half-applied commands
-
-- [ ] Once two `.nv/.git-publishing.tmp*` were left, past "one at most of each kind" (a kill
-  between writing a file whole and renaming it). Not reproduced.
 
 ## Differs from Git (output, exit codes)
 

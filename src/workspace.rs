@@ -784,6 +784,23 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
   }
 }
 
+/// Clear a workspace's `.nv` of the files a command killed between writing one whole and renaming
+/// it left there, under a name of its process (`.workspace.tmp<pid>`, `index.tmp<pid>`), once a
+/// process, before its first such write (twelfth round: one was left for every kill, and nothing
+/// took them away). One listing of `.nv`, which holds a few dozen names.
+pub(crate) fn clear_meta_once(meta: &Path) {
+  static SWEPT: std::sync::Once = std::sync::Once::new();
+  SWEPT.call_once(|| {
+    for entry in std::fs::read_dir(meta).into_iter().flatten().flatten() {
+      let name = entry.file_name();
+      let owner = name.to_str().and_then(|name| name.rsplit_once(".tmp")).and_then(|(_, pid)| pid.parse::<u32>().ok());
+      if owner.is_some_and(process_gone) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let _ = std::fs::remove_file(entry.path());
+      }
+    }
+  });
+}
+
 /// Whether the process of that number is another than this one and is not there any more: what
 /// it left under its number is nobody's.
 fn process_gone(pid: u32) -> bool {

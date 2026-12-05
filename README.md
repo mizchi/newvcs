@@ -3213,6 +3213,18 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   spoken (exit 125) by `add` and `rm`, read as a range by `log`, and
   taken without a word by `diff -- ../x`, which printed nothing and
   exited 0.
+- **What a killed command was writing in `.nv` is removed too.** A file
+  that says where the workspace stands was written beside itself, under a
+  name of its process (`.workspace.tmp<pid>`, `index.tmp<pid>`), and
+  renamed; a kill between the two left one for every kill (the twelfth
+  round saw two, and the eleventh two `.git-publishing.tmp*`; three kills
+  of `nv snapshot` left three). The first such write of the next command
+  lists `.nv` once and removes those of processes that are gone. Writing
+  them under `.nv/writing`, as the files of the tree are, was tried first
+  and dropped: making and clearing a directory there for every command
+  cost `snapshot --recorded` 8 to 15% on 2,000 files; the listing costs
+  1.5% (2,007 µs to 2,037 µs at best of eight runs of 300 snapshots with
+  nothing reported, this 4-core Linux VM).
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
@@ -3900,8 +3912,6 @@ none of it and says nothing: part of a listing reads as all of one.
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only
   the case, then `reset --soft`, is published as a removal.
-- A command killed while it writes where the workspace stands can leave a
-  temporary file in `.nv` (one at most of each kind).
 - A reviewer of the ninth round once saw a killed push leave an
   uncommitted edit as a commit; 500 tries on a later build, and 520 rounds
   on this one (a new file and an edit uncommitted, the push killed at a

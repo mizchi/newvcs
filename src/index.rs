@@ -161,7 +161,7 @@ impl Index {
     }
     let fail = |e: std::io::Error| format!("cannot write the workspace index: {e}");
     std::fs::create_dir_all(dir).map_err(fail)?;
-    let temp = dir.join(format!("index.tmp{}", std::process::id()));
+    let temp = crate::temporary_for(&dir.join("index"));
     std::fs::write(&temp, out).and_then(|_| std::fs::rename(&temp, dir.join("index"))).map_err(fail)?;
     match std::fs::remove_file(dir.join("index.log")) {
       Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),

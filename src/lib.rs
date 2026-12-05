@@ -61,13 +61,23 @@ pub type Result<T> = std::result::Result<T, String>;
 /// a ref stands is written this way.
 pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
   let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-  let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-  let temp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
+  let temp = temporary_for(path);
   std::fs::write(&temp, bytes).map_err(fail)?;
+  crate::limits::die_at("write-whole");
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
   })
+}
+
+/// Where a file is written before it is renamed into `path`: beside it, under a name of this
+/// process. In a workspace's `.nv`, what killed processes left under such names is cleared first.
+pub(crate) fn temporary_for(path: &std::path::Path) -> std::path::PathBuf {
+  if let Some(meta) = path.parent().filter(|parent| parent.file_name().is_some_and(|name| name == workspace::META)) {
+    workspace::clear_meta_once(meta);
+  }
+  let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+  path.with_file_name(format!(".{name}.tmp{}", std::process::id()))
 }
 
 #[cfg(test)]
