@@ -3202,6 +3202,17 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   name that is nothing, 128). And a `merge` or `pull` that would only
   move the branch forward prints `Updating <from>..<to>` before it finds
   an edited or untracked file in the way, as Git does.
+- **What a refusal says is Git's words** (case 86, the twelfth round's
+  wording). A name that is no revision and no file is followed by Git's
+  two lines on `--`, by every command that says so; named before `--`,
+  it is `bad revision` (`log`, `show`, `diff`), and the start of a branch
+  is `not a valid object name`. `show <rev>:<path>` of a file the work
+  tree has and the commit has not says it exists on disk; `mv` of what is
+  not there at all is a `bad source`. A path above the top of the tree is
+  Git's refusal, exit 128, naming the top, where it was refused as not
+  spoken (exit 125) by `add` and `rm`, read as a range by `log`, and
+  taken without a word by `diff -- ../x`, which printed nothing and
+  exited 0.
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The

@@ -38,7 +38,10 @@ binary; each item gets a failing test or Git case before its fix.
 ### From the second pass
 
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
-  three pushes at once.
+  three pushes at once. Looked for again with `tools/many-writers.py` asking every workspace
+  `rev-parse origin/main`, `log HEAD` and `log origin/main` after every step (8 runs of 150 to 200
+  steps, three writers, a quarter of the commits, pushes and syncs killed, half of them with Git
+  beside): not seen.
 
 ### From the third pass
 
@@ -70,9 +73,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Differs from Git (`nv git`, no Git beside it)
 
-- [ ] stderr wording: `bad revision` against "ambiguous argument", the "Use '--'" lines, `rm`'s
-  and `mv`'s particular refusals, `show A:path` "exists on disk, but not in", and the refusal of
-  an outside path, which names no command.
 - [ ] `add` of an ignored path prints a newer Git's hint (one line, where Git 2.43 prints two).
 
 ### Slower than Git

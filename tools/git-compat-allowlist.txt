@@ -84,3 +84,4 @@
 83-what-git-says-first.sh
 84-an-include-under-a-condition.sh
 85-how-long-the-markers-are.sh
+86-what-a-refusal-says.sh

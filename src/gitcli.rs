@@ -82,6 +82,22 @@ enum Named {
   Remote,
 }
 
+/// Git's words for a name that is no revision and no file, with the two lines it always adds.
+fn unknown_revision(name: &str) -> String {
+  format!(
+    "fatal: ambiguous argument '{name}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+  )
+}
+
+/// A revision named before `--` that is none: Git's words there, which are not the ones above.
+fn bad_revision(name: &str, failed: Fail) -> Fail {
+  if failed.code == 128 && failed.message.starts_with(&format!("fatal: ambiguous argument '{name}': unknown revision")) {
+    Fail { code: 128, message: format!("fatal: bad revision '{name}'") }
+  } else {
+    failed
+  }
+}
+
 fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   // `what` is a command line, or one whose own closing mark is followed by words about it.
   let what = what.to_string();
@@ -263,6 +279,13 @@ fn own_place(path: &[u8]) -> bool {
 
 impl Repo {
   /// The path an argument names, for a command that takes paths of the tree only.
+  /// Git's refusal of a path above the top of the tree: named with the argument it came in, but
+  /// for `<rev>:<path>`.
+  fn outside(&self, arg: &str, named: bool) -> Fail {
+    let said = if named { format!("{arg}: ") } else { String::new() };
+    Fail { code: 128, message: format!("fatal: {said}'{arg}' is outside repository at '{}'", self.ws.root.display()) }
+  }
+
   fn inside(&self, arg: &str) -> Res<Vec<u8>> {
     let depth = self.prefix.split(|&b| b == b'/').filter(|p| !p.is_empty()).count() as isize;
     let mut level = depth;
@@ -273,7 +296,7 @@ impl Repo {
         _ => level += 1,
       }
       if level < 0 {
-        return unsupported(format_args!("{arg}` (a path outside the repository)"));
+        return Err(self.outside(arg, true));
       }
     }
     if arg.starts_with('/') {
@@ -669,8 +692,7 @@ impl Repo {
 
   /// The same, but an annotated tag named and not stepped from is the tag itself.
   fn resolve_any(&mut self, spec: &str) -> Res<Id> {
-    let unknown =
-      || Fail { code: 128, message: format!("fatal: ambiguous argument '{spec}': unknown revision or path not in the working tree.") };
+    let unknown = || Fail { code: 128, message: unknown_revision(spec) };
     // Two dots between two names is a range; after a colon they are part of a path.
     if spec.split(':').next().is_some_and(|rev| rev.contains("..")) {
       return Err(Fail {
@@ -697,15 +719,20 @@ impl Repo {
         return Err(missing());
       }
       if path.starts_with("./") || path.starts_with("../") {
-        self.inside(path)?;
+        self.inside(path).map_err(|f| if f.code == 128 { self.outside(path, false) } else { f })?;
       }
       let root = root_of(&mut self.store, &commit)?.ok_or_else(missing)?;
+      let given = path;
       let path = self.rooted_from_top(path);
       if path.is_empty() {
         return Ok(root);
       }
       return match crate::manifest::lookup(&mut self.store, root, &path)? {
         Some(entry) if entry.mode != crate::manifest::MODE_GITLINK => Ok(entry.id),
+        // As Git tells the two apart: a file the work tree has and the commit has not.
+        _ if std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() => {
+          Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
+        }
         _ => Err(missing()),
       };
     }
@@ -741,12 +768,7 @@ impl Repo {
         [one] => Some(one),
         [] => None,
         _ => {
-          return fatal(
-            128,
-            format!(
-              "error: short object ID {name} is ambiguous\nfatal: ambiguous argument '{name}': unknown revision or path not in the working tree."
-            ),
-          );
+          return fatal(128, format!("error: short object ID {name} is ambiguous\n{}", unknown_revision(name)));
         }
       }
     } else {
@@ -2506,7 +2528,13 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     .filter_map(|(path, entry)| Some((path, entry?)))
     .collect();
   if moving.is_empty() {
-    return fatal(128, format!("fatal: not under version control, source={from_arg}, destination={to_arg}"));
+    // What is not there at all is no source; what is there and not tracked is not Git's to move.
+    let why = if std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&from))).is_err() {
+      "bad source"
+    } else {
+      "not under version control"
+    };
+    return fatal(128, format!("fatal: {why}, source={from_arg}, destination={to_arg}"));
   }
   let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
   // As Git looks: a link is what stands at its name, never what it leads to. A link to a
@@ -2694,7 +2722,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Some(spec)
       if explicit.is_some() || mode != "--mixed" || !repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(spec))).exists() =>
     {
-      return fatal(128, format!("fatal: ambiguous argument '{spec}': unknown revision or path not in the working tree."));
+      return fatal(128, unknown_revision(spec));
     }
     _ => None,
   };
@@ -3381,7 +3409,7 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
   match args {
     ["--show-toplevel"] => println!("{}", std::fs::canonicalize(&repo.ws.root).map_err(|e| e.to_string())?.display()),
     ["--abbrev-ref", "HEAD"] => match (repo.ws.head, repo.branch()) {
-      (None, _) => return fatal(128, "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree."),
+      (None, _) => return fatal(128, unknown_revision("HEAD")),
       // Shortened as Git shortens it: by a name that finds the branch and nothing else (fourth pass).
       (_, Some(name)) => println!("{}", repo.short_branch(&name)),
       (_, None) => println!("HEAD"),
@@ -3526,8 +3554,17 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       limit = count(arg.trim_start_matches("-n").trim_start_matches('-'))?;
     }
   }
-  // `--` with nothing after it says only that what came before is a revision.
-  let dashes = args.iter().position(|a| *a == "--").filter(|at| at + 1 == args.len());
+  // `--` with nothing after it says only that what came before is a revision; what comes after it
+  // are paths, which a log is not kept to here (but a path outside is Git's refusal).
+  let dashes = args.iter().position(|a| *a == "--");
+  if let Some(at) = dashes
+    && at + 1 < args.len()
+  {
+    for path in &args[at + 1..] {
+      repo.inside(path)?;
+    }
+    return unsupported("log` of paths");
+  }
   let from = match positional("log", &args[..dashes.unwrap_or(args.len())])[..] {
     [] => None,
     [from] => Some(from),
@@ -3551,7 +3588,10 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ),
     );
   }
-  let start = repo.resolve(from.unwrap_or("HEAD"))?;
+  let start = repo.resolve(from.unwrap_or("HEAD")).map_err(|f| match (dashes, from) {
+    (Some(_), Some(from)) => bad_revision(from, f),
+    _ => f,
+  })?;
   // From here on only the store is read, and a history may be long: the workspace is let go of.
   repo.let_go();
   // Newest first by committer date; of two made at the same second, the one reached first.
@@ -4191,7 +4231,7 @@ fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<
     if path.starts_with(':') || path.contains(['*', '?', '[']) {
       return unsupported(format_args!("{command} -- {path}` (a pattern: paths here are names of files and directories"));
     }
-    paths.push(repo.rooted(path));
+    paths.push(repo.inside(path)?);
   }
   // `--` with nothing after it keeps to no paths: it says only that what came before is a revision.
   Ok((positional(command, &args[..at]), Some(paths).filter(|paths| !paths.is_empty())))
@@ -4240,12 +4280,14 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if is_empty_tree(spec) {
       return Ok(None);
     }
-    let id = repo.resolve(spec)?;
+    // Before `--`, a name is a revision or Git's "bad revision".
+    let id = repo.resolve(spec).map_err(|f| if has(args, "--") { bad_revision(spec, f) } else { f })?;
     Ok(root_of(&mut repo.store, &id)?)
   };
   let (revisions, within) = revisions_and_paths(&repo, "diff", args)?;
   let (revisions, within) = match within {
     Some(within) => (revisions, Some(within)),
+    None if has(args, "--") => (revisions, None),
     None => revisions_then_paths(&mut repo, revisions)?,
   };
   let within = within.as_deref();
@@ -4338,7 +4380,7 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if spec.ends_with("^{tree}") {
     return unsupported("show` of a directory");
   }
-  let named = repo.resolve_any(spec)?;
+  let named = repo.resolve_any(spec).map_err(|f| if has(args, "--") { bad_revision(spec, f) } else { f })?;
   // A file named by its id is shown as it is; a directory is not something nv shows (third
   // pass: both were read as a commit, and found "cut short").
   match repo.store.kind_of(&named)? {
@@ -4733,7 +4775,13 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         return unsupported(format_args!("branch {name} {start}` (a branch that follows one a remote has, not named as origin's)"));
       }
       let head = match names.get(1) {
-        Some(start) => repo.resolve(start)?,
+        // A start that names nothing is Git's words for an object, not for a revision or a path.
+        Some(start) => repo.resolve(start).map_err(|f| {
+          match f.message.starts_with(&format!("fatal: ambiguous argument '{start}': unknown revision")) {
+            true => Fail { code: 128, message: format!("fatal: not a valid object name: '{start}'") },
+            false => f,
+          }
+        })?,
         None => repo.resolve("HEAD")?,
       };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
