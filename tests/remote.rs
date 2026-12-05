@@ -2362,6 +2362,13 @@ fn a_sync_merges_by_the_driver_the_attributes_name() {
   assert!(said.contains("hard.txt"), "{said}");
   // No file of the driver's is left behind in the workspace.
   assert_eq!(run("bob", "ls .nv | grep -c '^merge-' || true").1.trim(), "0");
+  // Settled, the file completes the commit it came with, under its message: the commit was not
+  // dropped by the sync for having nothing in it but the file left with both versions (agent
+  // bench: settled, it was a commit of its own, under a message the writer had to give again).
+  let (code, said) = run("bob", "echo 'one by both' > hard.txt && $NV commit . && $NV git log -2 --format=%s");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.trim_end().ends_with("Bob hard\nAnn hard"), "{said}");
+  assert_eq!(run("bob", "$NV git show HEAD:hard.txt").1.trim(), "one by both");
 }
 
 /// Without a runner behind writes, `nv commit` given no message is how a settling completes the
