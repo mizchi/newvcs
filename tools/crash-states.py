@@ -31,6 +31,12 @@ How it works
                   writeback, up to dirty_expire_centisecs = 30 s later, so the journal can
                   commit a rename long before the renamed file's data is on disk). This is
                   the "zero-length file after a crash" behaviour of ext4.
+                - But data never persists ahead of a directory operation made before it:
+                  an extending write (every write nv makes is an append or into a new file)
+                  is durable only once the transaction that allocates its blocks and sets
+                  the new size commits; that transaction is opened at writeback, after the
+                  write, and jbd2 commits transactions in order. So a persisted write means
+                  every directory operation before it persisted too.
                 - auto_da_alloc (Documentation/admin-guide/ext4.rst, "auto_da_alloc"): a
                   rename that replaces an existing file forces the renamed inode's delayed
                   blocks to be allocated, so in data=ordered they are written before that
@@ -221,7 +227,7 @@ def scenario_setup(name, top, nv):
   if name == "push":
     url = remote_url()
     info["url"] = url
-    sh(ws, f"$NV remote . {url} main >/dev/null\n" + EDITS + "$NV commit . third >/dev/null\n"
+    sh(ws, f"$NV remote . {url} main >/dev/null\n$NV push . >/dev/null\n" + EDITS + "$NV commit . third >/dev/null\n"
        "printf 'after the commit\\n' >> a.txt\n", nv)
     return [nv, "push", "."], info
   if name == "sync":
@@ -865,6 +871,13 @@ def gen_state(ops, c, model, rng, zero_prob, sent_at=0):
     nd = rng.randint(lo, len(dir_idx))
     persisted_dirs = dir_idx[:nd]
     S.update(persisted_dirs)
+    # The first directory operation that did not persist. Data that extends a file (all nv
+    # writes do: appends and new files) becomes durable only when the transaction that
+    # allocates its blocks and moves its size commits, and jbd2 commits transactions in order;
+    # that allocation happens at writeback, after the write, so after every directory
+    # operation the program made before the write. Data persisted therefore means every
+    # directory operation before it persisted: only data from before `cut` may persist.
+    cut = dir_idx[nd] if nd < len(dir_idx) else c
     last_dir = persisted_dirs[-1] if persisted_dirs else -1
     # auto_da_alloc: a rename over an existing file carries the renamed file's data.
     for i in persisted_dirs:
@@ -879,10 +892,11 @@ def gen_state(ops, c, model, rng, zero_prob, sent_at=0):
         if close is not None and last_dir > close:
           ino_lo[op["ino"]] = max(ino_lo[op["ino"]], count_before(by_ino[op["ino"]], close))
     for ino, lst in by_ino.items():
-      k = rng.randint(ino_lo[ino], len(lst))
+      hi = count_before(lst, cut)
+      k = rng.randint(min(ino_lo[ino], hi), hi)
       S.update(lst[:k])
-      if k < len(lst) and rng.random() < zero_prob:
-        Z.update(j for j in lst[k:] if ops[j]["k"] == "write")
+      if k < hi and rng.random() < zero_prob:
+        Z.update(j for j in lst[k:hi] if ops[j]["k"] == "write")
         tags.append("zeros")
     return S, Z, sorted(set(tags))
 
@@ -1096,14 +1110,25 @@ def check_state(ctx, ws):
   golden = ctx["golden"]
   findings = []
   log = []
+  followed = set()
 
-  def step(argv):
-    r = run(argv, ws)
+  def step(argv, where=ws, remedy=True):
+    r = run(argv, where)
     log.append(r)
     if PANIC.search(r["err"]) or r["rc"] in (101, 134, 139) or r["rc"] < 0:
       findings.append(("panic", f"{' '.join(argv[1:])}: rc {r['rc']}: {first_line(r['err'])}"))
     if r["rc"] in (124, 137):
       findings.append(("timeout", f"{' '.join(argv[1:])}"))
+    if r["rc"] != 0 and remedy:
+      # A refusal that names its remedy: follow it once, as a user would, and try again.
+      for m in REMEDY.finditer(r["err"]):
+        cmd = m.group(1).replace("<dir>", ".")
+        if "<" in cmd or cmd.startswith("nv push") or (where, cmd) in followed:
+          continue
+        followed.add((where, cmd))
+        step([nv] + cmd.split()[1:], where, remedy=False)
+        r = step(argv, where, remedy=False)
+        break
     return r
 
   # Names, before any command looks.
@@ -1122,92 +1147,111 @@ def check_state(ctx, ws):
   head0 = re.search(r"^head ([0-9a-f]{64})", w0, re.M)
   head0 = head0.group(1) if head0 else None
 
-  # 1. Looking.
-  st = step([nv, "status", "."])
+  # A. Looking. Nothing here may change anything, nor say what is not so.
+  st = run([nv, "status", "."], ws)
+  log.append(st)
   if st["rc"] == 0 and not st["out"].strip() and head0 in golden and differs(disk0, golden[head0]) and not notes:
     findings.append(("status-says-clean", f"head {head0[:12]}, yet differ: {', '.join(differs(disk0, golden[head0])[:4])}"))
   ids_logged, r = logged_ids(ws, nv)
   log.append(r)
-  step([nv, "verify", ".nv/store"])
+  step([nv, "verify", ".nv/store"], remedy=False)
   for i in ids_logged:
-    rs = step([nv, "since", ".", i])
+    rs = step([nv, "since", ".", i], remedy=False)
     if rs["rc"] == 0 and "nothing differs" in rs["out"] + rs["err"] and i in golden and differs(disk0, golden[i]) and not notes:
       findings.append(("since-says-nothing-differs", f"{i[:12]}, yet differ: {', '.join(differs(disk0, golden[i])[:4])}"))
-  # A refusal that names its remedy: follow it once, as a user would.
-  tried = set()
-  for r in list(log):
-    for m in REMEDY.finditer(r["err"]):
-      cmd = m.group(1).replace("<dir>", ".")
-      if "<" in cmd or cmd in tried:
-        continue
-      tried.add(cmd)
-      step([nv] + cmd.split()[1:])
-  # 2. Catching up with the server, where there is one.
+
+  # B. In a copy: going back to each state nv log names. What the workspace had before the
+  # command must be on disk or come back from one of them.
+  wsb = ws + "-back"
+  shutil.copytree(ws, wsb, symlinks=True)
+  have = file_set(disk0)
+  pre_ids = set(ctx["pre_ids"])
+  w = (read(os.path.join(ws, ".nv", "workspace")) or b"").decode(errors="replace")
+  stands = re.search(r"^pushed ([0-9a-f]{64})", w, re.M)
+  behind_landed_push = ctx["scenario"] == "push" and ctx.get("tip") and (not stands or stands.group(1) != ctx["tip"])
+  if behind_landed_push:
+    # The server took the push and the workspace does not know. With the note whole, going
+    # back past what was pushed is refused until the workspace has heard (`not_unheard`).
+    ra = step([nv, "restore", ".", "pushed"], wsb, remedy=False)
+    if ra["rc"] == 0:
+      findings.append(("set-aside-landed-push", f"`nv restore . pushed` set aside a commit the ref has (notes: {notes or 'none'})"))
+    shutil.rmtree(wsb)
+    shutil.copytree(ws, wsb, symlinks=True)
+  for i in ids_logged:
+    rr = step([nv, "restore", ".", i], wsb)
+    if rr["rc"] == 0:
+      got = ws_files(wsb)
+      have |= file_set(got)
+      if i in golden and differs(got, golden[i]):
+        findings.append(("restore-wrong-files", f"{i[:12]}: {', '.join(differs(got, golden[i])[:4])}"))
+    elif i in pre_ids and i in golden:
+      findings.append(("old-state-unrestorable", f"{i[:12]}: {first_line(rr['err'])}"))
+  # After a sync, a state from before it is not somewhere restore goes (by design): what was
+  # recorded before the command is then only checked by the names and `nv verify`.
+  exempt = ctx["recorded_before"] if ctx["scenario"] in ("sync", "push", "restore-pushed") else set()
+  for p, h in sorted(file_set(ctx["pre_files"]) - have - exempt):
+    findings.append(("lost-file", p))
+  shutil.rmtree(wsb, ignore_errors=True)
+
+  # C. Carrying on in the workspace: catch up, record, edit, record, commit.
   if ctx["scenario"] in ("push", "sync", "restore-pushed"):
     rs = step([nv, "sync", "."])
+    if ctx["scenario"] == "sync" and rs["rc"] == 0 and ctx.get("post_files"):
+      d = differs(ws_files(ws), ctx["post_files"])
+      if d:
+        findings.append(("sync-finished-wrong", f"files differ from the sync that did not crash: {', '.join(d[:4])}"))
     if ctx["scenario"] == "push":
       tip = ctx.get("tip")
       w = (read(os.path.join(ws, ".nv", "workspace")) or b"").decode(errors="replace")
       pushed = re.search(r"^pushed ([0-9a-f]{64})", w, re.M)
-      pend = step([nv, "pending", "."])
+      pend = step([nv, "pending", "."], remedy=False)
       if tip and rs["rc"] == 0 and (not pushed or pushed.group(1) != tip):
         findings.append(("push-not-taken-in", f"after sync, pushed={pushed.group(1)[:12] if pushed else None} tip={tip[:12]}"))
       if pend["rc"] == 0 and ctx.get("pushed_git") and any(g in pend["out"] for g in ctx["pushed_git"]):
         findings.append(("push-forgotten", "a commit the server has is listed as not pushed"))
-  # 3. Recording and committing.
   made = {}
   sn = step([nv, "snapshot", "."])
-  m = re.match(r"^([0-9a-f]{64})\b", sn["out"])
   if sn["rc"] == 0:
+    m = re.match(r"^([0-9a-f]{64})\b", sn["out"])
     if m:
       made[m.group(1)] = ws_files(ws)
     if notes and any(how != "whole" for how in notes.values()):
       findings.append(("recorded-past-unreadable-note", ",".join(f"{n}={h}" for n, h in notes.items())))
-  with open(os.path.join(ws, "a.txt"), "ab") as fh:
-    fh.write(b"written after the crash\n")
-  with open(os.path.join(ws, "zz-after.txt"), "wb") as fh:
-    fh.write(b"new after the crash\n")
-  sn2 = step([nv, "snapshot", "."])
-  m = re.match(r"^([0-9a-f]{64})\b", sn2["out"])
-  if sn2["rc"] == 0 and m:
-    made[m.group(1)] = ws_files(ws)
-  cm = step([nv, "commit", ".", "after the crash"])
-  if cm["rc"] == 0:
-    vr = step([nv, "verify", ".nv/store"])
-    if vr["rc"] != 0 or not re.search(r"\b0 with a different git id", vr["out"] + vr["err"]):
-      findings.append(("commit-unverifiable", first_line(vr["err"] or vr["out"])))
-  # 4. Going back to each state, twice: the second pass shows what the first could not give back.
-  # (a.txt as it was on disk is counted: this tool wrote over it, not nv.)
-  have1 = file_set(ws_files(ws)) | file_set({k: v for k, v in disk0.items() if k == "a.txt"})
-  ids_after, r = logged_ids(ws, nv)
-  log.append(r)
-  pre_ids = set(ctx["pre_ids"])
-  for i in ids_after:
+    with open(os.path.join(ws, "a.txt"), "ab") as fh:
+      fh.write(b"written after the crash\n")
+    with open(os.path.join(ws, "zz-after.txt"), "wb") as fh:
+      fh.write(b"new after the crash\n")
+    sn2 = step([nv, "snapshot", "."])
+    m = re.match(r"^([0-9a-f]{64})\b", sn2["out"])
+    if sn2["rc"] == 0 and m:
+      made[m.group(1)] = ws_files(ws)
+    cm = step([nv, "commit", ".", "after the crash"])
+    if cm["rc"] == 0:
+      vr = step([nv, "verify", ".nv/store"], remedy=False)
+      if vr["rc"] != 0 or not re.search(r"\b0 with a different git id", vr["out"] + vr["err"]):
+        findings.append(("commit-unverifiable", first_line(vr["err"] or vr["out"])))
+  for i, want in made.items():
     rr = step([nv, "restore", ".", i])
-    if rr["rc"] == 0:
-      got = ws_files(ws)
-      have1 |= file_set(got)
-      want = made.get(i, golden.get(i))
-      if want is not None and differs(got, want):
-        findings.append(("restore-wrong-files", f"{i[:12]}: {', '.join(differs(got, want)[:4])}"))
-    elif i in made:
+    if rr["rc"] != 0:
       findings.append(("own-snapshot-unrestorable", f"{i[:12]}: {first_line(rr['err'])}"))
-    elif i in pre_ids and i in golden:
-      findings.append(("old-state-unrestorable", f"{i[:12]}: {first_line(rr['err'])}"))
-  # Nothing the workspace had before the command is lost: on disk, or a state nv log names.
-  pre = file_set(ctx["pre_files"])
-  for p, h in sorted(pre - have1):
-    findings.append(("lost-file", p))
-  have2 = file_set(ws_files(ws)) | file_set({k: v for k, v in disk0.items() if k == "a.txt"})
+    elif differs(ws_files(ws), want):
+      findings.append(("restore-wrong-files", f"own snapshot {i[:12]}: {', '.join(differs(ws_files(ws), want)[:4])}"))
+  # What was on disk at the crash is on disk now or in a state nv names.
+  reach = file_set(ws_files(ws))
+  if made:  # this tool wrote over a.txt (after nv said it had recorded it), not nv
+    reach |= file_set({k: v for k, v in disk0.items() if k == "a.txt"})
   ids_final, r = logged_ids(ws, nv)
   log.append(r)
-  for i in ids_final:
+  for i in ids_final + ["before-sync"]:
     rr = run([nv, "restore", ".", i], ws)
     if rr["rc"] == 0:
-      have2 |= file_set(ws_files(ws))
-  for p, h in sorted((have1 & pre) - have2):
+      reach |= file_set(ws_files(ws))
+  # (Only what the workspace had before the command: a file the command was writing when the
+  # machine stopped, empty or zeros, is not the user's.)
+  for p, h in sorted((file_set(disk0) & file_set(ctx["pre_files"])) - reach - exempt):
     findings.append(("lost-by-recovery", p))
-  fin = step([nv, "status", "."])
+  fin = run([nv, "status", "."], ws)
+  log.append(fin)
   if fin["rc"] != 0:
     findings.append(("stuck", first_line(fin["err"])))
   for r in log:
@@ -1274,7 +1318,14 @@ def record(scenario, nv, scratch):
   info["net_requests"] = [d.split(b"\r\n", 1)[0].decode(errors="replace") for _, d in rb.net if d[:4] in (b"POST", b"GET ", b"PUT ")]
   rec = {"scenario": scenario, "ops": rb.ops, "fs0": fs0, "info": info, "sent_at": sent_at,
          "pre_files": {k.decode(errors="replace"): v for k, v in fs0.files().items()}}
+  rec["post_files"] = ws_files(ws)
   rec["golden"] = golden_restores(ws, top, nv)
+  # What the states logged before the command hold: content the store had already.
+  shutil.copytree(pre, os.path.join(top, "pre-copy"), symlinks=True)
+  rec["recorded_before"] = set()
+  for files in golden_restores(os.path.join(top, "pre-copy"), top, nv).values():
+    rec["recorded_before"] |= file_set(files)
+  shutil.rmtree(os.path.join(top, "pre-copy"))
   rec["pre_ids"] = [m.decode() for m in HEX64.findall(bytes(fs0.data.get(fs0.ent.get(b".nv/oplog", ("f", -1))[1], b"")))]
   with open(os.path.join(top, "recording.pickle"), "wb") as fh:
     pickle.dump(rec, fh)
@@ -1303,7 +1354,8 @@ def explore(rec, model, args, scratch, only=None, keep=False):
   ops = rec["ops"]
   states = states_for(rec, model, args.seed, args.states, args.zero_prob)
   ctx = {"nv": args.nv, "scenario": rec["scenario"], "golden": rec["golden"], "pre_files": rec["pre_files"],
-         "pre_ids": rec["pre_ids"],
+         "pre_ids": rec["pre_ids"], "recorded_before": rec.get("recorded_before", set()),
+         "post_files": rec.get("post_files"),
          "tip": rec["info"].get("tip"), "pushed_git": rec["info"].get("pushed_git")}
   seen_fp = {}
   jobs = []

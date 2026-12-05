@@ -328,6 +328,21 @@ fn a_watcher_that_cannot_be_started_again_is_a_walk() {
   assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for a watcher that never came", started.elapsed());
 }
 
+/// Waiting for the watcher to settle does not wait for one that cannot be started: it says so at
+/// once, rather than asking again every 50 ms until the command's limit (a review of
+/// mizchi/newvcs#44).
+#[test]
+fn waiting_for_a_watcher_that_cannot_be_started_ends_at_once() {
+  let dir = workspace("watch-wait-cannot-start");
+  ok(&dir, "$NV watch . --start");
+  ok(&dir, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && rm .nv/watch.log && mkdir .nv/watch.log");
+  let started = std::time::Instant::now();
+  let out = sh_with(&dir, "NV_TIMEOUT=60 $NV pending . --wait", "");
+  assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for a watcher that cannot start", started.elapsed());
+  assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+  assert!(text(&out).contains("could not be started"), "{}", text(&out));
+}
+
 /// A number in `watch.pid` is a watcher's only while that watcher lives: one a dead watcher left
 /// (killed, or from before the machine was started again) may be any process's by now. A watcher
 /// that starts removes it before anything else, so that stopping the watcher while it takes its
@@ -2258,7 +2273,7 @@ fn a_copy_nv_did_not_make_does_not_take_the_index_on_its_word() {
   let dir = workspace("copied-by-hand");
   ok(
     &dir,
-    "echo zero-version-is-longer > b.txt && $NV mark . zero >/dev/null && echo first-version > b.txt && touch -d '1 hour ago' b.txt && $NV mark . one >/dev/null",
+    "echo zero-version-is-longer > b.txt && $NV mark . zero >/dev/null && echo first-version > b.txt && touch -t 202001010000 b.txt && $NV mark . one >/dev/null",
   );
   ok(
     &dir,

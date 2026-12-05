@@ -865,7 +865,16 @@ pub fn wait_settled(root: &Path) -> Result<String> {
   let mut kept = "the conditions had not finished on what is recorded";
   loop {
     let left = limit.map_or(Duration::from_secs(2), |limit| limit.saturating_sub(started.elapsed()).min(Duration::from_secs(2)));
-    if crate::watch::caught_up(root, left) == crate::watch::Caught::Behind {
+    let caught = crate::watch::caught_up(root, left);
+    if caught == crate::watch::Caught::Down {
+      // Asking again would only start it again, and fail again, until the limit (a review of
+      // mizchi/newvcs#44).
+      return Err(format!(
+        "nv: the watcher this workspace is meant to have is not running and could not be started (see {}); nothing is settled without it. `nv watch . --stop` no longer expects one.",
+        root.join(".nv").join("watch.log").display()
+      ));
+    }
+    if caught == crate::watch::Caught::Behind {
       kept = "writes kept coming, and the watcher never said it had caught up with them";
       if limit.is_some_and(|limit| started.elapsed() >= limit) {
         return Err(gave_up(started, kept));

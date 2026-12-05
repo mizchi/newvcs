@@ -4960,7 +4960,11 @@ fn a_setting_aside_killed_half_way_leaves_what_was_or_what_was_meant() {
   }
   let (_root, run) = two_writers("aside-killed");
   assert_eq!(run("w1", "sed -i 's/^1$/mine/' a.txt && $NV commit . mine >/dev/null").0, 0);
-  run("w1", "NV_DIE_AT=set-aside-restored $NV restore . pushed >/dev/null 2>&1; true");
+  assert_eq!(
+    run("w1", "NV_DIE_AT=set-aside-restored $NV restore . pushed >/dev/null 2>&1; echo $?").1,
+    "137\n",
+    "the setting aside was killed"
+  );
   assert_eq!(run("w1", "head -1 a.txt").1, "1\n");
   let (code, said) = run("w1", "$NV pending .");
   assert_eq!(code, 0, "{said}");
@@ -4969,13 +4973,25 @@ fn a_setting_aside_killed_half_way_leaves_what_was_or_what_was_meant() {
   assert_eq!(run("w2", "$NV sync . >/dev/null && $NV git log --format=%s").1, "n\ninit\n");
   // Killed while it writes the files: nothing is recorded until `restore pushed` finishes it.
   assert_eq!(run("w1", "sed -i 's/^2$/again/' a.txt && $NV commit . again >/dev/null && echo u > u.txt").0, 0);
-  run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; true");
+  assert_eq!(
+    run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; echo $?").1,
+    "137\n",
+    "the setting aside was killed"
+  );
   let (code, said) = run("w1", "$NV commit . more");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("cut short") && said.contains("nv restore <dir> pushed"), "{said}");
+  // An edit made after the kill is recorded when the setting aside is finished, and what is named
+  // as set aside is what has it (a review of mizchi/newvcs#44: the state from before the kill
+  // was named).
+  assert_eq!(run("w1", "echo after-the-kill > a.txt").0, 0);
   let (code, said) = run("w1", "$NV restore . pushed");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("set aside as"), "what was set aside is named: {said}");
+  let kept = said.split("set aside as ").nth(1).unwrap().split(':').next().unwrap().to_string();
+  let store = said.split("`nv checkout ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+  let (code, out) = run("w1", &format!("rm -rf ../kept && $NV checkout {store} {kept} ../kept >/dev/null && cat ../kept/a.txt"));
+  assert_eq!((code, out.as_str()), (0, "after-the-kill\n"), "what is named as set aside has the edit made after the kill");
   assert_eq!(
     run("w1", "sed -n 2p a.txt; ls u.txt 2>&1 >/dev/null | wc -l; $NV pending .").1,
     "2\n1\nnothing committed here that is not pushed\n"

@@ -168,6 +168,8 @@ pub fn settle(root: &Path) -> bool {
       eprintln!("nv: the watcher has not caught up with what was written; looking at every file instead of trusting what was reported");
       false
     }
+    // `ensure` said why it could not be started.
+    Caught::Down => false,
     Caught::Unwatched | Caught::Yes => true,
   }
 }
@@ -182,6 +184,9 @@ pub enum Caught {
   /// A watcher is there and did not say so within the time given: writes are still coming, or it
   /// is slow.
   Behind,
+  /// A watcher is meant to be running, is not, and could not be started: nobody has reported
+  /// what was written, and asking again will not change that.
+  Down,
 }
 
 /// Ask the watcher, if one is running (and start one that should be), whether it has recorded
@@ -192,9 +197,14 @@ pub fn caught_up(root: &Path, within: Duration) -> Caught {
   if !alive(root) {
     // Meant to be running and not: nobody has reported what was written since it stopped
     // (fifteenth round: taken for a workspace nobody watches, and every write believed reported).
-    return if expected(root) { Caught::Behind } else { Caught::Unwatched };
+    return if expected(root) { Caught::Down } else { Caught::Unwatched };
   }
-  let question = meta.join(format!("asked-{}", std::process::id()));
+  // A name no later question of this process takes: the watcher removes a question by its name,
+  // and one asked again after a time-out must not be removed as the old one (a review of
+  // mizchi/newvcs#44).
+  static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  let question = meta.join(format!("asked-{}-{n}", std::process::id()));
   if std::fs::write(&question, b"").is_err() {
     return Caught::Behind;
   }

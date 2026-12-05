@@ -4162,10 +4162,13 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   set_incomplete(ws, None, &[])?;
   // Staged against commits the workspace is no longer on.
   let _ = std::fs::remove_file(ws.root.join(META).join("git-staged"));
-  if let Some(was) = was {
-    ws.log("set-aside", &was)?;
+  // An edit made after a kill, recorded as the setting aside was finished, is in what is set aside
+  // (a review of mizchi/newvcs#44: the state from before the kill was named).
+  let kept = done.kept.or(was);
+  if let Some(kept) = kept {
+    ws.log("set-aside", &kept)?;
   }
-  done.kept = was;
+  done.kept = kept;
   Ok(done)
 }
 
