@@ -1103,8 +1103,18 @@ def file_set(files):
 
 
 def differs(got, want):
-  """Paths where `got` is not `want`: missing, different, or there and not wanted."""
-  return sorted(p for p in set(want) | set(got) if got.get(p) != want.get(p))
+  """Paths where `got` is not `want`: missing, different, or there and not wanted. A file that
+  could not be read (None) is still a file that is there."""
+  return sorted((got.keys() ^ want.keys()) | {p for p in got.keys() & want.keys() if got[p] != want[p]})
+
+
+def nv_path(nv):
+  """The binary as a path anyone can run again: a bare name as the PATH finds it."""
+  if os.sep not in nv:
+    found = shutil.which(nv)
+    if found:
+      return os.path.abspath(found)
+  return os.path.abspath(nv)
 
 
 def check_state(ctx, ws):
@@ -1619,7 +1629,7 @@ def main():
         print(f"       {' | '.join(x['about'])}")
         print(f"       reproduce: tools/crash-states.py run --scenario {scenario} --model {model} --seed {args.seed}"
               f" --states {args.states} --zero-prob {args.zero_prob} --scratch {shlex.quote(scratch)}"
-              f" --nv {shlex.quote(os.path.abspath(args.nv))} --only {x['k']} --keep --reuse")
+              f" --nv {shlex.quote(nv_path(args.nv))} --only {x['k']} --keep --reuse")
       if args.only is not None or args.verbose:
         for x in results:
           print(f"     state {x['k']}: {' | '.join(x['about'])} tags={x['tags']}")

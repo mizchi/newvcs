@@ -37,5 +37,18 @@ class PushBoundary(unittest.TestCase):
     self.assertEqual(cs.push_facts(9, ws, "nv: now at 1234567"), (9, "b" * 64, ["1234567"]))
 
 
+class Comparison(unittest.TestCase):
+  def test_a_file_that_cannot_be_read_is_still_a_file_that_is_there(self):
+    self.assertEqual(cs.differs({"a": b"1", "x": None}, {"a": b"1"}), ["x"])
+    self.assertEqual(cs.differs({"a": b"1"}, {"a": b"1", "x": None}), ["x"])
+    self.assertEqual(cs.differs({"a": None}, {"a": None}), [])
+
+
+class Reproduction(unittest.TestCase):
+  def test_a_binary_named_on_the_path_is_given_as_found_there(self):
+    self.assertEqual(cs.nv_path("sh"), os.path.abspath(cs.shutil.which("sh")))
+    self.assertEqual(cs.nv_path("./target/nv"), os.path.abspath("./target/nv"))
+
+
 if __name__ == "__main__":
   unittest.main()
