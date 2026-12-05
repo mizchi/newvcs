@@ -2271,6 +2271,34 @@ Found by the crash reviewer:
   is the price of a machine going down mid-restore leaving a restore to
   finish; it is measured in [Performance](performance.md#going-back-over-many-files).
 
+Found by the reviewer with Git beside nv:
+
+- **A file under a clean filter was recorded as the filter's output.**
+  After a commit, nv took every file Git called clean for the commit's
+  bytes, so a token a clean filter keeps out of Git was recorded, and
+  restored, as the placeholder put in its place. What nv records of a
+  file is the file now; where Git takes it for the commit's all the
+  same, a note (`.nv/git-same`) keeps `status`, `since` and `commit`
+  from calling it a change.
+- **A Git hook saw `GIT_LITERAL_PATHSPECS=1`** from the commit nv had
+  Git make. Paths go to Git as `:(literal)` pathspecs, and the hook gets
+  the environment Git would give it.
+- **An edit held back by a soft reset was never published, silently.**
+  A file whose removal the user staged while it is on disk is the user's
+  to decide about, as in the fifteenth round; `nv commit` now names it,
+  and fails when it is all there is.
+- **`core.fileMode=false` was not read**: a file made executable was a
+  change to nv alone. It is read once a command, beside Git only.
+- **`git clean -fdx` and `git stash --all` removed `.nv`.** `.nv` holds
+  an empty repository of its own now, which Git leaves alone (`-ffdx`
+  still removes it: under ["Not done"](limitations.md)).
+- **A commit killed while Git made it was taken for Git's own** on the
+  next command. The commit step notes what it is making, and the commit
+  is taken in as the workspace's.
+- A refused commit rewrote Git's index file (`git diff` writes it); the
+  commands nv runs only to look no longer do. `nv commit --recorded` on
+  15,002 files: 128.4 ms before, 117.2 ms after, medians of 30.
+
 Found by the server reviewer:
 
 - **A symbolic link named `gi7eba~1` was taken** where NTFS takes the

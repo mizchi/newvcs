@@ -755,3 +755,188 @@ fn a_removal_the_user_staged_of_an_edited_file_is_theirs() {
   assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "A\tb.txt");
   assert_eq!(ok(&dir, "cat e.txt"), "e\nedited");
 }
+
+/// What `nv status` lists, without the line that says how long the look took.
+const LISTED: &str = "{ $NV status . 2>&1 | grep -v '^looked at' || true; }";
+
+/// A file Git stores through a clean filter is recorded as it is on disk, not as the commit has
+/// it: going back to a state recorded after a commit, Git's or nv's, writes the bytes that were
+/// on disk (sixteenth round: the state held the filter's output, and going back to it wrote
+/// `token=XXXXXXXX` over the token). Git takes the file for the commit's, and so does what nv
+/// says of what is published: neither `nv status` nor `nv commit` calls it a change.
+#[test]
+fn a_file_under_a_clean_filter_is_recorded_as_it_is_on_disk() {
+  let dir = adopted("filter-recorded");
+  ok(&dir, "git config filter.strip.clean \"sed 's/^token=.*/token=XXXXXXXX/'\" && git config filter.strip.smudge cat");
+  ok(
+    &dir,
+    "echo '*.env filter=strip' > .gitattributes && printf 'token=XXXXXXXX\\nhost=a\\n' > app.env && git add -A && git commit -qm env",
+  );
+  // Committed by Git.
+  ok(&dir, "printf 'token=s3cr3tAB\\nhost=b\\n' > app.env && git commit -qam 'host b' && $NV mark . good >/dev/null");
+  ok(&dir, "rm app.env && $NV restore . good >/dev/null");
+  assert_eq!(ok(&dir, "cat app.env"), "token=s3cr3tAB\nhost=b");
+  assert_eq!(ok(&dir, &format!("git status --porcelain; {LISTED}; $NV since . base")), "");
+  assert_eq!(ok(&dir, "$NV commit . nothing"), "nothing to commit");
+  // Committed by nv.
+  ok(&dir, "printf 'token=0th3rCD\\nhost=c\\n' > app.env && $NV commit . 'host c' >/dev/null && $NV mark . better >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:app.env"), "token=XXXXXXXX\nhost=c");
+  ok(&dir, "echo gone > app.env && $NV restore . better >/dev/null");
+  assert_eq!(ok(&dir, "cat app.env"), "token=0th3rCD\nhost=c");
+  assert_eq!(ok(&dir, &format!("git status --porcelain; {LISTED}; $NV since . base")), "");
+  assert_eq!(ok(&dir, "$NV commit . nothing"), "nothing to commit");
+  // Recorded from reported writes alone, after Git's commit.
+  ok(&dir, "printf 'token=th1rdEF\\nhost=d\\n' > app.env && git commit -qam 'host d' && $NV mark . third --recorded >/dev/null");
+  ok(&dir, "echo gone > app.env && $NV restore . third >/dev/null");
+  assert_eq!(ok(&dir, "cat app.env"), "token=th1rdEF\nhost=d");
+}
+
+/// What nv runs Git with is not handed on to the user's hooks: a pre-commit hook that picks
+/// files by a pattern (`git diff --cached -- '*.py'`) sees them, and its no is a no, also where
+/// the user has staged something of their own and only nv's paths are committed (sixteenth
+/// round: `GIT_LITERAL_PATHSPECS=1` reached the hook, its pattern matched nothing, and what it
+/// would have refused was published).
+#[test]
+fn a_hook_sees_the_environment_git_would_give_it() {
+  let dir = adopted("hook-env");
+  std::fs::write(
+    dir.join(".git/hooks/pre-commit"),
+    "#!/bin/sh\nenv | grep -E '^(GIT_[A-Z]*_PATHSPECS|GIT_OPTIONAL_LOCKS|GIT_NO_LAZY_FETCH|NV_[A-Z]*)=' | sed 's/^/env: /' >&2\n\
+     for f in $(git diff --cached --name-only --diff-filter=AM -- '*.py'); do\n\
+     git show \":$f\" | grep -q 'breakpoint()' && { echo \"hook: breakpoint() in $f\" >&2; exit 1; }\ndone\nexit 0\n",
+  )
+  .unwrap();
+  ok(&dir, "chmod +x .git/hooks/pre-commit && echo 'print(1)' > app.py && git add app.py && git commit -qm py");
+  for staged in [false, true] {
+    ok(&dir, "echo 'breakpoint()' >> app.py");
+    if staged {
+      ok(&dir, "echo notes >> README && git add README");
+    }
+    let refused = sh(&dir, "$NV commit . 'with nv'");
+    let said = text(&refused);
+    assert!(!refused.status.success() && said.contains("hook: breakpoint() in app.py"), "staged: {staged}\n{said}");
+    // Of nv's, the hook is told only which workspace is being published, so that it does not wait on it.
+    assert!(said.lines().filter(|line| line.starts_with("env: ")).all(|line| line.starts_with("env: NV_PUBLISHING=")), "{said}");
+    assert_eq!(ok(&dir, "git log -1 --format=%s"), "py");
+    ok(&dir, "git checkout -q -- app.py");
+  }
+}
+
+/// After `git reset --soft` to a commit with a file Git's index lacks, the index says the file is
+/// to go, and the file is not tracked: whether it is is the user's to say. `nv commit` does not
+/// publish the agent's edit of it over that, and does not say there is nothing to commit while
+/// `nv status` says it is recorded and not published: it says why, and fails (sixteenth round:
+/// "nothing to commit", exit 0, every time).
+#[test]
+fn an_edit_held_back_by_the_users_staging_is_said_not_silently_kept() {
+  let dir = adopted("soft-reset");
+  ok(&dir, "git checkout -q -b side && echo side > m.txt && git add m.txt && git commit -qm side && git checkout -q main");
+  ok(&dir, "git reset -q --soft side && echo 'agent work' > m.txt && $NV record . m.txt");
+  let held = sh(&dir, "$NV commit . 'agent work'");
+  let said = text(&held);
+  assert!(!held.status.success() && said.contains("m.txt") && !said.contains("nothing to commit"), "{said}");
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git status --porcelain | tr ' ' _"), "side\nD__m.txt\n??_m.txt");
+  // With another change beside it, the other is published, and the one held back is named.
+  ok(&dir, "echo more >> a.txt");
+  let beside = sh(&dir, "$NV commit . 'beside it'");
+  assert!(beside.status.success() && text(&beside).contains("m.txt"), "{}", text(&beside));
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git show --format= --name-only HEAD"), "beside it\na.txt");
+  // Once the user tracks it again, it is published.
+  ok(&dir, "git add m.txt && $NV commit . 'now' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:m.txt; git status --porcelain"), "agent work");
+  assert_eq!(ok(&dir, LISTED), "");
+}
+
+/// `core.fileMode=false` is read: a file whose executable bit alone changed is not a change, to
+/// `nv status` as to `git status`, and nothing is recorded that `nv commit` cannot publish
+/// (sixteenth round: status listed it, and said it was recorded, for ever).
+#[test]
+fn a_mode_git_is_told_not_to_trust_is_not_a_change() {
+  let dir = adopted("filemode");
+  ok(&dir, "git config core.fileMode false && chmod +x a.txt");
+  assert_eq!(ok(&dir, &format!("git status --porcelain; {LISTED}")), "");
+  assert_eq!(ok(&dir, "$NV commit . m"), "nothing to commit");
+  assert_eq!(ok(&dir, LISTED), "");
+  // An edit of such a file keeps the mode the commit has, as Git keeps it.
+  ok(&dir, "echo four >> a.txt && $NV commit . edit >/dev/null");
+  assert_eq!(ok(&dir, "git ls-tree HEAD a.txt | cut -c1-6; git status --porcelain"), "100644");
+  // A new file that is executable is committed as Git commits it under the setting: not executable.
+  ok(&dir, "echo '#!/bin/sh' > run.sh && chmod +x run.sh && $NV commit . run >/dev/null");
+  assert_eq!(ok(&dir, &format!("git ls-tree HEAD run.sh | cut -c1-6; git status --porcelain; {LISTED}")), "100644");
+}
+
+/// A commit that is refused leaves Git's index file as it was, byte for byte: the Git commands
+/// nv runs only to look take no optional lock, and do not write the index to note the times of
+/// files they found unchanged (sixteenth round: a refused commit rewrote it with the same
+/// entries). Refused by a hook, and for a file staged in part, with the user's staging beside.
+#[test]
+fn a_refused_commit_leaves_gits_index_file_as_it_was() {
+  let dir = adopted("refused-index");
+  ok(&dir, "echo n > notes.txt && git add notes.txt && echo b > b.txt && git add b.txt && git commit -qm two");
+  let index = || ok(&dir, "cksum < .git/index");
+  // The hook says no.
+  ok(&dir, "printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "echo staged >> notes.txt && git add notes.txt && echo more >> a.txt && sleep 1.1 && touch b.txt d/x.txt");
+  let before = index();
+  assert!(!sh(&dir, "$NV commit . refused").status.success());
+  assert_eq!(index(), before);
+  // A file staged in part.
+  ok(&dir, "rm .git/hooks/pre-commit && echo once >> a.txt && git add a.txt && echo twice >> a.txt && sleep 1.1 && touch b.txt");
+  let before = index();
+  let refused = sh(&dir, "$NV commit . refused");
+  assert!(!refused.status.success() && text(&refused).contains("staged in part"), "{}", text(&refused));
+  assert_eq!(index(), before);
+}
+
+/// `git clean -fdx`, an everyday way to drop build output, and `git stash --all` leave nv's
+/// directory where it is: to Git it is a repository of its own, which `clean` removes only when
+/// told twice (`-ff`) and `stash` does not take (sixteenth round: both took `.nv/` away, and
+/// every snapshot and mark with it). A workspace adopted before this is given the same on the
+/// next command that follows Git.
+#[test]
+fn cleaning_and_stashing_everything_with_git_leave_nv_where_it_is() {
+  let dir = adopted("clean-x");
+  ok(&dir, "echo 'target/' > .gitignore && git add .gitignore && git commit -qm ignore");
+  ok(&dir, "echo 'hour 1' > a.txt && $NV mark . hour1 >/dev/null && mkdir target && echo obj > target/x.o && echo u > u.txt");
+  ok(&dir, "git clean -fdxq && git checkout -q -- a.txt");
+  assert_eq!(ok(&dir, "ls -A"), ".git\n.gitignore\n.nv\na.txt\nd");
+  ok(&dir, "$NV restore . hour1 >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt"), "hour 1");
+  ok(&dir, "mkdir target && echo obj > target/x.o && git stash push -q --all");
+  assert_eq!(ok(&dir, "ls -A; git status --porcelain"), ".git\n.gitignore\n.nv\na.txt\nd");
+  ok(&dir, "git stash pop -q && $NV restore . hour1 >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt; cat target/x.o"), "hour 1\nobj");
+  // Adopted before nv did this: the next command that follows Git does it.
+  ok(&dir, "rm -r .nv/.git && $NV mark . again >/dev/null && git clean -fdxq");
+  assert_eq!(ok(&dir, "ls -A"), ".git\n.gitignore\n.nv\na.txt\nd");
+  // Nothing of it is Git's business otherwise.
+  assert_eq!(ok(&dir, "git status --porcelain | tr ' ' _"), "_M_a.txt");
+}
+
+/// The commit a killed `nv commit` leaves Git with, made by the step that outlives the command,
+/// is nv's own: the next command records it as a commit of the workspace, not as a move Git
+/// made, and the states recorded before it are still somewhere to go back to (sixteenth round:
+/// "took in Git's commits", and every earlier mark was refused by `nv restore`). Killed while
+/// the step is in Git's hook, and killed after the step brought Git's index up, both.
+#[test]
+fn the_commit_a_killed_publishing_leaves_is_nvs_own() {
+  let dir = adopted("killed-own");
+  ok(&dir, "echo x >> a.txt && $NV commit . first >/dev/null && echo b > b.txt && $NV mark . m1 >/dev/null");
+  ok(&dir, "printf '#!/bin/sh\\n: > .git/hook-started\\nsleep 0.5\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  for (round, wait) in [(1, "sleep 2"), (2, "sleep 0.1")] {
+    ok(
+      &dir,
+      &format!(
+        "rm -f .git/hook-started; echo c{round} > c{round}.txt; $NV commit . second{round} >/dev/null 2>&1 & pid=$!; i=0; while [ ! -e .git/hook-started ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; kill -9 $pid; wait $pid 2>/dev/null; {wait}; true"
+      ),
+    );
+    // Whether the step is still in the hook or done, the next command finds the commit nv's.
+    let said = ok(&dir, "$NV restore . m1 2>&1");
+    assert!(said.contains("restored") && !said.contains("took in Git's commits"), "round {round}: {said}");
+    assert_eq!(
+      ok(&dir, "git log -1 --format=%s; cat b.txt; git status --porcelain | tr ' ' _ | tr '\\n' ' '"),
+      format!("second{round}\nb\n{}", ["_D_c1.txt", "_D_c1.txt _D_c2.txt"][round - 1])
+    );
+    ok(&dir, "git checkout -q -- .");
+  }
+}

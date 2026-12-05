@@ -238,6 +238,17 @@
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.
+- Beside Git, the store is inside the working tree (`.nv/`), kept from
+  Git by a line of `.git/info/exclude` and by being, to Git, a repository
+  of its own (`.nv/.git`): `git clean -fdx` and `git stash --all` leave
+  it, but `git clean -ffdx` removes it, and with it every snapshot and
+  mark. `git clean -ffdx -e .nv` keeps it. So does any tool that removes
+  untracked directories without asking Git; nothing of nv's can stop
+  them, and the store is not moved out of the directory for it.
+- Beside Git, a file whose removal the user staged while it is still on
+  disk (`git rm --cached`, or after `git reset --soft`) is not published
+  by `nv commit`, which names it and fails when nothing else is to be
+  published, until the user stages it again or commits the removal.
 - In a workspace with no Git beside it, `nv git` reads the user's Git
   configuration for who they are, what to leave out (`core.excludesFile`),
   line endings (`core.autocrlf`), the first branch's name, aliases and

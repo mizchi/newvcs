@@ -514,7 +514,20 @@ fn run(args: &[String]) -> Result<()> {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }
-      let (found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      let (mut found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      // A file Git takes for what its commit has, though its bytes are not the commit's (a clean
+      // filter): what a snapshot records of it is the file, and it is nothing to publish.
+      let same = if found.is_empty() && ws.head == ws.base {
+        newvcs::colocated::SameToGit::default()
+      } else {
+        newvcs::colocated::SameToGit::of(&ws.root)
+      };
+      found.retain(|(path, new, old)| {
+        let now = new
+          .as_ref()
+          .map(|(mode, bytes)| newvcs::manifest::Entry { mode: *mode, id: newvcs::store::object_id(newvcs::store::Kind::Blob, bytes) });
+        same.is_empty() || !same.same(path, now, *old)
+      });
       for (path, new, old) in found {
         let mark = match (new.is_some(), old.is_some()) {
           (true, true) => 'M',
@@ -542,7 +555,8 @@ fn run(args: &[String]) -> Result<()> {
         let mut store = Store::open(&ws.store)?;
         let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
         let (from, to) = (root(ws.base)?, root(ws.head)?);
-        let unpublished = newvcs::manifest::diff(&mut store, from, to)?.len();
+        let changed = newvcs::manifest::diff(&mut store, from, to)?;
+        let unpublished = changed.len() - newvcs::colocated::same_as_committed(&mut store, &ws, &changed)?.len();
         if unpublished > 0 {
           // Where each state that passes is committed, that is what commits these, not a command.
           let each = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|c| c.commit_each && !c.checks.is_empty());
@@ -1742,7 +1756,9 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
     } else {
       // Refused, not ignored: `--recoded` for `--recorded` would otherwise quietly do the slow thing.
       let known = if options.is_empty() { "it takes none".to_string() } else { format!("it takes {}", options.join(", ")) };
-      return Err(format!("nv {command}: unknown option `{arg}` ({known})\n{}", usage_of(command)));
+      // A path that begins with `-` is taken for an option, as by Git: after `--` it is a path.
+      let path = if *most == usize::MAX { "; a path that begins with `-` goes after `--`" } else { "" };
+      return Err(format!("nv {command}: unknown option `{arg}` ({known}{path})\n{}", usage_of(command)));
     }
   }
   let count = plain.len() - 1;
