@@ -46,7 +46,8 @@ pub fn git(repo: &Path) -> Command {
 /// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values), the repository's
 /// `.git/config`, then the user's. Read from the files; no process is started. A file one of
 /// them includes (`include.path`, or `includeIf` where its condition holds) is read where it is
-/// named. The system's file is not read.
+/// named. The system's file is read last (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig`, as the Git
+/// of a distribution has it), unless `GIT_CONFIG_NOSYSTEM` says not to.
 pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
   configured(root, section, key, || None)
 }
@@ -129,9 +130,9 @@ fn includes(section: &str) -> Option<Option<String>> {
 /// it. `gitdir:` and `gitdir/i:` are a pattern for where its `.git` is, or would be for a
 /// workspace with no Git beside it: `~/` is the user's home, `./` the directory of the file that
 /// says so (`beside`), `**/` is put before a pattern that starts with none of these or a slash,
-/// and `**` after one that ends in a slash. `onbranch:` is a pattern for the branch it is on. A
-/// condition of another kind does not hold, as to a Git that does not know it; `hasconfig:` is
-/// one of them here.
+/// and `**` after one that ends in a slash. `onbranch:` is a pattern for the branch it is on.
+/// `hasconfig:remote.*.url:` is a pattern for the address of any remote the configuration sets.
+/// A condition of another kind does not hold, as to a Git that does not know it.
 fn include_applies(condition: &str, root: &Path, beside: Option<&Path>) -> bool {
   use gix_glob::wildmatch::Mode;
   let Some((kind, pattern)) = condition.split_once(':') else { return false };
@@ -166,11 +167,21 @@ fn include_applies(condition: &str, root: &Path, beside: Option<&Path>) -> bool 
       let Some(branch) = head.as_deref().ok().and_then(|head| head.trim().strip_prefix("ref: ")) else { return false };
       matches(&closed(pattern.to_string()), branch.strip_prefix("refs/heads/").unwrap_or(branch), Mode::NO_MATCH_SLASH_LITERAL)
     }
+    // Of what the configuration has, Git asks only this.
+    "hasconfig" => pattern
+      .strip_prefix("remote.*.url:")
+      .is_some_and(|pattern| remote_urls(root).iter().any(|url| matches(pattern, url, Mode::NO_MATCH_SLASH_LITERAL))),
     _ => false,
   }
 }
 
 fn config_files(root: &Path, section: &str, key: &str) -> Option<String> {
+  config_sources(root).into_iter().find_map(|file| config_in_file(&file, root, section, key, 0))
+}
+
+/// The files of the configuration, the one that says over the others first: the repository's,
+/// the user's, the system's.
+fn config_sources(root: &Path) -> Vec<std::path::PathBuf> {
   let home = home();
   let global = match std::env::var_os("GIT_CONFIG_GLOBAL") {
     Some(file) => vec![std::path::PathBuf::from(file)],
@@ -179,7 +190,107 @@ fn config_files(root: &Path, section: &str, key: &str) -> Option<String> {
       home.iter().map(|h| h.join(".gitconfig")).chain(xdg.map(|x| x.join("git").join("config"))).collect()
     }
   };
-  std::iter::once(root.join(".git").join("config")).chain(global).find_map(|file| config_in_file(&file, root, section, key, 0))
+  std::iter::once(root.join(".git").join("config")).chain(global).chain(system_config()).collect()
+}
+
+/// Whether a section is a remote's (`remote "<name>"`).
+fn remote_section(header: &str) -> bool {
+  header.split_once(' ').is_some_and(|(name, sub)| name.eq_ignore_ascii_case("remote") && !sub.trim().is_empty())
+}
+
+/// Every remote's address the configuration of the repository in `root` sets, as Git gathers
+/// them for `includeIf "hasconfig:remote.*.url:"`: from the environment and from every file, with
+/// what each includes, an `includeIf` under `hasconfig:` taken as holding. (Git stops with an
+/// error where a file such an `includeIf` includes sets an address; this takes the address.)
+fn remote_urls(root: &Path) -> Vec<String> {
+  let mut urls = Vec::new();
+  for file in config_sources(root) {
+    urls_in(&file, root, &mut Vec::new(), &mut urls);
+  }
+  if let Some(count) = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|count| count.trim().parse::<u64>().ok()) {
+    for (name, value) in std::env::vars_os() {
+      let Some(n) = name.to_str().and_then(|name| name.strip_prefix("GIT_CONFIG_KEY_")).and_then(|n| n.parse::<u64>().ok()) else {
+        continue;
+      };
+      let (Some(named), Ok(value)) = (value.to_str().filter(|_| n < count), std::env::var(format!("GIT_CONFIG_VALUE_{n}"))) else {
+        continue;
+      };
+      match config_key(named) {
+        Some((section, key)) if remote_section(&section) && key.eq_ignore_ascii_case("url") => urls.push(value),
+        Some((section, key)) if key.eq_ignore_ascii_case("path") => {
+          let holds = includes(&section).is_some_and(|condition| {
+            condition.is_none_or(|condition| condition.starts_with("hasconfig:") || include_applies(&condition, root, None))
+          });
+          if let Some(file) = config_path(&value, None).filter(|_| holds) {
+            urls_in(&file, root, &mut Vec::new(), &mut urls);
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  urls
+}
+
+fn urls_in(file: &Path, root: &Path, within: &mut Vec<std::path::PathBuf>, urls: &mut Vec<String>) {
+  let Ok(file) = std::fs::canonicalize(file) else { return };
+  if within.len() > INCLUDES_DEEP || within.contains(&file) {
+    return;
+  }
+  let Ok(text) = std::fs::read_to_string(&file) else { return };
+  within.push(file.clone());
+  config_lines(&text, &remote_section, &mut |line| match line {
+    ConfigLine::Value { name, value } => {
+      if name.eq_ignore_ascii_case("url") {
+        urls.push(value);
+      }
+    }
+    ConfigLine::Include { path, condition } => {
+      let holds = condition.is_none_or(|condition| condition.starts_with("hasconfig:") || include_applies(condition, root, file.parent()));
+      if let Some(named) = config_path(&path, file.parent()).filter(|_| holds) {
+        urls_in(&named, root, within, urls);
+      }
+    }
+  });
+  within.pop();
+}
+
+/// Whether Git takes a variable of the environment as true, as `git_env_bool` does: `true`, `yes`,
+/// `on` or a number other than nought; unset, empty and anything else is false.
+fn env_true(name: &str) -> bool {
+  std::env::var(name).is_ok_and(|value| {
+    let value = value.trim();
+    ["true", "yes", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) || value.parse::<i64>().is_ok_and(|n| n != 0)
+  })
+}
+
+/// The system's configuration file, read under every other. Git built for a distribution keeps it
+/// in `/etc`; one built with another prefix keeps it under that, and there only
+/// `GIT_CONFIG_SYSTEM` says where.
+fn system_config() -> Option<std::path::PathBuf> {
+  (!env_true("GIT_CONFIG_NOSYSTEM")).then(|| std::env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| "/etc/gitconfig".into(), Into::into))
+}
+
+/// The attributes Git reads for every repository, under the tree's own: the system's file
+/// (`/etc/gitattributes`, unless `GIT_ATTR_NOSYSTEM` says not to), then the user's, which says
+/// over it. `None` where there is neither.
+pub fn outer_attributes(root: &Path) -> Option<Vec<u8>> {
+  let system = (!env_true("GIT_ATTR_NOSYSTEM")).then(|| std::fs::read("/etc/gitattributes").ok()).flatten();
+  joined_attributes(system, global_attributes(root).and_then(|file| std::fs::read(file).ok()))
+}
+
+/// Two files of attributes as one, the second said after the first.
+fn joined_attributes(first: Option<Vec<u8>>, second: Option<Vec<u8>>) -> Option<Vec<u8>> {
+  match (first, second) {
+    (Some(mut first), Some(second)) => {
+      if !first.is_empty() && !first.ends_with(b"\n") {
+        first.push(b'\n');
+      }
+      first.extend_from_slice(&second);
+      Some(first)
+    }
+    (first, second) => first.or(second),
+  }
 }
 
 /// How deep Git follows a file that includes a file that includes a file.
@@ -212,19 +323,23 @@ fn included_in(file: &Path, root: &Path, section: &str, key: &str, within: &mut 
   found
 }
 
-/// The last value a configuration file's text gives `key` in `section` (`core`, or
-/// `merge "name"` with a subsection as the file writes it). A file it includes is asked through
-/// `included`, with the condition it is included under if there is one, where the line that
-/// names it stands: what it says is said there.
-fn config_in(text: &str, section: &str, key: &str, included: &mut dyn FnMut(&str, Option<&str>) -> Option<String>) -> Option<String> {
+/// A line of a configuration file that says something: a value of a section that was wanted, or
+/// a file the section includes (`path` under `include`, or under `includeIf` with its condition).
+enum ConfigLine<'a> {
+  Value { name: &'a str, value: String },
+  Include { path: String, condition: Option<&'a str> },
+}
+
+/// The lines of a configuration file's text that say something, in order, values read as Git
+/// reads them. Only the values of a section `wanted` takes are read; includes always are.
+fn config_lines(text: &str, wanted: &dyn Fn(&str) -> bool, each: &mut dyn FnMut(ConfigLine)) {
   let (mut inside, mut including) = (false, None);
-  let mut found = None;
   let mut lines = text.lines();
   while let Some(line) = lines.next() {
     let line = line.trim_start();
-    if let Some(header) = line.strip_prefix('[') {
-      let header = header.split(']').next().unwrap_or_default().trim();
-      inside = same_section(header, section);
+    if let Some(rest) = line.strip_prefix('[') {
+      let header = rest.split(']').next().unwrap_or_default().trim();
+      inside = wanted(header);
       including = includes(header);
       continue;
     }
@@ -245,12 +360,32 @@ fn config_in(text: &str, section: &str, key: &str, included: &mut dyn FnMut(&str
       }
     }
     if let Some(condition) = including.as_ref().filter(|_| name.eq_ignore_ascii_case("path")) {
-      found = included(&config_text(&value), condition.as_deref()).or(found);
+      each(ConfigLine::Include { path: config_text(&value), condition: condition.as_deref() });
     }
-    if inside && name.eq_ignore_ascii_case(key) {
-      found = Some(config_text(&value));
+    if inside {
+      each(ConfigLine::Value { name, value: config_text(&value) });
     }
   }
+}
+
+/// The last value a configuration file's text gives `key` in `section` (`core`, or
+/// `merge "name"` with a subsection as the file writes it). A file it includes is asked through
+/// `included`, with the condition it is included under if there is one, where the line that
+/// names it stands: what it says is said there.
+fn config_in(text: &str, section: &str, key: &str, included: &mut dyn FnMut(&str, Option<&str>) -> Option<String>) -> Option<String> {
+  let mut found = None;
+  config_lines(text, &|header| same_section(header, section), &mut |line| match line {
+    ConfigLine::Include { path, condition } => {
+      if let Some(value) = included(&path, condition) {
+        found = Some(value);
+      }
+    }
+    ConfigLine::Value { name, value } => {
+      if name.eq_ignore_ascii_case(key) {
+        found = Some(value);
+      }
+    }
+  });
   found
 }
 
@@ -521,7 +656,7 @@ pub fn global_excludes(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// The file of attributes Git reads for every repository of this user's, below the tree's own.
-pub fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
+fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
   users_file(root, "attributesfile", "attributes")
 }
 
@@ -1263,7 +1398,24 @@ pub fn export(store: &mut Store, id: &Id, repo: &Path, refname: &str) -> Result<
 
 #[cfg(test)]
 mod config_tests {
-  use super::{config_in, config_in_file, config_key, config_text, include_applies, includes};
+  use super::{config_in, config_in_file, config_key, config_text, include_applies, includes, joined_attributes};
+
+  /// The system's attributes are said first and the user's after them, so that the user's say
+  /// over them; a system file with no last newline does not run into the user's first line.
+  #[test]
+  fn the_systems_attributes_are_under_the_users() {
+    use crate::union::{Beyond, Merge, merge_of};
+    let system = b"*.lst merge=system\nb.lst merge=both-system".to_vec();
+    let user = b"a.lst merge=user\nb.lst merge=both-user\n".to_vec();
+    let beyond = Beyond { above: None, below: joined_attributes(Some(system.clone()), Some(user.clone())) };
+    let merge = |path: &[u8]| merge_of(|_: &[u8]| None, &beyond, path);
+    assert_eq!(merge(b"a.lst"), Merge::Driver("user".into()));
+    assert_eq!(merge(b"b.lst"), Merge::Driver("both-user".into()));
+    assert_eq!(merge(b"c.lst"), Merge::Driver("system".into()));
+    assert_eq!(joined_attributes(Some(system.clone()), None), Some(system));
+    assert_eq!(joined_attributes(None, Some(user.clone())), Some(user));
+    assert_eq!(joined_attributes(None, None), None);
+  }
 
   /// A value is read as Git reads it (mizchi/newvcs#37: an alias with quotes in it lost one).
   #[test]

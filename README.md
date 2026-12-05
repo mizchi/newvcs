@@ -355,18 +355,27 @@ all of Git has it by keeping Git in the directory.
   configuration is read where Git reads it and in its order: the
   environment (`GIT_CONFIG_COUNT` with its keys and values), the
   repository's `.git/config` beside Git or what `nv git config` set where
-  there is none, then the user's files, and with each the files it
+  there is none, then the user's files, then the system's
+  (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
+  it, and not at all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
   includes (`include.path`, and `includeIf` where the repository is at a
-  place `gitdir:` or `gitdir/i:` names or on a branch `onbranch:` names),
-  read where they are named. The attribute is
+  place `gitdir:` or `gitdir/i:` names, on a branch `onbranch:` names, or
+  has a remote whose address `hasconfig:remote.*.url:` names), read where
+  they are named. Where a file included under `hasconfig:` sets a remote's
+  address itself, Git stops with an error and nv takes the address. The attribute is
   looked for in `.git/info/attributes` beside Git, then in the
   `.gitattributes` on disk from the file's directory up, then in the
   user's own file (`core.attributesFile`, or `git/attributes` under
-  `$XDG_CONFIG_HOME` or `~/.config`). Only the tree's `.gitattributes`
-  decide what the server merges: it cannot read the other two, and a push
-  states neither. An `includeIf` under `hasconfig:` is not followed and
-  the system's files (`/etc/gitconfig`, `/etc/gitattributes`) are not
-  read. Line endings (`text`, `eol`) are asked of the same three places
+  `$XDG_CONFIG_HOME` or `~/.config`), then in the system's
+  (`/etc/gitattributes`, not under `GIT_ATTR_NOSYSTEM`). Only the tree's
+  `.gitattributes` decide what the server merges: it cannot read the
+  others, and a push states none of them. A Git built with a prefix of its own keeps
+  its system files under that prefix, where nv does not look: there only
+  `GIT_CONFIG_SYSTEM` tells nv where the configuration is, and nothing
+  where the attributes are. Reading the system's configuration costs a
+  command that finds a key in no other file one more file read, about
+  10 µs (seven system calls more for `snapshot --recorded` on 20,000
+  files beside Git, 2.5–2.7 ms either way). Line endings (`text`, `eol`) are asked of the same three places
   where Git shares the directory: there Git wrote the files by those
   rules and stores them by those rules, and nv reading the tree's files
   alone called such a file changed for as long as it stayed. With no Git
@@ -853,9 +862,8 @@ has moved, and what it then lists is against the commit nv knows. Only the histo
 more when Git goes elsewhere. A file stored through a filter is known to
 be as committed only until it is touched; after that nv, which compares
 bytes, calls it changed where Git would run the filter and call it the
-same. Of Git's configuration the system's file is not read, nor an
-`includeIf` under `hasconfig:`; `include.path`, the other kinds of
-`includeIf` and `GIT_CONFIG_COUNT` are.
+same. Of Git's configuration the system's file, `include.path`, every
+kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.
 
 ## The model
 

@@ -27,8 +27,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Merge drivers
 
-- [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
-  `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
+- [ ] Where Git defines a driver or an attribute that nv still does not read: the system's files
+  of a Git built with a prefix other than `/usr`; and `text` and
   `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
   is a clone of a tree written by the tree's rules; beside Git both files are read).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
