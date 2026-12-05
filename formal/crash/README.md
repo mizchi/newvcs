@@ -70,6 +70,10 @@ data had not followed left empty.
 `keep-ws` is for the weak file system only: on ext4 a rename over the workspace's file carries its
 data, and renames keep their order.
 
+At four objects, two edits and two restores (`MAXOBJS=4 MAXEDITS=2 MAXRESTORES=2 T=7000`), where
+the forgotten push below was found, nv's design holds on `weak` (3,689,406 states, 24 minutes on
+this VM). The same bound on `ordered` had not finished after more than an hour and a half.
+
 ## What each found
 
 - The first version had every file of the user's there from the start, and so found that the

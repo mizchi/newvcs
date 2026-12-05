@@ -335,7 +335,11 @@ all of Git has it by keeping Git in the directory.
 
 - A merge stops for someone only where lines of text met. Where one side
   deleted a file the other changed, both added one of the same name, or the
-  file is binary, it refuses and touches nothing.
+  file is binary, it refuses and touches nothing. So it does where one side
+  moved a file and the other removed it or moved it elsewhere (Git's
+  rename/delete and rename/rename, which leave the path in the index in
+  ways nv's index does not keep): the moves are looked for, as Git looks
+  for them, only where both sides removed the same file.
 - Paths after `--` are names of files and directories, from where the
   command is run. Git's patterns and magic (`'*.txt'`, `:(exclude)...`,
   `:/`) are refused, as are paths given to `show` of a merge or a tag. As
@@ -3773,6 +3777,46 @@ line anyone wrote looked for on the ref):
   was right only because another check ran beside it. It stands on its
   own now. Of 1,500 random identities and dates given to Git, the 305
   commits Git made all have headers both sides take.
+
+Fixed since, of what a fifteenth round found running real Git in a twin
+directory (cases 92 to 95, and a test beside Git):
+
+- **A file staged with `git add` is tracked to `--tracked`.** Beside Git,
+  `nv snapshot --tracked` left out a file Git's index had and nv's did
+  not, and `nv restore . '~0'`, to the state just recorded, then removed
+  it from the disk. `snapshot`, `mark` and `restore` given `--tracked`
+  now look at what Git's index has staged, as `nv commit --tracked`
+  already did and as `git commit -a` commits it; where `nv git` answers
+  itself, at what it was told to add. Asking Git costs a process (3 to 6
+  ms on 15,000 files, a quarter of the look); it is asked again only when
+  its index file or its HEAD has changed since it last said nothing was
+  staged, by the file system's word on the index file (which file, size,
+  both times; one written in the last 20 ms is asked about). On a 4-core
+  Linux VM, 15,000 files beside Git with nothing staged, medians of 80,
+  two rounds, the binary from before and after built alike: `snapshot
+  --tracked` 16.9 and 18.8 ms before, 16.0 and 17.8 after; with Git
+  asked every time, in a noisier run, 24.0 before and 30.6 after. The
+  same note spares `nv commit` beside Git the same process when nothing
+  is staged (not measured). `nv since --tracked`
+  does not ask: it only looks, and noting the paths would be a write.
+- **A file the rules leave out, at a path the last commit has and the
+  index let go of** (moved, `rm --cached`), was listed as untracked and
+  committed by `add -A`, where Git ignores it. It is still a file on disk
+  to whatever would write there: `reset --hard` leaves it, as before.
+- **A merge of histories with nothing in common is refused for that
+  first**, before what is staged is looked at, as Git refuses it; it had
+  refused for the staged file and written back one staged as new and
+  then removed.
+- **A removal staged and carried to a commit without the file is no
+  difference there.** A `git mv D x` carried to a branch without `D`
+  kept the removal of `D` staged, and back on the branch that has `D`,
+  `D` was written and left out of the index, so the next commit removed
+  it.
+- **A file moved on one side of a merge and removed, or moved
+  elsewhere, on the other** was merged silently, the removal or one of
+  the moves lost. Git stops with a conflict whose entries nv's index does
+  not keep; nv refuses the merge as one it does not speak, with the
+  repository as it was (see "Not done").
 
 ### What the model of stopping found
 

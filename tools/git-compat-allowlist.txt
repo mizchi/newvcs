@@ -90,3 +90,7 @@
 89-what-a-hint-says.sh
 90-unmerged-and-nothing-else.sh
 91-rm-of-a-changed-type.sh
+92-a-move-staged-and-carried-back.sh
+93-an-ignored-file-where-the-last-commit-has-one.sh
+94-unrelated-histories-before-what-is-staged.sh
+95-a-file-gone-on-both-sides.sh

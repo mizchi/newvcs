@@ -4942,6 +4942,20 @@ fn mark_file(ws: &Workspace, name: &str) -> PathBuf {
 pub const BEFORE_UNDO: &str = "before-undo";
 
 pub fn mark(store: &mut Store, ws: &mut Workspace, name: &str, author: &str, look: Look) -> Result<Id> {
+  mark_name(name)?;
+  snapshot(store, ws, author, look)?;
+  let id = ws.head.ok_or("there is nothing to name yet")?;
+  let file = mark_file(ws, name);
+  std::fs::create_dir_all(file.parent().expect("under .nv")).map_err(|e| e.to_string())?;
+  // A name is somewhere to go back to: the state it names on the disk before the name is.
+  store.durable()?;
+  crate::write_whole(&file, hex(&id))?;
+  ws.log(&format!("mark:{name}"), &id)?;
+  Ok(id)
+}
+
+/// Whether `name` can name a state: refused before anything is noted or recorded.
+pub fn mark_name(name: &str) -> Result<()> {
   let plain = !name.is_empty()
     && name.len() <= 64
     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -4952,15 +4966,7 @@ pub fn mark(store: &mut Store, ws: &mut Workspace, name: &str, author: &str, loo
       "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"
     ));
   }
-  snapshot(store, ws, author, look)?;
-  let id = ws.head.ok_or("there is nothing to name yet")?;
-  let file = mark_file(ws, name);
-  std::fs::create_dir_all(file.parent().expect("under .nv")).map_err(|e| e.to_string())?;
-  // A name is somewhere to go back to: the state it names on the disk before the name is.
-  store.durable()?;
-  crate::write_whole(&file, hex(&id))?;
-  ws.log(&format!("mark:{name}"), &id)?;
-  Ok(id)
+  Ok(())
 }
 
 /// Give a state already recorded a name, as `mark` does for the state it records.

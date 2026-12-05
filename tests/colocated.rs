@@ -698,6 +698,31 @@ fn what_an_eleventh_reviewer_found_beside_git_stays_fixed() {
   );
 }
 
+/// A file Git was told of with `git add` is tracked to a look at the tracked files, as it is to
+/// `git commit -a`: the state such a look records has it, and going back to that state, or to one
+/// named with such a look, writes nothing and removes nothing (fifteenth round: the state had no
+/// such file, and going back to it removed the file from the disk).
+#[test]
+fn what_a_fifteenth_reviewer_found_beside_git_stays_fixed() {
+  let dir = adopted("fifteenth");
+  // Git is not asked again while its index and HEAD are as they were when nothing was staged;
+  // a `git add` changes the index, and a soft reset HEAD alone, and each is asked about.
+  ok(&dir, "echo f > f.txt && git add f.txt && git commit -qm f && sleep 0.1 && $NV snapshot . --tracked");
+  ok(&dir, "git reset -q --soft HEAD~1");
+  let said = ok(&dir, "$NV snapshot . --tracked && $NV restore . '~0'");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat f.txt"), "A  f.txt\nf");
+  ok(&dir, "git commit -qm f && sleep 0.1 && $NV snapshot . --tracked");
+  ok(&dir, "echo new > new.txt && git add new.txt");
+  let said = ok(&dir, "$NV snapshot . --tracked && $NV restore . '~0'");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat new.txt"), "A  new.txt\nnew");
+  ok(&dir, "echo other > other.txt && git add other.txt");
+  let said = ok(&dir, "$NV mark . m --tracked && $NV restore . m --tracked");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat other.txt"), "A  new.txt\nA  other.txt\nother");
+}
+
 /// Found running the agent test's publishing many times at once: a file written again in the
 /// second Git's index last recorded it in, with the same size, was left out of nv's commit. Git
 /// compares times to the second, and takes such a file for unchanged unless its record is as new

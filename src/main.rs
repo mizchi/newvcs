@@ -554,6 +554,7 @@ fn run(args: &[String]) -> Result<()> {
     "snapshot" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
       let look = look(2);
+      newvcs::colocated::tracked_as_git_tracks(&ws, look)?;
       match workspace::snapshot(&mut store, &mut ws, AUTHOR, look)? {
         Some(id) => println!("{} in {:.1} ms", hex(&id), ms(started)),
         None => println!("nothing changed ({:.1} ms)", ms(started)),
@@ -1003,6 +1004,7 @@ fn run(args: &[String]) -> Result<()> {
     "restore" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
       let target = workspace::state_named(&mut store, &ws, arg(2)?)?;
+      newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
       let done = match arg(2)? {
         "before-sync" => workspace::restore_before_sync(&mut store, &mut ws, AUTHOR, look(3))?,
         "pushed" => {
@@ -1038,6 +1040,9 @@ fn run(args: &[String]) -> Result<()> {
     "mark" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
       let was = workspace::state_named(&mut store, &ws, arg(2)?).ok();
+      // A name that cannot be one is refused before Git's staged paths are noted to be looked at.
+      workspace::mark_name(arg(2)?)?;
+      newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
       let id = workspace::mark(&mut store, &mut ws, arg(2)?, AUTHOR, look(3))?;
       match was.filter(|was| *was != id) {
         Some(was) => println!("{} is {} (it was {})", arg(2)?, hex(&id), &hex(&was)[..12]),

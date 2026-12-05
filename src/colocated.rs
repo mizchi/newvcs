@@ -425,21 +425,9 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     ));
   }
   locked(&ws.root)?;
-  // What the user has staged. A look at the tracked files, which is `git commit -a`, would not find
-  // a file Git was told of and nv was not (the new name of a `git mv`, a `git add` of a new file),
-  // where `git commit -a` commits it: those paths are looked at too. A look at reported writes
-  // leaves the user's staging the user's.
-  let staged_out =
-    git(&ws.root).args(["diff", "--cached", "--name-status", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  // Each a status, then its path.
-  let staged_list: Vec<(&[u8], Vec<u8>)> =
-    staged_out.stdout.split(|&b| b == 0).collect::<Vec<_>>().chunks_exact(2).map(|pair| (pair[0], pair[1].to_vec())).collect();
+  let (staged_said, staged_list) = staged_in_git(&ws.root)?;
   let staged_paths: std::collections::HashSet<Vec<u8>> = staged_list.iter().map(|(_, path)| path.clone()).collect();
-  if look == Look::Tracked && !staged_paths.is_empty() {
-    let mut paths: Vec<Vec<u8>> = staged_paths.iter().cloned().collect();
-    paths.sort();
-    ws.note(&paths)?;
-  }
+  noted_as_tracked(ws, look, &staged_list)?;
   // A file the user took out of Git (`git rm --cached`) and that Git's rules now leave out: its
   // removal is published with the rest, as `git commit` would publish it, though the file is still
   // on disk (mizchi/newvcs#10: it was left staged, and the file stayed in every commit). One the
@@ -555,7 +543,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   };
   // Whether the user has anything staged of their own. If not, the commit is the plain one, of the
   // whole index: a hook that changes a file and adds it again then leaves the index as the commit.
-  let only_ours = staged_out.status.success() && staged_paths.is_empty();
+  let only_ours = staged_said && staged_paths.is_empty();
   // A file the user has staged in part is two decisions in one file: which lines go in is theirs
   // to say, and committing the whole file, or only what they staged, would each unsay one of them.
   if !only_ours {
@@ -741,7 +729,89 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   Ok(Some(oid))
 }
 
-/// The lock the committing step of a publishing holds while it lives.
+/// A path staged in Git's index: its status letter, then the path.
+type Staged = (Vec<u8>, Vec<u8>);
+
+/// What the user has staged in Git's index, against Git's HEAD: each path with its status letter,
+/// and whether Git could say.
+///
+/// Where Git last said nothing was staged, and its index file and HEAD are still what they were
+/// then, nothing is still staged, and Git is not asked again: a process of Git's costs a look at
+/// the tracked files beside Git a quarter more (fifteenth round). The index file is the file
+/// system's word, all of it (which file, its size, both its times), and one written so lately
+/// that another write could follow in the same tick is not taken at its word.
+fn staged_in_git(root: &Path) -> Result<(bool, Vec<Staged>)> {
+  let noted = meta(root, "git-nothing-staged");
+  let stamp = index_stamp(root);
+  if stamp.as_ref().is_some_and(|stamp| std::fs::read_to_string(&noted).is_ok_and(|was| was == *stamp)) {
+    return Ok((true, Vec::new()));
+  }
+  let out =
+    git(root).args(["diff", "--cached", "--name-status", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  // Each a status, then its path.
+  let listed: Vec<Staged> =
+    out.stdout.split(|&b| b == 0).collect::<Vec<_>>().chunks_exact(2).map(|pair| (pair[0].to_vec(), pair[1].to_vec())).collect();
+  // Noted from before Git was asked: an index Git changed since is another index, and asked about.
+  if let Some(stamp) = stamp.filter(|_| out.status.success() && listed.is_empty()) {
+    let _ = crate::write_whole(&noted, stamp);
+  }
+  Ok((out.status.success(), listed))
+}
+
+/// Git's index file and the commit its HEAD names, as they stand; `None` where either is not to
+/// be relied on (no index, no commit, or an index written within the last tick).
+fn index_stamp(root: &Path) -> Option<String> {
+  use std::os::unix::fs::MetadataExt;
+  let file = root.join(".git").join("index");
+  let meta = std::fs::metadata(&file).ok()?;
+  let written = meta.modified().ok()?;
+  if !std::time::SystemTime::now().duration_since(written).is_ok_and(|since| since >= std::time::Duration::from_millis(20)) {
+    return None;
+  }
+  let (_, head) = git_head(root);
+  Some(format!(
+    "{} {} {} {}.{} {}.{} {}",
+    meta.dev(),
+    meta.ino(),
+    meta.len(),
+    meta.mtime(),
+    meta.mtime_nsec(),
+    meta.ctime(),
+    meta.ctime_nsec(),
+    head?
+  ))
+}
+
+/// A look at the tracked files, which is `git commit -a`, would not find a file Git was told of and
+/// nv was not (the new name of a `git mv`, a `git add` of a new file), where `git commit -a`
+/// commits it: those paths are noted to be looked at too. A look at reported writes leaves the
+/// user's staging the user's, and a look at everything finds them anyway.
+fn noted_as_tracked(ws: &Workspace, look: Look, staged: &[Staged]) -> Result<()> {
+  if look != Look::Tracked || staged.is_empty() {
+    return Ok(());
+  }
+  let mut paths: Vec<Vec<u8>> = staged.iter().map(|(_, path)| path.clone()).collect();
+  paths.sort();
+  paths.dedup();
+  ws.note(&paths)
+}
+
+/// Before a command records what a look at the tracked files finds (`snapshot`, `mark`, `restore`
+/// given `--tracked`): what Git's index has is tracked too, as it is to `git commit -a` (fifteenth
+/// round: a file staged with `git add` was left out of the state, and going back to that state
+/// removed it). Beside Git that is Git's index; where `nv git` answers itself, its own, which is
+/// read and costs nothing. With any other look nothing is asked.
+pub fn tracked_as_git_tracks(ws: &Workspace, look: Look) -> Result<()> {
+  if look != Look::Tracked {
+    return Ok(());
+  }
+  if !shared(&ws.root) {
+    return ws.note(&crate::gitcli::staged_paths(&ws.root));
+  }
+  let (_, staged) = staged_in_git(&ws.root)?;
+  noted_as_tracked(ws, look, &staged)
+}
+
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
 fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {

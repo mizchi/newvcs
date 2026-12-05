@@ -280,3 +280,81 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
   assert_eq!(ok("$NV git log -1 --format=%s%n%p | wc -w").trim(), "3", "the merge commit, with its two parents");
   assert_eq!(ok("$NV git status --porcelain"), "");
 }
+
+/// One side of a merge moved a file and the other removed it, or moved it elsewhere: Git stops
+/// with a conflict (`rename/delete`, `rename/rename`) whose index entries nv does not keep. nv
+/// refuses the merge as one it does not speak, with the repository as it was (fifteenth round:
+/// the merge was made, the removal or one of the moves silently dropped).
+#[test]
+fn a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other_is_refused() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rename-delete");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let ok = |script: &str| {
+    let out = sh(script);
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  for (name, ours, theirs) in [
+    ("moved-removed", "mv x y", "rm x"),
+    ("removed-moved", "rm x", "mv x y"),
+    ("moved-twice", "mv x y", "mv x z"),
+    ("moved-edited-removed", "mv x y && echo five >> y", "rm x"),
+  ] {
+    ok(&format!(
+      "mkdir {name} && cd {name} && $NV git init -q -b main && printf 'one\\ntwo\\nthree\\nfour\\n' > x && echo keep > k \
+       && $NV git add -A && $NV git commit -qm base && $NV git branch other && {ours} && $NV git add -A && $NV git commit -qm ours \
+       && $NV git checkout -q other && {theirs} && $NV git add -A && $NV git commit -qm theirs && $NV git checkout -q main"
+    ));
+    let look = format!("cd {name} && $NV git status --porcelain && $NV git log --format=%s%n%p && ls && cat *");
+    let before = ok(&look);
+    let refused = sh(&format!("cd {name} && $NV git merge -m merged other"));
+    assert_eq!(refused.status.code(), Some(125), "{name}: {refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not supported"), "{name}: {refused:?}");
+    assert_eq!(ok(&look), before, "{name}: the repository changed while refusing");
+  }
+}
+
+/// Where `nv git` answers itself, a file it was told to add is tracked to a look at the tracked
+/// files, as it is to `git commit -a`: the state such a look records has it, and going back to
+/// that state removes nothing (fifteenth round, found beside Git and so here too: the state had
+/// no such file, and going back to it removed the file from the disk).
+#[test]
+fn a_file_added_with_nv_git_is_tracked_to_a_look_at_the_tracked_files() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("added-is-tracked");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  sh("$NV git init -q -b main && echo a > a.txt && $NV git add a.txt && $NV git commit -qm one");
+  sh("echo new > new.txt && $NV git add new.txt");
+  let said = sh("$NV snapshot . --tracked && $NV restore . '~0'");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(sh("$NV git status --porcelain; cat new.txt"), "A  new.txt\nnew\n");
+}

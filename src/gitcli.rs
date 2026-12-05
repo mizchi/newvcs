@@ -153,6 +153,9 @@ struct State {
   disk_is_index: bool,
   /// A merge left both sides' lines in the file, for someone to choose between.
   unmerged: bool,
+  /// A file the index let go of, on disk as something else, that the rules leave out: untracked
+  /// and ignored, neither listed nor added. (Still a file on disk to whatever would write there.)
+  ignored: bool,
 }
 
 impl State {
@@ -190,7 +193,7 @@ impl State {
   }
 
   fn untracked(&self) -> bool {
-    self.index.is_none() && self.disk.is_some()
+    self.index.is_none() && self.disk.is_some() && !self.ignored
   }
 }
 
@@ -870,6 +873,11 @@ impl Repo {
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
+      // Taken out of the index (moved, `rm --cached`) and there on disk as something else, where
+      // the rules now leave it out: a file Git does not track and ignores, as one the look did not
+      // report is below (fifteenth round: listed as untracked, and added by `add -A`). Staged
+      // paths are few: the rules are asked of them alone.
+      let ignored = matches!((&new, in_index, old), (Some(_), None, Some(_))) && crate::ignore::is_ignored(&self.ws.root, &path);
       let same = match (&new, in_index) {
         (Some((mode, bytes)), Some(entry)) => *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id,
         (None, None) => true,
@@ -877,7 +885,7 @@ impl Repo {
       };
       let disk = if same { None } else { new.map(|(mode, bytes)| (mode, std::sync::Arc::new(bytes))) };
       let unmerged = unmerged.contains(&path);
-      states.insert(path, State { head: old, index: in_index, disk, disk_is_index: same, unmerged });
+      states.insert(path, State { head: old, index: in_index, disk, disk_is_index: same, unmerged, ignored });
     }
     // Where it does not, but the index does.
     for (path, entry) in staged {
@@ -900,12 +908,12 @@ impl Repo {
         },
         _ => (None, head == entry),
       };
-      states.insert(path, State { head, index: entry, disk, disk_is_index, unmerged: false });
+      states.insert(path, State { head, index: entry, disk, disk_is_index, unmerged: false, ignored: false });
     }
     // Unmerged whatever the file now holds, until it is added.
     for path in unmerged {
       let head = index.get(&path).map(|known| known.entry);
-      states.entry(path).or_insert(State { head, index: head, disk: None, disk_is_index: true, unmerged: true });
+      states.entry(path).or_insert(State { head, index: head, disk: None, disk_is_index: true, unmerged: true, ignored: false });
     }
     // A path whose three places agree after all is not a difference.
     states.retain(|_, s| s.unmerged || s.head != s.index || !s.disk_is_index);
@@ -915,6 +923,13 @@ impl Repo {
   fn blob(&mut self, id: &Id) -> Res<std::sync::Arc<Vec<u8>>> {
     Ok(self.store.get(id)?.ok_or_else(|| "a blob is missing from the store".to_string())?)
   }
+}
+
+/// The paths `nv git` has staged in a workspace it answers for (`Repo::staged`), whatever each
+/// now is: for a look at the tracked files to look at them too, as `git commit -a` would.
+pub fn staged_paths(root: &Path) -> Vec<Vec<u8>> {
+  let text = std::fs::read_to_string(root.join(".nv").join("git-staged")).unwrap_or_default();
+  text.lines().filter_map(|line| line.split(' ').next().and_then(unhex)).collect()
 }
 
 /// A path as Git prints it: in double quotes with C escapes when it holds
@@ -2151,6 +2166,8 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // What the rules leave out and the index does not have is not added, whatever asked for it.
+  let pick = |path: &[u8], state: &State| !state.ignored && pick(path, state);
   // A name no tree may have, to Git as to nv (one NTFS or HFS+ takes for `.git`, a link at
   // `.gitmodules`): Git adds none of what it was asked to, and says which path.
   let unnameable = states
@@ -5019,7 +5036,10 @@ fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::
   }
 }
 
-/// The paths staged as `target` has them, a file there, where HEAD has something else or nothing.
+/// The paths staged as `target` has them, where HEAD has something else or nothing: a file there,
+/// or nothing there where HEAD has a file whose removal is staged. Once there, neither is a
+/// difference from HEAD (fifteenth round: a removal carried to a commit without the file stayed
+/// staged, and coming back to one with the file it was written and left out of the index).
 fn staged_as(repo: &mut Repo, target: Id) -> Res<Vec<Vec<u8>>> {
   let staged = repo.staged();
   if staged.is_empty() {
@@ -5034,7 +5054,7 @@ fn staged_as(repo: &mut Repo, target: Id) -> Res<Vec<Vec<u8>>> {
   for (path, entry) in staged {
     let lookup = |store: &mut Store, root: Option<Id>| root.map_or(Ok(None), |root| crate::manifest::lookup(store, root, &path));
     let (ours, theirs) = (lookup(&mut repo.store, from)?, lookup(&mut repo.store, to)?);
-    if entry.is_some() && entry == theirs && ours != theirs {
+    if entry == theirs && ours != theirs {
       kept.push(path);
     }
   }
@@ -5269,6 +5289,27 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   let ahead = ancestors(&mut repo.store, theirs)?;
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  // The newest commit both have: of theirs, the first found walking back that ours has too.
+  let mut base = None;
+  let mut todo = std::collections::VecDeque::from([theirs]);
+  let mut seen = std::collections::HashSet::new();
+  while let Some(at) = todo.pop_front() {
+    if behind.contains(&at) {
+      base = Some(at);
+      break;
+    }
+    for parent in Commit::parents_of(&mut repo.store, &at)? {
+      if seen.insert(parent) {
+        todo.push_back(parent);
+      }
+    }
+  }
+  // A history with nothing in common is refused for that before anything else is looked at, as
+  // Git refuses it: before what is staged, and with nothing written (fifteenth round: refused for
+  // a staged file, and the one staged as new and then removed written back).
+  if base.is_none() {
+    return fatal(128, "fatal: refusing to merge unrelated histories");
+  }
   // A fast-forward is a checkout: what is staged stays staged, unless the move has to write it.
   // There, what is staged has to be what the move brings, or Git will not move.
   let mut brought_as_staged: Vec<Vec<u8>> = Vec::new();
@@ -5361,28 +5402,32 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if has(args, "--ff-only") {
     return fatal(128, "fatal: Not possible to fast-forward, aborting.");
   }
-  // The newest commit both have: of theirs, the first found walking back that ours has too.
-  let mut base = None;
-  let mut todo = std::collections::VecDeque::from([theirs]);
-  let mut seen = std::collections::HashSet::new();
-  while let Some(at) = todo.pop_front() {
-    if behind.contains(&at) {
-      base = Some(at);
-      break;
-    }
-    for parent in Commit::parents_of(&mut repo.store, &at)? {
-      if seen.insert(parent) {
-        todo.push_back(parent);
-      }
-    }
-  }
-  if base.is_none() {
-    return fatal(128, "fatal: refusing to merge unrelated histories");
-  }
   let (from, our_root, their_root) =
     (root(&mut repo.store, base)?, root(&mut repo.store, Some(ours))?, root(&mut repo.store, Some(theirs))?);
   let our_changes = diff(&mut repo.store, from, our_root)?;
   let mut their_changes: Vec<Change> = diff(&mut repo.store, from, their_root)?;
+  // A file gone on both sides is one thing done alike, unless one side moved it and the other did
+  // not move it there: Git stops with a conflict (rename/delete, rename/rename) whose entries in
+  // the index nv does not keep. Refused, before anything is written (fifteenth round: the merge
+  // was made, and the removal or one of the moves was lost). Moves are looked for only then.
+  let they_removed: std::collections::HashSet<&Vec<u8>> = their_changes.iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p).collect();
+  let gone_on_both: Vec<&Vec<u8>> = our_changes.iter().filter(|(p, e)| e.is_none() && they_removed.contains(p)).map(|(p, _)| p).collect();
+  if !gone_on_both.is_empty() {
+    let moves = |repo: &mut Repo, to: Option<Id>| -> Res<std::collections::HashMap<Vec<u8>, Vec<u8>>> {
+      Ok(between(repo, from, to)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect())
+    };
+    let (ours_moved, theirs_moved) = (moves(&mut repo, our_root)?, moves(&mut repo, their_root)?);
+    let conflicting = gone_on_both.iter().find(|path| {
+      let (ours, theirs) = (ours_moved.get(**path), theirs_moved.get(**path));
+      (ours.is_some() || theirs.is_some()) && ours != theirs
+    });
+    if let Some(path) = conflicting {
+      return unsupported(format_args!(
+        "merge {name}` (a file moved on one side and removed or moved elsewhere on the other, a conflict nv does not keep: {})",
+        String::from_utf8_lossy(path)
+      ));
+    }
+  }
   // What both did alike needs doing once.
   their_changes.retain(|change| !our_changes.contains(change));
   let nested = |a: &[u8], b: &[u8]| {
