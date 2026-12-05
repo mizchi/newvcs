@@ -4697,3 +4697,33 @@ fn a_merge_is_pushed_as_one_commit_on_its_first_parent_when_asked() {
     assert!(said.ends_with("s\nm\nt\n"), "{said}");
   }
 }
+
+/// A checkpoint commit's message says what passed on its files; put on top of others' work by a
+/// sync, it is other files, and `nv pending` says the two apart rather than "unit passed
+/// (conditions not run on it)" (the twelfth round).
+#[test]
+fn a_checkpoint_put_on_top_by_a_sync_does_not_say_it_passed_and_was_not_run() {
+  let (_root, run) = two_writers("checkpoint-moved");
+  let (code, said) = run(
+    "w1",
+    "printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && $NV commit . 'Conditions' >/dev/null && $NV push .",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync .").0, 0);
+  let (code, said) = run("w1", "echo c > c.txt && $NV checkpoint . >/dev/null && $NV pending .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("checkpoint: unit passed  (passed unit)"), "{said}");
+  let (code, said) = run("w2", "echo d > d.txt && $NV commit . 'Add d' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV sync . && $NV pending .");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("unit passed  (conditions not run on it)"), "{said}");
+  assert!(
+    said.contains("checkpoint: unit passed  (not run on it as it is now: what its message says passed on it before a sync or a rebuild put it on top of other commits)"),
+    "{said}"
+  );
+  // Run on it again, it says so as any commit does.
+  let (code, said) = run("w1", "$NV checkpoint . >/dev/null; $NV pending .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("checkpoint: unit passed  (passed unit)"), "{said}");
+}

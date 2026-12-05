@@ -653,8 +653,9 @@ fn runner_lock(root: &Path) -> Option<std::fs::File> {
 /// one running takes in what was written meanwhile on its next round.
 pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Option<Run>> {
   let Some(_held) = runner_lock(root) else { return Ok(None) };
-  let mut last = None;
-  for _ in 0..20 {
+  let mut last: Option<Run> = None;
+  const ROUNDS: usize = 20;
+  for _ in 0..ROUNDS {
     let run = run(root, config, author)?;
     let moved = run.moved;
     // What the run found is under the conditions it ran, not those this runner began with.
@@ -677,6 +678,13 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
       break;
     }
   }
+  // Behind a write this goes to `runner.log`, where `nv pending --wait` sends one to read why
+  // nothing was found.
+  if last.as_ref().is_some_and(|run| run.moved) {
+    println!(
+      "nv: the files changed under each of {ROUNDS} runs of the conditions: what is recorded has no verdict, and the next write recorded starts them again"
+    );
+  }
   Ok(last)
 }
 
@@ -687,14 +695,28 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
 /// at `limits::command()`.
 pub fn wait_settled(root: &Path) -> Result<String> {
   let started = Instant::now();
-  let limit = crate::limits::command();
+  // Given up a little before the command's own limit stops it, so that the wait can say why.
+  let limit = crate::limits::command().map(|limit| limit.saturating_sub((limit / 10).min(Duration::from_secs(5))));
   let config = load(root)?;
   let runs = config.as_ref().is_some_and(|c| c.auto && !c.checks.is_empty());
   let each = config.as_ref().is_some_and(|c| c.commit_each);
   // When a runner this command started was seen to have finished without reaching the state.
   let mut started_runner: Option<Instant> = None;
+  // The head last seen, and since when it has stood there: a head that moves is writes still
+  // coming, and nothing is settled while they come.
+  let mut last_head: Option<Option<Id>> = None;
+  let mut still_since = Instant::now();
+  // What kept the wait from settling, for the message when it gives up.
+  let mut kept = "the conditions had not finished on what is recorded";
   loop {
-    let watched = crate::watch::settle(root);
+    let left = limit.map_or(Duration::from_secs(2), |limit| limit.saturating_sub(started.elapsed()).min(Duration::from_secs(2)));
+    if crate::watch::caught_up(root, left) == crate::watch::Caught::Behind {
+      kept = "writes kept coming, and the watcher never said it had caught up with them";
+      if limit.is_some_and(|limit| started.elapsed() >= limit) {
+        return Err(gave_up(started, kept));
+      }
+      continue;
+    }
     let idle = runner_lock(root);
     let (head, base, tree) = {
       // Held for the look only: snapshots `nv git` set aside are taken up again first.
@@ -708,7 +730,15 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       };
       (ws.head, ws.base, tree)
     };
-    let unrecorded = if watched { "" } else { " (no watcher is running: writes since the last snapshot are not in this)" };
+    if last_head != Some(head) {
+      if last_head.is_some() {
+        // Recorded again since: a runner started for what was is no word on what is.
+        kept = "writes kept coming: what is recorded changed while the conditions ran";
+        started_runner = None;
+      }
+      last_head = Some(head);
+      still_since = Instant::now();
+    }
     if idle.is_some() {
       let committed = head == base;
       // What a run found on these files, by the state or by its tree.
@@ -720,48 +750,46 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       });
       let passed = said.as_ref().map(|said| -> Vec<&str> { said.lines().filter_map(|l| l.strip_suffix(" Passed")).collect() });
       match (committed, failed, &passed) {
-        (true, _, _) if !runs => return Ok(format!("settled: what is recorded is committed{unrecorded}")),
+        (true, _, _) if !runs => return Ok("settled: what is recorded is committed".to_string()),
         (true, Some(failed), _) if failed.is_empty() => {
           let passed = passed.clone().unwrap_or_default().join(", ");
-          return Ok(format!("settled: what is recorded is committed, and passed {passed}{unrecorded}"));
+          return Ok(format!("settled: what is recorded is committed, and passed {passed}"));
         }
         (true, Some(failed), _) => {
-          return Ok(format!("settled: what is recorded is committed, and did not pass ({} did not){unrecorded}", failed.join(", ")));
+          return Ok(format!("settled: what is recorded is committed, and did not pass ({} did not)", failed.join(", ")));
         }
         (false, Some(failed), _) if failed.is_empty() && each => {
-          return Ok(format!(
-            "settled: the conditions passed on what is recorded, and it was not committed: `nv checkpoint <dir>` says why{unrecorded}"
-          ));
+          return Ok(
+            "settled: the conditions passed on what is recorded, and it was not committed: `nv checkpoint <dir>` says why".to_string(),
+          );
         }
         (false, Some(failed), _) if failed.is_empty() => {
-          return Ok(format!(
-            "settled: the conditions passed on what is recorded, which is not committed ([commit] each is off){unrecorded}"
-          ));
+          return Ok("settled: the conditions passed on what is recorded, which is not committed ([commit] each is off)".to_string());
         }
         (false, Some(failed), _) => {
           return Ok(format!(
-            "settled: what is recorded since the last commit did not pass ({} did not); it stays uncommitted{unrecorded}",
+            "settled: what is recorded since the last commit did not pass ({} did not); it stays uncommitted",
             failed.join(", ")
           ));
         }
         (false, None, _) if !runs => {
-          return Ok(format!(
-            "settled: changes are recorded that are not committed, and the conditions are not run on their own here (`auto`){unrecorded}"
-          ));
+          return Ok(
+            "settled: changes are recorded that are not committed, and the conditions are not run on their own here (`auto`)".to_string(),
+          );
         }
         // No run has reached what is recorded: one is about to start, or none was started.
         (_, None, _) => {
           drop(idle);
           match started_runner {
-            None if started.elapsed() > Duration::from_secs(1) => {
+            None if still_since.elapsed() > Duration::from_secs(1) => {
               start_behind(root);
               started_runner = Some(Instant::now());
             }
-            // Started, and done, and it did not reach this state: it will not.
+            // Started on this state, and done, and it did not reach it: it will not.
             Some(at) if at.elapsed() > Duration::from_secs(2) => {
               let what = if committed { "committed" } else { "not committed" };
               return Ok(format!(
-                "settled: what is recorded is {what}, and the conditions could not be run on it (.nv/checks/runner.log says why){unrecorded}"
+                "settled: what is recorded is {what}, and the conditions could not be run on it (.nv/checks/runner.log says why)"
               ));
             }
             _ => {}
@@ -770,13 +798,14 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       }
     }
     if limit.is_some_and(|limit| started.elapsed() >= limit) {
-      return Err(format!(
-        "waited {} s for the conditions to finish on what is recorded, and gave up (NV_TIMEOUT sets how long)",
-        started.elapsed().as_secs()
-      ));
+      return Err(gave_up(started, kept));
     }
     std::thread::sleep(Duration::from_millis(50));
   }
+}
+
+fn gave_up(started: Instant, kept: &str) -> String {
+  format!("waited {} s for what is recorded to settle, and gave up: {kept} (NV_TIMEOUT sets how long)", started.elapsed().as_secs())
 }
 
 /// Start a runner behind this command, if the workspace asks for one and none is running.

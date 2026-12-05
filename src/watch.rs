@@ -158,25 +158,48 @@ pub fn ensure(root: &Path) {
 /// False when a watcher is there and did not say it has caught up: what is recorded may then
 /// lack a write, and the caller looks at every file instead of trusting it.
 pub fn settle(root: &Path) -> bool {
+  match caught_up(root, Duration::from_secs(2)) {
+    Caught::Behind => {
+      eprintln!("nv: the watcher has not caught up with what was written; looking at every file instead of trusting what was reported");
+      false
+    }
+    Caught::Unwatched | Caught::Yes => true,
+  }
+}
+
+/// Where a watcher stands against the writes made so far.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caught {
+  /// Nothing watches this workspace, and nothing is meant to.
+  Unwatched,
+  /// The watcher said it has recorded every write made before it was asked.
+  Yes,
+  /// A watcher is there and did not say so within the time given: writes are still coming, or it
+  /// is slow.
+  Behind,
+}
+
+/// Ask the watcher, if one is running (and start one that should be), whether it has recorded
+/// every write made so far, waiting at most `within` for its answer. Says nothing.
+pub fn caught_up(root: &Path, within: Duration) -> Caught {
   ensure(root);
   let meta = root.join(".nv");
   if !alive(root) {
-    return true;
+    return Caught::Unwatched;
   }
   let question = meta.join(format!("asked-{}", std::process::id()));
   if std::fs::write(&question, b"").is_err() {
-    return false;
+    return Caught::Behind;
   }
   let asked = Instant::now();
-  while question.exists() && asked.elapsed() < Duration::from_secs(2) {
+  while question.exists() && asked.elapsed() < within {
     std::thread::sleep(Duration::from_millis(2));
   }
   if question.exists() {
     let _ = std::fs::remove_file(&question);
-    eprintln!("nv: the watcher has not caught up with what was written; looking at every file instead of trusting what was reported");
-    return false;
+    return Caught::Behind;
   }
-  true
+  Caught::Yes
 }
 
 pub fn watch(root: &Path, author: &str) -> Result<()> {

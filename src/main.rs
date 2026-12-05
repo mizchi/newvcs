@@ -880,7 +880,16 @@ fn run(args: &[String]) -> Result<()> {
         let message = said.split_once("\n\n").map_or("", |(_, m)| m).trim();
         let first = message.lines().next().unwrap_or_default();
         let (git, passed) = described(&mut store, &ws.root, id)?;
-        let passed = if passed.is_empty() { "conditions not run on it".to_string() } else { format!("passed {}", passed.join(", ")) };
+        // A message the runner made up says what passed on the files it was made of; with nothing
+        // run on its files as they are, it was put on top of other commits since.
+        let passed = match passed.is_empty() {
+          true if first.starts_with(newvcs::checks::PROVISIONAL) => {
+            "not run on it as it is now: what its message says passed on it before a sync or a rebuild put it on top of other commits"
+              .to_string()
+          }
+          true => "conditions not run on it".to_string(),
+          false => format!("passed {}", passed.join(", ")),
+        };
         println!("{:>3}  git {git}  nv {}  {first}  ({passed})", n + 1, &hex(id)[..12]);
         let before = match commit.parents.first() {
           Some(parent) => newvcs::commit::root_of(&mut store, parent)?,

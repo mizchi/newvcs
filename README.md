@@ -617,8 +617,10 @@ again before anyone else sees them:
 - `nv pending <dir>` lists the commits not pushed, oldest first: number,
   Git id and nv's, message, the conditions the files passed, and each path
   as `A`, `M` or `D`. `--wait` first waits until nothing more is coming
-  (the watcher has recorded every write, no run is under way) and says
-  whether what is on disk is committed or did not pass.
+  (the watcher has recorded every write, no run is under way, and what is
+  recorded stood still while the conditions ran) and says whether what is
+  on disk is committed or did not pass. While writes keep coming it does
+  not say that: it gives up a little before `NV_TIMEOUT` and says why.
 - `nv rebuild <dir> <commit> <message> [<commit> <message>...]` makes them
   again as fewer commits: each new one ends at a `<commit>` (its number, or
   the start of either id) and holds everything since the one before,
@@ -3273,6 +3275,22 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   before-undo` goes back to it. A writer cannot give that name with
   `nv mark`; one given before this version is written over by the next
   undo that keeps something.
+- **A checkpoint's message and what ran on it are told apart.** A
+  commit the runner made says in its message what passed on its files;
+  put on top of other commits by a sync or a rebuild, its files are
+  others, and `nv pending` listed it as "checkpoint: unit passed
+  (conditions not run on it)". It says now that nothing ran on it as it
+  is, and that what its message says passed on it before it was moved.
+- **Waiting is not settled while writes come.** With a writer that never
+  stopped, `nv pending --wait` said "settled", and that
+  `.nv/checks/runner.log` would say why the conditions were not run,
+  which it did not: a watcher that had not caught up was taken for none,
+  and a runner started for one state was taken to have answered for the
+  next. Now a watcher that has not said it caught up, or a head that
+  moved since the runner was started, is writes still coming, and the
+  wait goes on until its limit, a little short of the command's own, and
+  says then that writes kept coming. A runner whose every run found the
+  files changed under it (twenty rounds) says so in its log.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;

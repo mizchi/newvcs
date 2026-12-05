@@ -93,12 +93,6 @@ scripts against the binary; each item gets a failing test or Git case before its
   `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
   hardware before the claim in "What must hold" is called held.
 
-### Output
-
-- [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
-- [ ] With a writer that never stops, `nv pending --wait` said "settled" while writes still came,
-  and said `runner.log` would say why the conditions were not run; it did not.
-
 ### Server
 
 - [ ] The names on a ref the server keeps for collisions (`live`) are folded as they were when
