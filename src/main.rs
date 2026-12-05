@@ -282,6 +282,14 @@ fn opened(dir: &str) -> Result<(Workspace, Store)> {
 /// Write the body of each of these commits (not pushed, oldest first) with the `[body]` hook,
 /// under its summary line, of its change on the one before; where the hook gives none, the commit
 /// keeps what it had, and that is said. The commits made again.
+/// End with a code of its own, where nothing else is coming: a signal that has come ends the
+/// process by itself first (a review of mizchi/newvcs#44: a checkpoint whose conditions failed
+/// could end with 1 while a stop by a signal was under way).
+fn exit(code: i32) -> ! {
+  newvcs::limits::yield_to_a_signal();
+  std::process::exit(code)
+}
+
 fn write_bodies(store: &mut Store, ws: &mut Workspace, hook: &newvcs::checks::Hook, ids: &[newvcs::Id]) -> Result<Vec<newvcs::Id>> {
   let mut again = Vec::new();
   let mut parent = match ids.first() {
@@ -688,7 +696,7 @@ fn run(args: &[String]) -> Result<()> {
       let run = newvcs::checks::run(&root, &config, AUTHOR)?;
       eprint!("{}", run.said());
       if !run.passed() {
-        std::process::exit(1);
+        exit(1);
       }
       let config = &run.config;
       if let Some(hook) = &config.message
@@ -725,7 +733,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("{}", describe(&synced, &ws.root));
         if !synced.conflicts.is_empty() {
           eprintln!("nv: settle those files, then `nv publish` again");
-          std::process::exit(1);
+          exit(1);
         }
         if workspace::unheard_push(&ws).is_some() {
           return Err("the last push from this workspace was not heard back from, and the ref does not say whether it landed: `nv push <dir>` sends it again".to_string());
@@ -815,7 +823,7 @@ fn run(args: &[String]) -> Result<()> {
               }
               println!("{}", describe(&synced, &ws.root));
               eprintln!("nv: the commits are made, and not pushed: settle those files, then `nv publish` again");
-              std::process::exit(1);
+              exit(1);
             }
           }
           Err(why) => return Err(why),
@@ -1261,7 +1269,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("the conditions are run on what landed: `nv pending <dir> --wait` says how they end");
       }
       if !done.synced.conflicts.is_empty() {
-        std::process::exit(1);
+        exit(1);
       }
     }
     "sync" => {
@@ -1274,7 +1282,7 @@ fn run(args: &[String]) -> Result<()> {
         && !workspace::staged_apart(&mut store, &ws)?.is_empty()
       {
         eprintln!("error: cannot pull with rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.");
-        std::process::exit(128);
+        exit(128);
       }
       let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
@@ -1299,7 +1307,7 @@ fn run(args: &[String]) -> Result<()> {
       }
       // As `git pull` does: a sync that left something for a person does not look like one that did not.
       if !done.conflicts.is_empty() {
-        std::process::exit(1);
+        exit(1);
       }
     }
     "fetch" => {
@@ -1432,7 +1440,7 @@ fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
   eprintln!(
     "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), {committed}, and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
   );
-  std::process::exit(1);
+  exit(1);
 }
 
 fn describe(s: &remote::Synced, root: &Path) -> String {
@@ -1978,7 +1986,7 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
         || !workspace::unsettled(&ws).is_empty();
       if !stopped && let Some(refusal) = newvcs::gitcli::refusal_to_rebase(&root)? {
         eprintln!("{refusal}");
-        std::process::exit(128);
+        exit(128);
       }
       let mut nv = vec!["sync".to_string(), dir];
       if options.iter().any(|o| quiet(o)) {

@@ -683,7 +683,10 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
     drop(held);
     // A write recorded after the last round looked, and before the lock was let go, found this
     // runner still there and started none: it is this runner's to take in, or it waits for the
-    // next write. Another runner that has the lock now takes it in itself.
+    // next write. Another runner that has the lock now takes it in itself. Not after rounds that
+    // each found the files changed under them: that is where the cap stops a runner (conditions
+    // that write files themselves would otherwise run without end), and the next write recorded
+    // starts them again, as the line below says.
     let Some(run) = last.as_ref().filter(|run| !run.moved) else { break };
     if !recorded_since(root, &run.state)? {
       break;
@@ -742,6 +745,10 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       if limit.is_some_and(|limit| started.elapsed() >= limit) {
         return Err(gave_up(started, kept));
       }
+      // Paced as every other round: the watcher can answer at once that it is behind, as where
+      // the question cannot be written, and the loop then took a whole core (a review of
+      // mizchi/newvcs#44).
+      std::thread::sleep(Duration::from_millis(50));
       continue;
     }
     let idle = runner_lock(root);

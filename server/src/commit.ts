@@ -134,18 +134,15 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
   if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest)) return false;
   const header = new TextDecoder("latin1").decode(rest.subarray(0, end < 0 ? rest.length : end));
   const lines = header.replace(/\n$/, "").split("\n");
-  // The date as Git's fsck reads it: no zero first unless it is the whole number, and then the
-  // number as `strtoumax` reads it, past white space and a sign, at most what a 64-bit time_t
-  // holds, a minus taking it from 2^64 (the thirteenth round's third pass: two spaces before the
-  // date were refused, where Git takes them).
+  // The date as Git's fsck reads it: spaces and tabs before it (the thirteenth round's third
+  // pass: two spaces were refused, where Git takes them), then digits, with no zero first unless
+  // it is the whole number, at most what a 64-bit time_t holds. No sign and no other white space
+  // (a review of mizchi/newvcs#44: Git 2.43's `fsck --strict` calls those a bad date).
   const ident = (line: string | undefined, field: string) => {
     if (line === undefined || !line.startsWith(field)) return false;
-    const m = /^[^<>\n]*[ ]<[^<>\n]*> (?!0[^ ])[ \t\v\f\r]*([+-]?)([0-9]+) [+-][0-9]{4}$/.exec(line.slice(field.length));
+    const m = /^[^<>\n]*[ ]<[^<>\n]*> [ \t]*(?!0[^ ])([0-9]+) [+-][0-9]{4}$/.exec(line.slice(field.length));
     if (m === null || line.slice(field.length).startsWith("<")) return false;
-    const value = BigInt(m[2]!);
-    if (value > 18446744073709551615n) return false;
-    const taken = m[1] === "-" ? (18446744073709551616n - value) % 18446744073709551616n : value;
-    return taken <= 9223372036854775807n;
+    return BigInt(m[1]!) <= 9223372036854775807n;
   };
   return ident(lines[0], "author ") && ident(lines[1], "committer ") && !lines.slice(2).some((l) => l.startsWith("author ") || l.startsWith("committer "));
 }

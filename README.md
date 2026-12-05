@@ -3396,9 +3396,11 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   test holds the two at once).
 - **A date in a commit's header is read as Git's fsck reads it.** A
   header with two spaces before the date, or a tab, was refused on both
-  sides, where Git takes it (it never writes one): fsck reads the date
-  with `strtoumax`, past white space and a sign. Both sides read it so
-  now, and `nv git log` shows such a commit as Git does (reads case 04).
+  sides, where Git takes it (it never writes one): fsck takes spaces and
+  tabs before the date. A sign, another white space (VT, FF, CR) or a
+  zero first after them it calls a bad date, which both sides first took
+  as well (a review of the pull request; Git 2.43's `fsck --strict`,
+  asked of each). Both sides read it as Git does now, and `nv git log` shows such a commit as Git does (reads case 04).
   Git itself was then asked of the 3,000 headers of
   `tests/header-cases.txt` (`git hash-object -t commit`, which runs
   fsck's checks): 2,968 verdicts are the same, none taken by nv that Git
@@ -3512,8 +3514,9 @@ Fixed since, of the server (what `TODO.md` kept of the same rounds):
   twelfth round's NTFS folding were kept under the older fold, and a name
   the newer one takes for them was looked up under a key nobody had. The
   table now says which fold wrote it, and a server whose fold is newer
-  folds it again the first time it opens the repository (one read of a
-  setting each time after). Two names of one ref that the newer fold
+  folds it again the first time it opens the repository, a thousand rows
+  at a time into a table that then takes the old one's place (one read
+  of a setting each time after). Two names of one ref that the newer fold
   takes for one were both on the ref already; one is kept, and pushes of
   the other spelling are refused from then on.
 - **A push that starts a ref on history the server lacks says so.** A

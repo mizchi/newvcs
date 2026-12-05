@@ -306,6 +306,13 @@ impl Repo {
   }
 
   fn open(start: &Path) -> Res<Repo> {
+    Self::open_fetching(start, true)
+  }
+
+  /// `fetching`: whether history a server sent without its files has them fetched, for Git's ids
+  /// of its commits. A look that names no commit by Git's id does without (a review of
+  /// mizchi/newvcs#44: a pull refused over uncommitted changes waited on the server first).
+  fn open_fetching(start: &Path, fetching: bool) -> Res<Repo> {
     let start = std::fs::canonicalize(start).map_err(|e| e.to_string())?;
     let mut dir = start.as_path();
     loop {
@@ -318,7 +325,7 @@ impl Repo {
         caught_up(&mut store, &ws)?;
         // History that came from a server came without the files of commits this workspace never
         // had on disk, and Git's id of a commit is over all of its files. They are fetched once.
-        if ws.remote.is_some() && ws.base.is_some_and(|base| store.git_of(&base).is_none()) {
+        if fetching && ws.remote.is_some() && ws.base.is_some_and(|base| store.git_of(&base).is_none()) {
           let _ = crate::remote::fetch_for_export(&mut store, &ws);
         }
         let prefix = start.strip_prefix(dir).map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();
@@ -1013,14 +1020,18 @@ fn who(identity: &str) -> (&str, &str, i64, &str) {
   let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
   let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
   let zone = rest[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-  let zone = if zone.is_empty() { "+0000" } else { zone };
+  // A date that is no number is the start of 1970 in no zone, as Git shows it; and a zone is a
+  // sign and four digits or none (a review of mizchi/newvcs#44: `é +0000` was taken for a zone,
+  // and `date` cut the letter in two).
+  let zone_ok = zone.len() == 5 && zone.starts_with(['+', '-']) && zone.bytes().skip(1).all(|b| b.is_ascii_digit());
+  let zone = if digits == 0 || !zone_ok { "+0000" } else { zone };
   (name, email, rest[..digits].parse().unwrap_or(0), zone)
 }
 
 /// A date as `git log` prints it by default, in the zone it was made in.
 fn date(seconds: i64, zone: &str) -> String {
   let sign = if zone.starts_with('-') { -1 } else { 1 };
-  let digits: i64 = zone[1..].parse().unwrap_or(0);
+  let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
   let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
   let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
   // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
@@ -1556,7 +1567,7 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
 /// `pull --rebase` is nv's sync, which would put such changes back on top where Git asks for
 /// them to be committed or stashed first.
 pub fn refusal_to_rebase(root: &Path) -> std::result::Result<Option<String>, String> {
-  let repo = Repo::open(root).map_err(|fail| fail.message)?;
+  let repo = Repo::open_fetching(root, false).map_err(|fail| fail.message)?;
   let states = repo.states_of_tracked().map_err(|fail| fail.message)?;
   let unstaged = states.values().any(|state| state.unstaged().is_some());
   let staged = states.values().any(|state| state.staged().is_some());

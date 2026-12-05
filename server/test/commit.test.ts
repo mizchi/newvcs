@@ -97,10 +97,10 @@ test("the server and the client take the same headers", () => {
 
 test("a date is read as Git's fsck reads it", () => {
   // The same as `commit::tests::a_header_is_held_to_what_git_takes_where_a_server_hands_it_over`:
-  // past white space and a sign, as `strtoumax` reads it (the thirteenth round's third pass).
+  // spaces and tabs before it, and no sign, other white space or zero first after them.
   const header = (date: string) => new TextEncoder().encode(`author a <a@b> ${date} +0000\ncommitter a <a@b> 1 +0000\n\nm\n`);
-  for (const date of ["  1700000000", " \t1", "+5", "-0", "  0123", "-18446744073709551615"]) assert.ok(headerAsGitTakes(header(date)), date);
-  for (const date of ["0123", "-1", "  ", "+", " -9223372036854775808", " 9223372036854775808", "1\t"]) assert.ok(!headerAsGitTakes(header(date)), date);
+  for (const date of ["  1700000000", " \t1", "\t\t1", "  0"]) assert.ok(headerAsGitTakes(header(date)), date);
+  for (const date of ["0123", "-1", "  ", "+", " -9223372036854775808", " 9223372036854775808", "1\t", "+5", "-0", "  -0", "-18446744073709551615", "  0123", "\t0123", "  00", "\v1", "\f1", "\r1", " \r1"]) assert.ok(!headerAsGitTakes(header(date)), date);
 });
 
 test("a link at .gitmodules is no entry of a commit or a tree", () => {

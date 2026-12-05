@@ -58,3 +58,27 @@ test("a table of a repository new to this server is marked folded as it is", () 
   assert.equal(refoldLive(sql), 0);
   assert.deepEqual(rows(sql), ["main odd A"]);
 });
+
+test("a table of many names is folded again a page at a time", () => {
+  // A review of mizchi/newvcs#44: the whole table was read at once, and a repository of a few
+  // hundred thousand long paths is more than a Durable Object's memory, every time it is opened.
+  const sql = sqlite();
+  let most = 0;
+  const counted: Sql = {
+    exec<T>(query: string, ...args: unknown[]) {
+      const rows = sql.exec<T>(query, ...args).toArray();
+      most = Math.max(most, rows.length);
+      return { toArray: () => rows };
+    },
+  };
+  const insert = sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)");
+  for (let i = 0; i < 2500; i++) insert.run("main", `d/f${i}.`, `D/F${i}.`);
+  // Two that fold to one, the second read well after the first.
+  insert.run("main", "x", "x");
+  insert.run("main", "x.", "x.");
+  assert.equal(refoldLive(counted), 1);
+  assert.ok(most <= 1000, `${most} rows read at once`);
+  const all = sql.db.prepare("SELECT folded, path FROM live ORDER BY path").all();
+  assert.equal(all.length, 2501);
+  assert.ok(all.every((r) => r.folded === folded(String(r.path))));
+});
