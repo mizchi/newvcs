@@ -2142,13 +2142,14 @@ fn arrive_from(
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
     }
   }
+  // What arrived and what was on disk, recorded, on the disk before anything names it: the note of
+  // where `before-sync` goes back to, and the note of the arrival, before the first file is written
+  // (`formal/crash`).
+  store.durable()?;
   if !resuming {
     standing.keep(ws)?;
     let _ = std::fs::remove_file(arrived_files(ws));
   }
-  // What arrived and what was on disk, recorded, and the note, on the disk before the first file
-  // is written (`formal/crash`).
-  store.durable()?;
   let boot = crate::boot_id().map_or(String::new(), |boot| format!(" {boot}"));
   crate::write_durable(&arriving(ws), format!("{} {seq}{boot}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
