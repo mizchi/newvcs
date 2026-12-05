@@ -3429,7 +3429,7 @@ fn nothing_is_staged_while_an_arrival_is_cut_short() {
   let (root, run) = two_writers("arrival-cut-short-add");
   assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
-  run("w2", "NV_DIE_AT=arrive-head $NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; true");
   assert!(root.join("w2/.nv/arriving").exists(), "the kill came before the note was removed");
   let before = run("w2", "$NV git diff --cached").1;
   let (code, said) = run("w2", "$NV git add a.txt");
@@ -3452,7 +3452,7 @@ fn a_commit_of_a_file_holding_both_versions_is_refused() {
   let (_root, run) = two_writers("commit-both-versions");
   assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
-  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "$NV sync . >/dev/null 2>&1; true");
   assert!(run("w2", "cat a.txt").1.contains("<<<<<<< yours"), "the sync left both versions");
   let head = run("w2", "$NV git rev-parse HEAD").1;
   let staged = run("w2", "$NV git diff --cached").1;
@@ -3500,7 +3500,7 @@ fn the_markers_of_a_sync_are_as_long_as_the_attributes_say() {
   // driver that says it could not merge was told the length for its path.
   assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && echo w1 > b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "$NV git config merge.d.driver 'echo %L > ../given; exit 1' && sed -i 's/^1$/W2/' a.txt && echo w2 > b.txt").0, 0);
-  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "$NV sync . >/dev/null 2>&1; true");
   let a = run("w2", "cat a.txt").1;
   assert!(a.contains("<<<<<<<<<<< yours\nW2\n===========\nW1\n>>>>>>>>>>> theirs\n"), "{a}");
   assert_eq!(std::fs::read_to_string(root.join("given")).unwrap_or_default(), "5\n");
@@ -3693,7 +3693,7 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
   }
   let (root, run) = two_writers("sync-while-undoing");
   assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "sed -i 's/^1$/W2/' a.txt && $NV sync . >/dev/null 2>&1; true");
   let conflicts = std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap();
   assert!(conflicts.contains("a.txt"));
   run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
@@ -3784,7 +3784,7 @@ fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
   let (root, run) = two_writers("conflict-not-committed");
   assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "sed -i 's/^6$/W2-committed/' a.txt && $NV git commit -qam w2 && sed -i 's/^1$/W2/' a.txt").0, 0);
-  run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "$NV sync . >/dev/null 2>&1; true");
   let text = run("w2", "cat a.txt").1;
   assert!(text.contains("<<<<<<<") && text.contains("W2-committed"), "{text}");
   let incomplete = std::fs::read_to_string(root.join("w2/.nv/incomplete")).unwrap_or_default();
@@ -3809,7 +3809,7 @@ fn an_arrival_finished_after_an_edit_shows_what_meets_the_refs_change() {
   }
   let (_root, run) = two_writers("finished-after-an-edit");
   assert_eq!(run("w1", "sed -i 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  run("w2", "sed -i 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "sed -i 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
   assert_eq!(run("w2", "sed -i 's/^1$/W2-after/' a.txt").0, 0);
   run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
   let text = run("w2", "cat a.txt").1;
@@ -4703,6 +4703,10 @@ fn a_merge_is_pushed_as_one_commit_on_its_first_parent_when_asked() {
 /// (conditions not run on it)" (the twelfth round).
 #[test]
 fn a_checkpoint_put_on_top_by_a_sync_does_not_say_it_passed_and_was_not_run() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
   let (_root, run) = two_writers("checkpoint-moved");
   let (code, said) = run(
     "w1",
@@ -4726,4 +4730,37 @@ fn a_checkpoint_put_on_top_by_a_sync_does_not_say_it_passed_and_was_not_run() {
   let (code, said) = run("w1", "$NV checkpoint . >/dev/null; $NV pending .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("checkpoint: unit passed  (passed unit)"), "{said}");
+}
+
+/// `git pull --rebase` over changes not committed is refused as Git refuses it, whatever they
+/// would clash with, and nothing moves: a pull that went ahead and clashed only with an edit
+/// not committed spoke nv's verbs, and `git rebase --continue` there was not spoken (the
+/// thirteenth round's second pass). What is not tracked does not stop it, as in Git.
+#[test]
+fn git_pull_rebase_over_changes_not_committed_is_refused_as_git_refuses_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("pull-rebase-dirty");
+  let (code, said) = run("w1", "sed -i 's/^6$/6 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q");
+  assert_eq!(code, 0, "{said}");
+  let head = run("w2", "$NV git rev-parse HEAD").1;
+  let unstaged = "error: cannot pull with rebase: You have unstaged changes.\nerror: Please commit or stash them.\n";
+  let staged = "error: cannot pull with rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.\n";
+  let both = "error: cannot pull with rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them.\n";
+  // An edit that clashes with nothing, and one that clashes.
+  for edit in ["echo y > b.txt", "sed -i 's/^6$/6 by w2/' a.txt"] {
+    let (code, said) = run("w2", &format!("{edit} && $NV git pull --rebase"));
+    assert_eq!((code, said.as_str()), (128, unstaged), "{edit}");
+    let (code, said) = run("w2", "$NV git add -A && $NV git pull --rebase");
+    assert_eq!((code, said.as_str()), (128, staged), "{edit}");
+    let (code, said) = run("w2", "echo more >> b.txt && $NV git pull --rebase");
+    assert_eq!((code, said.as_str()), (128, both), "{edit}");
+    assert_eq!(run("w2", "$NV git rev-parse HEAD").1, head, "nothing moved");
+    assert_eq!(run("w2", "$NV git reset -q --hard && $NV git status --porcelain").1, "");
+  }
+  // Untracked files do not stop it.
+  let (code, said) = run("w2", "echo n > new.txt && $NV git pull --rebase -q && cat a.txt new.txt");
+  assert_eq!((code, said.as_str()), (0, "1\n2\n3\n4\n5\n6 by w1\nn\n"));
 }

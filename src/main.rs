@@ -1920,7 +1920,7 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
   // The rebase a pull with --rebase began, where its settling waits: finished by committing the
   // settling, under the message of the commit it completes, or undone as the sync is undone.
   if verb == "rebase" {
-    let waiting = workspace::settles_into(&root).is_some() || !workspace::unsettled(&ws).is_empty() || workspace::undoing(&ws).exists();
+    let waiting = workspace::undoing(&ws).exists() || workspace::settles_into(&root).is_some() || !workspace::unsettled(&ws).is_empty();
     let dir = root.to_string_lossy().into_owned();
     return match options.iter().map(String::as_str).collect::<Vec<_>>()[..] {
       // What was added completes the commit, as Git's index does: not whatever else the
@@ -1966,6 +1966,19 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
       Ok(Some(nv))
     }
     "pull" if plain.iter().any(|o| rebase(o)) => {
+      // Refused over changes not committed, as Git refuses it, before anything is fetched. Not
+      // at a pull that stopped, where what was settled is added and committed, or the pull undone;
+      // nor where one was cut short, which this finishes from what it recorded.
+      // The notes first: the list of files to settle is cut to those still marked as it is read,
+      // which an undo cut short, half way back to before the sync, must not see done.
+      let stopped = workspace::undoing(&ws).exists()
+        || workspace::arriving(&ws).exists()
+        || workspace::settles_into(&root).is_some()
+        || !workspace::unsettled(&ws).is_empty();
+      if !stopped && let Some(refusal) = newvcs::gitcli::refusal_to_rebase(&root)? {
+        eprintln!("{refusal}");
+        std::process::exit(128);
+      }
       let mut nv = vec!["sync".to_string(), dir];
       if options.iter().any(|o| quiet(o)) {
         nv.push("--quiet".into());

@@ -688,10 +688,14 @@ else was added, not files that are only on disk. Until that commit is
 made, no sync or push goes ahead, whether the markers are still in the
 files or were edited out and not committed (`git rebase --abort`, which is
 `nv restore <dir> before-sync`, undoes the pull, its staging included).
-Anything staged with `git add` before a `git pull --rebase` makes it
-refuse, as Git's does; `nv sync` refuses only where the ref changed a
-staged path, whose staged copy would not have what the ref brings, and a
-push that landed and caught up unstages such a path and says so.
+A change not committed to a file Git tracks, staged with `git add` or
+not, makes `git pull --rebase` refuse, as Git's does, with Git's words
+and exit 128, before anything is fetched; what is not tracked does not.
+`nv sync` goes ahead over edits not committed and puts them back on top,
+still uncommitted, and refuses only where the
+ref changed a staged path, whose staged copy would not have what the ref
+brings; a push that landed and caught up unstages such a path and says
+so.
 
 A file a sync left with both versions is settled by whoever settles it,
 and the commit that holds the settling says so, as a Git trailer: which
@@ -3291,6 +3295,17 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   wait goes on until its limit, a little short of the command's own, and
   says then that writes kept coming. A runner whose every run found the
   files changed under it (twenty rounds) says so in its log.
+- **`git pull --rebase` over an edit not committed is refused, as in
+  Git.** It went ahead as `nv sync` does, and where the edit clashed with
+  the ref, it said what to do in nv's verbs, and `git rebase --continue`
+  there was not spoken; Git refuses such a pull ("You have unstaged
+  changes"). It refuses now over any change to a tracked file, staged or
+  not, read as `git status` reads it, with Git's lines and exit code. A
+  pull that stopped, an undo of one or an arrival cut short is still
+  finished or undone by the verbs it was before. The thirteenth round's
+  second pass also saw a pull with a new file staged go ahead once, after
+  a push whose answer was lost; that was not made again, and the refusal
+  no longer depends on nv's note of what was staged.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;

@@ -37,8 +37,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the second pass
 
-- [ ] A `git pull --rebase` that clashes only with an edit not committed speaks nv's verbs, and
-  `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
   three pushes at once.
 
@@ -49,8 +47,6 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] Seen in a random tester, not made again: `git log HEAD` answered "blob is not in the store"
   right after a `git pull --rebase` that went through, in a workspace with no fork; and after a
   pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
-- [ ] `git pull --rebase` with a new file staged went ahead once after a push whose answer was
-  lost (nothing was written).
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 - [ ] A header with two spaces before the date is refused where Git 2.43 takes it (Git never

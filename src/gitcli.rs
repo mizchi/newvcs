@@ -1523,6 +1523,26 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   ))
 }
 
+/// Git's refusal of `git pull --rebase` over changes not committed to the files it tracks, or
+/// `None` where there are none: what is not tracked does not stop it. For a workspace whose
+/// `pull --rebase` is nv's sync, which would put such changes back on top where Git asks for
+/// them to be committed or stashed first.
+pub fn refusal_to_rebase(root: &Path) -> std::result::Result<Option<String>, String> {
+  let repo = Repo::open(root).map_err(|fail| fail.message)?;
+  let states = repo.states_of_tracked().map_err(|fail| fail.message)?;
+  let unstaged = states.values().any(|state| state.unstaged().is_some());
+  let staged = states.values().any(|state| state.staged().is_some());
+  let lines = match (unstaged, staged) {
+    (false, false) => return Ok(None),
+    (true, false) => "error: cannot pull with rebase: You have unstaged changes.",
+    (false, true) => "error: cannot pull with rebase: Your index contains uncommitted changes.",
+    (true, true) => {
+      "error: cannot pull with rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes."
+    }
+  };
+  Ok(Some(format!("{lines}\nerror: Please commit or stash them.")))
+}
+
 pub fn run(args: &[String]) -> i32 {
   let code = answered(args);
   // Whatever held the workspace has let go of it: what was kept to be said is said. Where it
