@@ -5108,3 +5108,32 @@ fn a_push_not_heard_back_from_is_heard_by_sending_it_again() {
   assert_eq!(code, 0, "{said}");
   assert!(!root.join("w1/a.txt").exists());
 }
+
+/// Found by `tools/crash-states.py` (sync on ext4): the machine went down while a sync was
+/// writing files, and a file it had made new kept its name and not its bytes (ext4 writes a new
+/// file's bytes later than its name). The sync finished after the restart took the empty file
+/// for the writer's edit, and the workspace stood on the ref's commit with the file emptied as a
+/// change of its own. Finished after the machine went down, the arrival records what is on disk
+/// and writes its files again.
+#[test]
+fn an_arrival_finished_after_the_machine_went_down_writes_its_files_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  // Before the workspace stands where the arrival went, and after.
+  for point in ["arrive-written", "head-saved"] {
+    let (_root, run) = two_writers(&format!("finished-after-a-crash-{point}"));
+    assert_eq!(run("w1", "echo theirs > other.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    run("w2", &format!("NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; true"));
+    // What the machine kept: the new file's name without its bytes, and the note from another boot.
+    let (code, said) = run("w2", ": > other.txt && read tip seq rest < .nv/arriving && echo \"$tip $seq another-boot\" > .nv/arriving");
+    assert_eq!(code, 0, "{point}: {said}");
+    let (code, said) = run("w2", "$NV sync .");
+    assert_eq!(code, 0, "{point}: {said}");
+    assert!(said.contains("went down"), "{point}: the restart is said: {said}");
+    assert_eq!(run("w2", "cat other.txt").1, "theirs\n", "{point}");
+    let status = run("w2", "$NV status .").1;
+    assert!(!status.contains("other.txt"), "{point}: {status}");
+  }
+}

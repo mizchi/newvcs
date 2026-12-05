@@ -55,6 +55,118 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Make what was written to `file` durable: on the disk, not only in the kernel's memory, so that a
+/// machine that goes down keeps it. On macOS `fsync` leaves it in the drive's cache; `F_FULLFSYNC`
+/// is what reaches the disk there. Only at the edges (a commit, a push, a note, before a file nv
+/// tracks is written over), never on the way a snapshot records: see "A machine that goes down" in
+/// the README.
+pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+  #[cfg(target_os = "macos")]
+  {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an fcntl on a descriptor this function borrows.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+      return Ok(());
+    }
+  }
+  file.sync_data()
+}
+
+/// What tells this boot of the machine from the last: a note that holds it, read after the
+/// machine went down, says so. What a command wrote and did not sync may then be gone, where a
+/// kill would have left it (a file made new keeps its name and loses its bytes on ext4).
+pub fn boot_id() -> Option<String> {
+  #[cfg(target_os = "linux")]
+  {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+  }
+  #[cfg(target_os = "macos")]
+  {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: a buffer and its length, for a string the system writes into it.
+    let ok =
+      unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) == 0 };
+    ok.then(|| String::from_utf8_lossy(&buf[..len]).trim_end_matches('\0').to_string()).filter(|id| !id.is_empty())
+  }
+  #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+  {
+    None
+  }
+}
+
+/// The files a command wrote at these paths (relative to `root`), and the names in the
+/// directories they are in, durable: before the note that would have them written again goes. A
+/// file made new keeps its name and loses its bytes when the machine goes down otherwise (ext4
+/// writes a new file's bytes after its name; APFS orders nothing). A path with nothing at it, or
+/// a link, is a name, and only its directory is synced. Many files are synced side by side, so
+/// that the disk is waited for about once.
+pub fn sync_written<'a>(root: &std::path::Path, paths: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+  use std::os::unix::ffi::OsStrExt;
+  let mut files: Vec<std::path::PathBuf> = Vec::new();
+  let mut dirs: std::collections::BTreeSet<std::path::PathBuf> = Default::default();
+  for path in paths {
+    let full = root.join(std::ffi::OsStr::from_bytes(path));
+    // The nearest directory there is: one the command removed, or made a file, is gone from the
+    // directory above it, whose names are what has to be on the disk.
+    let mut dir = full.parent();
+    while let Some(d) = dir.filter(|d| d.starts_with(root) && !std::fs::symlink_metadata(d).is_ok_and(|meta| meta.is_dir())) {
+      dir = d.parent();
+    }
+    if let Some(dir) = dir {
+      dirs.insert(dir.to_path_buf());
+    }
+    if std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
+      files.push(full);
+    }
+  }
+  let sync = |path: &std::path::Path| -> Result<()> {
+    match std::fs::File::open(path) {
+      Ok(file) => sync_file(&file).map_err(|e| format!("cannot make {} durable: {e}", path.display())),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+      Err(e) => Err(format!("cannot make {} durable: {e}", path.display())),
+    }
+  };
+  let all: Vec<&std::path::Path> = files.iter().map(|f| f.as_path()).chain(dirs.iter().map(|d| d.as_path())).collect();
+  if all.len() <= 4 {
+    return all.into_iter().try_for_each(sync);
+  }
+  let chunk = all.len().div_ceil(8);
+  std::thread::scope(|scope| {
+    let handles: Vec<_> = all.chunks(chunk).map(|part| scope.spawn(move || part.iter().try_for_each(|p| sync(p)))).collect();
+    handles.into_iter().try_for_each(|h| h.join().unwrap_or_else(|_| Err("a sync of written files failed".to_string())))
+  })
+}
+
+/// Make the names in a directory durable: a file renamed into it, or removed from it.
+pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+  sync_file(&std::fs::File::open(dir)?)
+}
+
+/// `write_whole`, and durable once it returns: the file's bytes before its name, then the name.
+/// For a note a machine that goes down must not lose (a push sent, a restore begun), and for what
+/// a note's removal must not get ahead of.
+pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+  let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+  let temp = temporary_for(path);
+  let written = (|| {
+    use std::io::Write;
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(bytes.as_ref())?;
+    sync_file(&file)
+  })();
+  if let Err(e) = written {
+    let _ = std::fs::remove_file(&temp);
+    return Err(fail(e));
+  }
+  crate::limits::die_at("write-whole");
+  std::fs::rename(&temp, path).map_err(|e| {
+    let _ = std::fs::remove_file(&temp);
+    fail(e)
+  })?;
+  sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(fail)
+}
+
 /// Replace a file's contents so that whoever reads it, at any moment and
 /// after a process is killed at any moment, finds the old contents or the
 /// new, never a part of either. Every file that says where a workspace or

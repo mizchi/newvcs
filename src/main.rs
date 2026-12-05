@@ -493,7 +493,10 @@ fn run(args: &[String]) -> Result<()> {
     "status" => {
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
       // Snapshots a look in Git's terms set aside are what status lists against, as ever.
-      if ws.root.join(".nv").join("folded").exists() {
+      // `unfold` also takes back a workspace a machine that went down left naming a snapshot the
+      // store lost, before anything is listed against it: only where a snapshot is named, so that
+      // a workspace at its commit opens no store to be listed.
+      if ws.root.join(".nv").join("folded").exists() || ws.head != ws.base {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }

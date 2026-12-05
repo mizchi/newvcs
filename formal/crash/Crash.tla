@@ -11,14 +11,30 @@
 (*              when its blocks are given, in its own order, and may come after a rename made *)
 (*              later. A rename over a file there carries the new file's data with it        *)
 (*              (auto_da_alloc); a rename to a name that was free does not, and a crash may  *)
-(*              leave the name on an empty file.                                             *)
+(*              leave the name on an empty file: a note, and a file a restore makes new.     *)
+(*              (The first version of this model had every user's file existing, and so     *)
+(*              found that restored files needed no sync on ext4; `tools/crash-states.py`    *)
+(*              found a file a sync made new left empty.)                                    *)
 (*   "weak"     APFS without F_FULLFSYNC, or POSIX at its weakest: each file in its own      *)
 (*              order, no order between files, and any file renamed into place may be empty. *)
 (*                                                                                           *)
 (* One workspace, its store (`seg`, the records; `roots`, the log naming states), the file   *)
-(* saying where it stands (`ws`: head, pushed), its notes (`push`: a push not heard back     *)
-(* from; `rest`: a restore cut short), two files of the user's, and a server that is durable *)
-(* when it answers. Each fix nv could make is a member of `Design`.                          *)
+(* saying where it stands (`ws`: head, base, pushed), its notes (`push`: a push not heard    *)
+(* back from; `rest`: a restore cut short), two files of the user's (`b` not there at first), *)
+(* and a server that is durable when it answers. Each fix nv could make is a member of       *)
+(* `Design`:                                                                                 *)
+(*                                                                                           *)
+(*   "sync-seg"    a commit, and what a restore recorded, durable before anything names it   *)
+(*   "sync-snap"   every snapshot durable too (what nv does not do: a snapshot costs a sync) *)
+(*   "sync-note"   a note durable before what it guards is done                              *)
+(*   "sync-files"  the files a restore wrote durable before the workspace says it is there   *)
+(*   "sync-ws"     the workspace's file durable whenever it changes                          *)
+(*   "sync-whole"  any file nv replaces whole synced before its rename                       *)
+(*   "recover"     a workspace that names a state the store lost goes back to its last       *)
+(*                 commit kept, its files as they are (`workspace::lost_to_a_crash`)          *)
+(*                                                                                           *)
+(* What nv does is {sync-seg, sync-note, sync-files, recover}: `check.sh ordered` passes with *)
+(* it, and `check.sh weak` says what it does not cover (the README's "Not done").             *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS FS, Design, MaxObjs, MaxEdits, MaxRestores, MaxCrashes
@@ -33,6 +49,7 @@ Torn == Val(0, "torn", 0)
 
 VARIABLES
   obj,      \* the objects nv made, in memory: a state's files (its id is its place)
+  commits,  \* which of them are commits: published, the rest snapshots
   vol,      \* the files as the kernel has them, what a running command reads
   dur,      \* the files as the disk has them
   soft,     \* the named files whose last rename is on the disk and whose data may not be
@@ -46,12 +63,13 @@ VARIABLES
   restores, \* restores begun: each is numbered, and the workspace's file says the last it saw
   lostOwn   \* the crash lost a file a restore wrote, under a workspace file that says it was written
 
-vars == <<obj, vol, dur, soft, pend, prog, server, crashes, after, edits, durEdits, restores, lostOwn>>
+vars == <<obj, commits, vol, dur, soft, pend, prog, server, crashes, after, edits, durEdits, restores, lostOwn>>
 
 Init ==
-  /\ obj = <<[a |-> 1, b |-> 2]>>
-  /\ vol = [seg |-> {1}, roots |-> {1}, head |-> 1, pushed |-> 1, wsr |-> 0, wst |-> FALSE,
-            push |-> 0, rest |-> 0, a |-> Val(1, "u", 0), b |-> Val(2, "u", 0)]
+  /\ obj = <<[a |-> 1, b |-> 0]>>
+  /\ commits = {1}
+  /\ vol = [seg |-> {1}, roots |-> {1}, head |-> 1, base |-> 1, pushed |-> 1, wsr |-> 0, wst |-> FALSE,
+            push |-> 0, rest |-> 0, a |-> Val(1, "u", 0), b |-> Val(0, "u", 0)]
   /\ dur = vol
   /\ soft = {}
   /\ pend = <<>>
@@ -65,19 +83,21 @@ Init ==
   /\ lostOwn = FALSE
 
 \* ---- Operations ----
-App(f, id) == [k |-> "app", f |-> f, v |-> id]
-Rep(f, v) == [k |-> "rep", f |-> f, v |-> v]
-Rm(f) == [k |-> "rm", f |-> f, v |-> 0]
-Write(f, v) == [k |-> "write", f |-> f, v |-> v]   \* the user writing a file in place
-Sync(f) == [k |-> "sync", f |-> f, v |-> 0]
-Send(id) == [k |-> "send", f |-> "server", v |-> id]
+\* `fresh`: a rename to a name nothing had.
+App(f, id) == [k |-> "app", f |-> f, v |-> id, fresh |-> FALSE]
+Rep(f, v) == [k |-> "rep", f |-> f, v |-> v, fresh |-> FALSE]
+RepNew(f, v, fresh) == [k |-> "rep", f |-> f, v |-> v, fresh |-> fresh]
+Rm(f) == [k |-> "rm", f |-> f, v |-> 0, fresh |-> FALSE]
+Write(f, v) == [k |-> "write", f |-> f, v |-> v, fresh |-> FALSE]   \* the user writing a file in place
+Sync(f) == [k |-> "sync", f |-> f, v |-> 0, fresh |-> FALSE]
+Send(id) == [k |-> "send", f |-> "server", v |-> id, fresh |-> FALSE]
 If(c, s) == IF c THEN s ELSE <<>>
 
 Dir(op) == op.k \in {"rep", "rm"}
 
 Apply(st, op) ==
   CASE op.k = "app" -> [st EXCEPT ![op.f] = @ \cup {op.v}]
-    [] op.k = "rep" /\ op.f = "ws" -> [st EXCEPT !.head = op.v[1], !.pushed = op.v[2], !.wsr = op.v[3], !.wst = FALSE]
+    [] op.k = "rep" /\ op.f = "ws" -> [st EXCEPT !.head = op.v[1], !.pushed = op.v[2], !.wsr = op.v[3], !.base = op.v[4], !.wst = FALSE]
     [] op.k \in {"rep", "write"} -> [st EXCEPT ![op.f] = op.v]
     [] op.k = "rm" -> [st EXCEPT ![op.f] = 0]
 
@@ -85,8 +105,10 @@ Apply(st, op) ==
 MayTear(op) ==
   /\ op.k = "rep"
   /\ "sync-whole" \notin Design \/ op.f \in Files   \* with it, a file nv replaces whole is synced before its rename
+  /\ op.f \in Files => op.v.v # 0                     \* a removal has no data to lose
   /\ \/ FS = "weak"
      \/ FS = "ordered" /\ op.f \in {"push", "rest"}   \* a note takes a name that was free
+     \/ FS = "ordered" /\ op.f \in Files /\ op.fresh
 
 \* What a file holds when its name reached the disk without its data.
 TornOf(st, f) == IF f = "ws" THEN [st EXCEPT !.wst = TRUE]
@@ -124,14 +146,14 @@ Writeback(f) ==
         /\ durEdits' = Reached(durEdits, <<pend[i]>>)
         /\ pend' = Remove(pend, [j \in 1..Len(pend) |-> j # i])
   /\ after' = FALSE
-  /\ UNCHANGED <<obj, vol, prog, server, crashes, edits, restores, lostOwn>>
+  /\ UNCHANGED <<obj, commits, vol, prog, server, crashes, edits, restores, lostOwn>>
 
 \* The data of a file renamed into place reaches the disk.
 Harden(f) ==
   /\ f \in soft
   /\ soft' = soft \ {f}
   /\ after' = FALSE
-  /\ UNCHANGED <<obj, vol, dur, pend, prog, server, crashes, edits, durEdits, restores, lostOwn>>
+  /\ UNCHANGED <<obj, commits, vol, dur, pend, prog, server, crashes, edits, durEdits, restores, lostOwn>>
 
 \* ---- A command, one operation at a time ----
 Step ==
@@ -165,7 +187,7 @@ Step ==
                /\ UNCHANGED <<soft, server>>
   /\ prog' = Tail(prog)
   /\ after' = FALSE
-  /\ UNCHANGED <<obj, crashes, edits, restores, lostOwn>>
+  /\ UNCHANGED <<obj, commits, crashes, edits, restores, lostOwn>>
 
 Idle == prog = <<>> /\ ~vol.wst /\ vol.rest = 0
 Tree(st) == [a |-> st.a.v, b |-> st.b.v]
@@ -178,50 +200,63 @@ Edit(f) ==
   /\ prog' = <<Write(f, Val(10 + edits, "u", 0))>>
   /\ edits' = edits + 1
   /\ after' = FALSE
-  /\ UNCHANGED <<obj, vol, dur, soft, pend, server, crashes, durEdits, restores, lostOwn>>
+  /\ UNCHANGED <<obj, commits, vol, dur, soft, pend, server, crashes, durEdits, restores, lostOwn>>
 
-\* What recording a state does: the records, then what names them. With "sync-seg" the records
-\* are made durable before anything names them.
-Record(n, base) ==
-  <<App("seg", n)>> \o If("sync-seg" \in Design, <<Sync("seg")>>) \o
-  <<App("roots", n)>> \o If("sync-seg" \in Design, <<Sync("roots")>>) \o
-  <<Rep("ws", <<n, base, restores>>)>>
+\* What recording a state does: the records, then what names them (`ws`, the workspace's file
+\* as it is to be). `durable`: the records and the line of the log on the disk first.
+Record(n, ws, durable) ==
+  <<App("seg", n)>> \o If(durable, <<Sync("seg")>>) \o
+  <<App("roots", n)>> \o If(durable, <<Sync("roots")>>) \o
+  <<Rep("ws", ws)>> \o If("sync-ws" \in Design, <<Sync("ws")>>)
 
-\* `nv snapshot`, or `nv commit` (one object either way, here).
+\* `nv snapshot`: private, and not synced unless the design says so.
 Snapshot ==
   /\ Idle /\ Room /\ Tree(vol) # obj[vol.head]
   /\ obj' = Append(obj, Tree(vol))
-  /\ prog' = Record(New, vol.pushed)
+  /\ prog' = Record(New, <<New, vol.pushed, restores, vol.base>>, "sync-snap" \in Design)
+  /\ after' = FALSE
+  /\ UNCHANGED <<commits, vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
+
+\* `nv commit`: published, and durable before the workspace names it (`log_commits`).
+Commit ==
+  /\ Idle /\ Room /\ Tree(vol) # obj[vol.base]
+  /\ obj' = Append(obj, Tree(vol))
+  /\ commits' = commits \cup {New}
+  /\ prog' = Record(New, <<New, vol.pushed, restores, New>>, "sync-seg" \in Design \/ "sync-snap" \in Design)
   /\ after' = FALSE
   /\ UNCHANGED <<vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
 
 \* `nv push`: the note, the request, the answer taken in, the note gone.
 Push ==
-  /\ Idle /\ vol.head # vol.pushed /\ vol.push = 0 /\ server = vol.pushed
-  /\ prog' = <<Rep("push", vol.head)>> \o If("sync-note" \in Design, <<Sync("push")>>) \o
-             <<Send(vol.head), Rep("ws", <<vol.head, vol.head, restores>>)>> \o
+  /\ Idle /\ vol.base # vol.pushed /\ vol.push = 0 /\ server = vol.pushed
+  /\ prog' = <<Rep("push", vol.base)>> \o If("sync-note" \in Design, <<Sync("push")>>) \o
+             <<Send(vol.base), Rep("ws", <<vol.head, vol.base, restores, vol.base>>)>> \o
              If("sync-ws" \in Design, <<Sync("ws")>>) \o <<Rm("push")>>
   /\ after' = FALSE
-  /\ UNCHANGED <<obj, vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
+  /\ UNCHANGED <<obj, commits, vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
 
 \* `nv restore <dir> <state>`: what is on disk recorded first, the note, the files, where the
 \* workspace stands, the note gone.
+\* (A state the store does not have is refused: `t \in vol.seg`.) The store and the log are made
+\* durable before the note whether or not anything was recorded (`store.durable`, `sync_log`).
 Restore(t) ==
-  /\ Idle /\ t \in vol.roots /\ t # vol.head /\ restores < MaxRestores
+  /\ Idle /\ t \in vol.roots /\ t \in vol.seg /\ t # vol.head /\ restores < MaxRestores
   /\ LET dirty == Tree(vol) # obj[vol.head]
          n == IF dirty THEN New ELSE vol.head
-         first == IF dirty THEN Record(n, vol.pushed) ELSE <<>>
-         files == [f \in Files |-> If(obj[t][f] # Tree(vol)[f], <<Rep(f, Val(obj[t][f], "r", restores + 1))>>)]
+         first == IF dirty THEN Record(n, <<n, vol.pushed, restores, vol.base>>, FALSE) ELSE <<>>
+         durable == If("sync-seg" \in Design, <<Sync("seg"), Sync("roots")>>)
+         files == [f \in Files |-> If(obj[t][f] # Tree(vol)[f],
+                                       <<RepNew(f, Val(obj[t][f], "r", restores + 1), Tree(vol)[f] = 0)>>)]
      IN /\ dirty => Room
         /\ obj' = IF dirty THEN Append(obj, Tree(vol)) ELSE obj
-        /\ prog' = first \o <<Rep("rest", t)>> \o If("sync-note" \in Design, <<Sync("rest")>>) \o
+        /\ prog' = first \o durable \o <<Rep("rest", t)>> \o If("sync-note" \in Design, <<Sync("rest")>>) \o
                    files["a"] \o files["b"] \o
                    If("sync-files" \in Design, <<Sync("a"), Sync("b")>>) \o
-                   <<Rep("ws", <<t, vol.pushed, restores + 1>>)>> \o
+                   <<Rep("ws", <<t, vol.pushed, restores + 1, vol.base>>)>> \o
                    If("sync-ws" \in Design, <<Sync("ws")>>) \o <<Rm("rest")>>
   /\ restores' = restores + 1
   /\ after' = FALSE
-  /\ UNCHANGED <<vol, dur, soft, pend, server, crashes, edits, durEdits, lostOwn>>
+  /\ UNCHANGED <<commits, vol, dur, soft, pend, server, crashes, edits, durEdits, lostOwn>>
 
 \* The machine goes down. What comes up is the disk, with any file renamed into place whose
 \* data had not followed left empty; the command that was running is gone.
@@ -232,8 +267,14 @@ Crash ==
            torn == LET F[S \in SUBSET Named] == IF S = {} THEN st
                                                ELSE LET h == CHOOSE x \in S : TRUE IN TornOf(F[S \ {h}], h)
                    IN F[tear]
-       IN /\ vol' = torn
-          /\ dur' = torn
+           \* The next command, finding the workspace on a state the store does not have, goes back
+           \* to the last commit it has; the files stay as they are, changes not committed.
+           kept == IF torn.base \in torn.seg THEN torn.base ELSE torn.pushed
+           up == IF "recover" \in Design /\ ~torn.wst /\ (torn.head \notin torn.seg \/ torn.base \notin torn.seg)
+                 THEN [torn EXCEPT !.head = kept, !.base = kept]
+                 ELSE torn
+       IN /\ vol' = up
+          /\ dur' = up
   /\ soft' = {}
   /\ pend' = <<>>
   /\ prog' = <<>>
@@ -242,11 +283,11 @@ Crash ==
   /\ lostOwn' = \E i \in 1..Len(pend) :
                   /\ pend[i].k = "rep" /\ pend[i].f \in Files /\ pend[i].v.by = "r"
                   /\ dur.wsr >= pend[i].v.t /\ dur[pend[i].f].v # pend[i].v.v
-  /\ UNCHANGED <<obj, server, edits, durEdits, restores>>
+  /\ UNCHANGED <<obj, commits, server, edits, durEdits, restores>>
 
 Next ==
   \/ Step
-  \/ Snapshot \/ Push
+  \/ Snapshot \/ Commit \/ Push
   \/ \E f \in Files : Edit(f)
   \/ \E t \in 1..MaxObjs : Restore(t)
   \/ \E f \in Logs \cup Named : Writeback(f)
@@ -258,12 +299,13 @@ Spec == Init /\ [][Next]_vars
 \* ---- What the machine must come up to ----
 
 \* Nothing names what the store does not have: a workspace that names a missing state cannot
-\* be opened, and one whose own file is empty knows nothing.
+\* be opened, and one whose own file is empty knows nothing. The log may name a snapshot the
+\* machine lost (`nv log` lists it, and going there is refused); never a commit.
 NothingNamedIsMissing ==
   after =>
     /\ ~vol.wst
-    /\ vol.head \in vol.seg /\ vol.pushed \in vol.seg
-    /\ vol.roots \subseteq vol.seg
+    /\ vol.head \in vol.seg /\ vol.base \in vol.seg /\ vol.pushed \in vol.seg
+    /\ vol.roots \cap commits \subseteq vol.seg
     /\ vol.push # 0 => vol.push \in vol.seg
     /\ vol.rest # 0 => vol.rest \in vol.seg
 
@@ -291,6 +333,5 @@ NoOwnWriteLost == (after /\ vol.rest = 0) => ~lostOwn
 \* A push the server took is known to the workspace, or noted as not heard back from: else the
 \* workspace takes its commit for one not pushed, and may amend it or set it aside.
 NoPushForgotten ==
-  after =>
-    ((server = vol.head /\ vol.pushed # vol.head) => vol.push # 0)
+  after => (server # vol.pushed => vol.push # 0)
 =============================================================================

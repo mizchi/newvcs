@@ -445,7 +445,16 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // on disk (mizchi/newvcs#10: it was left staged, and the file stayed in every commit). One the
   // rules do not leave out is not: nv would find it on disk and publish it again.
   let removed: Vec<Vec<u8>> = staged_list.iter().filter(|(status, _)| *status == b"D").map(|(_, path)| path.clone()).collect();
-  let dropped = dropped_from_git(&ws.root, removed)?;
+  let dropped = dropped_from_git(&ws.root, removed.clone())?;
+  // One the rules do not leave out, still on disk: its removal stays staged, the user's, and what
+  // nv finds in the file is not published over it (fifteenth round: an edit to it was committed,
+  // and the file tracked again).
+  let untracked_by_user: std::collections::HashSet<Vec<u8>> = removed
+    .into_iter()
+    .filter(|path| {
+      !dropped.contains(path) && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_ok_and(|meta| !meta.is_dir())
+    })
+    .collect();
   workspace::snapshot(store, ws, author, look)?;
   if ws.head == ws.base && dropped.is_empty() {
     return Ok(None);
@@ -619,6 +628,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // naming the path to `git commit --only` would put the file back in.
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> = changed
     .into_iter()
+    .filter(|(path, _)| !untracked_by_user.contains(path))
     .filter(|(path, entry)| {
       entry.is_some()
         || in_index.contains(&git_name(&dir, path))
@@ -724,8 +734,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   repair(&dir)?;
   let oid = after.ok_or("Git has no commit after committing")?;
   let id = take_in(store, &dir, &oid)?;
-  store.flush()?;
-  ws.log("commit", &id)?;
+  ws.log_commits(store, &[id])?;
   move_to(store, ws, Some(id))?;
   store.flush()?;
   write_point(&dir, &Point { git: Some(oid.clone()), branch, nv: Some(id) })?;

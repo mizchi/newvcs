@@ -247,7 +247,9 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
   let mut todo = Vec::new();
   let mut at = *id;
   let mut root = loop {
-    if let Some(root) = store.root_known(&at) {
+    // A root the store names and does not have was lost to a machine going down (the roots map
+    // reached the disk and the trees did not): worked out again, which writes the trees again.
+    if let Some(root) = store.root_known(&at).filter(|root| root.is_none_or(|root| store.contains(&root))) {
       break root;
     }
     let commit = Commit::load(store, &at)?;

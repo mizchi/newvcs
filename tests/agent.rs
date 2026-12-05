@@ -2291,3 +2291,76 @@ fn a_copy_nv_did_not_make_does_not_take_the_index_on_its_word() {
   assert_eq!(ok(&copy, &format!("$NV restore . {kept} >/dev/null && cat b.txt")), "Eirst-version");
   let _ = std::fs::remove_dir_all(&copy);
 }
+
+/// A machine that went down may leave the workspace's file saying where it stands and the store's
+/// records written back in another order: the file names a snapshot whose records never reached
+/// the disk (`formal/crash`, and `tools/crash-states.py`: every command then failed with "not in
+/// the store"). Snapshots are not synced, to keep recording cheap; the workspace goes back to the
+/// last commit, which is, and what is on disk is a change still to be recorded.
+#[test]
+fn a_snapshot_a_crash_lost_from_the_store_is_given_up_for_the_last_commit() {
+  let dir = workspace("crash-lost-snapshot");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null");
+  ok(&dir, "echo a3 > a.txt && n=$(wc -c < .nv/store/objects.seg) && $NV snapshot . >/dev/null && truncate -s $n .nv/store/objects.seg");
+  let out = sh_with(&dir, "$NV status .", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("not in the store"), "the loss is said: {}", text(&out));
+  assert!(String::from_utf8_lossy(&out.stdout).contains("a.txt"), "{}", text(&out));
+  ok(&dir, "$NV commit . third >/dev/null");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "third\nsecond\nbase");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}
+
+/// A restore cut short by the machine going down, after its note was on the disk and before the
+/// line of the log that named what it kept was: finished, it names that state again
+/// (`tools/crash-states.py`, restore on ext4).
+#[test]
+fn a_restore_finished_after_a_crash_names_what_it_kept() {
+  let dir = workspace("crash-restore-kept");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null && $NV mark . m1 >/dev/null");
+  ok(&dir, "echo edited > a.txt && echo new > new.txt");
+  let out = sh_with(&dir, "n=$(wc -c < .nv/oplog) && NV_DIE_AT=restore-noted $NV restore . base; echo $n > ../oplog-size", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  // What the kill left of the log, less the line the snapshot of the edits added.
+  ok(&dir, "truncate -s $(cat ../oplog-size) .nv/oplog");
+  ok(&dir, "$NV restore . base >/dev/null");
+  let named = ok(&dir, "$NV log . | awk '{print $3}'");
+  let mut found = false;
+  for id in named.lines() {
+    let back = sh_with(&dir, &format!("$NV restore . {id} >/dev/null && cat a.txt new.txt 2>/dev/null"), "");
+    if String::from_utf8_lossy(&back.stdout) == "edited\nnew\n" {
+      found = true;
+    }
+  }
+  assert!(found, "the edits are in a state the log names:\n{named}");
+}
+
+/// Zeros at the end of the segment, where a machine that went down kept the length of an append
+/// and not its bytes: a torn end, cut by the next command that appends, and not objects with the
+/// id 0 that the records after them would follow (`tools/crash-states.py`, commit on ext4).
+#[test]
+fn zeros_a_crash_left_at_the_end_of_the_store_are_a_torn_end() {
+  let dir = workspace("crash-zero-tail");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null && head -c 281 /dev/zero >> .nv/store/objects.seg");
+  ok(&dir, "echo a3 > a.txt && $NV commit . second >/dev/null");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}
+
+/// The two maps of the store, cut short or ending in zeros by a machine that went down: what
+/// follows is read where it was written, and the zeros name nothing (`tools/crash-states.py`,
+/// `nv git commit` on ext4).
+#[test]
+fn the_store_maps_a_crash_cut_short_or_zeroed_are_read_from_where_they_end() {
+  let dir = workspace("crash-map-tails");
+  ok(&dir, "head -c 53 /dev/zero >> .nv/store/git.map && head -c 30 /dev/zero >> .nv/store/roots.map && rm -f .nv/store/*.idx");
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam second && echo a3 > a.txt && $NV git commit -qam third");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  ok(&dir, "rm -f .nv/store/*.idx");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "third\nsecond\nbase");
+  assert_eq!(ok(&dir, "$NV git show HEAD~1:a.txt"), "a2");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}

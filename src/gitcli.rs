@@ -2447,7 +2447,11 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     // Git will not throw away what is in neither the last commit nor, for the file's edits, the index.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
+      // A file that became a link, or a link a file, is as modified as an edit (fifteenth round:
+      // it was removed, and the text in it, recorded nowhere, was lost).
+      .filter(|p| {
+        !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (matches!(s.unstaged(), Some('M' | 'T')) || s.staged().is_some()))
+      })
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {

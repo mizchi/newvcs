@@ -1014,8 +1014,9 @@ def names_in(ws):
     if len(f) == 2 and f[0] in (b"base", b"head", b"pushed", b"start") and HEX64.fullmatch(f[1]):
       out.append((f"workspace:{f[0].decode()}", f[1].decode()))
   for line in (read(os.path.join(meta, "oplog")) or b"").splitlines():
+    what = line.split(b" ")[1].decode(errors="replace") if line.count(b" ") >= 2 else "?"
     for m in HEX64.findall(line):
-      out.append(("oplog", m.decode()))
+      out.append((f"oplog:{what}", m.decode()))
   for sub, label in ((os.path.join(meta, "marks"), "mark"), (os.path.join(store, "refs"), "ref")):
     for dp, _, fn in os.walk(sub):
       for n in fn:
@@ -1134,9 +1135,21 @@ def check_state(ctx, ws):
   # Names, before any command looks.
   ids = seg_ids(os.path.join(ws, ".nv", "store"))
   if ids is not None:
-    missing = sorted({(w.split(":")[0] if not w.startswith("workspace") else w, i) for w, i in names_in(ws) if i not in ids})
+    def place(w):
+      if w.startswith(("workspace", "oplog")):
+        return w
+      return w.split(":")[0]
+    missing = sorted({(place(w), i) for w, i in names_in(ws) if i not in ids})
     for where, i in missing:
-      if i != "0" * 64:
+      if i == "0" * 64:
+        continue
+      # Snapshots are not synced (README, "A machine that goes down"): one the machine lost may
+      # be named by the line of the log that made it, by the workspace's head, and by the map
+      # of roots, a cache. The next command gives it up for the last commit kept; what is checked
+      # after that is whether it did.
+      if where in ("oplog:snapshot", "workspace:head", "roots.map"):
+        findings.append(("recovered:" + where, i[:12]))
+      else:
         findings.append(("dangling:" + where, i[:12]))
   notes = note_state(ws)
   for n, how in notes.items():
@@ -1374,6 +1387,14 @@ def explore(rec, model, args, scratch, only=None, keep=False):
     d = os.path.join(scratch, "st", f"{rec['scenario']}-{model}-{k}")
     ws = os.path.join(d, "ws")
     fs.write_out(ws)
+    # The machine went down and came back: another boot than the one a note was written in.
+    note = os.path.join(ws, ".nv", "arriving")
+    words = (read(note) or b"").split()
+    if len(words) >= 3:
+      with open(note, "wb") as fh:
+        fh.write(b" ".join(words[:2] + [b"a-boot-before-the-crash"]) + b"\n")
+    if keep:  # the state as the crash left it, before anything ran in it
+      fs.write_out(os.path.join(d, "at-crash"))
     findings, log = check_state(ctx, ws)
     res = {"k": k, "c": c, "tags": tags, "findings": findings, "about": summarize_state(ops, c, S, Z, model),
            "log": [{"argv": " ".join(r["argv"][1:]), "rc": r["rc"], "out": first_line(r["out"]), "err": first_line(r["err"])} for r in log]}
@@ -1452,7 +1473,7 @@ def main():
     for model in args.model or MODELS:
       results, total = explore(rec, model, args, scratch, only=args.only, keep=args.keep)
       everything[scenario][model] = results
-      bad = [x for x in results if x["findings"]]
+      bad = [x for x in results if any(not code.startswith("recovered:") for code, _ in x["findings"])]
       print(f"   {model:13s} {len(results):4d} distinct states of {total}, {len(bad)} with findings")
       byfind = {}
       for x in results:
@@ -1460,6 +1481,9 @@ def main():
           byfind.setdefault(code, []).append((x, detail))
       for code, lst in sorted(byfind.items()):
         x, detail = lst[0]
+        if code.startswith("recovered:") and not args.verbose:
+          print(f"     ({code}: {len(lst)} state(s), expected: given up for the last commit)")
+          continue
         z = " [needs zeros]" if all("zeros" in y["tags"] for y, _ in lst) else ""
         print(f"     {code}: {len(lst)} state(s){z}; e.g. state {x['k']}: {detail}")
         print(f"       {' | '.join(x['about'])}")

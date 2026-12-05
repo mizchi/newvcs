@@ -661,6 +661,11 @@ mod tests {
     assert_eq!(fold_name(b"a:b"), fold_name(b"a"));
     // A name that is dots and spaces up to its `:` is folded whole, as the server folds it.
     assert_eq!(fold_name(b". :x"), b". :x".to_vec());
+    // The dots and spaces at the end are NTFS's, and HFS+ leaves out its characters on its own:
+    // no file system takes `a.` and a zero-width non-joiner for `a`, and the server folds them
+    // in the same order.
+    assert_eq!(fold_name("a.\u{200c}".as_bytes()), b"a.".to_vec());
+    assert_ne!(fold_name("a.\u{200c}".as_bytes()), fold_name(b"a"));
   }
 
   #[test]

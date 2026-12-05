@@ -416,6 +416,16 @@ impl Workspace {
   /// snapshot, a restore, a sync) the head is saved first. Where they do not
   /// (`move_head`) the index is.
   pub(crate) fn save(&self) -> Result<()> {
+    self.save_as(false)
+  }
+
+  /// `save`, and on the disk once it returns: before a note whose removal must not get ahead of
+  /// it (a push heard back from), on a file system that keeps renames in no order.
+  pub(crate) fn save_durable(&self) -> Result<()> {
+    self.save_as(true)
+  }
+
+  fn save_as(&self, durable: bool) -> Result<()> {
     let inside = std::fs::canonicalize(&self.root).ok().and_then(|root| self.store.strip_prefix(root).ok().map(Path::to_path_buf));
     let mut text = format!("store {}\n", inside.as_deref().unwrap_or(&self.store).display());
     if let Some(base) = &self.base {
@@ -437,7 +447,11 @@ impl Workspace {
       text.push_str(&format!("prefix {}\n", hex(p)));
     }
     std::fs::create_dir_all(self.root.join(META)).map_err(|e| e.to_string())?;
-    crate::write_whole(&self.root.join(META).join("workspace"), text)
+    if durable {
+      crate::write_durable(&self.root.join(META).join("workspace"), text)
+    } else {
+      crate::write_whole(&self.root.join(META).join("workspace"), text)
+    }
   }
 
   pub fn load_index(&self) -> Index {
@@ -458,6 +472,29 @@ impl Workspace {
       record.insert(0, '\n');
     }
     file.write_all(record.as_bytes()).map_err(|e| e.to_string())
+  }
+
+  /// The log on the disk, what was appended to it so far: before a file that is about to name
+  /// what the log names (the workspace's commit, a restore's note). Appended lines are not
+  /// ordered with a rename that comes after them (ext4 allocates them later; `formal/crash`).
+  pub(crate) fn sync_log(&self) -> Result<()> {
+    match std::fs::File::open(self.root.join(META).join("oplog")) {
+      Ok(file) => crate::sync_file(&file).map_err(|e| e.to_string()),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+      Err(e) => Err(e.to_string()),
+    }
+  }
+
+  /// Commits this workspace made, said in its log. A commit is published: it and the line that
+  /// says it is this workspace's own are on the disk before anything names it (the workspace,
+  /// a ref), so that a machine that goes down keeps them, and the states below it stay ones to go
+  /// back to (`formal/crash`, `tools/crash-states.py`).
+  pub(crate) fn log_commits(&self, store: &mut Store, ids: &[Id]) -> Result<()> {
+    store.durable()?;
+    for id in ids {
+      self.log("commit", id)?;
+    }
+    self.sync_log()
   }
 
   /// The operations of this workspace, oldest first: `(milliseconds, what, commit)`.
@@ -2883,6 +2920,7 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
 
 /// `snapshot`, saying also what its look found: which files may not be read, among others.
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
+  lost_to_a_crash(store, ws)?;
   interrupted(ws)?;
   // A checkout killed after it had made this a workspace and before it took its note away left
   // the note: it is of something done, and goes with the first thing recorded here.
@@ -2952,6 +2990,34 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let _ = std::fs::remove_file(journal);
   note_rules(ws, rules);
   Ok((Some(id), looked))
+}
+
+/// What is on disk, recorded as a state of its own on where the workspace is, and named in its
+/// log: the workspace does not move there, and its index is left as it is. For files a command is
+/// about to write over without taking them for the writer's: a sync finished after the machine
+/// went down, whose files may be names without their bytes. `None` when nothing differs.
+pub fn record_aside(store: &mut Store, ws: &Workspace, author: &str, what: &str) -> Result<Option<Id>> {
+  let (found, _) = status(ws, Look::Everywhere)?;
+  let mut changes: Vec<Change> = Vec::with_capacity(found.len());
+  for (path, new, old) in found {
+    // A name no tree may have stays where it is, unrecorded: nothing writes over it either.
+    if crate::manifest::unrecordable(&path, new.as_ref().map(|(mode, _)| *mode)).is_some() {
+      continue;
+    }
+    let entry = match new {
+      Some((mode, bytes)) => Some(Entry { mode, id: store.put(Kind::Blob, &bytes, old.map(|o| o.id))? }),
+      None => None,
+    };
+    changes.push((path, entry));
+  }
+  if changes.is_empty() {
+    return Ok(None);
+  }
+  let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, what), changes }.store(store)?;
+  store.durable()?;
+  ws.log("snapshot", &id)?;
+  ws.sync_log()?;
+  Ok(Some(id))
 }
 
 /// Where a workspace notes the bytes its files were recorded from, for those that the
@@ -3041,8 +3107,7 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
   let rest = with_settled(store, ws, rest, &changes)?;
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
-  store.flush()?;
-  ws.log("commit", &id)?;
+  ws.log_commits(store, &[id])?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   Ok(Some(id))
@@ -3258,8 +3323,9 @@ fn commit_state_with(
     let later = crate::manifest::diff_keeping(store, to, now, &whole)?;
     if later.is_empty() { id } else { carry(store, id, later, author)? }
   };
-  store.flush()?;
-  ws.log("commit", &id)?;
+  // A commit is published: on the disk before the workspace names it, so that a machine that goes
+  // down keeps it, and a workspace whose snapshots were lost goes back to it (`formal/crash`).
+  ws.log_commits(store, &[id])?;
   if head != id {
     ws.log("snapshot", &head)?;
   }
@@ -3373,10 +3439,7 @@ pub fn rebuild(store: &mut Store, ws: &mut Workspace, plan: &[(Id, Vec<u8>)], au
       _ => on,
     }
   };
-  store.flush()?;
-  for id in &made {
-    ws.log("commit", id)?;
-  }
+  ws.log_commits(store, &made)?;
   if head != on
     && let Some(head) = head
   {
@@ -3835,7 +3898,11 @@ fn restore_noted(
   // again, and puts it in the index, wherever the kill came (the workspace may already say it is
   // at the state gone back to, with the index not yet).
   if !resuming {
-    store.flush()?;
+    // What was on disk, recorded, and the note, both on the disk before the first file is written
+    // over: a machine that goes down otherwise keeps the files written and loses what they were,
+    // or the note that says the files are half written (`formal/crash`).
+    store.durable()?;
+    ws.sync_log()?;
     let from = ws.head.map_or("-".to_string(), |id| hex(&id));
     let note = match undo {
       Some(note) => note.trim_end().to_string(),
@@ -3848,7 +3915,7 @@ fn restore_noted(
     } else {
       " state"
     };
-    crate::write_whole(&note_file, format!("{note} {from}{what}\n"))?;
+    crate::write_durable(&note_file, format!("{note} {from}{what}\n"))?;
   }
   // The note there and nothing written yet, whether this restore wrote it or is finishing from it.
   crate::limits::die_at(if undo.is_some() { "undo-noted" } else { "restore-noted" });
@@ -3887,7 +3954,7 @@ fn restore_noted(
       );
       let id = Commit { parents: vec![went], rest, changes: edited }.store(store)?;
       root_of(store, &id)?;
-      store.flush()?;
+      store.durable()?;
       ws.log("snapshot", &id)?;
       // The undo goes on from that state now: killed again, the next run starts from it, and
       // names it (fifth pass: it named the first run's, which did not have the edit).
@@ -3895,10 +3962,19 @@ fn restore_noted(
         let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
         if fields.len() >= 3 {
           fields[2] = hex(&id);
-          crate::write_whole(&note_file, format!("{}\n", fields.join(" ")))?;
+          crate::write_durable(&note_file, format!("{}\n", fields.join(" ")))?;
         }
       }
       done.kept = Some(id);
+    }
+    // The state kept was named in the log by the first run, and the note made durable after it;
+    // the line of the log was not (a machine that went down keeps the note and may lose the
+    // line, `tools/crash-states.py`). Named again, or nothing names what was on disk.
+    if let Some(kept) = done.kept {
+      let kept_hex = hex(&kept);
+      if !ws.operations().iter().any(|(_, _, id)| *id == kept_hex) {
+        ws.log("snapshot", &kept)?;
+      }
     }
   }
   // The rules of what is left out, when a restore changes them, change which files there are to
@@ -3912,6 +3988,7 @@ fn restore_noted(
   let as_written = as_written(ws);
   // What goes, goes first: after that no directory is taken away under the files written.
   let mut ways = Ways::default();
+  let written: Vec<Vec<u8>> = changes.iter().map(|(path, _)| path.clone()).collect();
   for (path, entry) in removals_first(changes) {
     match entry {
       Some(entry) => {
@@ -3941,6 +4018,8 @@ fn restore_noted(
   } else {
     crate::limits::die_at("restore-written");
   }
+  // What it wrote, on the disk before its note goes (`crate::sync_written`).
+  crate::sync_written(&ws.root, written.iter().map(Vec::as_slice))?;
   ws.log("restore", &target)?;
   ws.head = Some(target);
   if stand_on.is_some() {
@@ -4824,6 +4903,8 @@ pub fn mark(store: &mut Store, ws: &mut Workspace, name: &str, author: &str, loo
   let id = ws.head.ok_or("there is nothing to name yet")?;
   let file = mark_file(ws, name);
   std::fs::create_dir_all(file.parent().expect("under .nv")).map_err(|e| e.to_string())?;
+  // A name is somewhere to go back to: the state it names on the disk before the name is.
+  store.durable()?;
   crate::write_whole(&file, hex(&id))?;
   ws.log(&format!("mark:{name}"), &id)?;
   Ok(id)
@@ -4962,7 +5043,36 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
 
 /// Undo `fold`, for a command of nv's own: the workspace is again on the snapshots it had before
 /// a look in Git's terms set them aside, provided nothing was committed there in between.
+/// A machine that went down may have kept the workspace's file and lost the store's records it
+/// names: snapshots are not synced, so that recording stays cheap (`formal/crash`). Such a
+/// workspace goes back to the last commit, which a commit makes durable before it is named, with
+/// what is on disk a change still to be recorded: what is lost is the snapshots since, never a
+/// file. The index goes first, since it may say a file is a content the store lost.
+pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  let missing = |store: &Store, id: Option<Id>| id.is_some_and(|id| !store.contains(&id));
+  if !missing(store, ws.head) && !missing(store, ws.base) {
+    return Ok(());
+  }
+  let lost = ws.head.or(ws.base);
+  let base = if missing(store, ws.base) { [ws.pushed, ws.start].into_iter().flatten().find(|id| store.contains(id)) } else { ws.base };
+  for name in ["index", "index.log"] {
+    match std::fs::remove_file(ws.root.join(META).join(name)) {
+      Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {name}: {e}")),
+      _ => {}
+    }
+  }
+  (ws.base, ws.head) = (base, base);
+  ws.save_durable()?;
+  eprintln!(
+    "nv: this workspace stood at {}, which is not in the store: the machine went down before what was recorded reached the disk. It is at {} again, the last commit kept, and what is on disk is a change still to be recorded.",
+    lost.map_or("-".to_string(), |id| hex(&id)[..12].to_string()),
+    base.map_or("no commit".to_string(), |id| hex(&id)[..12].to_string())
+  );
+  Ok(())
+}
+
 pub fn unfold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  lost_to_a_crash(store, ws)?;
   let noted = ws.root.join(META).join("folded");
   let Ok(text) = std::fs::read_to_string(&noted) else { return Ok(()) };
   let mut words = text.split_whitespace();
@@ -5051,8 +5161,7 @@ pub fn commit_selected(
   }
   let id = Commit { parents: ws.head.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
-  store.flush()?;
-  ws.log("commit", &id)?;
+  ws.log_commits(store, &[id])?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   index.save()?;
@@ -5096,8 +5205,7 @@ pub fn commit_entries_as(
     id = Commit { parents: previous.parents.clone(), rest, changes }.store(store)?;
     root_of(store, &id)?;
   }
-  store.flush()?;
-  ws.log("commit", &id)?;
+  ws.log_commits(store, &[id])?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   index.save()?;
