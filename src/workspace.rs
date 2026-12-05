@@ -3570,7 +3570,16 @@ fn restore_noted(
   // What was on disk and not committed, recorded now or already (a push records it too): the
   // state left behind, by its id (thirteenth round).
   let _ = before;
-  let kept = went_from.or(ws.head).filter(|head| Some(*head) != ws.base && *head != target);
+  // Resumed, the workspace may already stand where the undo goes back to: what it stood on when
+  // the undo began is in the note (a review: a clean catching-up undone after a kill named the
+  // ref's tip as kept, where the undo not killed kept nothing).
+  let stood_on = match undo.filter(|_| resuming) {
+    Some(_) => std::fs::read_to_string(undoing(ws))
+      .ok()
+      .and_then(|text| text.split_whitespace().nth(1).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())),
+    None => ws.base,
+  };
+  let kept = went_from.or(ws.head).filter(|head| Some(*head) != stood_on && *head != target);
   let from = match went_from.or(ws.head) {
     Some(head) => root_of(store, &head)?,
     None => None,
@@ -3921,9 +3930,14 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   // away, so that it never names what an earlier one kept as this one's.
   match done.kept {
     Some(id) => name_state(ws, BEFORE_UNDO, &id)?,
-    None => {
-      let _ = std::fs::remove_file(mark_file(ws, BEFORE_UNDO));
-    }
+    None => match std::fs::remove_file(mark_file(ws, BEFORE_UNDO)) {
+      Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+        return Err(format!(
+          "cannot take the name `{BEFORE_UNDO}` from what an earlier undo kept: {e}; the undo is finished when it is run again"
+        ));
+      }
+      _ => {}
+    },
   }
   let _ = std::fs::remove_file(undoing(ws));
   crate::limits::die_at("undo-done");
@@ -4598,7 +4612,8 @@ pub fn mark(store: &mut Store, ws: &mut Workspace, name: &str, author: &str, loo
     && name.len() <= 64
     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     && !name.starts_with('.');
-  if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].contains(&name) {
+  // Names nv gives, in any case: a file system that folds case takes `BEFORE-UNDO` for the same file.
+  if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
     return Err(format!(
       "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"
     ));

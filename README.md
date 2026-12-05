@@ -3277,8 +3277,16 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   run where the workspace already stands where it stood before the
   catching-up says that, and names the state: `nv restore <dir>
   before-undo` goes back to it. A writer cannot give that name with
-  `nv mark`; one given before this version is written over by the next
-  undo that keeps something.
+  `nv mark`, in any case (a file system that folds case takes
+  `BEFORE-UNDO` for the same file); one given before this version is
+  written over by the next undo that keeps something. A review of the
+  pull request found two ways the name could say what was not so: an
+  undo of a clean catching-up, killed once it had moved the workspace
+  back and run again, compared what it went from with where the
+  workspace stood after the kill, and named the ref's tip as kept; it
+  compares with where the workspace stood when the undo began, as the
+  note says. And an undo that could not take an earlier undo's name
+  away went on to say it was done; it stops there now, to be run again.
 - **A checkpoint's message and what ran on it are told apart.** A
   commit the runner made says in its message what passed on its files;
   put on top of other commits by a sync or a rebuild, its files are

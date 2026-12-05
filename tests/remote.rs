@@ -3742,9 +3742,43 @@ fn what_an_undo_killed_before_it_said_so_kept_has_a_name() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("before-undo"), "{said}");
   assert_eq!(run("w2", "$NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
-  // A name a writer gives is not that one.
-  let (code, said) = run("w2", "$NV mark . before-undo");
+  // A name a writer gives is not that one, nor one a file system that folds case takes for it.
+  for name in ["before-undo", "BEFORE-UNDO", "Before-Sync", "PUSHED"] {
+    let (code, said) = run("w2", &format!("$NV mark . {name}"));
+    assert_ne!(code, 0, "{name}: {said}");
+  }
+}
+
+/// Found by a review of the pull request it came in with: an undo of a clean catching-up keeps
+/// nothing, and run again after a kill once it had moved the workspace back (`undo-head`), it
+/// named the ref's tip `before-undo` as what it kept. And an undo that keeps nothing and cannot
+/// take an earlier undo's name away does not say it is done: the next would name that one's.
+#[test]
+fn an_undo_that_kept_nothing_names_nothing_however_it_ends() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("undo-kept-nothing");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  run("w2", "NV_DIE_AT=undo-head $NV restore . before-sync >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("kept"), "{said}");
+  assert!(!root.join("w2/.nv/marks/before-undo").exists());
+  // An undo that keeps something, and then one that keeps nothing where the name cannot go.
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo after > c.txt && $NV restore . before-sync >/dev/null").0, 0);
+  assert!(root.join("w2/.nv/marks/before-undo").exists());
+  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  let (code, said) = run("w2", "chmod 555 .nv/marks && $NV restore . before-sync; c=$?; chmod 755 .nv/marks; exit $c");
   assert_ne!(code, 0, "{said}");
+  assert!(root.join("w2/.nv/undoing").exists(), "not said to be done: {said}");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("w2/.nv/marks/before-undo").exists(), "{said}");
 }
 
 /// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then a
