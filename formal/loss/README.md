@@ -52,6 +52,12 @@ that configuration, with the reason above it. Two choices are named that way:
 - `stand-on` decides only which commit the next commit goes on. The commits gone back past are
   the workspace's own either way, so the history's shape differs and nothing else does.
 
+No configuration shows `sync-not-own` needed: every history this model makes has one first
+commit, which every state reaches, so `root-made` decides first. It would take a second first
+commit (a state recorded before the workspace's first commit, then a sync to a ref that does not
+have it) to tell the two apart, and the model does not make one. nv keeps the check for that
+history; this model does not show it is needed.
+
 Anything else counts against the run: a configuration that breaks, an omission that breaks
 nothing, or a run idealis did not finish.
 

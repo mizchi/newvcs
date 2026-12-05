@@ -22,7 +22,8 @@ One workspace and its store: `seg` (the records), `roots` (the log of states), t
 where the workspace stands (`ws`: head, base, pushed) and its copy (`kept`), the notes of a push
 not heard back from and of a restore under way, two files of the user's (one not there at
 first), and a server that is durable when it answers. Commands: an edit, `snapshot`, `commit`,
-`push`, `restore`. The kernel writes back one operation at a time, as the file system allows;
+`push`, `restore`, and the next command finishing a restore whose note a crash left
+(`restore_noted`). The kernel writes back one operation at a time, as the file system allows;
 `fsync` makes a file's operations durable (on `ordered`, it commits the journal, and every
 earlier operation goes with it). A crash keeps the disk, with any file renamed into place whose
 data had not followed left empty.
@@ -37,7 +38,7 @@ data had not followed left empty.
 | `keep-ws` | where the workspace stands durable at a commit, push, sync or restore, with a copy kept; a file left empty is read from the copy | `Workspace::save_durable`, `workspace.kept`, `Workspace::open` |
 | `recover` | a workspace that names a state the store lost goes back to its last commit kept, its files as they are | `workspace::lost_to_a_crash` |
 | `sync-snap` | every snapshot durable too | not done: recording would cost a sync |
-| `sync-ws`, `sync-whole` | the workspace's file, or every file nv replaces whole, synced at every change | not done |
+| `sync-ws`, `sync-whole` | the workspace's file, or every file of nv's own it replaces whole (the notes too), synced at every change | not done |
 
 ## What must hold
 
@@ -59,7 +60,7 @@ data had not followed left empty.
 
 | | `ordered` | `weak` |
 | --- | --- | --- |
-| nv's design | holds (28,193 states) | holds (130,742 states) |
+| nv's design | holds (32,235 states) | holds (144,809 states) |
 | without `sync-seg` | `NothingNamedIsMissing` | `NothingNamedIsMissing` |
 | without `sync-note` | `NoHalfRestoreUnnoted` | `NoHalfRestoreUnnoted` |
 | without `sync-files` | `NoOwnWriteLost` | `NoOwnWriteLost` |
@@ -81,12 +82,24 @@ data, and renames keep their order.
   index's log on the disk and the workspace's file that named its snapshot not, so that an edit
   the index vouched for was taken for unchanged (an index of another boot is made the head's
   again), and `nv status`, which opened no store, listing against it.
+- Given the next command finishing a restore whose note a crash left, the model found it
+  writing over a version of a file that reached the disk and that no state held (two writes, the
+  second recorded and not on the disk, a restore cut short). nv records such a file first, on
+  what the restore went from, which its note names; the model's note did not name it, and does
+  now.
+- At four objects and two edits, on the weak file system, the model found a push forgotten: the
+  copy of the workspace's file was renamed into place after the sync of the directory that made
+  the workspace's file durable, so its name was not; a later snapshot left the workspace's file
+  empty, and the copy read instead was from before the push. The copy is written first now. (The
+  model took a directory's sync to be of one file until then; it is of every rename in `.nv`.)
 - The explorer found a sync whose note of where `before-sync` goes back to named a snapshot not
   yet durable, and an arrival that removed its note before the workspace's file was on the disk.
 
 ## Limits
 
 - One workspace and one server; no index (the explorer covers it), no Git beside it.
+- A restore finished after the crash is one step: with one crash, nothing it does can be lost
+  again. With `MaxCrashes` above 1 it would have to be the operations of `Restore`.
 - A crash is one; `MaxCrashes` above 1 has not been checked.
-- `fsync` of a directory is modelled as the `fsync` of the file renamed in it: on the weak file
+- `fsync` of a directory is modelled for `.nv` only (every rename and removal made there goes with it); on the weak file
   system that is less than it does.

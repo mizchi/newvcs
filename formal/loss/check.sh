@@ -7,8 +7,8 @@
 # fix nv has left out of `Design`, where an invariant has to break, so that each fix is seen to be
 # needed and the invariants to see what it is for. A fix that cannot matter in a configuration
 # (another fix guards the same step there, or the history it is for cannot happen in it) is named
-# on a line `\* Unexposed: <choice> ...` of that configuration, with the reason above it, and
-# another configuration has to show it is needed. Anything else counts against the run: a
+# on a line `\* Unexposed: <choice> ...` of that configuration, with the reason above it; another
+# configuration should show it is needed (README.md names the one none does). Anything else counts against the run: a
 # configuration that breaks, an omission that breaks nothing or breaks where it was said not to,
 # and a run idealis did not finish (an error, a bound reached). The exit status is how many.
 # Run as formal/sync/check.sh is (a local idealis that reads its bounds and IR from the

@@ -32,7 +32,8 @@
 (*   "keep-ws"     the workspace's file durable at a commit, push or restore, with a copy kept  *)
 (*                 (`workspace.kept`, synced before its rename); one left empty is read from   *)
 (*                 the copy (`Workspace::open`)                                                *)
-(*   "sync-whole"  any file nv replaces whole synced before its rename                       *)
+(*   "sync-whole"  every file of nv's own it replaces whole (the workspace's file and the    *)
+(*                 notes) synced before its rename; the user's files are "sync-files"         *)
 (*   "recover"     a workspace that names a state the store lost goes back to its last       *)
 (*                 commit kept, its files as they are (`workspace::lost_to_a_crash`)          *)
 (*                                                                                           *)
@@ -73,7 +74,7 @@ Init ==
   /\ obj = <<[a |-> 1, b |-> 0]>>
   /\ commits = {1}
   /\ vol = [seg |-> {1}, roots |-> {1}, head |-> 1, base |-> 1, pushed |-> 1, wsr |-> 0, wst |-> FALSE,
-            kept |-> <<1, 1, 0, 1>>, push |-> 0, rest |-> 0, a |-> Val(1, "u", 0), b |-> Val(0, "u", 0)]
+            kept |-> <<1, 1, 0, 1>>, push |-> 0, rest |-> 0, restfrom |-> 0, a |-> Val(1, "u", 0), b |-> Val(0, "u", 0)]
   /\ dur = vol
   /\ soft = {}
   /\ pend = <<>>
@@ -101,17 +102,23 @@ If(c, s) == IF c THEN s ELSE <<>>
 
 Dir(op) == op.k \in {"rep", "rm"}
 
+\* The files in `.nv`: a sync of one is of the directory too (`write_durable`), which makes every
+\* rename and removal made in it before durable, though not the data of a file renamed there.
+Meta == {"ws", "kept", "push", "rest"}
+SyncedBy(f, op) == op.f = f \/ (f \in Meta /\ op.f \in Meta /\ Dir(op))
+
 Apply(st, op) ==
   CASE op.k = "app" -> [st EXCEPT ![op.f] = @ \cup {op.v}]
     [] op.k = "rep" /\ op.f = "ws" -> [st EXCEPT !.head = op.v[1], !.pushed = op.v[2], !.wsr = op.v[3], !.base = op.v[4], !.wst = FALSE]
     [] op.k = "rep" /\ op.f = "kept" -> [st EXCEPT !.kept = op.v]
+    [] op.k = "rep" /\ op.f = "rest" -> [st EXCEPT !.rest = op.v[1], !.restfrom = op.v[2]]
     [] op.k \in {"rep", "write"} -> [st EXCEPT ![op.f] = op.v]
     [] op.k = "rm" -> [st EXCEPT ![op.f] = 0]
 
 \* A rename that leaves the name on a file whose data may not be on the disk yet.
 MayTear(op) ==
   /\ op.k = "rep"
-  /\ "sync-whole" \notin Design \/ op.f \in Files   \* with it, a file nv replaces whole is synced before its rename
+  /\ "sync-whole" \notin Design \/ op.f \in Files   \* with it, a file of nv's own is synced before its rename (a user's file: sync-files)
   /\ ~op.whole
   /\ op.f \in Files => op.v.v # 0                     \* a removal has no data to lose
   /\ \/ FS = "weak"
@@ -170,11 +177,12 @@ Step ==
   /\ LET op == Head(prog)
      IN CASE op.k = "sync" ->
                \* fsync of the file and of its directory. On ext4 it commits the journal: every
-               \* earlier operation goes with it. Elsewhere, the file's own.
+               \* earlier operation goes with it.
                LET last == LET is == {i \in 1..Len(pend) : pend[i].f = op.f}
                            IN IF is = {} THEN 0 ELSE CHOOSE i \in is : \A j \in is : j <= i
+                   \* Elsewhere, the file's own, and in `.nv` the directory's renames.
                    keep == [j \in 1..Len(pend) |->
-                             IF FS = "ordered" THEN j > last ELSE pend[j].f # op.f]
+                             IF FS = "ordered" THEN j > last ELSE ~SyncedBy(op.f, pend[j])]
                    gone == Remove(pend, [j \in 1..Len(pend) |-> ~keep[j]])
                IN /\ dur' = Fold(dur, gone)
                   \* The file synced is whole; another whose rename went with the journal may not be.
@@ -219,8 +227,12 @@ Record(n, ws, durable) ==
   <<Rep("ws", ws)>> \o If("sync-ws" \in Design, <<Sync("ws")>>)
 
 \* Where the workspace stands, durable, and its copy (`save_durable`): at a commit, a push, a restore.
+\* The copy first: the sync of the workspace's file is of the directory too, and makes the copy's
+\* rename durable with it. (Written after, the copy's rename was not durable, and the copy read
+\* when a later snapshot left the workspace's file empty was older than a push: the push was
+\* forgotten. Found by this model at four objects and two edits.)
 DurableWs(ws) ==
-  IF "keep-ws" \in Design THEN <<RepWhole("ws", ws), Sync("ws"), RepWhole("kept", ws)>>
+  IF "keep-ws" \in Design THEN <<RepWhole("kept", ws), RepWhole("ws", ws), Sync("ws")>>
   ELSE <<Rep("ws", ws)>> \o If("sync-ws" \in Design, <<Sync("ws")>>)
 
 \* `nv snapshot`: private, and not synced unless the design says so.
@@ -265,13 +277,17 @@ Restore(t) ==
                                        <<RepNew(f, Val(obj[t][f], "r", restores + 1), Tree(vol)[f] = 0)>>)]
      IN /\ dirty => Room
         /\ obj' = IF dirty THEN Append(obj, Tree(vol)) ELSE obj
-        /\ prog' = first \o durable \o <<Rep("rest", t)>> \o If("sync-note" \in Design, <<Sync("rest")>>) \o
+        /\ prog' = first \o durable \o <<Rep("rest", <<t, n>>)>> \o If("sync-note" \in Design, <<Sync("rest")>>) \o
                    files["a"] \o files["b"] \o
                    If("sync-files" \in Design, <<Sync("a"), Sync("b")>>) \o
                    DurableWs(<<t, vol.pushed, restores + 1, vol.base>>) \o <<Rm("rest")>>
   /\ restores' = restores + 1
   /\ after' = FALSE
   /\ UNCHANGED <<commits, vol, dur, soft, pend, server, crashes, edits, durEdits, lostOwn>>
+
+\* A restore's write of a user's file that the workspace's file `wsr` says was made.
+OwedWrite(ops, i, wsr) ==
+  ops[i].k = "rep" /\ ops[i].f \in Files /\ ops[i].v.by = "r" /\ wsr >= ops[i].v.t
 
 \* The machine goes down. What comes up is the disk, with any file renamed into place whose
 \* data had not followed left empty; the command that was running is gone.
@@ -297,9 +313,13 @@ Crash ==
           /\ dur' = up
           \* A file a restore wrote that the crash lost, under a workspace file that says it was
           \* written: its rename still to reach the disk, or on it without its data.
+          \* Only a file's last such write counts: one a later restore wrote over is not owed. (A
+          \* file's operations reach the disk in the order they were made, so the last one pending
+          \* is the last one made.)
           /\ lostOwn' = \/ \E i \in 1..Len(pend) :
-                            /\ pend[i].k = "rep" /\ pend[i].f \in Files /\ pend[i].v.by = "r"
-                            /\ st.wsr >= pend[i].v.t /\ st[pend[i].f].v # pend[i].v.v
+                            /\ OwedWrite(pend, i, st.wsr)
+                            /\ ~\E j \in i + 1..Len(pend) : pend[j].f = pend[i].f /\ OwedWrite(pend, j, st.wsr)
+                            /\ st[pend[i].f].v # pend[i].v.v
                         \/ \E f \in tear \cap Files : st[f].by = "r" /\ st.wsr >= st[f].t
   /\ soft' = {}
   /\ pend' = <<>>
@@ -308,8 +328,32 @@ Crash ==
   /\ after' = TRUE
   /\ UNCHANGED <<obj, commits, server, edits, durEdits, restores>>
 
+\* The next command after a crash that left a restore's note finishes it (`restore_noted`): a
+\* file on disk that is neither what the restore went from (the note names it) nor what it goes
+\* to was written after, and is recorded first, on what it went from; then the files of the state
+\* the note names are written, the workspace stands there, and the note goes. In one step, and
+\* what the machine comes up to is checked again: with one crash, nothing it does can be lost
+\* again. (With `MaxCrashes` above 1 it would have to be the operations of `Restore`, note last.)
+Finish ==
+  /\ crashes > 0 /\ prog = <<>> /\ ~vol.wst /\ vol.rest # 0
+  /\ LET t == vol.rest
+         from == vol.restfrom
+         n == restores + 1
+         edited == {f \in Files : vol[f].v \notin {obj[from][f], obj[t][f]}}
+         kept == [f \in Files |-> IF f \in edited THEN vol[f].v ELSE obj[from][f]]
+         put(f) == IF obj[t][f] # vol[f].v THEN Val(obj[t][f], "r", n) ELSE vol[f]
+         seen == IF edited = {} THEN vol ELSE [vol EXCEPT !.seg = @ \cup {New}, !.roots = @ \cup {New}]
+         up == [seen EXCEPT !.a = put("a"), !.b = put("b"), !.head = t, !.wsr = n, !.rest = 0]
+     IN /\ obj' = IF edited = {} THEN obj ELSE Append(obj, kept)
+        /\ vol' = up
+        /\ dur' = up
+  /\ restores' = restores + 1
+  /\ lostOwn' = FALSE
+  /\ after' = TRUE
+  /\ UNCHANGED <<commits, soft, pend, prog, server, crashes, edits, durEdits>>
+
 Next ==
-  \/ Step
+  \/ Step \/ Finish
   \/ Snapshot \/ Commit \/ Push
   \/ \E f \in Files : Edit(f)
   \/ \E t \in 1..MaxObjs : Restore(t)

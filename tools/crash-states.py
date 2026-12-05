@@ -101,11 +101,13 @@ Usage
 import argparse
 import hashlib
 import json
+import base64
 import os
-import pickle
 import random
+import stat
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -526,7 +528,7 @@ class Rebuild:
     self.cwd = {}          # pid -> cwd bytes
     self.cwd0 = cwd.encode()
     self.last_clone = None
-    self.net = []          # (op index, bytes sent)
+    self.net = []          # (op index, the first bytes sent, how many were sent)
     self.warnings = []
 
   def rel(self, absp):
@@ -682,7 +684,7 @@ class Rebuild:
         data, trunc = self.iov(args[1]), False
       data = (data or b"")[:num_ret]
       if of is not None and of.sock or name in ("sendto", "sendmsg"):
-        self.net.append((len(self.ops), data[:300]))
+        self.net.append((len(self.ops), data[:4096], len(data)))
         return
       off = int_arg(args[3]) if name in ("pwrite64", "pwritev", "pwritev2") else None
       self.write_at(of, data, off)
@@ -1101,8 +1103,8 @@ def file_set(files):
 
 
 def differs(got, want):
-  """Paths of `want` that `got` does not have as `want` has them."""
-  return sorted(p for p in want if got.get(p) != want[p])
+  """Paths where `got` is not `want`: missing, different, or there and not wanted."""
+  return sorted(p for p in set(want) | set(got) if got.get(p) != want.get(p))
 
 
 def check_state(ctx, ws):
@@ -1190,7 +1192,13 @@ def check_state(ctx, ws):
       findings.append(("set-aside-landed-push", f"`nv restore . pushed` set aside a commit the ref has (notes: {notes or 'none'})"))
     shutil.rmtree(wsb)
     shutil.copytree(ws, wsb, symlinks=True)
-  for i in ids_logged:
+  # A state that restored before the crash is tried even if the log no longer names it: a log
+  # line the crash took is no reason for the state to be out of reach. (A sync puts the states
+  # before it out of reach by design.)
+  tried = list(ids_logged)
+  if ctx["scenario"] not in ("sync", "push", "restore-pushed"):
+    tried += [i for i in ctx["pre_ids"] if i in golden and i not in tried]
+  for i in tried:
     rr = step([nv, "restore", ".", i], wsb)
     if rr["rc"] == 0:
       got = ws_files(wsb)
@@ -1283,6 +1291,83 @@ def first_line(s):
 # ---------------------------------------------------------------------------------------------
 # Driving it.
 
+# A recording is data only (JSON, with bytes, sets, tuples, dicts of any keys and the file system
+# tagged), in a directory of this user's that nobody else may write: nothing read back can run.
+RECORDING = "recording.json"
+
+
+def private_dir(path):
+  """Make `path` (and check it is) a directory of this user's that nobody else may write."""
+  os.makedirs(path, mode=0o700, exist_ok=True)
+  st = os.lstat(path)
+  if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+    raise SystemExit(f"{path} is not a directory of yours that only you may write: choose another --scratch")
+  return path
+
+
+def encode(x):
+  if isinstance(x, (bytes, bytearray)):
+    return {"$b": base64.b64encode(bytes(x)).decode()}
+  if isinstance(x, FS):
+    return {"$fs": [encode(x.ent), encode(x.data), encode(x.mode), x.next]}
+  if isinstance(x, set):
+    return {"$s": [encode(v) for v in x]}
+  if isinstance(x, tuple):
+    return {"$t": [encode(v) for v in x]}
+  if isinstance(x, list):
+    return [encode(v) for v in x]
+  if isinstance(x, dict):
+    if all(isinstance(k, str) and not k.startswith("$") for k in x):
+      return {k: encode(v) for k, v in x.items()}
+    return {"$d": [[encode(k), encode(v)] for k, v in x.items()]}
+  if x is None or isinstance(x, (bool, int, float, str)):
+    return x
+  raise TypeError(f"cannot record a {type(x).__name__}")
+
+
+def decode(x):
+  if isinstance(x, list):
+    return [decode(v) for v in x]
+  if isinstance(x, dict):
+    if len(x) == 1:
+      (k, v), = x.items()
+      if k == "$b":
+        return base64.b64decode(v)
+      if k == "$fs":
+        fs = FS()
+        fs.ent, fs.data, fs.mode, fs.next = decode(v[0]), decode(v[1]), decode(v[2]), v[3]
+        return fs
+      if k == "$s":
+        return {decode(e) for e in v}
+      if k == "$t":
+        return tuple(decode(e) for e in v)
+      if k == "$d":
+        return {decode(a): decode(b) for a, b in v}
+    return {k: decode(v) for k, v in x.items()}
+  return x
+
+
+def save_recording(path, rec):
+  with open(path, "w") as fh:
+    json.dump(encode(rec), fh)
+
+
+def load_recording(scratch, scenario):
+  path = os.path.join(scratch, "rec", scenario, RECORDING)
+  if not os.path.exists(path):
+    raise SystemExit(f"no recording of {scenario} under {scratch}: run without --reuse first")
+  st = os.lstat(path)
+  if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+    raise SystemExit(f"{path} is not a file of yours that only you may write: not read")
+  with open(path) as fh:
+    return decode(json.load(fh))
+
+
+def default_scratch():
+  base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+  return os.path.join(base, "nv-crash-states")
+
+
 def record(scenario, nv, scratch):
   top = os.path.join(scratch, "rec", scenario)
   if os.path.exists(top):
@@ -1318,17 +1403,16 @@ def record(scenario, nv, scratch):
   info["warnings"] = sorted(set(rb.warnings))
   sent_at = 0
   if scenario == "push":
-    # The crash comes after the push request was sent: the server has it.
-    for at, data in rb.net:
-      if data.startswith(b"POST") and b"/push" in data.split(b"\r\n", 1)[0]:
-        sent_at = at
+    # The crash comes after the server has the whole push request: from the operation at which
+    # its last byte was written. Found no such request, the push is not taken as accepted.
+    sent_at = push_complete_at(rb.net)
     info["push_sent_at"] = sent_at
     w = (read(os.path.join(ws, ".nv", "workspace")) or b"").decode()
     m = re.search(r"^pushed ([0-9a-f]{64})", w, re.M)
-    info["tip"] = m.group(1) if m else None
+    info["tip"] = m.group(1) if m and sent_at is not None else None
     pg = re.findall(r"now at ([0-9a-f]{7,})", info["out"] + info["err"])
     info["pushed_git"] = pg
-  info["net_requests"] = [d.split(b"\r\n", 1)[0].decode(errors="replace") for _, d in rb.net if d[:4] in (b"POST", b"GET ", b"PUT ")]
+  info["net_requests"] = [d.split(b"\r\n", 1)[0].decode(errors="replace") for _, d, _ in rb.net if d[:4] in (b"POST", b"GET ", b"PUT ")]
   rec = {"scenario": scenario, "ops": rb.ops, "fs0": fs0, "info": info, "sent_at": sent_at,
          "pre_files": {k.decode(errors="replace"): v for k, v in fs0.files().items()}}
   rec["post_files"] = ws_files(ws)
@@ -1340,16 +1424,37 @@ def record(scenario, nv, scratch):
     rec["recorded_before"] |= file_set(files)
   shutil.rmtree(os.path.join(top, "pre-copy"))
   rec["pre_ids"] = [m.decode() for m in HEX64.findall(bytes(fs0.data.get(fs0.ent.get(b".nv/oplog", ("f", -1))[1], b"")))]
-  with open(os.path.join(top, "recording.pickle"), "wb") as fh:
-    pickle.dump(rec, fh)
+  save_recording(os.path.join(top, RECORDING), rec)
   shutil.rmtree(pre)
   return rec
+
+
+def push_complete_at(net):
+  """The operation index at which a `POST .../push` request had been written whole, or None."""
+  done = None
+  for k, (at, data, size) in enumerate(net):
+    head, sep, body = data.partition(b"\r\n\r\n")
+    first = head.split(b"\r\n", 1)[0]
+    if not (first.startswith(b"POST") and b"/push" in first):
+      continue
+    m = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+    if not m or not sep:
+      continue
+    need, have, last = int(m.group(1)), size - (len(head) + len(sep)), at
+    for at2, more, size2 in net[k + 1:]:
+      if have >= need or more[:4] in (b"POST", b"GET ", b"PUT "):
+        break
+      have += size2
+      last = at2
+    if have >= need:
+      done = last
+  return done
 
 
 def states_for(rec, model, seed, n, zero_prob):
   ops = rec["ops"]
   N = len(ops)
-  lo = rec["sent_at"]
+  lo = rec["sent_at"] or 0
   out = []
   if model == "kill":
     for c in range(lo, N + 1):
@@ -1427,37 +1532,33 @@ def main():
   r.add_argument("--reuse", action="store_true", help="reuse the last recording of a scenario instead of recording again")
   r.add_argument("--jobs", type=int, default=2)
   r.add_argument("--nv", default=DEFAULT_NV)
-  r.add_argument("--scratch", default=os.environ.get("CRASH_SCRATCH", "/tmp/nv-crash-states"))
+  r.add_argument("--scratch", default=os.environ.get("CRASH_SCRATCH") or default_scratch())
   r.add_argument("--out", help="write every result as JSON here")
   r.add_argument("--verbose", "-v", action="store_true")
   sub.add_parser("list", help="scenarios and models")
   o = sub.add_parser("ops", help="print the operations of the last recording of a scenario")
   o.add_argument("scenario", choices=SCENARIOS)
-  o.add_argument("--scratch", default=os.environ.get("CRASH_SCRATCH", "/tmp/nv-crash-states"))
+  o.add_argument("--scratch", default=os.environ.get("CRASH_SCRATCH") or default_scratch())
   args = ap.parse_args()
   if args.cmd == "list":
     print("scenarios:", " ".join(SCENARIOS))
     print("models:   ", " ".join(MODELS))
     return
   if args.cmd == "ops":
-    with open(os.path.join(os.path.abspath(args.scratch), "rec", args.scenario, "recording.pickle"), "rb") as fh:
-      rec = pickle.load(fh)
+    rec = load_recording(private_dir(os.path.abspath(args.scratch)), args.scenario)
     for op in rec["ops"]:
       if op["k"] != "close":
         print(f"{op['i']:4d} {describe_op(op)}" + (" (replaces)" if op.get("replaced") else ""))
     print(json.dumps({k: v for k, v in rec["info"].items() if k not in ("out", "err")}, default=str, indent=1))
     return
-  if shutil.which("strace") is None:
-    raise SystemExit("strace is needed")
+  if not args.reuse and shutil.which("strace") is None:
+    raise SystemExit("strace is needed to record (or --reuse a recording)")
   args.jobs = max(1, min(args.jobs, 2))
-  scratch = os.path.abspath(args.scratch)
-  os.makedirs(scratch, exist_ok=True)
+  scratch = private_dir(os.path.abspath(args.scratch))
   everything = {}
   for scenario in args.scenario or SCENARIOS:
-    pick = os.path.join(scratch, "rec", scenario, "recording.pickle")
-    if args.reuse and os.path.exists(pick):
-      with open(pick, "rb") as fh:
-        rec = pickle.load(fh)
+    if args.reuse:
+      rec = load_recording(scratch, scenario)
     else:
       rec = record(scenario, args.nv, scratch)
     info = rec["info"]
@@ -1468,7 +1569,12 @@ def main():
     print(f"== {scenario}: `nv {' '.join(info['argv'][1:])}` rc {info['rc']}, {nops} operations "
           f"({', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))})")
     if info["rebuild_mismatch"]:
-      print(f"   WARNING: replaying the trace does not give what is on disk: {info['rebuild_mismatch'][:5]}")
+      # The trace left out something the command did: a state built from it is not one the
+      # command could leave, and what it finds is not nv's. Not explored.
+      print(f"   SKIPPED: replaying the trace does not give what is on disk: {info['rebuild_mismatch'][:5]}"
+            f" (the recording is kept: tools/crash-states.py ops {scenario} --scratch {scratch})")
+      everything[scenario] = {"rebuild_mismatch": info["rebuild_mismatch"]}
+      continue
     if info["warnings"]:
       print(f"   warnings: {info['warnings'][:5]}")
     if info["rc"] != 0:
@@ -1492,7 +1598,8 @@ def main():
         print(f"     {code}: {len(lst)} state(s){z}; e.g. state {x['k']}: {detail}")
         print(f"       {' | '.join(x['about'])}")
         print(f"       reproduce: tools/crash-states.py run --scenario {scenario} --model {model} --seed {args.seed}"
-              f" --states {args.states} --only {x['k']} --keep --reuse")
+              f" --states {args.states} --zero-prob {args.zero_prob} --scratch {shlex.quote(scratch)}"
+              f" --nv {shlex.quote(os.path.abspath(args.nv))} --only {x['k']} --keep --reuse")
       if args.only is not None or args.verbose:
         for x in results:
           print(f"     state {x['k']}: {' | '.join(x['about'])} tags={x['tags']}")

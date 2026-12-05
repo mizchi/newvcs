@@ -376,13 +376,15 @@ fn stamps(ws: &Workspace) -> Stamps {
 /// Whether the files left `state` on the way to `after`: a state recorded between them, by a
 /// hook or a watcher, holds other files, or `after` does. Followed back along first parents as
 /// far as the states recorded in one run go; a line that does not come back to `state` (a commit
-/// was made of it meanwhile) is judged by `after` alone.
+/// was made of it meanwhile) is judged by `after` alone. A walk that goes further than that
+/// without coming back says nothing of what the files were on the way: they are taken to have
+/// moved, and the run is kept for no state.
 fn left(store: &mut Store, state: &Id, after: &Id) -> Result<bool> {
   const RECORDED_IN_A_RUN: usize = 256;
   let was = root_of(store, state)?;
   let mut at = *after;
   let mut seen = Vec::new();
-  for _ in 0..RECORDED_IN_A_RUN {
+  loop {
     if at == *state {
       for id in &seen {
         if root_of(store, id)? != was {
@@ -391,13 +393,15 @@ fn left(store: &mut Store, state: &Id, after: &Id) -> Result<bool> {
       }
       return Ok(false);
     }
+    if seen.len() == RECORDED_IN_A_RUN {
+      return Ok(true);
+    }
     seen.push(at);
     match Commit::parents_of(store, &at)?.first() {
       Some(parent) => at = *parent,
-      None => break,
+      None => return Ok(root_of(store, after)? != was),
     }
   }
-  Ok(root_of(store, after)? != was)
 }
 
 /// The conditions that passed on these files, by the id of their tree.
@@ -1049,6 +1053,50 @@ mod tests {
     }
     let fine = parse("auto = true\n[checks.unit]\nrun = \"true\"\ntimeout = 5\nafter = []\n[message]\nrun = \"m\"\ntimeout = 3\n[body]\nrun = \"b\"\n[commit]\neach = false\n").unwrap();
     assert!(fine.auto && !fine.commit_each && fine.checks[0].timeout == Duration::from_secs(5));
+  }
+
+  /// A review's finding: a walk back that used up its steps before it came to the state the run
+  /// began on judged the files by the two ends only, though a state on the way held others; and
+  /// one that never came back took matching ends for files that stayed still.
+  #[test]
+  fn a_walk_back_that_runs_out_is_no_proof_the_files_stayed() {
+    use crate::store::Kind;
+    let dir = std::env::temp_dir().join(format!("nv-checks-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let (a, b) = (store.put(Kind::Blob, b"a", None).unwrap(), store.put(Kind::Blob, b"b", None).unwrap());
+    let rest = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n".to_vec();
+    let put = |store: &mut Store, parent: Option<Id>, root: Id, n: u32| {
+      let mut rest = rest.clone();
+      rest.extend_from_slice(n.to_string().as_bytes());
+      let id = Commit { parents: parent.into_iter().collect(), rest, changes: vec![] }.store(store).unwrap();
+      store.set_root(id, Some(root)).unwrap();
+      id
+    };
+    let state = put(&mut store, None, a, 0);
+    // A state that held other files, then 255 that held the same as the first: the run's state is
+    // 256 first parents back.
+    let mut at = put(&mut store, Some(state), b, 1);
+    for n in 2..=256 {
+      at = put(&mut store, Some(at), a, n);
+    }
+    assert!(left(&mut store, &state, &at).unwrap(), "a state on the way held other files");
+    // Further back than a run's states go, with every root the same: not known, so not still.
+    for n in 257..600 {
+      at = put(&mut store, Some(at), a, n);
+    }
+    let far = put(&mut store, None, a, 1000);
+    let mut near = far;
+    for n in 1001..1300 {
+      near = put(&mut store, Some(near), a, n);
+    }
+    assert!(left(&mut store, &far, &near).unwrap(), "a walk that ran out proves nothing");
+    // Close: every state between held the same files.
+    let close = put(&mut store, Some(state), a, 2000);
+    let closer = put(&mut store, Some(close), a, 2001);
+    assert!(!left(&mut store, &state, &closer).unwrap());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

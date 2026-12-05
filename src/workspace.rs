@@ -477,9 +477,13 @@ impl Workspace {
     if durable {
       // And a copy, for the machine that goes down with the file renamed into place and its bytes
       // not on the disk (APFS, and POSIX, promise nothing of the order): the workspace as it was
-      // at its last commit, push or sync is read from it (`open`).
-      crate::write_durable(&self.root.join(META).join("workspace"), &text)?;
-      crate::write_synced(&self.root.join(META).join(KEPT_WORKSPACE), &text)
+      // at its last commit, push or sync is read from it (`open`). The copy first: the sync of the
+      // directory that makes the workspace's file durable makes the copy's name durable with it.
+      // Written after, its rename could be lost, and the copy read when a later snapshot left the
+      // workspace's file empty was older than a push the server took (`formal/crash`, at four
+      // objects and two edits).
+      crate::write_synced(&self.root.join(META).join(KEPT_WORKSPACE), &text)?;
+      crate::write_durable(&self.root.join(META).join("workspace"), &text)
     } else {
       // A workspace that has not committed, pushed or synced yet has its copy all the same: where
       // it was made.

@@ -13,8 +13,11 @@ tools/crash-states.py run --scenario restore --model ext4-ordered --seed 1 --sta
 tools/crash-states.py ops restore                           # the operations of the last recording
 ```
 
-`--reuse` checks the recording kept under `--scratch` (default `/tmp/nv-crash-states`)
-instead of recording again. A state number belongs to one recording and one seed: a
+`--reuse` checks the recording kept under `--scratch` (default `~/.cache/nv-crash-states`,
+or under `$XDG_CACHE_HOME`) instead of recording again, and fails if there is none. The
+recording is JSON, read back only from a directory of the user's that nobody else may
+write. A recording whose replay does not give what the command left on disk is not
+explored (the trace missed something; `ops` shows it). A state number belongs to one recording and one seed: a
 new recording can differ by a write or two (threads, timing), and the same seed then
 picks other states. The push and sync scenarios need the local server
 (`NV_SERVER`, default `http://localhost:8799`; `NV_TOKEN`).

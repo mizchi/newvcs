@@ -225,6 +225,21 @@ pub struct Store {
   /// Git ids given to objects that are still in `pending`.
   pending_gits: Vec<u8>,
   pub stats: Stats,
+  /// What the file system said of the segment and the two maps when this store last synced them:
+  /// one that says the same now has had nothing written to it since, by any process, and is not
+  /// synced again.
+  synced: std::sync::Mutex<[Option<FileStamp>; 3]>,
+  /// How many files this store has synced: what tests count.
+  syncs: std::sync::atomic::AtomicUsize,
+}
+
+/// A file's size, the time it was written and the time it last changed in any way.
+type FileStamp = (u64, i64, i64, i64, i64);
+
+fn stamp_of(file: &File) -> std::io::Result<FileStamp> {
+  use std::os::unix::fs::MetadataExt;
+  let m = file.metadata()?;
+  Ok((m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -527,6 +542,8 @@ impl Store {
       pending_roots: Vec::new(),
       pending_gits: Vec::new(),
       stats,
+      synced: std::sync::Mutex::new([None; 3]),
+      syncs: std::sync::atomic::AtomicUsize::new(0),
     })
   }
 
@@ -772,8 +789,19 @@ impl Store {
   }
 
   fn sync_files(&self) -> Result<()> {
-    for (file, what) in [(&self.segment, "segment"), (&self.git_log, "git map"), (&self.roots_log, "roots map")] {
-      crate::sync_file(file).map_err(|e| format!("cannot make the {what} of {} durable: {e}", self.dir.display()))?;
+    let mut synced = self.synced.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (at, (file, what)) in
+      [(&self.segment, "segment"), (&self.git_log, "git map"), (&self.roots_log, "roots map")].into_iter().enumerate()
+    {
+      let failed = |e: std::io::Error| format!("cannot make the {what} of {} durable: {e}", self.dir.display());
+      // Taken before the sync: a write that comes during it changes the times, and is synced next.
+      let stamp = stamp_of(file).map_err(failed)?;
+      if synced[at] == Some(stamp) {
+        continue;
+      }
+      crate::sync_file(file).map_err(failed)?;
+      self.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      synced[at] = Some(stamp);
     }
     Ok(())
   }
@@ -1417,6 +1445,33 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("newvcs-store-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+  }
+
+  /// A commit synced the store three times, nine syncs where nothing had been written since the
+  /// first three: each costs a couple of milliseconds. What nothing has written to since it was
+  /// synced is not synced again; what another store appended is.
+  #[test]
+  fn a_file_nothing_wrote_to_since_its_sync_is_not_synced_again() {
+    let dir = temp("synced-once");
+    let mut store = Store::create(&dir).unwrap();
+    let synced = |store: &Store| store.syncs.load(std::sync::atomic::Ordering::Relaxed);
+    let one = store.put(Kind::Blob, b"one", None).unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 3, "the segment and both maps, the first time");
+    store.durable().unwrap();
+    store.set_ref("heads/main", one).unwrap();
+    assert_eq!(synced(&store), 3, "nothing written since");
+    store.put(Kind::Blob, b"two", None).unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 4, "the segment, which grew");
+    // Another workspace on the same store appends: what it wrote is synced by whoever names it.
+    let mut other = Store::open(&dir).unwrap();
+    other.put(Kind::Blob, b"three", None).unwrap();
+    other.flush().unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 5, "the segment another store grew");
+    drop((store, other));
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// mizchi/newvcs#36: a delta saw only the last megabyte of what it was made against, so a

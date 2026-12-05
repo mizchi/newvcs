@@ -1298,14 +1298,16 @@ fn what_a_reviewer_broke_in_a_fourth_round_stays_fixed() {
     bytes[at] ^= 1;
     std::fs::write(&segment, &bytes).unwrap();
     let mut wrong = 0;
+    let mut said = String::new();
     for mark in ["v1", "v2", "v3"] {
-      let (code, _) = code_of(&dir, &format!("$NV restore . {mark} >/dev/null 2>&1"));
+      let (code, out) = code_of(&dir, &format!("$NV restore . {mark} 2>&1 >/dev/null"));
       if code == 0 {
         // Restored, so what was restored is what was marked.
         let (same, _) = code_of(&dir, &format!("test -z \"$($NV since . {mark} 2>/dev/null)\""));
         assert_eq!(same, 0, "a bit flipped at {at}: {mark} was restored as something else");
       } else {
         wrong += 1;
+        said += &format!("{mark}: {out}");
       }
     }
     if wrong > 0 {
@@ -1313,7 +1315,8 @@ fn what_a_reviewer_broke_in_a_fourth_round_stays_fixed() {
       assert_ne!(
         code_of(&dir, &format!("$NV verify {} >/dev/null 2>&1", store.display())).0,
         0,
-        "verify passed a store with a bit flipped at {at}"
+        "verify passed a store with a bit flipped at {at}, of {} bytes, where restore said:\n{said}",
+        bytes.len()
       );
     }
   }

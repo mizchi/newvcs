@@ -3903,6 +3903,88 @@ Found by the reviewer recording at random:
 What the round left as it is: commands that only look write caches and
 notes in `.nv` (under "Not done").
 
+### A machine that goes down
+
+Everything above takes a process killed: whatever a finished system call
+did is there afterwards. A machine that loses power, or a kernel that
+panics, keeps less. On ext4 (`data=ordered`, delayed allocation) a rename
+reaches the disk in the order it was made, but appended bytes go when
+their blocks are given, possibly after a later rename; a file renamed to a
+name that was free may come back empty. APFS without `F_FULLFSYNC`, or
+POSIX at its weakest, orders nothing between files. A push is across the
+network as well: the server may have taken it when the machine went down.
+
+Two tools looked at this, and each found what the other had not:
+
+- `formal/crash`: a model in TLA+ of one workspace, its store, its notes,
+  two files of the user's and a server, under three file systems (`kill`,
+  `ordered`, `weak`), with each of nv's choices one that can be left out.
+  The kernel writes back one operation at a time, as the file system
+  allows; a crash keeps what was written back. Its README has the
+  results; leaving out any one choice breaks an invariant (except the
+  copy of the workspace's file, which only the weak file system needs).
+- `tools/crash-states.py`: the binary itself, a command at a time under
+  `strace`, every state a crash could leave built from the trace under
+  the same three models, and nv run on each: `status`, `verify`, `since`,
+  `restore` to every state, `sync`, `snapshot`, `commit`.
+
+What was found, each with a test that failed first:
+
+- The line of the log saying a commit was the workspace's own was lost,
+  and the workspace's file naming the commit was not: every state below
+  it was refused as not the workspace's own.
+- Zeros at the end of the segment or a map (a length that reached the disk
+  and bytes that did not) were read as objects with the id 0, and
+  `verify` failed for good. They are a torn end now, cut by the next
+  append.
+- A file a sync or a restore made new kept its name and lost its bytes,
+  and the next command took the empty file for the writer's edit. Files a
+  sync or a restore wrote are synced before the workspace says it is
+  there; an arrival finished after a restart (its note carries the boot)
+  records what is on disk aside and writes the files again.
+- A mark, a restore's note and the note of where `before-sync` goes back
+  to could name a snapshot the store lost. The store is durable before
+  anything names what is in it.
+- On the weak file system the workspace's file came back empty. It is
+  written durably at a commit, push, sync and restore, with a copy
+  (`.nv/workspace.kept`) read when it is empty. The copy is written
+  before the workspace's file, whose directory's sync makes both names
+  durable: written after, the copy could be older than a push the server
+  took, and was read when a later snapshot left the file empty (found by
+  the model at larger bounds).
+- The index's log reached the disk and the workspace's file that named
+  its snapshot did not: an edit the index vouched for was taken for
+  unchanged. An index written in another boot of the machine is made the
+  head's again, once, and `nv status` takes in a restart as other
+  commands do.
+- An arrival removed its note before the workspace's file was on the disk.
+
+What nv does, in short: snapshots are not synced, so recording often costs
+what it did; a commit, a push, a mark, a ref, a note and the files a
+restore or a sync writes over are durable before anything names them.
+After a crash, a workspace that names a state the store lost goes back to
+the last commit kept, its files as they are, as changes not committed
+(`nv status` says so). A push the server took is known to the workspace or
+noted as not heard back from: the note is durable before the request is
+sent, and the server is durable when it answers.
+
+Checked on this VM: the model with nv's design holds on `ordered` (32,235
+states) and `weak` (144,809) at three objects, one edit and two restores;
+the explorer found nothing in 1,568 distinct states of 3,064 it built
+(eight commands, three models, seed 8).
+
+What it costs, on this VM (ext4 on a virtual disk, where one `fsync` takes
+about 1.5 ms idle and 2.4 ms under load): a snapshot syncs nothing; a
+commit makes 7 syncs, a restore 10 and one for each file it writes, a
+mark 3. The store was synced three
+times in a commit, nine syncs where three would do; a file nothing has
+written to since this store synced it (its size and times the same) is not
+synced again. The reference numbers of `commit`, `restore` and `mark` in
+the table of costs (`AGENTS.md`) are from before this change, and each now
+adds its syncs to them: on this VM about 10 ms to a commit and 15 to a
+restore, more where a sync waits on a busy disk. That is what the user
+chose over a workspace that a crash could leave naming what is not there.
+
 ## Why these choices
 
 Measured on real histories before any of this was written (the tools are
@@ -3986,6 +4068,18 @@ none of what it found, and says that too. Stopped by a signal, it writes
 none of it and says nothing: part of a listing reads as all of one.
 
 ## Not done
+
+- A machine that goes down loses the snapshots it had not synced: they
+  are not made durable, so that recording often costs what it did. The
+  workspace comes back on its last commit, with what is on disk as
+  changes not committed; the states in between are gone, and `nv log` may
+  list one the store lost (going there is refused). Where `nv git` answers
+  for Git, what was staged is put back to the head's then. The first command after a restart
+  looks at every tracked file once, since the index's times are of the
+  boot before. On a file system that keeps no order between files (APFS
+  without `F_FULLFSYNC`, which nv asks for), nv is checked by the model
+  and the explorer only, not on the machine; and both take one crash, not
+  a crash during the recovery from one.
 
 - An argument that is not UTF-8 (a file name in another encoding) is
   refused, by `nv git` as by the rest, and beside a Git repository too,
