@@ -465,9 +465,22 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
     &dir,
     "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; $NV commit . \"c$i\" --recorded >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; done; sleep 1",
   );
-  // Without looking at any file nobody reported, the next publishing has all of them.
-  ok(&dir, "$NV commit . rest --recorded >/dev/null 2>&1; git fsck --strict >/dev/null");
-  assert_eq!(ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'"), "150");
+  // Without looking at any file nobody reported, the next publishing has all of them. (What it
+  // said is kept for the assertion: once, on Linux under load, the count was not right after it,
+  // and nothing said how it had ended.)
+  let rest = sh(&dir, "$NV commit . rest --recorded; code=$?; git fsck --strict >/dev/null; exit $code");
+  let found = ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'");
+  assert_eq!(
+    found,
+    "150",
+    "after the commit of the rest ended with {}:\n{}\n{}",
+    rest.status,
+    text(&rest),
+    text(&sh(
+      &dir,
+      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; true"
+    ))
+  );
 }
 
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the

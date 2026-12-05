@@ -60,7 +60,7 @@ data had not followed left empty.
 
 | | `ordered` | `weak` |
 | --- | --- | --- |
-| nv's design | holds (32,235 states) | holds (144,809 states) |
+| nv's design | holds (26,282 states) | holds (34,158 states) |
 | without `sync-seg` | `NothingNamedIsMissing` | `NothingNamedIsMissing` |
 | without `sync-note` | `NoHalfRestoreUnnoted` | `NoHalfRestoreUnnoted` |
 | without `sync-files` | `NoOwnWriteLost` | `NoOwnWriteLost` |

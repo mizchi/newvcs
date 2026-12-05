@@ -3968,8 +3968,8 @@ the last commit kept, its files as they are, as changes not committed
 noted as not heard back from: the note is durable before the request is
 sent, and the server is durable when it answers.
 
-Checked on this VM: the model with nv's design holds on `ordered` (32,235
-states) and `weak` (144,809) at three objects, one edit and two restores;
+Checked on this VM: the model with nv's design holds on `ordered` (26,282
+states) and `weak` (34,158) at three objects, one edit and two restores;
 the explorer found nothing in 1,568 distinct states of 3,064 it built
 (eight commands, three models, seed 8).
 
