@@ -17,6 +17,14 @@ test("a union keeps both sides, ours first", () => {
   assert.equal(new TextDecoder().decode(merged.subarray(merged.length - 12)), "ours\ntheirs\n");
 });
 
+test("a union is the bytes git merge-file --union gives", () => {
+  // The same as `union::tests::a_merge_is_the_bytes_git_merge_file_gives`: two conflicts with a
+  // line between them are one, and a side that ends without a line end.
+  const decode = (b: Uint8Array) => new TextDecoder().decode(b);
+  assert.equal(decode(merger.mergeUnion(text("l0\nl2\nl5\n"), text("ar921\nl2\na906\n"), text("br387\nl2\nbr790\nb944\n"))), "ar921\nl2\na906\nbr387\nl2\nbr790\nb944\n");
+  assert.equal(decode(merger.mergeUnion(text("l3\nl3\nl1\nl2\nl0\n"), text("l3\nl3\nl1\nl0\na288\n"), text("l3\nl3\nl2\nl0\nb85"))), "l3\nl3\nl1\nl0\na288\nl2\nl0\nb85");
+});
+
 test("the nearest rule that speaks of merge decides", () => {
   const files = new Map([
     ["", text("*.txt merge=union\nlist merge=union\n")],

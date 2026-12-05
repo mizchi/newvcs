@@ -258,7 +258,36 @@ lines, `status` shows it as `UU`, `git add` marks it settled, `git commit`
 concludes the merge with both parents, and `git merge --abort` puts
 everything back. The price is in the build: 19.1 s to 21.9 s from clean,
 66 KB more in the stripped binary, and a dependency tree of 364 lines
-where it was 168.
+where it was 168. (The table is older than the move to 0.24 below.)
+
+Version 0.23 of it was not Git's merge in every case. Of 1,000 random
+three-way merges of short files (each side making one to three edits of
+the base), it gave other bytes than `git merge-file` 2.43 in 57, union
+and markers alike: Git takes two conflicts with three lines or fewer
+between them for one, and a side that ends without a line end came out
+otherwise. So a list the server merged by union, and the markers a sync
+left, were not what Git makes of the same three files. Version 0.24,
+rewritten after Git's own merge, gave Git's bytes on 5,000 random merges
+of each kind, and nv and the server's WebAssembly use it now (with
+`gix-ignore` 0.25, `gix-glob` 0.30 and `gix-attributes` 0.38, which come
+with it). Before and after, on a 4-core Linux VM, the same inputs for
+both (lines of 50 bytes, all different; medians of 41, in one process):
+
+| three-way merge of one file | 0.23 | 0.24 |
+| --- | ---: | ---: |
+| 2,319 lines, two changes a side | 0.22 ms | 0.20 ms |
+| 2,319 lines, a change every 40 lines a side | 0.25 ms | 0.24 ms |
+| 57,975 lines, two changes a side | 9.8 ms | 9.8 ms |
+| 57,975 lines, a change every 40 lines a side | 14.9 ms | 13.4 ms |
+
+`nv status` and `nv git status` of 20,000 files in 2,000 directories,
+each with a `.gitignore`, on tmpfs (medians of 40, two rounds): 53.0 and
+50.8 ms before, 49.7 and 50.0 after; 36.2 and 36.1 before, 36.5 and 33.9
+after, the two binaries listing the same files. A build from clean
+(`cargo build --release`, crates already downloaded, one each) took 134.0
+s where it took 130.4; the stripped binary is 6,537,864 bytes where it was
+6,549,288; `cargo tree` has 429 lines where it had 421; the server's
+`merger.wasm` is 149,357 bytes where it was 156,120.
 
 Cases 22 to 25 are there because reviewers who were asked to find
 differences found them: an empty commit message, names Git refuses for a
@@ -1110,7 +1139,9 @@ before:
   arrive at once, a merge made on a tip that moved is made again, up to
   sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its
-  attributes say; defined anywhere but the top file, it is not one.
+  attributes say; defined anywhere but the top file, it is not one. A
+  file new on both sides, which the ref's history says was not there at
+  the base, is merged on nothing, as Git and a sync merge it.
 - **What a workspace pushed is its own work, not a change of someone
   else's.** A file committed, edited again and then pushed stays as
   edited, the edit an unpublished change on the commit; a file committed
@@ -3438,6 +3469,17 @@ Fixed since, of the server (what `TODO.md` kept of the same rounds):
   list union, and a file that was not at the base was merged from what
   the push said it had been. Silence there is now absence, except below
   a directory set whole, whose files the history does not list.
+- **A union file new on both sides was refused**, where Git merges it on
+  nothing: 8 of 1,100 random union pushes of the thirteenth round's third
+  pass. A random tester of two writers against a server (one to three
+  commits a side, some pushes at once, a file of the same name now and
+  then added by both) saw a push refused in 47 of 480 rounds, every one
+  over such a file. The server now merges it on an empty base, where the ref's
+  history says the path was not at the base (or is silent, before the ref
+  began), with the bytes a sync makes. The tester again, with this and
+  the move to `gix-merge` 0.24 (above): no push refused in 560 rounds,
+  and each list merged from one commit a side `git merge-file --union`'s
+  bytes, whichever side it takes first.
 - **A push that starts a ref on history the server lacks says so.** A
   workspace that stands on commits imported from Git sends what it made
   since, and the ref begins on a commit the server was never given: by

@@ -49,7 +49,6 @@ binary; each item gets a failing test or Git case before its fix.
   pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
-- [ ] 8 union merges in 1,100 random cases are refused where Git merges by union.
 
 ### From the fourth pass
 

@@ -222,7 +222,7 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
     const made: Uint8Array[] = [];
     const contents: Uint8Array[] = [];
     // For each path, what it was before the commit being made again, as sent and as made.
-    const sentBefore = new Map(plan.paths.map((p) => [p.path, of(p.base)]));
+    const sentBefore = new Map(plan.paths.map((p) => [p.path, p.base === null ? new Uint8Array() : of(p.base)]));
     const madeBefore = new Map(plan.paths.map((p) => [p.path, of(p.theirs)]));
     let previous = unhex(plan.tip);
     for (const [i, commit] of commits.entries()) {

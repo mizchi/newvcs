@@ -51,7 +51,8 @@ export type Attested = { union: { path: string; base: Stated | null }[]; attribu
 export type UnionPlan = {
   tip: string;
   tipSeq: number;
-  paths: { path: string; mode: number; base: string; theirs: string; chain: (string | null)[] }[];
+  /// `base` is `null` for a path new on both sides: merged on nothing, as Git merges it.
+  paths: { path: string; mode: number; base: string | null; theirs: string; chain: (string | null)[] }[];
   attributes: { dir: string; id: string }[];
   contents: Placed[];
 };
@@ -418,13 +419,15 @@ export class Repo extends DurableObject<Env> {
       const indexedBase = atBase(path);
       const said = stated.get(path) ?? null;
       if (indexedBase !== undefined && !sameAs(indexedBase, said)) return { why: `${path} was not at the base what the push says` };
-      if (said === null) return { why: `${path} is new on both sides` };
-      const baseEntry = unhexed(said);
+      // New on both sides: merged on nothing, as Git and a sync merge it (third pass of the
+      // thirteenth round: 8 of 1,100 union pushes were refused for it). Only where the ref's
+      // history says it was not there, or is silent, which the check above has made sure of.
+      const baseEntry = said === null ? null : unhexed(said);
       const changes = commits.map((c) => c.changes.find((x) => decoder.decode(x.path) === path));
       if (changes.some((c) => c && (!c.entry || c.entry.mode !== theirs.mode))) return { why: `${path} is removed or changes mode` };
-      if (baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
-      plan.paths.push({ path, mode: theirs.mode, base: hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
-      wanted.push(baseEntry.id, theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
+      if (baseEntry && baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
+      plan.paths.push({ path, mode: theirs.mode, base: baseEntry && hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
+      wanted.push(...(baseEntry ? [baseEntry.id] : []), theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
       for (const dir of attributeDirs(path)) dirs.add(dir);
     }
     // The rules are the ones the pusher started from, and still the ref's: where they moved since

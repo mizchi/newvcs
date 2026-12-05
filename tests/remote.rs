@@ -1540,6 +1540,64 @@ fn what_a_committer_reads_names_the_ref_and_what_to_do_next() {
   assert!(said.contains("a range of commits (`HEAD~1..HEAD`)") && said.contains("`nv pending`"), "{said}");
 }
 
+/// A file `.gitattributes` gives `merge=union` that two writers each add, new on both sides, is
+/// merged by the server as Git and `nv sync` merge it, on an empty base, and the push lands. It
+/// was refused: of 1,100 random union pushes of the thirteenth round's third pass, 8 were.
+#[test]
+fn a_union_file_new_on_both_sides_is_merged_on_the_server_as_a_sync_merges_it() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-union-new");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/union-new-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src
+      printf 'start\n' > plain && printf '*.log merge=union\n' > .gitattributes
+      git add -A && git commit -q -m seed && cd ..
+      for w in ann bob cat; do {nv} git clone -q src $w && {nv} remote $w {url} main; done
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let read = |dir: &str, path: &str| std::fs::read_to_string(root.join(dir).join(path)).unwrap();
+  let (code, said) = run("ann", "printf 'ann 1\nann 2\n' > notes.log && $NV commit . 'Ann starts the notes' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("bob", "printf 'bob 1\n' > notes.log && $NV commit . 'Bob starts the notes' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("merged on the server (merge=union): notes.log"), "{said}");
+  // As `git merge` with the union driver makes it: the side merged into first, on nothing.
+  assert_eq!(read("bob", "notes.log"), "bob 1\nann 1\nann 2\n", "the workspace has what landed");
+  // A writer who syncs over the same gets the same bytes from the sync.
+  let (code, said) = run("cat", "printf 'cat 1\n' > notes.log && $NV commit . 'Cat starts the notes' >/dev/null && $NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(read("cat", "notes.log"), "cat 1\nbob 1\nann 1\nann 2\n", "{said}");
+  let (code, said) = run("ann", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(read("ann", "notes.log"), "bob 1\nann 1\nann 2\n");
+}
+
 /// Two writers who each add an entry to a list `.gitattributes` gives `merge=union` do not leave
 /// each other a conflict, nor a sync to make: the server merges the list as `nv sync` would, the
 /// push lands, and the conditions are run on what it made (rounds 2 and 3 of `eval/commit-agents`).
