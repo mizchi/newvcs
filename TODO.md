@@ -81,8 +81,13 @@ scripts against the binary; each item gets a failing test or Git case before its
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
   Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
-  `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
-  hardware before the claim in "What must hold" is called held.
+  `git status` with Git's defaults, where on oxc it is ahead. After the untracked look stopped
+  copying and hashing every path three times (README), 27.4 ms against Git's 21.3–23.9 on 17,000
+  files in 850 directories, 4 cores: 73.9 million instructions against Git's 37.4 (callgrind).
+  What is left: `status_at` copies every index path for its list of what to compare (the index
+  is moved into `finish`, so the list cannot borrow from it), and a directory's names are each
+  an `OsString`. To be measured again on quiet hardware before the claim in "What must hold"
+  is called held.
 
 ### Seen, not reproduced
 

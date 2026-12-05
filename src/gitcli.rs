@@ -3171,21 +3171,26 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
   // What Git has in its index: the files of HEAD and what was added.
   // A file of HEAD's the index no longer has is not among them: those are few, and looked for
   // only where there are some.
-  let dropped: std::collections::HashSet<&[u8]> =
-    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice()).collect();
-  let mut tracked: Vec<Vec<u8>> = repo.ws.load_index().entries().into_iter().map(|(p, _)| p).collect();
+  let dropped: workspace::PathSet =
+    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice().into()).collect();
+  let index = repo.ws.load_index();
+  let mut tracked: Vec<&[u8]> = index.entries_borrowed().into_iter().map(|(p, _)| p).collect();
   if !dropped.is_empty() {
-    tracked.retain(|p| !dropped.contains(p.as_slice()));
+    tracked.retain(|p| !dropped.contains(*p));
   }
-  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.clone()));
+  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.as_slice()));
   let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
-  let holding: std::collections::HashSet<&[u8]> =
-    tracked.iter().flat_map(|p| p.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &p[..at])).collect();
+  let mut holding = workspace::PathSet::default();
+  for path in &tracked {
+    workspace::holding_dirs(&mut holding, path, Into::into);
+  }
   let holds_tracked = |dir: &[u8]| holding.contains(dir);
   // A directory under the name of a file the index has is not listed, as Git, which asks the
-  // index about the name without its `/`, lists nothing for it.
-  let files: std::collections::HashSet<&[u8]> = tracked.iter().map(|p| p.as_slice()).collect();
-  untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
+  // index about the name without its `/`, lists nothing for it. Known only where a directory is listed.
+  if untracked.iter().any(|shown| shown.ends_with(b"/")) {
+    let files: workspace::PathSet = tracked.iter().map(|p| (*p).into()).collect();
+    untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
+  }
   let mut lines: Vec<Line> = Vec::new();
   for (path, state) in &states {
     if state.untracked() {

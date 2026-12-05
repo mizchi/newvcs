@@ -2886,6 +2886,19 @@ rounds; cases 68 and 69):
 
 Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
 
+- **`nv git status` no longer copies and hashes every tracked path three
+  times.** What it lists as untracked was found with three sets of every
+  tracked path, each path copied into them and hashed with SipHash, each
+  of a file's directories hashed again for every file in it, and a copy
+  made of every name a directory listed. The sets now borrow the paths
+  from the index, hash them as a look at the tree does (`PathHasher`), and
+  a file's directories stop at the first one already there. On 17,000
+  files in 850 directories with no Git beside the workspace (a 4-core
+  Linux VM, under other load): 123.5 million instructions to 73.9 million
+  (callgrind; Git takes 37.4 million), 32.0 ms to 27.4 ms (Git 21.3 to
+  23.9). Still behind Git there: what is left is a stat of each tracked
+  file and a listing of each directory, as Git does, at about twice
+  Git's cost per file.
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
   made a branch that pushed to origin's `main`, where Git's new branch

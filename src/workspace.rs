@@ -31,6 +31,7 @@ pub use crate::index::{Index, Indexed};
 use crate::manifest::{Change, Entry, MODE_GITLINK, MODE_LINK, in_view, walk};
 use crate::store::{Kind, Store, object_id};
 use crate::{Id, Result, hex, unhex};
+use std::borrow::Cow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -2315,25 +2316,44 @@ pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Ve
 /// of its own. Directories are listed and nothing is read or stat'ed: one that holds nothing
 /// tracked is looked into only until the first such file (mizchi/newvcs#13: every untracked file
 /// was read, 30,000 in one directory took 0.9 s where Git took 10 ms).
-pub fn untracked_shown(ws: &Workspace, tracked: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+pub fn untracked_shown(ws: &Workspace, tracked: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
   let folds = names_fold(ws);
-  let key = |path: &[u8]| if folds { Names::fold(path) } else { path.to_vec() };
-  let (mut files, mut dirs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+  // The paths themselves where names are not folded: nothing is copied for a tracked file.
+  fn key(folds: bool, path: &[u8]) -> Cow<'_, [u8]> {
+    if folds { Cow::Owned(Names::fold(path)) } else { Cow::Borrowed(path) }
+  }
+  let mut files = PathSet::with_capacity_and_hasher(tracked.len(), Default::default());
+  files.extend(tracked.iter().map(|path| key(folds, path)));
+  let mut dirs = PathSet::default();
   for path in tracked {
-    for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
-      dirs.insert(key(&path[..at]));
-    }
-    files.insert(key(path));
+    holding_dirs(&mut dirs, path, |dir| key(folds, dir));
   }
   let mut look = Untracked { ws, files, dirs, folds, ignores: crate::ignore::Ignores::new(&ws.root), out: Vec::new() };
   look.tracked_dir(&ws.root, &mut Vec::new(), false)?;
   Ok(look.out)
 }
 
+/// A set of paths, hashed as a look at the tree hashes them (`store::PathHasher`), each borrowed
+/// where it can be.
+pub type PathSet<'a> = std::collections::HashSet<Cow<'a, [u8]>, std::hash::BuildHasherDefault<crate::store::PathHasher>>;
+
+/// Put in `dirs` the directories that hold `path`, as `key` names them: the deepest first, and
+/// none above one that is there already, since what is above it was put there with it. A file
+/// beside many others costs one look, not one for each directory it is in.
+pub fn holding_dirs<'a>(dirs: &mut PathSet<'a>, path: &'a [u8], key: impl Fn(&'a [u8]) -> Cow<'a, [u8]>) {
+  let mut end = path.len();
+  while let Some(at) = path[..end].iter().rposition(|&b| b == b'/') {
+    if !dirs.insert(key(&path[..at])) {
+      break;
+    }
+    end = at;
+  }
+}
+
 struct Untracked<'a> {
   ws: &'a Workspace,
-  files: std::collections::HashSet<Vec<u8>>,
-  dirs: std::collections::HashSet<Vec<u8>>,
+  files: PathSet<'a>,
+  dirs: PathSet<'a>,
   folds: bool,
   ignores: crate::ignore::Ignores,
   out: Vec<Vec<u8>>,
@@ -2368,8 +2388,8 @@ fn listed_names(dir: &Path, rel: &[u8]) -> Result<Option<Listed>> {
 }
 
 impl Untracked<'_> {
-  fn key(&self, path: &[u8]) -> Vec<u8> {
-    if self.folds { Names::fold(path) } else { path.to_vec() }
+  fn key<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
+    if self.folds { Cow::Owned(Names::fold(path)) } else { Cow::Borrowed(path) }
   }
 
   /// A directory that holds something tracked: every entry looked at by name.
@@ -2383,15 +2403,18 @@ impl Untracked<'_> {
       }
       rel.extend_from_slice(name.as_bytes());
       if in_view(&self.ws.prefixes, rel, is_dir) {
-        let key = self.key(rel);
-        if is_dir && self.dirs.contains(&key) {
+        let (holds_tracked, is_tracked) = {
+          let key = self.key(rel);
+          (is_dir && self.dirs.contains(key.as_ref()), !is_dir && self.files.contains(key.as_ref()))
+        };
+        if holds_tracked {
           let ignored = inside_ignored || self.ignores.ignored(rel, true);
           self.tracked_dir(&dir.join(&name), rel, ignored)?;
         } else if is_dir {
           if !(inside_ignored || self.ignores.ignored(rel, true)) && self.holds_any(&dir.join(&name), rel)? {
             self.out.push([rel.as_slice(), b"/"].concat());
           }
-        } else if !self.files.contains(&key) && !(inside_ignored || self.ignores.ignored(rel, false)) {
+        } else if !is_tracked && !(inside_ignored || self.ignores.ignored(rel, false)) {
           self.out.push(rel.clone());
         }
       }

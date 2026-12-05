@@ -260,12 +260,17 @@ impl Index {
   /// Every entry, in path order. The base is in path order (`create` sorts it, and lookups
   /// search it so), and so is the overlay: the two are merged as they are read.
   pub fn entries(&self) -> Vec<(Vec<u8>, Indexed)> {
-    let mut all = Vec::with_capacity(self.count + self.overlay.len());
+    self.entries_borrowed().into_iter().map(|(path, indexed)| (path.to_vec(), indexed)).collect()
+  }
+
+  /// `entries`, each path where the index holds it: nothing is copied.
+  pub fn entries_borrowed(&self) -> Vec<(&[u8], Indexed)> {
+    let mut all: Vec<(&[u8], Indexed)> = Vec::with_capacity(self.count + self.overlay.len());
     let mut overlay = self.overlay.iter().peekable();
     for i in 0..self.count {
       let (path, indexed) = self.base_at(i);
       // One entry for a path, should the base ever hold one twice.
-      if all.last().is_some_and(|(last, _): &(Vec<u8>, Indexed)| last.as_slice() == path) {
+      if all.last().is_some_and(|(last, _)| *last == path) {
         continue;
       }
       // What the overlay has before this path, and what it says of this one.
@@ -276,17 +281,17 @@ impl Index {
           order => {
             replaced |= order == std::cmp::Ordering::Equal;
             if let Some(value) = value {
-              all.push(((*other).clone(), *value));
+              all.push((other.as_slice(), *value));
             }
             overlay.next();
           }
         }
       }
       if !replaced {
-        all.push((path.to_vec(), indexed));
+        all.push((path, indexed));
       }
     }
-    all.extend(overlay.filter_map(|(path, value)| Some((path.clone(), (*value)?))));
+    all.extend(overlay.filter_map(|(path, value)| Some((path.as_slice(), (*value)?))));
     all
   }
 
