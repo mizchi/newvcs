@@ -94,3 +94,13 @@
 93-an-ignored-file-where-the-last-commit-has-one.sh
 94-unrelated-histories-before-what-is-staged.sh
 95-a-file-gone-on-both-sides.sh
+96-a-file-and-a-directory-of-one-name.sh
+97-options-that-do-not-go-together.sh
+98-attributes-the-index-has-and-the-disk-not.sh
+99-a-file-the-attributes-call-binary.sh
+100-a-link-that-leads-nowhere-named-as-a-path.sh
+101-a-message-as-git-counts-and-lays-it-out.sh
+102-local-changes-a-switch-names.sh
+103-a-tracked-file-under-an-ignored-directory.sh
+104-a-file-that-is-now-a-directory.sh
+105-line-endings-a-checkout-would-not-give-back.sh

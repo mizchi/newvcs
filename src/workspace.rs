@@ -1958,6 +1958,9 @@ pub struct Looked {
   /// Of those, one that the workspace did not know had another name: its other names are not
   /// known, and only a look at everything finds what was written through them.
   pub newly_linked: bool,
+  /// Files read whose line endings what is stored of them would not give back, with Git's words
+  /// for it (`eol::round_trip_warning`): for a command that stores or compares them to warn of.
+  pub line_endings: Vec<(Vec<u8>, &'static str)>,
 }
 
 /// Why what is at a path is not known.
@@ -2167,12 +2170,16 @@ fn compare_at(
   let mode = as_git_mode(mode, known.map(|k| k.entry.mode), found.modes);
   // As it is first: most files are stored as they are on disk. Then as its rules say it is stored.
   let mut same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
-  if !same
-    && mode != MODE_LINK
-    && let Some(stored) = crate::eol::to_store(eols.how(path), &bytes)
-  {
-    bytes = stored;
-    same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
+  if !same && mode != MODE_LINK {
+    let how = eols.how(path);
+    let stored = crate::eol::to_store(how, &bytes);
+    if let Some(warning) = crate::eol::round_trip_warning(how, &bytes, stored.as_deref()) {
+      found.looked.line_endings.push((path.to_vec(), warning));
+    }
+    if let Some(stored) = stored {
+      bytes = stored;
+      same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
+    }
   }
   if let Some(k) = known.filter(|_| same) {
     let now = indexed(full, k.entry);
@@ -2404,7 +2411,12 @@ pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Ve
       if known.is_some() || !crate::ignore::is_ignored(&ws.root, path) {
         todo.push((name, known));
       }
-      todo.extend(index.entries().into_iter().filter(|(known, _)| below(known)).map(|(path, known)| (path, Some(known))));
+      // Found by a search of the index, not a pass over it: a command that names many paths (the
+      // staged ones, for `status`) asks this once for each (sixteenth round: 1 ms a staged path).
+      todo.extend(index.paths_under(path).into_iter().map(|below| {
+        let known = index.get(&below);
+        (below, known)
+      }));
       continue;
     }
     // A directory where the index has a file: the file is gone, and that is a difference too.
@@ -2756,7 +2768,7 @@ fn finish(ws: &Workspace, mut index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)
   type Part = Result<(Looked, Vec<Difference>, Refreshed)>;
   let part = |todo: &[(Vec<u8>, Option<Indexed>)]| -> Part {
     let mut found = Compared { modes, ..Compared::default() };
-    let mut eols = Eols::of_worktree(&ws.root);
+    let mut eols = Eols::of_workspace(&ws.root, &ws.store);
     for (path, known) in todo {
       compare(ws, path, known.as_ref(), &mut found, &mut eols, ctimes)?;
     }
@@ -2779,6 +2791,7 @@ fn finish(ws: &Workspace, mut index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)
     looked.reads += l.reads;
     looked.unreadable.extend(l.unreadable);
     looked.linked.extend(l.linked);
+    looked.line_endings.extend(l.line_endings);
     out.extend(o);
     refreshed.extend(r);
   }
@@ -3042,7 +3055,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   }
   let mut index = ws.load_index();
   let mut changes: Vec<Change> = Vec::with_capacity(found.len());
-  let mut eols = Eols::of_worktree(&ws.root);
+  let mut eols = Eols::of_workspace(&ws.root, &ws.store);
   let mut as_written: Vec<u8> = Vec::new();
   for (path, new, old) in found {
     let entry = match new {

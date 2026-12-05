@@ -816,7 +816,14 @@ fn a_hook_sees_the_environment_git_would_give_it() {
     let said = text(&refused);
     assert!(!refused.status.success() && said.contains("hook: breakpoint() in app.py"), "staged: {staged}\n{said}");
     // Of nv's, the hook is told only which workspace is being published, so that it does not wait on it.
-    assert!(said.lines().filter(|line| line.starts_with("env: ")).all(|line| line.starts_with("env: NV_PUBLISHING=")), "{said}");
+    // What the caller's own environment has (`NV_SERVER`, say) is the user's, not nv's.
+    let callers = |line: &str| {
+      line.strip_prefix("env: ").and_then(|v| v.split_once('=')).is_some_and(|(k, v)| std::env::var(k).ok().as_deref() == Some(v))
+    };
+    assert!(
+      said.lines().filter(|line| line.starts_with("env: ") && !callers(line)).all(|line| line.starts_with("env: NV_PUBLISHING=")),
+      "{said}"
+    );
     assert_eq!(ok(&dir, "git log -1 --format=%s"), "py");
     ok(&dir, "git checkout -q -- app.py");
   }

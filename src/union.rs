@@ -175,6 +175,12 @@ pub fn filter_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyo
   }
 }
 
+/// Whether the attributes of a path say its changes are not shown as lines: `-diff`, or Git's own
+/// `binary` (`-diff -merge -text`). A driver named by `diff=<name>` is not looked up: it is text.
+pub fn diff_unset(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> bool {
+  matches!(state_of(attributes, beyond, path, "diff"), Some(State::Unset))
+}
+
 /// What the attribute files say `want` is for a path; `None` where no line that matches the path
 /// says anything of it.
 fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8], want: &str) -> Option<State> {

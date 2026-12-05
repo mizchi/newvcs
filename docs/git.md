@@ -43,10 +43,10 @@ refused as it was written:
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
 | `cat-file` | `-t` `-p` `-e` for commits, trees, blobs and tags, by revision or `<rev>:<path>` |
 | `ls-tree` | `-r` `--name-only`, a revision or `<rev>:<path>`, one path (`dir/` lists what is in it) |
-| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current`, `-d`, `-D` |
-| `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
+| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current` (alone: with `-d` or `-D` it is refused, as Git refuses it), `-d`, `-D` |
+| `tag` | list, create, `-a` / `-m` for an annotated one, `-d` (listing and deleting each alone: Git's error for both, and a refusal for either with `-a` or `-m`) |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
-| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
+| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort` (alone). It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
 | `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
@@ -312,7 +312,19 @@ all of Git has it by keeping Git in the directory.
   markers, whatever it cannot decide. It assumes what it merged is tested
   afterwards, as the conditions behind writes test what a sync made.
   Line endings are read as Git does with `core.autocrlf` unset on a
-  system whose line ending is LF. Filters, `ident` and
+  system whose line ending is LF. A `.gitattributes` gone from the disk
+  and still in the index (the last commit's, with what `nv git` staged
+  over it) is read from the index for what goes in, as Git reads it, and
+  `nv git add`, `commit -a` and `diff` warn, as Git does unless
+  `core.safecrlf` says otherwise, of a file whose line endings a checkout
+  would not give back ("CRLF will be replaced by LF"). Where `add` of a
+  directory also stages the removal of a `.gitattributes` in it, Git has
+  taken the file out of its index before it reads the files beside it and
+  nv reads them by the index as it was: they are stored as the removed
+  file said. `diff`, `show` and their `--stat` show a file whose
+  attributes say `-diff` or `binary` as Git shows a binary file, by the
+  attributes on disk, for history too; a driver named by `diff=<name>` is
+  not run, and its file is shown as text. Filters, `ident` and
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
   would keep its CRLF.

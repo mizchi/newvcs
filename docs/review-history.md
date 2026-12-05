@@ -2299,6 +2299,30 @@ Found by the reviewer with Git beside nv:
   commands nv runs only to look no longer do. `nv commit --recorded` on
   15,002 files: 128.4 ms before, 117.2 ms after, medians of 30.
 
+Found by the reviewer with real Git in a twin directory, for `nv git`
+where it answers itself (cases 96 to 105):
+
+- **A file and a directory of one name stood in the index together.**
+  After `mv c b` over a file `b`, or `add b/x` where `b` had been a file,
+  the staged entry stood beside the old one; a commit and a switch away
+  and back lost a file. Staging a path now drops whatever stands above or
+  below it, as Git's index does.
+- **Options Git refuses together were taken** (`tag -l -d`, `branch
+  --show-current -d`, `merge --abort` with more): refused in Git's words
+  where its message is one line, as not supported where it prints its
+  usage.
+- **A `.gitattributes` the index has and the disk not was not read**; it
+  is, where files are compared and recorded.
+- **`binary` and `-diff` were ignored** by `diff`, `show` and `--stat`.
+- **A link that leads nowhere, named without `--`,** was taken for a
+  revision.
+- Smaller differences of output: a message of only sign-offs, tabs in
+  `log`, the changes a switch lists, the advice for a path under an
+  ignored directory, a file that became a directory, and Git's warnings
+  about line endings.
+- **`status` cost a walk of the index for each staged file**: with 1,000
+  of 15,000 files staged it took 889 ms where Git takes 23; it is 39 ms.
+
 Found by the server reviewer:
 
 - **A symbolic link named `gi7eba~1` was taken** where NTFS takes the

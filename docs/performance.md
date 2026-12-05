@@ -91,6 +91,33 @@ means of 20 runs: `diff HEAD` 20.4 ms, Git 16.3; `diff --stat HEAD~5`
 that machine plain `git diff` is 23.2 ms against Git's 16.2: the gap is
 that of `git diff`, which the table above measured on another.
 
+`nv git status` looks at the staged paths besides the tracked files, and
+for each it used to pass over every entry of the index for what was below
+it: 1 ms a staged path in a tree of 15,000 files. It now searches the
+index for them. On 15,000 files in 1,500 directories (a sixteenth-round
+reviewer's shape) on a shared Linux VM of four cores, medians of 20 to 30
+runs, Git 2.43 measured in the same moment:
+
+| | before | now | Git |
+| --- | ---: | ---: | ---: |
+| `status --porcelain`, 1,000 files staged | 888.7 ms | 38.8 ms | 23.4 ms |
+| `status`, 1,000 files staged | 915.2 ms | 36.6 ms | 25.9 ms |
+| `status --porcelain`, 1,000 files changed, none staged | 35.7 ms | 35.3 ms | 27.1 ms |
+| `status`, clean | 27.0 ms | 26.1 ms | 19.6 ms |
+| `add -A`, clean | 41.6 ms | 42.3 ms | 19.4 ms |
+| `add -A`, 1,000 files changed | 43.3 ms | 44.7 ms | 35.7 ms |
+
+A staged file is still read where its stage is not the last commit's, as
+the index of `nv git` keeps no size and time for what it staged: that is
+what the 10 ms between a clean `status` and one with 1,000 staged is. On
+this tree nv is behind Git where it was ahead on oxc, and `add -A` of a
+clean tree, which walks it with the rules of what is left out and looks
+at what is not tracked, takes twice Git's time: not looked into yet.
+`add -A` of changed files is 1–2 ms slower than before, from reading a
+`.gitattributes` gone from the disk out of the index (the index is
+searched for each directory of a file read) and from the check that a
+staged name is not both a file and a directory.
+
 ## Against Git, with writers in each other's way
 
 Sixteen working copies of playwright, each committing to its own file and

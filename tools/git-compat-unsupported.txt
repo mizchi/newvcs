@@ -105,3 +105,7 @@ log -1 HEAD^{tree}
 merge origin
 merge FETCH_HEAD
 merge ORIG_HEAD
+# The sixteenth round: options Git refuses together with its usage, which nv carried out.
+branch --show-current -D side
+tag -a -m x -d side
+merge --abort side
