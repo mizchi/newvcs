@@ -616,7 +616,14 @@ the change since the last commit, and keeps it with that state.
 With `auto = true`, `nv hook claude` starts the same run behind the tool
 call and returns at once. There is one runner to a workspace; it goes
 round again while the files change under it, and gives up after twenty
-rounds.
+rounds. `nv checkpoint` and `nv commit` asked for while it runs wait for
+it (as long as a lock is waited for and one round of the conditions may
+take), and do not run the conditions beside it: what it found is not
+found again.
+
+A key `nv.toml` does not have (`afetr`, `[commit] eahc`), an empty
+`run`, `auto = "yes"` or a timeout that is not a whole number of seconds
+is refused, naming it, by every command that reads the file.
 
 `nv commit <dir>` with no message then publishes that state under the
 drafted message. A message given is used instead. Either way, where
@@ -624,12 +631,19 @@ conditions are declared, the state must pass them first: a state they
 passed on before is not run again; a new one is run, and refused with
 exit 1 when it fails (`--no-checks` commits it all the same).
 
-What a run finds is about the state it began on only if the files are
-still that state when it ends. The conditions run in the workspace
+What a run finds is about the state it began on only if the files were
+that state all the while it ran. The conditions run in the workspace
 itself, not a copy, so a writer that went on writing during the run makes
-it prove nothing. Then nothing is named and nothing is kept, and the
-runner goes again. The workspace is held only to record and to name,
-never while a condition runs.
+it prove nothing, even where it put the files back before the end. That
+is known from what the file system says of each tracked file (size,
+inode, both times), and from every state a hook or the watcher recorded
+meanwhile. Then nothing is named and nothing is kept, and the runner goes
+again. The workspace is held only to record and to name, never while a
+condition runs. Two limits follow: a condition that rewrites a tracked
+file, even with the same bytes, makes every run of it prove nothing (the
+runner gives up after its twenty rounds); and a file that was not tracked,
+made and removed again during a run with nothing reporting either, is not
+seen.
 
 With `auto = true` a watcher starts the runs too, after each snapshot that
 recorded something: a writer that only writes files needs neither a hook
@@ -649,7 +663,9 @@ workspace's `user.name` and `user.email`, then Git's configuration; with
 none, the state is not committed and `nv checkpoint` says why). The writer
 may have gone on writing while the conditions ran;
 the commit is of the state they passed on, and what was written since stays
-recorded on top of it, uncommitted. These commits are meant to be made
+recorded on top of it, uncommitted. Where the commits below were made
+again meanwhile (`nv rebuild`), which records the same files on the new
+ones, the files that passed are committed as they are recorded there. These commits are meant to be made
 again before anyone else sees them:
 
 - `nv pending <dir>` lists the commits not pushed, oldest first: number,
@@ -677,7 +693,7 @@ again before anyone else sees them:
   again); notes that wait together, because the conditions passed on
   none of the states in between, are one commit, under their lines
   joined by `; `, as is a line given for files committed under a note
-  already. Only a state the conditions passed on is a commit's end.
+  already, or a second line given before the files changed. Only a state the conditions passed on is a commit's end.
 - `nv publish <dir> [--message <line>]` waits as `nv pending --wait` does,
   makes the commits again with one ending at each note (what came after
   the last, under `--message`), and pushes. A `[body]` hook
@@ -2891,7 +2907,8 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   refused and Git 2.43 does not have; `branch -` added a hint Git 2.43
   does not give. Both are as Git 2.43 says them now, `advice.<name>` can
   be set, and `advice.addIgnoredFile` set to false leaves the hint out
-  (case 89).
+  (case 89, which compares only whether a hint is given: a later Git, as
+  on the macOS runner, words them otherwise and gives more).
 - **`nv git status` no longer copies and hashes every tracked path three
   times.** What it lists as untracked was found with three sets of every
   tracked path, each path copied into them and hashed with SipHash, each
@@ -3512,6 +3529,30 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   Every other number in this README for an operation that reads or
   writes objects is older than this change, and was not measured again:
   oxc and the other repositories were not at hand.
+
+Fixed since, of checkpoints (the first reviewer given them, fourteenth
+round, each with a test that failed first in `tests/checks.rs`, or
+`tests/agent.rs` for notes):
+
+- **A file changed and put back during a run is no checkpoint.** The
+  files at the end were the state the run began on, and the state was
+  named `checkpoint-<name>`, and committed with `each`, though the
+  conditions had seen something else. Reproduced with a hook, with the
+  watcher and with nothing reporting.
+- **Files that passed are committed though history below them was made
+  again.** `nv rebuild` while a run was under way recorded the same files
+  on the new commits; the runner, not finding its state among those since
+  the last commit, committed nothing, and `nv pending --wait` said
+  settled.
+- **The conditions are not run twice at once.** `nv checkpoint` while the
+  runner behind a write ran ran them beside it, and, the runner having
+  committed the state first, exited 2 though everything had passed.
+- **A second note at one state joins the first.** It took its place,
+  where a second line for files committed under a note joined it.
+- **`nv.toml` says what is wrong with it.** Unknown keys were read as
+  nothing, so that `afetr` ran a condition before the one it waited for
+  and `[commit] eahc` committed nothing; `run = ""` passed; `auto =
+  "yes"` was false; `timeout = 1.5` was said to be "not a number".
 
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 

@@ -89,8 +89,13 @@ pub fn command() -> Option<Duration> {
 /// Take an exclusive `flock` on `file`, waiting at most `lock_wait()`. `what` names the lock for
 /// the message when the wait is given up.
 pub fn lock(file: &std::fs::File, what: &str) -> Result<()> {
+  lock_within(file, what, lock_wait(), "NV_LOCK_TIMEOUT sets how long to wait; 0 waits for ever")
+}
+
+/// The same, waiting at most `limit` (none: for ever); `how` says in the message what sets it.
+pub fn lock_within(file: &std::fs::File, what: &str, limit: Option<Duration>, how: &str) -> Result<()> {
   let fd = file.as_raw_fd();
-  let Some(limit) = lock_wait() else {
+  let Some(limit) = limit else {
     // SAFETY: the descriptor is open for as long as `file` is.
     return match unsafe { libc::flock(fd, libc::LOCK_EX) } {
       0 => Ok(()),
@@ -110,7 +115,7 @@ pub fn lock(file: &std::fs::File, what: &str) -> Result<()> {
     }
     if started.elapsed() >= limit {
       return Err(format!(
-        "{what} has been held by another nv command for {} s, and this one gave up waiting. If nothing of nv's is running, a process that hangs holds it: find it with `lsof` on the lock file. (NV_LOCK_TIMEOUT sets how long to wait; 0 waits for ever.)",
+        "{what} has been held by another nv command for {} s, and this one gave up waiting. If nothing of nv's is running, a process that hangs holds it: find it with `lsof` on the lock file. ({how}.)",
         limit.as_secs()
       ));
     }

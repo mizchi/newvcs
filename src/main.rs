@@ -693,7 +693,7 @@ fn run(args: &[String]) -> Result<()> {
         newvcs::checks::run_until_still(&root, &config, AUTHOR)?;
         return Ok(());
       }
-      let run = newvcs::checks::run(&root, &config, AUTHOR)?;
+      let run = newvcs::checks::run_alone(&root, &config, AUTHOR)?;
       eprint!("{}", run.said());
       if !run.passed() {
         exit(1);
@@ -1822,7 +1822,7 @@ fn main() -> ExitCode {
         eprintln!("{why}");
         return ExitCode::from(2);
       }
-      Ok(Some(config)) if !config.checks.is_empty() => match newvcs::checks::run(&top, &config, AUTHOR) {
+      Ok(Some(config)) if !config.checks.is_empty() => match newvcs::checks::run_alone(&top, &config, AUTHOR) {
         Ok(run) if run.passed() => {
           let _ = GATED.set(run.state);
         }

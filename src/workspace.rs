@@ -3031,6 +3031,19 @@ pub fn signature(ws: &Workspace, role: &str) -> Result<String> {
 ///
 /// For a writer that does not commit: what its conditions passed on is committed as it was, while
 /// it goes on writing. Not beside Git, where a commit is made by Git, from the files.
+/// Whether a state is one this workspace recorded since its last commit: on the way back from
+/// where it is now.
+pub fn recorded_since_commit(store: &mut Store, ws: &Workspace, state: &Id) -> Result<bool> {
+  let mut at = ws.head;
+  while let Some(id) = at.filter(|id| Some(*id) != ws.base) {
+    if id == *state {
+      return Ok(true);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  Ok(false)
+}
+
 pub fn commit_state(store: &mut Store, ws: &mut Workspace, state: Id, rest: Vec<u8>, author: &str) -> Result<Option<Id>> {
   commit_state_with(store, ws, state, rest, author, None, Completion::default())
 }
@@ -3061,17 +3074,7 @@ fn commit_state_with(
   if crate::colocated::shared(&ws.root) {
     return Err("committing a state the files have moved on from is not done beside Git, where Git commits the files".to_string());
   }
-  // A state of this workspace's since its last commit: on the way back from where it is now.
-  let mut at = ws.head;
-  let mut found = false;
-  while let Some(id) = at.filter(|id| Some(*id) != ws.base) {
-    if id == state {
-      found = true;
-      break;
-    }
-    at = Commit::parents_of(store, &id)?.first().copied();
-  }
-  if !found {
+  if !recorded_since_commit(store, ws, &state)? {
     // Nothing recorded since the last commit: nothing to commit, unless that is the commit a
     // settling to what it has completes (mizchi/newvcs#4).
     if Some(state) == ws.base && !(as_below && incomplete(store, ws)?.is_some()) {

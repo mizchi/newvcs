@@ -2079,6 +2079,13 @@ fn no_note_is_lost_on_the_way_to_a_commit() {
   // A second line for files already committed under a note joins it.
   ok(&dir, "$NV note . 'Count to three' >/dev/null");
   assert_eq!(subject(), "Add two; Add three; Count to three");
+  // And two lines for files not yet committed, given at one state, are both kept (a reviewer of
+  // the fourteenth round: the second took the first's place).
+  ok(
+    &dir,
+    "echo x > broken && echo 3b > three && $NV note . 'Fix three' >/dev/null && $NV note . 'Say why' >/dev/null && ($NV checkpoint . >/dev/null 2>&1; true) && rm broken && $NV checkpoint . >/dev/null 2>&1",
+  );
+  assert_eq!(subject(), "Fix three; Say why");
   // A note on a state that failed, and the commits below it made again meanwhile: it waits still.
   ok(&dir, "echo x > broken && echo 4 > four && $NV note . 'Add four' >/dev/null && ($NV checkpoint . >/dev/null 2>&1; true)");
   ok(&dir, "$NV rebuild . 2 'Three steps' >/dev/null");
