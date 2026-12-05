@@ -321,3 +321,24 @@ class WhatTheFifthPassFound(unittest.TestCase):
             mark = "1." if item.startswith("1.") else "-"
             code, out = merge("x.md", f"# A\n\n{item}\n", f"# A\n\n{mark} ours\n", f"# A\n\n{mark} theirs\n")
             self.assertEqual(code, 0, f"{item}: {out}")
+
+
+@needs_tree_sitter
+class WhatTheThirteenthRoundsFourthPassFound(unittest.TestCase):
+    """A word that holds a place is also a word of its own: `- None` among states, `- todo` among
+    columns. Among other items, bare, it is an item like them; alone in its list, or put in
+    brackets or emphasis, it holds a place."""
+
+    def test_a_word_among_other_items_is_an_item(self):
+        for word in ["None", "todo", "empty", "-", "wip", "na"]:
+            base = f"# States\n\n- Open\n- {word}\n- Closed\n"
+            code, out = merge("x.md", base, base.replace(f"- {word}\n", "- Pending\n"), base.replace(f"- {word}\n", "- Waiting\n"))
+            self.assertNotEqual(code, 0, f"{word}: {out}")
+
+    def test_a_word_alone_or_wrapped_still_holds_a_place(self):
+        for item in ["- None", "- todo"]:
+            code, out = merge("x.md", f"# A\n\n{item}\n", "# A\n\n- ours\n", "# A\n\n- theirs\n")
+            self.assertEqual(code, 0, f"{item}: {out}")
+        for item in ["- (none)", "- _todo_", "- TBD", "- (none yet)", "- n/a"]:
+            code, out = merge("x.md", f"# A\n\n{item}\n- c\n", f"# A\n\n- ours\n- c\n", f"# A\n\n- theirs\n- c\n")
+            self.assertEqual(code, 0, f"{item}: {out}")

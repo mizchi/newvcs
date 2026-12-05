@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { constants, zstdCompressSync } from "node:zlib";
-import { PACKED_MAX, unpacking } from "../src/unpack.ts";
+import { PACKED_MAX, asKept, unpacking } from "../src/unpack.ts";
 
 const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
 const unpack = unpacking(new Module(readFileSync(join(import.meta.dirname, "../src/unpacker.wasm"))));
@@ -54,6 +54,30 @@ test("a frame is held to what was said of it before it is read", () => {
   same(unpack(new Uint8Array(), 0), null);
   // And it still reads what it should, after all that.
   same(unpack(zstd(Uint8Array.of(1, 2, 3)), 3), Uint8Array.of(1, 2, 3));
+});
+
+test("a frame kept with a checksum is read, and handed on, without it", () => {
+  // Frames came in with a checksum of their content before such a frame was refused on arrival
+  // (round 15); one may be in a bucket. What it holds was named when it came, so the checksum
+  // says nothing the name does not: it is left off, right or wrong, and the frame is read as
+  // one without it, here and by a client handed it.
+  const bytes = new TextEncoder().encode("a content kept before checksums were refused\n".repeat(50));
+  const checked = zstd(bytes, { [constants.ZSTD_c_checksumFlag]: 1 });
+  assert.ok((checked[4]! & 0x04) !== 0, "the frame carries a checksum");
+  same(unpack(checked, bytes.length), null);
+  const kept = asKept(checked);
+  assert.equal(kept[4]! & 0x04, 0);
+  assert.equal(kept.length, checked.length - 4);
+  same(unpack(kept, bytes.length), bytes);
+  // One whose checksum is wrong holds the same content.
+  const wrong = Uint8Array.from(checked);
+  wrong[wrong.length - 1]! ^= 0xff;
+  same(unpack(asKept(wrong), bytes.length), bytes);
+  // A frame without one is kept as it is, and so are bytes that are no frame.
+  const plain = zstd(bytes);
+  assert.equal(asKept(plain), plain);
+  const other = new TextEncoder().encode("not a frame");
+  assert.equal(asKept(other), other);
 });
 
 test("as fast as it has to be", () => {

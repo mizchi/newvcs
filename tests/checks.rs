@@ -160,6 +160,23 @@ fn each_run_is_of_the_conditions_its_state_declares() {
   let _ = before;
 }
 
+/// A write recorded after a runner's last round and before it let go: the hook behind the write
+/// found a runner still there and started none, and the runner ended without it. The write
+/// waited for the next one (TODO.md, "checkpoints").
+#[test]
+fn a_write_recorded_as_the_runner_lets_go_is_run_on() {
+  let dir = workspace("letting-go", "auto = true\n\n[checks.unit]\nrun = \"test -f ok\"\n");
+  let event = format!(r#"{{"tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/ok"}}}}"#, dir.display());
+  ok(
+    &dir,
+    &format!(
+      "echo b > b.txt && {{ NV_PAUSE_AT=runner-letting-go $NV checkpoint . --until-still >runner.out 2>&1 & pid=$!; }} \
+       && sleep 0.7 && touch ok && printf '%s' '{event}' | $NV hook claude && wait $pid"
+    ),
+  );
+  assert_eq!(code_of(&dir, "$NV since . checkpoint-unit 2>&1").0, 0, "{}", std::fs::read_to_string(dir.join("runner.out")).unwrap());
+}
+
 #[test]
 fn checkpoints_are_found_in_the_background_as_work_is_recorded() {
   let dir = workspace("auto", "auto = true\n\n[checks.unit]\nrun = \"test -f ok\"\n");
@@ -176,4 +193,106 @@ fn checkpoints_are_found_in_the_background_as_work_is_recorded() {
   }
   assert!(found, "no checkpoint came of the write: {}", ok(&dir, "cat .nv/checks/runner.log 2>/dev/null; true"));
   assert_eq!(ok(&dir, "$NV since . checkpoint-unit"), "");
+}
+
+/// A command a signal stops ends by that signal, though its own work ends first while the signal
+/// is being acted on: a sync stopped by SIGHUP once exited 2, with the error its interrupted work
+/// gave (the thirteenth round's fourth pass). Held here at the two places that race: the command
+/// done (`found`), and the thread that acts on the signal before it ends the process.
+#[test]
+fn a_command_a_signal_stops_ends_by_the_signal() {
+  let dir = workspace("signal-ends", "[checks.unit]\nrun = \"true\"\n");
+  // The condition is run as a child, which is what has the command act on a signal itself.
+  let said = ok(&dir, "NV_PAUSE_AT=found,signal-stopping $NV checkpoint . >/dev/null 2>&1 & p=$!; sleep 1; kill -HUP $p; wait $p; echo $?");
+  assert_eq!(said, "129", "ended by SIGHUP, as 128 + 1");
+}
+
+/// A reviewer's finding (fourteenth round): a writer changed a file while the conditions ran and
+/// put it back before they ended. The files at the end were the state the run began on, and the
+/// state was named a checkpoint of conditions that never saw it. Without a report of either
+/// write (the file's times say it was written), and with both reported (the states recorded in
+/// between say so), and for a file that was made and removed, which only a report can tell.
+#[test]
+fn a_file_changed_and_put_back_while_the_conditions_ran_is_no_checkpoint() {
+  let unit = "[checks.unit]\nrun = \"sleep 1; grep -q GOOD f; r=$?; sleep 1; exit $r\"\n";
+  let quiet = workspace("aba-quiet", unit);
+  ok(&quiet, "echo BAD > f && $NV git add f && $NV git commit -q -m bad");
+  let (_, said) = code_of(
+    &quiet,
+    "{ $NV checkpoint . >out 2>&1 & pid=$!; } && sleep 0.5 && echo GOOD > f && sleep 1 && echo BAD > f; wait $pid; cat out",
+  );
+  assert_eq!(code_of(&quiet, "$NV since . checkpoint-unit 2>&1").0, 2, "a state the condition did not see passed:\n{said}");
+
+  let reported = workspace("aba-reported", unit);
+  ok(&reported, "echo BAD > f && $NV git add f && $NV git commit -q -m bad");
+  let event = format!(r#"{{"tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/f"}}}}"#, reported.display());
+  let (_, said) = code_of(
+    &reported,
+    &format!(
+      "{{ $NV checkpoint . >out 2>&1 & pid=$!; }} && sleep 0.5 && echo GOOD > f && printf '%s' '{event}' | $NV hook claude \
+       && sleep 1 && echo BAD > f && printf '%s' '{event}' | $NV hook claude; wait $pid; cat out"
+    ),
+  );
+  assert_eq!(code_of(&reported, "$NV since . checkpoint-unit 2>&1").0, 2, "a state the condition did not see passed:\n{said}");
+
+  let made = workspace("aba-made", "[checks.unit]\nrun = \"sleep 1; test -f ok; r=$?; sleep 1; exit $r\"\n");
+  let event = format!(r#"{{"tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/ok"}}}}"#, made.display());
+  let (_, said) = code_of(
+    &made,
+    &format!(
+      "echo b > b.txt && {{ $NV checkpoint . >out 2>&1 & pid=$!; }} && sleep 0.5 && touch ok && printf '%s' '{event}' | $NV hook claude \
+       && sleep 1 && rm ok && printf '%s' '{event}' | $NV hook claude; wait $pid; cat out"
+    ),
+  );
+  assert_eq!(code_of(&made, "$NV since . checkpoint-unit 2>&1").0, 2, "a state the condition did not see passed:\n{said}");
+}
+
+/// A reviewer's finding (fourteenth round): history below the state was made again while the
+/// conditions ran (`nv rebuild`), which records the same files on the new commits. The run passed
+/// on those files, and the runner, not finding its state among those since the last commit,
+/// committed nothing: `nv pending --wait` said settled, and the passing files stayed uncommitted.
+#[test]
+fn files_that_passed_are_committed_though_history_below_them_was_made_again() {
+  // Made at a commit, which is what `nv rebuild` makes history again above.
+  let top = Path::new(env!("CARGO_TARGET_TMPDIR")).join("checks-rebuilt");
+  let _ = std::fs::remove_dir_all(&top);
+  std::fs::create_dir_all(top.join("git")).unwrap();
+  std::fs::write(
+    top.join("git/nv.toml"),
+    "[checks.unit]\nrun = \"sleep $(cat ../delay 2>/dev/null || echo 0)\"\n\n[commit]\neach = true\n",
+  )
+  .unwrap();
+  ok(
+    &top,
+    "cd git && git init -q -b main && git add -A && git commit -q -m base && cd .. && $NV import git store >/dev/null && $NV checkout store HEAD ws >/dev/null",
+  );
+  let dir = top.join("ws");
+  ok(&dir, "for i in 1 2 3; do echo $i > f && $NV checkpoint . >/dev/null 2>&1 || exit 1; done");
+  let said = ok(
+    &dir,
+    "echo 1.5 > ../delay && echo new > h && { $NV checkpoint . >out 2>&1 & pid=$!; } && sleep 0.4 \
+     && $NV rebuild . 3 squashed >/dev/null && wait $pid; cat out; $NV git log --format=%s",
+  );
+  assert_eq!(ok(&dir, "$NV git show HEAD:h"), "new", "the files that passed were not committed:\n{said}");
+  assert_eq!(ok(&dir, "$NV git show HEAD:f"), "3");
+}
+
+/// A reviewer's finding (fourteenth round): `nv checkpoint` while the runner behind a write was
+/// running ran the conditions a second time at once (tests that share a build directory do not
+/// survive that), and, the runner having committed the state first, exited 2 though everything
+/// passed and was committed.
+#[test]
+fn a_checkpoint_asked_for_while_the_runner_runs_waits_for_it() {
+  let dir = workspace(
+    "second-runner",
+    "auto = true\n\n[checks.unit]\nrun = \"echo start >> ../checks-second-runner.ran; sleep 1; echo end >> ../checks-second-runner.ran\"\n\n[commit]\neach = true\n",
+  );
+  let ran = dir.with_file_name("checks-second-runner.ran");
+  let _ = std::fs::remove_file(&ran);
+  let event = format!(r#"{{"tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/x"}}}}"#, dir.display());
+  let (code, said) = code_of(&dir, &format!("echo x > x && printf '%s' '{event}' | $NV hook claude && sleep 0.3 && $NV checkpoint . 2>&1"));
+  let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+  assert_eq!(code, 0, "{said}\n{ran}");
+  assert!(!ran.contains("start\nstart"), "the conditions ran twice at once:\n{ran}");
+  assert_eq!(ok(&dir, "$NV git show HEAD:x"), "x");
 }

@@ -369,6 +369,44 @@ fn a_command_that_looks_does_not_hold_the_workspace_while_nobody_reads_what_it_s
 /// the next checkout said only that the directory was not empty. The names are under the
 /// directory's `.nv` from the first file on, and what the directory is, is said.
 #[test]
+fn what_a_command_killed_while_it_wrote_left_in_the_workspace_is_gone_after_the_next() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-writes");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  // Each kill comes between a file written whole and its rename (twelfth round: two
+  // `.workspace.tmp*` were left in one workspace, one for each kill).
+  let left = sh(
+    &dir,
+    &format!(
+      r##"
+      mkdir repo
+      cd repo
+      git init -q -b main .
+      echo one > f
+      git add -A
+      git commit -q -m seed
+      cd ..
+      {nv} import repo store >/dev/null
+      {nv} checkout store HEAD ws >/dev/null
+      cd ws
+      for n in 1 2 3; do
+        echo "edit $n" > f
+        if NV_DIE_AT=write-whole {nv} snapshot . >/dev/null 2>&1; then echo "not killed"; exit 1; fi
+      done
+      # And one an older build left beside the file, for a process long gone.
+      : > .nv/.workspace.tmp999999999
+      echo last > f
+      {nv} snapshot . >/dev/null
+      find .nv -name '*.tmp*' | sort
+      for d in .nv/writing/*; do [ -e "$d" ] && [ -n "$(ls -A "$d")" ] && echo "$d"; done; true
+      "##
+    ),
+  );
+  assert_eq!(left, "", "left by the kills");
+}
+
+#[test]
 fn a_checkout_of_a_directory_that_was_killed_leaves_no_name_of_its_own_among_the_files() {
   let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-checkout");
   let _ = std::fs::remove_dir_all(&dir);

@@ -88,9 +88,18 @@ pub fn header_as_git_takes(rest: &[u8]) -> bool {
       return false;
     }
     let Some(p) = p[at + 1..].strip_prefix(b" ") else { return false };
+    // The date as Git's fsck reads it: spaces and tabs before it (the thirteenth round's third
+    // pass: two spaces were refused, where Git takes them), then digits, with no zero first unless
+    // it is the whole number. No sign and no other white space (a review of mizchi/newvcs#44: a
+    // sign, VT, FF or CR were taken, which Git 2.43's `fsck --strict` calls a bad date).
+    let p = &p[p.iter().take_while(|b| matches!(b, b' ' | b'\t')).count()..];
+    if p.first() == Some(&b'0') && p.get(1) != Some(&b' ') {
+      return false;
+    }
     let digits = p.iter().take_while(|b| b.is_ascii_digit()).count();
     // At most what a 64-bit time_t holds: past it, Git's fsck finds the date overflows.
-    if digits == 0 || (p[0] == b'0' && digits > 1) || std::str::from_utf8(&p[..digits]).ok().and_then(|d| d.parse::<i64>().ok()).is_none() {
+    let value = std::str::from_utf8(&p[..digits]).ok().and_then(|d| d.parse::<u64>().ok());
+    if digits == 0 || !value.is_some_and(|v| v <= i64::MAX as u64) {
       return false;
     }
     let Some(tz) = p[digits..].strip_prefix(b" ") else { return false };
@@ -238,7 +247,9 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
   let mut todo = Vec::new();
   let mut at = *id;
   let mut root = loop {
-    if let Some(root) = store.root_known(&at) {
+    // A root the store names and does not have was lost to a machine going down (the roots map
+    // reached the disk and the trees did not): worked out again, which writes the trees again.
+    if let Some(root) = store.root_known(&at).filter(|root| root.is_none_or(|root| store.contains(&root))) {
       break root;
     }
     let commit = Commit::load(store, &at)?;
@@ -298,6 +309,36 @@ mod tests {
     assert!(header_as_git_takes(TEST_REST));
     assert!(header_as_git_takes(b"author a <a@b> 9223372036854775807 +0000\ncommitter a <a@b> 1 +0000\n\nm\n"));
     assert!(header_as_git_takes(b"author  <a@b> 0 +0000\ncommitter c <c@d> 1700000000 -0500\nencoding latin1\n\nm\n"));
+    // Git's fsck takes spaces and tabs before the date (the thirteenth round's third pass), and
+    // nothing else: no sign, no other white space, and no zero first unless it is the whole
+    // number, after them too (Git 2.43's `fsck --strict`; a review of mizchi/newvcs#44).
+    for date in ["  1700000000", " \t1", "\t\t1", "  0"] {
+      let rest = format!("author a <a@b> {date} +0000\ncommitter a <a@b> 1 +0000\n\nm\n");
+      assert!(header_as_git_takes(rest.as_bytes()), "{date}");
+    }
+    for date in [
+      "0123",
+      "-1",
+      "  ",
+      "+",
+      " -9223372036854775808",
+      " 9223372036854775808",
+      "1\t",
+      "+5",
+      "-0",
+      "  -0",
+      "-18446744073709551615",
+      "  0123",
+      "\t0123",
+      "  00",
+      "\u{b}1",
+      "\u{c}1",
+      "\r1",
+      " \r1",
+    ] {
+      let rest = format!("author a <a@b> {date} +0000\ncommitter a <a@b> 1 +0000\n\nm\n");
+      assert!(!header_as_git_takes(rest.as_bytes()), "{date}");
+    }
     for rest in [
       &b"author a <a@b> 1 +0000\n\nm\n"[..],
       b"author a <a@b> 1 +0000\ncommitter garbage\n\nm\n",

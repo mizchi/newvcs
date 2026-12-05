@@ -393,6 +393,22 @@ mod tests {
     assert_eq!(merge_of(|dir: &[u8]| dir.is_empty().then(|| top.clone()), &Beyond::default(), b"f.txt"), Merge::Union);
   }
 
+  /// Inputs on which gix-merge 0.23 gave other bytes than `git merge-file` 2.43: two conflicts
+  /// with three lines or fewer between them are one, and a side that ends without a line end.
+  #[test]
+  fn a_merge_is_the_bytes_git_merge_file_gives() {
+    let (base, ours, theirs) = (&b"l0\nl2\nl5\n"[..], &b"ar921\nl2\na906\n"[..], &b"br387\nl2\nbr790\nb944\n"[..]);
+    assert_eq!(
+      merge_text(base, ours, theirs, "ours", "theirs", Text::Marked(MARKER)),
+      (b"<<<<<<< ours\nar921\nl2\na906\n=======\nbr387\nl2\nbr790\nb944\n>>>>>>> theirs\n".to_vec(), false)
+    );
+    assert_eq!(merge_union(base, ours, theirs), b"ar921\nl2\na906\nbr387\nl2\nbr790\nb944\n");
+    assert_eq!(
+      merge_union(b"l3\nl3\nl1\nl2\nl0\n", b"l3\nl3\nl1\nl0\na288\n", b"l3\nl3\nl2\nl0\nb85"),
+      b"l3\nl3\nl1\nl0\na288\nl2\nl0\nb85"
+    );
+  }
+
   #[test]
   fn a_union_keeps_both_sides_ours_first() {
     assert_eq!(merge_union(b"start\n", b"start\nbob\n", b"start\nann\n"), b"start\nbob\nann\n");

@@ -308,6 +308,41 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   assert!(ok(&dir, "$NV check .").contains("no Git repository"));
 }
 
+/// Fifteenth round: a watcher meant to be running that could not be started again (there, a
+/// directory nv may not list). A command given `--recorded` waited for it half a minute, said it
+/// could not be started, and went on as if every write had been reported: a mark named a state
+/// without an edit on disk. Not believed, the watcher is a walk; and a watcher that dies as it
+/// starts is not waited for.
+#[test]
+fn a_watcher_that_cannot_be_started_again_is_a_walk() {
+  let dir = workspace("watch-cannot-start");
+  ok(&dir, "$NV mark . start");
+  ok(&dir, "$NV watch . --start");
+  ok(&dir, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && rm .nv/watch.log && mkdir .nv/watch.log && echo unreported > fresh.txt");
+  let started = std::time::Instant::now();
+  let out = sh_with(&dir, "$NV since . start --recorded", "");
+  assert!(text(&out).contains("could not be started"), "{}", text(&out));
+  assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "A fresh.txt");
+  ok(&dir, "echo more > c.txt && $NV mark . green --recorded");
+  assert_eq!(ok(&dir, "$NV since . green"), "");
+  assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for a watcher that never came", started.elapsed());
+}
+
+/// Waiting for the watcher to settle does not wait for one that cannot be started: it says so at
+/// once, rather than asking again every 50 ms until the command's limit (a review of
+/// mizchi/newvcs#44).
+#[test]
+fn waiting_for_a_watcher_that_cannot_be_started_ends_at_once() {
+  let dir = workspace("watch-wait-cannot-start");
+  ok(&dir, "$NV watch . --start");
+  ok(&dir, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && rm .nv/watch.log && mkdir .nv/watch.log");
+  let started = std::time::Instant::now();
+  let out = sh_with(&dir, "NV_TIMEOUT=60 $NV pending . --wait", "");
+  assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for a watcher that cannot start", started.elapsed());
+  assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+  assert!(text(&out).contains("could not be started"), "{}", text(&out));
+}
+
 /// A number in `watch.pid` is a watcher's only while that watcher lives: one a dead watcher left
 /// (killed, or from before the machine was started again) may be any process's by now. A watcher
 /// that starts removes it before anything else, so that stopping the watcher while it takes its
@@ -1588,6 +1623,16 @@ fn what_a_ninth_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
   ok(&dir, "$NV restore . x >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
+  // wrote what came before it, then stopped half-way.
+  ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
+  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+  ok(&dir, "chmod 755 e/d");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("e/d"), "{said}");
+  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
+  ok(&dir, "$NV restore . x >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
   // A file put back with a sync's markers in it is not committed.
   ok(&dir, "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > b.txt");
   let (code, said) = code_of(&dir, "$NV commit . 'with markers' 2>&1");
@@ -1917,6 +1962,43 @@ fn a_watched_writer_gets_a_commit_for_each_state_that_passes() {
   ok(&dir, "$NV watch . --stop >/dev/null");
 }
 
+/// With a writer that never stops, waiting is not settled: the watcher has not caught up and
+/// the head moves on, so the wait goes on until its limit and says that writes kept coming. And
+/// a runner that never found the files still says so in its log, as the wait says it would
+/// (the twelfth round: "settled", while writes still came, and a log that said nothing).
+#[test]
+fn a_writer_that_never_stops_is_not_settled_and_the_runner_says_why_it_gave_up() {
+  let dir = workspace("never-settled");
+  ok(
+    &dir,
+    "printf 'auto = true\\n[checks.unit]\\nrun = \"true\"\\n[commit]\\neach = true\\n' > nv.toml && $NV git add nv.toml && $NV git commit -qm conditions",
+  );
+  ok(&dir, "$NV watch . --start >/dev/null");
+  // Writes closer together than the watcher's pause, and further apart, where it says it has
+  // caught up between two of them (as on macOS, where events come in batches).
+  for pause in ["0.01", "0.05"] {
+    let (code, said) = code_of(
+      &dir,
+      &format!(
+        "(i=0; while [ $i -lt 250 ]; do echo $i > w; i=$((i+1)); sleep {pause}; done) & w=$!; NV_TIMEOUT=2 $NV pending . --wait 2>&1; c=$?; kill $w; wait; exit $c"
+      ),
+    );
+    assert_ne!(code, 0, "{pause}: {said}");
+    assert!(!said.contains("settled"), "{pause}: {said}");
+    assert!(said.contains("gave up") && said.contains("writes kept coming"), "{pause}: {said}");
+  }
+  // Once the writes stop, it settles, with the verdict.
+  let waited = ok(&dir, "$NV pending . --wait");
+  assert!(waited.ends_with("settled: what is recorded is committed, and passed unit"), "{waited}");
+  ok(&dir, "$NV watch . --stop >/dev/null");
+  // Conditions that change the files they run on never find them still: the runner gives up,
+  // and says so where `nv pending --wait` sends one to read why.
+  let dir = workspace("never-still");
+  ok(&dir, "printf '[checks.unit]\\nrun = \"echo x >> stamp\"\\n' > nv.toml && $NV git add nv.toml && $NV git commit -qm conditions");
+  let said = ok(&dir, "$NV checkpoint . --until-still 2>&1");
+  assert!(said.contains("the files changed under each of 20 runs of the conditions"), "{said}");
+}
+
 /// A checkpoint commit is signed as any commit made here is, and not under a name nv made up;
 /// with nobody to sign as, the state is not committed and the reason is said (round 2 of
 /// `eval/commit-agents`).
@@ -2042,6 +2124,13 @@ fn no_note_is_lost_on_the_way_to_a_commit() {
   // A second line for files already committed under a note joins it.
   ok(&dir, "$NV note . 'Count to three' >/dev/null");
   assert_eq!(subject(), "Add two; Add three; Count to three");
+  // And two lines for files not yet committed, given at one state, are both kept (a reviewer of
+  // the fourteenth round: the second took the first's place).
+  ok(
+    &dir,
+    "echo x > broken && echo 3b > three && $NV note . 'Fix three' >/dev/null && $NV note . 'Say why' >/dev/null && ($NV checkpoint . >/dev/null 2>&1; true) && rm broken && $NV checkpoint . >/dev/null 2>&1",
+  );
+  assert_eq!(subject(), "Fix three; Say why");
   // A note on a state that failed, and the commits below it made again meanwhile: it waits still.
   ok(&dir, "echo x > broken && echo 4 > four && $NV note . 'Add four' >/dev/null && ($NV checkpoint . >/dev/null 2>&1; true)");
   ok(&dir, "$NV rebuild . 2 'Three steps' >/dev/null");
@@ -2138,4 +2227,176 @@ fn a_name_changed_only_in_case_is_one_change_whatever_the_file_system() {
   // A snapshot of a file reported under the other spelling records the spelling on disk.
   ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
   assert_eq!(ok(&dir, "$NV since . after"), "M A.txt");
+}
+
+/// `includeIf "hasconfig:remote.*.url:…"` holds for the origin of a workspace `nv git clone`
+/// made, which nv keeps in `.nv/git-origin` where Git's clone writes `remote.origin.url` into its
+/// configuration (a review of mizchi/newvcs#44). Real Git, cloning the same, is the oracle.
+#[test]
+fn an_include_by_a_remotes_address_holds_for_a_clones_origin() {
+  let top = fresh("hasconfig-clone");
+  std::fs::write(top.join("global"), "[user]\n\tname = Anyone\n[includeIf \"hasconfig:remote.*.url:**/upstream\"]\n\tpath = cloned.inc\n")
+    .unwrap();
+  std::fs::write(top.join("cloned.inc"), "[user]\n\tname = From The Clone\n").unwrap();
+  ok(&top, "git init -q -b main upstream && git -C upstream -c user.name=a -c user.email=a@x commit -q --allow-empty -m first");
+  let both = ok(
+    &top,
+    "export GIT_CONFIG_GLOBAL=$PWD/global && git clone -q upstream by-git && $NV git clone -q upstream by-nv \
+     && git -C by-git config user.name && cd by-nv && $NV git config user.name",
+  );
+  assert_eq!(both, "From The Clone\nFrom The Clone");
+}
+
+/// Fifteenth round: a checkout of one directory refused the id of the commit it was made at,
+/// which `base` named.
+#[test]
+fn a_checkout_of_part_of_a_tree_takes_its_commit_by_id() {
+  let dir = workspace("part-by-id");
+  ok(&dir, "mkdir a && echo 1 > a/f");
+  let commit = id_of(&ok(&dir, "$NV commit . first"));
+  let part = dir.with_extension("part");
+  let _ = std::fs::remove_dir_all(&part);
+  ok(&dir, &format!("$NV checkout .nv/store {commit} {} a >/dev/null", part.display()));
+  ok(&part, "echo 3 > a/f");
+  let (code, said) = code_of(&part, &format!("$NV restore . {commit} 2>&1"));
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&part, "cat a/f"), "1");
+  let _ = std::fs::remove_dir_all(&part);
+}
+
+/// Fifteenth round: a file edited with its size and time put back, which only the time it last
+/// changed tells apart, and then a copy of the workspace made with `cp -a`, the files before
+/// `.nv`. The copy took the index's word for the file, and a restore wrote over the edit, which
+/// no state held. A copy nv did not make reads every file once.
+#[test]
+fn a_copy_nv_did_not_make_does_not_take_the_index_on_its_word() {
+  let dir = workspace("copied-by-hand");
+  ok(
+    &dir,
+    "echo zero-version-is-longer > b.txt && $NV mark . zero >/dev/null && echo first-version > b.txt && touch -t 202001010000 b.txt && $NV mark . one >/dev/null",
+  );
+  ok(
+    &dir,
+    "python3 -c \"import os; st=os.stat('b.txt'); open('b.txt','r+b').write(b'E'); os.utime('b.txt', ns=(st.st_atime_ns, st.st_mtime_ns))\"",
+  );
+  assert_eq!(ok(&dir, "$NV status ."), "M b.txt");
+  let copy = dir.with_extension("copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  std::fs::create_dir_all(&copy).unwrap();
+  ok(&dir, &format!("cp -a a.txt b.txt d {0}/ && cp -a .nv {0}/", copy.display()));
+  assert_eq!(ok(&copy, "$NV status ."), "M b.txt");
+  let said = ok(&copy, "$NV restore . zero");
+  assert_eq!(ok(&copy, "cat b.txt"), "zero-version-is-longer");
+  let kept = id_of(&said[said.find("kept as").expect("the restore says what it kept")..]);
+  assert_eq!(ok(&copy, &format!("$NV restore . {kept} >/dev/null && cat b.txt")), "Eirst-version");
+  let _ = std::fs::remove_dir_all(&copy);
+}
+
+/// A machine that went down may leave the workspace's file saying where it stands and the store's
+/// records written back in another order: the file names a snapshot whose records never reached
+/// the disk (`formal/crash`, and `tools/crash-states.py`: every command then failed with "not in
+/// the store"). Snapshots are not synced, to keep recording cheap; the workspace goes back to the
+/// last commit, which is, and what is on disk is a change still to be recorded.
+#[test]
+fn a_snapshot_a_crash_lost_from_the_store_is_given_up_for_the_last_commit() {
+  let dir = workspace("crash-lost-snapshot");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null");
+  ok(&dir, "echo a3 > a.txt && n=$(wc -c < .nv/store/objects.seg) && $NV snapshot . >/dev/null && truncate -s $n .nv/store/objects.seg");
+  let out = sh_with(&dir, "$NV status .", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("not in the store"), "the loss is said: {}", text(&out));
+  assert!(String::from_utf8_lossy(&out.stdout).contains("a.txt"), "{}", text(&out));
+  ok(&dir, "$NV commit . third >/dev/null");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "third\nsecond\nbase");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}
+
+/// A restore cut short by the machine going down, after its note was on the disk and before the
+/// line of the log that named what it kept was: finished, it names that state again
+/// (`tools/crash-states.py`, restore on ext4).
+#[test]
+fn a_restore_finished_after_a_crash_names_what_it_kept() {
+  let dir = workspace("crash-restore-kept");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null && $NV mark . m1 >/dev/null");
+  ok(&dir, "echo edited > a.txt && echo new > new.txt");
+  let out = sh_with(&dir, "n=$(wc -c < .nv/oplog) && NV_DIE_AT=restore-noted $NV restore . base; echo $n > ../oplog-size", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  // What the kill left of the log, less the line the snapshot of the edits added.
+  ok(&dir, "truncate -s $(cat ../oplog-size) .nv/oplog");
+  ok(&dir, "$NV restore . base >/dev/null");
+  let named = ok(&dir, "$NV log . | awk '{print $3}'");
+  let mut found = false;
+  for id in named.lines() {
+    let back = sh_with(&dir, &format!("$NV restore . {id} >/dev/null && cat a.txt new.txt 2>/dev/null"), "");
+    if String::from_utf8_lossy(&back.stdout) == "edited\nnew\n" {
+      found = true;
+    }
+  }
+  assert!(found, "the edits are in a state the log names:\n{named}");
+}
+
+/// Zeros at the end of the segment, where a machine that went down kept the length of an append
+/// and not its bytes: a torn end, cut by the next command that appends, and not objects with the
+/// id 0 that the records after them would follow (`tools/crash-states.py`, commit on ext4).
+#[test]
+fn zeros_a_crash_left_at_the_end_of_the_store_are_a_torn_end() {
+  let dir = workspace("crash-zero-tail");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null && head -c 281 /dev/zero >> .nv/store/objects.seg");
+  ok(&dir, "echo a3 > a.txt && $NV commit . second >/dev/null");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}
+
+/// The two maps of the store, cut short or ending in zeros by a machine that went down: what
+/// follows is read where it was written, and the zeros name nothing (`tools/crash-states.py`,
+/// `nv git commit` on ext4).
+#[test]
+fn the_store_maps_a_crash_cut_short_or_zeroed_are_read_from_where_they_end() {
+  let dir = workspace("crash-map-tails");
+  ok(&dir, "head -c 53 /dev/zero >> .nv/store/git.map && head -c 30 /dev/zero >> .nv/store/roots.map && rm -f .nv/store/*.idx");
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam second && echo a3 > a.txt && $NV git commit -qam third");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  ok(&dir, "rm -f .nv/store/*.idx");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "third\nsecond\nbase");
+  assert_eq!(ok(&dir, "$NV git show HEAD~1:a.txt"), "a2");
+  let out = sh_with(&dir, "$NV verify .nv/store", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+/// A file system that keeps a name and loses its bytes (APFS, or ext4 for a file made new) can
+/// leave `.nv/workspace` empty after a crash: the copy made at the last commit says where the
+/// workspace stood, and what is on disk since is still there as changes (`tools/crash-states.py`,
+/// the weak model).
+#[test]
+fn a_workspace_file_a_crash_left_empty_is_taken_from_the_last_commit() {
+  let dir = workspace("crash-empty-workspace");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null && echo a3 > a.txt && $NV snapshot . >/dev/null");
+  ok(&dir, ": > .nv/workspace");
+  let out = sh_with(&dir, "$NV status .", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("went down"), "{}", text(&out));
+  assert_eq!(ok(&dir, "$NV git status --short"), "M a.txt");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a2");
+  ok(&dir, "$NV commit . third >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}
+
+/// A file system that keeps writes in no order (APFS) may keep the index's log of a snapshot and
+/// lose the workspace's file that named it: after the restart the index is ahead of the head, and
+/// a file it calls unchanged is an edit the head does not have (`tools/crash-states.py`, the weak
+/// model, `nv snapshot`).
+#[test]
+fn an_index_a_crash_left_ahead_of_the_head_is_made_the_heads_again() {
+  let dir = workspace("crash-index-ahead");
+  ok(&dir, "$NV status . >/dev/null && cp .nv/workspace .nv/ws.before");
+  ok(&dir, "echo edited > d/x.txt && $NV snapshot . >/dev/null");
+  // What the crash kept: the index and its log, the workspace's file as it was, a restart.
+  ok(&dir, "mv .nv/ws.before .nv/workspace && echo a-boot-before-the-crash > .nv/index.boot && cp -a . ../crash-index-ahead-2");
+  // `nv status`, which opens no store where the workspace is at its commit, as much as Git's.
+  assert_eq!(ok(&dir, "$NV status ."), "M d/x.txt");
+  let dir = dir.with_file_name("crash-index-ahead-2");
+  assert_eq!(ok(&dir, "$NV git status --short"), "M d/x.txt");
+  assert_eq!(ok(&dir, "$NV git diff --stat | tail -1"), "1 file changed, 1 insertion(+), 1 deletion(-)");
 }

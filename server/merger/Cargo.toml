@@ -11,10 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 bstr = { version = "1", default-features = false, features = ["std"] }
-gix-attributes = "0.37"
-gix-glob = "0.29"
-gix-merge = { version = "0.23", default-features = false, features = ["sha1"] }
-imara-diff = { package = "gix-imara-diff", version = "0.3" }
+gix-attributes = "0.38"
+gix-glob = "0.30"
+gix-merge = { version = "0.24", default-features = false, features = ["sha1"] }
+imara-diff = { package = "gix-imara-diff", version = "0.3.4" }
 
 [profile.release]
 opt-level = "s"

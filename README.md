@@ -258,7 +258,36 @@ lines, `status` shows it as `UU`, `git add` marks it settled, `git commit`
 concludes the merge with both parents, and `git merge --abort` puts
 everything back. The price is in the build: 19.1 s to 21.9 s from clean,
 66 KB more in the stripped binary, and a dependency tree of 364 lines
-where it was 168.
+where it was 168. (The table is older than the move to 0.24 below.)
+
+Version 0.23 of it was not Git's merge in every case. Of 1,000 random
+three-way merges of short files (each side making one to three edits of
+the base), it gave other bytes than `git merge-file` 2.43 in 57, union
+and markers alike: Git takes two conflicts with three lines or fewer
+between them for one, and a side that ends without a line end came out
+otherwise. So a list the server merged by union, and the markers a sync
+left, were not what Git makes of the same three files. Version 0.24,
+rewritten after Git's own merge, gave Git's bytes on 5,000 random merges
+of each kind, and nv and the server's WebAssembly use it now (with
+`gix-ignore` 0.25, `gix-glob` 0.30 and `gix-attributes` 0.38, which come
+with it). Before and after, on a 4-core Linux VM, the same inputs for
+both (lines of 50 bytes, all different; medians of 41, in one process):
+
+| three-way merge of one file | 0.23 | 0.24 |
+| --- | ---: | ---: |
+| 2,319 lines, two changes a side | 0.22 ms | 0.20 ms |
+| 2,319 lines, a change every 40 lines a side | 0.25 ms | 0.24 ms |
+| 57,975 lines, two changes a side | 9.8 ms | 9.8 ms |
+| 57,975 lines, a change every 40 lines a side | 14.9 ms | 13.4 ms |
+
+`nv status` and `nv git status` of 20,000 files in 2,000 directories,
+each with a `.gitignore`, on tmpfs (medians of 40, two rounds): 53.0 and
+50.8 ms before, 49.7 and 50.0 after; 36.2 and 36.1 before, 36.5 and 33.9
+after, the two binaries listing the same files. A build from clean
+(`cargo build --release`, crates already downloaded, one each) took 134.0
+s where it took 130.4; the stripped binary is 6,537,864 bytes where it was
+6,549,288; `cargo tree` has 429 lines where it had 421; the server's
+`merger.wasm` is 149,357 bytes where it was 156,120.
 
 Cases 22 to 25 are there because reviewers who were asked to find
 differences found them: an empty commit message, names Git refuses for a
@@ -326,18 +355,28 @@ all of Git has it by keeping Git in the directory.
   configuration is read where Git reads it and in its order: the
   environment (`GIT_CONFIG_COUNT` with its keys and values), the
   repository's `.git/config` beside Git or what `nv git config` set where
-  there is none, then the user's files, and with each the files it
+  there is none, then the user's files, then the system's
+  (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
+  it, and not at all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
   includes (`include.path`, and `includeIf` where the repository is at a
-  place `gitdir:` or `gitdir/i:` names or on a branch `onbranch:` names),
-  read where they are named. The attribute is
+  place `gitdir:` or `gitdir/i:` names, on a branch `onbranch:` names, or
+  has a remote whose address `hasconfig:remote.*.url:` names: with no Git
+  beside, the origin `nv git remote` reports counts as one), read where
+  they are named. Where a file included under `hasconfig:` sets a remote's
+  address itself, Git stops with an error and nv takes the address. The attribute is
   looked for in `.git/info/attributes` beside Git, then in the
   `.gitattributes` on disk from the file's directory up, then in the
   user's own file (`core.attributesFile`, or `git/attributes` under
-  `$XDG_CONFIG_HOME` or `~/.config`). Only the tree's `.gitattributes`
-  decide what the server merges: it cannot read the other two, and a push
-  states neither. An `includeIf` under `hasconfig:` is not followed and
-  the system's files (`/etc/gitconfig`, `/etc/gitattributes`) are not
-  read. Line endings (`text`, `eol`) are asked of the same three places
+  `$XDG_CONFIG_HOME` or `~/.config`), then in the system's
+  (`/etc/gitattributes`, not under `GIT_ATTR_NOSYSTEM`). Only the tree's
+  `.gitattributes` decide what the server merges: it cannot read the
+  others, and a push states none of them. A Git built with a prefix of its own keeps
+  its system files under that prefix, where nv does not look: there only
+  `GIT_CONFIG_SYSTEM` tells nv where the configuration is, and nothing
+  where the attributes are. Reading the system's configuration costs a
+  command that finds a key in no other file one more file read, about
+  10 µs (seven system calls more for `snapshot --recorded` on 20,000
+  files beside Git, 2.5–2.7 ms either way). Line endings (`text`, `eol`) are asked of the same three places
   where Git shares the directory: there Git wrote the files by those
   rules and stores them by those rules, and nv reading the tree's files
   alone called such a file changed for as long as it stayed. With no Git
@@ -578,7 +617,14 @@ the change since the last commit, and keeps it with that state.
 With `auto = true`, `nv hook claude` starts the same run behind the tool
 call and returns at once. There is one runner to a workspace; it goes
 round again while the files change under it, and gives up after twenty
-rounds.
+rounds. `nv checkpoint` and `nv commit` asked for while it runs wait for
+it (as long as a lock is waited for and one round of the conditions may
+take), and do not run the conditions beside it: what it found is not
+found again.
+
+A key `nv.toml` does not have (`afetr`, `[commit] eahc`), an empty
+`run`, `auto = "yes"` or a timeout that is not a whole number of seconds
+is refused, naming it, by every command that reads the file.
 
 `nv commit <dir>` with no message then publishes that state under the
 drafted message. A message given is used instead. Either way, where
@@ -586,12 +632,19 @@ conditions are declared, the state must pass them first: a state they
 passed on before is not run again; a new one is run, and refused with
 exit 1 when it fails (`--no-checks` commits it all the same).
 
-What a run finds is about the state it began on only if the files are
-still that state when it ends. The conditions run in the workspace
+What a run finds is about the state it began on only if the files were
+that state all the while it ran. The conditions run in the workspace
 itself, not a copy, so a writer that went on writing during the run makes
-it prove nothing. Then nothing is named and nothing is kept, and the
-runner goes again. The workspace is held only to record and to name,
-never while a condition runs.
+it prove nothing, even where it put the files back before the end. That
+is known from what the file system says of each tracked file (size,
+inode, both times), and from every state a hook or the watcher recorded
+meanwhile. Then nothing is named and nothing is kept, and the runner goes
+again. The workspace is held only to record and to name, never while a
+condition runs. Two limits follow: a condition that rewrites a tracked
+file, even with the same bytes, makes every run of it prove nothing (the
+runner gives up after its twenty rounds); and a file that was not tracked,
+made and removed again during a run with nothing reporting either, is not
+seen.
 
 With `auto = true` a watcher starts the runs too, after each snapshot that
 recorded something: a writer that only writes files needs neither a hook
@@ -611,14 +664,18 @@ workspace's `user.name` and `user.email`, then Git's configuration; with
 none, the state is not committed and `nv checkpoint` says why). The writer
 may have gone on writing while the conditions ran;
 the commit is of the state they passed on, and what was written since stays
-recorded on top of it, uncommitted. These commits are meant to be made
+recorded on top of it, uncommitted. Where the commits below were made
+again meanwhile (`nv rebuild`), which records the same files on the new
+ones, the files that passed are committed as they are recorded there. These commits are meant to be made
 again before anyone else sees them:
 
 - `nv pending <dir>` lists the commits not pushed, oldest first: number,
   Git id and nv's, message, the conditions the files passed, and each path
   as `A`, `M` or `D`. `--wait` first waits until nothing more is coming
-  (the watcher has recorded every write, no run is under way) and says
-  whether what is on disk is committed or did not pass.
+  (the watcher has recorded every write, no run is under way, and what is
+  recorded stood still while the conditions ran) and says whether what is
+  on disk is committed or did not pass. While writes keep coming it does
+  not say that: it gives up a little before `NV_TIMEOUT` and says why.
 - `nv rebuild <dir> <commit> <message> [<commit> <message>...]` makes them
   again as fewer commits: each new one ends at a `<commit>` (its number, or
   the start of either id) and holds everything since the one before,
@@ -637,7 +694,7 @@ again before anyone else sees them:
   again); notes that wait together, because the conditions passed on
   none of the states in between, are one commit, under their lines
   joined by `; `, as is a line given for files committed under a note
-  already. Only a state the conditions passed on is a commit's end.
+  already, or a second line given before the files changed. Only a state the conditions passed on is a commit's end.
 - `nv publish <dir> [--message <line>]` waits as `nv pending --wait` does,
   makes the commits again with one ending at each note (what came after
   the last, under `--message`), and pushes. A `[body]` hook
@@ -686,10 +743,14 @@ else was added, not files that are only on disk. Until that commit is
 made, no sync or push goes ahead, whether the markers are still in the
 files or were edited out and not committed (`git rebase --abort`, which is
 `nv restore <dir> before-sync`, undoes the pull, its staging included).
-Anything staged with `git add` before a `git pull --rebase` makes it
-refuse, as Git's does; `nv sync` refuses only where the ref changed a
-staged path, whose staged copy would not have what the ref brings, and a
-push that landed and caught up unstages such a path and says so.
+A change not committed to a file Git tracks, staged with `git add` or
+not, makes `git pull --rebase` refuse, as Git's does, with Git's words
+and exit 128, before anything is fetched; what is not tracked does not.
+`nv sync` goes ahead over edits not committed and puts them back on top,
+still uncommitted, and refuses only where the
+ref changed a staged path, whose staged copy would not have what the ref
+brings; a push that landed and caught up unstages such a path and says
+so.
 
 A file a sync left with both versions is settled by whoever settles it,
 and the commit that holds the settling says so, as a Git trailer: which
@@ -716,9 +777,12 @@ forks, a developer agent that never runs a version control command, and
 beside it a committer agent that waits for the work, remakes the commits
 and pushes, all to one ref. `rounds.md` there has what each round found.
 
-Not done: a write
-that lands after a runner's last look and before it ends waits for the
-next write to be run on. A sync's own commit on the ref's tip leaves out
+A write recorded after a runner's last look and before it lets go of its
+lock finds a runner there and starts none; the runner, once it has let
+go, looks at what is recorded again and runs on it (or leaves it to a
+runner that took the lock meanwhile).
+
+Not done: a sync's own commit on the ref's tip leaves out
 a file the sync left with both versions. Its settling, when the
 conditions pass on it and it changes nothing but those files, goes into
 that commit as long as it is the last made here and not pushed: the
@@ -815,9 +879,8 @@ has moved, and what it then lists is against the commit nv knows. Only the histo
 more when Git goes elsewhere. A file stored through a filter is known to
 be as committed only until it is touched; after that nv, which compares
 bytes, calls it changed where Git would run the filter and call it the
-same. Of Git's configuration the system's file is not read, nor an
-`includeIf` under `hasconfig:`; `include.path`, the other kinds of
-`includeIf` and `GIT_CONFIG_COUNT` are.
+same. Of Git's configuration the system's file, `include.path`, every
+kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.
 
 ## The model
 
@@ -1104,7 +1167,9 @@ before:
   arrive at once, a merge made on a tip that moved is made again, up to
   sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its
-  attributes say; defined anywhere but the top file, it is not one.
+  attributes say; defined anywhere but the top file, it is not one. A
+  file new on both sides, which the ref's history says was not there at
+  the base, is merged on nothing, as Git and a sync merge it.
 - **What a workspace pushed is its own work, not a change of someone
   else's.** A file committed, edited again and then pushed stays as
   edited, the edit an unpublished change on the commit; a file committed
@@ -1433,6 +1498,49 @@ stay as they are. A server from before this takes each frame for a
 content and refuses every push of a new client ("names contents this
 repository was not sent"), and the client says so; a new server takes
 both.
+
+### What a ref may hold, and what a push looks like
+
+What the fifteenth round's server reviewer asked to have written down:
+
+- **Names.** Two names are one on a ref, and the second is refused, when
+  a file system that folds them takes them for one: case folded in full
+  (`ß` and `SS`, `ı` and `I`), composed and decomposed characters (APFS,
+  HFS+), the characters HFS+ leaves out of a name (U+200C to U+200F,
+  U+202A to U+202E, U+206A to U+206F, U+FEFF), and what NTFS drops or
+  stops at (dots and spaces at the end, a `:` and what follows). The check
+  of `.git`, `.nv` and a link at `.gitmodules` folds further, through
+  Unicode compatibility (`ｇｉｔ`) and NTFS's short names (`GIT~1`),
+  since a name that is any of those to some program is refused whether or
+  not a file system takes it so; two names of one ref are compared only
+  as file systems compare them. A backslash, a `:` stream, and NTFS's
+  reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
+  Windows, and Git takes them.
+- **A file where a directory is to be.** A change at `x/y` where the ref
+  has a file `x` replaces the file: `x` is gone from the tree that
+  follows, as when Git writes a directory where a file was.
+- **A rename only in case** (`README` to `readme`) in one commit is a
+  removal and an addition, and is pushed as one; two commits that each
+  hold one of the spellings, the first never removed, are refused.
+- **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
+  its body frames (a little-endian u32 of the length, then the bytes):
+  the `M` commits, oldest first, each on the one before; with
+  `stated=1`, one frame of JSON saying, for the paths the commits change
+  that `.gitattributes` merges by union, what each was at the chain's
+  base and the rules above it, so that the server can merge them; then
+  the contents the commits name. With `z=1` each content's frame (its
+  u32 counts what follows) starts with a byte: 0, and the bytes as they
+  are; or 1, a little-endian u32 of how many bytes the content holds
+  unpacked (not the length of what follows it), and the zstd frame, to
+  the frame's end. A zstd frame is one with nothing after it, no
+  dictionary, no checksum, a window of 16 MB at most, and exactly the
+  bytes it said it holds; anything else is refused (`server/unpacker`).
+  A client takes a frame the server hands it when it unpacks to exactly
+  the bytes it was said to hold, 16 MB at most, and those hash to the
+  content's name; what the server took, a client can read.
+- **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
+  the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
+  where no key has that label.
 
 ## Against Git, with writers in each other's way
 
@@ -2338,7 +2446,8 @@ items `TODO.md` lists, and these, fixed the same way:
   other as taken out and added**, and brought it back; two different edits
   of one list item were both kept. Both are conflicts. Only a list item
   that holds a place (`TBD`, `TODO`, `none yet`, `n/a`, `...`, `empty` and a
-  few more, alone, in brackets or emphasis or not: `(none yet)`, `*(empty)*`)
+  few more, alone, in brackets or emphasis or not: `(none yet)`, `*(empty)*`;
+  a bare `None`, `todo` or `empty` among other items is an item like them)
   may be put in place of by both sides, each with its own items; any other
   item replaced differently by the two, or taken out by one and replaced by
   the other, is a conflict. An item with a list of its own below it holds
@@ -2555,7 +2664,10 @@ file the rules do not leave out. Measured on a 4-core Linux VM, medians of
 
 (The reviewer's 0.9 s and 320 MB for the first were on their machine, under
 load; both binaries were measured here.) The `nv git status` row of the
-Linux tuning table above is from before this change.
+Linux tuning table above is from before this change. Both are also from
+before `nv git status` stopped copying and hashing every tracked path
+three times (see "Fixed since, of `nv git` and of rules"), and were not
+measured again.
 
 Fixed since (mizchi/newvcs#12): `switch`, `reset --hard` and `merge` of
 `nv git` killed half-way left some files of the other commit, the branch
@@ -2837,6 +2949,26 @@ rounds; cases 68 and 69):
 
 Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
 
+- **A hint names a command that works.** `add` of an ignored path told
+  the user to run `git config set advice.addIgnoredFile false`, which nv
+  refused and Git 2.43 does not have; `branch -` added a hint Git 2.43
+  does not give. Both are as Git 2.43 says them now, `advice.<name>` can
+  be set, and `advice.addIgnoredFile` set to false leaves the hint out
+  (case 89, which compares only whether a hint is given: a later Git, as
+  on the macOS runner, words them otherwise and gives more).
+- **`nv git status` no longer copies and hashes every tracked path three
+  times.** What it lists as untracked was found with three sets of every
+  tracked path, each path copied into them and hashed with SipHash, each
+  of a file's directories hashed again for every file in it, and a copy
+  made of every name a directory listed. The sets now borrow the paths
+  from the index, hash them as a look at the tree does (`PathHasher`), and
+  a file's directories stop at the first one already there. On 17,000
+  files in 850 directories with no Git beside the workspace (a 4-core
+  Linux VM, under other load): 123.5 million instructions to 73.9 million
+  (callgrind; Git takes 37.4 million), 32.0 ms to 27.4 ms (Git 21.3 to
+  23.9). Still behind Git there: what is left is a stat of each tracked
+  file and a listing of each directory, as Git does, at about twice
+  Git's cost per file.
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
   made a branch that pushed to origin's `main`, where Git's new branch
@@ -3164,6 +3296,29 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   name that is nothing, 128). And a `merge` or `pull` that would only
   move the branch forward prints `Updating <from>..<to>` before it finds
   an edited or untracked file in the way, as Git does.
+- **What a refusal says is Git's words** (case 86, the twelfth round's
+  wording). A name that is no revision and no file is followed by Git's
+  two lines on `--`, by every command that says so; named before `--`,
+  it is `bad revision` (`log`, `show`, `diff`), and the start of a branch
+  is `not a valid object name`. `show <rev>:<path>` of a file the work
+  tree has and the commit has not says it exists on disk; `mv` of what is
+  not there at all is a `bad source`. A path above the top of the tree is
+  Git's refusal, exit 128, naming the top, where it was refused as not
+  spoken (exit 125) by `add` and `rm`, read as a range by `log`, and
+  taken without a word by `diff -- ../x`, which printed nothing and
+  exited 0.
+- **What a killed command was writing in `.nv` is removed too.** A file
+  that says where the workspace stands was written beside itself, under a
+  name of its process (`.workspace.tmp<pid>`, `index.tmp<pid>`), and
+  renamed; a kill between the two left one for every kill (the twelfth
+  round saw two, and the eleventh two `.git-publishing.tmp*`; three kills
+  of `nv snapshot` left three). The first such write of the next command
+  lists `.nv` once and removes those of processes that are gone. Writing
+  them under `.nv/writing`, as the files of the tree are, was tried first
+  and dropped: making and clearing a directory there for every command
+  cost `snapshot --recorded` 8 to 15% on 2,000 files; the listing costs
+  1.5% (2,007 µs to 2,037 µs at best of eight runs of 300 snapshots with
+  nothing reported, this 4-core Linux VM).
 - **What a killed command was writing is removed.** A file is made under
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
@@ -3259,6 +3414,92 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   2.60 and 3.07 after; the first one after a checkout 3.26 ms before and
   2.82 after (once each). With the note taken away, the one that looks
   at everything took 69.4 ms, and the next 3.2.
+- **What an undo of a catching-up wrote over has a name, `before-undo`.**
+  An undo (`nv restore <dir> before-sync`, `git rebase --abort`)
+  records what is on disk before it writes over it, and said under
+  which id. Killed once it was done and before it said so (after a kill
+  of its own, finished by the next run), the id was in `nv log` and
+  nowhere else, and the undo run again said the workspace "has
+  committed since it last caught up". The state is named `before-undo`
+  before the undo is done (and the name is taken away by an undo that
+  kept nothing, so that it never names an earlier one's), and an undo
+  run where the workspace already stands where it stood before the
+  catching-up says that, and names the state: `nv restore <dir>
+  before-undo` goes back to it. A writer cannot give that name with
+  `nv mark`, in any case (a file system that folds case takes
+  `BEFORE-UNDO` for the same file); one given before this version is
+  written over by the next undo that keeps something. A review of the
+  pull request found two ways the name could say what was not so: an
+  undo of a clean catching-up, killed once it had moved the workspace
+  back and run again, compared what it went from with where the
+  workspace stood after the kill, and named the ref's tip as kept; it
+  compares with where the workspace stood when the undo began, as the
+  note says. And an undo that could not take an earlier undo's name
+  away went on to say it was done; it stops there now, to be run again.
+- **A checkpoint's message and what ran on it are told apart.** A
+  commit the runner made says in its message what passed on its files;
+  put on top of other commits by a sync or a rebuild, its files are
+  others, and `nv pending` listed it as "checkpoint: unit passed
+  (conditions not run on it)". It says now that nothing ran on it as it
+  is, and that what its message says passed on it before it was moved.
+- **Waiting is not settled while writes come.** With a writer that never
+  stopped, `nv pending --wait` said "settled", and that
+  `.nv/checks/runner.log` would say why the conditions were not run,
+  which it did not: a watcher that had not caught up was taken for none,
+  and a runner started for one state was taken to have answered for the
+  next. Now a watcher that has not said it caught up, or a head that
+  moved since the runner was started, is writes still coming, and the
+  wait goes on until its limit, a little short of the command's own, and
+  says then that writes kept coming. A runner whose every run found the
+  files changed under it (twenty rounds) says so in its log. And what is
+  recorded has to have stood still for half a second (judged from when
+  the workspace last said where it stands, so a workspace left alone
+  waits for nothing more): a watcher may say it caught up between two
+  writes of a writer that has not stopped, as CI on macOS showed, where
+  events come in batches, and a writer with 50 ms between writes showed
+  on Linux too.
+- **`git pull --rebase` over an edit not committed is refused, as in
+  Git.** It went ahead as `nv sync` does, and where the edit clashed with
+  the ref, it said what to do in nv's verbs, and `git rebase --continue`
+  there was not spoken; Git refuses such a pull ("You have unstaged
+  changes"). It refuses now over any change to a tracked file, staged or
+  not, read as `git status` reads it, with Git's lines and exit code. A
+  pull that stopped, an undo of one or an arrival cut short is still
+  finished or undone by the verbs it was before. The thirteenth round's
+  second pass also saw a pull with a new file staged go ahead once, after
+  a push whose answer was lost; that was not made again, and the refusal
+  no longer depends on nv's note of what was staged.
+- **`merge_cst.py` took a list item that is an everyday word for a
+  placeholder** (`- None` among states, `- todo` among columns), and kept
+  both sides' edits of it. Of the words that hold a place, those that are
+  as often an item of their own (`none`, `todo`, `empty`, `na`, `-`,
+  `wip`) hold one only alone in their list, or in brackets or emphasis
+  (`(none)`, `_todo_`); among other items, bare, both sides changing one
+  is a conflict, as for any item. `TBD`, `(none yet)`, `n/a` and `...`
+  hold a place wherever they are.
+- **A command a signal stops ends by that signal.** Once a child of
+  nv's has run (a condition, a driver, a hook), a signal is acted on by
+  a thread of its own, which stops the children and then ends nv by the
+  signal. A command whose own work ended meanwhile, done or failed for
+  being interrupted, ended first with its own code: a sync stopped by
+  SIGHUP exited 2. It waits for that thread now, and ends by the signal
+  (`NV_PAUSE_AT` takes several points between commas, which is how the
+  test holds the two at once).
+- **A date in a commit's header is read as Git's fsck reads it.** A
+  header with two spaces before the date, or a tab, was refused on both
+  sides, where Git takes it (it never writes one): fsck takes spaces and
+  tabs before the date. A sign, another white space (VT, FF, CR) or a
+  date padded with a zero after them (`0123`; the date `0` itself is
+  taken) it calls a bad date, which both sides first took
+  as well (a review of the pull request; Git 2.43's `fsck --strict`,
+  asked of each). Both sides read it as Git does now, and `nv git log` shows such a commit as Git does (reads case 04).
+  Git itself was then asked of the 3,000 headers of
+  `tests/header-cases.txt` (`git hash-object -t commit`, which runs
+  fsck's checks): 2,968 verdicts are the same, none taken by nv that Git
+  refuses, and the 32 Git takes and nv refuses are all of one kind, kept
+  on purpose: a second `committer` line, or a `tree` or `parent` line,
+  after the committer (a `parent` line there once gave every client a
+  parent the ref did not have). Before the change, 62 differed.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
@@ -3337,6 +3578,30 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   writes objects is older than this change, and was not measured again:
   oxc and the other repositories were not at hand.
 
+Fixed since, of checkpoints (the first reviewer given them, fourteenth
+round, each with a test that failed first in `tests/checks.rs`, or
+`tests/agent.rs` for notes):
+
+- **A file changed and put back during a run is no checkpoint.** The
+  files at the end were the state the run began on, and the state was
+  named `checkpoint-<name>`, and committed with `each`, though the
+  conditions had seen something else. Reproduced with a hook, with the
+  watcher and with nothing reporting.
+- **Files that passed are committed though history below them was made
+  again.** `nv rebuild` while a run was under way recorded the same files
+  on the new commits; the runner, not finding its state among those since
+  the last commit, committed nothing, and `nv pending --wait` said
+  settled.
+- **The conditions are not run twice at once.** `nv checkpoint` while the
+  runner behind a write ran ran them beside it, and, the runner having
+  committed the state first, exited 2 though everything had passed.
+- **A second note at one state joins the first.** It took its place,
+  where a second line for files committed under a note joined it.
+- **`nv.toml` says what is wrong with it.** Unknown keys were read as
+  nothing, so that `afetr` ran a condition before the one it waited for
+  and `[commit] eahc` committed nothing; `run = ""` passed; `auto =
+  "yes"` was false; `timeout = 1.5` was said to be "not a number".
+
 Fixed since, of the server (what `TODO.md` kept of the same rounds):
 
 - **A ref whose whole history is on the server answers for what was
@@ -3348,6 +3613,28 @@ Fixed since, of the server (what `TODO.md` kept of the same rounds):
   list union, and a file that was not at the base was merged from what
   the push said it had been. Silence there is now absence, except below
   a directory set whole, whose files the history does not list.
+- **A union file new on both sides was refused**, where Git merges it on
+  nothing: 8 of 1,100 random union pushes of the thirteenth round's third
+  pass. A random tester of two writers against a server (one to three
+  commits a side, some pushes at once, a file of the same name now and
+  then added by both) saw a push refused in 47 of 480 rounds, every one
+  over such a file. The server now merges it on an empty base, where the ref's
+  history says the path was not at the base (or is silent, before the ref
+  began), with the bytes a sync makes. The tester again, with this and
+  the move to `gix-merge` 0.24 (above): no push refused in 560 rounds,
+  and each list merged from one commit a side `git merge-file --union`'s
+  bytes, whichever side it takes first.
+- **A ref's spellings are folded as the server folds names now.** The
+  server keeps each ref's paths under their fold, to refuse a push that
+  adds `a.` beside `a` or `Docs` beside `docs`. Names kept before the
+  twelfth round's NTFS folding were kept under the older fold, and a name
+  the newer one takes for them was looked up under a key nobody had. The
+  table now says which fold wrote it, and a server whose fold is newer
+  folds it again the first time it opens the repository, a thousand rows
+  at a time into a table that then takes the old one's place (one read
+  of a setting each time after). Two names of one ref that the newer fold
+  takes for one were both on the ref already; one is kept, and pushes of
+  the other spelling are refused from then on.
 - **A push that starts a ref on history the server lacks says so.** A
   workspace that stands on commits imported from Git sends what it made
   since, and the ref begins on a commit the server was never given: by
@@ -3524,6 +3811,98 @@ again in the second Git's index had recorded it in, with the same size,
 was left out of `nv commit`, because nv's copy of Git's index was newer
 than its records and Git took the file for unchanged.
 
+### The fifteenth round, and a model of going back
+
+Four reviewers who had not written the code: one at the server with its
+address alone, one driving syncs between writers at random, one
+recording at random against a model of the files of its own, one with
+real Git in a twin directory. Beside them, `formal/loss`: a model in TLA+
+of recording, committing, pushing, syncing, setting aside and going back,
+with a kill inside each command that writes files, and three invariants:
+no edit of anyone's is lost, nothing someone else pushed is undone without
+`before-sync`, and nothing written is lost to what a command left half
+done. Its README says what it holds, how far it was checked, and which of
+nv's choices each counterexample needs. Each fix below has a test that
+failed first.
+
+Found by the model and the sync reviewer together:
+
+- **A workspace whose own records reach the root went back past a sync.**
+  The writer of a ref's first commit, or any workspace that recorded
+  every state below one, could restore a state from before its last sync:
+  its files on top of what came were a revert of the other writers' work
+  that nobody asked for. Whether a state is the workspace's own to go back
+  to now counts what it made, never what a sync brought, and reaching the
+  root is not enough.
+- **A setting aside killed half-way left the ref's files on the
+  workspace's own commit.** `nv restore <dir> pushed` killed after the
+  files were written left the head where it was; the next snapshot took
+  the ref's files for a change of the workspace's. It is now one write:
+  a note before the first file, the head and the index after the last.
+- **A restore killed half-way was recorded as it stood.** The next
+  snapshot took the half-written files for an edit of the old head, and a
+  later restore over it undid someone else's work. A restore notes what
+  it goes to before it writes (`.nv/restoring`); until the same restore
+  is run again and finishes, nothing is recorded, and every command says
+  how to finish it. An edit made in between is kept, as a state of its
+  own, by the restore that finishes.
+
+Found by the sync reviewer:
+
+- **A stop after a push that never reached the server outlived its
+  settling.** A push killed before it was sent, another writer's change to
+  the same line, and a sync that stopped there: the commit the sync stopped
+  at was not taken for one to complete, since a push not heard back from
+  might have carried it, though the sync had made it again on top of the
+  ref. `git commit -m` made a commit of its own, and the notes of the stop
+  stayed, to name old commits in a later settling's trailer. Only a commit
+  that push carried is held back now.
+- **A push not heard back from left no way out where the ref had removed
+  its file.** Push and sync advised setting the work aside, which was
+  refused while the push might still land, and stayed refused. A push now
+  sends the push not heard back from again, as it was, after the same
+  position: the server answers one that landed with where it landed, and
+  checks one that did not against everything since, which only grows. A
+  refusal means it never lands, and the note goes; landed, it is found on
+  the ref as before.
+
+Found by the server reviewer:
+
+- **Names HFS+ takes for one were two on a ref.** HFS+ leaves out of a
+  name the characters Unicode ignores (U+200C to U+200F, U+202A to
+  U+202E, U+206A to U+206F, U+FEFF), and `ı` folds to `i` after NFKC there;
+  `.gıt` was a name a tree could have and macOS writes as `.git`. Both
+  sides fold them out now (`manifest::fold_name`, `folded` in
+  `server/src/commit.ts`, fold version 3, which a server applies to a
+  ref's kept names the first time it opens it).
+- **A rename only in case within one commit was refused** by the server's
+  decoder, which took the removal and the addition for two spellings on
+  one ref. A removal is not a spelling.
+- **A content whose zstd frame carries a wrong checksum was taken.** The
+  server's unpacker does not read a checksum; the client's does, and
+  refused the content on every clone of the ref after it. A client never
+  makes one (a content's name is its checksum), and the server now refuses
+  a frame that says it has one.
+
+Found by the reviewer recording at random:
+
+- **A copy made with `cp -a` lost an edit** whose size and time had been
+  put back (below, under "Not done").
+- **`--recorded` trusted a watcher that could not be started.** One meant
+  to run that would not start (a directory nv may not list) was taken for
+  no watcher at all: every write was believed reported, after half a
+  minute of waiting for it, and a mark named a state without an edit on
+  disk. Such a watcher is not believed now, and the command walks; one
+  that ends as it starts is not waited for.
+- **A restore stopped half-way at a directory it could list and not go
+  into** (mode 644): what came before it was written. Such a directory is
+  found before the first file now, as one that cannot be listed is.
+- **A checkout of part of a tree refused its commit's id**, where `base`
+  named it. What `base` and `pushed` name is taken by id too.
+
+What the round left as it is: commands that only look write caches and
+notes in `.nv` (under "Not done").
+
 ## Why these choices
 
 Measured on real histories before any of this was written (the tools are
@@ -3667,7 +4046,9 @@ none of it and says nothing: part of a listing reads as all of one.
 - After a push that was not heard back from, `restore pushed`, `restore before-sync` and
   `nv git commit --amend` are refused until the workspace knows where it stands: a push that
   is answered, or a sync that finds the push's commits on the ref. A push that never reached
-  the server is known only by pushing again.
+  the server is known only by pushing again, which sends it again as it was and hears whether
+  it lands or is refused; a sync does not send it, and leaves the workspace unsure. A commit
+  a sync made again on top of the ref is not one the push carried, and settles as any.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case both
@@ -3757,8 +4138,6 @@ none of it and says nothing: part of a listing reads as all of one.
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only
   the case, then `reset --soft`, is published as a removal.
-- A command killed while it writes where the workspace stands can leave a
-  temporary file in `.nv` (one at most of each kind).
 - A reviewer of the ninth round once saw a killed push leave an
   uncommitted edit as a commit; 500 tries on a later build, and 520 rounds
   on this one (a new file and an edit uncommitted, the push killed at a
@@ -3783,9 +4162,32 @@ none of it and says nothing: part of a listing reads as all of one.
   workspace, is.
 - `nv fork` fails when the tree holds a file or directory that may not be
   read.
-- A file rewritten with its size and time put back *while* a copy of the
-  workspace is made by something other than `nv fork` (`cp -a`) can go
-  unseen in the copy.
+- A command given `--recorded` waits at most 2 s for a running watcher to
+  say it has caught up, and up to 30 s for one it starts (less when the
+  watcher ends as it starts); a watcher that does not answer, or one meant
+  to run that cannot be started, is not believed, and the command looks
+  at every file. `--tracked` waits for nobody: it looks at every file the
+  index knows itself. A reported `.gitignore` or `.nv/exclude` makes the
+  next look a look at everything, since what is left out changed.
+- A file nv tracks that it may no longer read is kept in each new state
+  as it was last recorded, and said on stderr; it is not taken for gone.
+- A copy of the workspace made by something other than `nv fork` (`cp -a`)
+  reads every file the first time it is looked at, as Git does in a copy:
+  its index says nothing anybody brought up to date, and a file edited with
+  its size and time put back is told apart only by the time it last
+  changed, which a copy does not keep (fifteenth round: one copy in eight
+  lost such an edit). A fork brings its index up to date before it copies,
+  and trusts it.
+- A command that only looks leaves what is recorded as it was, and may
+  still write in `.nv` what can be worked out again from it: the tree of a
+  commit (`objects.seg`, `roots.map`), Git's id of an object (`git.map`),
+  the times of files the index learnt by looking (`index.log`), the store's
+  `.idx` files, and, under `nv git`, the note of snapshots set aside to
+  show them as Git would (`folded`), which nv's own commands take up again.
+  `since --recorded` starts a watcher that should be running. None of it
+  is a state, a change or a ref; all of it is a cache or a note, and a
+  store copied before and after holds the same states, though not the
+  same bytes.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
@@ -3823,7 +4225,23 @@ none of it and says nothing: part of a listing reads as all of one.
   (the macOS job's Git and the Linux one's disagreed, which is how it was
   found).
 - `~N` counts recorded states, not restores: a restore is undone with the
-  id it printed, not with `~1`.
+  id it printed, not with `~1`. Nor syncs: `~0` is the newest state the
+  workspace recorded, which after a sync is not where it stands, so that
+  after two snapshots and a sync `~1` is the first snapshot.
+- A push that had to catch up first (its commits put on a newer tip by
+  the server, or a sync before it) leaves no sync to undo: `before-sync`
+  undoes `nv sync` and `git pull`, and says there is nothing after a
+  push. Undoing a sync moves what the workspace believes of the ref back
+  with it (`origin/<ref>` included); it is the one way a ref goes back as
+  a workspace sees it, and only to where that workspace saw it before.
+- A state set aside by `nv restore <dir> pushed` holds the commits that
+  were not pushed: restoring it puts the workspace back on them, its last
+  commit included, as it was before it set them aside, and an amended
+  commit set aside comes back as it was set aside.
+- After `nv sync` stops, Git's verbs go on as at a `pull --rebase` that
+  stopped: `git add` the settled file and `git rebase --continue`, or
+  `git commit -m <message>`; while a file is not yet added both refuse,
+  with Git's words for a commit with unmerged files.
 - The server keeps each content compressed by itself (35 MB where Git's
   pack is 17, for 300 commits of oxc): the delta chains of the local store
   do not exist there, a large file sent by itself is kept as it is, and

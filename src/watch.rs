@@ -89,12 +89,17 @@ pub fn start(root: &Path) -> Result<String> {
   // A session of its own: closing the terminal it was started from does not stop it.
   // SAFETY: `setsid` is safe to call between fork and exec.
   unsafe { command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
-  let child = command.spawn().map_err(|e| format!("cannot start a watcher: {e}"))?;
+  let mut child = command.spawn().map_err(|e| format!("cannot start a watcher: {e}"))?;
   let asked = Instant::now();
-  let ready = || std::fs::read_to_string(meta.join("watch.pid")).is_ok_and(|pid| pid.trim() == child.id().to_string());
+  let id = child.id().to_string();
+  let ready = || std::fs::read_to_string(meta.join("watch.pid")).is_ok_and(|pid| pid.trim() == id);
   while !ready() {
     if asked.elapsed() > Duration::from_secs(30) {
       return Err(format!("the watcher did not come up; see {}", meta.join("watch.log").display()));
+    }
+    // One that ended before it was ready never will be (fifteenth round: waited for all the same).
+    if let Ok(Some(ended)) = child.try_wait() {
+      return Err(format!("the watcher ended as it started ({ended}); see {}", meta.join("watch.log").display()));
     }
     std::thread::sleep(Duration::from_millis(2));
   }
@@ -158,25 +163,60 @@ pub fn ensure(root: &Path) {
 /// False when a watcher is there and did not say it has caught up: what is recorded may then
 /// lack a write, and the caller looks at every file instead of trusting it.
 pub fn settle(root: &Path) -> bool {
+  match caught_up(root, Duration::from_secs(2)) {
+    Caught::Behind => {
+      eprintln!("nv: the watcher has not caught up with what was written; looking at every file instead of trusting what was reported");
+      false
+    }
+    // `ensure` said why it could not be started.
+    Caught::Down => false,
+    Caught::Unwatched | Caught::Yes => true,
+  }
+}
+
+/// Where a watcher stands against the writes made so far.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caught {
+  /// Nothing watches this workspace, and nothing is meant to.
+  Unwatched,
+  /// The watcher said it has recorded every write made before it was asked.
+  Yes,
+  /// A watcher is there and did not say so within the time given: writes are still coming, or it
+  /// is slow.
+  Behind,
+  /// A watcher is meant to be running, is not, and could not be started: nobody has reported
+  /// what was written, and asking again will not change that.
+  Down,
+}
+
+/// Ask the watcher, if one is running (and start one that should be), whether it has recorded
+/// every write made so far, waiting at most `within` for its answer. Says nothing.
+pub fn caught_up(root: &Path, within: Duration) -> Caught {
   ensure(root);
   let meta = root.join(".nv");
   if !alive(root) {
-    return true;
+    // Meant to be running and not: nobody has reported what was written since it stopped
+    // (fifteenth round: taken for a workspace nobody watches, and every write believed reported).
+    return if expected(root) { Caught::Down } else { Caught::Unwatched };
   }
-  let question = meta.join(format!("asked-{}", std::process::id()));
+  // A name no later question of this process takes: the watcher removes a question by its name,
+  // and one asked again after a time-out must not be removed as the old one (a review of
+  // mizchi/newvcs#44).
+  static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  let question = meta.join(format!("asked-{}-{n}", std::process::id()));
   if std::fs::write(&question, b"").is_err() {
-    return false;
+    return Caught::Behind;
   }
   let asked = Instant::now();
-  while question.exists() && asked.elapsed() < Duration::from_secs(2) {
+  while question.exists() && asked.elapsed() < within {
     std::thread::sleep(Duration::from_millis(2));
   }
   if question.exists() {
     let _ = std::fs::remove_file(&question);
-    eprintln!("nv: the watcher has not caught up with what was written; looking at every file instead of trusting what was reported");
-    return false;
+    return Caught::Behind;
   }
-  true
+  Caught::Yes
 }
 
 pub fn watch(root: &Path, author: &str) -> Result<()> {

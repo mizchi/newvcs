@@ -704,3 +704,16 @@ fn a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed() {
   assert_eq!(ok(&dir, "git log -1 --format=%s"), "nine", "{said}");
   assert_eq!(ok(&dir, "git show HEAD:a.txt"), "a9");
 }
+
+/// A file the user took out of Git with `git rm --cached`, edited too: the removal is the user's,
+/// staged by them, and `nv commit` neither publishes the edit nor puts the file back in Git's
+/// index (fifteenth round: it committed the edit, and the file was tracked again).
+#[test]
+fn a_removal_the_user_staged_of_an_edited_file_is_theirs() {
+  let dir = adopted("rm-cached-edited");
+  ok(&dir, "echo e > e.txt && git add e.txt && git commit -qm e");
+  ok(&dir, "echo edited >> e.txt && git rm -q --cached e.txt && echo b > b.txt && $NV commit . nv >/dev/null; sleep 1.2");
+  assert_eq!(ok(&dir, "git status --porcelain | tr ' ' _"), "D__e.txt\n??_e.txt");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "A\tb.txt");
+  assert_eq!(ok(&dir, "cat e.txt"), "e\nedited");
+}

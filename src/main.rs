@@ -282,6 +282,14 @@ fn opened(dir: &str) -> Result<(Workspace, Store)> {
 /// Write the body of each of these commits (not pushed, oldest first) with the `[body]` hook,
 /// under its summary line, of its change on the one before; where the hook gives none, the commit
 /// keeps what it had, and that is said. The commits made again.
+/// End with a code of its own, where nothing else is coming: a signal that has come ends the
+/// process by itself first (a review of mizchi/newvcs#44: a checkpoint whose conditions failed
+/// could end with 1 while a stop by a signal was under way).
+fn exit(code: i32) -> ! {
+  newvcs::limits::yield_to_a_signal();
+  std::process::exit(code)
+}
+
 fn write_bodies(store: &mut Store, ws: &mut Workspace, hook: &newvcs::checks::Hook, ids: &[newvcs::Id]) -> Result<Vec<newvcs::Id>> {
   let mut again = Vec::new();
   let mut parent = match ids.first() {
@@ -485,7 +493,15 @@ fn run(args: &[String]) -> Result<()> {
     "status" => {
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
       // Snapshots a look in Git's terms set aside are what status lists against, as ever.
-      if ws.root.join(".nv").join("folded").exists() {
+      // `unfold` also takes back a workspace a machine that went down left naming a snapshot the
+      // store lost, before anything is listed against it: only where a snapshot is named, so that
+      // a workspace at its commit opens no store to be listed. And where the index is of another
+      // boot or the workspace's file was taken from its copy: the index may be ahead of the head.
+      if ws.root.join(".nv").join("folded").exists()
+        || ws.head != ws.base
+        || ws.fell_back
+        || newvcs::index::Index::of_another_boot(&ws.root.join(".nv"))
+      {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }
@@ -685,10 +701,10 @@ fn run(args: &[String]) -> Result<()> {
         newvcs::checks::run_until_still(&root, &config, AUTHOR)?;
         return Ok(());
       }
-      let run = newvcs::checks::run(&root, &config, AUTHOR)?;
+      let run = newvcs::checks::run_alone(&root, &config, AUTHOR)?;
       eprint!("{}", run.said());
       if !run.passed() {
-        std::process::exit(1);
+        exit(1);
       }
       let config = &run.config;
       if let Some(hook) = &config.message
@@ -725,7 +741,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("{}", describe(&synced, &ws.root));
         if !synced.conflicts.is_empty() {
           eprintln!("nv: settle those files, then `nv publish` again");
-          std::process::exit(1);
+          exit(1);
         }
         if workspace::unheard_push(&ws).is_some() {
           return Err("the last push from this workspace was not heard back from, and the ref does not say whether it landed: `nv push <dir>` sends it again".to_string());
@@ -815,7 +831,7 @@ fn run(args: &[String]) -> Result<()> {
               }
               println!("{}", describe(&synced, &ws.root));
               eprintln!("nv: the commits are made, and not pushed: settle those files, then `nv publish` again");
-              std::process::exit(1);
+              exit(1);
             }
           }
           Err(why) => return Err(why),
@@ -880,7 +896,16 @@ fn run(args: &[String]) -> Result<()> {
         let message = said.split_once("\n\n").map_or("", |(_, m)| m).trim();
         let first = message.lines().next().unwrap_or_default();
         let (git, passed) = described(&mut store, &ws.root, id)?;
-        let passed = if passed.is_empty() { "conditions not run on it".to_string() } else { format!("passed {}", passed.join(", ")) };
+        // A message the runner made up says what passed on the files it was made of; with nothing
+        // run on its files as they are, it was put on top of other commits since.
+        let passed = match passed.is_empty() {
+          true if first.starts_with(newvcs::checks::PROVISIONAL) => {
+            "not run on it as it is now: what its message says passed on it before a sync or a rebuild put it on top of other commits"
+              .to_string()
+          }
+          true => "conditions not run on it".to_string(),
+          false => format!("passed {}", passed.join(", ")),
+        };
         println!("{:>3}  git {git}  nv {}  {first}  ({passed})", n + 1, &hex(id)[..12]);
         let before = match commit.parents.first() {
           Some(parent) => newvcs::commit::root_of(&mut store, parent)?,
@@ -1000,7 +1025,8 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
         eprintln!("nv: {done}");
       }
-      let kept = done.kept.map(|id| format!("; what was on disk is kept as {}", hex(&id))).unwrap_or_default();
+      let named = if arg(2)? == "before-sync" { format!(" (`{}`)", workspace::BEFORE_UNDO) } else { String::new() };
+      let kept = done.kept.map(|id| format!("; what was on disk is kept as {}{named}", hex(&id))).unwrap_or_default();
       println!(
         "restored to {}: {} files written, {} removed, in {:.1} ms{kept}",
         &hex(&target)[..12],
@@ -1251,7 +1277,7 @@ fn run(args: &[String]) -> Result<()> {
         println!("the conditions are run on what landed: `nv pending <dir> --wait` says how they end");
       }
       if !done.synced.conflicts.is_empty() {
-        std::process::exit(1);
+        exit(1);
       }
     }
     "sync" => {
@@ -1264,7 +1290,7 @@ fn run(args: &[String]) -> Result<()> {
         && !workspace::staged_apart(&mut store, &ws)?.is_empty()
       {
         eprintln!("error: cannot pull with rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.");
-        std::process::exit(128);
+        exit(128);
       }
       let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
@@ -1289,7 +1315,7 @@ fn run(args: &[String]) -> Result<()> {
       }
       // As `git pull` does: a sync that left something for a person does not look like one that did not.
       if !done.conflicts.is_empty() {
-        std::process::exit(1);
+        exit(1);
       }
     }
     "fetch" => {
@@ -1422,7 +1448,7 @@ fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
   eprintln!(
     "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), {committed}, and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
   );
-  std::process::exit(1);
+  exit(1);
 }
 
 fn describe(s: &remote::Synced, root: &Path) -> String {
@@ -1804,7 +1830,7 @@ fn main() -> ExitCode {
         eprintln!("{why}");
         return ExitCode::from(2);
       }
-      Ok(Some(config)) if !config.checks.is_empty() => match newvcs::checks::run(&top, &config, AUTHOR) {
+      Ok(Some(config)) if !config.checks.is_empty() => match newvcs::checks::run_alone(&top, &config, AUTHOR) {
         Ok(run) if run.passed() => {
           let _ = GATED.set(run.state);
         }
@@ -1865,6 +1891,7 @@ fn main() -> ExitCode {
   let done = run(&args);
   // (For a test to have the command's time run out here, with what it found not yet written.)
   newvcs::limits::pause_at("found");
+  newvcs::limits::yield_to_a_signal();
   drop(_lock);
   // What it said and could not write is how it ends, where it had otherwise done what was asked.
   let done = match (done, newvcs::output::settle()) {
@@ -1910,7 +1937,7 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
   // The rebase a pull with --rebase began, where its settling waits: finished by committing the
   // settling, under the message of the commit it completes, or undone as the sync is undone.
   if verb == "rebase" {
-    let waiting = workspace::settles_into(&root).is_some() || !workspace::unsettled(&ws).is_empty() || workspace::undoing(&ws).exists();
+    let waiting = workspace::undoing(&ws).exists() || workspace::settles_into(&root).is_some() || !workspace::unsettled(&ws).is_empty();
     let dir = root.to_string_lossy().into_owned();
     return match options.iter().map(String::as_str).collect::<Vec<_>>()[..] {
       // What was added completes the commit, as Git's index does: not whatever else the
@@ -1956,6 +1983,19 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
       Ok(Some(nv))
     }
     "pull" if plain.iter().any(|o| rebase(o)) => {
+      // Refused over changes not committed, as Git refuses it, before anything is fetched. Not
+      // at a pull that stopped, where what was settled is added and committed, or the pull undone;
+      // nor where one was cut short, which this finishes from what it recorded.
+      // The notes first: the list of files to settle is cut to those still marked as it is read,
+      // which an undo cut short, half way back to before the sync, must not see done.
+      let stopped = workspace::undoing(&ws).exists()
+        || workspace::arriving(&ws).exists()
+        || workspace::settles_into(&root).is_some()
+        || !workspace::unsettled(&ws).is_empty();
+      if !stopped && let Some(refusal) = newvcs::gitcli::refusal_to_rebase(&root)? {
+        eprintln!("{refusal}");
+        exit(128);
+      }
       let mut nv = vec!["sync".to_string(), dir];
       if options.iter().any(|o| quiet(o)) {
         nv.push("--quiet".into());

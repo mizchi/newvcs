@@ -25,6 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, pathOk } from "./commit.ts";
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { LIVE, refoldLive, spellNames, type Sql, unspell } from "./live.ts";
 
 /// What a key may do in a repository. Writing includes reading.
 export type May = "read" | "write";
@@ -51,7 +52,8 @@ export type Attested = { union: { path: string; base: Stated | null }[]; attribu
 export type UnionPlan = {
   tip: string;
   tipSeq: number;
-  paths: { path: string; mode: number; base: string; theirs: string; chain: (string | null)[] }[];
+  /// `base` is `null` for a path new on both sides: merged on nothing, as Git merges it.
+  paths: { path: string; mode: number; base: string | null; theirs: string; chain: (string | null)[] }[];
   attributes: { dir: string; id: string }[];
   contents: Placed[];
 };
@@ -95,8 +97,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS trees (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tree_entries (tree BLOB NOT NULL, name TEXT NOT NULL, child BLOB NOT NULL, dir INTEGER NOT NULL, PRIMARY KEY (tree, name)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tree_depth (id BLOB PRIMARY KEY, deepest INTEGER NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS live (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS live_by_path ON live (ref, path);
+      ${LIVE}
       CREATE TABLE IF NOT EXISTS path_index (ref TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, mode INTEGER, id BLOB, PRIMARY KEY (ref, path, seq)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS indexed (ref TEXT PRIMARY KEY, since INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS links_awaited (id BLOB PRIMARY KEY) WITHOUT ROWID;
@@ -111,6 +112,8 @@ export class Repo extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
     `);
+    // The spellings of a ref kept under an older fold than this build's are folded again.
+    refoldLive(this.ctx.storage.sql as unknown as Sql);
   }
 
   /// What the bearer of a key may do here: the key is known by its hash, never kept itself.
@@ -418,13 +421,15 @@ export class Repo extends DurableObject<Env> {
       const indexedBase = atBase(path);
       const said = stated.get(path) ?? null;
       if (indexedBase !== undefined && !sameAs(indexedBase, said)) return { why: `${path} was not at the base what the push says` };
-      if (said === null) return { why: `${path} is new on both sides` };
-      const baseEntry = unhexed(said);
+      // New on both sides: merged on nothing, as Git and a sync merge it (third pass of the
+      // thirteenth round: 8 of 1,100 union pushes were refused for it). Only where the ref's
+      // history says it was not there, or is silent, which the check above has made sure of.
+      const baseEntry = said === null ? null : unhexed(said);
       const changes = commits.map((c) => c.changes.find((x) => decoder.decode(x.path) === path));
       if (changes.some((c) => c && (!c.entry || c.entry.mode !== theirs.mode))) return { why: `${path} is removed or changes mode` };
-      if (baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
-      plan.paths.push({ path, mode: theirs.mode, base: hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
-      wanted.push(baseEntry.id, theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
+      if (baseEntry && baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
+      plan.paths.push({ path, mode: theirs.mode, base: baseEntry && hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
+      wanted.push(...(baseEntry ? [baseEntry.id] : []), theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
       for (const dir of attributeDirs(path)) dirs.add(dir);
     }
     // The rules are the ones the pusher started from, and still the ref's: where they moved since
@@ -498,32 +503,15 @@ export class Repo extends DurableObject<Env> {
   /// one would be written on, or through, the other, and no one could sync the ref there. The
   /// directories on the way count, and so do the entries of a directory set whole.
   private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null): void {
-    const sql = this.ctx.storage.sql;
-    // What was at the path, and below it, is gone: replaced or removed. Two statements, each on
-    // the index by path: joined by `OR`, the delete read the whole table, once for every path of
-    // a push, and a push of many paths took the square of their number (twelfth round).
-    sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, path);
-    sql.exec("DELETE FROM live WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
+    const sql = this.ctx.storage.sql as unknown as Sql;
+    unspell(sql, ref, path, !entry);
+    if (!entry) return;
     const parts = path.split("/");
-    if (!entry) {
-      // A directory left with nothing in it is gone as well.
-      for (let n = parts.length - 1; n >= 1; n--) {
-        const dir = parts.slice(0, n).join("/");
-        if (sql.exec("SELECT 1 FROM live WHERE ref = ? AND path > ? AND path < ? LIMIT 1", ref, dir + "/", dir + "0").toArray().length > 0) break;
-        sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, dir);
-      }
-      return;
-    }
     const names = parts.map((_, n) => parts.slice(0, n + 1).join("/"));
     if (entry.mode === MODE_DIR) {
       for (const row of sql.exec<{ name: string }>("SELECT name FROM tree_entries WHERE tree = ?", entry.id).toArray()) names.push(`${path}/${row.name}`);
     }
-    for (const name of names) {
-      const key = folded(name);
-      const had = sql.exec<{ path: string }>("SELECT path FROM live WHERE ref = ? AND folded = ?", ref, key).toArray()[0];
-      if (had && had.path !== name) throw new Error(`the ref has \`${had.path}\`, which macOS and Windows take for \`${name}\``);
-      if (!had) sql.exec("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, key, name);
-    }
+    spellNames(sql, ref, names);
   }
 
   /// Refuse, of directories to be set whole, one with a file below it this repository was not

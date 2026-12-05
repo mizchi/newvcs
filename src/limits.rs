@@ -89,8 +89,13 @@ pub fn command() -> Option<Duration> {
 /// Take an exclusive `flock` on `file`, waiting at most `lock_wait()`. `what` names the lock for
 /// the message when the wait is given up.
 pub fn lock(file: &std::fs::File, what: &str) -> Result<()> {
+  lock_within(file, what, lock_wait(), "NV_LOCK_TIMEOUT sets how long to wait; 0 waits for ever")
+}
+
+/// The same, waiting at most `limit` (none: for ever); `how` says in the message what sets it.
+pub fn lock_within(file: &std::fs::File, what: &str, limit: Option<Duration>, how: &str) -> Result<()> {
   let fd = file.as_raw_fd();
-  let Some(limit) = lock_wait() else {
+  let Some(limit) = limit else {
     // SAFETY: the descriptor is open for as long as `file` is.
     return match unsafe { libc::flock(fd, libc::LOCK_EX) } {
       0 => Ok(()),
@@ -110,7 +115,7 @@ pub fn lock(file: &std::fs::File, what: &str) -> Result<()> {
     }
     if started.elapsed() >= limit {
       return Err(format!(
-        "{what} has been held by another nv command for {} s, and this one gave up waiting. If nothing of nv's is running, a process that hangs holds it: find it with `lsof` on the lock file. (NV_LOCK_TIMEOUT sets how long to wait; 0 waits for ever.)",
+        "{what} has been held by another nv command for {} s, and this one gave up waiting. If nothing of nv's is running, a process that hangs holds it: find it with `lsof` on the lock file. ({how}.)",
         limit.as_secs()
       ));
     }
@@ -175,6 +180,15 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
   done
 }
 
+/// Where a signal has come, the thread acting on it ends the process, by that signal: the command,
+/// done meanwhile or failed for being interrupted, does not end it first with a code of its own
+/// (the thirteenth round's fourth pass: a sync stopped by SIGHUP exited 2).
+pub fn yield_to_a_signal() {
+  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    wait_to_be_stopped();
+  }
+}
+
 /// The command is being stopped by another thread, which ends the process: this one does nothing
 /// more (an error of its own would end it first, with another code and message).
 fn wait_to_be_stopped() -> ! {
@@ -223,6 +237,7 @@ fn stop_with_this_process() {
       if let Some((_, before)) = running.first() {
         stop_new_children(before);
       }
+      pause_at("signal-stopping");
       // SAFETY: the signal's own handling put back, and the signal raised again, to end as it would have.
       unsafe {
         libc::signal(signal, libc::SIG_DFL);
@@ -342,9 +357,11 @@ pub fn die_at(point: &str) {
 /// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the
-/// process not yet ended). Nothing else reads it.
+/// process not yet ended; `signal-stopping`, the same for a signal; `runner-letting-go`, a runner
+/// of the conditions done with its rounds and about to let go of its lock). Several, between commas, are
+/// each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
-  if std::env::var_os("NV_PAUSE_AT").is_some_and(|at| at == point) {
+  if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
     std::thread::sleep(Duration::from_secs(2));
   }
 }
