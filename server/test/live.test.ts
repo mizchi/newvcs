@@ -73,9 +73,9 @@ test("a table of many names is folded again a page at a time", () => {
   };
   const insert = sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)");
   for (let i = 0; i < 2500; i++) insert.run("main", `d/f${i}.`, `D/F${i}.`);
-  // Two that fold to one, the second read well after the first.
-  insert.run("main", "x", "x");
-  insert.run("main", "x.", "x.");
+  // Two that fold to one, on the first page and the last: the older fold put them far apart.
+  insert.run("main", "0-old-fold-of-x", "x");
+  insert.run("main", "z-old-fold-of-x.", "x.");
   assert.equal(refoldLive(counted), 1);
   assert.ok(most <= 1000, `${most} rows read at once`);
   const all = sql.db.prepare("SELECT folded, path FROM live ORDER BY path").all();

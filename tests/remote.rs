@@ -4511,6 +4511,45 @@ fn a_push_that_starts_a_ref_on_history_the_server_lacks_says_so() {
   assert!(said.contains("pushed 1 commit") && !said.contains("begins on"), "{said}");
 }
 
+/// A dirty `git pull --rebase` is refused before anything is fetched (review of
+/// mizchi/newvcs#44). A clone has the contents of the tip only, and Git's ids of the commits
+/// before it need the others; saying that the files are dirty needs none of them, so a server
+/// that does not answer does not keep the refusal waiting.
+#[test]
+fn a_dirty_pull_is_refused_without_waiting_for_the_server() {
+  let Some((root, url)) = shared_file("dirty-pull") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    let (code, said) = script(&root.join(dir), text);
+    assert_eq!(code, 0, "{text}\n{said}");
+    said
+  };
+  run(
+    "ann",
+    &format!(
+      "$NV git init -q -b main . && echo one > a.txt && echo x > x && $NV git add -A && $NV git commit -qm first \
+       && echo two > a.txt && $NV git commit -qam second && echo three > a.txt && $NV git commit -qam third \
+       && $NV remote . {url} main && $NV push . >/dev/null"
+    ),
+  );
+  let said = run(".", &format!("$NV clone {url} main bob"));
+  assert!(said.contains("caught up 3 commits"), "{said}");
+  // A server that takes the connection and never answers.
+  let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let address = format!("http://{}", silent.local_addr().unwrap());
+  let file = root.join("bob/.nv/workspace");
+  let text = std::fs::read_to_string(&file).unwrap();
+  let moved: String =
+    text.lines().map(|line| if line.starts_with("remote ") { format!("remote {address}\n") } else { format!("{line}\n") }).collect();
+  std::fs::write(&file, moved).unwrap();
+  let started = std::time::Instant::now();
+  let (code, said) = script(&root.join("bob"), "echo dirty >> x && NV_HTTP_TIMEOUT=30 $NV git pull --rebase");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot pull with rebase: You have unstaged changes."), "{said}");
+  assert!(started.elapsed() < std::time::Duration::from_secs(10), "the refusal waited {:?} for the server", started.elapsed());
+  drop(silent);
+}
+
 #[test]
 fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
   let Some((root, url)) = shared_file("clone") else { return };
