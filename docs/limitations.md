@@ -159,6 +159,20 @@
   directory of another repository. The key that asks has to read the
   other repository; whoever may read it may take any content of it whose
   id they know, which is what reading it is.
+- Names Windows cannot write are taken, by the server and the client, as
+  Git on Linux takes them: a backslash, a drive letter (`C:x`), an NTFS
+  stream (`a.txt:s`), a device name (`nul`, `aux.c`, `lpt1.txt`), a name
+  that ends in a dot or is only dots and spaces. Only names Windows takes
+  for `.git`, `.nv` or `.gitmodules` are refused. A checkout of such a
+  tree on Windows is not tested (sixteenth round).
+- The server refuses no body for the length it declares: a large file
+  streams into the bucket at whatever length it says (a 10 GB claim is
+  not refused up front), and a body sent half-way is held open as long
+  as the platform holds it (under `wrangler dev`, without end).
+  Handing a directory over (`adopt/trees`) costs about 10 ms for each
+  content the repository lacks, with no limit on how many: one of 37,000
+  entries ran past 30 s, without delaying other repositories (sixteenth
+  round).
 - Names that differ only in case, in nv's own Git commands on a file
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only

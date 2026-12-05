@@ -227,3 +227,23 @@ tree; a server that puts non-overlapping pushes on the tip itself; a
 workspace of one directory with nothing else on disk; forks that carry
 build output; a directory of another repository standing in this one as
 an ordinary directory, by its id.
+
+## Going back over many files
+
+A restore makes every file it wrote durable before it lets go of the note
+that says it is under way, so that a machine that goes down mid-way leaves a
+restore to finish, never files the workspace takes for a state they are not
+(see [Safety](safety.md)). Git makes nothing durable by default. On the
+4-core Linux VM above (ext4), 2,000 files in 40 directories, each changed,
+medians of six runs interleaved (sixteenth round):
+
+| | nv | Git |
+| --- | ---: | ---: |
+| `nv restore <dir> base` / `git checkout HEAD~1 -- .` | 759 ms | 150 ms |
+
+Half of nv's time in system calls is the 2,049 `fdatasync`s (eight threads
+issue them), and most of the rest is opening each file five times. Going
+back over a few files, which is what a writer does, is unaffected: the cost
+row in `AGENTS.md` is 5–6 ms on oxc. A `syncfs` of the whole file system in
+place of a sync for each file would cost what other processes have left
+unwritten, not what the restore wrote, and is not used.

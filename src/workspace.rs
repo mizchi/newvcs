@@ -620,10 +620,19 @@ impl Workspace {
     if paths.is_empty() {
       return Ok(());
     }
-    let mut file =
-      std::fs::File::options().append(true).create(true).open(self.root.join(META).join("journal")).map_err(|e| e.to_string())?;
     let all: Vec<u8> = paths.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    file.write_all(&all).map_err(|e| e.to_string())
+    // Under the journal's own lock, and into the file that is at its name once that is held: a
+    // snapshot forgets what it read by replacing the file with what came after (`forget_reported`),
+    // and an append into the file it replaced would be lost with it (sixteenth round).
+    let journal = self.root.join(META).join("journal");
+    loop {
+      let mut file = std::fs::File::options().append(true).create(true).open(&journal).map_err(|e| e.to_string())?;
+      crate::limits::lock(&file, "the reports of writes")?;
+      if !same_file(&file, &journal) {
+        continue;
+      }
+      return file.write_all(&all).map_err(|e| e.to_string());
+    }
   }
 
   /// The files last found to have more than one name.
@@ -2979,12 +2988,14 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   // it looked at every file (or there is nothing noted yet).
   let unnoted = std::fs::read_to_string(rules_seen(ws)).is_ok_and(|seen| seen.trim().is_empty());
   let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
+  // What was reported up to here is what this look takes in; what is reported after it stays.
+  let seen = reported_so_far(ws)?;
   let (found, looked) = status(ws, look)?;
+  crate::limits::pause_at("snapshot-looked");
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
-  let journal = ws.root.join(META).join("journal");
   if found.is_empty() {
-    let _ = std::fs::remove_file(journal);
+    forget_reported(ws, seen)?;
     note_rules(ws, rules);
     return Ok((None, looked));
   }
@@ -3037,9 +3048,43 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   ws.head = Some(id);
   ws.save()?;
   index.save()?;
-  let _ = std::fs::remove_file(journal);
+  forget_reported(ws, seen)?;
   note_rules(ws, rules);
   Ok((Some(id), looked))
+}
+
+/// Whether `file` is the one at `path` now.
+fn same_file(file: &std::fs::File, path: &Path) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  match (file.metadata(), std::fs::metadata(path)) {
+    (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+    _ => false,
+  }
+}
+
+/// How many bytes of reports there are now: a look that starts after this takes all of them in.
+fn reported_so_far(ws: &Workspace) -> Result<u64> {
+  let journal = ws.root.join(META).join("journal");
+  let Ok(file) = std::fs::File::open(&journal) else { return Ok(0) };
+  crate::limits::lock(&file, "the reports of writes")?;
+  Ok(file.metadata().map(|meta| meta.len()).unwrap_or(0))
+}
+
+/// Forget the first `seen` bytes of reports, which a snapshot has taken in. What was reported
+/// since is kept, in a file put in place whole: forgetting all of them lost a write a hook
+/// reported while another command's snapshot was looking, and the hook found nothing left to
+/// record when its turn came (sixteenth round).
+fn forget_reported(ws: &Workspace, seen: u64) -> Result<()> {
+  let journal = ws.root.join(META).join("journal");
+  let Ok(file) = std::fs::File::open(&journal) else { return Ok(()) };
+  crate::limits::lock(&file, "the reports of writes")?;
+  let bytes = std::fs::read(&journal).map_err(|e| e.to_string())?;
+  match bytes.get(seen as usize..).filter(|rest| !rest.is_empty()) {
+    None => std::fs::remove_file(&journal)
+      .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+      .map_err(|e| e.to_string()),
+    Some(rest) => crate::write_whole(&journal, rest),
+  }
 }
 
 /// What is on disk, recorded as a state of its own on where the workspace is, and named in its
@@ -4643,14 +4688,16 @@ fn reworded(rest: &[u8], message: &str, committer: &str) -> Vec<u8> {
 /// For `nv commit` given no message: where a sync left files out of a commit of this workspace's
 /// own and the files now differ from that commit's only in those, they complete it, under its
 /// message, as `git rebase --continue` keeps the message of the commit that stopped. `Ok(None)`
-/// where there is no such commit; an error that names them where other files changed too.
+/// where there is no such commit. Where other files changed too, the settled files complete it
+/// all the same and the others stay as they are, changes not committed, named in what is returned
+/// (sixteenth round: refused, and refused again with a message, nothing of nv's own went on).
 pub fn complete_settling(
   store: &mut Store,
   ws: &mut Workspace,
   author: &str,
   look: Look,
   reword: Option<(&str, &str)>,
-) -> Result<Option<Id>> {
+) -> Result<Option<(Id, Vec<String>)>> {
   let Some((_, paths)) = incomplete(store, ws)? else { return Ok(None) };
   snapshot(store, ws, author, look)?;
   let state = ws.head.ok_or("nothing to commit")?;
@@ -4661,13 +4708,13 @@ pub fn complete_settling(
   let other: Vec<String> =
     changes.iter().filter(|(path, _)| !paths.contains(path)).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
   if !other.is_empty() {
-    return Err(format!(
-      "a commit needs a message: given none, a commit completes the one a sync left the settling out of, with nothing else, and these changed besides: {}",
-      other.join(", ")
-    ));
+    let settled: Vec<Change> = changes.into_iter().filter(|(path, _)| paths.contains(path)).collect();
+    return Ok(complete_settling_staged(store, ws, settled, author, reword)?.map(|id| (id, other)));
   }
   // Nothing changed against the commit the sync made: the files held out were settled to what it has.
-  commit_state_with(store, ws, state, Vec::new(), author, reword, Completion { with_others: false, as_below: changes.is_empty() })
+  let made =
+    commit_state_with(store, ws, state, Vec::new(), author, reword, Completion { with_others: false, as_below: changes.is_empty() })?;
+  Ok(made.map(|id| (id, Vec::new())))
 }
 
 /// Whether completing the commit a pull stopped at with `staged` would leave it with nothing in
@@ -4762,7 +4809,7 @@ pub fn complete_settling_staged(
 
 /// The commit a settling completes, and the paths it was left without, while that commit is
 /// still the last made here, not pushed, and no push of it may have landed unheard.
-fn incomplete(store: &mut Store, ws: &Workspace) -> Result<Option<(Id, Vec<Vec<u8>>)>> {
+pub fn incomplete(store: &mut Store, ws: &Workspace) -> Result<Option<(Id, Vec<Vec<u8>>)>> {
   let Ok(text) = std::fs::read_to_string(incomplete_file(ws)) else { return Ok(None) };
   let mut lines = text.lines();
   let Some(id) = lines.next().and_then(crate::unhex).and_then(|b| <Id>::try_from(b.as_slice()).ok()) else { return Ok(None) };

@@ -132,12 +132,12 @@ test("a date is read as Git's fsck reads it", () => {
 test("a link at .gitmodules is no entry of a commit or a tree", () => {
   // Twelfth round, the same as `manifest::tests::a_link_at_gitmodules_is_no_entry`: Git will not
   // add, check out or (checked) take one, since it reads the file from wherever a link leads.
-  const names = [".gitmodules", ".GitModules", ".gitmodules ", ".gitmodules.", ".gitmodules::$DATA", "GITMOD~1", "gitmod~4", "gi7eb~12", "sub\\.gitmodules", ".git\u200cmodules", ".\uff47itmodules"];
+  const names = [".gitmodules", ".GitModules", ".gitmodules ", ".gitmodules.", ".gitmodules::$DATA", "GITMOD~1", "gitmod~4", "gi7eb~12", "gi7eba~1", "GI7EBA~9", "sub\\.gitmodules", ".git\u200cmodules", ".\uff47itmodules"];
   for (const name of names) {
     assert.ok(modulesLink(name, 0o120000), name);
     assert.ok(!modulesLink(name, 0o100644), name);
   }
-  for (const name of [".gitmodule", ".gitmodules2", "gitmodules", ".gitignore", "gitmod~5", "~1", "x.gitmodules"]) assert.ok(!modulesLink(name, 0o120000), name);
+  for (const name of [".gitmodule", ".gitmodules2", "gitmodules", ".gitignore", "gitmod~5", "~1", "x.gitmodules", "gi7ebab~1", "gi7eba~0"]) assert.ok(!modulesLink(name, 0o120000), name);
   const id = new Uint8Array(32).fill(7);
   const u32 = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
   const tree = (name: string, mode: number) => Uint8Array.of(...u32(mode), ...u32(text(name).length), ...text(name), ...id);

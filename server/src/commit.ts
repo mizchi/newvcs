@@ -206,14 +206,14 @@ function partOk(part: string): boolean {
 /// Whether an entry is a link at `.gitmodules` (`manifest::modules_link` on the other side), under
 /// any name a file system takes for it: in any case, with the characters HFS+ ignores, with what
 /// NTFS drops from the end, or as one of NTFS's short names (`GITMOD~1` to `~4`, and what is left
-/// of `gi7eb`, a `~` and digits, eight characters in all). Git reads that file from wherever a
+/// of `gi7eba`, a `~` and digits, eight characters in all). Git reads that file from wherever a
 /// link leads, so it adds no such link and checks none out; a ref here is exported to Git.
 export function modulesLink(name: string, mode: number): boolean {
   if (mode !== MODE_LINK) return false;
   const stem = name.split("\\").pop()!.split(":")[0]!;
   const folded = stem.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
   const tilde = folded.indexOf("~");
-  const fallback = tilde >= 0 && folded.length === 8 && "gi7eb".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
+  const fallback = tilde >= 0 && folded.length === 8 && "gi7eba".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
   return folded === ".gitmodules" || /^gitmod~[1-4]$/.test(folded) || fallback;
 }
 

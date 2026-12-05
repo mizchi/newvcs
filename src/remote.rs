@@ -703,19 +703,8 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   }
   let known = find_place(store, ws, &url, &name)?;
   // Found on the ref, it landed: known now.
-  if let (Some((_, last)), true) = (unheard, known) {
-    let mut at = ws.pushed;
-    let mut walked = 0;
-    while let Some(id) = at.filter(|_| walked < 10_000) {
-      if id == last {
-        // Where it stands first, then the note: killed between, the next push asks again.
-        ws.save()?;
-        let _ = std::fs::remove_file(workspace::unheard(ws));
-        break;
-      }
-      at = Commit::parents_of(store, &id)?.first().copied();
-      walked += 1;
-    }
+  if unheard.is_some() && known {
+    landed_unheard(store, ws)?;
   }
   // The published commits the ref has not seen, oldest first. A ref that does
   // not exist yet is started by every commit made since the workspace was.
@@ -1096,6 +1085,28 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   Ok(synced.after(finished))
 }
 
+/// A push not heard back from whose last commit is where the workspace now knows it stands on the
+/// ref, or below it: it landed. The workspace has pushed, so there is no sync left to undo: going
+/// back past its own push would make its commits again (sixteenth round: a sync that found the
+/// push left `before-sync` to go back to). Where it stands first, then the note: killed between,
+/// the next command asks again.
+fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  let Some((_, last)) = workspace::unheard_push(ws) else { return Ok(()) };
+  let mut at = ws.pushed;
+  let mut walked = 0;
+  while let Some(id) = at.filter(|_| walked < 10_000) {
+    if id == last {
+      ws.save()?;
+      workspace::Standing::forget(ws);
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+      return Ok(());
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+    walked += 1;
+  }
+  Ok(())
+}
+
 /// `sync`; what an arrival cut short did when this finished it goes into `finished`.
 fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut Option<Synced>) -> Result<Synced> {
   let (url, name) = remote_of(ws)?;
@@ -1116,6 +1127,10 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   let joining = ws.base.is_none() && ws.pushed.is_none();
   if !joining && !find_place(store, ws, &url, &name)? {
     return Ok(Synced::default());
+  }
+  // Where it stands on the ref, it may find a push not heard back from: landed, and known now.
+  if !joining {
+    landed_unheard(store, ws)?;
   }
   if let Some(done) = resume(store, ws, &url, author)? {
     *finished = Some(done.after(finished.take()));
@@ -1138,18 +1153,6 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     // heard back from whose last commit the ref has, landed.
     if ws.pushed != knew {
       ws.save()?;
-    }
-    if let Some((_, last)) = workspace::unheard_push(ws) {
-      let mut at = Some(tip.id);
-      let mut walked = 0;
-      while let Some(id) = at.filter(|_| walked < 10_000) {
-        if id == last {
-          let _ = std::fs::remove_file(workspace::unheard(ws));
-          break;
-        }
-        at = Commit::parents_of(store, &id)?.first().copied();
-        walked += 1;
-      }
     }
     return Ok(Synced::default());
   }
@@ -1298,7 +1301,21 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
 /// gave a Git id: the versions between the ones a sync brought, and files
 /// outside the workspace's view. They are fetched here, if there are any.
 pub fn fetch_for_export(store: &mut Store, ws: &Workspace) -> Result<usize> {
-  fetch_history(store, ws, ws.base)
+  let fetched = fetch_history(store, ws, ws.base);
+  if let Err(why) = &fetched {
+    *UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+  }
+  fetched
+}
+
+/// Why the contents history needs could not be fetched in this process, if they could not.
+/// Callers that go on without them say this where a content turns out to be missing, rather
+/// than only that the store lacks it (sixteenth round: a clone with no key said "blob … is not
+/// in the store", as if something were lost).
+static UNFETCHED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn unfetched() -> Option<String> {
+  UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The file contents the history from `from` needs for its Git ids and this store does not have.
@@ -2593,6 +2610,7 @@ compared
     && let Some((own, _, count)) = own_landed
     && (count >= sent || own == last)
   {
+    workspace::Standing::forget(ws);
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(done)

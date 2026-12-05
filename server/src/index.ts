@@ -305,7 +305,7 @@ export default {
     } catch {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
-    if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<owner>/<repo>/<operation>/<name>" }, 404);
+    if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<repo>/<operation>/<name>" }, 404);
     const name = `${owner}/${repository}`;
     // The generated binding type does not name the class behind it.
     const repos = env.REPO as unknown as DurableObjectNamespace<Repo>;
@@ -623,6 +623,10 @@ export default {
         return json({ error: `unknown operation ${what}` }, 404);
       }
       if (what === "objects") {
+        // Read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth round).
+        if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
+          return json({ error: `an object is read with GET or written with PUT, not ${request.method}` }, 405);
+        }
         const id = unhex(arg);
         const key = `objects/${hex(id)}`;
         if (request.method === "PUT") {

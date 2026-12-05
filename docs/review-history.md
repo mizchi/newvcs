@@ -2215,3 +2215,72 @@ What the round left as it is: commands that only look write caches and
 notes in `.nv` (under ["Not done"](limitations.md)).
 
 What a machine that goes down keeps, and what the crash model found, is in [Kills, crashes and waits](safety.md#a-machine-that-goes-down).
+
+## The sixteenth round
+
+Five reviewers who had not written the code: one at the server with its
+address alone, one driving syncs between writers at random, one killing
+commands and machines at random against a model of its own, one with
+real Git in a twin directory for `nv git`, and one with Git beside nv
+in one directory (`nv adopt`). Each fix below has a test that failed
+first.
+
+Found by the sync reviewer:
+
+- **A push found landed by a sync left a sync to undo.** A push killed
+  before its answer came back, found landed by the next `nv sync`, left
+  the standing kept for `before-sync` from the sync before: going back
+  to it took the workspace's own pushed commit back off the files, and
+  the next push offered it again. A push, found landed by whichever
+  command, now ends what a sync before it kept.
+- **A settled stop beside an edit nobody committed was a dead end.**
+  `nv commit` with no message refused because another file had changed
+  too, and with a message refused because the commit held out would stay
+  empty. With no message, the settled files complete the commit, and the
+  other edit stays as it was, uncommitted, and is named.
+- **A stop settled to the other writer's version said "nothing to
+  commit" and ended with 0** when given a message, and the push after it
+  was refused. It is refused with a way on.
+- **A stop whose file had no markers was said to have them.** An edit
+  not committed, put back on top of the merge, can take the lines both
+  sides changed with it. The sync says which files hold markers and
+  which hold none.
+
+Found by the crash reviewer:
+
+- **A write a hook reported was forgotten while another snapshot was
+  looking.** A snapshot forgot every report when it was done, including
+  one a hook appended while it looked; the hook then found nothing to
+  record, and returned with its file unrecorded, behind a watcher as
+  without one. A snapshot now forgets what it read and nothing after
+  it, and a report is appended under the journal's own lock to the file
+  that is at its name. `snapshot --recorded` of one file in 100,000, on
+  the 4-core Linux VM, medians of 40 interleaved: 3.44 ms before, 3.52
+  ms after.
+- **A restore killed half-way was silent in `status` and in the hook.**
+  `nv status` listed the half-written files as edits and exited 0 without
+  a word; the hook recorded nothing and said nothing. `status` says the
+  restore was cut short and how to finish it, and the hook tells the
+  session its write was not recorded and why.
+- **A clone said only "blob … is not in the store"** where `nv git log`
+  could not fetch the older contents Git's ids need, because no key was
+  kept for the server. It says that fetching failed and why, with the
+  command that keeps a key.
+- **Going back over 2,000 files is five times `git checkout`**, for the
+  sync of each file a restore makes before it lets go of its note. That
+  is the price of a machine going down mid-restore leaving a restore to
+  finish; it is measured in [Performance](performance.md#going-back-over-many-files).
+
+Found by the server reviewer:
+
+- **A symbolic link named `gi7eba~1` was taken** where NTFS takes the
+  name for `.gitmodules`: Git's short name for it begins with `gi7eba`,
+  not with the name's own first letters. Both sides refuse it.
+- **DELETE and PATCH on an object answered with the object**, as a GET;
+  they are refused (405). The error for a malformed address named the
+  owner twice.
+- A new ref may start on a commit the server was never given: that is a
+  ref started on history imported from Git, which the client explains
+  when it is cloned. Left as it is. Names Windows cannot write, a body
+  held open, and the cost of handing a large directory over are under
+  ["Not done"](limitations.md).

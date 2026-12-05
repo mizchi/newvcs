@@ -5158,3 +5158,157 @@ fn a_workspace_file_a_crash_emptied_after_a_sync_stands_where_the_sync_went() {
   let (code, said) = run("w2", "$NV git log --format=%s -1");
   assert_eq!((code, said.lines().last().unwrap_or_default()), (0, "w1"), "{said}");
 }
+
+/// Found by the sixteenth round's random tester of many writers: a push that landed unheard and
+/// was then found on the ref by a sync. The sync knew the push had landed, and still left
+/// `before-sync` to go back to: back past the workspace's own push, after which its next push was
+/// refused over its own commit and an amend made that commit again. Once the workspace knows it
+/// has pushed, there is no sync left to undo, whether or not that sync brought others' commits.
+#[test]
+fn a_push_found_landed_by_a_sync_leaves_no_sync_to_undo() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for others in [false, true] {
+    let (root, run) = two_writers(&format!("found-landed-{others}"));
+    // A sync that brought something, which `before-sync` could undo until the workspace pushed.
+    assert_eq!(run("w2", "echo first > w2-first.txt && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+    run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+    assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+    if others {
+      assert_eq!(run("w2", "$NV git pull --rebase -q && echo w2 > w2.txt && $NV commit . w2 >/dev/null && $NV push . >/dev/null").0, 0);
+    }
+    let (code, said) = run("w1", "$NV sync .");
+    assert_eq!(code, 0, "{said}");
+    assert!(!root.join("w1/.nv/pushing").exists(), "the sync found the push: {said}");
+    // Undoing the sync would go back past the push. Where the workspace already knew where it
+    // stood before the sync brought another writer's commit, undoing goes back to the push.
+    let (code, said) = run("w1", "$NV restore . before-sync");
+    if code == 0 {
+      assert!(others, "going back past its own push: {said}");
+      assert_eq!(run("w1", "head -1 a.txt").1, "W1\n", "the push is kept: {said}");
+      let (code, said) = run("w1", "$NV push .");
+      assert!(code == 0 || said.contains("w2.txt") || said.contains("sync"), "not refused over its own commit: {said}");
+    }
+    let (code, said) = run("w1", "$NV git commit -q --amend -m again");
+    assert_ne!(code, 0, "others: {others}: amending a commit the ref has: {said}");
+    let (code, said) =
+      run("w1", "sed -i 's/^2$/W1b/' a.txt && $NV git commit -qam w1b && { $NV push . >/dev/null 2>&1 || { $NV sync . && $NV push .; }; }");
+    assert_eq!(code, 0, "others: {others}: {said}");
+    assert!(!run("w1", "$NV git log --format=%s").1.contains("again"), "others: {others}");
+  }
+}
+
+/// A clone has the contents of the tip and not of the commits before it, and Git's id of a commit
+/// is over all of its files: `nv git log` fetches the older ones. Without a key for the server it
+/// said only "blob … is not in the store" (sixteenth round), as if the store had lost something.
+#[test]
+fn a_clone_that_cannot_fetch_old_contents_says_why() {
+  let Some((root, url)) = shared_file("clone-log") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "set -e; mkdir w && cd w && $NV git init -q && echo one > a.txt && $NV snapshot . && $NV commit . first \
+       && $NV remote . {url} main && $NV push . && echo two >> a.txt && $NV snapshot . && $NV commit . second && $NV push . \
+       && cd .. && $NV clone {url} main c 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root.join("c"), "export NV_KEYS=\"$PWD/../no-keys\"; unset NV_TOKEN; $NV git log --oneline 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("is not in the store"), "{said}");
+  assert!(said.contains("nv key ") && said.contains(&url), "{said}");
+  // With the key, the same command works.
+  let (code, said) = script(&root.join("c"), "$NV git log --oneline 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("second") && said.contains("first"), "{said}");
+}
+
+/// A sync stopped on a file of this workspace's commit while another file had an edit nobody had
+/// committed. Settled, `nv commit` with no message refused because that other file had changed
+/// too, and with a message refused because the commit would stay empty: nothing in nv's own verbs
+/// went on from there (sixteenth round). With no message, the settled files complete the commit
+/// and the other edit stays as it was, uncommitted.
+#[test]
+fn a_settled_stop_completes_beside_an_edit_not_committed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settle-beside-edit");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
+  ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w2 edits a' && echo 'being worked on' > b.txt");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "the sync stops on a.txt: {said}");
+  std::fs::write(root.join("w2/a.txt"), "1\n2 by both\n3\n4\n5\n6\n").unwrap();
+  let said = ok("w2", "$NV commit .");
+  assert!(said.contains("b.txt"), "says what stays uncommitted: {said}");
+  ok("w2", "$NV push .");
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "being worked on\n");
+  let log = ok("w2", "$NV git log --format=%s -3");
+  assert_eq!(log.lines().next(), Some("w2 edits a"), "{log}");
+  let shown = ok("w2", "$NV git show --stat --format= HEAD");
+  assert!(shown.contains("a.txt") && !shown.contains("b.txt"), "{shown}");
+  assert_eq!(ok("w2", "$NV git status --short"), " M b.txt\n");
+}
+
+/// A stop settled by taking the other writer's version: `nv commit <dir> <message>` said "nothing
+/// to commit" and ended with 0, and the stop was still there, so the push after it was refused
+/// (sixteenth round). It is refused, and says how the stop is gone on from.
+#[test]
+fn a_message_given_with_only_a_stop_to_complete_is_refused() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settle-to-theirs-message");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
+  ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && echo y > b.txt && $NV commit . 'w2 edits a and b'");
+  assert_eq!(run("w2", "$NV sync .").0, 1);
+  std::fs::write(root.join("w2/a.txt"), "1\n2 by w1\n3\n4\n5\n6\n").unwrap();
+  let (code, said) = run("w2", "$NV commit . 'take theirs'");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("`nv commit <dir>`"), "{said}");
+  ok("w2", "$NV commit . && $NV push .");
+  assert_eq!(ok("w2", "$NV git log --format=%s -1"), "w2 edits a and b\n");
+}
+
+/// A sync's merge stopped on a file of this workspace's commit, and the edit not committed on top
+/// (the file put back as it was) took the conflicting lines with it: the file had no markers, and
+/// the sync said it held both versions between them (sixteenth round). What it says is what the
+/// file holds.
+#[test]
+fn a_stop_whose_file_has_no_markers_does_not_say_it_has() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("stop-without-markers");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
+  ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && echo y > b.txt && $NV commit . 'w2 edits a and b'");
+  ok("w2", "printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a.txt");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+  assert!(!text.contains("<<<<<<<"), "{text}");
+  assert!(!said.contains("Each holds both versions"), "{said}");
+  assert!(said.contains("a.txt") && said.contains("no markers"), "{said}");
+  ok("w2", "$NV commit . && $NV push .");
+}
