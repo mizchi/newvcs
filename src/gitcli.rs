@@ -984,9 +984,15 @@ fn told(rest: &[u8]) -> Told {
 /// `Name <email> seconds zone` taken apart.
 fn who(identity: &str) -> (&str, &str, i64, &str) {
   let (name, rest) = identity.split_once(" <").unwrap_or((identity, ""));
-  let (email, rest) = rest.split_once("> ").unwrap_or((rest, ""));
-  let (seconds, zone) = rest.split_once(' ').unwrap_or((rest, "+0000"));
-  (name, email, seconds.parse().unwrap_or(0), zone)
+  let (email, rest) = rest.split_once('>').unwrap_or((rest, ""));
+  // As Git's `split_ident_line` reads the rest: white space, the date's digits, white space, the
+  // zone; a header may have more than one space before the date (the thirteenth round's third
+  // pass), which Git takes though it never writes one.
+  let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+  let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+  let zone = rest[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+  let zone = if zone.is_empty() { "+0000" } else { zone };
+  (name, email, rest[..digits].parse().unwrap_or(0), zone)
 }
 
 /// A date as `git log` prints it by default, in the zone it was made in.

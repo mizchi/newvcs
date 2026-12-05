@@ -3331,6 +3331,18 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   SIGHUP exited 2. It waits for that thread now, and ends by the signal
   (`NV_PAUSE_AT` takes several points between commas, which is how the
   test holds the two at once).
+- **A date in a commit's header is read as Git's fsck reads it.** A
+  header with two spaces before the date, or a tab, was refused on both
+  sides, where Git takes it (it never writes one): fsck reads the date
+  with `strtoumax`, past white space and a sign. Both sides read it so
+  now, and `nv git log` shows such a commit as Git does (reads case 04).
+  Git itself was then asked of the 3,000 headers of
+  `tests/header-cases.txt` (`git hash-object -t commit`, which runs
+  fsck's checks): 2,968 verdicts are the same, none taken by nv that Git
+  refuses, and the 32 Git takes and nv refuses are all of one kind, kept
+  on purpose: a second `committer` line, or a `tree` or `parent` line,
+  after the committer (a `parent` line there once gave every client a
+  parent the ref did not have). Before the change, 62 differed.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
