@@ -84,12 +84,6 @@ scripts against the binary; each item gets a failing test or Git case before its
   `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
   hardware before the claim in "What must hold" is called held.
 
-### Server
-
-- [ ] The names on a ref the server keeps for collisions (`live`) are folded as they were when
-  each was written; the twelfth round's NTFS folding is newer. Before a server holding older refs
-  is deployed with it, rebuild that table with the fold as it is.
-
 ### Seen, not reproduced
 
 - [ ] Through a proxy that dropped answers, a fork that synced cleanly then could not `nv git log`:

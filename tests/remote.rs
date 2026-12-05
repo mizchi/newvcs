@@ -3831,7 +3831,13 @@ fn an_undo_that_kept_nothing_names_nothing_however_it_ends() {
   assert!(root.join("w2/.nv/marks/before-undo").exists());
   assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-  let (code, said) = run("w2", "chmod 555 .nv/marks && $NV restore . before-sync; c=$?; chmod 755 .nv/marks; exit $c");
+  // The name cannot go: a directory with something in it stands where it is, which no user, root
+  // included, removes as a file (a directory that may not be written to was no hindrance to root).
+  let (code, said) = run(
+    "w2",
+    "mv .nv/marks/before-undo ../kept-mark && mkdir -p .nv/marks/before-undo/in && $NV restore . before-sync; c=$?; \
+     rm -r .nv/marks/before-undo; mv ../kept-mark .nv/marks/before-undo; exit $c",
+  );
   assert_ne!(code, 0, "{said}");
   assert!(root.join("w2/.nv/undoing").exists(), "not said to be done: {said}");
   let (code, said) = run("w2", "$NV restore . before-sync");

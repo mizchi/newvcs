@@ -243,6 +243,11 @@ export const folded = (text: string) =>
     .toLowerCase()
     .normalize("NFC");
 
+/// Which fold `folded` is. Raised whenever what `folded` returns changes for any name: a server
+/// opening a repository whose table of spellings (`live`) was folded by another folds it again.
+/// 1 folded case alone; 2 added NTFS's dots, spaces and streams (twelfth round).
+export const FOLD_VERSION = 2;
+
 /// A ref's name: parts of letters, digits and `-_.`, with `/` between them, and one Git can hold
 /// as a branch's, since a ref is exported to Git under its name: no part that begins with a dot
 /// or ends in `.lock`, no `..`, no dot at the end, not `HEAD`, and no `-` at the start.

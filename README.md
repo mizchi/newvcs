@@ -3503,6 +3503,16 @@ Fixed since, of the server (what `TODO.md` kept of the same rounds):
   the move to `gix-merge` 0.24 (above): no push refused in 560 rounds,
   and each list merged from one commit a side `git merge-file --union`'s
   bytes, whichever side it takes first.
+- **A ref's spellings are folded as the server folds names now.** The
+  server keeps each ref's paths under their fold, to refuse a push that
+  adds `a.` beside `a` or `Docs` beside `docs`. Names kept before the
+  twelfth round's NTFS folding were kept under the older fold, and a name
+  the newer one takes for them was looked up under a key nobody had. The
+  table now says which fold wrote it, and a server whose fold is newer
+  folds it again the first time it opens the repository (one read of a
+  setting each time after). Two names of one ref that the newer fold
+  takes for one were both on the ref already; one is kept, and pushes of
+  the other spelling are refused from then on.
 - **A push that starts a ref on history the server lacks says so.** A
   workspace that stands on commits imported from Git sends what it made
   since, and the ref begins on a commit the server was never given: by

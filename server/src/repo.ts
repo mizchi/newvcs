@@ -25,6 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, pathOk } from "./commit.ts";
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { refoldLive, type Sql } from "./live.ts";
 
 /// What a key may do in a repository. Writing includes reading.
 export type May = "read" | "write";
@@ -112,6 +113,8 @@ export class Repo extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
     `);
+    // The spellings of a ref kept under an older fold than this build's are folded again.
+    refoldLive(this.ctx.storage.sql as unknown as Sql);
   }
 
   /// What the bearer of a key may do here: the key is known by its hash, never kept itself.
