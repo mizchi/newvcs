@@ -61,8 +61,6 @@ binary; each item gets a failing test or Git case before its fix.
   command that is not a signal says why; the tests now say how a command that failed ended.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
-- [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
-  `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
   and not the branch, exit 0: looked at again, and left refused).
 - [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).

@@ -232,9 +232,14 @@ def units(src, node, language, start, end):
 
 # What a list item reads as when it holds a place for items still to come.
 PLACEHOLDERS = {"tbd", "tba", "todo", "none", "none yet", "n/a", "na", "...", "\u2026", "-", "wip", "nothing yet", "coming soon", "empty"}
+# Of those, the words that are as often an item of their own: `- None` among states, `- todo`
+# among columns. Bare among other items, such a word is an item like them; alone in its list, or
+# in brackets or emphasis, it holds a place (the thirteenth round's fourth pass: both sides' edits
+# of `- None` were kept).
+WORDS_OF_THEIR_OWN = {"none", "todo", "empty", "na", "-", "wip"}
 
 
-def placeholder(unit):
+def placeholder(unit, alone=True):
     """Whether a list item only holds a place: `(none yet)`, `TBD`, `n/a`, `...`, or one word or a
     few wholly in brackets or emphasis. Two sides may each put their own items in place of one; an
     item that says something is changed by whoever replaces it (fourth pass: a likeness of texts
@@ -246,16 +251,21 @@ def placeholder(unit):
     text = re.sub(r"^([-*+]|[0-9]+[.)])\s+(\[[ xX]\]\s+)?", "", text).strip()
     # Brackets and emphasis around it, one pair in another as `*(empty)*`, are taken off: what
     # is left has to be one of the words that hold a place, not a few words of anything.
+    wrapped = False
     for _ in range(3):
         for left, right in (("**", "**"), ("__", "__"), ("(", ")"), ("[", "]"), ("<", ">"), ("*", "*"), ("_", "_")):
             inner = text[len(left) : len(text) - len(right)]
             if len(text) > len(left) + len(right) and text.startswith(left) and text.endswith(right) and left not in inner and right not in inner:
                 text = inner.strip()
+                wrapped = True
                 break
         else:
             break
     # `...` is one of them as it is: its dots are not a trailing stop (sixth pass).
-    return text.lower() in PLACEHOLDERS or text.lower().rstrip(".:!") in PLACEHOLDERS
+    word = next((w for w in (text.lower(), text.lower().rstrip(".:!")) if w in PLACEHOLDERS), None)
+    if word is None:
+        return False
+    return alone or wrapped or word not in WORDS_OF_THEIR_OWN
 
 
 def merge_units(base, ours, theirs):
@@ -327,6 +337,7 @@ def merge_units(base, ours, theirs):
         return out
 
     by_ours, by_theirs = replaced(ours, o, ours_anchors), replaced(theirs, t, theirs_anchors)
+    items_in_base = sum(1 for u in base if u.kind in COLLECTION_ITEMS and u.render().strip())
     for k, unit in b.items():
         # Blank space between units goes with the unit after it, and moves as they are put in.
         if k in o or k in t or not unit.render().strip():
@@ -339,7 +350,7 @@ def merge_units(base, ours, theirs):
         if put_ours == put_theirs:
             continue
         # A list item that only holds a place may be put in place of by both, each with its own.
-        if unit.kind in COLLECTION_ITEMS and placeholder(unit):
+        if unit.kind in COLLECTION_ITEMS and placeholder(unit, alone=items_in_base == 1):
             continue
         raise Conflict(f"both replaced {k}, or one removed what the other changed")
 

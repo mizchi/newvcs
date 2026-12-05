@@ -2344,7 +2344,8 @@ items `TODO.md` lists, and these, fixed the same way:
   other as taken out and added**, and brought it back; two different edits
   of one list item were both kept. Both are conflicts. Only a list item
   that holds a place (`TBD`, `TODO`, `none yet`, `n/a`, `...`, `empty` and a
-  few more, alone, in brackets or emphasis or not: `(none yet)`, `*(empty)*`)
+  few more, alone, in brackets or emphasis or not: `(none yet)`, `*(empty)*`;
+  a bare `None`, `todo` or `empty` among other items is an item like them)
   may be put in place of by both sides, each with its own items; any other
   item replaced differently by the two, or taken out by one and replaced by
   the other, is a conflict. An item with a list of its own below it holds
@@ -3314,6 +3315,14 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   second pass also saw a pull with a new file staged go ahead once, after
   a push whose answer was lost; that was not made again, and the refusal
   no longer depends on nv's note of what was staged.
+- **`merge_cst.py` took a list item that is an everyday word for a
+  placeholder** (`- None` among states, `- todo` among columns), and kept
+  both sides' edits of it. Of the words that hold a place, those that are
+  as often an item of their own (`none`, `todo`, `empty`, `na`, `-`,
+  `wip`) hold one only alone in their list, or in brackets or emphasis
+  (`(none)`, `_todo_`); among other items, bare, both sides changing one
+  is a conflict, as for any item. `TBD`, `(none yet)`, `n/a` and `...`
+  hold a place wherever they are.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
