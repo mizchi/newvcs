@@ -1405,13 +1405,9 @@ def record(scenario, nv, scratch):
   if scenario == "push":
     # The crash comes after the server has the whole push request: from the operation at which
     # its last byte was written. Found no such request, the push is not taken as accepted.
-    sent_at = push_complete_at(rb.net)
-    info["push_sent_at"] = sent_at
     w = (read(os.path.join(ws, ".nv", "workspace")) or b"").decode()
-    m = re.search(r"^pushed ([0-9a-f]{64})", w, re.M)
-    info["tip"] = m.group(1) if m and sent_at is not None else None
-    pg = re.findall(r"now at ([0-9a-f]{7,})", info["out"] + info["err"])
-    info["pushed_git"] = pg
+    sent_at, info["tip"], info["pushed_git"] = push_facts(push_complete_at(rb.net), w, info["out"] + info["err"])
+    info["push_sent_at"] = sent_at
   info["net_requests"] = [d.split(b"\r\n", 1)[0].decode(errors="replace") for _, d, _ in rb.net if d[:4] in (b"POST", b"GET ", b"PUT ")]
   rec = {"scenario": scenario, "ops": rb.ops, "fs0": fs0, "info": info, "sent_at": sent_at,
          "pre_files": {k.decode(errors="replace"): v for k, v in fs0.files().items()}}
@@ -1430,25 +1426,49 @@ def record(scenario, nv, scratch):
 
 
 def push_complete_at(net):
-  """The operation index at which a `POST .../push` request had been written whole, or None."""
+  """The operation index at which a `POST .../push` request had been written whole, or None.
+
+  A request's headers may come in more than one write: the writes up to the next request are
+  read as one stream."""
+  starts = (b"POST", b"GET ", b"PUT ")
   done = None
   for k, (at, data, size) in enumerate(net):
-    head, sep, body = data.partition(b"\r\n\r\n")
-    first = head.split(b"\r\n", 1)[0]
+    first = data.split(b"\r\n", 1)[0]
     if not (first.startswith(b"POST") and b"/push" in first):
       continue
-    m = re.search(rb"(?im)^content-length:\s*(\d+)", head)
-    if not m or not sep:
-      continue
-    need, have, last = int(m.group(1)), size - (len(head) + len(sep)), at
-    for at2, more, size2 in net[k + 1:]:
-      if have >= need or more[:4] in (b"POST", b"GET ", b"PUT "):
+    stream, total, last, head, need = data, size, at, None, None
+    rest = iter(net[k + 1:])
+    while True:
+      if head is None:
+        h, sep, _ = stream.partition(b"\r\n\r\n")
+        if sep:
+          head = h
+          m = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+          if not m:
+            break
+          need = int(m.group(1))
+      if head is not None and total - (len(head) + 4) >= need:
+        done = last
         break
-      have += size2
+      nxt = next(rest, None)
+      if nxt is None or nxt[1][:4] in starts:
+        break
+      at2, more, size2 = nxt
+      if head is None:
+        stream += more
+      total += size2
       last = at2
-    if have >= need:
-      done = last
   return done
+
+
+def push_facts(sent_at, workspace, said):
+  """What a recorded push is taken to have done: (sent_at, the tip the workspace says it pushed,
+  the Git ids it said the ref is now at). Without a whole request found, nothing is taken as
+  pushed, and no check that assumes the server has the push applies."""
+  if sent_at is None:
+    return None, None, []
+  m = re.search(r"^pushed ([0-9a-f]{64})", workspace, re.M)
+  return sent_at, (m.group(1) if m else None), re.findall(r"now at ([0-9a-f]{7,})", said)
 
 
 def states_for(rec, model, seed, n, zero_prob):

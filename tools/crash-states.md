@@ -22,6 +22,11 @@ new recording can differ by a write or two (threads, timing), and the same seed 
 picks other states. The push and sync scenarios need the local server
 (`NV_SERVER`, default `http://localhost:8799`; `NV_TOKEN`).
 
+The push scenario takes the server to have the push from the write that completes the
+request's body (its headers may come in several writes); a recording in which no whole
+request is found applies none of the checks that assume the push landed. Those readings
+are tested by `python3 -m unittest discover -s tools -p 'test_crash_states.py'`.
+
 ## What it does
 
 1. **Record.** Builds a small workspace with the binary (three files, two commits, a
