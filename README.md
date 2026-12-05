@@ -360,7 +360,8 @@ all of Git has it by keeping Git in the directory.
   it, and not at all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
   includes (`include.path`, and `includeIf` where the repository is at a
   place `gitdir:` or `gitdir/i:` names, on a branch `onbranch:` names, or
-  has a remote whose address `hasconfig:remote.*.url:` names), read where
+  has a remote whose address `hasconfig:remote.*.url:` names: with no Git
+  beside, the origin `nv git remote` reports counts as one), read where
   they are named. Where a file included under `hasconfig:` sets a remote's
   address itself, Git stops with an error and nv takes the address. The attribute is
   looked for in `.git/info/attributes` beside Git, then in the
@@ -2620,7 +2621,10 @@ file the rules do not leave out. Measured on a 4-core Linux VM, medians of
 
 (The reviewer's 0.9 s and 320 MB for the first were on their machine, under
 load; both binaries were measured here.) The `nv git status` row of the
-Linux tuning table above is from before this change.
+Linux tuning table above is from before this change. Both are also from
+before `nv git status` stopped copying and hashing every tracked path
+three times (see "Fixed since, of `nv git` and of rules"), and were not
+measured again.
 
 Fixed since (mizchi/newvcs#12): `switch`, `reset --hard` and `merge` of
 `nv git` killed half-way left some files of the other commit, the branch
@@ -3442,7 +3446,8 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   header with two spaces before the date, or a tab, was refused on both
   sides, where Git takes it (it never writes one): fsck takes spaces and
   tabs before the date. A sign, another white space (VT, FF, CR) or a
-  zero first after them it calls a bad date, which both sides first took
+  date padded with a zero after them (`0123`; the date `0` itself is
+  taken) it calls a bad date, which both sides first took
   as well (a review of the pull request; Git 2.43's `fsck --strict`,
   asked of each). Both sides read it as Git does now, and `nv git log` shows such a commit as Git does (reads case 04).
   Git itself was then asked of the 3,000 headers of

@@ -453,7 +453,8 @@ impl Repo {
 
   fn config(&self, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(self.meta("git-config")).ok()?;
-    text.lines().rev().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_string))
+    // A section's name and a variable's are the same in any case, as Git has them.
+    text.lines().rev().find_map(|l| l.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()))
   }
 
   /// The index, as far as it differs from HEAD: for each path that was
@@ -5669,20 +5670,16 @@ running \"git config advice.objectNameWarning false\"";
 /// Whether Git's configuration leaves a hint on (`advice.<name>`, on unless set to false).
 fn advised(repo: &Repo, name: &str) -> bool {
   let key = format!("advice.{name}");
-  let own = || {
-    let text = std::fs::read_to_string(repo.meta("git-config")).ok()?;
-    text.lines().rev().find_map(|line| line.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(&key)).map(|(_, v)| v.to_string()))
-  };
-  let value = crate::git::configured(&repo.ws.root, "advice", name, own);
+  let value = crate::git::configured(&repo.ws.root, "advice", name, || repo.config(&key));
   !value.is_some_and(|value| ["false", "no", "off", "0", ""].iter().any(|off| value.trim().eq_ignore_ascii_case(off)))
 }
 
 fn settable(key: &str) -> bool {
   matches!(key, "user.name" | "user.email")
     || key.eq_ignore_ascii_case("core.hooksPath")
-    || key
-      .split_once('.')
-      .is_some_and(|(section, name)| section == "advice" && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
+    || key.split_once('.').is_some_and(|(section, name)| {
+      section.eq_ignore_ascii_case("advice") && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
     || key.strip_prefix("alias.").is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
     || key
       .strip_prefix("merge.")

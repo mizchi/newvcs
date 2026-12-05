@@ -194,8 +194,13 @@ fn config_sources(root: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Whether a section is a remote's (`remote "<name>"`).
+/// The one `hasconfig:` condition there is. Another is false, and what it would include is not
+/// read for addresses either.
+const HASCONFIG_URL: &str = "hasconfig:remote.*.url:";
+
 fn remote_section(header: &str) -> bool {
-  header.split_once(' ').is_some_and(|(name, sub)| name.eq_ignore_ascii_case("remote") && !sub.trim().is_empty())
+  // As Git reads a section's header: any white space between the section and its subsection.
+  header.split_once(char::is_whitespace).is_some_and(|(name, sub)| name.eq_ignore_ascii_case("remote") && !sub.trim().is_empty())
 }
 
 /// Every remote's address the configuration of the repository in `root` sets, as Git gathers
@@ -204,6 +209,17 @@ fn remote_section(header: &str) -> bool {
 /// error where a file such an `includeIf` includes sets an address; this takes the address.)
 fn remote_urls(root: &Path) -> Vec<String> {
   let mut urls = Vec::new();
+  // With no Git beside it, the workspace's `origin` is what `nv git remote` says it is: the Git
+  // repository `nv git clone` made it from, or the server `nv remote` set. Git's clone writes
+  // that into the configuration; nv keeps it in `.nv`.
+  if !root.join(".git").exists() {
+    let meta = root.join(".nv");
+    let set = std::fs::read_to_string(meta.join("workspace"))
+      .ok()
+      .and_then(|text| text.lines().find_map(|line| line.strip_prefix("remote ").map(str::to_string)));
+    let cloned = std::fs::read_to_string(meta.join("git-origin")).ok().map(|origin| origin.trim().to_string());
+    urls.extend(set.or(cloned).filter(|url| !url.is_empty()));
+  }
   for file in config_sources(root) {
     urls_in(&file, root, &mut Vec::new(), &mut urls);
   }
@@ -219,7 +235,7 @@ fn remote_urls(root: &Path) -> Vec<String> {
         Some((section, key)) if remote_section(&section) && key.eq_ignore_ascii_case("url") => urls.push(value),
         Some((section, key)) if key.eq_ignore_ascii_case("path") => {
           let holds = includes(&section).is_some_and(|condition| {
-            condition.is_none_or(|condition| condition.starts_with("hasconfig:") || include_applies(&condition, root, None))
+            condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(&condition, root, None))
           });
           if let Some(file) = config_path(&value, None).filter(|_| holds) {
             urls_in(&file, root, &mut Vec::new(), &mut urls);
@@ -246,7 +262,7 @@ fn urls_in(file: &Path, root: &Path, within: &mut Vec<std::path::PathBuf>, urls:
       }
     }
     ConfigLine::Include { path, condition } => {
-      let holds = condition.is_none_or(|condition| condition.starts_with("hasconfig:") || include_applies(condition, root, file.parent()));
+      let holds = condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(condition, root, file.parent()));
       if let Some(named) = config_path(&path, file.parent()).filter(|_| holds) {
         urls_in(&named, root, within, urls);
       }

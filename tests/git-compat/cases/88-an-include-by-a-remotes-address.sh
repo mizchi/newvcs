@@ -16,6 +16,8 @@ cat > global <<CFG
 	path = team.inc
 [includeIf "hasconfig:remote.*.url"]
 	path = never.inc
+[includeIf "hasconfig:remote.*.url:**/cloned-from"]
+	path = cloned.inc
 [include]
 	path = remotes.inc
 CFG
@@ -23,6 +25,7 @@ printf '[user]\n\temail = me@work\n' > work.inc
 printf '[user]\n\tname = Shallow\n' > shallow.inc
 printf '[user]\n\tname = On The Team\n' > team.inc
 printf '[user]\n\tname = Never\n' > never.inc
+printf '[user]\n\tname = From The Clone\n' > cloned.inc
 : > remotes.inc
 : > system
 git init -q -b main repo && cd repo
@@ -46,3 +49,9 @@ who "a remote of an included file"
 : > ../remotes.inc
 printf '[remote "sys"]\n\turl = https://example.com/work/a\n' > ../system
 who "a remote of the system's file"
+printf '[remote\t"tab"]\n\turl = https://example.com/work/b\n' > ../system
+who "a remote whose section a tab sets apart"
+printf '[includeIf "hasconfig:something:else"]\n\tpath = other.inc\n' > ../system
+printf '[remote "other"]\n\turl = https://example.com/work/c\n' > ../other.inc
+who "a remote of a file an unknown condition would include"
+: > ../system

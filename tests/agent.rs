@@ -2183,3 +2183,21 @@ fn a_name_changed_only_in_case_is_one_change_whatever_the_file_system() {
   ok(&dir, "echo a2 > A.txt && $NV record . A.txt && $NV snapshot . --recorded >/dev/null");
   assert_eq!(ok(&dir, "$NV since . after"), "M A.txt");
 }
+
+/// `includeIf "hasconfig:remote.*.url:…"` holds for the origin of a workspace `nv git clone`
+/// made, which nv keeps in `.nv/git-origin` where Git's clone writes `remote.origin.url` into its
+/// configuration (a review of mizchi/newvcs#44). Real Git, cloning the same, is the oracle.
+#[test]
+fn an_include_by_a_remotes_address_holds_for_a_clones_origin() {
+  let top = fresh("hasconfig-clone");
+  std::fs::write(top.join("global"), "[user]\n\tname = Anyone\n[includeIf \"hasconfig:remote.*.url:**/upstream\"]\n\tpath = cloned.inc\n")
+    .unwrap();
+  std::fs::write(top.join("cloned.inc"), "[user]\n\tname = From The Clone\n").unwrap();
+  ok(&top, "git init -q -b main upstream && git -C upstream -c user.name=a -c user.email=a@x commit -q --allow-empty -m first");
+  let both = ok(
+    &top,
+    "export GIT_CONFIG_GLOBAL=$PWD/global && git clone -q upstream by-git && $NV git clone -q upstream by-nv \
+     && git -C by-git config user.name && cd by-nv && $NV git config user.name",
+  );
+  assert_eq!(both, "From The Clone\nFrom The Clone");
+}

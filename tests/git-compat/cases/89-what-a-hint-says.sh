@@ -10,6 +10,8 @@ git add kept 2>&1 | nohint
 git add kept 2>&1 | hinted
 git config advice.addIgnoredFile false; echo "config: $?"
 git config advice.addIgnoredFile
+git config advice.addignoredfile
+git config ADVICE.ADDIGNOREDFILE
 git add kept 2>&1 | nohint
 git add kept 2>&1 | hinted
 git add kept >/dev/null 2>&1; echo "add: $?"
