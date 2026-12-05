@@ -177,3 +177,15 @@ fn checkpoints_are_found_in_the_background_as_work_is_recorded() {
   assert!(found, "no checkpoint came of the write: {}", ok(&dir, "cat .nv/checks/runner.log 2>/dev/null; true"));
   assert_eq!(ok(&dir, "$NV since . checkpoint-unit"), "");
 }
+
+/// A command a signal stops ends by that signal, though its own work ends first while the signal
+/// is being acted on: a sync stopped by SIGHUP once exited 2, with the error its interrupted work
+/// gave (the thirteenth round's fourth pass). Held here at the two places that race: the command
+/// done (`found`), and the thread that acts on the signal before it ends the process.
+#[test]
+fn a_command_a_signal_stops_ends_by_the_signal() {
+  let dir = workspace("signal-ends", "[checks.unit]\nrun = \"true\"\n");
+  // The condition is run as a child, which is what has the command act on a signal itself.
+  let said = ok(&dir, "NV_PAUSE_AT=found,signal-stopping $NV checkpoint . >/dev/null 2>&1 & p=$!; sleep 1; kill -HUP $p; wait $p; echo $?");
+  assert_eq!(said, "129", "ended by SIGHUP, as 128 + 1");
+}

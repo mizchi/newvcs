@@ -63,7 +63,6 @@ binary; each item gets a failing test or Git case before its fix.
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
   and not the branch, exit 0: looked at again, and left refused).
-- [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
 
 ## From the twelfth round
 

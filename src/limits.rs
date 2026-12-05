@@ -175,6 +175,15 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
   done
 }
 
+/// Where a signal has come, the thread acting on it ends the process, by that signal: the command,
+/// done meanwhile or failed for being interrupted, does not end it first with a code of its own
+/// (the thirteenth round's fourth pass: a sync stopped by SIGHUP exited 2).
+pub fn yield_to_a_signal() {
+  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    wait_to_be_stopped();
+  }
+}
+
 /// The command is being stopped by another thread, which ends the process: this one does nothing
 /// more (an error of its own would end it first, with another code and message).
 fn wait_to_be_stopped() -> ! {
@@ -223,6 +232,7 @@ fn stop_with_this_process() {
       if let Some((_, before)) = running.first() {
         stop_new_children(before);
       }
+      pause_at("signal-stopping");
       // SAFETY: the signal's own handling put back, and the signal raised again, to end as it would have.
       unsafe {
         libc::signal(signal, libc::SIG_DFL);
@@ -342,9 +352,10 @@ pub fn die_at(point: &str) {
 /// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the
-/// process not yet ended). Nothing else reads it.
+/// process not yet ended; `signal-stopping`, the same for a signal). Several, between commas, are
+/// each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
-  if std::env::var_os("NV_PAUSE_AT").is_some_and(|at| at == point) {
+  if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
     std::thread::sleep(Duration::from_secs(2));
   }
 }

@@ -1875,6 +1875,7 @@ fn main() -> ExitCode {
   let done = run(&args);
   // (For a test to have the command's time run out here, with what it found not yet written.)
   newvcs::limits::pause_at("found");
+  newvcs::limits::yield_to_a_signal();
   drop(_lock);
   // What it said and could not write is how it ends, where it had otherwise done what was asked.
   let done = match (done, newvcs::output::settle()) {

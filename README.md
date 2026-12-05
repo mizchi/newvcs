@@ -3323,6 +3323,14 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   (`(none)`, `_todo_`); among other items, bare, both sides changing one
   is a conflict, as for any item. `TBD`, `(none yet)`, `n/a` and `...`
   hold a place wherever they are.
+- **A command a signal stops ends by that signal.** Once a child of
+  nv's has run (a condition, a driver, a hook), a signal is acted on by
+  a thread of its own, which stops the children and then ends nv by the
+  signal. A command whose own work ended meanwhile, done or failed for
+  being interrupted, ended first with its own code: a sync stopped by
+  SIGHUP exited 2. It waits for that thread now, and ends by the signal
+  (`NV_PAUSE_AT` takes several points between commas, which is how the
+  test holds the two at once).
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
