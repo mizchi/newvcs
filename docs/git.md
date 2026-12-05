@@ -390,8 +390,8 @@ Git's history and `fsck` clean every time, and the next `nv commit`
 publishes what was left. The content is staged before it is committed for
 that reason: Git's partial commit brings the real index up to date last,
 and a process killed before that would leave the index behind the commit.
-What a kill between the two does leave is the changed paths staged and not
-committed, which is what `git add` followed by nothing leaves.
+What a kill between the two does leave is the changed paths staged in nv's
+own index and not committed; Git's index is not changed by it.
 
 On oxc: `nv adopt` takes 20 s, nearly all of it importing 20,876 commits,
 and adds a 252 MB store beside a 283 MB `.git`. That is the price of

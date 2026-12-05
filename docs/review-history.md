@@ -865,7 +865,8 @@ taken for a placeholder (case 51).
 
 ## The seventh pass
 
-The reviewers were given the build with what the model below found
+The reviewers were given the build with what the model of stopping found
+([Kills, crashes and waits](safety.md#what-the-model-of-stopping-found))
 fixed, and were told of each fix. What they found:
 
 - **A sync killed once it had written its files, and finished by the
@@ -969,7 +970,7 @@ file the rules do not leave out. Measured on a 4-core Linux VM, medians of
 
 (The reviewer's 0.9 s and 320 MB for the first were on their machine, under
 load; both binaries were measured here.) The `nv git status` row of the
-Linux tuning table above is from before this change. Both are also from
+[Linux tuning table](performance.md#tuning-on-linux) is from before this change. Both are also from
 before `nv git status` stopped copying and hashing every tracked path
 three times (see "Fixed since, of `nv git` and of rules"), and were not
 measured again.
@@ -1926,7 +1927,7 @@ Fixed since, of the server (what `TODO.md` kept of the same rounds):
   over such a file. The server now merges it on an empty base, where the ref's
   history says the path was not at the base (or is silent, before the ref
   began), with the bytes a sync makes. The tester again, with this and
-  the move to `gix-merge` 0.24 (above): no push refused in 560 rounds,
+  the move to `gix-merge` 0.24 (in [Git](git.md#speaking-git)): no push refused in 560 rounds,
   and each list merged from one commit a side `git merge-file --union`'s
   bytes, whichever side it takes first.
 - **A ref's spellings are folded as the server folds names now.** The
