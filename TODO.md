@@ -71,10 +71,6 @@ Found by the twelfth round of independent review and not fixed yet (the rest of 
 fixed, and listed in the README under "The twelfth round"). The reviewers' reproductions were
 scripts against the binary; each item gets a failing test or Git case before its fix.
 
-### Differs from Git (`nv git`, no Git beside it)
-
-- [ ] `add` of an ignored path prints a newer Git's hint (one line, where Git 2.43 prints two).
-
 ### Slower than Git
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against

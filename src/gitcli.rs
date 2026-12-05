@@ -2372,13 +2372,13 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     repo.set_staged(&staged)?;
   }
   if !ignored.is_empty() {
-    return fatal(
-      1,
-      format!(
-        "The following paths are ignored by one of your .gitignore files:\n{}\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set advice.addIgnoredFile false\"",
-        ignored.join("\n")
-      ),
-    );
+    // Git 2.43's words, whose way of turning the hint off works in every Git since (and here).
+    let hint = if advised(&repo, "addIgnoredFile") {
+      "\nhint: Use -f if you really want to add them.\nhint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\""
+    } else {
+      ""
+    };
+    return fatal(1, format!("The following paths are ignored by one of your .gitignore files:\n{}{hint}", ignored.join("\n")));
   }
   Ok(0)
 }
@@ -4755,10 +4755,7 @@ fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashS
 fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let names = positional("branch", args);
   if has(args, "-") {
-    return fatal(
-      128,
-      "fatal: '-' is not a valid branch name\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\"",
-    );
+    return fatal(128, "fatal: '-' is not a valid branch name");
   }
   let delete = if has(args, "-D") { Some(true) } else { has(args, "-d").then_some(false) };
   match (delete, &names[..]) {
@@ -5669,9 +5666,23 @@ running \"git config advice.objectNameWarning false\"";
 
 /// The keys `nv git config` sets: who commits, and Git's merge drivers (`merge.<name>.name`,
 /// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
+/// Whether Git's configuration leaves a hint on (`advice.<name>`, on unless set to false).
+fn advised(repo: &Repo, name: &str) -> bool {
+  let key = format!("advice.{name}");
+  let own = || {
+    let text = std::fs::read_to_string(repo.meta("git-config")).ok()?;
+    text.lines().rev().find_map(|line| line.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(&key)).map(|(_, v)| v.to_string()))
+  };
+  let value = crate::git::configured(&repo.ws.root, "advice", name, own);
+  !value.is_some_and(|value| ["false", "no", "off", "0", ""].iter().any(|off| value.trim().eq_ignore_ascii_case(off)))
+}
+
 fn settable(key: &str) -> bool {
   matches!(key, "user.name" | "user.email")
     || key.eq_ignore_ascii_case("core.hooksPath")
+    || key
+      .split_once('.')
+      .is_some_and(|(section, name)| section == "advice" && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
     || key.strip_prefix("alias.").is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
     || key
       .strip_prefix("merge.")
@@ -5694,7 +5705,7 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     [key, _] => {
       return unsupported(format_args!(
-        "config {key}` (only user.name, user.email, core.hooksPath, an alias and a merge driver's name and driver can be set)"
+        "config {key}` (only user.name, user.email, core.hooksPath, an alias, a merge driver's name and driver, and whether a hint is given (advice.<name>) can be set)"
       ));
     }
     _ => return unsupported(format_args!("config {}", args.join(" "))),

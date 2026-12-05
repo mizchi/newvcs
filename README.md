@@ -2886,6 +2886,12 @@ rounds; cases 68 and 69):
 
 Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
 
+- **A hint names a command that works.** `add` of an ignored path told
+  the user to run `git config set advice.addIgnoredFile false`, which nv
+  refused and Git 2.43 does not have; `branch -` added a hint Git 2.43
+  does not give. Both are as Git 2.43 says them now, `advice.<name>` can
+  be set, and `advice.addIgnoredFile` set to false leaves the hint out
+  (case 89).
 - **`nv git status` no longer copies and hashes every tracked path three
   times.** What it lists as untracked was found with three sets of every
   tracked path, each path copied into them and hashed with SipHash, each
