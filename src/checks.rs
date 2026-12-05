@@ -693,6 +693,10 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
 /// conditions run behind writes (`auto`): committed, or known not to have passed. A commit no
 /// run has reached, as a sync or a push leaves one, is run on. Says which, in a line. Gives up
 /// at `limits::command()`.
+/// How long what is recorded stands still before a wait calls it settled: twice what a watcher
+/// lets a burst run before it records what there is of it.
+const STILL: Duration = Duration::from_millis(500);
+
 pub fn wait_settled(root: &Path) -> Result<String> {
   let started = Instant::now();
   // Given up a little before the command's own limit stops it, so that the wait can say why.
@@ -735,11 +739,22 @@ pub fn wait_settled(root: &Path) -> Result<String> {
         // Recorded again since: a runner started for what was is no word on what is.
         kept = "writes kept coming: what is recorded changed while the conditions ran";
         started_runner = None;
+        still_since = Instant::now();
+      } else {
+        // First seen: still since the workspace last said where it stands, as far as its file says.
+        let ago = std::fs::metadata(root.join(".nv").join("workspace"))
+          .and_then(|m| m.modified())
+          .ok()
+          .and_then(|at| at.elapsed().ok())
+          .unwrap_or_default();
+        still_since = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
       }
       last_head = Some(head);
-      still_since = Instant::now();
     }
-    if idle.is_some() {
+    // Settled only once what is recorded has stood still a while: a watcher may say it caught up
+    // between two writes of a writer that has not stopped (macOS, where events come in batches),
+    // and one that has not stopped records again within `watch::AT_MOST`.
+    if idle.is_some() && still_since.elapsed() >= STILL {
       let committed = head == base;
       // What a run found on these files, by the state or by its tree.
       let said = head

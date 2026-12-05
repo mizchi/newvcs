@@ -3303,7 +3303,13 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   moved since the runner was started, is writes still coming, and the
   wait goes on until its limit, a little short of the command's own, and
   says then that writes kept coming. A runner whose every run found the
-  files changed under it (twenty rounds) says so in its log.
+  files changed under it (twenty rounds) says so in its log. And what is
+  recorded has to have stood still for half a second (judged from when
+  the workspace last said where it stands, so a workspace left alone
+  waits for nothing more): a watcher may say it caught up between two
+  writes of a writer that has not stopped, as CI on macOS showed, where
+  events come in batches, and a writer with 50 ms between writes showed
+  on Linux too.
 - **`git pull --rebase` over an edit not committed is refused, as in
   Git.** It went ahead as `nv sync` does, and where the edit clashed with
   the ref, it said what to do in nv's verbs, and `git rebase --continue`

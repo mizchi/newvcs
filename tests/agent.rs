@@ -1929,13 +1929,19 @@ fn a_writer_that_never_stops_is_not_settled_and_the_runner_says_why_it_gave_up()
     "printf 'auto = true\\n[checks.unit]\\nrun = \"true\"\\n[commit]\\neach = true\\n' > nv.toml && $NV git add nv.toml && $NV git commit -qm conditions",
   );
   ok(&dir, "$NV watch . --start >/dev/null");
-  let (code, said) = code_of(
-    &dir,
-    "(i=0; while [ $i -lt 250 ]; do echo $i > w; i=$((i+1)); sleep 0.01; done) & NV_TIMEOUT=2 $NV pending . --wait 2>&1; c=$?; wait; exit $c",
-  );
-  assert_ne!(code, 0, "{said}");
-  assert!(!said.contains("settled"), "{said}");
-  assert!(said.contains("gave up") && said.contains("writes kept coming"), "{said}");
+  // Writes closer together than the watcher's pause, and further apart, where it says it has
+  // caught up between two of them (as on macOS, where events come in batches).
+  for pause in ["0.01", "0.05"] {
+    let (code, said) = code_of(
+      &dir,
+      &format!(
+        "(i=0; while [ $i -lt 250 ]; do echo $i > w; i=$((i+1)); sleep {pause}; done) & w=$!; NV_TIMEOUT=2 $NV pending . --wait 2>&1; c=$?; kill $w; wait; exit $c"
+      ),
+    );
+    assert_ne!(code, 0, "{pause}: {said}");
+    assert!(!said.contains("settled"), "{pause}: {said}");
+    assert!(said.contains("gave up") && said.contains("writes kept coming"), "{pause}: {said}");
+  }
   // Once the writes stop, it settles, with the verdict.
   let waited = ok(&dir, "$NV pending . --wait");
   assert!(waited.ends_with("settled: what is recorded is committed, and passed unit"), "{waited}");
