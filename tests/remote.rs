@@ -2488,13 +2488,14 @@ fn a_commit_given_no_message_completes_the_commit_a_settling_belongs_to() {
     said.contains("each commit above that changed them gets its own version of them") && said.contains("Add y the settled one"),
     "{said}"
   );
-  // Given no message with nothing to complete, or with more than the settling, it still asks for one.
+  // Given no message with more than the settling, the settling completes the commit and the rest
+  // stays as it is, uncommitted, and is named (sixteenth round: refused, and refused again with a
+  // message, nothing of nv's own went on).
   let (code, said) = run("bob", "printf '# list\\n- ann\\n- x\\n- y\\n' > README.md && echo z > z.py && $NV commit .");
-  assert_ne!(code, 0, "{said}");
-  assert!(said.contains("a commit needs a message") && said.contains("z.py"), "{said}");
-  let (code, said) = run("bob", "rm z.py && $NV commit .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("completes Add y"), "{said}");
+  assert!(said.contains("completes Add y") && said.contains("z.py stay as they are"), "{said}");
+  assert_eq!(run("bob", "$NV git status --porcelain").1, "?? z.py\n");
+  run("bob", "rm z.py");
   assert_eq!(run("bob", "$NV git log -3 --format=%s").1, "Add y\nAdd x\nAdd a\n");
   assert_eq!(run("bob", "$NV git show --name-only --format= HEAD").1, "README.md\ny.py\n");
   assert!(run("bob", "$NV git log -1 --format=%B").1.contains("Settled: README.md with"));
