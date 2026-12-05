@@ -1,0 +1,412 @@
+# Git
+
+What `nv git` speaks, and how nv shares a directory with a Git repository.
+
+## Speaking Git
+
+There are two cases, and they are different on purpose.
+
+**In a directory that is a Git repository, `nv git` is Git.** It runs the
+real `git` with the arguments it was given: every command, Git's index,
+configuration, hooks and remotes. Nothing is approximated because nothing
+is reimplemented. See ["Sharing a directory with Git"](#sharing-a-directory-with-git).
+
+**In a workspace with no Git repository** (made by `nv git init`,
+`nv git clone` or `nv checkout`) there is no Git to run, and `nv git`
+answers the everyday commands itself, on the nv store, printing what Git
+would print and making commits with the ids Git would give them. The rest
+of this section is about that. `tools/git-shim/bin/git` is the same under
+the name `git`: put it first on `PATH` and a script written for Git runs
+against nv.
+
+What is spoken is one table in `src/gitcli.rs`, each command with the
+options it takes (`nv git --spoken` prints it). An invocation is checked
+against the table before any of it runs; short options run together
+(`-qa`, `-qaF <file>`, `-m<text>`) are taken apart first, as Git's parser
+takes them, and a cluster with a letter the table does not have is
+refused as it was written:
+
+| Command | Options |
+| --- | --- |
+| `init` | `-q` `-b <branch>` |
+| `remote` | the list, `-v`, `get-url origin`: the server `nv remote` set, or the Git repository it was cloned from |
+| `clone`, `fetch`, `pull`, `push` | `-q`; `pull --ff-only`, `--no-rebase`; `push` (`--no-verify`) of the branch one is on, to the branch of its name on `origin`. A Git repository on this machine only |
+| `add` | `-A`, paths, patterns (`*.rs`, `src/?.c`, `[ab]*`: matched as Git matches a path without magic) |
+| `rm`, `mv` | `rm -r -q -f --cached` (the file stays on disk, where Git then does not track it) |
+| `restore` | `--staged`, paths |
+| `reset` | `--soft` `--mixed` `--hard` `-q`, a revision or paths |
+| `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
+| `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
+| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%` |
+| `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
+| `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
+| `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
+| `cat-file` | `-t` `-p` `-e` for commits, trees, blobs and tags, by revision or `<rev>:<path>` |
+| `ls-tree` | `-r` `--name-only`, a revision or `<rev>:<path>`, one path (`dir/` lists what is in it) |
+| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current`, `-d`, `-D` |
+| `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
+| `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
+| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
+| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
+| `fsck` | `--full` `--strict` `--no-dangling` |
+
+Revisions are `HEAD` (or `@`), a branch (also as `refs/heads/<name>`), a
+tag, `origin/<branch>`, a full id or the
+start of one (four characters or more, if only one object's begins so),
+with `^`, `~N` and `^{commit}`. `--version` and `help` are answered by the
+real Git, if there is one. A word that is no command of Git's is looked
+up as an alias (`alias.<name>`, the workspace's or the user's) and stands
+for what it is set to.
+
+The test is the design of [bit](https://github.com/bit-vcs/bit)'s harness,
+turned around. bit puts a shim named `git` in front of Git's own test suite
+and routes chosen commands to its implementation, the rest to the real Git.
+nv keeps its data elsewhere, so nothing can be passed through; instead
+`tools/git-compat.sh` runs scripts under both and compares what they print
+and how they exit, with the same author, committer and clock. Since nv
+reproduces Git's ids, the commit ids in that output have to agree too.
+
+```
+$ tools/git-compat.sh target/release/nv
+ok       01-init-commit.sh (15 lines)
+ok       02-status.sh (19 lines)
+ok       03-add-paths.sh (18 lines)
+ok       04-history.sh (46 lines)
+ok       05-branches.sh (22 lines)
+ok       06-modes-and-names.sh (30 lines)
+ok       07-refusals.sh (12 lines)
+ok       08-status-long.sh (81 lines)
+ok       09-diff-and-show.sh (221 lines)
+ok       10-rm-mv-restore-reset.sh (41 lines)
+ok       11-tags-and-config.sh (23 lines)
+ok       12-merge.sh (33 lines)
+ok       13-amend.sh (18 lines)
+ok       14-fsck.sh (2 lines)
+ok       15-index.sh (144 lines)
+ok       16-what-commands-say.sh (76 lines)
+ok       17-merge-within-a-file.sh (50 lines)
+ok       18-annotated-tags.sh (54 lines)
+ok       19-ignore.sh (33 lines)
+ok       20-line-endings.sh (32 lines)
+ok       21-merge-conflict.sh (85 lines)
+ok       22-everyday-odds.sh (71 lines)
+ok       23-smaller-odds.sh (20 lines)
+ok       24-from-below-and-by-path.sh (26 lines)
+ok       25-a-third-round.sh (31 lines)
+ok       reads/01-history-made-by-git.sh (150 lines)
+ok       reads/02-work-on-both-sides.sh (57 lines)
+ok       reads/03-tags-ignores-and-merges-made-by-git.sh (38 lines)
+refused  79 commands nv does not speak
+all compatible
+```
+
+Three things are checked:
+
+- **What nv writes, Git would have written** (`tests/git-compat/cases`). The
+  same script under Git and under the shim, each in a repository of its own.
+- **What Git writes, nv reads** (`tests/git-compat/reads`). Git builds a
+  history upstream, with things nv does not make itself: a merge within one
+  file, a rename with edits, an octopus merge, a binary file, an annotated
+  tag. A clone made and pulled by Git and one made and pulled by nv then
+  answer the same questions. In the second case the clone also commits,
+  pulls into a merge and pushes, and the real Git reads back what arrived
+  and runs its own `fsck` over it.
+- **What is not spoken is refused, never approximated**
+  (`tools/git-compat-unsupported.txt`, seventy-nine command lines): commands that
+  are not in the table, options that are not in a command's row, and
+  arguments a command does not take. Each must exit non-zero saying "not
+  supported", must be something Git itself accepts, and must leave the
+  repository as it was.
+
+`fsck` is nv's own check behind Git's name: every object is read and hashed
+against its name, and from every ref each commit's parents, trees and files
+must be there. Like Git's it prints nothing when nothing is wrong; a test
+flips single bytes of the store and expects it to say so.
+
+The index is real: `git add` takes the content as it is then, a commit
+records that and nothing else, and `status` and `diff` tell the last commit,
+the index and the working tree apart. It is kept as the paths where it
+differs from `HEAD` (`.nv/git-staged`), so an untouched index is an empty
+file whatever the size of the tree.
+
+Opening a store never changes it. Bytes after the last whole record of the
+segment (a record cut short by a crash, or damage that hides what follows)
+stay where they are until a command has to append; `fsck` reports them.
+
+Where Git's rules are only Git's, the code is gitoxide's rather than a
+second writing of it: `.gitignore` is matched by `gix-ignore`, and
+`.gitattributes` is parsed by `gix-attributes` and matched by `gix-glob`.
+Each was measured before and after on oxc (14,716 files, 2,499
+directories, 11 `.gitignore` files, 49 rules at the root):
+
+| | before | after |
+| --- | ---: | ---: |
+| `status`, clean tree (40 ms since: see ["Looking over the tree"](performance.md#looking-over-the-tree)) | 62.4 ms | 63.8 ms |
+| `status`, 10,000 untracked files and 10,000 ignored ones | 306 ms | 189 ms |
+| first checkout | 1243 ms | 1215 ms |
+| repeated checkout | 272 ms | 263 ms |
+| files that differ from Git's checkout | 14 | 0 |
+
+The first attempt cost 4 ms on the clean tree, none of it in matching: it
+kept every directory entry to look for a `.gitignore` among them. Keeping
+the names alone, and asking the rules about a directory that holds known
+files only when a file that is not known turns up, left 1.4 ms. With
+untracked files it is faster than before because ignored files are no
+longer read.
+
+The merge within a file is gitoxide's too (`gix-merge`). It replaced one
+written here, after both were run on the same inputs and gave the same
+bytes every time:
+
+| three-way merge of one file | written here | `gix-merge` |
+| --- | ---: | ---: |
+| 2,319 lines, two changes a side | 0.25 ms | 0.34 ms |
+| 2,319 lines, a change every 40 lines a side | 0.75 ms | 0.30 ms |
+| 57,975 lines, two changes a side | 3.6 ms | 2.8 ms |
+| 57,975 lines, a change every 40 lines a side | 151 ms | 4.7 ms |
+
+It also writes Git's conflict markers, which the one here could not. So a
+merge whose changes meet stops as Git's does: the file holds both sides'
+lines, `status` shows it as `UU`, `git add` marks it settled, `git commit`
+concludes the merge with both parents, and `git merge --abort` puts
+everything back. The price is in the build: 19.1 s to 21.9 s from clean,
+66 KB more in the stripped binary, and a dependency tree of 364 lines
+where it was 168. (The table is older than the move to 0.24 below.)
+
+Version 0.23 of it was not Git's merge in every case. Of 1,000 random
+three-way merges of short files (each side making one to three edits of
+the base), it gave other bytes than `git merge-file` 2.43 in 57, union
+and markers alike: Git takes two conflicts with three lines or fewer
+between them for one, and a side that ends without a line end came out
+otherwise. So a list the server merged by union, and the markers a sync
+left, were not what Git makes of the same three files. Version 0.24,
+rewritten after Git's own merge, gave Git's bytes on 5,000 random merges
+of each kind, and nv and the server's WebAssembly use it now (with
+`gix-ignore` 0.25, `gix-glob` 0.30 and `gix-attributes` 0.38, which come
+with it). Before and after, on a 4-core Linux VM, the same inputs for
+both (lines of 50 bytes, all different; medians of 41, in one process):
+
+| three-way merge of one file | 0.23 | 0.24 |
+| --- | ---: | ---: |
+| 2,319 lines, two changes a side | 0.22 ms | 0.20 ms |
+| 2,319 lines, a change every 40 lines a side | 0.25 ms | 0.24 ms |
+| 57,975 lines, two changes a side | 9.8 ms | 9.8 ms |
+| 57,975 lines, a change every 40 lines a side | 14.9 ms | 13.4 ms |
+
+`nv status` and `nv git status` of 20,000 files in 2,000 directories,
+each with a `.gitignore`, on tmpfs (medians of 40, two rounds): 53.0 and
+50.8 ms before, 49.7 and 50.0 after; 36.2 and 36.1 before, 36.5 and 33.9
+after, the two binaries listing the same files. A build from clean
+(`cargo build --release`, crates already downloaded, one each) took 134.0
+s where it took 130.4; the stripped binary is 6,537,864 bytes where it was
+6,549,288; `cargo tree` has 429 lines where it had 421; the server's
+`merger.wasm` is 149,357 bytes where it was 156,120.
+
+Cases 22 to 25 are there because reviewers who were asked to find
+differences found them: an empty commit message, names Git refuses for a
+branch or a tag, names with `/` missing from listings, paths told from the
+wrong directory when a command is run below the top, a subject of several
+lines, a path with a space in a patch, the message Git prepares for a
+merge that stopped, a tree listed from below the top, an object named as
+`<rev>:<path>`, removing the last file of the directory one stands in.
+Each was a difference then and is compared now.
+
+Where it is not Git even inside those commands:
+
+- A file that became a link, or the reverse, shows as modified (`M`), not
+  as a change of type (`T`), and its patch is one change, not a removal and
+  an addition.
+- On a file system that does not tell `File.txt` from `file.txt`, renaming
+  one to the other shows as a removal and a new file.
+- `show --stat` of a merge prints no statistics, and the words of some
+  errors (`mv`, `rm`, `switch` during a merge) are not Git's.
+- A directory with a Git repository of its own inside is left alone: Git
+  would record it as a submodule.
+- A tag of a tag, `show` of a merge that settled a conflict (Git shows
+  both sides), and a merge where one side renamed a file the other edited
+  are refused or stop, where Git goes on. A branch does not remember which
+  branch of `origin` it follows: the lines Git prints about being ahead or
+  behind are not printed.
+- Short ids are as long as Git makes them from the number of objects
+  (seven, and more in a large repository), counted in nv's store, which
+  can differ from Git's count near a boundary.
+- `status` during a merge with conflicts ends with a different last line;
+  `commit --amend` of a commit that changes nothing is made, where Git says
+  "No changes"; `init` says it made an nv repository, in `.nv/`; a few
+  exit codes differ where a command fails (`switch` during a merge, a
+  rejected `push`).
+- `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
+  `git clone --local` takes 2: the history is converted, not copied. (It
+  took 465 s when every tag asked Git for the whole history again.)
+
+What is not spoken at all is a long list, and an ordinary day runs into
+it: `diff HEAD`, `diff <path>`, `log -p`, `log -- <path>`, `stash`,
+`rebase`, `cherry-pick`, `blame`, `switch -`, a detached `HEAD`. A
+workspace with no Git beside it is for a writer that records and
+publishes, and for scripts that stay within the table. Someone who wants
+all of Git has it by keeping Git in the directory.
+
+- A merge stops for someone only where lines of text met. Where one side
+  deleted a file the other changed, both added one of the same name, or the
+  file is binary, it refuses and touches nothing. So it does where one side
+  moved a file and the other removed it or moved it elsewhere (Git's
+  rename/delete and rename/rename, which leave the path in the index in
+  ways nv's index does not keep): the moves are looked for, as Git looks
+  for them, only where both sides removed the same file.
+- Paths after `--` are names of files and directories, from where the
+  command is run. Git's patterns and magic (`'*.txt'`, `:(exclude)...`,
+  `:/`) are refused, as are paths given to `show` of a merge or a tag. As
+  in Git, `show` of a commit that changes nothing under them prints
+  nothing, and a move with one end outside them is the other end alone.
+- `diff` while a merge has conflicts is refused: Git shows both sides
+  against the result, which is not spoken.
+- `.gitattributes` is read for line endings (`text`, `text=auto`,
+  `eol`, `-text`, `binary`), and for `merge=union`, which `git merge` and
+  `nv sync` both honour: where both sides changed the same lines of such a
+  path, both sides' lines are kept, ours first, and the path is merged.
+  `merge=<name>` is merged by the command `merge.<name>.driver` gives, as
+  in Git (`%O %A %B %L %P %S %X %Y`, the result left in `%A`, exit 0 where
+  it is clean), wherever the workspace's configuration (`nv git config
+  merge.<name>.driver <command>`) or Git's defines it, never the
+  repository's files; a name nobody defined is the text merge. Git's
+  configuration is read where Git reads it and in its order: the
+  environment (`GIT_CONFIG_COUNT` with its keys and values), the
+  repository's `.git/config` beside Git or what `nv git config` set where
+  there is none, then the user's files, then the system's
+  (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
+  it, and not at all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
+  includes (`include.path`, and `includeIf` where the repository is at a
+  place `gitdir:` or `gitdir/i:` names, on a branch `onbranch:` names, or
+  has a remote whose address `hasconfig:remote.*.url:` names: with no Git
+  beside, the origin `nv git remote` reports counts as one), read where
+  they are named. Where a file included under `hasconfig:` sets a remote's
+  address itself, Git stops with an error and nv takes the address. The attribute is
+  looked for in `.git/info/attributes` beside Git, then in the
+  `.gitattributes` on disk from the file's directory up, then in the
+  user's own file (`core.attributesFile`, or `git/attributes` under
+  `$XDG_CONFIG_HOME` or `~/.config`), then in the system's
+  (`/etc/gitattributes`, not under `GIT_ATTR_NOSYSTEM`). Only the tree's
+  `.gitattributes` decide what the server merges: it cannot read the
+  others, and a push states none of them. A Git built with a prefix of its own keeps
+  its system files under that prefix, where nv does not look: there only
+  `GIT_CONFIG_SYSTEM` tells nv where the configuration is, and nothing
+  where the attributes are. Reading the system's configuration costs a
+  command that finds a key in no other file one more file read, about
+  10 µs (seven system calls more for `snapshot --recorded` on 20,000
+  files beside Git, 2.5–2.7 ms either way). Line endings (`text`, `eol`) are asked of the same three places
+  where Git shares the directory: there Git wrote the files by those
+  rules and stores them by those rules, and nv reading the tree's files
+  alone called such a file changed for as long as it stayed. With no Git
+  beside it, a workspace's files are clones of a tree written by the
+  tree's `.gitattributes` alone, and they are read by those alone: the
+  user's attributes file does not change line endings there. `nv sync`
+  runs a driver as `git merge` does, but there is no index to hold a path
+  unmerged, and a file is unsettled for as long as it holds markers: a
+  driver that says it could not merge and leaves no `<<<<<<< yours` line
+  is not believed to have left something to settle by, and the file is
+  merged as text instead. The server runs no driver: a push that the ref
+  clashes with on such a path is refused, and the sync runs it.
+  `tools/merge-cst` is one such driver, optional and outside nv: it merges
+  Python and Markdown by their syntax trees (tree-sitter), unit by unit
+  (top-level statements, sections, list items), and merges as text, with
+  markers, whatever it cannot decide. It assumes what it merged is tested
+  afterwards, as the conditions behind writes test what a sync made.
+  Line endings are read as Git does with `core.autocrlf` unset on a
+  system whose line ending is LF. Filters, `ident` and
+  `working-tree-encoding` are not applied. A file under `text=auto` that
+  was committed with CRLF and is then edited is stored with LF, where Git
+  would keep its CRLF.
+- A file that was added and then became ignored is not looked at again.
+- `fsck` does not report dangling objects.
+- Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
+  as `<seconds> <+hhmm>`.
+- Patches come from a plain shortest-edit diff. Where Git's heuristics pick
+  among equally short ones, the lines shown can differ.
+
+## Sharing a directory with Git
+
+`nv adopt <dir>` makes a Git repository's directory an nv workspace as
+well: the history of the commit Git is on is imported, the files are left
+alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
+of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
+
+There Git is Git:
+
+- **`nv git <anything>` runs the real `git`.** Stash, rebase, worktrees,
+  remotes, `-c`, `--no-pager`: whatever Git speaks. One index, Git's. The
+  shell function from `nv shell-init` therefore changes nothing here; it
+  matters in workspaces that have no Git.
+- **Raw `git` is free to do anything**, with or without nv knowing. There
+  are no hooks. An earlier version installed two that stopped Git from
+  moving a branch, and a reviewer showed what that does: the hook that
+  runs when a ref changes runs after `git reset --hard` has rewritten the
+  files, so stopping it left the files reset and the branch not. Letting
+  Git move and following it loses nothing; stopping it half-way does.
+- **nv follows.** It writes down where the two last agreed
+  (`.nv/git-synced`). A command of nv's that builds on where the workspace
+  stands (`commit`, `restore`, `mark`, `since`, `push`, `sync`, `links`)
+  first compares that with Git's `HEAD`, which is two small files read,
+  and if Git has moved takes the new commits in with their ids. On oxc,
+  after a raw `git commit`, that costs 15 ms once. `nv check <dir>` says
+  how the two stand without changing anything.
+- **`nv commit` is a commit by Git.** The paths that differ between the
+  last commit and the recorded state are staged with `git add` and
+  committed with `git commit`, from the files. So what
+  `.git/info/exclude`, `core.excludesFile`, a clean filter or
+  `core.autocrlf` keeps out or changes is kept out or changed; the author
+  is Git's; a `pre-commit` hook runs, may change what is committed, and
+  its refusal is a refusal. nv's own look at the files reads the same
+  exclude files and `core.autocrlf`, and asks Git which files are as
+  committed where a filter is configured.
+- **What the user staged is the user's.** If the user has staged nothing,
+  the commit is the plain one of the whole index. If they have, it is a
+  commit of nv's paths only (`--only`), and their staging is left. The
+  commit is built in an index of nv's own, a copy of Git's; Git's index
+  is touched only once a commit exists, to be brought up to it. So if no
+  commit comes of it (a hook said no, Git would not add a path, nv was
+  killed), Git's index was never changed. A file staged in part is
+  refused by name: which of its lines go in is the user's to say. A
+  removal or a rename made with `git rm` or `git mv` is published like
+  any other change. (Staging in Git's own index first, as an earlier
+  version did, left nv's staging behind whenever nv was killed, and the
+  Git it had started went on staging after it; nothing could then tell
+  that staging from the user's.)
+- **nv keeps out of what Git is in the middle of.** During a merge, a
+  rebase, a cherry-pick or a revert that stopped, `nv commit` refuses
+  before touching anything, and says to conclude or abort it with Git. A
+  commit made around a stopped merge would lose what the index says is
+  settled; a reviewer showed the merge then concluding without the other
+  side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
+- **What nv recorded survives whatever Git does.** After
+  `git reset --hard`, `nv restore <dir> '~0'` brings back the state
+  recorded before it; a mark made before a rebase still names its state.
+
+The one way nv moves first is `nv sync`, which brings commits from a
+server; Git's branch, and its index for the paths that changed, are then
+brought along in the same command.
+
+Killing `nv commit` at a random moment a hundred times, in a test, leaves
+Git's history and `fsck` clean every time, and the next `nv commit`
+publishes what was left. The content is staged before it is committed for
+that reason: Git's partial commit brings the real index up to date last,
+and a process killed before that would leave the index behind the commit.
+What a kill between the two does leave is the changed paths staged in nv's
+own index and not committed; Git's index is not changed by it.
+
+On oxc: `nv adopt` takes 20 s, nearly all of it importing 20,876 commits,
+and adds a 252 MB store beside a 283 MB `.git`. That is the price of
+admission and it is paid once; `--undo` takes 10 ms.
+
+Not done here: a Git worktree or submodule (`.git` as a file) is not
+recognised. A file marked `skip-worktree` that was edited stops
+`nv commit` (Git will not add it); files a sparse checkout keeps out of
+the tree are not taken for files removed. An adoption that was cut short
+is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
+before anything is imported. `nv status` does not
+take Git's moves in, because looking changes nothing; it says when Git
+has moved, and what it then lists is against the commit nv knows. Only the history behind the commit Git is on is imported, and
+more when Git goes elsewhere. A file stored through a filter is known to
+be as committed only until it is touched; after that nv, which compares
+bytes, calls it changed where Git would run the filter and call it the
+same. Of Git's configuration the system's file, `include.path`, every
+kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.

@@ -1,0 +1,16 @@
+# Documentation
+
+The [README](../README.md) says what nv is and how to build it. The rest is here:
+
+| Document | What is in it |
+| --- | --- |
+| [Git](git.md) | what `nv git` speaks, and sharing a directory with a Git repository (`nv adopt`) |
+| [Writers that change files all day](agents.md) | recording as an agent writes: the hook, the watcher, checkpoints |
+| [Architecture](architecture.md) | the model (commits as changes, trees per directory, the store, workspaces), one namespace and linked directories, why these choices |
+| [Performance](performance.md) | what was measured against Git and Jujutsu, on which machines, and the tuning on Linux |
+| [The server](server.md) | pushing at once, who may read and write, where contents are kept |
+| [Kills, crashes and waits](safety.md) | how long nv waits, what a machine that goes down keeps, the models checked against nv |
+| [Not done](limitations.md) | what is missing or known to differ |
+| [What reviewers found](review-history.md) | every round of independent review, and what was fixed |
+
+What must hold, and the costs nv must keep, are in [`AGENTS.md`](../AGENTS.md); what was found and is not fixed yet is in [`TODO.md`](../TODO.md). The models are in [`formal/`](../formal), each with its own README.

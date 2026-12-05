@@ -1,0 +1,229 @@
+# Performance
+
+What was measured, on which machine and inputs, against Git. The costs nv must keep are the table under "Cost" in [`AGENTS.md`](../AGENTS.md); the server's own numbers are in [the server](server.md).
+
+## What was measured
+
+Every commit of four repositories, imported and written back:
+
+| Repository | Commits | Git ids reproduced | Import | Verify from the store | `.git` packs | Store |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| helix-editor/helix | 7,373 | 7,373 | 2.3 s | 1.3 s | 85 MB | 23 MB |
+| microsoft/playwright | 17,182 | 17,182 | 11.7 s | 8.4 s | 236 MB | 215 MB |
+| moonbitlang/core | 4,318 | 4,318 | 1.4 s | 0.3 s | 35 MB | 15 MB |
+| google/flatbuffers | 3,338 | 3,338 | 1.9 s | 0.8 s | 23 MB | 17 MB |
+
+"Reproduced" means the Git tree built from the derived manifest and the Git
+commit built from it have the SHA-1 the original has, for every commit,
+merges included. `verify` does it again from the store with no Git repository
+at hand. The `.git` sizes are the clones as they happened to be packed.
+
+Where the bytes of the playwright store go: 132 MB in 7,108 files stored
+whole (mostly binary assets), 38 MB in 70,697 file versions stored as deltas
+(2.8 GB raw), 19 MB in 102,489 directories, 17 MB in commits. Storing
+directories as deltas took them from 127 MB to 19 MB.
+
+On the playwright store (3,205 files at HEAD), on an M5 laptop, next to Git
+on a clone of the same repository. Best of 12 to 15 runs with `hyperfine`,
+while the machine was busy with other work, so compare within a row:
+
+| Operation | Git | nv |
+| --- | ---: | ---: |
+| A new working copy of everything | 371 ms (`worktree add`) | 289 ms the first time, 37 ms after (`checkout`), 41 ms (`fork`) |
+| A new working copy 200 commits back | 335 ms | 205 ms the first time, 65 ms after |
+| A new working copy of one directory (51 files) | 72 ms (worktree + cone sparse-checkout) | 41 ms |
+| `status`, nothing changed | 25 ms | 15 ms |
+| `status` after one edit | 26 ms | 15 ms |
+| Record one edited file | 42 ms (`commit -am`) | 21 ms (`snapshot`), 3 ms (`snapshot --recorded`) |
+| Disk for ten working copies | 728 MB | 18 MB (`checkout`), 12 MB (`fork`) |
+
+A fork also carries untracked build output: forking a workspace of 6,659
+files with `node_modules` took 118 ms where a plain copy took 1.9 s.
+Publishing 52 snapshots as one commit took 59 ms, and the 52 snapshots of one
+growing file added 0.1 MB to the store. Exporting a commit to Git (8 objects)
+took 139 ms.
+
+Every command opens the store. That was 58 ms of the 80 ms a snapshot first
+took, spent reading the 206 MB segment to find its objects. With the objects
+sorted by id in a memory-mapped index it is 5 ms.
+
+The exported commit sits on top of the original HEAD in Git, `git diff`
+shows exactly the two paths, and `git fsck` passes.
+
+## Looking over the tree
+
+`status`, a snapshot nobody reported writes for, and `nv git status` all
+have to find out what changed with nothing to go on. That used to be one
+thread listing every directory and asking about every file: 62 ms on oxc,
+the same as Git, which was the stated goal ("level with `git status`").
+
+Timing the two halves showed where it went: 39 ms listing 2,499
+directories, 22 ms asking about 14,716 files. Both are now done on up to
+eight threads. The top two levels of the tree are listed first and the
+directories found there are walked at the same time; the files to compare
+are then compared at the same time. Commands that have no use for the
+whole tree no longer look at it: `git add <path>` looks at that path,
+`git diff` and `git commit -a` at the files Git tracks.
+
+On oxc, a workspace with no Git beside it against a Git clone of the same
+commit, medians of 15 to 20 runs:
+
+| | before | now | Git |
+| --- | ---: | ---: | ---: |
+| `status` | 62.3 ms | 40.4 ms | 58.3 ms |
+| `nv snapshot`, one file changed, nothing reported | 66.1 ms | 42.2 ms | |
+| `git add <one file>` | 68.6 ms | 8.1 ms | 11.2 ms |
+| `git commit -a`, one file changed | 67.5 ms | 18.9 ms | 30.3 ms |
+| `git diff`, one file changed | 66.3 ms | 18.1 ms | 16.6 ms |
+| `git commit`, one file staged | 8.3 ms | 7.1 ms | 29.5 ms |
+
+Both builds were checked to look at the same 14,716 files. The threads cost
+processor time: 205 ms of it for the 40 ms `status`, where one thread used
+62. Git's `status` here is with its defaults; with its untracked cache
+turned on a reviewer measured it at 21.5 ms, which nv does not match and
+has no equivalent of. `git diff` is level, not ahead.
+
+`git diff <rev>`, a commit against the files, looks at what `git diff`
+does and at the paths that differ between that commit and the last one.
+On oxc of 17,002 files on a Linux VM of four threads, one file edited,
+means of 20 runs: `diff HEAD` 20.4 ms, Git 16.3; `diff --stat HEAD~5`
+22.3 ms, Git 16.7; kept to `-- crates/oxc_parser`, 7.6 ms, Git 7.5. On
+that machine plain `git diff` is 23.2 ms against Git's 16.2: the gap is
+that of `git diff`, which the table above measured on another.
+
+## Against Git, with writers in each other's way
+
+Sixteen working copies of playwright, each committing to its own file and
+pushing to one branch, ten times each. The Git writers do what Git asks of
+them: push, and when rejected, `pull --rebase` and push again. The remote is
+a local bare repository; the nv server is the local Durable Object.
+
+| Writers | Git | nv |
+| --- | ---: | ---: |
+| 1 | 6.0 pushes/s, 1 rejected | 19.4 pushes/s |
+| 4 | 5.9 pushes/s, 45 rejected | 50.0 pushes/s |
+| 16 | 2.7 pushes/s, 919 rejected | 50.1 pushes/s |
+
+All 160 commits land either way. With Git each of them was rejected nearly
+six times on average first, and adding writers made the branch slower. With
+nv no push was refused, because none touched another's paths.
+
+## How far it goes
+
+Larger repositories, with Git and Jujutsu 0.36 beside it (best of 8):
+
+| | oxc (14,716 files, 20,876 commits) | lean4 (13,539 files, 41,201 commits) | synthetic (100,000 files) |
+| --- | ---: | ---: | ---: |
+| Import, Git ids reproduced | 20.5 s, all | 484 s, all (94.6 GB raw) | 1.7 s |
+| Store / Git packs | 219 MB / 271 MB | 2.8 GB / 6.4 GB | |
+| New working copy: Git / nv / nv fork | 989 / 1,273 / 200 ms | 3,038 / 1,147 / 156 ms | 4,890 / 1,729 / 1,032 ms |
+| One directory: Git / nv | 144 / 100 ms | 111 / 73 ms | 117 / 12.5 ms |
+| `status`: Git / jj / nv | 64 / 52 / 66 ms | 39 / 53 / 44 ms | 179 / – / 229 ms |
+| Record an edit: Git / jj / nv | 41 / 158 / 70 ms | 37 / 149 / 49 ms | 113 / – / 236 ms |
+| Record an edit the writer reported: nv | 6.9 ms | 7.1 ms | 1.9 ms |
+
+Four more, cloned to see what would break (`first / again` is a whole
+checkout the first time the store is asked for that tree, and after):
+
+| | Commits | Files | Git ids reproduced | Import | Store / Git packs | Checkout: first / again / Git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| vuejs/core | 7,303 | 704 | all | 2.8 s | 34 / 53 MB | 73 / 12 / 76 ms |
+| astral-sh/ruff | 18,268 | 11,338 | all | 18.6 s | 189 / 247 MB | 983 / 210 / 838 ms |
+| git/git | 83,079 | 4,876 | all | 52.9 s | 316 / 323 MB | 439 / 101 / 360 ms |
+| golang/go | 68,874 | 16,366 | all | 50.7 s | 482 / 482 MB | 1,509 / 244 / 1,162 ms |
+
+git/git did break it: 98 of its commits came back with another id. They are
+from Git's first weeks, April 2005, when trees recorded files as mode
+`100664`. `git log --raw` and `git ls-tree` both print that as `100644`, and
+the import believed them. It now reads the tree objects themselves whenever
+a tree's id does not come out right. Octopus merges (37), several roots (7),
+a submodule, symlinks and signed commits (16,767 in ruff) all went through.
+
+Where the files of a checkout differ from Git's, it is `.gitattributes`: 13
+files in ruff and 3 in git are marked `eol=crlf`, and Git writes them with
+CRLF where nv writes the bytes it stores. Every one of them equals its blob.
+
+What this says:
+
+- **Git ids hold at every size tried**: 271,812 commits across ten
+  repositories, none different (see below for the one bug that took).
+- **Checking out everything is one clone of a tree the store keeps.** At
+  100,000 files that is 1.7 s where `git worktree add` takes 4.9 s, and on
+  playwright 37 ms against 371. A commit near one already checked out is
+  that tree with the difference applied (3.1 s at 100,000 files for the
+  commit before; 205 ms for 200 commits back on playwright). Only the
+  store's very first tree is written file by file, and that is the one case
+  slower than Git: 6.1 s against 4.9. The oxc and lean4 columns predate
+  this and are the old file-by-file figures.
+- **Looking over the whole tree was not faster than Git** when these tables
+  were made: `status` and an unreported snapshot asked about every file on
+  one thread, and at 100,000 files Git was ahead, 179 ms to 229. It is now
+  done on several (see ["Looking over the tree"](#looking-over-the-tree): 40 ms against Git's 58 on
+  oxc); the 100,000-file figure has not been taken again.
+- **What does not grow with the repository is where it wins**: a workspace
+  of one directory (9x at 100,000 files), a fork (5x), a snapshot of
+  reported writes, and pushing when others are pushing.
+- **A snapshot of reported writes costs the same at any size**: 1.9 ms in a
+  workspace of 100,000 files, where `git commit` takes 113 ms. The
+  workspace's index is a sorted file searched in place plus a log of what
+  changed since, so recording one file appends one record (`src/index.rs`).
+  The two larger real repositories were measured before that change, when
+  the index was rewritten whole.
+
+Limits that are arithmetic rather than measurement, from Cloudflare's
+published numbers: a push that changes one path writes five rows (the ref,
+the history and its index, the commit, the path), which is about $5 per
+million pushes at $1 per million rows; a Durable Object holds 10 GB, room
+for something like twenty million commits at half a kilobyte each; and one
+object is expected to serve about a thousand requests a second, which is the
+ceiling for one repository whatever the number of writers.
+
+## Tuning on Linux
+
+Measured on oxc (17,002 files, 22,530 commits) on a
+4-core Linux VM (ext4, Git 2.43), each row the old binary and the new one
+back to back, medians of 20 runs, with Git beside them in the same session:
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv status` (beside Git) / `git status` | 36.3 ms | 34.9 ms | 52.1 ms |
+| `nv git status` (no Git beside it; older than mizchi/newvcs#13) | 48.5 ms | 39.9 ms | 52.1 ms |
+| `nv git diff --stat` | 29.2 ms | 19.7 ms | 14.2 ms |
+| `nv git commit -qam` | 36.4 ms | 22.2 ms | 36.9 ms |
+| `nv git switch` there and back, 52 files | 101.3 ms | 89.6 ms | 81.6 ms |
+| `nv git log -20 --oneline` | 7.7 ms | 3.1 ms | 2.5 ms |
+| `nv snapshot --recorded` | 10.4 ms | 4.0 ms | |
+| `nv snapshot --tracked` | 29.1 ms | 18.9 ms | |
+| `nv mark` / `nv since` with `--recorded` | 11.3 / 9.9 ms | 4.8 / 4.7 ms | |
+| `nv commit` beside Git, `--recorded` | 81.1 ms | 78.8 ms | 36.9 ms (`commit -qam`) |
+| `nv commit` beside Git, `--tracked` | 144.9 ms | 105.9 ms | |
+| `nv commit` beside Git, walking | 172.9 ms | 130.0 ms | |
+| first `nv status` after `nv fork` | 121 ms, 17,002 files read | 63 ms, none read | |
+
+What changed, found with callgrind: opening the store read every commit's
+root into a hash map, which was 90% of a `rev-parse`; roots are now in a
+sorted, mapped `roots.idx` as Git ids are in `git.idx`. Maps keyed by ids
+hash the id's first eight bytes, where SipHash cost more than the lookups.
+Listing the index merged its parts through a map of every path, and comparing
+a file with it allocated its path; both are gone. A commit looked for a
+sync's markers with a look of its own, so `--tracked` and walking looked at
+the tree twice; it now looks in what it recorded. A copy made where there is
+no clone kept nothing of when files were written, and every file was read
+again after a fork. Publishing beside Git is still twice `git commit`: Git's
+index (2 MB for oxc) is written twice, by `git add` and by Git's commit,
+where `git commit -a` writes it once.
+
+What the rounds agree on, measured three times by different hands on a
+machine busy with the other reviewers: recording is about three times
+quicker than Git's quickest commit; going back is five to six times
+quicker; eight writers to one branch are nine to thirteen times quicker;
+publishing a commit beside Git was two to three times slower than
+`git commit` (it is three to four times now: see ["Not done"](limitations.md)).
+
+What nv does that Git does not, or only with a script around it: going
+back in one command that saves the state left behind first; snapshots
+that never reach history; recording that costs what was written, not the
+tree; a server that puts non-overlapping pushes on the tip itself; a
+workspace of one directory with nothing else on disk; forks that carry
+build output; a directory of another repository standing in this one as
+an ordinary directory, by its id.

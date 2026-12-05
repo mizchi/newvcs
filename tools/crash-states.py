@@ -1155,7 +1155,7 @@ def check_state(ctx, ws):
     for where, i in missing:
       if i == "0" * 64:
         continue
-      # Snapshots are not synced (README, "A machine that goes down"): one the machine lost may
+      # Snapshots are not synced (docs/safety.md, "A machine that goes down"): one the machine lost may
       # be named by the line of the log that made it, by the workspace's head, and by the map
       # of roots, a cache. The next command gives it up for the last commit kept; what is checked
       # after that is whether it did.
