@@ -32,7 +32,7 @@ for name in $configs; do
     sed "s/\"$choice\", //; s/, \"$choice\"//; s/{\"$choice\"}/{}/" "$name.cfg" > "$scratch/$name-without-$choice.cfg"
     out="$(tlc "$scratch/$name-without-$choice.cfg" "$scratch" 2>&1)"
     case "$out" in
-      *"is violated"*) echo "         $name without $choice: $(printf '%s\n' "$out" | head -1) ($(printf '%s\n' "$out" | grep -c '^State') steps)" ;;
+      *"is violated"*) echo "         $name without $choice: $(printf '%s\n' "$out" | head -1) ($(( $(printf '%s\n' "$out" | grep -o '"action"' | wc -l) - 1 )) steps)" ;;
       *) echo "         $name without $choice: nothing broken ($(printf '%s\n' "$out" | tail -1))" ;;
     esac
   done
