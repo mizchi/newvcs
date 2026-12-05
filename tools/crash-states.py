@@ -1393,6 +1393,10 @@ def explore(rec, model, args, scratch, only=None, keep=False):
     if len(words) >= 3:
       with open(note, "wb") as fh:
         fh.write(b" ".join(words[:2] + [b"a-boot-before-the-crash"]) + b"\n")
+    boot = os.path.join(ws, ".nv", "index.boot")
+    if os.path.exists(boot):
+      with open(boot, "wb") as fh:
+        fh.write(b"a-boot-before-the-crash\n")
     if keep:  # the state as the crash left it, before anything ran in it
       fs.write_out(os.path.join(d, "at-crash"))
     findings, log = check_state(ctx, ws)

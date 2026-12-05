@@ -2364,3 +2364,21 @@ fn the_store_maps_a_crash_cut_short_or_zeroed_are_read_from_where_they_end() {
   let out = sh_with(&dir, "$NV verify .nv/store", "");
   assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
+
+/// A file system that keeps a name and loses its bytes (APFS, or ext4 for a file made new) can
+/// leave `.nv/workspace` empty after a crash: the copy made at the last commit says where the
+/// workspace stood, and what is on disk since is still there as changes (`tools/crash-states.py`,
+/// the weak model).
+#[test]
+fn a_workspace_file_a_crash_left_empty_is_taken_from_the_last_commit() {
+  let dir = workspace("crash-empty-workspace");
+  ok(&dir, "echo a2 > a.txt && $NV commit . second >/dev/null && echo a3 > a.txt && $NV snapshot . >/dev/null");
+  ok(&dir, ": > .nv/workspace");
+  let out = sh_with(&dir, "$NV status .", "");
+  assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("went down"), "{}", text(&out));
+  assert_eq!(ok(&dir, "$NV git status --short"), "M a.txt");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a2");
+  ok(&dir, "$NV commit . third >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "a3");
+}

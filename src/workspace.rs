@@ -45,6 +45,12 @@ const CHECKING_OUT: &str = "checking-out";
 const SKIPPED: &[&str] = &[META, ".git"];
 
 pub struct Workspace {
+  /// A commit was logged since the workspace's file was last written: the next write of it is
+  /// durable (`log_commits`).
+  pub(crate) published: std::sync::atomic::AtomicBool,
+  /// Taken from the copy kept at the last commit, push or sync: the index was written for a
+  /// head this workspace no longer names, and vouches for nothing until it is written again.
+  pub(crate) fell_back: bool,
   pub root: PathBuf,
   pub store: PathBuf,
   /// The last published commit.
@@ -349,13 +355,33 @@ pub fn top_of(dir: &Path) -> Option<PathBuf> {
   whole.ancestors().skip(1).find(|above| above.join(META).join("workspace").is_file()).map(Path::to_path_buf)
 }
 
+/// The copy of the workspace's file its last durable write left.
+const KEPT_WORKSPACE: &str = "workspace.kept";
+
 impl Workspace {
   /// The workspace `dir` is the top of, or is somewhere inside.
   pub fn open(dir: &Path) -> Result<Workspace> {
     let Some(found) = top_of(dir) else { return Err(format!("{} is not a workspace, nor inside one", dir.display())) };
     let root = found.as_path();
-    let text = std::fs::read_to_string(root.join(META).join("workspace")).map_err(|_| format!("{} is not a workspace", root.display()))?;
+    let mut text =
+      std::fs::read_to_string(root.join(META).join("workspace")).map_err(|_| format!("{} is not a workspace", root.display()))?;
+    // Left empty or cut short by a machine that went down: the copy its last durable write left.
+    // The next command finds the head that copy names, or goes back to its last commit kept.
+    let mut fell_back = false;
+    if !text.lines().any(|line| line.starts_with("store "))
+      && let Ok(kept) = std::fs::read_to_string(root.join(META).join(KEPT_WORKSPACE))
+      && kept.lines().any(|line| line.starts_with("store "))
+    {
+      eprintln!(
+        "nv: {} was left empty by a machine that went down: the workspace is as it was at its last commit, push or sync",
+        root.join(META).join("workspace").display()
+      );
+      text = kept;
+      fell_back = true;
+    }
     let mut ws = Workspace {
+      published: Default::default(),
+      fell_back: false,
       root: root.to_path_buf(),
       store: PathBuf::new(),
       base: None,
@@ -367,6 +393,7 @@ impl Workspace {
       start: None,
       seq: 0,
     };
+    ws.fell_back = fell_back;
     for line in text.lines() {
       match line.split_once(' ') {
         // A store inside the workspace is named from the workspace, so that the directory can be moved.
@@ -416,7 +443,7 @@ impl Workspace {
   /// snapshot, a restore, a sync) the head is saved first. Where they do not
   /// (`move_head`) the index is.
   pub(crate) fn save(&self) -> Result<()> {
-    self.save_as(false)
+    self.save_as(self.published.swap(false, std::sync::atomic::Ordering::Relaxed))
   }
 
   /// `save`, and on the disk once it returns: before a note whose removal must not get ahead of
@@ -448,13 +475,20 @@ impl Workspace {
     }
     std::fs::create_dir_all(self.root.join(META)).map_err(|e| e.to_string())?;
     if durable {
-      crate::write_durable(&self.root.join(META).join("workspace"), text)
+      // And a copy, for the machine that goes down with the file renamed into place and its bytes
+      // not on the disk (APFS, and POSIX, promise nothing of the order): the workspace as it was
+      // at its last commit, push or sync is read from it (`open`).
+      crate::write_durable(&self.root.join(META).join("workspace"), &text)?;
+      crate::write_synced(&self.root.join(META).join(KEPT_WORKSPACE), &text)
     } else {
       crate::write_whole(&self.root.join(META).join("workspace"), text)
     }
   }
 
   pub fn load_index(&self) -> Index {
+    if self.fell_back {
+      return Index::empty(&self.root.join(META));
+    }
     Index::open(&self.root.join(META))
   }
 
@@ -494,7 +528,9 @@ impl Workspace {
     for id in ids {
       self.log("commit", id)?;
     }
-    self.sync_log()
+    self.sync_log()?;
+    self.published.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
   }
 
   /// The operations of this workspace, oldest first: `(milliseconds, what, commit)`.
@@ -1618,6 +1654,8 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     note_here(target)?;
     let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
     let ws = Workspace {
+      published: Default::default(),
+      fell_back: false,
       root: target.to_path_buf(),
       store: store_dir,
       base: Some(commit),
@@ -1773,6 +1811,8 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   crate::limits::die_at("checkout-indexed");
   let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
   let ws = Workspace {
+    published: Default::default(),
+    fell_back: false,
     root: target.to_path_buf(),
     store: store_dir,
     base: Some(commit),
@@ -5023,6 +5063,7 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
 /// the store, to be gone back to by id or by name. For a view of the
 /// workspace that has no notion of snapshots, such as Git's.
 pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  lost_to_a_crash(store, ws)?;
   if ws.head == ws.base {
     return Ok(());
   }
@@ -5041,36 +5082,62 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   move_head(store, ws, base)
 }
 
-/// Undo `fold`, for a command of nv's own: the workspace is again on the snapshots it had before
-/// a look in Git's terms set them aside, provided nothing was committed there in between.
 /// A machine that went down may have kept the workspace's file and lost the store's records it
 /// names: snapshots are not synced, so that recording stays cheap (`formal/crash`). Such a
 /// workspace goes back to the last commit, which a commit makes durable before it is named, with
 /// what is on disk a change still to be recorded: what is lost is the snapshots since, never a
-/// file. The index goes first, since it may say a file is a content the store lost.
+/// file. So does one whose file was left empty and taken from the copy kept at its last commit.
+/// The index goes first, since it may say a file is a content the store lost.
 pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   let missing = |store: &Store, id: Option<Id>| id.is_some_and(|id| !store.contains(&id));
-  if !missing(store, ws.head) && !missing(store, ws.base) {
+  let gone = missing(store, ws.head) || missing(store, ws.base);
+  if !gone && !ws.fell_back {
     return Ok(());
   }
   let lost = ws.head.or(ws.base);
-  let base = if missing(store, ws.base) { [ws.pushed, ws.start].into_iter().flatten().find(|id| store.contains(id)) } else { ws.base };
-  for name in ["index", "index.log"] {
-    match std::fs::remove_file(ws.root.join(META).join(name)) {
-      Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {name}: {e}")),
-      _ => {}
+  if gone {
+    let base = if missing(store, ws.base) { [ws.pushed, ws.start].into_iter().flatten().find(|id| store.contains(id)) } else { ws.base };
+    (ws.base, ws.head) = (base, base);
+  }
+  // The index was written for a head after the one the workspace is at now: what it says a file
+  // holds may be a snapshot's, or a content the store lost, and a file it calls unchanged an
+  // edit. It is made the head's again, every entry one to look at; what Git sees tracked is
+  // what the head has.
+  let mut want: std::collections::BTreeMap<Vec<u8>, Entry> = std::collections::BTreeMap::new();
+  if let Some(root) = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  } {
+    crate::manifest::walk(store, root, &[], &mut |path, entry| {
+      want.insert(path.to_vec(), entry);
+      Ok(())
+    })?;
+  }
+  let mut index = Index::open(&ws.root.join(META));
+  for (path, indexed) in index.entries() {
+    match want.remove(&path) {
+      Some(entry) => index.insert(path, Indexed { entry, size: indexed.size, mtime: 0, ctime: 0 }),
+      None => index.remove(&path),
     }
   }
-  (ws.base, ws.head) = (base, base);
+  for (path, entry) in want {
+    index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+  }
+  index.save()?;
+  ws.fell_back = false;
   ws.save_durable()?;
-  eprintln!(
-    "nv: this workspace stood at {}, which is not in the store: the machine went down before what was recorded reached the disk. It is at {} again, the last commit kept, and what is on disk is a change still to be recorded.",
-    lost.map_or("-".to_string(), |id| hex(&id)[..12].to_string()),
-    base.map_or("no commit".to_string(), |id| hex(&id)[..12].to_string())
-  );
+  if gone {
+    eprintln!(
+      "nv: this workspace stood at {}, which is not in the store: the machine went down before what was recorded reached the disk. It is at {} again, the last commit kept, and what is on disk is a change still to be recorded.",
+      lost.map_or("-".to_string(), |id| hex(&id)[..12].to_string()),
+      ws.head.map_or("no commit".to_string(), |id| hex(&id)[..12].to_string())
+    );
+  }
   Ok(())
 }
 
+/// Undo `fold`, for a command of nv's own: the workspace is again on the snapshots it had before
+/// a look in Git's terms set them aside, provided nothing was committed there in between.
 pub fn unfold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   lost_to_a_crash(store, ws)?;
   let noted = ws.root.join(META).join("folded");
@@ -5113,6 +5180,8 @@ pub fn init(root: &Path) -> Result<Workspace> {
   drop(Store::create(&meta.join("store"))?);
   let store = std::fs::canonicalize(meta.join("store")).map_err(|e| e.to_string())?;
   let ws = Workspace {
+    published: Default::default(),
+    fell_back: false,
     root: root.to_path_buf(),
     store,
     base: None,

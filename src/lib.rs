@@ -143,10 +143,9 @@ pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
   sync_file(&std::fs::File::open(dir)?)
 }
 
-/// `write_whole`, and durable once it returns: the file's bytes before its name, then the name.
-/// For a note a machine that goes down must not lose (a push sent, a restore begun), and for what
-/// a note's removal must not get ahead of.
-pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+/// `write_whole`, with the bytes on the disk before the name: what is under the name is either
+/// what was there or these bytes, never an empty file, though the name may be the old one.
+pub fn write_synced(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
   let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
   let temp = temporary_for(path);
   let written = (|| {
@@ -163,8 +162,15 @@ pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
-  })?;
-  sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(fail)
+  })
+}
+
+/// `write_whole`, and durable once it returns: the file's bytes before its name, then the name.
+/// For a note a machine that goes down must not lose (a push sent, a restore begun), and for what
+/// a note's removal must not get ahead of.
+pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+  write_synced(path, bytes)?;
+  sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Replace a file's contents so that whoever reads it, at any moment and

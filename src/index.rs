@@ -81,6 +81,18 @@ pub struct Index {
   overlay: BTreeMap<Vec<u8>, Option<Indexed>>,
   /// Log records made by this process and not yet appended.
   pending: Vec<u8>,
+  /// Written in another boot of the machine than this one: what the file system said of a file
+  /// then may have been on the disk without its bytes, and no entry from then vouches for one.
+  in_doubt: bool,
+}
+
+/// The boot of the machine the index's sizes and times are of (`crate::boot_id`).
+const BOOT: &str = "index.boot";
+
+/// An entry whose size and time do not vouch for the file: it is looked at.
+fn doubted(mut indexed: Indexed) -> Indexed {
+  indexed.mtime = 0;
+  indexed
 }
 
 /// Which entries a walk of the disk came across.
@@ -102,8 +114,14 @@ impl Seen {
 impl Index {
   /// Open the index kept in a workspace's metadata directory. A missing or
   /// damaged file is an empty index: everything is then looked at afresh.
+  /// An index that vouches for nothing, written whole when it is saved.
+  pub fn empty(dir: &Path) -> Index {
+    Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), in_doubt: true }
+  }
+
   pub fn open(dir: &Path) -> Index {
-    let mut index = Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new() };
+    let mut index =
+      Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), in_doubt: false };
     // SAFETY: the file is replaced by rename, never written in place.
     if let Ok(file) = std::fs::File::open(dir.join("index"))
       && let Ok(map) = unsafe { memmap2::Mmap::map(&file) }
@@ -126,6 +144,8 @@ impl Index {
     }
     // A record cut short by a crash ends the replay; what came before it stands.
     let log = std::fs::read(dir.join("index.log")).unwrap_or_default();
+    index.in_doubt = (index.count > 0 || !log.is_empty())
+      && crate::boot_id().is_some_and(|now| std::fs::read_to_string(dir.join(BOOT)).map_or(true, |then| then.trim() != now));
     let mut rest = log.as_slice();
     while rest.len() >= 5 {
       let len = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
@@ -135,7 +155,7 @@ impl Index {
         _ => 0,
       };
       let Some(record) = rest.get(5..5 + len + body) else { break };
-      let value = (rest[0] != REMOVED).then(|| fixed(&record[len..]));
+      let value = (rest[0] != REMOVED).then(|| fixed(&record[len..])).map(|v| if index.in_doubt { doubted(v) } else { v });
       index.overlay.insert(record[..len].to_vec(), value);
       rest = &rest[5 + len + body..];
     }
@@ -164,9 +184,16 @@ impl Index {
     let temp = crate::temporary_for(&dir.join("index"));
     std::fs::write(&temp, out).and_then(|_| std::fs::rename(&temp, dir.join("index"))).map_err(fail)?;
     match std::fs::remove_file(dir.join("index.log")) {
-      Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
-      _ => Ok(()),
+      Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(fail(e)),
+      _ => {}
     }
+    // The entries just written are of this boot (those in doubt were written as such).
+    if let Some(now) = crate::boot_id()
+      && std::fs::read_to_string(dir.join(BOOT)).map_or(true, |then| then.trim() != now)
+    {
+      crate::write_whole(&dir.join(BOOT), format!("{now}\n"))?;
+    }
+    Ok(())
   }
 
   fn base_at(&self, i: usize) -> (&[u8], Indexed) {
@@ -175,7 +202,7 @@ impl Index {
     let records = HEADER + (self.count + 1) * 8;
     let record = &map[records + offset(i)..records + offset(i + 1)];
     let (path, f) = record.split_at(record.len() - self.fixed);
-    (path, fixed(f))
+    (path, if self.in_doubt { doubted(fixed(f)) } else { fixed(f) })
   }
 
   fn base_find(&self, path: &[u8]) -> Option<usize> {
@@ -301,7 +328,9 @@ impl Index {
     if self.pending.is_empty() {
       return Ok(());
     }
-    if self.overlay.len() >= MERGE_AT.max(self.count / 4) || self.fixed != FIXED {
+    // An index from another boot is written again whole, each entry not looked at since in
+    // doubt, before the log may say anything of this one.
+    if self.in_doubt || self.overlay.len() >= MERGE_AT.max(self.count / 4) || self.fixed != FIXED {
       let entries = self.entries();
       // The mapping of the old file goes before the file does.
       (self.base, self.count) = (None, 0);
@@ -333,6 +362,32 @@ mod tests {
 
   fn names(entries: &[(Vec<u8>, Indexed)]) -> Vec<String> {
     entries.iter().map(|(p, _)| String::from_utf8_lossy(p).into_owned()).collect()
+  }
+
+  /// Found by `tools/crash-states.py` (APFS, and ext4 with zeros): a file the machine went down
+  /// with kept its size and time and not its bytes, and the index, by its size and time, said
+  /// it was unchanged. Of another boot, no entry vouches for a file until it is looked at.
+  #[test]
+  fn an_index_of_another_boot_vouches_for_nothing() {
+    let Some(_) = crate::boot_id() else { return };
+    let d = dir("another-boot");
+    Index::create(&d, vec![(b"a".to_vec(), file(1)), (b"b".to_vec(), file(2))]).unwrap();
+    let mut index = Index::open(&d);
+    index.insert(b"c".to_vec(), file(3));
+    index.save().unwrap();
+    assert_eq!(Index::open(&d).get(b"a"), Some(file(1)), "of this boot, the entries stand");
+    std::fs::write(d.join(BOOT), "another-boot\n").unwrap();
+    let mut index = Index::open(&d);
+    assert_eq!(index.get(b"a").unwrap().mtime, 0);
+    assert_eq!(index.get(b"c").unwrap().mtime, 0, "nor the log's");
+    assert!(index.entries().iter().all(|(_, e)| e.mtime == 0));
+    // Looked at again, one stands; the others stay in doubt once the index is written again.
+    index.insert(b"b".to_vec(), file(2));
+    index.save().unwrap();
+    let index = Index::open(&d);
+    assert_eq!(index.get(b"b"), Some(file(2)));
+    assert_eq!(index.get(b"a").unwrap().mtime, 0);
+    assert_eq!(index.get(b"a").unwrap().entry, file(1).entry);
   }
 
   #[test]
