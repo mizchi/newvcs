@@ -152,7 +152,7 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 ## Checkpoints
 
 - [ ] Have a fresh reviewer try checkpoints: none of round eleven saw them.
-- [ ] The watcher does not start runs, only the hook does. A write landing after a runner's last
-  look waits for the next write. Conditions run in the workspace, not a copy.
+- [ ] Conditions run in the workspace, not a copy: a write made while they run makes the run
+  about no state, and it is run again.
 - [ ] Share checkpoints with other workspaces, and run one's own conditions on another writer's
   checkpoint merged in, to take it in early.

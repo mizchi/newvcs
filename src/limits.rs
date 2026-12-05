@@ -352,7 +352,8 @@ pub fn die_at(point: &str) {
 /// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the
-/// process not yet ended; `signal-stopping`, the same for a signal). Several, between commas, are
+/// process not yet ended; `signal-stopping`, the same for a signal; `runner-letting-go`, a runner
+/// of the conditions done with its rounds and about to let go of its lock). Several, between commas, are
 /// each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {

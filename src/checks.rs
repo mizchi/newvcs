@@ -652,30 +652,45 @@ fn runner_lock(root: &Path) -> Option<std::fs::File> {
 /// message where they all pass. One runner to a workspace: a second returns at once, and the
 /// one running takes in what was written meanwhile on its next round.
 pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Option<Run>> {
-  let Some(_held) = runner_lock(root) else { return Ok(None) };
+  let Some(mut held) = runner_lock(root) else { return Ok(None) };
   let mut last: Option<Run> = None;
   const ROUNDS: usize = 20;
-  for _ in 0..ROUNDS {
-    let run = run(root, config, author)?;
-    let moved = run.moved;
-    // What the run found is under the conditions it ran, not those this runner began with.
-    let config = &run.config;
-    if run.passed()
-      && let Some(hook) = &config.message
-      && draft(root, &run.state).is_none()
-    {
-      let _ = write_draft(root, hook, &run.state);
-    }
-    if run.passed() && config.commit_each {
-      match commit_checkpoint(root, config, &run.state, author) {
-        Ok(Some(id)) => println!("{} passed every condition, and is committed as {}", hex(&run.state), hex(&id)),
-        Ok(None) => {}
-        Err(why) => eprintln!("nv: {} passed every condition, and was not committed: {why}", hex(&run.state)),
+  loop {
+    for _ in 0..ROUNDS {
+      let run = run(root, config, author)?;
+      let moved = run.moved;
+      // What the run found is under the conditions it ran, not those this runner began with.
+      let config = &run.config;
+      if run.passed()
+        && let Some(hook) = &config.message
+        && draft(root, &run.state).is_none()
+      {
+        let _ = write_draft(root, hook, &run.state);
+      }
+      if run.passed() && config.commit_each {
+        match commit_checkpoint(root, config, &run.state, author) {
+          Ok(Some(id)) => println!("{} passed every condition, and is committed as {}", hex(&run.state), hex(&id)),
+          Ok(None) => {}
+          Err(why) => eprintln!("nv: {} passed every condition, and was not committed: {why}", hex(&run.state)),
+        }
+      }
+      last = Some(run);
+      if !moved {
+        break;
       }
     }
-    last = Some(run);
-    if !moved {
+    crate::limits::pause_at("runner-letting-go");
+    drop(held);
+    // A write recorded after the last round looked, and before the lock was let go, found this
+    // runner still there and started none: it is this runner's to take in, or it waits for the
+    // next write. Another runner that has the lock now takes it in itself.
+    let Some(run) = last.as_ref().filter(|run| !run.moved) else { break };
+    if !recorded_since(root, &run.state)? {
       break;
+    }
+    match runner_lock(root) {
+      Some(again) => held = again,
+      None => break,
     }
   }
   // Behind a write this goes to `runner.log`, where `nv pending --wait` sends one to read why
@@ -686,6 +701,14 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
     );
   }
   Ok(last)
+}
+
+/// Whether what is recorded now is other files than `state`: a commit of the same files is not.
+fn recorded_since(root: &Path, state: &Id) -> Result<bool> {
+  let ws = Workspace::open(root)?;
+  let Some(head) = ws.head.filter(|head| head != state) else { return Ok(false) };
+  let mut store = Store::open(&ws.store)?;
+  Ok(root_of(&mut store, &head)? != root_of(&mut store, state)?)
 }
 
 /// Wait until nothing more is coming: the watcher has recorded every write made before this

@@ -751,9 +751,12 @@ forks, a developer agent that never runs a version control command, and
 beside it a committer agent that waits for the work, remakes the commits
 and pushes, all to one ref. `rounds.md` there has what each round found.
 
-Not done: a write
-that lands after a runner's last look and before it ends waits for the
-next write to be run on. A sync's own commit on the ref's tip leaves out
+A write recorded after a runner's last look and before it lets go of its
+lock finds a runner there and starts none; the runner, once it has let
+go, looks at what is recorded again and runs on it (or leaves it to a
+runner that took the lock meanwhile).
+
+Not done: a sync's own commit on the ref's tip leaves out
 a file the sync left with both versions. Its settling, when the
 conditions pass on it and it changes nothing but those files, goes into
 that commit as long as it is the last made here and not pushed: the

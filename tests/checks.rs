@@ -160,6 +160,23 @@ fn each_run_is_of_the_conditions_its_state_declares() {
   let _ = before;
 }
 
+/// A write recorded after a runner's last round and before it let go: the hook behind the write
+/// found a runner still there and started none, and the runner ended without it. The write
+/// waited for the next one (TODO.md, "checkpoints").
+#[test]
+fn a_write_recorded_as_the_runner_lets_go_is_run_on() {
+  let dir = workspace("letting-go", "auto = true\n\n[checks.unit]\nrun = \"test -f ok\"\n");
+  let event = format!(r#"{{"tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/ok"}}}}"#, dir.display());
+  ok(
+    &dir,
+    &format!(
+      "echo b > b.txt && {{ NV_PAUSE_AT=runner-letting-go $NV checkpoint . --until-still >runner.out 2>&1 & pid=$!; }} \
+       && sleep 0.7 && touch ok && printf '%s' '{event}' | $NV hook claude && wait $pid"
+    ),
+  );
+  assert_eq!(code_of(&dir, "$NV since . checkpoint-unit 2>&1").0, 0, "{}", std::fs::read_to_string(dir.join("runner.out")).unwrap());
+}
+
 #[test]
 fn checkpoints_are_found_in_the_background_as_work_is_recorded() {
   let dir = workspace("auto", "auto = true\n\n[checks.unit]\nrun = \"test -f ok\"\n");
