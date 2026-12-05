@@ -2393,7 +2393,10 @@ fn an_index_a_crash_left_ahead_of_the_head_is_made_the_heads_again() {
   ok(&dir, "$NV status . >/dev/null && cp .nv/workspace .nv/ws.before");
   ok(&dir, "echo edited > d/x.txt && $NV snapshot . >/dev/null");
   // What the crash kept: the index and its log, the workspace's file as it was, a restart.
-  ok(&dir, "mv .nv/ws.before .nv/workspace && echo a-boot-before-the-crash > .nv/index.boot");
+  ok(&dir, "mv .nv/ws.before .nv/workspace && echo a-boot-before-the-crash > .nv/index.boot && cp -a . ../crash-index-ahead-2");
+  // `nv status`, which opens no store where the workspace is at its commit, as much as Git's.
+  assert_eq!(ok(&dir, "$NV status ."), "M d/x.txt");
+  let dir = dir.with_file_name("crash-index-ahead-2");
   assert_eq!(ok(&dir, "$NV git status --short"), "M d/x.txt");
   assert_eq!(ok(&dir, "$NV git diff --stat | tail -1"), "1 file changed, 1 insertion(+), 1 deletion(-)");
 }

@@ -495,8 +495,13 @@ fn run(args: &[String]) -> Result<()> {
       // Snapshots a look in Git's terms set aside are what status lists against, as ever.
       // `unfold` also takes back a workspace a machine that went down left naming a snapshot the
       // store lost, before anything is listed against it: only where a snapshot is named, so that
-      // a workspace at its commit opens no store to be listed.
-      if ws.root.join(".nv").join("folded").exists() || ws.head != ws.base {
+      // a workspace at its commit opens no store to be listed. And where the index is of another
+      // boot or the workspace's file was taken from its copy: the index may be ahead of the head.
+      if ws.root.join(".nv").join("folded").exists()
+        || ws.head != ws.base
+        || ws.fell_back
+        || newvcs::index::Index::of_another_boot(&ws.root.join(".nv"))
+      {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }

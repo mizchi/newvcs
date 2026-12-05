@@ -29,18 +29,22 @@
 (*   "sync-note"   a note durable before what it guards is done                              *)
 (*   "sync-files"  the files a restore wrote durable before the workspace says it is there   *)
 (*   "sync-ws"     the workspace's file durable whenever it changes                          *)
+(*   "keep-ws"     the workspace's file durable at a commit, push or restore, with a copy kept  *)
+(*                 (`workspace.kept`, synced before its rename); one left empty is read from   *)
+(*                 the copy (`Workspace::open`)                                                *)
 (*   "sync-whole"  any file nv replaces whole synced before its rename                       *)
 (*   "recover"     a workspace that names a state the store lost goes back to its last       *)
 (*                 commit kept, its files as they are (`workspace::lost_to_a_crash`)          *)
 (*                                                                                           *)
-(* What nv does is {sync-seg, sync-note, sync-files, recover}: `check.sh ordered` passes with *)
-(* it, and `check.sh weak` says what it does not cover (the README's "Not done").             *)
+(* What nv does is {sync-seg, sync-note, sync-files, keep-ws, recover}: `check.sh ordered` and *)
+(* `check.sh weak` pass with it, and fail without any one of them but keep-ws, which only the  *)
+(* weak file system needs.                                                                    *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS FS, Design, MaxObjs, MaxEdits, MaxRestores, MaxCrashes
 
 Files == {"a", "b"}
-Named == {"ws", "push", "rest"} \cup Files   \* files replaced whole, by a rename
+Named == {"ws", "kept", "push", "rest"} \cup Files   \* files replaced whole, by a rename
 Logs == {"seg", "roots"}                     \* files appended to
 
 \* A user's file: its content, who wrote it ("u" the user, "r" a restore) and, for a restore, which one.
@@ -69,7 +73,7 @@ Init ==
   /\ obj = <<[a |-> 1, b |-> 0]>>
   /\ commits = {1}
   /\ vol = [seg |-> {1}, roots |-> {1}, head |-> 1, base |-> 1, pushed |-> 1, wsr |-> 0, wst |-> FALSE,
-            push |-> 0, rest |-> 0, a |-> Val(1, "u", 0), b |-> Val(0, "u", 0)]
+            kept |-> <<1, 1, 0, 1>>, push |-> 0, rest |-> 0, a |-> Val(1, "u", 0), b |-> Val(0, "u", 0)]
   /\ dur = vol
   /\ soft = {}
   /\ pend = <<>>
@@ -84,13 +88,15 @@ Init ==
 
 \* ---- Operations ----
 \* `fresh`: a rename to a name nothing had.
-App(f, id) == [k |-> "app", f |-> f, v |-> id, fresh |-> FALSE]
-Rep(f, v) == [k |-> "rep", f |-> f, v |-> v, fresh |-> FALSE]
-RepNew(f, v, fresh) == [k |-> "rep", f |-> f, v |-> v, fresh |-> fresh]
-Rm(f) == [k |-> "rm", f |-> f, v |-> 0, fresh |-> FALSE]
-Write(f, v) == [k |-> "write", f |-> f, v |-> v, fresh |-> FALSE]   \* the user writing a file in place
-Sync(f) == [k |-> "sync", f |-> f, v |-> 0, fresh |-> FALSE]
-Send(id) == [k |-> "send", f |-> "server", v |-> id, fresh |-> FALSE]
+App(f, id) == [k |-> "app", f |-> f, v |-> id, fresh |-> FALSE, whole |-> FALSE]
+Rep(f, v) == [k |-> "rep", f |-> f, v |-> v, fresh |-> FALSE, whole |-> FALSE]
+RepNew(f, v, fresh) == [k |-> "rep", f |-> f, v |-> v, fresh |-> fresh, whole |-> FALSE]
+\* A file whose data was synced before its rename (`write_synced`, `write_durable`): never left empty.
+RepWhole(f, v) == [k |-> "rep", f |-> f, v |-> v, fresh |-> FALSE, whole |-> TRUE]
+Rm(f) == [k |-> "rm", f |-> f, v |-> 0, fresh |-> FALSE, whole |-> FALSE]
+Write(f, v) == [k |-> "write", f |-> f, v |-> v, fresh |-> FALSE, whole |-> FALSE]   \* the user writing a file in place
+Sync(f) == [k |-> "sync", f |-> f, v |-> 0, fresh |-> FALSE, whole |-> FALSE]
+Send(id) == [k |-> "send", f |-> "server", v |-> id, fresh |-> FALSE, whole |-> FALSE]
 If(c, s) == IF c THEN s ELSE <<>>
 
 Dir(op) == op.k \in {"rep", "rm"}
@@ -98,6 +104,7 @@ Dir(op) == op.k \in {"rep", "rm"}
 Apply(st, op) ==
   CASE op.k = "app" -> [st EXCEPT ![op.f] = @ \cup {op.v}]
     [] op.k = "rep" /\ op.f = "ws" -> [st EXCEPT !.head = op.v[1], !.pushed = op.v[2], !.wsr = op.v[3], !.base = op.v[4], !.wst = FALSE]
+    [] op.k = "rep" /\ op.f = "kept" -> [st EXCEPT !.kept = op.v]
     [] op.k \in {"rep", "write"} -> [st EXCEPT ![op.f] = op.v]
     [] op.k = "rm" -> [st EXCEPT ![op.f] = 0]
 
@@ -105,6 +112,7 @@ Apply(st, op) ==
 MayTear(op) ==
   /\ op.k = "rep"
   /\ "sync-whole" \notin Design \/ op.f \in Files   \* with it, a file nv replaces whole is synced before its rename
+  /\ ~op.whole
   /\ op.f \in Files => op.v.v # 0                     \* a removal has no data to lose
   /\ \/ FS = "weak"
      \/ FS = "ordered" /\ op.f \in {"push", "rest"}   \* a note takes a name that was free
@@ -112,6 +120,7 @@ MayTear(op) ==
 
 \* What a file holds when its name reached the disk without its data.
 TornOf(st, f) == IF f = "ws" THEN [st EXCEPT !.wst = TRUE]
+                 ELSE IF f = "kept" THEN st
                  ELSE IF f \in Files THEN [st EXCEPT ![f] = Torn]
                  ELSE [st EXCEPT ![f] = 0]   \* an empty note is no note: nv cannot read one
 
@@ -209,6 +218,11 @@ Record(n, ws, durable) ==
   <<App("roots", n)>> \o If(durable, <<Sync("roots")>>) \o
   <<Rep("ws", ws)>> \o If("sync-ws" \in Design, <<Sync("ws")>>)
 
+\* Where the workspace stands, durable, and its copy (`save_durable`): at a commit, a push, a restore.
+DurableWs(ws) ==
+  IF "keep-ws" \in Design THEN <<RepWhole("ws", ws), Sync("ws"), RepWhole("kept", ws)>>
+  ELSE <<Rep("ws", ws)>> \o If("sync-ws" \in Design, <<Sync("ws")>>)
+
 \* `nv snapshot`: private, and not synced unless the design says so.
 Snapshot ==
   /\ Idle /\ Room /\ Tree(vol) # obj[vol.head]
@@ -222,7 +236,10 @@ Commit ==
   /\ Idle /\ Room /\ Tree(vol) # obj[vol.base]
   /\ obj' = Append(obj, Tree(vol))
   /\ commits' = commits \cup {New}
-  /\ prog' = Record(New, <<New, vol.pushed, restores, New>>, "sync-seg" \in Design \/ "sync-snap" \in Design)
+  /\ prog' = LET durable == "sync-seg" \in Design \/ "sync-snap" \in Design
+             IN <<App("seg", New)>> \o If(durable, <<Sync("seg")>>) \o
+                <<App("roots", New)>> \o If(durable, <<Sync("roots")>>) \o
+                DurableWs(<<New, vol.pushed, restores, New>>)
   /\ after' = FALSE
   /\ UNCHANGED <<vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
 
@@ -230,8 +247,7 @@ Commit ==
 Push ==
   /\ Idle /\ vol.base # vol.pushed /\ vol.push = 0 /\ server = vol.pushed
   /\ prog' = <<Rep("push", vol.base)>> \o If("sync-note" \in Design, <<Sync("push")>>) \o
-             <<Send(vol.base), Rep("ws", <<vol.head, vol.base, restores, vol.base>>)>> \o
-             If("sync-ws" \in Design, <<Sync("ws")>>) \o <<Rm("push")>>
+             <<Send(vol.base)>> \o DurableWs(<<vol.head, vol.base, restores, vol.base>>) \o <<Rm("push")>>
   /\ after' = FALSE
   /\ UNCHANGED <<obj, commits, vol, dur, soft, pend, server, crashes, edits, durEdits, restores, lostOwn>>
 
@@ -252,8 +268,7 @@ Restore(t) ==
         /\ prog' = first \o durable \o <<Rep("rest", t)>> \o If("sync-note" \in Design, <<Sync("rest")>>) \o
                    files["a"] \o files["b"] \o
                    If("sync-files" \in Design, <<Sync("a"), Sync("b")>>) \o
-                   <<Rep("ws", <<t, vol.pushed, restores + 1, vol.base>>)>> \o
-                   If("sync-ws" \in Design, <<Sync("ws")>>) \o <<Rm("rest")>>
+                   DurableWs(<<t, vol.pushed, restores + 1, vol.base>>) \o <<Rm("rest")>>
   /\ restores' = restores + 1
   /\ after' = FALSE
   /\ UNCHANGED <<commits, vol, dur, soft, pend, server, crashes, edits, durEdits, lostOwn>>
@@ -264,9 +279,14 @@ Crash ==
   /\ crashes < MaxCrashes
   /\ \E tear \in SUBSET soft :
        LET st == IF FS = "kill" THEN vol ELSE dur
-           torn == LET F[S \in SUBSET Named] == IF S = {} THEN st
-                                               ELSE LET h == CHOOSE x \in S : TRUE IN TornOf(F[S \ {h}], h)
-                   IN F[tear]
+           torn0 == LET F[S \in SUBSET Named] == IF S = {} THEN st
+                                                ELSE LET h == CHOOSE x \in S : TRUE IN TornOf(F[S \ {h}], h)
+                    IN F[tear]
+           \* A workspace's file left empty is read from the copy.
+           torn == IF "keep-ws" \in Design /\ torn0.wst
+                   THEN [torn0 EXCEPT !.head = torn0.kept[1], !.pushed = torn0.kept[2], !.wsr = torn0.kept[3],
+                                      !.base = torn0.kept[4], !.wst = FALSE]
+                   ELSE torn0
            \* The next command, finding the workspace on a state the store does not have, goes back
            \* to the last commit it has; the files stay as they are, changes not committed.
            kept == IF torn.base \in torn.seg THEN torn.base ELSE torn.pushed
@@ -275,14 +295,17 @@ Crash ==
                  ELSE torn
        IN /\ vol' = up
           /\ dur' = up
+          \* A file a restore wrote that the crash lost, under a workspace file that says it was
+          \* written: its rename still to reach the disk, or on it without its data.
+          /\ lostOwn' = \/ \E i \in 1..Len(pend) :
+                            /\ pend[i].k = "rep" /\ pend[i].f \in Files /\ pend[i].v.by = "r"
+                            /\ st.wsr >= pend[i].v.t /\ st[pend[i].f].v # pend[i].v.v
+                        \/ \E f \in tear \cap Files : st[f].by = "r" /\ st.wsr >= st[f].t
   /\ soft' = {}
   /\ pend' = <<>>
   /\ prog' = <<>>
   /\ crashes' = crashes + 1
   /\ after' = TRUE
-  /\ lostOwn' = \E i \in 1..Len(pend) :
-                  /\ pend[i].k = "rep" /\ pend[i].f \in Files /\ pend[i].v.by = "r"
-                  /\ dur.wsr >= pend[i].v.t /\ dur[pend[i].f].v # pend[i].v.v
   /\ UNCHANGED <<obj, commits, server, edits, durEdits, restores>>
 
 Next ==

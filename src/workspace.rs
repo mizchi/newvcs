@@ -50,7 +50,7 @@ pub struct Workspace {
   pub(crate) published: std::sync::atomic::AtomicBool,
   /// Taken from the copy kept at the last commit, push or sync: the index was written for a
   /// head this workspace no longer names, and vouches for nothing until it is written again.
-  pub(crate) fell_back: bool,
+  pub fell_back: bool,
   pub root: PathBuf,
   pub store: PathBuf,
   /// The last published commit.
@@ -4072,7 +4072,10 @@ fn restore_noted(
     ws.base = stand_on;
   }
   placed.into_index(&mut index);
-  ws.save()?;
+  // On the disk before the note goes: a file system that keeps renames in no order could keep the
+  // note's removal and not the workspace's file, and the files written be taken for an edit of
+  // the state it stood on (`formal/crash`, the weak file system).
+  ws.save_durable()?;
   index.save()?;
   // Where the workspace is, said: an undo of a catching-up takes its note away once the rest of
   // it is done too.

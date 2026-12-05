@@ -2,7 +2,7 @@
 """Print an idealis counterexample of the crash model as the operations it is made of."""
 import json, sys
 
-NAMES = ["after", "crashes", "dur", "durEdits", "edits", "lostOwn", "obj", "pend", "prog",
+NAMES = ["after", "commits", "crashes", "dur", "durEdits", "edits", "lostOwn", "obj", "pend", "prog",
          "restores", "server", "soft", "vol"]
 
 def val(v):
@@ -21,7 +21,7 @@ def op(o):
             "write": f"user writes {f}={v}", "sync": f"fsync {f}", "send": f"server takes {v}"}[k]
 
 def files(st):
-    return (f'head={st["head"]} pushed={st["pushed"]}{" (ws empty)" if st["wst"] else ""} '
+    return (f'head={st["head"]} base={st["base"]} kept={st["kept"]} pushed={st["pushed"]}{" (ws empty)" if st["wst"] else ""} '
             f'seg={st["seg"]} roots={st["roots"]} push={st["push"]} rest={st["rest"]} '
             f'a={st["a"]["v"]}{"r" if st["a"]["by"] == "r" else ""} '
             f'b={st["b"]["v"]}{"r" if st["b"]["by"] == "r" else ""}')
