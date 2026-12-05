@@ -333,22 +333,26 @@ Restore(t) ==
               /\ log' = l0 /\ UNCHANGED base
   /\ UNCHANGED <<hist, pushed, wrote, edits, others, standing>>
 
-\* The restore cut short run again (`nv restore <dir> <state>`, or `pushed`): a file that is
-\* neither what it went from nor what it goes to was written after the kill, and is recorded
-\* first, on what it went from; then the rest of the files, and where the workspace is.
+\* The restore cut short run again (`nv restore <dir> <state>`, or `pushed`). As `restore_noted`
+\* does, it looks only at the paths where what it went from and what it goes to differ: a file
+\* there that is neither was written after the kill, and is recorded first, on what it went from;
+\* then those paths are written, and the workspace is at the state. A file edited after the kill
+\* at a path the two agree on is left on disk, as a change not recorded yet. A new object only
+\* where there is an edit to record: with none, the restore finishes in a full store.
 Finish ==
   /\ cut.on
-  /\ Room(1)
   /\ LET from == obj[cut.from].tree
          goal == obj[cut.t].tree
-         edited == {p \in P : disk[p].c # from[p].c /\ disk[p].c # goal[p].c}
+         differ == {p \in P : from[p].c # goal[p].c}
+         edited == {p \in differ : disk[p].c # from[p].c /\ disk[p].c # goal[p].c}
          kept == [p \in P |-> IF p \in edited THEN disk[p] ELSE from[p]]
          o0 == IF edited = {} THEN obj ELSE Append(obj, [kind |-> "state", parent |-> cut.from, tree |-> kept, by |-> "w",
                                                           up |-> <<Len(obj) + 1>> \o obj[cut.from].up])
          l0 == IF edited = {} THEN log ELSE log \cup {<<"snapshot", Len(obj) + 1>>}
          was == IF edited = {} THEN cut.from ELSE Len(obj) + 1
-     IN /\ obj' = o0
-        /\ disk' = goal
+     IN /\ edited # {} => Room(1)
+        /\ obj' = o0
+        /\ disk' = [p \in P |-> IF p \in differ THEN goal[p] ELSE disk[p]]
         /\ head' = cut.t /\ base' = cut.at
         /\ log' = l0 \cup {<<"restore", cut.t>>} \cup (IF cut.aside /\ was # cut.t THEN {<<"set-aside", was>>} ELSE {})
         /\ cut' = NoCut

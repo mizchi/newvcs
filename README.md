@@ -1528,9 +1528,11 @@ What the fifteenth round's server reviewer asked to have written down:
   `stated=1`, one frame of JSON saying, for the paths the commits change
   that `.gitattributes` merges by union, what each was at the chain's
   base and the rules above it, so that the server can merge them; then
-  the contents the commits name. With `z=1` each content is a byte, 0 for
-  the bytes as they are or 1 for a zstd frame, which then follows a u32
-  of its length. A frame is one zstd frame with nothing after it, no
+  the contents the commits name. With `z=1` each content's frame (its
+  u32 counts what follows) starts with a byte: 0, and the bytes as they
+  are; or 1, a little-endian u32 of how many bytes the content holds
+  unpacked (not the length of what follows it), and the zstd frame, to
+  the frame's end. A zstd frame is one with nothing after it, no
   dictionary, no checksum, a window of 16 MB at most, and exactly the
   bytes it said it holds; anything else is refused (`server/unpacker`).
   A client takes a frame the server hands it when it unpacks to exactly

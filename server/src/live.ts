@@ -6,6 +6,13 @@ export interface Sql {
   exec<T = Record<string, unknown>>(query: string, ...args: unknown[]): { toArray(): T[] };
 }
 
+/// The table, and its index by path. A ref holds one spelling of a fold, except where a fold
+/// newer than the ref takes two it held for one: then it holds both, and each is a row, so that
+/// removing one leaves the other known (a review of mizchi/newvcs#44).
+const TABLE = "CREATE TABLE IF NOT EXISTS live (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded, path)) WITHOUT ROWID";
+const INDEX = "CREATE INDEX IF NOT EXISTS live_by_path ON live (ref, path)";
+export const LIVE = `${TABLE};\n${INDEX};`;
+
 /// How many rows of `live` are read at once while it is folded again.
 const PAGE = 1000;
 
@@ -15,40 +22,67 @@ const PAGE = 1000;
 /// name was kept under would find nothing (twelfth round: NTFS's folding was newer than the refs
 /// a deployed server held). Once for a repository: after that, one read of `settings`.
 ///
-/// The rows are read a page at a time, in the order of their key, into a table of their new
-/// folds, which then takes the place of the old in three statements: a repository of a few
-/// hundred thousand long paths does not fit in a Durable Object's memory at once (a review of
-/// mizchi/newvcs#44). The table of new folds holds only new folds, so a row's new fold is never
-/// taken for another's old one. Where two names of one ref now fold to one, the ref holds both
-/// already and the first of them by its old key is kept; how many were not is returned. Those
-/// names can still be pushed under the spelling kept, and not under the other. A Durable Object
-/// writes all of this at once, or none of it, as nothing here waits.
+/// The rows are read a page at a time, in the order of their key, into a new table, which then
+/// takes the place of the old: a repository of a few hundred thousand long paths does not fit in
+/// a Durable Object's memory at once (a review of mizchi/newvcs#44). The new table is made as
+/// `LIVE` makes it, whatever key the old one had. Where two names of one ref now fold to one, the
+/// ref's tree holds both, and so does the table; how many spellings share a fold with another is
+/// returned. Each can be pushed again under its own spelling, and no third is taken, nor either
+/// once the other is gone and only one is left. A Durable Object writes all of this at once, or
+/// none of it, as nothing here waits.
 export function refoldLive(sql: Sql): number {
   sql.exec("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
   const [said] = sql.exec<{ value: string }>("SELECT value FROM settings WHERE name = 'fold'").toArray();
   if (said && Number(said.value) === FOLD_VERSION) return 0;
   sql.exec("DROP TABLE IF EXISTS live_refolded");
-  sql.exec("CREATE TABLE live_refolded (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded)) WITHOUT ROWID");
-  let dropped = 0;
-  let after: { ref: string; folded: string } | null = null;
+  sql.exec(TABLE.replace("live (", "live_refolded ("));
+  let after: { ref: string; folded: string; path: string } | null = null;
   for (;;) {
     type Row = { ref: string; folded: string; path: string };
+    // Ordered by every column: a key of the old table or of the new, it is a total order.
     const page: Row[] =
       after === null
-        ? sql.exec<Row>("SELECT ref, folded, path FROM live ORDER BY ref, folded LIMIT ?", PAGE).toArray()
-        : sql.exec<Row>("SELECT ref, folded, path FROM live WHERE (ref, folded) > (?, ?) ORDER BY ref, folded LIMIT ?", after.ref, after.folded, PAGE).toArray();
-    for (const row of page) {
-      const now = folded(row.path);
-      const [had] = sql.exec("SELECT 1 FROM live_refolded WHERE ref = ? AND folded = ?", row.ref, now).toArray();
-      if (had) dropped++;
-      else sql.exec("INSERT INTO live_refolded (ref, folded, path) VALUES (?, ?, ?)", row.ref, now, row.path);
-    }
+        ? sql.exec<Row>("SELECT ref, folded, path FROM live ORDER BY ref, folded, path LIMIT ?", PAGE).toArray()
+        : sql
+            .exec<Row>("SELECT ref, folded, path FROM live WHERE (ref, folded, path) > (?, ?, ?) ORDER BY ref, folded, path LIMIT ?", after.ref, after.folded, after.path, PAGE)
+            .toArray();
+    for (const row of page) sql.exec("INSERT OR IGNORE INTO live_refolded (ref, folded, path) VALUES (?, ?, ?)", row.ref, folded(row.path), row.path);
     if (page.length < PAGE) break;
     after = page[page.length - 1]!;
   }
-  sql.exec("DELETE FROM live");
-  sql.exec("INSERT INTO live (ref, folded, path) SELECT ref, folded, path FROM live_refolded");
-  sql.exec("DROP TABLE live_refolded");
+  sql.exec("DROP TABLE live");
+  sql.exec("ALTER TABLE live_refolded RENAME TO live");
+  sql.exec(INDEX);
+  const [shared] = sql.exec<{ n: number }>("SELECT count(*) AS n FROM (SELECT 1 FROM live GROUP BY ref, folded HAVING count(*) > 1)").toArray();
   sql.exec("INSERT OR REPLACE INTO settings (name, value) VALUES ('fold', ?)", String(FOLD_VERSION));
-  return dropped;
+  return Number(shared?.n ?? 0);
+}
+
+/// What was at `path` on `ref`, and below it, is gone: replaced, or (`removed`) removed, and then
+/// a directory left with nothing in it is gone as well. Two statements, each on the index by path:
+/// joined by `OR`, the delete read the whole table, once for every path of a push, and a push of
+/// many paths took the square of their number (twelfth round).
+export function unspell(sql: Sql, ref: string, path: string, removed: boolean): void {
+  sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, path);
+  sql.exec("DELETE FROM live WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
+  if (!removed) return;
+  const parts = path.split("/");
+  for (let n = parts.length - 1; n >= 1; n--) {
+    const dir = parts.slice(0, n).join("/");
+    if (sql.exec("SELECT 1 FROM live WHERE ref = ? AND path > ? AND path < ? LIMIT 1", ref, dir + "/", dir + "0").toArray().length > 0) break;
+    sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, dir);
+  }
+}
+
+/// Take `names` as spellings `ref` now holds, or refuse the first that a file system which folds
+/// case would take for a path the ref holds under another spelling. A spelling the ref holds may
+/// be set again, even beside another of its fold that it also holds (`refoldLive`).
+export function spellNames(sql: Sql, ref: string, names: string[]): void {
+  for (const name of names) {
+    const key = folded(name);
+    const had = sql.exec<{ path: string }>("SELECT path FROM live WHERE ref = ? AND folded = ?", ref, key).toArray();
+    if (had.some((row) => row.path === name)) continue;
+    if (had.length > 0) throw new Error(`the ref has \`${had[0]!.path}\`, which macOS and Windows take for \`${name}\``);
+    sql.exec("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, key, name);
+  }
 }

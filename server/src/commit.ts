@@ -237,13 +237,13 @@ export const MAX_PATH = 1024;
 /// together what lower case alone leaves apart.
 export const folded = (text: string) =>
   text
-    // Without what HFS+ leaves out, as the check of `.git` leaves it out (round 15: a link `x` and
-    // a zero-width joiner was taken beside `x/f`).
-    .replace(HFS_IGNORED, "")
     .split("/")
     // To NTFS a name ends at a `:` and without the dots and spaces at its end: `a`, `a.`, `a ` and
-    // `a::$DATA` are one file (`manifest::fold_name` on the other side).
-    .map((name) => name.split(":")[0]!.replace(/[. ]+$/, "") || name)
+    // `a::$DATA` are one file. Then without what HFS+ leaves out, as the check of `.git` leaves it
+    // out (round 15: a link `x` and a zero-width joiner was taken beside `x/f`). In that order, as
+    // `manifest::fold_name` folds: `a.\u200c` is `a.` to both file systems, never `a` (a review of
+    // mizchi/newvcs#44: folded the other way round, a push of what the client took was refused).
+    .map((name) => (name.split(":")[0]!.replace(/[. ]+$/, "") || name).replace(HFS_IGNORED, ""))
     .join("/")
     .normalize("NFC")
     .toLowerCase()
@@ -254,8 +254,9 @@ export const folded = (text: string) =>
 /// Which fold `folded` is. Raised whenever what `folded` returns changes for any name: a server
 /// opening a repository whose table of spellings (`live`) was folded by another folds it again.
 /// 1 folded case alone; 2 added NTFS's dots, spaces and streams (twelfth round); 3 left out what
-/// HFS+ leaves out (fifteenth round).
-export const FOLD_VERSION = 3;
+/// HFS+ leaves out (fifteenth round); 4 leaves it out after NTFS's dots and spaces, as the client
+/// does, and keeps every spelling of one fold a ref holds (a review of mizchi/newvcs#44).
+export const FOLD_VERSION = 4;
 
 /// A ref's name: parts of letters, digits and `-_.`, with `/` between them, and one Git can hold
 /// as a branch's, since a ref is exported to Git under its name: no part that begins with a dot

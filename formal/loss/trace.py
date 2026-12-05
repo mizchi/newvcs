@@ -3,7 +3,13 @@
 file values shown by write (`i` for what everyone started with, `w1` for the workspace's first
 write, `o1` for another writer's) and each object new to the store as `id: kind by, on parent`.
 
-  idealis tlc -difftrace -config Made.cfg MC.tla | python3 trace.py
+A configuration as it is has no counterexample; one with a fix left out has. In formal/loss:
+
+  sed 's/"snapshot-first", //' Made.cfg > /tmp/without.cfg
+  idealis tlc -difftrace -config /tmp/without.cfg MC.tla | python3 trace.py
+
+(`-difftrace` makes idealis print the steps as TLC does, which this reads; without it they come as
+JSON. That one is a restore that writes over an edit it never recorded: NoWriteLost.)
 """
 import re
 import sys
