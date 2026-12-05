@@ -16,7 +16,6 @@
 //! The one way nv moves first is by catching up with a server (`nv sync`).
 //! Git is then brought along (`mirror`).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::commit::{Commit, root_of};
@@ -264,7 +263,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run git: {e}"))?;
-      child.stdin.take().expect("piped").write_all(&lines).map_err(|e| e.to_string())?;
+      feed(&mut child, &lines)?;
       if !child.wait().map_err(|e| e.to_string())?.success() {
         return Err("git would not take the changes into its index".into());
       }
@@ -426,27 +425,24 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     ));
   }
   locked(&ws.root)?;
-  // What the user has staged. A look at the tracked files, which is `git commit -a`, would not find
-  // a file Git was told of and nv was not (the new name of a `git mv`, a `git add` of a new file),
-  // where `git commit -a` commits it: those paths are looked at too. A look at reported writes
-  // leaves the user's staging the user's.
-  let staged_out =
-    git(&ws.root).args(["diff", "--cached", "--name-status", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  // Each a status, then its path.
-  let staged_list: Vec<(&[u8], Vec<u8>)> =
-    staged_out.stdout.split(|&b| b == 0).collect::<Vec<_>>().chunks_exact(2).map(|pair| (pair[0], pair[1].to_vec())).collect();
+  let (staged_said, staged_list) = staged_in_git(&ws.root)?;
   let staged_paths: std::collections::HashSet<Vec<u8>> = staged_list.iter().map(|(_, path)| path.clone()).collect();
-  if look == Look::Tracked && !staged_paths.is_empty() {
-    let mut paths: Vec<Vec<u8>> = staged_paths.iter().cloned().collect();
-    paths.sort();
-    ws.note(&paths)?;
-  }
+  noted_as_tracked(ws, look, &staged_list)?;
   // A file the user took out of Git (`git rm --cached`) and that Git's rules now leave out: its
   // removal is published with the rest, as `git commit` would publish it, though the file is still
   // on disk (mizchi/newvcs#10: it was left staged, and the file stayed in every commit). One the
   // rules do not leave out is not: nv would find it on disk and publish it again.
   let removed: Vec<Vec<u8>> = staged_list.iter().filter(|(status, _)| *status == b"D").map(|(_, path)| path.clone()).collect();
-  let dropped = dropped_from_git(&ws.root, removed)?;
+  let dropped = dropped_from_git(&ws.root, removed.clone())?;
+  // One the rules do not leave out, still on disk: its removal stays staged, the user's, and what
+  // nv finds in the file is not published over it (fifteenth round: an edit to it was committed,
+  // and the file tracked again).
+  let untracked_by_user: std::collections::HashSet<Vec<u8>> = removed
+    .into_iter()
+    .filter(|path| {
+      !dropped.contains(path) && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_ok_and(|meta| !meta.is_dir())
+    })
+    .collect();
   workspace::snapshot(store, ws, author, look)?;
   if ws.head == ws.base && dropped.is_empty() {
     return Ok(None);
@@ -542,12 +538,12 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .stderr(std::process::Stdio::piped())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
-    child.stdin.take().expect("piped").write_all(paths).map_err(|e| e.to_string())?;
+    feed(&mut child, paths)?;
     child.wait_with_output().map_err(|e| e.to_string())
   };
   // Whether the user has anything staged of their own. If not, the commit is the plain one, of the
   // whole index: a hook that changes a file and adds it again then leaves the index as the commit.
-  let only_ours = staged_out.status.success() && staged_paths.is_empty();
+  let only_ours = staged_said && staged_paths.is_empty();
   // A file the user has staged in part is two decisions in one file: which lines go in is theirs
   // to say, and committing the whole file, or only what they staged, would each unsay one of them.
   if !only_ours {
@@ -606,8 +602,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
     let listing: Vec<u8> = unknown.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    child.stdin.take().expect("piped").write_all(&listing).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    feed(&mut child, &listing)?;
+    let out = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
     left_out.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
   }
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> =
@@ -620,6 +616,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // naming the path to `git commit --only` would put the file back in.
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> = changed
     .into_iter()
+    .filter(|(path, _)| !untracked_by_user.contains(path))
     .filter(|(path, entry)| {
       entry.is_some()
         || in_index.contains(&git_name(&dir, path))
@@ -704,7 +701,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     // SAFETY: `setsid` is safe to call between fork and exec.
     unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
-    child.stdin.take().expect("piped").write_all(&listed(&all)).map_err(|e| e.to_string())?;
+    feed(&mut child, &listed(&all))?;
     child.wait_with_output().map_err(|e| e.to_string())?
   };
   let (branch, after) = git_head(&dir);
@@ -725,15 +722,96 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   repair(&dir)?;
   let oid = after.ok_or("Git has no commit after committing")?;
   let id = take_in(store, &dir, &oid)?;
-  store.flush()?;
-  ws.log("commit", &id)?;
+  ws.log_commits(store, &[id])?;
   move_to(store, ws, Some(id))?;
   store.flush()?;
   write_point(&dir, &Point { git: Some(oid.clone()), branch, nv: Some(id) })?;
   Ok(Some(oid))
 }
 
-/// The lock the committing step of a publishing holds while it lives.
+/// A path staged in Git's index: its status letter, then the path.
+type Staged = (Vec<u8>, Vec<u8>);
+
+/// What the user has staged in Git's index, against Git's HEAD: each path with its status letter,
+/// and whether Git could say.
+///
+/// Where Git last said nothing was staged, and its index file and HEAD are still what they were
+/// then, nothing is still staged, and Git is not asked again: a process of Git's costs a look at
+/// the tracked files beside Git a quarter more (fifteenth round). The index file is the file
+/// system's word, all of it (which file, its size, both its times), and one written so lately
+/// that another write could follow in the same tick is not taken at its word.
+fn staged_in_git(root: &Path) -> Result<(bool, Vec<Staged>)> {
+  let noted = meta(root, "git-nothing-staged");
+  let stamp = index_stamp(root);
+  if stamp.as_ref().is_some_and(|stamp| std::fs::read_to_string(&noted).is_ok_and(|was| was == *stamp)) {
+    return Ok((true, Vec::new()));
+  }
+  let out =
+    git(root).args(["diff", "--cached", "--name-status", "--no-renames", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  // Each a status, then its path.
+  let listed: Vec<Staged> =
+    out.stdout.split(|&b| b == 0).collect::<Vec<_>>().chunks_exact(2).map(|pair| (pair[0].to_vec(), pair[1].to_vec())).collect();
+  // Noted from before Git was asked: an index Git changed since is another index, and asked about.
+  if let Some(stamp) = stamp.filter(|_| out.status.success() && listed.is_empty()) {
+    let _ = crate::write_whole(&noted, stamp);
+  }
+  Ok((out.status.success(), listed))
+}
+
+/// Git's index file and the commit its HEAD names, as they stand; `None` where either is not to
+/// be relied on (no index, no commit, or an index written within the last tick).
+fn index_stamp(root: &Path) -> Option<String> {
+  use std::os::unix::fs::MetadataExt;
+  let file = root.join(".git").join("index");
+  let meta = std::fs::metadata(&file).ok()?;
+  let written = meta.modified().ok()?;
+  if !std::time::SystemTime::now().duration_since(written).is_ok_and(|since| since >= std::time::Duration::from_millis(20)) {
+    return None;
+  }
+  let (_, head) = git_head(root);
+  Some(format!(
+    "{} {} {} {}.{} {}.{} {}",
+    meta.dev(),
+    meta.ino(),
+    meta.len(),
+    meta.mtime(),
+    meta.mtime_nsec(),
+    meta.ctime(),
+    meta.ctime_nsec(),
+    head?
+  ))
+}
+
+/// A look at the tracked files, which is `git commit -a`, would not find a file Git was told of and
+/// nv was not (the new name of a `git mv`, a `git add` of a new file), where `git commit -a`
+/// commits it: those paths are noted to be looked at too. A look at reported writes leaves the
+/// user's staging the user's, and a look at everything finds them anyway.
+fn noted_as_tracked(ws: &Workspace, look: Look, staged: &[Staged]) -> Result<()> {
+  if look != Look::Tracked || staged.is_empty() {
+    return Ok(());
+  }
+  let mut paths: Vec<Vec<u8>> = staged.iter().map(|(_, path)| path.clone()).collect();
+  paths.sort();
+  paths.dedup();
+  ws.note(&paths)
+}
+
+/// Before a command records what a look at the tracked files finds (`snapshot`, `mark`, `restore`
+/// given `--tracked`): what Git's index has is tracked too, as it is to `git commit -a` (fifteenth
+/// round: a file staged with `git add` was left out of the state, and going back to that state
+/// removed it). Beside Git that is Git's index; where `nv git` answers itself, its own, which is
+/// read and costs nothing. With any other look nothing is asked.
+pub fn tracked_as_git_tracks(ws: &Workspace, look: Look) -> Result<()> {
+  if look != Look::Tracked {
+    return Ok(());
+  }
+  if !shared(&ws.root) {
+    return ws.note(&crate::gitcli::staged_paths(&ws.root));
+  }
+  let (_, staged) = staged_in_git(&ws.root)?;
+  noted_as_tracked(ws, look, &staged)
+}
+
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
 fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
@@ -753,10 +831,38 @@ fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> 
     .spawn()
     .map_err(|e| format!("cannot run git: {e}"))?;
   let listing: Vec<u8> = on_disk.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-  child.stdin.take().expect("piped").write_all(&listing).map_err(|e| e.to_string())?;
-  let ignored = child.wait_with_output().map_err(|e| e.to_string())?;
+  feed(&mut child, &listing)?;
+  let ignored = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
   let ignored: std::collections::HashSet<&[u8]> = ignored.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).collect();
   Ok(on_disk.into_iter().filter(|path| ignored.contains(path.as_slice())).collect())
+}
+
+/// What `git check-ignore` said, which exits 0 where it names some, and 1 where it names none:
+/// anything else is no answer, and a file taken for not left out because of it would be published.
+fn answered(out: std::process::Output) -> Result<std::process::Output> {
+  match out.status.code() {
+    Some(0 | 1) => Ok(out),
+    _ => Err(format!("git check-ignore did not answer ({})", out.status)),
+  }
+}
+
+/// What a Git command is handed on its input. One that stopped reading (it failed, or found its
+/// lock taken) closes the pipe: that is said by its exit and what it wrote, which the caller
+/// reads, not by a signal that ends nv with nothing said (a test under load: exit 141 after
+/// "took in Git's commits").
+fn feed(child: &mut std::process::Child, bytes: &[u8]) -> Result<()> {
+  use std::io::Write;
+  let Some(mut input) = child.stdin.take() else { return Ok(()) };
+  // SAFETY: the disposition of SIGPIPE is put back as it was once the write is done.
+  let was = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+  let wrote = input.write_all(bytes);
+  drop(input);
+  // SAFETY: as above.
+  unsafe { libc::signal(libc::SIGPIPE, was) };
+  match wrote {
+    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+    other => other.map_err(|e| e.to_string()),
+  }
 }
 
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
@@ -901,7 +1007,7 @@ fn bring_index_up(root: &Path, ours: bool) -> Result<()> {
       .stderr(std::process::Stdio::null())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
-    child.stdin.take().expect("piped").write_all(&paths).map_err(|e| e.to_string())?;
+    feed(&mut child, &paths)?;
     child.wait().map_err(|e| e.to_string())?;
   }
   let _ = std::fs::remove_file(note);

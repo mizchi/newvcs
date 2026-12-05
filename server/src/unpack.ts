@@ -22,6 +22,19 @@ export const PACKED_MAX = 16 << 20;
 /// 16 MB of memory before it gives anything.
 export type Unpack = (packed: Uint8Array, raw: number) => Uint8Array | null;
 
+/// A frame as the bucket holds it, as it is read and handed on: without a checksum of its content.
+/// Before round 15 a frame that carried one was taken without the checksum being read, and one
+/// that was wrong was handed to clients that refuse it. The content was named when it came, from
+/// what the frame holds, so the checksum adds nothing: the flag is cleared and its four bytes at
+/// the end are left off, and the frame is the same frame without it. Anything else is as it is.
+export function asKept(stored: Uint8Array): Uint8Array {
+  const magic = stored.length >= 9 && stored[0] === 0x28 && stored[1] === 0xb5 && stored[2] === 0x2f && stored[3] === 0xfd;
+  if (!magic || (stored[4]! & 0x04) === 0) return stored;
+  const kept = stored.slice(0, stored.length - 4);
+  kept[4] = kept[4]! & ~0x04;
+  return kept;
+}
+
 export function unpacking(module: WebAssembly.Module): Unpack {
   const wasm = new WebAssembly.Instance(module).exports as unknown as Compiled;
   return (packed, raw) => {

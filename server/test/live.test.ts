@@ -1,0 +1,112 @@
+// The table of the spellings a ref holds (`live`) is keyed by names folded as `folded` folds
+// them. A table written by an older fold is folded again when the repository is opened, so that
+// a name the fold now takes for one the ref has is refused (twelfth round: the NTFS folding was
+// newer than the refs a deployed server held).
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { folded } from "../src/commit.ts";
+import { refoldLive, spellNames, unspell, type Sql } from "../src/live.ts";
+
+/// The few calls of a Durable Object's `storage.sql` that `refoldLive` makes, on node's SQLite.
+function sqlite(): Sql & { db: DatabaseSync } {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE live (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded)) WITHOUT ROWID");
+  return {
+    db,
+    exec<T>(query: string, ...args: unknown[]) {
+      const rows = db.prepare(query).all(...(args as never[])) as T[];
+      return { toArray: () => rows };
+    },
+  };
+}
+
+const rows = (sql: ReturnType<typeof sqlite>) =>
+  sql.db.prepare("SELECT ref, folded, path FROM live ORDER BY ref, path").all().map((r) => `${r.ref} ${r.folded} ${r.path}`);
+
+test("a table folded by an older fold is folded again, once", () => {
+  const sql = sqlite();
+  // As a fold before NTFS's was written: case only.
+  for (const [ref, path] of [["main", "Docs/a."], ["main", "src/b::$DATA"], ["main", "c"], ["dev", "Docs/a."]] as const) {
+    sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)").run(ref, path.toLowerCase(), path);
+  }
+  assert.equal(refoldLive(sql), 0, "nothing of one ref fell together");
+  assert.deepEqual(rows(sql), [
+    `dev ${folded("Docs/a.")} Docs/a.`,
+    `main ${folded("Docs/a.")} Docs/a.`,
+    `main ${folded("c")} c`,
+    `main ${folded("src/b::$DATA")} src/b::$DATA`,
+  ]);
+  assert.equal(folded("Docs/a."), "docs/a");
+  // Folded as it is now, the next look changes nothing.
+  sql.db.prepare("UPDATE live SET folded = 'x' WHERE path = 'c'").run();
+  assert.equal(refoldLive(sql), 0);
+  assert.ok(rows(sql).includes("main x c"), "a table already of this fold is not read again");
+});
+
+test("names of one ref the fold now takes for one are counted, and both kept", () => {
+  const sql = sqlite();
+  for (const path of ["notes", "notes."]) sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)").run("main", path, path);
+  assert.equal(refoldLive(sql), 1);
+  assert.deepEqual(rows(sql), ["main notes notes", "main notes notes."]);
+});
+
+test("a spelling the ref keeps beside another of the same fold stays known when the other goes", () => {
+  // A review of mizchi/newvcs#44: folded again, the table kept one of `x` and `x\u200c`, which
+  // the ref's tree holds both of. Once `x` was removed, nothing said the ref had the other, and
+  // a push of `X` was taken: a ref no case-folding client could check out.
+  const sql = sqlite();
+  for (const path of ["x", "x\u200c"]) sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)").run("main", path, path);
+  assert.equal(refoldLive(sql), 1);
+  // Each spelling the ref has may be set again; a third may not.
+  spellNames(sql, "main", ["x"]);
+  spellNames(sql, "main", ["x\u200c"]);
+  assert.throws(() => spellNames(sql, "main", ["X"]), /macOS and Windows take/);
+  unspell(sql, "main", "x", true);
+  assert.deepEqual(rows(sql), [`main ${folded("x")} x\u200c`]);
+  assert.throws(() => spellNames(sql, "main", ["X"]), /x\u200c/);
+  unspell(sql, "main", "x\u200c", true);
+  spellNames(sql, "main", ["X"]);
+  assert.deepEqual(rows(sql), [`main ${folded("x")} X`]);
+});
+
+test("a directory left with nothing in it is no spelling of the ref", () => {
+  const sql = sqlite();
+  refoldLive(sql);
+  spellNames(sql, "main", ["D", "D/f"]);
+  assert.throws(() => spellNames(sql, "main", ["d", "d/g"]), /`D`/);
+  unspell(sql, "main", "D/f", true);
+  spellNames(sql, "main", ["d", "d/g"]);
+});
+
+test("a table of a repository new to this server is marked folded as it is", () => {
+  const sql = sqlite();
+  assert.equal(refoldLive(sql), 0);
+  sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES ('main', 'odd', 'A')").run();
+  assert.equal(refoldLive(sql), 0);
+  assert.deepEqual(rows(sql), ["main odd A"]);
+});
+
+test("a table of many names is folded again a page at a time", () => {
+  // A review of mizchi/newvcs#44: the whole table was read at once, and a repository of a few
+  // hundred thousand long paths is more than a Durable Object's memory, every time it is opened.
+  const sql = sqlite();
+  let most = 0;
+  const counted: Sql = {
+    exec<T>(query: string, ...args: unknown[]) {
+      const rows = sql.exec<T>(query, ...args).toArray();
+      most = Math.max(most, rows.length);
+      return { toArray: () => rows };
+    },
+  };
+  const insert = sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)");
+  for (let i = 0; i < 2500; i++) insert.run("main", `d/f${i}.`, `D/F${i}.`);
+  // Two that fold to one, on the first page and the last: the older fold put them far apart.
+  insert.run("main", "0-old-fold-of-x", "x");
+  insert.run("main", "z-old-fold-of-x.", "x.");
+  assert.equal(refoldLive(counted), 1);
+  assert.ok(most <= 1000, `${most} rows read at once`);
+  const all = sql.db.prepare("SELECT folded, path FROM live ORDER BY path").all();
+  assert.equal(all.length, 2502);
+  assert.ok(all.every((r) => r.folded === folded(String(r.path))));
+});

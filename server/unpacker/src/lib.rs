@@ -36,8 +36,8 @@ pub extern "C" fn answer() -> *const u8 {
 
 /// The content of the one zstd frame at `at`, which is exactly `raw` bytes: 1 if it is, and the
 /// answer is the content. 0 for anything else: bytes that are no frame, a frame that holds more
-/// or less than `raw`, bytes after the frame, a frame that needs a dictionary, a frame that asks for a
-/// window of more than 16 MB.
+/// or less than `raw`, bytes after the frame, a frame that needs a dictionary or carries a checksum,
+/// a frame that asks for a window of more than 16 MB.
 #[unsafe(no_mangle)]
 pub extern "C" fn unpack(at: *const u8, len: usize, raw: usize) -> u32 {
   let packed: &[u8] = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at, len) } };
@@ -62,7 +62,11 @@ fn header(packed: &[u8]) -> Option<(u64, Option<u64>)> {
   let rest = packed.strip_prefix(&[0x28, 0xB5, 0x2F, 0xFD])?;
   let (&said, rest) = rest.split_first()?;
   let (size_flag, single, reserved, dictionary) = (said >> 6, said & 0x20 != 0, said & 0x08 != 0, said & 0x03);
-  if reserved || dictionary != 0 {
+  // A checksum of the content is not read here (the decoder does not check one), and a client
+  // never makes one: the content's name is its checksum. Taken unchecked, a wrong one was handed
+  // to every client, which refused it (round 15).
+  let checksum = said & 0x04 != 0;
+  if reserved || dictionary != 0 || checksum {
     return None;
   }
   let (window, rest) = if single {
@@ -135,6 +139,23 @@ mod tests {
     }
     assert_eq!(content(b"", 0), None);
     assert_eq!(content(b"not a frame at all", 5), None);
+  }
+
+  /// A frame that carries a checksum of its content: the client never makes one (the content's
+  /// name is its checksum), and one that is wrong is refused by every client. Round 15: the
+  /// server took a frame whose checksum was wrong, and no client could clone the ref after it.
+  #[test]
+  fn a_frame_with_a_checksum_is_not_taken() {
+    let bytes = b"hello".to_vec();
+    let mut packer = zstd::bulk::Compressor::new(3).unwrap();
+    packer.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true)).unwrap();
+    let mut packed = packer.compress(&bytes).unwrap();
+    let last = packed.len() - 1;
+    packed[last] ^= 0xff;
+    assert_eq!(content(&packed, bytes.len()), None);
+    packed[last] ^= 0xff;
+    assert_eq!(content(&packed, bytes.len()), None);
+    assert_eq!(content(&zstd::bulk::compress(&bytes, 3).unwrap(), bytes.len()).as_deref(), Some(&bytes[..]));
   }
 
   /// A frame made as a stream says no size, and may say any window. Nothing is believed of it.

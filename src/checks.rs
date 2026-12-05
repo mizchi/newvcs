@@ -27,10 +27,11 @@
 //! The conditions run in the workspace itself. A run whose files changed under it (the writer
 //! went on writing) proves nothing about the state it began on: none of its results are kept.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::commit::root_of;
+use crate::commit::{Commit, root_of};
 use crate::store::Store;
 use crate::workspace::{self, Look, Workspace};
 use crate::{Id, Result, hex};
@@ -147,26 +148,51 @@ fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
 
 fn parse(text: &str) -> Result<Config> {
   let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
-  let seconds = |item: Option<&toml_edit::Item>, default: u64| -> Result<Duration> {
+  // A key nv does not know is a mistake, not nothing: a misspelt `after` would run a condition
+  // before the one it waits for, and a misspelt `each` would commit nothing, both silently.
+  let known = |table: &dyn toml_edit::TableLike, place: &str, keys: &[&str]| -> Result<()> {
+    match table.iter().map(|(key, _)| key).find(|key| !keys.contains(key)) {
+      Some(key) => Err(format!(
+        "{FILE}: `{key}` is nothing {place} has: it takes {}",
+        keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
+      )),
+      None => Ok(()),
+    }
+  };
+  fn table<'a>(item: &'a toml_edit::Item, place: &str) -> Result<&'a dyn toml_edit::TableLike> {
+    item.as_table_like().ok_or_else(|| format!("{FILE}: `{place}` is a table"))
+  }
+  known(doc.as_table(), "the file", &["auto", "checks", "message", "body", "commit"])?;
+  let seconds = |item: Option<&toml_edit::Item>, place: &str, default: u64| -> Result<Duration> {
     match item {
       None => Ok(Duration::from_secs(default)),
       Some(item) => item
         .as_integer()
         .filter(|n| *n > 0)
         .map(|n| Duration::from_secs(n as u64))
-        .ok_or_else(|| format!("{FILE}: a timeout is a number of seconds, more than 0")),
+        .ok_or_else(|| format!("{FILE}: `timeout` of `{place}` is a whole number of seconds, more than 0")),
     }
   };
+  let command = |table: &dyn toml_edit::TableLike, place: &str, what: &str| -> Result<String> {
+    let run = table.get("run").ok_or_else(|| format!("{FILE}: `{place}` has no `run`, {what}"))?;
+    let run = run.as_str().ok_or_else(|| format!("{FILE}: `run` of `{place}` is a command, in quotes"))?;
+    if run.trim().is_empty() {
+      return Err(format!("{FILE}: `run` of `{place}` is empty: a command that does nothing passes nothing"));
+    }
+    Ok(run.to_string())
+  };
   let mut checks = Vec::new();
-  if let Some(table) = doc.get("checks") {
-    let table = table.as_table_like().ok_or_else(|| format!("{FILE}: `checks` is a table of conditions"))?;
-    for (name, item) in table.iter() {
-      let run = item
-        .get("run")
-        .and_then(|run| run.as_str())
-        .ok_or_else(|| format!("{FILE}: the condition `{name}` has no `run`, the command it is"))?
-        .to_string();
-      let after = match item.get("after") {
+  if let Some(item) = doc.get("checks") {
+    for (name, item) in table(item, "checks")?.iter() {
+      if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) || name.is_empty() {
+        return Err(format!("{FILE}: `{name}` cannot name a condition: letters, digits, `-` and `_` only"));
+      }
+      let place = format!("checks.{name}");
+      let condition =
+        item.as_table_like().ok_or_else(|| format!("{FILE}: the condition `{name}` is a table, `[checks.{name}]`, with `run` in it"))?;
+      known(condition, &format!("`[{place}]`"), &["run", "after", "timeout"])?;
+      let run = command(condition, &place, "the command the condition is")?;
+      let after = match condition.get("after") {
         None => Vec::new(),
         Some(after) => after
           .as_array()
@@ -175,33 +201,30 @@ fn parse(text: &str) -> Result<Config> {
           .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{FILE}: `after` of `{name}` names conditions")))
           .collect::<Result<Vec<_>>>()?,
       };
-      if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) || name.is_empty() {
-        return Err(format!("{FILE}: `{name}` cannot name a condition: letters, digits, `-` and `_` only"));
-      }
-      checks.push(Check { name: name.to_string(), run, after, timeout: seconds(item.get("timeout"), 600)? });
+      checks.push(Check { name: name.to_string(), run, after, timeout: seconds(condition.get("timeout"), &place, 600)? });
     }
   }
-  let message = match doc.get("message") {
-    None => None,
-    Some(item) => Some(Hook {
-      run: item.get("run").and_then(|run| run.as_str()).ok_or_else(|| format!("{FILE}: `message` has no `run`"))?.to_string(),
-      timeout: seconds(item.get("timeout"), 120)?,
-    }),
+  let hook = |name: &str| -> Result<Option<Hook>> {
+    let Some(item) = doc.get(name) else { return Ok(None) };
+    let hook = table(item, name)?;
+    known(hook, &format!("`[{name}]`"), &["run", "timeout"])?;
+    Ok(Some(Hook { run: command(hook, name, "the command that writes it")?, timeout: seconds(hook.get("timeout"), name, 120)? }))
   };
-  let body = match doc.get("body") {
-    None => None,
-    Some(item) => Some(Hook {
-      run: item.get("run").and_then(|run| run.as_str()).ok_or_else(|| format!("{FILE}: `body` has no `run`"))?.to_string(),
-      timeout: seconds(item.get("timeout"), 120)?,
-    }),
+  let (message, body) = (hook("message")?, hook("body")?);
+  let auto = match doc.get("auto") {
+    None => false,
+    Some(auto) => auto.as_bool().ok_or_else(|| format!("{FILE}: `auto` is true or false, without quotes"))?,
   };
-  let auto = doc.get("auto").and_then(|auto| auto.as_bool()).unwrap_or(false);
   let commit_each = match doc.get("commit") {
     None => false,
-    Some(item) => match item.get("each") {
-      None => false,
-      Some(each) => each.as_bool().ok_or_else(|| format!("{FILE}: `each` of `commit` is true or false"))?,
-    },
+    Some(item) => {
+      let commit = table(item, "commit")?;
+      known(commit, "`[commit]`", &["each"])?;
+      match commit.get("each") {
+        None => false,
+        Some(each) => each.as_bool().ok_or_else(|| format!("{FILE}: `each` of `commit` is true or false, without quotes"))?,
+      }
+    }
   };
   Ok(Config { checks: in_order(checks)?, message, body, auto, commit_each })
 }
@@ -234,29 +257,34 @@ fn runs_dir(root: &Path) -> PathBuf {
 /// The workspace is held only to record and to name: never while a condition runs, which can
 /// take minutes while the writer goes on writing.
 pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
-  let recorded = |look: Look| -> Result<Option<Id>> {
-    let _held = workspace::lock(root)?;
+  let recorded = |look: Look| -> Result<(Workspace, Store)> {
     let mut ws = Workspace::open(root)?;
     let mut store = Store::open(&ws.store)?;
     workspace::unfold(&mut store, &mut ws)?;
     workspace::snapshot(&mut store, &mut ws, author, look)?;
-    Ok(ws.head)
+    Ok((ws, store))
   };
-  let state = recorded(Look::Everywhere)?.ok_or("there is nothing recorded to run the conditions on")?;
-  // The conditions are the state's own, as it was recorded: the writer may have changed them
-  // since the caller read them. Changed again while they run, the files are no longer the state,
-  // and what is found is kept for none.
-  let _ = config;
-  let config = &{
-    let ws = Workspace::open(root)?;
-    let mut store = Store::open(&ws.store)?;
-    declared_by(root, &mut store, &state)?
+  let (state, config, stamped) = {
+    let _held = workspace::lock(root)?;
+    let (ws, mut store) = recorded(Look::Everywhere)?;
+    let state = ws.head.ok_or("there is nothing recorded to run the conditions on")?;
+    // The conditions are the state's own, as it was recorded: the writer may have changed them
+    // since the caller read them. Changed again while they run, the files are no longer the
+    // state, and what is found is kept for none.
+    let _ = config;
+    let config = declared_by(root, &mut store, &state)?;
+    // A state they passed on before passes still: they are about the files, and the files are
+    // the same.
+    if passed_on(root, &config, &state) {
+      let results = config.checks.iter().map(|c| (c.name.clone(), Outcome::Passed, Duration::ZERO)).collect();
+      return Ok(Run { state, config, results, moved: false });
+    }
+    // And what the file system says of each file the state tracks, taken as it is recorded: a
+    // file written while the conditions run and put back before they end is the same state at
+    // the end, and the conditions saw something else.
+    (state, config, stamps(&ws))
   };
-  // A state they passed on before passes still: they are about the files, and the files are the same.
-  if passed_on(root, config, &state) {
-    let results = config.checks.iter().map(|c| (c.name.clone(), Outcome::Passed, Duration::ZERO)).collect();
-    return Ok(Run { state, config: config.clone(), results, moved: false });
-  }
+  let config = &config;
   let dir = runs_dir(root);
   std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
   let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
@@ -285,18 +313,19 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     };
     results.push((check.name.clone(), outcome, started.elapsed()));
   }
-  // What the run found is about the state it began on only if the files are that state still.
-  // The files, not the state's id: a runner behind this one may have committed that state
-  // meanwhile, which moves the head and leaves the files as they were.
-  let after = recorded(Look::Everywhere)?;
+  // What the run found is about the state it began on only if the files were that state all the
+  // while. The files, not the state's id: a runner behind this one may have committed that state
+  // meanwhile, which moves the head and leaves the files as they were. Every state recorded
+  // since is one the conditions may have seen, and a file written since, though it reads the
+  // same now, was something else while they ran.
+  let (after, now, mut store) = {
+    let _held = workspace::lock(root)?;
+    let (ws, store) = recorded(Look::Everywhere)?;
+    (ws.head, stamps(&ws), store)
+  };
   let moved = match after {
-    Some(after) if after == state => false,
-    Some(after) => {
-      let ws = Workspace::open(root)?;
-      let mut store = Store::open(&ws.store)?;
-      root_of(&mut store, &after)? != root_of(&mut store, &state)?
-    }
     None => true,
+    Some(after) => stamped.iter().any(|(path, was)| now.get(path).is_some_and(|is| is != was)) || left(&mut store, &state, &after)?,
   };
   let run = Run { state, config: config.clone(), results, moved };
   if !run.moved {
@@ -317,6 +346,62 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     }
   }
   Ok(run)
+}
+
+/// What the file system says of a tracked file: its size, its inode, when it was written and when
+/// it last changed in any way. None where there is nothing to say it of.
+type Stamps = HashMap<Vec<u8>, Option<(u64, u64, u128, u64)>>;
+
+fn stamps(ws: &Workspace) -> Stamps {
+  use std::os::unix::fs::MetadataExt;
+  let index = ws.load_index();
+  index
+    .entries_borrowed()
+    .into_iter()
+    .map(|(path, _)| {
+      let meta = std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).ok();
+      let stamp = meta.map(|m| {
+        (
+          m.len(),
+          m.ino(),
+          (m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128) as u128,
+          (m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128) as u64,
+        )
+      });
+      (path.to_vec(), stamp)
+    })
+    .collect()
+}
+
+/// Whether the files left `state` on the way to `after`: a state recorded between them, by a
+/// hook or a watcher, holds other files, or `after` does. Followed back along first parents as
+/// far as the states recorded in one run go; a line that does not come back to `state` (a commit
+/// was made of it meanwhile) is judged by `after` alone. A walk that goes further than that
+/// without coming back says nothing of what the files were on the way: they are taken to have
+/// moved, and the run is kept for no state.
+fn left(store: &mut Store, state: &Id, after: &Id) -> Result<bool> {
+  const RECORDED_IN_A_RUN: usize = 256;
+  let was = root_of(store, state)?;
+  let mut at = *after;
+  let mut seen = Vec::new();
+  loop {
+    if at == *state {
+      for id in &seen {
+        if root_of(store, id)? != was {
+          return Ok(true);
+        }
+      }
+      return Ok(false);
+    }
+    if seen.len() == RECORDED_IN_A_RUN {
+      return Ok(true);
+    }
+    seen.push(at);
+    match Commit::parents_of(store, &at)?.first() {
+      Some(parent) => at = *parent,
+      None => return Ok(root_of(store, after)? != was),
+    }
+  }
 }
 
 /// The conditions that passed on these files, by the id of their tree.
@@ -341,7 +426,21 @@ pub fn commit_checkpoint(root: &Path, config: &Config, state: &Id, author: &str)
   // Signed as any commit made here is: nv does not make a name up.
   let signed = |role: &str| workspace::signature(&ws, role).map_err(|why| format!("not committed: {why}"));
   let rest = format!("author {}\ncommitter {}\n\n{}\n", signed("AUTHOR")?, signed("COMMITTER")?, message.trim_end()).into_bytes();
-  let made = workspace::commit_state(&mut store, &mut ws, *state, rest, author)?;
+  // The same files recorded again above history made again meanwhile (`nv rebuild`): what
+  // passed is what the files are, and it is committed as they are now.
+  // Or committed already, by another runner or by hand: there is nothing left to commit.
+  let files = match ws.head {
+    Some(head)
+      if !workspace::recorded_since_commit(&mut store, &ws, state)? && root_of(&mut store, &head)? == root_of(&mut store, state)? =>
+    {
+      if ws.head == ws.base {
+        return Ok(None);
+      }
+      head
+    }
+    _ => *state,
+  };
+  let made = workspace::commit_state(&mut store, &mut ws, files, rest, author)?;
   // Which commit was the runner's own, for a command to say so: a note, nothing depends on it.
   if let Some(id) = made {
     let _ = crate::write_whole(&runs_dir(root).join("committed"), hex(&id).as_bytes());
@@ -444,12 +543,17 @@ pub fn note(root: &Path, text: &str, author: &str) -> Result<String> {
     return Ok(format!("the commit of these files, made already, is now \"{line}\""));
   }
   std::fs::create_dir_all(runs_dir(root)).map_err(|e| e.to_string())?;
+  // A line given at a state that has one already joins it, as it would the commit's.
   let mut all = notes(root);
-  all.retain(|(noted, _)| *noted != hex(&state));
-  all.push((hex(&state), text.to_string()));
-  let lines: String = all.into_iter().map(|(state, text)| format!("{state}\t{text}\n")).collect();
+  let at = hex(&state);
+  match all.iter_mut().find(|(noted, _)| *noted == at) {
+    Some((_, line)) => *line = format!("{line}; {text}"),
+    None => all.push((at, text.to_string())),
+  }
+  let lines: String = all.iter().map(|(state, text)| format!("{state}\t{text}\n")).collect();
   crate::write_whole(&notes_file(root), lines.as_bytes())?;
-  Ok(format!("noted: the next commit the conditions pass on, of these files or later ones, is \"{text}\""))
+  let line = all.iter().filter(|(noted, _)| *noted == hex(&state)).map(|(_, line)| line.as_str()).next().unwrap_or(text);
+  Ok(format!("noted: the next commit the conditions pass on, of these files or later ones, is \"{line}\""))
 }
 
 /// Where the files are, as recorded, a commit the runner made under its provisional message and
@@ -648,36 +752,95 @@ fn runner_lock(root: &Path) -> Option<std::fs::File> {
   (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
 }
 
+/// Run the conditions once, as a command asks (`nv checkpoint`, `nv commit`): after a runner
+/// behind writes that is running, never beside it, so that the conditions are never run twice
+/// at once. What that runner found is not found again. A write recorded while this held the
+/// runners' place is taken in by a runner started behind it.
+pub fn run_alone(root: &Path, config: &Config, author: &str) -> Result<Run> {
+  let dir = runs_dir(root);
+  std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+  let path = dir.join("runner.lock");
+  let held = std::fs::File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+  // As long as a lock is waited for, and as long as one round of the conditions may take.
+  let limit = crate::limits::lock_wait().map(|wait| wait + config.checks.iter().map(|c| c.timeout).sum::<Duration>());
+  crate::limits::lock_within(
+    &held,
+    "running the conditions (a runner behind writes)",
+    limit,
+    "NV_LOCK_TIMEOUT and the conditions' timeouts set how long to wait",
+  )?;
+  let run = run(root, config, author)?;
+  drop(held);
+  if run.moved || recorded_since(root, &run.state)? {
+    start_behind(root);
+  }
+  Ok(run)
+}
+
 /// Run the conditions on what is recorded until a run finds the files as it began, drafting a
 /// message where they all pass. One runner to a workspace: a second returns at once, and the
 /// one running takes in what was written meanwhile on its next round.
 pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Option<Run>> {
-  let Some(_held) = runner_lock(root) else { return Ok(None) };
-  let mut last = None;
-  for _ in 0..20 {
-    let run = run(root, config, author)?;
-    let moved = run.moved;
-    // What the run found is under the conditions it ran, not those this runner began with.
-    let config = &run.config;
-    if run.passed()
-      && let Some(hook) = &config.message
-      && draft(root, &run.state).is_none()
-    {
-      let _ = write_draft(root, hook, &run.state);
-    }
-    if run.passed() && config.commit_each {
-      match commit_checkpoint(root, config, &run.state, author) {
-        Ok(Some(id)) => println!("{} passed every condition, and is committed as {}", hex(&run.state), hex(&id)),
-        Ok(None) => {}
-        Err(why) => eprintln!("nv: {} passed every condition, and was not committed: {why}", hex(&run.state)),
+  let Some(mut held) = runner_lock(root) else { return Ok(None) };
+  let mut last: Option<Run> = None;
+  const ROUNDS: usize = 20;
+  loop {
+    for _ in 0..ROUNDS {
+      let run = run(root, config, author)?;
+      let moved = run.moved;
+      // What the run found is under the conditions it ran, not those this runner began with.
+      let config = &run.config;
+      if run.passed()
+        && let Some(hook) = &config.message
+        && draft(root, &run.state).is_none()
+      {
+        let _ = write_draft(root, hook, &run.state);
+      }
+      if run.passed() && config.commit_each {
+        match commit_checkpoint(root, config, &run.state, author) {
+          Ok(Some(id)) => println!("{} passed every condition, and is committed as {}", hex(&run.state), hex(&id)),
+          Ok(None) => {}
+          Err(why) => eprintln!("nv: {} passed every condition, and was not committed: {why}", hex(&run.state)),
+        }
+      }
+      last = Some(run);
+      if !moved {
+        break;
       }
     }
-    last = Some(run);
-    if !moved {
+    crate::limits::pause_at("runner-letting-go");
+    drop(held);
+    // A write recorded after the last round looked, and before the lock was let go, found this
+    // runner still there and started none: it is this runner's to take in, or it waits for the
+    // next write. Another runner that has the lock now takes it in itself. Not after rounds that
+    // each found the files changed under them: that is where the cap stops a runner (conditions
+    // that write files themselves would otherwise run without end), and the next write recorded
+    // starts them again, as the line below says.
+    let Some(run) = last.as_ref().filter(|run| !run.moved) else { break };
+    if !recorded_since(root, &run.state)? {
       break;
     }
+    match runner_lock(root) {
+      Some(again) => held = again,
+      None => break,
+    }
+  }
+  // Behind a write this goes to `runner.log`, where `nv pending --wait` sends one to read why
+  // nothing was found.
+  if last.as_ref().is_some_and(|run| run.moved) {
+    println!(
+      "nv: the files changed under each of {ROUNDS} runs of the conditions: what is recorded has no verdict, and the next write recorded starts them again"
+    );
   }
   Ok(last)
+}
+
+/// Whether what is recorded now is other files than `state`: a commit of the same files is not.
+fn recorded_since(root: &Path, state: &Id) -> Result<bool> {
+  let ws = Workspace::open(root)?;
+  let Some(head) = ws.head.filter(|head| head != state) else { return Ok(false) };
+  let mut store = Store::open(&ws.store)?;
+  Ok(root_of(&mut store, &head)? != root_of(&mut store, state)?)
 }
 
 /// Wait until nothing more is coming: the watcher has recorded every write made before this
@@ -685,16 +848,47 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
 /// conditions run behind writes (`auto`): committed, or known not to have passed. A commit no
 /// run has reached, as a sync or a push leaves one, is run on. Says which, in a line. Gives up
 /// at `limits::command()`.
+/// How long what is recorded stands still before a wait calls it settled: twice what a watcher
+/// lets a burst run before it records what there is of it.
+const STILL: Duration = Duration::from_millis(500);
+
 pub fn wait_settled(root: &Path) -> Result<String> {
   let started = Instant::now();
-  let limit = crate::limits::command();
+  // Given up a little before the command's own limit stops it, so that the wait can say why.
+  let limit = crate::limits::command().map(|limit| limit.saturating_sub((limit / 10).min(Duration::from_secs(5))));
   let config = load(root)?;
   let runs = config.as_ref().is_some_and(|c| c.auto && !c.checks.is_empty());
   let each = config.as_ref().is_some_and(|c| c.commit_each);
   // When a runner this command started was seen to have finished without reaching the state.
   let mut started_runner: Option<Instant> = None;
+  // The head last seen, and since when it has stood there: a head that moves is writes still
+  // coming, and nothing is settled while they come.
+  let mut last_head: Option<Option<Id>> = None;
+  let mut still_since = Instant::now();
+  // What kept the wait from settling, for the message when it gives up.
+  let mut kept = "the conditions had not finished on what is recorded";
   loop {
-    let watched = crate::watch::settle(root);
+    let left = limit.map_or(Duration::from_secs(2), |limit| limit.saturating_sub(started.elapsed()).min(Duration::from_secs(2)));
+    let caught = crate::watch::caught_up(root, left);
+    if caught == crate::watch::Caught::Down {
+      // Asking again would only start it again, and fail again, until the limit (a review of
+      // mizchi/newvcs#44).
+      return Err(format!(
+        "nv: the watcher this workspace is meant to have is not running and could not be started (see {}); nothing is settled without it. `nv watch . --stop` no longer expects one.",
+        root.join(".nv").join("watch.log").display()
+      ));
+    }
+    if caught == crate::watch::Caught::Behind {
+      kept = "writes kept coming, and the watcher never said it had caught up with them";
+      if limit.is_some_and(|limit| started.elapsed() >= limit) {
+        return Err(gave_up(started, kept));
+      }
+      // Paced as every other round: the watcher can answer at once that it is behind, as where
+      // the question cannot be written, and the loop then took a whole core (a review of
+      // mizchi/newvcs#44).
+      std::thread::sleep(Duration::from_millis(50));
+      continue;
+    }
     let idle = runner_lock(root);
     let (head, base, tree) = {
       // Held for the look only: snapshots `nv git` set aside are taken up again first.
@@ -708,8 +902,27 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       };
       (ws.head, ws.base, tree)
     };
-    let unrecorded = if watched { "" } else { " (no watcher is running: writes since the last snapshot are not in this)" };
-    if idle.is_some() {
+    if last_head != Some(head) {
+      if last_head.is_some() {
+        // Recorded again since: a runner started for what was is no word on what is.
+        kept = "writes kept coming: what is recorded changed while the conditions ran";
+        started_runner = None;
+        still_since = Instant::now();
+      } else {
+        // First seen: still since the workspace last said where it stands, as far as its file says.
+        let ago = std::fs::metadata(root.join(".nv").join("workspace"))
+          .and_then(|m| m.modified())
+          .ok()
+          .and_then(|at| at.elapsed().ok())
+          .unwrap_or_default();
+        still_since = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+      }
+      last_head = Some(head);
+    }
+    // Settled only once what is recorded has stood still a while: a watcher may say it caught up
+    // between two writes of a writer that has not stopped (macOS, where events come in batches),
+    // and one that has not stopped records again within `watch::AT_MOST`.
+    if idle.is_some() && still_since.elapsed() >= STILL {
       let committed = head == base;
       // What a run found on these files, by the state or by its tree.
       let said = head
@@ -720,48 +933,46 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       });
       let passed = said.as_ref().map(|said| -> Vec<&str> { said.lines().filter_map(|l| l.strip_suffix(" Passed")).collect() });
       match (committed, failed, &passed) {
-        (true, _, _) if !runs => return Ok(format!("settled: what is recorded is committed{unrecorded}")),
+        (true, _, _) if !runs => return Ok("settled: what is recorded is committed".to_string()),
         (true, Some(failed), _) if failed.is_empty() => {
           let passed = passed.clone().unwrap_or_default().join(", ");
-          return Ok(format!("settled: what is recorded is committed, and passed {passed}{unrecorded}"));
+          return Ok(format!("settled: what is recorded is committed, and passed {passed}"));
         }
         (true, Some(failed), _) => {
-          return Ok(format!("settled: what is recorded is committed, and did not pass ({} did not){unrecorded}", failed.join(", ")));
+          return Ok(format!("settled: what is recorded is committed, and did not pass ({} did not)", failed.join(", ")));
         }
         (false, Some(failed), _) if failed.is_empty() && each => {
-          return Ok(format!(
-            "settled: the conditions passed on what is recorded, and it was not committed: `nv checkpoint <dir>` says why{unrecorded}"
-          ));
+          return Ok(
+            "settled: the conditions passed on what is recorded, and it was not committed: `nv checkpoint <dir>` says why".to_string(),
+          );
         }
         (false, Some(failed), _) if failed.is_empty() => {
-          return Ok(format!(
-            "settled: the conditions passed on what is recorded, which is not committed ([commit] each is off){unrecorded}"
-          ));
+          return Ok("settled: the conditions passed on what is recorded, which is not committed ([commit] each is off)".to_string());
         }
         (false, Some(failed), _) => {
           return Ok(format!(
-            "settled: what is recorded since the last commit did not pass ({} did not); it stays uncommitted{unrecorded}",
+            "settled: what is recorded since the last commit did not pass ({} did not); it stays uncommitted",
             failed.join(", ")
           ));
         }
         (false, None, _) if !runs => {
-          return Ok(format!(
-            "settled: changes are recorded that are not committed, and the conditions are not run on their own here (`auto`){unrecorded}"
-          ));
+          return Ok(
+            "settled: changes are recorded that are not committed, and the conditions are not run on their own here (`auto`)".to_string(),
+          );
         }
         // No run has reached what is recorded: one is about to start, or none was started.
         (_, None, _) => {
           drop(idle);
           match started_runner {
-            None if started.elapsed() > Duration::from_secs(1) => {
+            None if still_since.elapsed() > Duration::from_secs(1) => {
               start_behind(root);
               started_runner = Some(Instant::now());
             }
-            // Started, and done, and it did not reach this state: it will not.
+            // Started on this state, and done, and it did not reach it: it will not.
             Some(at) if at.elapsed() > Duration::from_secs(2) => {
               let what = if committed { "committed" } else { "not committed" };
               return Ok(format!(
-                "settled: what is recorded is {what}, and the conditions could not be run on it (.nv/checks/runner.log says why){unrecorded}"
+                "settled: what is recorded is {what}, and the conditions could not be run on it (.nv/checks/runner.log says why)"
               ));
             }
             _ => {}
@@ -770,13 +981,14 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       }
     }
     if limit.is_some_and(|limit| started.elapsed() >= limit) {
-      return Err(format!(
-        "waited {} s for the conditions to finish on what is recorded, and gave up (NV_TIMEOUT sets how long)",
-        started.elapsed().as_secs()
-      ));
+      return Err(gave_up(started, kept));
     }
     std::thread::sleep(Duration::from_millis(50));
   }
+}
+
+fn gave_up(started: Instant, kept: &str) -> String {
+  format!("waited {} s for what is recorded to settle, and gave up: {kept} (NV_TIMEOUT sets how long)", started.elapsed().as_secs())
 }
 
 /// Start a runner behind this command, if the workspace asks for one and none is running.
@@ -814,6 +1026,77 @@ mod tests {
 
   fn check(name: &str, after: &[&str]) -> Check {
     Check { name: name.into(), run: "true".into(), after: after.iter().map(|s| s.to_string()).collect(), timeout: Duration::from_secs(1) }
+  }
+
+  /// A reviewer's finding (fourteenth round): a misspelt key was read as no key at all, so that
+  /// `afetr` ran a condition before the one it was to wait for and `[commit] eahc` committed
+  /// nothing; an empty `run` passed; `auto = "yes"` was taken as false.
+  #[test]
+  fn what_nv_toml_says_wrongly_is_named() {
+    for (text, says) in [
+      ("[checks.unit]\nrun = \"true\"\nafetr = [\"lint\"]\n", "afetr"),
+      ("[checks.unit]\nrun = \"true\"\ntimout = 5\n", "timout"),
+      ("[checks.unit]\nrun = \"true\"\n[commit]\neahc = true\n", "eahc"),
+      ("[checks.unit]\nrun = \"true\"\n[commits]\neach = true\n", "commits"),
+      ("[checks.unit]\nrun = \"true\"\n[message]\nrun = \"x\"\ntimeuot = 3\n", "timeuot"),
+      ("[checks.unit]\nrun = \"\"\n", "unit"),
+      ("[checks.unit]\nrun = \"  \"\n", "unit"),
+      ("auto = \"yes\"\n[checks.unit]\nrun = \"true\"\n", "auto"),
+      ("[checks.unit]\nrun = \"true\"\ntimeout = 1.5\n", "whole"),
+      ("[checks.unit]\nrun = \"true\"\ntimeout = 0\n", "more than 0"),
+      ("checks = 3\n", "checks"),
+      ("commit = true\n", "commit"),
+      ("[checks]\nunit = \"true\"\n", "unit"),
+    ] {
+      let why = parse(text).expect_err(text);
+      assert!(why.contains(says), "{text:?} gave {why:?}");
+    }
+    let fine = parse("auto = true\n[checks.unit]\nrun = \"true\"\ntimeout = 5\nafter = []\n[message]\nrun = \"m\"\ntimeout = 3\n[body]\nrun = \"b\"\n[commit]\neach = false\n").unwrap();
+    assert!(fine.auto && !fine.commit_each && fine.checks[0].timeout == Duration::from_secs(5));
+  }
+
+  /// A review's finding: a walk back that used up its steps before it came to the state the run
+  /// began on judged the files by the two ends only, though a state on the way held others; and
+  /// one that never came back took matching ends for files that stayed still.
+  #[test]
+  fn a_walk_back_that_runs_out_is_no_proof_the_files_stayed() {
+    use crate::store::Kind;
+    let dir = std::env::temp_dir().join(format!("nv-checks-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let (a, b) = (store.put(Kind::Blob, b"a", None).unwrap(), store.put(Kind::Blob, b"b", None).unwrap());
+    let rest = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n".to_vec();
+    let put = |store: &mut Store, parent: Option<Id>, root: Id, n: u32| {
+      let mut rest = rest.clone();
+      rest.extend_from_slice(n.to_string().as_bytes());
+      let id = Commit { parents: parent.into_iter().collect(), rest, changes: vec![] }.store(store).unwrap();
+      store.set_root(id, Some(root)).unwrap();
+      id
+    };
+    let state = put(&mut store, None, a, 0);
+    // A state that held other files, then 255 that held the same as the first: the run's state is
+    // 256 first parents back.
+    let mut at = put(&mut store, Some(state), b, 1);
+    for n in 2..=256 {
+      at = put(&mut store, Some(at), a, n);
+    }
+    assert!(left(&mut store, &state, &at).unwrap(), "a state on the way held other files");
+    // Further back than a run's states go, with every root the same: not known, so not still.
+    for n in 257..600 {
+      at = put(&mut store, Some(at), a, n);
+    }
+    let far = put(&mut store, None, a, 1000);
+    let mut near = far;
+    for n in 1001..1300 {
+      near = put(&mut store, Some(near), a, n);
+    }
+    assert!(left(&mut store, &far, &near).unwrap(), "a walk that ran out proves nothing");
+    // Close: every state between held the same files.
+    let close = put(&mut store, Some(state), a, 2000);
+    let closer = put(&mut store, Some(close), a, 2001);
+    assert!(!left(&mut store, &state, &closer).unwrap());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

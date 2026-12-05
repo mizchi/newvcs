@@ -103,7 +103,7 @@ pub const MEANT: &str = "A file that is meant to hold such lines says so as it d
 fn beyond(root: &Path) -> crate::union::Beyond {
   crate::union::Beyond {
     above: std::fs::read(root.join(".git").join("info").join("attributes")).ok(),
-    below: crate::git::global_attributes(root).and_then(|file| std::fs::read(file).ok()),
+    below: crate::git::outer_attributes(root),
   }
 }
 

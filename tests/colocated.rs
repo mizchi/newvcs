@@ -465,9 +465,22 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
     &dir,
     "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; $NV commit . \"c$i\" --recorded >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; done; sleep 1",
   );
-  // Without looking at any file nobody reported, the next publishing has all of them.
-  ok(&dir, "$NV commit . rest --recorded >/dev/null 2>&1; git fsck --strict >/dev/null");
-  assert_eq!(ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'"), "150");
+  // Without looking at any file nobody reported, the next publishing has all of them. (What it
+  // said is kept for the assertion: once, on Linux under load, the count was not right after it,
+  // and nothing said how it had ended.)
+  let rest = sh(&dir, "$NV commit . rest --recorded; code=$?; git fsck --strict >/dev/null; exit $code");
+  let found = ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'");
+  assert_eq!(
+    found,
+    "150",
+    "after the commit of the rest ended with {}:\n{}\n{}",
+    rest.status,
+    text(&rest),
+    text(&sh(
+      &dir,
+      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; true"
+    ))
+  );
 }
 
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the
@@ -685,6 +698,31 @@ fn what_an_eleventh_reviewer_found_beside_git_stays_fixed() {
   );
 }
 
+/// A file Git was told of with `git add` is tracked to a look at the tracked files, as it is to
+/// `git commit -a`: the state such a look records has it, and going back to that state, or to one
+/// named with such a look, writes nothing and removes nothing (fifteenth round: the state had no
+/// such file, and going back to it removed the file from the disk).
+#[test]
+fn what_a_fifteenth_reviewer_found_beside_git_stays_fixed() {
+  let dir = adopted("fifteenth");
+  // Git is not asked again while its index and HEAD are as they were when nothing was staged;
+  // a `git add` changes the index, and a soft reset HEAD alone, and each is asked about.
+  ok(&dir, "echo f > f.txt && git add f.txt && git commit -qm f && sleep 0.1 && $NV snapshot . --tracked");
+  ok(&dir, "git reset -q --soft HEAD~1");
+  let said = ok(&dir, "$NV snapshot . --tracked && $NV restore . '~0'");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat f.txt"), "A  f.txt\nf");
+  ok(&dir, "git commit -qm f && sleep 0.1 && $NV snapshot . --tracked");
+  ok(&dir, "echo new > new.txt && git add new.txt");
+  let said = ok(&dir, "$NV snapshot . --tracked && $NV restore . '~0'");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat new.txt"), "A  new.txt\nnew");
+  ok(&dir, "echo other > other.txt && git add other.txt");
+  let said = ok(&dir, "$NV mark . m --tracked && $NV restore . m --tracked");
+  assert!(said.contains("0 files written, 0 removed"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; cat other.txt"), "A  new.txt\nA  other.txt\nother");
+}
+
 /// Found running the agent test's publishing many times at once: a file written again in the
 /// second Git's index last recorded it in, with the same size, was left out of nv's commit. Git
 /// compares times to the second, and takes such a file for unchanged unless its record is as new
@@ -703,4 +741,17 @@ fn a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed() {
   let said = ok(&dir, "$NV commit . nine 2>&1");
   assert_eq!(ok(&dir, "git log -1 --format=%s"), "nine", "{said}");
   assert_eq!(ok(&dir, "git show HEAD:a.txt"), "a9");
+}
+
+/// A file the user took out of Git with `git rm --cached`, edited too: the removal is the user's,
+/// staged by them, and `nv commit` neither publishes the edit nor puts the file back in Git's
+/// index (fifteenth round: it committed the edit, and the file was tracked again).
+#[test]
+fn a_removal_the_user_staged_of_an_edited_file_is_theirs() {
+  let dir = adopted("rm-cached-edited");
+  ok(&dir, "echo e > e.txt && git add e.txt && git commit -qm e");
+  ok(&dir, "echo edited >> e.txt && git rm -q --cached e.txt && echo b > b.txt && $NV commit . nv >/dev/null; sleep 1.2");
+  assert_eq!(ok(&dir, "git status --porcelain | tr ' ' _"), "D__e.txt\n??_e.txt");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "A\tb.txt");
+  assert_eq!(ok(&dir, "cat e.txt"), "e\nedited");
 }

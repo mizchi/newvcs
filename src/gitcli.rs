@@ -82,6 +82,22 @@ enum Named {
   Remote,
 }
 
+/// Git's words for a name that is no revision and no file, with the two lines it always adds.
+fn unknown_revision(name: &str) -> String {
+  format!(
+    "fatal: ambiguous argument '{name}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+  )
+}
+
+/// A revision named before `--` that is none: Git's words there, which are not the ones above.
+fn bad_revision(name: &str, failed: Fail) -> Fail {
+  if failed.code == 128 && failed.message.starts_with(&format!("fatal: ambiguous argument '{name}': unknown revision")) {
+    Fail { code: 128, message: format!("fatal: bad revision '{name}'") }
+  } else {
+    failed
+  }
+}
+
 fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   // `what` is a command line, or one whose own closing mark is followed by words about it.
   let what = what.to_string();
@@ -137,6 +153,9 @@ struct State {
   disk_is_index: bool,
   /// A merge left both sides' lines in the file, for someone to choose between.
   unmerged: bool,
+  /// A file the index let go of, on disk as something else, that the rules leave out: untracked
+  /// and ignored, neither listed nor added. (Still a file on disk to whatever would write there.)
+  ignored: bool,
 }
 
 impl State {
@@ -174,7 +193,7 @@ impl State {
   }
 
   fn untracked(&self) -> bool {
-    self.index.is_none() && self.disk.is_some()
+    self.index.is_none() && self.disk.is_some() && !self.ignored
   }
 }
 
@@ -263,6 +282,13 @@ fn own_place(path: &[u8]) -> bool {
 
 impl Repo {
   /// The path an argument names, for a command that takes paths of the tree only.
+  /// Git's refusal of a path above the top of the tree: named with the argument it came in, but
+  /// for `<rev>:<path>`.
+  fn outside(&self, arg: &str, named: bool) -> Fail {
+    let said = if named { format!("{arg}: ") } else { String::new() };
+    Fail { code: 128, message: format!("fatal: {said}'{arg}' is outside repository at '{}'", self.ws.root.display()) }
+  }
+
   fn inside(&self, arg: &str) -> Res<Vec<u8>> {
     let depth = self.prefix.split(|&b| b == b'/').filter(|p| !p.is_empty()).count() as isize;
     let mut level = depth;
@@ -273,7 +299,7 @@ impl Repo {
         _ => level += 1,
       }
       if level < 0 {
-        return unsupported(format_args!("{arg}` (a path outside the repository)"));
+        return Err(self.outside(arg, true));
       }
     }
     if arg.starts_with('/') {
@@ -283,6 +309,13 @@ impl Repo {
   }
 
   fn open(start: &Path) -> Res<Repo> {
+    Self::open_fetching(start, true)
+  }
+
+  /// `fetching`: whether history a server sent without its files has them fetched, for Git's ids
+  /// of its commits. A look that names no commit by Git's id does without (a review of
+  /// mizchi/newvcs#44: a pull refused over uncommitted changes waited on the server first).
+  fn open_fetching(start: &Path, fetching: bool) -> Res<Repo> {
     let start = std::fs::canonicalize(start).map_err(|e| e.to_string())?;
     let mut dir = start.as_path();
     loop {
@@ -295,7 +328,7 @@ impl Repo {
         caught_up(&mut store, &ws)?;
         // History that came from a server came without the files of commits this workspace never
         // had on disk, and Git's id of a commit is over all of its files. They are fetched once.
-        if ws.remote.is_some() && ws.base.is_some_and(|base| store.git_of(&base).is_none()) {
+        if fetching && ws.remote.is_some() && ws.base.is_some_and(|base| store.git_of(&base).is_none()) {
           let _ = crate::remote::fetch_for_export(&mut store, &ws);
         }
         let prefix = start.strip_prefix(dir).map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();
@@ -423,7 +456,8 @@ impl Repo {
 
   fn config(&self, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(self.meta("git-config")).ok()?;
-    text.lines().rev().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_string))
+    // A section's name and a variable's are the same in any case, as Git has them.
+    text.lines().rev().find_map(|l| l.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()))
   }
 
   /// The index, as far as it differs from HEAD: for each path that was
@@ -669,8 +703,7 @@ impl Repo {
 
   /// The same, but an annotated tag named and not stepped from is the tag itself.
   fn resolve_any(&mut self, spec: &str) -> Res<Id> {
-    let unknown =
-      || Fail { code: 128, message: format!("fatal: ambiguous argument '{spec}': unknown revision or path not in the working tree.") };
+    let unknown = || Fail { code: 128, message: unknown_revision(spec) };
     // Two dots between two names is a range; after a colon they are part of a path.
     if spec.split(':').next().is_some_and(|rev| rev.contains("..")) {
       return Err(Fail {
@@ -697,15 +730,20 @@ impl Repo {
         return Err(missing());
       }
       if path.starts_with("./") || path.starts_with("../") {
-        self.inside(path)?;
+        self.inside(path).map_err(|f| if f.code == 128 { self.outside(path, false) } else { f })?;
       }
       let root = root_of(&mut self.store, &commit)?.ok_or_else(missing)?;
+      let given = path;
       let path = self.rooted_from_top(path);
       if path.is_empty() {
         return Ok(root);
       }
       return match crate::manifest::lookup(&mut self.store, root, &path)? {
         Some(entry) if entry.mode != crate::manifest::MODE_GITLINK => Ok(entry.id),
+        // As Git tells the two apart: a file the work tree has and the commit has not.
+        _ if std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() => {
+          Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
+        }
         _ => Err(missing()),
       };
     }
@@ -741,12 +779,7 @@ impl Repo {
         [one] => Some(one),
         [] => None,
         _ => {
-          return fatal(
-            128,
-            format!(
-              "error: short object ID {name} is ambiguous\nfatal: ambiguous argument '{name}': unknown revision or path not in the working tree."
-            ),
-          );
+          return fatal(128, format!("error: short object ID {name} is ambiguous\n{}", unknown_revision(name)));
         }
       }
     } else {
@@ -840,6 +873,11 @@ impl Repo {
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
+      // Taken out of the index (moved, `rm --cached`) and there on disk as something else, where
+      // the rules now leave it out: a file Git does not track and ignores, as one the look did not
+      // report is below (fifteenth round: listed as untracked, and added by `add -A`). Staged
+      // paths are few: the rules are asked of them alone.
+      let ignored = matches!((&new, in_index, old), (Some(_), None, Some(_))) && crate::ignore::is_ignored(&self.ws.root, &path);
       let same = match (&new, in_index) {
         (Some((mode, bytes)), Some(entry)) => *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id,
         (None, None) => true,
@@ -847,7 +885,7 @@ impl Repo {
       };
       let disk = if same { None } else { new.map(|(mode, bytes)| (mode, std::sync::Arc::new(bytes))) };
       let unmerged = unmerged.contains(&path);
-      states.insert(path, State { head: old, index: in_index, disk, disk_is_index: same, unmerged });
+      states.insert(path, State { head: old, index: in_index, disk, disk_is_index: same, unmerged, ignored });
     }
     // Where it does not, but the index does.
     for (path, entry) in staged {
@@ -870,12 +908,12 @@ impl Repo {
         },
         _ => (None, head == entry),
       };
-      states.insert(path, State { head, index: entry, disk, disk_is_index, unmerged: false });
+      states.insert(path, State { head, index: entry, disk, disk_is_index, unmerged: false, ignored: false });
     }
     // Unmerged whatever the file now holds, until it is added.
     for path in unmerged {
       let head = index.get(&path).map(|known| known.entry);
-      states.entry(path).or_insert(State { head, index: head, disk: None, disk_is_index: true, unmerged: true });
+      states.entry(path).or_insert(State { head, index: head, disk: None, disk_is_index: true, unmerged: true, ignored: false });
     }
     // A path whose three places agree after all is not a difference.
     states.retain(|_, s| s.unmerged || s.head != s.index || !s.disk_is_index);
@@ -885,6 +923,13 @@ impl Repo {
   fn blob(&mut self, id: &Id) -> Res<std::sync::Arc<Vec<u8>>> {
     Ok(self.store.get(id)?.ok_or_else(|| "a blob is missing from the store".to_string())?)
   }
+}
+
+/// The paths `nv git` has staged in a workspace it answers for (`Repo::staged`), whatever each
+/// now is: for a look at the tracked files to look at them too, as `git commit -a` would.
+pub fn staged_paths(root: &Path) -> Vec<Vec<u8>> {
+  let text = std::fs::read_to_string(root.join(".nv").join("git-staged")).unwrap_or_default();
+  text.lines().filter_map(|line| line.split(' ').next().and_then(unhex)).collect()
 }
 
 /// A path as Git prints it: in double quotes with C escapes when it holds
@@ -984,15 +1029,25 @@ fn told(rest: &[u8]) -> Told {
 /// `Name <email> seconds zone` taken apart.
 fn who(identity: &str) -> (&str, &str, i64, &str) {
   let (name, rest) = identity.split_once(" <").unwrap_or((identity, ""));
-  let (email, rest) = rest.split_once("> ").unwrap_or((rest, ""));
-  let (seconds, zone) = rest.split_once(' ').unwrap_or((rest, "+0000"));
-  (name, email, seconds.parse().unwrap_or(0), zone)
+  let (email, rest) = rest.split_once('>').unwrap_or((rest, ""));
+  // As Git's `split_ident_line` reads the rest: white space, the date's digits, white space, the
+  // zone; a header may have more than one space before the date (the thirteenth round's third
+  // pass), which Git takes though it never writes one.
+  let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+  let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+  let zone = rest[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+  // A date that is no number is the start of 1970 in no zone, as Git shows it; and a zone is a
+  // sign and four digits or none (a review of mizchi/newvcs#44: `é +0000` was taken for a zone,
+  // and `date` cut the letter in two).
+  let zone_ok = zone.len() == 5 && zone.starts_with(['+', '-']) && zone.bytes().skip(1).all(|b| b.is_ascii_digit());
+  let zone = if digits == 0 || !zone_ok { "+0000" } else { zone };
+  (name, email, rest[..digits].parse().unwrap_or(0), zone)
 }
 
 /// A date as `git log` prints it by default, in the zone it was made in.
 fn date(seconds: i64, zone: &str) -> String {
   let sign = if zone.starts_with('-') { -1 } else { 1 };
-  let digits: i64 = zone[1..].parse().unwrap_or(0);
+  let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
   let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
   let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
   // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
@@ -1521,6 +1576,26 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
     "{command}` (a {hook} hook is set in {}, and nv runs no hooks: {without}`nv git config core.hooksPath /dev/null` says none is to be run in this workspace)",
     dir.display()
   ))
+}
+
+/// Git's refusal of `git pull --rebase` over changes not committed to the files it tracks, or
+/// `None` where there are none: what is not tracked does not stop it. For a workspace whose
+/// `pull --rebase` is nv's sync, which would put such changes back on top where Git asks for
+/// them to be committed or stashed first.
+pub fn refusal_to_rebase(root: &Path) -> std::result::Result<Option<String>, String> {
+  let repo = Repo::open_fetching(root, false).map_err(|fail| fail.message)?;
+  let states = repo.states_of_tracked().map_err(|fail| fail.message)?;
+  let unstaged = states.values().any(|state| state.unstaged().is_some());
+  let staged = states.values().any(|state| state.staged().is_some());
+  let lines = match (unstaged, staged) {
+    (false, false) => return Ok(None),
+    (true, false) => "error: cannot pull with rebase: You have unstaged changes.",
+    (false, true) => "error: cannot pull with rebase: Your index contains uncommitted changes.",
+    (true, true) => {
+      "error: cannot pull with rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes."
+    }
+  };
+  Ok(Some(format!("{lines}\nerror: Please commit or stash them.")))
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -2091,6 +2166,8 @@ fn under(paths: &[Vec<u8>], path: &[u8]) -> bool {
 
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
+  // What the rules leave out and the index does not have is not added, whatever asked for it.
+  let pick = |path: &[u8], state: &State| !state.ignored && pick(path, state);
   // A name no tree may have, to Git as to nv (one NTFS or HFS+ takes for `.git`, a link at
   // `.gitmodules`): Git adds none of what it was asked to, and says which path.
   let unnameable = states
@@ -2313,13 +2390,13 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     repo.set_staged(&staged)?;
   }
   if !ignored.is_empty() {
-    return fatal(
-      1,
-      format!(
-        "The following paths are ignored by one of your .gitignore files:\n{}\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set advice.addIgnoredFile false\"",
-        ignored.join("\n")
-      ),
-    );
+    // Git 2.43's words, whose way of turning the hint off works in every Git since (and here).
+    let hint = if advised(&repo, "addIgnoredFile") {
+      "\nhint: Use -f if you really want to add them.\nhint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\""
+    } else {
+      ""
+    };
+    return fatal(1, format!("The following paths are ignored by one of your .gitignore files:\n{}{hint}", ignored.join("\n")));
   }
   Ok(0)
 }
@@ -2387,7 +2464,11 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     // Git will not throw away what is in neither the last commit nor, for the file's edits, the index.
     let changed: Vec<String> = doomed
       .iter()
-      .filter(|p| !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (s.unstaged() == Some('M') || s.staged().is_some())))
+      // A file that became a link, or a link a file, is as modified as an edit (fifteenth round:
+      // it was removed, and the text in it, recorded nowhere, was lost).
+      .filter(|p| {
+        !gone(p) && states.get(*p).is_some_and(|s| !s.unmerged && (matches!(s.unstaged(), Some('M' | 'T')) || s.staged().is_some()))
+      })
       .map(|p| String::from_utf8_lossy(p).into_owned())
       .collect();
     if !changed.is_empty() {
@@ -2480,7 +2561,13 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     .filter_map(|(path, entry)| Some((path, entry?)))
     .collect();
   if moving.is_empty() {
-    return fatal(128, format!("fatal: not under version control, source={from_arg}, destination={to_arg}"));
+    // What is not there at all is no source; what is there and not tracked is not Git's to move.
+    let why = if std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&from))).is_err() {
+      "bad source"
+    } else {
+      "not under version control"
+    };
+    return fatal(128, format!("fatal: {why}, source={from_arg}, destination={to_arg}"));
   }
   let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
   // As Git looks: a link is what stands at its name, never what it leads to. A link to a
@@ -2668,7 +2755,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Some(spec)
       if explicit.is_some() || mode != "--mixed" || !repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.rooted(spec))).exists() =>
     {
-      return fatal(128, format!("fatal: ambiguous argument '{spec}': unknown revision or path not in the working tree."));
+      return fatal(128, unknown_revision(spec));
     }
     _ => None,
   };
@@ -3106,21 +3193,26 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
   // What Git has in its index: the files of HEAD and what was added.
   // A file of HEAD's the index no longer has is not among them: those are few, and looked for
   // only where there are some.
-  let dropped: std::collections::HashSet<&[u8]> =
-    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice()).collect();
-  let mut tracked: Vec<Vec<u8>> = repo.ws.load_index().entries().into_iter().map(|(p, _)| p).collect();
+  let dropped: workspace::PathSet =
+    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice().into()).collect();
+  let index = repo.ws.load_index();
+  let mut tracked: Vec<&[u8]> = index.entries_borrowed().into_iter().map(|(p, _)| p).collect();
   if !dropped.is_empty() {
-    tracked.retain(|p| !dropped.contains(p.as_slice()));
+    tracked.retain(|p| !dropped.contains(*p));
   }
-  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.clone()));
+  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.as_slice()));
   let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
-  let holding: std::collections::HashSet<&[u8]> =
-    tracked.iter().flat_map(|p| p.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &p[..at])).collect();
+  let mut holding = workspace::PathSet::default();
+  for path in &tracked {
+    workspace::holding_dirs(&mut holding, path, Into::into);
+  }
   let holds_tracked = |dir: &[u8]| holding.contains(dir);
   // A directory under the name of a file the index has is not listed, as Git, which asks the
-  // index about the name without its `/`, lists nothing for it.
-  let files: std::collections::HashSet<&[u8]> = tracked.iter().map(|p| p.as_slice()).collect();
-  untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
+  // index about the name without its `/`, lists nothing for it. Known only where a directory is listed.
+  if untracked.iter().any(|shown| shown.ends_with(b"/")) {
+    let files: workspace::PathSet = tracked.iter().map(|p| (*p).into()).collect();
+    untracked.retain(|shown| shown.strip_suffix(b"/").is_none_or(|name| !files.contains(name)));
+  }
   let mut lines: Vec<Line> = Vec::new();
   for (path, state) in &states {
     if state.untracked() {
@@ -3341,7 +3433,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push('\n');
   }
   if staged.is_empty() {
-    text.push_str(match (unstaged.is_empty(), untracked.is_empty(), unborn) {
+    // A path not merged is a change in the files too: not a clean tree (fifteenth round).
+    text.push_str(match (unstaged.is_empty() && unmerged.is_empty(), untracked.is_empty(), unborn) {
       (false, _, _) => "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
       (true, false, _) => "nothing added to commit but untracked files present (use \"git add\" to track)\n",
       (true, true, true) => "nothing to commit (create/copy files and use \"git add\" to track)\n",
@@ -3355,7 +3448,7 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
   match args {
     ["--show-toplevel"] => println!("{}", std::fs::canonicalize(&repo.ws.root).map_err(|e| e.to_string())?.display()),
     ["--abbrev-ref", "HEAD"] => match (repo.ws.head, repo.branch()) {
-      (None, _) => return fatal(128, "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree."),
+      (None, _) => return fatal(128, unknown_revision("HEAD")),
       // Shortened as Git shortens it: by a name that finds the branch and nothing else (fourth pass).
       (_, Some(name)) => println!("{}", repo.short_branch(&name)),
       (_, None) => println!("HEAD"),
@@ -3500,8 +3593,17 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       limit = count(arg.trim_start_matches("-n").trim_start_matches('-'))?;
     }
   }
-  // `--` with nothing after it says only that what came before is a revision.
-  let dashes = args.iter().position(|a| *a == "--").filter(|at| at + 1 == args.len());
+  // `--` with nothing after it says only that what came before is a revision; what comes after it
+  // are paths, which a log is not kept to here (but a path outside is Git's refusal).
+  let dashes = args.iter().position(|a| *a == "--");
+  if let Some(at) = dashes
+    && at + 1 < args.len()
+  {
+    for path in &args[at + 1..] {
+      repo.inside(path)?;
+    }
+    return unsupported("log` of paths");
+  }
   let from = match positional("log", &args[..dashes.unwrap_or(args.len())])[..] {
     [] => None,
     [from] => Some(from),
@@ -3525,7 +3627,10 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ),
     );
   }
-  let start = repo.resolve(from.unwrap_or("HEAD"))?;
+  let start = repo.resolve(from.unwrap_or("HEAD")).map_err(|f| match (dashes, from) {
+    (Some(_), Some(from)) => bad_revision(from, f),
+    _ => f,
+  })?;
   // From here on only the store is read, and a history may be long: the workspace is let go of.
   repo.let_go();
   // Newest first by committer date; of two made at the same second, the one reached first.
@@ -4165,7 +4270,7 @@ fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<
     if path.starts_with(':') || path.contains(['*', '?', '[']) {
       return unsupported(format_args!("{command} -- {path}` (a pattern: paths here are names of files and directories"));
     }
-    paths.push(repo.rooted(path));
+    paths.push(repo.inside(path)?);
   }
   // `--` with nothing after it keeps to no paths: it says only that what came before is a revision.
   Ok((positional(command, &args[..at]), Some(paths).filter(|paths| !paths.is_empty())))
@@ -4214,12 +4319,14 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if is_empty_tree(spec) {
       return Ok(None);
     }
-    let id = repo.resolve(spec)?;
+    // Before `--`, a name is a revision or Git's "bad revision".
+    let id = repo.resolve(spec).map_err(|f| if has(args, "--") { bad_revision(spec, f) } else { f })?;
     Ok(root_of(&mut repo.store, &id)?)
   };
   let (revisions, within) = revisions_and_paths(&repo, "diff", args)?;
   let (revisions, within) = match within {
     Some(within) => (revisions, Some(within)),
+    None if has(args, "--") => (revisions, None),
     None => revisions_then_paths(&mut repo, revisions)?,
   };
   let within = within.as_deref();
@@ -4312,7 +4419,7 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if spec.ends_with("^{tree}") {
     return unsupported("show` of a directory");
   }
-  let named = repo.resolve_any(spec)?;
+  let named = repo.resolve_any(spec).map_err(|f| if has(args, "--") { bad_revision(spec, f) } else { f })?;
   // A file named by its id is shown as it is; a directory is not something nv shows (third
   // pass: both were read as a commit, and found "cut short").
   match repo.store.kind_of(&named)? {
@@ -4671,10 +4778,7 @@ fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashS
 fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let names = positional("branch", args);
   if has(args, "-") {
-    return fatal(
-      128,
-      "fatal: '-' is not a valid branch name\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\"",
-    );
+    return fatal(128, "fatal: '-' is not a valid branch name");
   }
   let delete = if has(args, "-D") { Some(true) } else { has(args, "-d").then_some(false) };
   match (delete, &names[..]) {
@@ -4707,7 +4811,13 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
         return unsupported(format_args!("branch {name} {start}` (a branch that follows one a remote has, not named as origin's)"));
       }
       let head = match names.get(1) {
-        Some(start) => repo.resolve(start)?,
+        // A start that names nothing is Git's words for an object, not for a revision or a path.
+        Some(start) => repo.resolve(start).map_err(|f| {
+          match f.message.starts_with(&format!("fatal: ambiguous argument '{start}': unknown revision")) {
+            true => Fail { code: 128, message: format!("fatal: not a valid object name: '{start}'") },
+            false => f,
+          }
+        })?,
         None => repo.resolve("HEAD")?,
       };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
@@ -4926,7 +5036,10 @@ fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::
   }
 }
 
-/// The paths staged as `target` has them, a file there, where HEAD has something else or nothing.
+/// The paths staged as `target` has them, where HEAD has something else or nothing: a file there,
+/// or nothing there where HEAD has a file whose removal is staged. Once there, neither is a
+/// difference from HEAD (fifteenth round: a removal carried to a commit without the file stayed
+/// staged, and coming back to one with the file it was written and left out of the index).
 fn staged_as(repo: &mut Repo, target: Id) -> Res<Vec<Vec<u8>>> {
   let staged = repo.staged();
   if staged.is_empty() {
@@ -4941,7 +5054,7 @@ fn staged_as(repo: &mut Repo, target: Id) -> Res<Vec<Vec<u8>>> {
   for (path, entry) in staged {
     let lookup = |store: &mut Store, root: Option<Id>| root.map_or(Ok(None), |root| crate::manifest::lookup(store, root, &path));
     let (ours, theirs) = (lookup(&mut repo.store, from)?, lookup(&mut repo.store, to)?);
-    if entry.is_some() && entry == theirs && ours != theirs {
+    if entry == theirs && ours != theirs {
       kept.push(path);
     }
   }
@@ -5176,6 +5289,27 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   let ahead = ancestors(&mut repo.store, theirs)?;
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  // The newest commit both have: of theirs, the first found walking back that ours has too.
+  let mut base = None;
+  let mut todo = std::collections::VecDeque::from([theirs]);
+  let mut seen = std::collections::HashSet::new();
+  while let Some(at) = todo.pop_front() {
+    if behind.contains(&at) {
+      base = Some(at);
+      break;
+    }
+    for parent in Commit::parents_of(&mut repo.store, &at)? {
+      if seen.insert(parent) {
+        todo.push_back(parent);
+      }
+    }
+  }
+  // A history with nothing in common is refused for that before anything else is looked at, as
+  // Git refuses it: before what is staged, and with nothing written (fifteenth round: refused for
+  // a staged file, and the one staged as new and then removed written back).
+  if base.is_none() {
+    return fatal(128, "fatal: refusing to merge unrelated histories");
+  }
   // A fast-forward is a checkout: what is staged stays staged, unless the move has to write it.
   // There, what is staged has to be what the move brings, or Git will not move.
   let mut brought_as_staged: Vec<Vec<u8>> = Vec::new();
@@ -5268,28 +5402,32 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if has(args, "--ff-only") {
     return fatal(128, "fatal: Not possible to fast-forward, aborting.");
   }
-  // The newest commit both have: of theirs, the first found walking back that ours has too.
-  let mut base = None;
-  let mut todo = std::collections::VecDeque::from([theirs]);
-  let mut seen = std::collections::HashSet::new();
-  while let Some(at) = todo.pop_front() {
-    if behind.contains(&at) {
-      base = Some(at);
-      break;
-    }
-    for parent in Commit::parents_of(&mut repo.store, &at)? {
-      if seen.insert(parent) {
-        todo.push_back(parent);
-      }
-    }
-  }
-  if base.is_none() {
-    return fatal(128, "fatal: refusing to merge unrelated histories");
-  }
   let (from, our_root, their_root) =
     (root(&mut repo.store, base)?, root(&mut repo.store, Some(ours))?, root(&mut repo.store, Some(theirs))?);
   let our_changes = diff(&mut repo.store, from, our_root)?;
   let mut their_changes: Vec<Change> = diff(&mut repo.store, from, their_root)?;
+  // A file gone on both sides is one thing done alike, unless one side moved it and the other did
+  // not move it there: Git stops with a conflict (rename/delete, rename/rename) whose entries in
+  // the index nv does not keep. Refused, before anything is written (fifteenth round: the merge
+  // was made, and the removal or one of the moves was lost). Moves are looked for only then.
+  let they_removed: std::collections::HashSet<&Vec<u8>> = their_changes.iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p).collect();
+  let gone_on_both: Vec<&Vec<u8>> = our_changes.iter().filter(|(p, e)| e.is_none() && they_removed.contains(p)).map(|(p, _)| p).collect();
+  if !gone_on_both.is_empty() {
+    let moves = |repo: &mut Repo, to: Option<Id>| -> Res<std::collections::HashMap<Vec<u8>, Vec<u8>>> {
+      Ok(between(repo, from, to)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect())
+    };
+    let (ours_moved, theirs_moved) = (moves(&mut repo, our_root)?, moves(&mut repo, their_root)?);
+    let conflicting = gone_on_both.iter().find(|path| {
+      let (ours, theirs) = (ours_moved.get(**path), theirs_moved.get(**path));
+      (ours.is_some() || theirs.is_some()) && ours != theirs
+    });
+    if let Some(path) = conflicting {
+      return unsupported(format_args!(
+        "merge {name}` (a file moved on one side and removed or moved elsewhere on the other, a conflict nv does not keep: {})",
+        String::from_utf8_lossy(path)
+      ));
+    }
+  }
   // What both did alike needs doing once.
   their_changes.retain(|change| !our_changes.contains(change));
   let nested = |a: &[u8], b: &[u8]| {
@@ -5579,9 +5717,19 @@ running \"git config advice.objectNameWarning false\"";
 
 /// The keys `nv git config` sets: who commits, and Git's merge drivers (`merge.<name>.name`,
 /// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
+/// Whether Git's configuration leaves a hint on (`advice.<name>`, on unless set to false).
+fn advised(repo: &Repo, name: &str) -> bool {
+  let key = format!("advice.{name}");
+  let value = crate::git::configured(&repo.ws.root, "advice", name, || repo.config(&key));
+  !value.is_some_and(|value| ["false", "no", "off", "0", ""].iter().any(|off| value.trim().eq_ignore_ascii_case(off)))
+}
+
 fn settable(key: &str) -> bool {
   matches!(key, "user.name" | "user.email")
     || key.eq_ignore_ascii_case("core.hooksPath")
+    || key.split_once('.').is_some_and(|(section, name)| {
+      section.eq_ignore_ascii_case("advice") && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
     || key.strip_prefix("alias.").is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
     || key
       .strip_prefix("merge.")
@@ -5604,7 +5752,7 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     [key, _] => {
       return unsupported(format_args!(
-        "config {key}` (only user.name, user.email, core.hooksPath, an alias and a merge driver's name and driver can be set)"
+        "config {key}` (only user.name, user.email, core.hooksPath, an alias, a merge driver's name and driver, and whether a hint is given (advice.<name>) can be set)"
       ));
     }
     _ => return unsupported(format_args!("config {}", args.join(" "))),

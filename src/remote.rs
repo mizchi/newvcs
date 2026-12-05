@@ -723,6 +723,12 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // tip, as other commits than the ones sent. The workspace catches up first, as a sync knows its
   // own commits on the ref by what they say and change, and pushes what is left (seventh pass:
   // sent again, they met themselves on the ref, and the push was refused until a sync).
+  // Not found, it may still land: the same push is sent again, which gets the answer it got, or
+  // the one it would have. Refused, it never lands, the first sending neither (fifteenth round:
+  // the workspace stayed unsure, and the setting aside a refused sync advised was refused for it).
+  if known && unheard.is_some() {
+    ask_again(store, ws, &url, &name)?;
+  }
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
     // Said before a file is written: what the files become is a sync's doing, which was not asked
     // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
@@ -800,71 +806,16 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     ws.pushed = chain[0].parents.first().copied();
   }
   let seen_before = ws.pushed;
-  // Where linked directories came from is in a file of the latest published commit.
-  let links_root = match ws.base {
-    Some(base) => root_of(store, &base)?,
-    None => None,
-  };
-  // One request for all of them: they land together or not at all, checked
-  // against everything the ref took since this workspace last looked.
-  let mut body = Vec::new();
-  for commit in &chain {
-    frame(&mut body, &commit.encode());
-  }
-  // Of the paths it changes that `.gitattributes` merges by union, as the chain's base has them:
-  // what each was there, and the rules above it, so that the server can merge them if the ref
-  // changed them too. Their contents go with the push.
-  let (stated, for_merge, stated_paths) = union_statement(store, &chain)?;
-  done.stated_paths = stated_paths;
-  let mut named: Vec<Id> = Vec::new();
-  if let Some(stated) = &stated {
-    frame(&mut body, stated.as_bytes());
-  }
-  // What goes with the commits: the contents they name, and for a directory one sets
-  // whole, the contents below it that the server could not find for itself.
-  for (path, entry) in chain.iter().flat_map(|commit| &commit.changes) {
-    match entry {
-      Some(dir) if dir.is_dir() => {
-        let (adopted, missing) = hand_over(store, &url, links_root, path, dir.id)?;
-        done.adopted += adopted;
-        named.extend(missing);
-      }
-      Some(entry) if entry.mode != MODE_GITLINK => named.push(entry.id),
-      _ => {}
-    }
-  }
-  named.sort_unstable();
-  named.dedup();
-  // What the server would merge with goes too, counted apart: what the paths were at the base,
-  // and the rules above them.
-  let mut merge_with: Vec<Id> = for_merge.into_iter().filter(|id| named.binary_search(id).is_err()).collect();
-  merge_with.sort_unstable();
-  merge_with.dedup();
-  done.sent_for_merge = merge_with.len();
-  let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
-  for id in named.into_iter().chain(merge_with) {
-    let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
-    // Large is what is large as it is sent: three megabytes of text that are a frame of a
-    // hundred kilobytes go with the push like any other content.
-    let packed = packed_for_push(&bytes, &mut packer)?;
-    if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
-      // By itself and ahead of the push: it is streamed into the bucket and never passes
-      // through the object that orders the ref, which could not hold it.
-      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
-      if status != 204 {
-        return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
-      }
-      done.large_sent += 1;
-    } else {
-      frame_content(&mut body, &bytes, packed.as_deref());
-    }
-    done.contents_sent += 1;
-  }
-  done.contents_sent -= done.sent_for_merge;
+  let (body, stated) = push_body(store, ws, &url, &chain, &mut done)?;
   // From here until an answer is heard, the push may land without this workspace knowing.
   let last = object_id(Kind::Commit, &chain.last().expect("a push carries a commit").encode());
-  crate::write_whole(&workspace::unheard(ws), format!("{} {}\n", chain.len(), hex(&last)))?;
-  let stated_flag = if stated.is_some() { "&stated=1" } else { "" };
+  // And after where it was sent: sent again so, it gets the answer it got, or the one it would.
+  // On the disk before the push is sent: a machine that goes down while the push lands must not
+  // come up without it, taking the commits for ones not pushed (`formal/crash`).
+  store.durable()?;
+  crate::write_durable(&workspace::unheard(ws), format!("{} {} {}\n", chain.len(), hex(&last), ws.seq))?;
+  crate::limits::die_at("push-noted");
+  let stated_flag = if stated { "&stated=1" } else { "" };
   let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
   let answer = json(&answer)?;
@@ -967,12 +918,108 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     // Its own commits under the ids the ref gave them are the push itself, not commits dropped.
     done.synced.superseded = 0;
   }
+  // Where the workspace stands now, on the disk before the note goes: a file system that keeps
+  // renames in no order may otherwise keep the removal and lose the workspace's file, and the push
+  // is forgotten (`formal/crash`, the weak file system).
+  ws.save_durable()?;
   heard();
   // What was pushed stands on what the last sync brought: there is no sync left to take back, and
   // none is offered (second pass: the push said `before-sync` undid it, which then had nothing).
   workspace::Standing::forget(ws);
   done.synced.before = None;
   Ok(done)
+}
+
+/// The push not heard back from, sent again as it was: the same commits after the same position.
+/// The server answers a push that landed with where it landed; one that did not is checked now,
+/// against everything the ref took since that position, which only grows. Refused, it never
+/// lands, and the note goes. Landed, the note stays until the catching up finds it on the ref.
+fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Result<()> {
+  let Some((count, last, Some(after))) = workspace::unheard_sent(ws) else { return Ok(()) };
+  let mut chain = Vec::new();
+  let mut at = Some(last);
+  while let Some(id) = at.filter(|_| chain.len() < count) {
+    let commit = Commit::load(store, &id)?;
+    at = commit.parents.first().copied();
+    chain.push(commit);
+  }
+  if chain.len() != count {
+    return Ok(());
+  }
+  chain.reverse();
+  let (body, stated) = push_body(store, ws, url, &chain, &mut Pushed::default())?;
+  let stated_flag = if stated { "&stated=1" } else { "" };
+  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
+  if matches!(json(&answer)?["status"].as_str(), Some("conflict" | "unknown-base")) {
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+  }
+  Ok(())
+}
+
+/// One request for all of a push's commits, as it is sent: they land together or not at all,
+/// checked against everything the ref took since this workspace last looked. Whether it states
+/// paths merged by union goes beside it.
+fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], done: &mut Pushed) -> Result<(Vec<u8>, bool)> {
+  // Where linked directories came from is in a file of the latest published commit.
+  let links_root = match ws.base {
+    Some(base) => root_of(store, &base)?,
+    None => None,
+  };
+  let mut body = Vec::new();
+  for commit in chain {
+    frame(&mut body, &commit.encode());
+  }
+  // Of the paths it changes that `.gitattributes` merges by union, as the chain's base has them:
+  // what each was there, and the rules above it, so that the server can merge them if the ref
+  // changed them too. Their contents go with the push.
+  let (stated, for_merge, stated_paths) = union_statement(store, chain)?;
+  done.stated_paths = stated_paths;
+  let mut named: Vec<Id> = Vec::new();
+  if let Some(stated) = &stated {
+    frame(&mut body, stated.as_bytes());
+  }
+  // What goes with the commits: the contents they name, and for a directory one sets
+  // whole, the contents below it that the server could not find for itself.
+  for (path, entry) in chain.iter().flat_map(|commit| &commit.changes) {
+    match entry {
+      Some(dir) if dir.is_dir() => {
+        let (adopted, missing) = hand_over(store, url, links_root, path, dir.id)?;
+        done.adopted += adopted;
+        named.extend(missing);
+      }
+      Some(entry) if entry.mode != MODE_GITLINK => named.push(entry.id),
+      _ => {}
+    }
+  }
+  named.sort_unstable();
+  named.dedup();
+  // What the server would merge with goes too, counted apart: what the paths were at the base,
+  // and the rules above them.
+  let mut merge_with: Vec<Id> = for_merge.into_iter().filter(|id| named.binary_search(id).is_err()).collect();
+  merge_with.sort_unstable();
+  merge_with.dedup();
+  done.sent_for_merge = merge_with.len();
+  let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
+  for id in named.into_iter().chain(merge_with) {
+    let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
+    // Large is what is large as it is sent: three megabytes of text that are a frame of a
+    // hundred kilobytes go with the push like any other content.
+    let packed = packed_for_push(&bytes, &mut packer)?;
+    if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
+      // By itself and ahead of the push: it is streamed into the bucket and never passes
+      // through the object that orders the ref, which could not hold it.
+      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
+      if status != 204 {
+        return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
+      }
+      done.large_sent += 1;
+    } else {
+      frame_content(&mut body, &bytes, packed.as_deref());
+    }
+    done.contents_sent += 1;
+  }
+  done.contents_sent -= done.sent_for_merge;
+  Ok((body, stated.is_some()))
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
@@ -1425,6 +1472,10 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
   let mut fields = text.split_whitespace();
   let tip = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
   let seq = fields.next().and_then(|seq| seq.parse().ok());
+  // Begun before the machine last went down: the files it wrote may have their names and not
+  // their bytes, and one that is neither what was there nor what arrives is not taken for the
+  // writer's edit.
+  let went_down = fields.next().is_some_and(|boot| crate::boot_id().is_some_and(|now| now != boot));
   match (tip, seq) {
     // Killed after the workspace stood where the arrival went: done, all but the note of it.
     // Worked out again from there, it would find nothing to settle and forget what is.
@@ -1432,6 +1483,9 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
     // arrival wrote goes into it, as it would have (eighth pass: left at what the files were
     // before, they were changes nobody made, and staged by `git commit -a`).
     (Some(id), Some(seq)) if ws.pushed == Some(id) && ws.seq == seq => {
+      if went_down {
+        write_again_what_arrived(store, ws, author)?;
+      }
       index_what_arrived(store, ws)?;
       arrival_done(ws).map(|_| None)
     }
@@ -1450,12 +1504,65 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
         commits += 1;
         at = Commit::parents_of(store, &commit)?.first().copied();
       }
-      let mut done = arrive_from(store, ws, url, Tip { id, seq }, author, true, Staging::Unstage)?;
+      // What is on disk first, all of it, as a state of its own: whatever the files are now, the
+      // arrival writes them again, and nothing that was there is lost.
+      if went_down {
+        keep_aside_after_a_crash(store, ws, author)?;
+      }
+      let resuming = if went_down { Resuming::AfterACrash } else { Resuming::AfterAKill };
+      let mut done = arrive_from(store, ws, url, Tip { id, seq }, author, resuming, Staging::Unstage)?;
       done.commits = commits;
       Ok(Some(done))
     }
     _ => arrival_done(ws).map(|_| None),
   }
+}
+
+/// What is on disk, recorded aside, and said, before the files of an arrival begun before the
+/// machine went down are written again.
+fn keep_aside_after_a_crash(store: &mut Store, ws: &Workspace, author: &str) -> Result<()> {
+  if let Some(kept) = workspace::record_aside(store, ws, author, KEPT_AFTER_A_CRASH)? {
+    let short = &hex(&kept)[..12];
+    eprintln!(
+      "nv: the machine went down while a sync was writing files here: they are written again, and what was on disk is kept as {short} (`nv since <dir> {short}` shows it)"
+    );
+  }
+  Ok(())
+}
+
+/// An arrival the workspace already stands at, begun before the machine went down: each file it
+/// noted it wrote and that is not what it wrote (a name kept without its bytes, a removal the
+/// disk did not keep) is written again, once what is on disk is recorded aside. One whose
+/// content the store does not have (both versions between markers, kept nowhere else) stays.
+fn write_again_what_arrived(store: &mut Store, ws: &Workspace, author: &str) -> Result<()> {
+  let differing: Vec<_> = arrived(ws)
+    .into_iter()
+    .filter(|(path, entry)| match (workspace::content_at(&ws.root, path), entry) {
+      (Ok(Some((mode, bytes))), Some((want_mode, want))) => !(mode == *want_mode && crate::store::object_id(Kind::Blob, &bytes) == *want),
+      (Ok(None), None) => false,
+      (Ok(_), _) => true,
+      (Err(_), _) => false,
+    })
+    .collect();
+  if differing.is_empty() {
+    return Ok(());
+  }
+  keep_aside_after_a_crash(store, ws, author)?;
+  for (path, entry) in differing {
+    match entry {
+      Some((mode, id)) if store.contains(&id) => {
+        workspace::place(store, &ws.root, &path, Entry { mode, id })?;
+      }
+      Some(_) => {}
+      None => {
+        let full = ws.root.join(workspace::to_path(&path));
+        if std::fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir()) {
+          std::fs::remove_file(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        }
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Put into the index what a finished arrival noted it wrote: each file as written, and one left
@@ -1508,7 +1615,7 @@ fn arrive(store: &mut Store, ws: &mut Workspace, url: &str, tip: Tip, author: &s
   if finished.as_ref().is_some_and(|done| !done.conflicts.is_empty()) {
     return Ok(Synced::default().after(finished));
   }
-  Ok(arrive_from(store, ws, url, tip, author, false, staging)?.after(finished))
+  Ok(arrive_from(store, ws, url, tip, author, Resuming::No, staging)?.after(finished))
 }
 
 /// Commits put on the tip one by one: what was made, the one a clash belongs to, and which
@@ -1529,15 +1636,36 @@ fn differ_only_by_union(root: &std::path::Path, a: &[Change], b: &[Change]) -> b
     })
 }
 
+/// The header of the state that keeps what was on disk when an arrival begun before the machine
+/// went down was finished.
+const KEPT_AFTER_A_CRASH: &str = "what was on disk when a sync begun before the machine went down was finished";
+
+/// Whether an arrival is one begun now, or the finishing of one cut short.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resuming {
+  No,
+  /// By a kill: a file that is neither what was there nor what arrives was written since, and is
+  /// the writer's.
+  AfterAKill,
+  /// By the machine going down: such a file may be one the arrival wrote whose bytes were lost.
+  /// What was on disk is recorded aside first, and the files are written as an arrival begun now
+  /// writes them.
+  AfterACrash,
+}
+
 fn arrive_from(
   store: &mut Store,
   ws: &mut Workspace,
   url: &str,
   tip: Tip,
   author: &str,
-  resuming: bool,
+  how: Resuming,
   staging: Staging,
 ) -> Result<Synced> {
+  // Finishing an arrival: nothing is recorded or kept anew; only after a kill is the disk asked
+  // what the writer did since.
+  let resuming = how != Resuming::No;
+  let trusting_disk = how == Resuming::AfterAKill;
   let mut done = Synced::default();
   let Tip { id: tip, seq } = tip;
   // What is on disk first, so that nothing unrecorded is written over.
@@ -1965,7 +2093,7 @@ fn arrive_from(
   // workspace's own, and the arrival is worked out again on top of them, as one begun now would
   // be. Merged into what arrives unrecorded, a second kill left that merge for the next to take
   // for the writer's work and merge again (the oracle of formal/stop: markers within markers).
-  if resuming && let Some(head) = ws.head {
+  if trusting_disk && let Some(head) = ws.head {
     let mut edited: Vec<Change> = Vec::new();
     for (path, new) in &paths {
       // Written by the arrival before the kill: what is there is the arrival's, or the writer's on top of it.
@@ -2011,14 +2139,19 @@ fn arrive_from(
       store.flush()?;
       ws.head = Some(id);
       ws.save()?;
-      return arrive_from(store, ws, url, Tip { id: tip, seq }, author, true, staging);
+      return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
     }
   }
+  // What arrived and what was on disk, recorded, on the disk before anything names it: the note of
+  // where `before-sync` goes back to, and the note of the arrival, before the first file is written
+  // (`formal/crash`).
+  store.durable()?;
   if !resuming {
     standing.keep(ws)?;
     let _ = std::fs::remove_file(arrived_files(ws));
   }
-  crate::write_whole(&arriving(ws), format!("{} {seq}\n", hex(&tip)))?;
+  let boot = crate::boot_id().map_or(String::new(), |boot| format!(" {boot}"));
+  crate::write_durable(&arriving(ws), format!("{} {seq}{boot}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
   let mut index = ws.load_index();
   let mut placed = workspace::Placed::default();
@@ -2033,7 +2166,7 @@ fn arrive_from(
     // Finishing an arrival a kill cut short: a file that is now neither what the workspace had nor
     // what the arrival brings was written after the kill, on top of either. It is the writer's,
     // and is merged with what arrives, never written over.
-    if resuming {
+    if trusting_disk {
       let target = match outcome.get(&path) {
         Some(Outcome::Both(text, mode)) => Some((*mode, Some(crate::store::object_id(Kind::Blob, text)))),
         Some(Outcome::Pending(wanted)) => Some((wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id))),
@@ -2354,10 +2487,7 @@ compared
       match replayed {
         Some((made, owned, made_from)) => {
           origins = made_from;
-          store.flush()?;
-          for id in &made {
-            ws.log("commit", id)?;
-          }
+          ws.log_commits(store, &made)?;
           done.folded = 0;
           settles_into = owned;
           *made.last().expect("not empty")
@@ -2367,8 +2497,7 @@ compared
           let id = Commit { parents: vec![tip], rest, changes: published.clone() }.store(store)?;
           root_of(store, &id)?;
           // A commit of this workspace's own, like the one it stands for: logged once it is stored.
-          store.flush()?;
-          ws.log("commit", &id)?;
+          ws.log_commits(store, &[id])?;
           id
         }
       }
@@ -2438,11 +2567,23 @@ compared
     workspace::set_moved(ws, (!over.is_empty()).then_some(base), &over)?;
     done.moved_under = over;
   }
+  // What it wrote, on the disk before the workspace says it stands where the arrival went: the
+  // note that would have it written again goes once it does.
+  let written = arrived(ws);
+  crate::sync_written(&ws.root, written.keys().map(Vec::as_slice))?;
   workspace::Standing::arrived_at(ws, base);
   let based = ws.base;
   (ws.pushed, ws.seq, ws.base, ws.head) = (Some(tip), seq, Some(base), Some(head));
   placed.into_index(&mut index);
+  // The commits that came, then where the workspace stands and its log, on the disk before the
+  // note goes: on a file system that keeps renames in no order, the note's removal could reach
+  // the disk and the workspace's file not, and the workspace stand where it was before the sync,
+  // its files the arrival's: a change of its own that would undo the others' work
+  // (`formal/crash`, the weak file system).
+  store.durable()?;
+  ws.published.store(true, std::sync::atomic::Ordering::Relaxed);
   ws.adopt(&mut index)?;
+  ws.sync_log()?;
   workspace::take_branch_along(store, ws, based)?;
   crate::limits::die_at("arrive-head");
   let _ = arrival_done(ws);

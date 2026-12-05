@@ -84,3 +84,13 @@
 83-what-git-says-first.sh
 84-an-include-under-a-condition.sh
 85-how-long-the-markers-are.sh
+86-what-a-refusal-says.sh
+87-the-systems-configuration.sh
+88-an-include-by-a-remotes-address.sh
+89-what-a-hint-says.sh
+90-unmerged-and-nothing-else.sh
+91-rm-of-a-changed-type.sh
+92-a-move-staged-and-carried-back.sh
+93-an-ignored-file-where-the-last-commit-has-one.sh
+94-unrelated-histories-before-what-is-staged.sh
+95-a-file-gone-on-both-sides.sh

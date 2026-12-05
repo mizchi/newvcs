@@ -8,6 +8,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
+- [ ] `git config set <key> <value>`, which a later Git than 2.43 names in its hints: nv speaks
+  only `git config <key> <value>`, so a user of that Git who follows the hint is refused.
 - [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
@@ -27,8 +29,8 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Merge drivers
 
-- [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
-  `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
+- [ ] Where Git defines a driver or an attribute that nv still does not read: the system's files
+  of a Git built with a prefix other than `/usr`; and `text` and
   `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
   is a clone of a tree written by the tree's rules; beside Git both files are read).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
@@ -37,10 +39,11 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the second pass
 
-- [ ] A `git pull --rebase` that clashes only with an edit not committed speaks nv's verbs, and
-  `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
-  three pushes at once.
+  three pushes at once. Looked for again with `tools/many-writers.py` asking every workspace
+  `rev-parse origin/main`, `log HEAD` and `log origin/main` after every step (8 runs of 150 to 200
+  steps, three writers, a quarter of the commits, pushes and syncs killed, half of them with Git
+  beside): not seen.
 
 ### From the third pass
 
@@ -49,12 +52,8 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] Seen in a random tester, not made again: `git log HEAD` answered "blob is not in the store"
   right after a `git pull --rebase` that went through, in a workspace with no fork; and after a
   pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
-- [ ] `git pull --rebase` with a new file staged went ahead once after a push whose answer was
-  lost (nothing was written).
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
-- [ ] A header with two spaces before the date is refused where Git 2.43 takes it (Git never
-  writes one); 8 union merges in 1,100 random cases are refused where Git merges by union.
 
 ### From the fourth pass
 
@@ -65,13 +64,8 @@ binary; each item gets a failing test or Git case before its fix.
   command that is not a signal says why; the tests now say how a command that failed ended.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
-- [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
-  state it kept is named nowhere but in `nv log`.
-- [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
-  `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
   and not the branch, exit 0: looked at again, and left refused).
-- [ ] Once, a sync stopped by SIGHUP exited 2 rather than by the signal (nothing outlived it).
 
 ## From the twelfth round
 
@@ -79,40 +73,25 @@ Found by the twelfth round of independent review and not fixed yet (the rest of 
 fixed, and listed in the README under "The twelfth round"). The reviewers' reproductions were
 scripts against the binary; each item gets a failing test or Git case before its fix.
 
-### Differs from Git (`nv git`, no Git beside it)
-
-- [ ] stderr wording: `bad revision` against "ambiguous argument", the "Use '--'" lines, `rm`'s
-  and `mv`'s particular refusals, `show A:path` "exists on disk, but not in", and the refusal of
-  an outside path, which names no command.
-- [ ] `add` of an ignored path prints a newer Git's hint (one line, where Git 2.43 prints two).
-
 ### Slower than Git
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
   Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
-  `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
-  hardware before the claim in "What must hold" is called held.
-
-### Output
-
-- [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
-- [ ] With a writer that never stops, `nv pending --wait` said "settled" while writes still came,
-  and said `runner.log` would say why the conditions were not run; it did not.
-
-### Server
-
-- [ ] The names on a ref the server keeps for collisions (`live`) are folded as they were when
-  each was written; the twelfth round's NTFS folding is newer. Before a server holding older refs
-  is deployed with it, rebuild that table with the fold as it is.
+  `git status` with Git's defaults, where on oxc it is ahead. After the untracked look stopped
+  copying and hashing every path three times (README), 27.4 ms against Git's 21.3–23.9 on 17,000
+  files in 850 directories, 4 cores: 73.9 million instructions against Git's 37.4 (callgrind).
+  What is left: `status_at` copies every index path for its list of what to compare (the index
+  is moved into `finish`, so the list cannot borrow from it), and a directory's names are each
+  an `OsString`. To be measured again on quiet hardware before the claim in "What must hold"
+  is called held.
 
 ### Seen, not reproduced
 
 - [ ] Through a proxy that dropped answers, a fork that synced cleanly then could not `nv git log`:
   "blob … is not in the store", gone after later syncs; and `nv pending` printed a Git id as
   `-------` once. Perhaps one cause: a commit in a shared store naming content it lacks.
-- [ ] Two `.workspace.tmp*` files left in one workspace by kills, past "one at most of each kind".
 
 ## From the eleventh round
 
@@ -123,10 +102,11 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
 
 ## Data loss
 
-- [ ] **(seen once) `nv restore <set-aside id>` taken long after the setting aside, after many
-  catch-ups, two `git commit -a --amend` and a killed `nv restore pushed`, wrote that old state
-  back**, and the next commit undid others' pushed values. In the simple case the same restore
-  is refused ("from before this workspace last caught up"). Not reproduced in 30 variants.
+Nothing known. The one seen once (an old set-aside state restored after a killed `nv restore
+pushed`, and the next commit undid others' values) needs what the fifteenth round fixed: a
+setting aside killed half-way left the ref's files on the workspace's own commit, and a restore
+killed half-way was recorded as it stood (README, "The fifteenth round"). `formal/loss` finds
+both, and nothing else, within its bounds.
 
 ## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
 
@@ -141,21 +121,17 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
   `a`). With a watcher the spelling depends on the order of events. Take each component's
   spelling from the index or the disk, as Git with `core.ignorecase` does.
 
-## Logs and half-applied commands
-
-- [ ] Once two `.nv/.git-publishing.tmp*` were left, past "one at most of each kind" (a kill
-  between writing a file whole and renaming it). Not reproduced.
-
 ## Differs from Git (output, exit codes)
 
 Nothing known: case 33 covers what was found, and everything listed before is fixed.
 
 ## Smaller
 
-- [ ] (unconfirmed) After a killed `nv restore`, `nv since base` and `nv git status` listed
-  files that equal HEAD, once until the next sync. A killed restore run again left a file not in
-  the target in one twin (3 times in a random campaign, 0 in 300 isolated tries). A push after
-  an unheard push answered "0 commits taken" with exit 0 once.
+- [ ] (unconfirmed) A push after an unheard push answered "0 commits taken" with exit 0 once.
+  (What was seen of killed restores is what the restore's note now finishes.)
+- [ ] (fifteenth round, not made again) A hook given a path that does not exist removed an
+  ancestor file from the state; the first state a hook makes in a fresh workspace holds only the
+  reported file, so the rest shows as added since.
 - [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
 
 ## Speed (oxc, 4-core Linux VM; see "Tuning on Linux" in the README)
@@ -178,16 +154,25 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 - [ ] Drive the implementation from it (idealis's conformance driver): the counterexamples were
   turned into nv commands by hand.
 
+## The model of going back (`formal/loss`)
+
+- [ ] Bounds: one file of the workspace's and one of others', one edit, one commit of others, five
+  objects. Six did not finish in the time it was given.
+- [ ] Not in it: pushes not heard back from (the fifteenth round's resending is in `formal/stop`'s
+  ground, not checked there either), snapshots set aside by `nv git`, Git beside nv, forks
+  sharing a store, more than one ref.
+- [ ] The probes `StandsOnRef` and `PendingOwn` are written and not in a configuration.
+
 ## Checkpoints
 
-- [ ] Have a fresh reviewer try checkpoints: none of round eleven saw them.
-- [ ] The watcher does not start runs, only the hook does. A write landing after a runner's last
-  look waits for the next write. Conditions run in the workspace, not a copy.
+- [ ] A runner killed with SIGKILL leaves the condition it was running running, beside the next
+  runner (a reviewer's, not confirmed): the condition is in a process group of its own, and
+  nothing stops it when the runner is gone.
+- [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed).
+  What it left unclear in the README: whether `nv pending --wait`'s "on disk" is what is on disk
+  or what is recorded, what becomes of untracked files a condition writes, and that `nv pending
+  --wait` exits 2 when it gives up. Ask again with a random tester of their own.
+- [ ] Conditions run in the workspace, not a copy: a write made while they run makes the run
+  about no state, and it is run again.
 - [ ] Share checkpoints with other workspaces, and run one's own conditions on another writer's
   checkpoint merged in, to take it in early.
-
-## Found by the agent bench
-
-- A sync whose own commit changed nothing but files left with both versions drops that commit,
-  message and all: settled, the files are a commit of their own, under a message the writer has
-  to give again (`a_sync_merges_by_the_driver_the_attributes_name`, Bob's "Bob hard").

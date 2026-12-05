@@ -51,6 +51,12 @@ pub fn path_ok(path: &[u8]) -> bool {
 /// ref would stop at it.
 pub const MAX_PATH: usize = 1024;
 
+/// What HFS+ leaves out of a name when it compares two: joiners, marks of direction, the byte
+/// order mark.
+fn hfs_ignorable(c: char) -> bool {
+  matches!(c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff)
+}
+
 /// A name as a file system that does not tell case or composed characters apart sees it: composed,
 /// and folded as Unicode folds case in full (`ß` is `ss`, `ſ` is `s`, `ﬁ` is `fi`, `ς` is `σ`), as
 /// APFS does. Lower, upper, then lower again: what `to_lowercase` alone leaves apart, the round
@@ -65,6 +71,9 @@ pub fn fold_name(name: &[u8]) -> Vec<u8> {
   let name = if trimmed.is_empty() { name } else { trimmed };
   match std::str::from_utf8(name) {
     Ok(text) if !name.is_ascii() => {
+      // Without the characters HFS+ leaves out of a name, as the check of `.git` leaves them out
+      // (round 15: a link `x` and a zero-width joiner was taken beside `x/f`).
+      let text: String = text.chars().filter(|c| !hfs_ignorable(*c)).collect();
       let once: String = text.nfc().collect::<String>().to_lowercase().to_uppercase().to_lowercase();
       once.nfc().collect::<String>().into_bytes()
     }
@@ -177,8 +186,10 @@ fn reserved(name: &[u8]) -> bool {
 fn reserved_folded(name: &[u8]) -> bool {
   use unicode_normalization::UnicodeNormalization;
   let text = String::from_utf8_lossy(name);
-  let ignorable = |c: &char| matches!(*c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff);
-  let folded: String = text.chars().filter(|c| !ignorable(c)).collect::<String>().nfkc().collect::<String>().to_lowercase();
+  // Folded as `fold_name` folds two names against each other, through capitals: `ı` is `i`
+  // (round 15: `.gıt/hooks/x` was taken where `git` and `gıt` were one name).
+  let folded: String =
+    text.chars().filter(|c| !hfs_ignorable(*c)).collect::<String>().nfkc().collect::<String>().to_lowercase().to_uppercase().to_lowercase();
   let trimmed = folded.trim_end_matches(['.', ' ']);
   let short = |stem: &str| {
     trimmed
@@ -202,9 +213,15 @@ pub fn modules_link(name: &[u8], mode: u32) -> bool {
   }
   let part = name.rsplit(|&b| b == b'\\').next().unwrap_or(name);
   let stem = part.split(|&b| b == b':').next().unwrap_or(part);
-  let ignorable = |c: &char| matches!(*c as u32, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff);
-  let folded: String =
-    String::from_utf8_lossy(stem).chars().filter(|c| !ignorable(c)).collect::<String>().nfkc().collect::<String>().to_lowercase();
+  let folded: String = String::from_utf8_lossy(stem)
+    .chars()
+    .filter(|c| !hfs_ignorable(*c))
+    .collect::<String>()
+    .nfkc()
+    .collect::<String>()
+    .to_lowercase()
+    .to_uppercase()
+    .to_lowercase();
   let trimmed = folded.trim_end_matches(['.', ' ']).as_bytes();
   // NTFS's short names of it: `GITMOD~1` to `~4`, and where those are taken, what is left of
   // `gi7eb`, a `~` and digits, eight characters in all.
@@ -542,6 +559,16 @@ mod tests {
       assert_eq!(reserved(name.as_bytes()), reserved_folded(name.as_bytes()), "{name}");
     }
     assert!(reserved(".g\u{200c}it".as_bytes()) && reserved("\u{ff0e}git".as_bytes()));
+    // Round 15: the check of `.git` and `.gitmodules` folds as the check of two names against
+    // each other does (`ı` is `i` there, through its capital), and that check leaves out what
+    // HFS+ leaves out, as this one did.
+    for name in [".g\u{131}t", ".G\u{131}T", "\u{131}"] {
+      assert_eq!(reserved(name.as_bytes()), name != "\u{131}", "{name}");
+    }
+    assert!(modules_link(".g\u{131}tmodules".as_bytes(), 0o120000));
+    for (one, other) in [("x", "x\u{200c}"), ("x", "\u{feff}X"), ("git", "g\u{131}t"), ("a\u{202a}b", "AB")] {
+      assert_eq!(fold_name(one.as_bytes()), fold_name(other.as_bytes()), "{one} and {other}");
+    }
   }
 
   fn paths(store: &mut Store, root: Id, prefixes: &[&str]) -> Vec<String> {
@@ -634,6 +661,11 @@ mod tests {
     assert_eq!(fold_name(b"a:b"), fold_name(b"a"));
     // A name that is dots and spaces up to its `:` is folded whole, as the server folds it.
     assert_eq!(fold_name(b". :x"), b". :x".to_vec());
+    // The dots and spaces at the end are NTFS's, and HFS+ leaves out its characters on its own:
+    // no file system takes `a.` and a zero-width non-joiner for `a`, and the server folds them
+    // in the same order.
+    assert_eq!(fold_name("a.\u{200c}".as_bytes()), b"a.".to_vec());
+    assert_ne!(fold_name("a.\u{200c}".as_bytes()), fold_name(b"a"));
   }
 
   #[test]

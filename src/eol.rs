@@ -211,7 +211,7 @@ fn beyond(root: &Path) -> (Vec<u8>, Vec<u8>) {
   }
   (
     std::fs::read(root.join(".git").join("info").join("attributes")).unwrap_or_default(),
-    crate::git::global_attributes(root).and_then(|file| std::fs::read(file).ok()).unwrap_or_default(),
+    crate::git::outer_attributes(root).unwrap_or_default(),
   )
 }
 

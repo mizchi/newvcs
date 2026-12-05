@@ -60,6 +60,32 @@ test("names Windows takes for others are refused, or folded together", () => {
   }
 });
 
+test("the check of .git folds as the check of two names does, and both leave out what HFS+ does", () => {
+  // Round 15, the same as the end of `manifest::tests` on reserved names: `.gıt/hooks/x` was taken
+  // where `d/git` and `d/gıt` were one name, and a link `x\u200c` was taken beside `x/f`.
+  for (const name of [".g\u0131t", ".G\u0131T"]) assert.ok(!nameOk(text(name)), name);
+  assert.ok(modulesLink(".g\u0131tmodules", 0o120000));
+  for (const [one, other] of [["x", "x\u200c"], ["x", "\ufeffX"], ["git", "g\u0131t"], ["a\u202ab", "AB"], ["d/x", "d/x\u206a"]]) {
+    assert.equal(folded(one!), folded(other!), `${one} and ${other}`);
+  }  // As `manifest::fold_name` folds them: the dots and spaces NTFS drops are dropped first, and only
+  // then what HFS+ leaves out. `a.\u200c` is `a.` to HFS+, and to NTFS a name with no dot at its
+  // end, so neither takes it for `a` (a review of mizchi/newvcs#44: the server took it for `a`,
+  // and refused a push of both that the client had committed).
+  assert.equal(folded("a.\u200c"), "a.");
+  assert.notEqual(folded("a.\u200c"), folded("a"));
+  assert.equal(folded("d/a \u200c"), "d/a ");
+  assert.equal(folded("a\u200c."), "a");
+});
+
+test("a commit may remove a name and set the one a case-folding file system takes for it", () => {
+  // Round 15: a rename only in case in one commit was refused.
+  const id = new Uint8Array(32).fill(5);
+  const renamed = { ...pinned, changes: [{ path: text("README"), entry: null }, { path: text("readme"), entry: { mode: 0o100644, id } }] };
+  assert.deepEqual(decode(encode(renamed)).changes.length, 2);
+  const both = { ...pinned, changes: [{ path: text("README"), entry: { mode: 0o100644, id } }, { path: text("readme"), entry: { mode: 0o100644, id } }] };
+  assert.throws(() => decode(encode(both)), /differ only in case/);
+});
+
 test("moving a commit to another parent changes its id and nothing else", () => {
   const moved = { ...pinned, parents: [new Uint8Array(32).fill(0x33)] };
   assert.notEqual(hex(idOf(encode(moved))), hex(idOf(encode(pinned))));
@@ -93,6 +119,14 @@ test("the server and the client take the same headers", () => {
     }
   }
   assert.deepEqual(differ.slice(0, 10), []);
+});
+
+test("a date is read as Git's fsck reads it", () => {
+  // The same as `commit::tests::a_header_is_held_to_what_git_takes_where_a_server_hands_it_over`:
+  // spaces and tabs before it, and no sign, other white space or zero first after them.
+  const header = (date: string) => new TextEncoder().encode(`author a <a@b> ${date} +0000\ncommitter a <a@b> 1 +0000\n\nm\n`);
+  for (const date of ["  1700000000", " \t1", "\t\t1", "  0"]) assert.ok(headerAsGitTakes(header(date)), date);
+  for (const date of ["0123", "-1", "  ", "+", " -9223372036854775808", " 9223372036854775808", "1\t", "+5", "-0", "  -0", "-18446744073709551615", "  0123", "\t0123", "  00", "\v1", "\f1", "\r1", " \r1"]) assert.ok(!headerAsGitTakes(header(date)), date);
 });
 
 test("a link at .gitmodules is no entry of a commit or a tree", () => {

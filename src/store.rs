@@ -225,6 +225,21 @@ pub struct Store {
   /// Git ids given to objects that are still in `pending`.
   pending_gits: Vec<u8>,
   pub stats: Stats,
+  /// What the file system said of the segment and the two maps when this store last synced them:
+  /// one that says the same now has had nothing written to it since, by any process, and is not
+  /// synced again.
+  synced: std::sync::Mutex<[Option<FileStamp>; 3]>,
+  /// How many files this store has synced: what tests count.
+  syncs: std::sync::atomic::AtomicUsize,
+}
+
+/// A file's size, the time it was written and the time it last changed in any way.
+type FileStamp = (u64, i64, i64, i64, i64);
+
+fn stamp_of(file: &File) -> std::io::Result<FileStamp> {
+  use std::os::unix::fs::MetadataExt;
+  let m = file.metadata()?;
+  Ok((m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -360,6 +375,14 @@ fn scan(segment: &File, start: u64, len: u64, index: &mut IdMap<Slot>, sorted: O
     let from = (at - window_at) as usize;
     let h = &window[from..from + HEADER];
     let (raw, stored) = (u32::from_le_bytes(h[34..38].try_into().unwrap()), u32::from_le_bytes(h[38..42].try_into().unwrap()));
+    // No record starts with a byte that is no kind. Zeros to the end are what a machine that went
+    // down leaves of an append whose length reached the disk and whose bytes did not (ext4 with
+    // `data=writeback`, a crash between allocating and writing): a torn end like any other, cut
+    // by the next append. Read as records, they were objects with the id 0 that every record
+    // after them stood behind. Anything else is damage, left for `verify` to report.
+    if h[0] == 0 && zeros_to(segment, at, len)? {
+      break;
+    }
     let flags = h[1];
     let head = HEADER + if flags & F_DELTA != 0 { BASE } else { 0 };
     if at + head as u64 + stored as u64 > len {
@@ -374,6 +397,34 @@ fn scan(segment: &File, start: u64, len: u64, index: &mut IdMap<Slot>, sorted: O
     at += head as u64 + stored as u64;
   }
   Ok(at - start)
+}
+
+/// Whether a record of one of the maps names an object: zeros are what a machine that went down
+/// leaves of an append whose length reached the disk and whose bytes did not, and no object has
+/// the id 0.
+fn names_something(id: &[u8]) -> bool {
+  id.iter().any(|&b| b != 0)
+}
+
+/// A map of fixed records, cut back to its last whole one: what a crash left of the next.
+fn cut_to_whole(log: &File, record: usize) -> std::io::Result<()> {
+  let len = log.metadata()?.len();
+  let whole = len - len % record as u64;
+  if whole != len { log.set_len(whole) } else { Ok(()) }
+}
+
+/// Whether the segment holds nothing but zeros from `at` to `len`.
+fn zeros_to(segment: &File, mut at: u64, len: u64) -> Result<bool> {
+  let mut buf = vec![0u8; 64 << 10];
+  while at < len {
+    let n = (len - at).min(buf.len() as u64) as usize;
+    segment.read_exact_at(&mut buf[..n], at).map_err(|e| format!("cannot read the segment: {e}"))?;
+    if buf[..n].iter().any(|&b| b != 0) {
+      return Ok(false);
+    }
+    at += n as u64;
+  }
+  Ok(true)
 }
 
 /// Where a ref is written before it takes its name: beside it, under a name no ref can have.
@@ -411,7 +462,7 @@ fn roots_after(log: &File, covered: usize) -> IdMap<Option<Id>> {
   let mut tail = vec![0u8; records.saturating_sub(covered) * ROOT_RECORD];
   let mut roots = IdMap::with_capacity_and_hasher(tail.len() / ROOT_RECORD, Default::default());
   if log.read_exact_at(&mut tail, (covered * ROOT_RECORD) as u64).is_ok() {
-    for record in tail.as_chunks::<ROOT_RECORD>().0 {
+    for record in tail.as_chunks::<ROOT_RECORD>().0.iter().filter(|r| names_something(&r[..32])) {
       let (commit, root): (Id, Id) = (record[..32].try_into().unwrap(), record[33..65].try_into().unwrap());
       roots.insert(commit, (record[32] != 0).then_some(root));
     }
@@ -491,6 +542,8 @@ impl Store {
       pending_roots: Vec::new(),
       pending_gits: Vec::new(),
       stats,
+      synced: std::sync::Mutex::new([None; 3]),
+      syncs: std::sync::atomic::AtomicUsize::new(0),
     })
   }
 
@@ -577,7 +630,7 @@ impl Store {
       }
       let mut tail = vec![0u8; (records - covered) * GIT_RECORD];
       if log.read_exact_at(&mut tail, (covered * GIT_RECORD) as u64).is_ok() {
-        for record in tail.as_chunks::<GIT_RECORD>().0 {
+        for record in tail.as_chunks::<GIT_RECORD>().0.iter().filter(|r| names_something(&r[1..33])) {
           let (id, oid): (Id, GitOid) = (record[1..33].try_into().unwrap(), record[33..53].try_into().unwrap());
           ids.of.insert(id, oid);
           ids.back.insert(oid, id);
@@ -708,12 +761,15 @@ impl Store {
         }
         self.pending_ids.clear();
       }
-      // The objects are written: now what names them may be.
+      // The objects are written: now what names them may be. After the last whole record, as the
+      // segment's are: a record cut short would put every one after it out of step.
       if !self.pending_gits.is_empty() {
+        cut_to_whole(&self.git_log, GIT_RECORD).map_err(|e| format!("cannot cut the git map's torn end: {e}"))?;
         self.git_log.write_all(&self.pending_gits).map_err(|e| format!("cannot write the git map: {e}"))?;
         self.pending_gits.clear();
       }
       if !self.pending_roots.is_empty() {
+        cut_to_whole(&self.roots_log, ROOT_RECORD).map_err(|e| format!("cannot cut the roots map's torn end: {e}"))?;
         self.roots_log.write_all(&self.pending_roots).map_err(|e| format!("cannot write the roots map: {e}"))?;
         self.pending_roots.clear();
       }
@@ -721,6 +777,33 @@ impl Store {
     })();
     unsafe { libc::flock(self.segment.as_raw_fd(), libc::LOCK_UN) };
     result
+  }
+
+  /// Everything this store holds, durable: what is waiting written, then the segment and the logs
+  /// synced to the disk. Before anything that a machine going down must not find without its
+  /// objects: a ref, a commit published, a note, a file nv tracks written over. Synced whoever
+  /// appended (a watcher's snapshot is this command's to keep once it writes over the files).
+  pub fn durable(&mut self) -> Result<()> {
+    self.flush()?;
+    self.sync_files()
+  }
+
+  fn sync_files(&self) -> Result<()> {
+    let mut synced = self.synced.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (at, (file, what)) in
+      [(&self.segment, "segment"), (&self.git_log, "git map"), (&self.roots_log, "roots map")].into_iter().enumerate()
+    {
+      let failed = |e: std::io::Error| format!("cannot make the {what} of {} durable: {e}", self.dir.display());
+      // Taken before the sync: a write that comes during it changes the times, and is synced next.
+      let stamp = stamp_of(file).map_err(failed)?;
+      if synced[at] == Some(stamp) {
+        continue;
+      }
+      crate::sync_file(file).map_err(failed)?;
+      self.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      synced[at] = Some(stamp);
+    }
+    Ok(())
   }
 
   fn forget(&mut self) {
@@ -960,7 +1043,7 @@ impl Store {
     }
     let mut tail = vec![0u8; (records - covered) * ROOT_RECORD];
     self.roots_log.read_exact_at(&mut tail, (covered * ROOT_RECORD) as u64).map_err(|e| format!("cannot read the roots map: {e}"))?;
-    all.extend(tail.as_chunks::<ROOT_RECORD>().0.iter().copied());
+    all.extend(tail.as_chunks::<ROOT_RECORD>().0.iter().filter(|r| names_something(&r[..32])).copied());
     // A commit's root is what its changes make it: recorded twice, it is the same both times.
     all.sort_unstable_by(|a, b| a[..32].cmp(&b[..32]));
     all.dedup_by(|a, b| a[..32] == b[..32]);
@@ -1008,6 +1091,8 @@ impl Store {
       return Ok(false);
     }
     std::fs::create_dir_all(path.parent().expect("under refs")).map_err(|e| e.to_string())?;
+    // Nothing names an object a machine that goes down can lose.
+    self.sync_files()?;
     let temp = half_written(&path);
     std::fs::write(&temp, crate::hex(&new)).map_err(|e| e.to_string())?;
     std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
@@ -1018,6 +1103,7 @@ impl Store {
   pub fn set_ref(&self, name: &str, id: Id) -> Result<()> {
     let path = self.dir.join("refs").join(name);
     std::fs::create_dir_all(path.parent().expect("under refs")).map_err(|e| e.to_string())?;
+    self.sync_files()?;
     let temp = half_written(&path);
     std::fs::write(&temp, crate::hex(&id)).and_then(|_| std::fs::rename(&temp, &path)).map_err(|e| e.to_string())
   }
@@ -1359,6 +1445,33 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("newvcs-store-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+  }
+
+  /// A commit synced the store three times, nine syncs where nothing had been written since the
+  /// first three: each costs a couple of milliseconds. What nothing has written to since it was
+  /// synced is not synced again; what another store appended is.
+  #[test]
+  fn a_file_nothing_wrote_to_since_its_sync_is_not_synced_again() {
+    let dir = temp("synced-once");
+    let mut store = Store::create(&dir).unwrap();
+    let synced = |store: &Store| store.syncs.load(std::sync::atomic::Ordering::Relaxed);
+    let one = store.put(Kind::Blob, b"one", None).unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 3, "the segment and both maps, the first time");
+    store.durable().unwrap();
+    store.set_ref("heads/main", one).unwrap();
+    assert_eq!(synced(&store), 3, "nothing written since");
+    store.put(Kind::Blob, b"two", None).unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 4, "the segment, which grew");
+    // Another workspace on the same store appends: what it wrote is synced by whoever names it.
+    let mut other = Store::open(&dir).unwrap();
+    other.put(Kind::Blob, b"three", None).unwrap();
+    other.flush().unwrap();
+    store.durable().unwrap();
+    assert_eq!(synced(&store), 5, "the segment another store grew");
+    drop((store, other));
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// mizchi/newvcs#36: a delta saw only the last megabyte of what it was made against, so a
