@@ -3869,6 +3869,21 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   // it would drop them without a word.
   // An undo cut short is finished, wherever it had got to.
   let resuming = undoing(ws).exists();
+  // Undone already: the workspace stands where it stood before the catching-up. Said as that,
+  // with what that undo kept, which is what a writer whose undo was killed once it was done and
+  // before it said so is looking for (fourth pass: it was "has committed since", and the state
+  // kept was named nowhere but in `nv log`).
+  if !resuming && ws.base == was.base && Standing::left_at(ws).is_some_and(|left| ws.base != Some(left)) {
+    let kept =
+      std::fs::read_to_string(mark_file(ws, BEFORE_UNDO)).ok().and_then(|text| unhex(text.trim())).and_then(|b| Id::try_from(b).ok());
+    let kept = kept.map_or(String::new(), |id| {
+      format!(
+        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): `nv restore <dir> {BEFORE_UNDO}` goes back to it",
+        hex(&id)
+      )
+    });
+    return Err(format!("the last catching-up is undone already: this workspace stands where it stood before it{kept}"));
+  }
   if !resuming
     && let Some(left) = Standing::left_at(ws)
     && ws.base != Some(left)
@@ -3901,7 +3916,17 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
       let _ = std::fs::remove_file(&staged);
     }
   }
+  // What was on disk and is written over, by a name, before the undo is done: killed after that
+  // and before it says so, the undo run again says it. An undo that kept nothing takes the name
+  // away, so that it never names what an earlier one kept as this one's.
+  match done.kept {
+    Some(id) => name_state(ws, BEFORE_UNDO, &id)?,
+    None => {
+      let _ = std::fs::remove_file(mark_file(ws, BEFORE_UNDO));
+    }
+  }
   let _ = std::fs::remove_file(undoing(ws));
+  crate::limits::die_at("undo-done");
   Ok(done)
 }
 
@@ -4565,13 +4590,18 @@ fn mark_file(ws: &Workspace, name: &str) -> PathBuf {
 
 /// Record what is on disk and give that state a name, taking the name from
 /// whatever state had it before.
+/// The name of what the last undo of a catching-up recorded of the files before it wrote over them.
+pub const BEFORE_UNDO: &str = "before-undo";
+
 pub fn mark(store: &mut Store, ws: &mut Workspace, name: &str, author: &str, look: Look) -> Result<Id> {
   let plain = !name.is_empty()
     && name.len() <= 64
     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     && !name.starts_with('.');
-  if !plain || ["base", "pushed", "before-sync"].contains(&name) {
-    return Err(format!("`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed` or `before-sync`"));
+  if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].contains(&name) {
+    return Err(format!(
+      "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"
+    ));
   }
   snapshot(store, ws, author, look)?;
   let id = ws.head.ok_or("there is nothing to name yet")?;

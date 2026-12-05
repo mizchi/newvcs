@@ -3210,7 +3210,8 @@ fn what_a_third_pass_found_with_many_writers_stays_fixed() {
       assert!(
         said.contains("no catching-up to undo")
           || said.contains("`git rebase` is not supported")
-          || said.contains("since it last caught up"),
+          || said.contains("since it last caught up")
+          || said.contains("is undone already"),
         "{said}"
       );
     }
@@ -3239,7 +3240,8 @@ fn what_a_third_pass_found_with_many_writers_stays_fixed() {
       code == 0
         || said.contains("no catching-up to undo")
         || said.contains("`git rebase` is not supported")
-        || said.contains("since it last caught up"),
+        || said.contains("since it last caught up")
+        || said.contains("is undone already"),
       "{undo} killed at {} ms, run again: {said}",
       1 + round % 9
     );
@@ -3707,6 +3709,35 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
   assert_eq!(run("w2", "$NV git rebase --abort").0, 0);
   assert!(!root.join("w2/.nv/undoing").exists());
   assert!(run("w2", "cat a.txt").1.contains("W2"));
+}
+
+/// An undo of a sync, killed once it had written the files back, and run again, and that killed
+/// in turn once it was done and before it said what it had kept: what was on disk before the
+/// undo was recorded, and named nowhere but in `nv log` (fourth pass). It has a name,
+/// `before-undo`, written before the undo says it is done, and the undo run again says it.
+#[test]
+fn what_an_undo_killed_before_it_said_so_kept_has_a_name() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("undo-kept-named");
+  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo mine > b.txt && $NV git commit -qam w2 && $NV sync . >/dev/null").0, 0);
+  // Written after the sync, and not recorded: what the undo records before it writes over it.
+  run("w2", "echo after > c.txt");
+  run("w2", "NV_DIE_AT=undo-written $NV restore . before-sync >/dev/null 2>&1; true");
+  assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
+  run("w2", "NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; true");
+  assert!(!root.join("w2/.nv/undoing").exists(), "killed once the undo was done");
+  assert!(!root.join("w2/c.txt").exists(), "the files are as before the sync");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("before-undo"), "{said}");
+  assert_eq!(run("w2", "$NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
+  // A name a writer gives is not that one.
+  let (code, said) = run("w2", "$NV mark . before-undo");
+  assert_ne!(code, 0, "{said}");
 }
 
 /// Found by the oracle of `formal/stop`: a push that landed and was not heard back from, then a

@@ -1000,7 +1000,8 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
         eprintln!("nv: {done}");
       }
-      let kept = done.kept.map(|id| format!("; what was on disk is kept as {}", hex(&id))).unwrap_or_default();
+      let named = if arg(2)? == "before-sync" { format!(" (`{}`)", workspace::BEFORE_UNDO) } else { String::new() };
+      let kept = done.kept.map(|id| format!("; what was on disk is kept as {}{named}", hex(&id))).unwrap_or_default();
       println!(
         "restored to {}: {} files written, {} removed, in {:.1} ms{kept}",
         &hex(&target)[..12],

@@ -3259,6 +3259,20 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
   2.60 and 3.07 after; the first one after a checkout 3.26 ms before and
   2.82 after (once each). With the note taken away, the one that looks
   at everything took 69.4 ms, and the next 3.2.
+- **What an undo of a catching-up wrote over has a name, `before-undo`.**
+  An undo (`nv restore <dir> before-sync`, `git rebase --abort`)
+  records what is on disk before it writes over it, and said under
+  which id. Killed once it was done and before it said so (after a kill
+  of its own, finished by the next run), the id was in `nv log` and
+  nowhere else, and the undo run again said the workspace "has
+  committed since it last caught up". The state is named `before-undo`
+  before the undo is done (and the name is taken away by an undo that
+  kept nothing, so that it never names an earlier one's), and an undo
+  run where the workspace already stands where it stood before the
+  catching-up says that, and names the state: `nv restore <dir>
+  before-undo` goes back to it. A writer cannot give that name with
+  `nv mark`; one given before this version is written over by the next
+  undo that keeps something.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
