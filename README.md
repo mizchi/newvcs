@@ -337,9 +337,13 @@ all of Git has it by keeping Git in the directory.
   decide what the server merges: it cannot read the other two, and a push
   states neither. An `includeIf` under `hasconfig:` is not followed and
   the system's files (`/etc/gitconfig`, `/etc/gitattributes`) are not
-  read; and line endings
-  (`text`, `eol`) are still taken from the tree's `.gitattributes` alone,
-  not from those two files outside it. `nv sync`
+  read. Line endings (`text`, `eol`) are asked of the same three places
+  where Git shares the directory: there Git wrote the files by those
+  rules and stores them by those rules, and nv reading the tree's files
+  alone called such a file changed for as long as it stayed. With no Git
+  beside it, a workspace's files are clones of a tree written by the
+  tree's `.gitattributes` alone, and they are read by those alone: the
+  user's attributes file does not change line endings there. `nv sync`
   runs a driver as `git merge` does, but there is no index to hold a path
   unmerged, and a file is unsettled for as long as it holds markers: a
   driver that says it could not merge and leaves no `<<<<<<< yours` line
@@ -643,6 +647,15 @@ again before anyone else sees them:
   the change as it now lands, and pushes again; where catching up leaves
   a file with both versions, it stops with exit 1 and says so, and the
   note of a commit the files held is kept for when they are settled.
+  Where the ref and the commits changed a path in ways that are not text
+  to merge (a file removed here and edited there), the sync touches
+  nothing and the publish stops with exit 1 as well, the commits kept,
+  and names a way on for a writer whose commits the conditions make:
+  `nv fetch <dir>`, the path made what the ref has
+  (`nv git show origin/<ref>:<path> > <path>`), `nv checkpoint <dir>`,
+  `nv publish` again (which then has nothing of that path to send), and
+  the change made again on top. It used to leave as a command that
+  failed, exit 2, with the sync's advice to commit.
 
 A file a sync left with both versions is held out of the commit of the
 workspace's own that changed it, and its settling completes that commit:
@@ -1035,9 +1048,15 @@ before:
   still holds the markers. A file that has both a line `<<<<<<< yours` and
   a line `>>>>>>> theirs` is taken for one whoever wrote them: text that
   shows a sync's markers at the start of lines (documentation of nv) is
-  not committed or pushed until the lines are indented or otherwise not
-  what a sync writes. Git's way out of that for its own markers, the
-  attribute `conflict-marker-size`, is not read. What cannot be merged as text (a file one side
+  not committed or pushed as it is. The way out is Git's, for its own
+  markers: the attribute `conflict-marker-size`. The markers of a path are
+  as long as it says (`doc.md conflict-marker-size=32` in
+  `.gitattributes`), for a sync and for `nv git merge`, a driver is told
+  that length (`%L`), and a file is taken for unsettled by markers of that
+  length only: lines of seven are text there. The refusals say so. The
+  attribute is read from the files on disk, as `merge` is, when a command
+  writes or looks for markers, and a marker is 255 long at most (the
+  merge borrowed from gitoxide counts in a byte; Git has no limit). What cannot be merged as text (a file one side
   removed, a binary file, a file `.gitattributes` says is not merged)
   stops the sync with nothing touched. The way on
   from there is `nv restore <dir> pushed`: the workspace goes to the ref
@@ -2816,7 +2835,7 @@ rounds; cases 68 and 69):
   writes as a commit is written unless it can be read (`Commit::store`).
   A workspace that an older nv left stuck this way is not repaired.
 
-Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
+Fixed since, of `nv git` and of rules (the same list; cases 70 to 85):
 
 - **A branch deleted and made again follows nothing.** nv kept what a
   branch followed under its name, so `branch -D main; switch -c main`
@@ -2972,6 +2991,172 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   beside and renamed into place, with three questions to the file system
   around it, where Git writes over the file; and a file written a moment
   ago is read, since its time says nothing yet.
+- **Line endings asked for outside the tree are read beside Git.** A
+  rule for `text` or `eol` in `.git/info/attributes` or in the user's
+  attributes file was not read: Git wrote such a file with CRLF and
+  stored it with LF, `nv status` listed it as changed and went on
+  listing it, and nv's record of a commit held other bytes than the
+  commit. Both files are read now where Git shares the directory, Git's
+  own before the tree's and the user's after, with a macro known across
+  the three. It costs one more lookup in Git's configuration for each
+  command that asks about a line ending, 30 µs on a 4-core Linux VM:
+  beside Git on 20,000 files (tmpfs, 300 runs each, the two binaries in
+  turn), `snapshot --recorded` says 1.10 ms before and after at the
+  median, and takes 3.33 and 3.35 ms with the start of the process.
+- **A line of `ls-tree` is written where it goes.** Each line was made
+  by `format!` around a hex string of its own and then copied, after the
+  directory's names had been copied to be put in Git's order and each
+  path copied once more: five allocations a line, a third of the
+  command. A line is written digit by digit into the piece that is
+  printed, and a directory's names are ordered where they were read. On
+  20,000 files in 1,400 directories (4-core Linux VM, tmpfs, Git 2.43,
+  no Git beside nv, medians of 25 in two rounds, the output compared
+  byte for byte with the binary before): `ls-tree -r HEAD` 27.9 and 30.4
+  ms before, 22.4 and 20.4 after, Git 11. What is left is reading the
+  1,400 directories, each hashed and each of its names checked and put
+  in a map (half of the command), and the look for each blob's Git id
+  (an eighth).
+- **Markers are as long as `conflict-marker-size` says** (case 85). The
+  attribute was not read: `nv git merge` wrote markers of seven where Git
+  writes the length asked for, a driver was told 7, and a file showing an
+  example of a sync's markers could not be committed or pushed at all.
+  Read as Git reads it (a value that is no whole number above zero
+  means seven; `3x` is 3 to Git 2.43 and seven to a newer Git, and nv
+  does as the newer), where markers are written and wherever they are
+  looked for. A file with no line that could be a
+  marker of any length is not asked about, so its attributes are not
+  read: a commit of 5,000 changed files of 200 lines (4-core Linux VM,
+  tmpfs, medians of 8 against the binary before, in turn) takes 155 ms
+  before and 154 after as `nv git commit`, 247 and 225 as `nv commit`.
+- **A commit waits for the step a killed commit left committing.** Beside
+  Git, the commit is made by a step that outlives the command, so that a
+  kill does not leave a commit made and an index that has not heard of
+  it. The next `nv commit` asked whether a Git was running before it
+  waited for that step, and so could find the ref locked by the Git its
+  own step was running: refused ("another Git is running"), and Git a
+  commit ahead of nv once the step was done, until the next command took
+  it in. A step that lives is waited for first, as long as a lock is; a
+  lock of Git's with no step alive is refused at once, as before. Seen
+  once on macOS in CI, after a hundred killed commits (the test had not
+  kept what the refused commit said); made to happen with a hook that
+  holds the step, which is the test.
+- **A killed checkout of a whole tree says what it is.** A whole checkout
+  is one clone of the store's copy of the tree, made straight into the
+  new directory: killed on the way, it left some or all of the files and
+  nothing of nv's, and on Linux the `cp` that makes the clone went on
+  after the kill. The clone is made in a directory of the process's own
+  beside the target (`.<name>.nv-checkout-<pid>`, which says what it is
+  before anything is cloned into it), with a note of the checkout in it,
+  and put in the target's place whole; `cp` ends with the command that
+  started it. A kill leaves no directory, an empty one, or one the next
+  checkout refuses as a checkout that was stopped, and what it left
+  beside the target is removed by the next checkout made there: what a
+  checkout puts in such a directory, where the directory says it is one.
+  A directory that only has the name is somebody's, and stays. (The
+  directory that says it is a checkout that was stopped is finished by
+  the next checkout of that commit: see below.) A checkout
+  of 19,600 files of a tree the store has (4-core Linux VM, tmpfs,
+  medians of 15 against the binary before, in turn, two rounds): 184.5
+  and 180.3 ms before, 175.1 and 186.0 after (measured before the clone
+  was made inside a directory of its own, which added four calls to the
+  file system).
+- **Asking whether a watcher lives is not being one.** A command asked
+  by taking the watcher's own lock for a moment, so two commands asking
+  at the same instant could each take the other for a watcher: one that
+  was gone was then not started again, a command waited two seconds for
+  an answer nobody was there to give and then looked at every file, and
+  `nv watch --stop` sent its signal to whatever process had the number
+  in `watch.pid`. That number outlives a watcher that was killed, and a
+  restart of the machine: a watcher run by hand (`nv watch <dir>`) left
+  it there through its first look at every file, and stopping it then
+  signalled the process that had the number (the test: a `sleep` was
+  ended). Commands ask with a lock they can hold together, a watcher
+  that starts removes the number before anything else, and one that
+  finds the lock held tries again for 300 ms before it says the
+  workspace is watched. The instant is short: eight threads asking in a
+  loop got 13,890 wrong answers of 32,000, and eight writers at once
+  making 320 snapshots of reported writes in a workspace with no watcher
+  got none before or after (0.50–0.62 s before, 0.53–0.67 after, two
+  runs each, 4-core Linux VM, tmpfs).
+- **A pager left open does not hold the workspace.** A command that only
+  looks writes what it found after it has let go of the workspace (see
+  "How long nv waits"): found while measuring `ls-tree`, by two listings
+  compared through pipes that waited on each other for a minute. Keeping
+  what is said costs nothing that shows (19,600 files in 1,400
+  directories, 301 commits, 4-core Linux VM, tmpfs, medians of 31 against
+  the binary before, in turn, two rounds): `nv git status` 36.0 and 37.2
+  ms before, 35.7 and 36.4 after; `nv status` 36.6 and 36.7, 35.4 and
+  36.6; `nv git diff` 13.9 and 13.8, 14.0 and 13.8; `nv git rev-parse
+  HEAD` 2.0 and 2.3, 2.0 and 2.2; `snapshot --recorded` after one write,
+  which keeps nothing, 2.44 and 2.61, 2.50 and 2.65. A whole `nv git log`
+  read through a pipe went from 9.4 and 9.5 ms to 5.8 and 6.0: it was
+  written a line at a time.
+- **Found by a review of the pull request these came in with**, each
+  made to happen in a test first:
+  - *A file left to settle is one until the markers it was given are
+    gone.* Every command after a sync asked the attributes again how
+    long a path's markers are. A `.gitattributes` that came with the
+    same sync, or was edited since, gave another length: the file with
+    both versions was then settled to every command without an edit, and
+    was committed and pushed. The length is noted with the file
+    (`.nv/conflicts-markers`), and in the sync's own note of what it
+    wrote, for the sync that finishes one that was killed.
+  - *A marker at the end of a CRLF line is a marker.* Under `eol=crlf`,
+    `nv commit` read the file where the index vouched for it, found
+    `<<<<<<< yours` followed by a CR, and took the line for text.
+  - *What could not be written is a failure.* With what is said going
+    through one place, a write that failed was no longer looked at:
+    `nv git log > /dev/full` ended with 0 where it had ended in a panic.
+    See "How long nv waits". And what is said past 16 MB no longer
+    holds the workspace while it is written.
+  - *A checkout removes only the file it asked the file system with.*
+    The file a killed checkout left in an empty directory
+    (`.nv-case-probe-<pid>`) was removed by its name: one of that name
+    that held something went with it, and one beyond a link was removed
+    before the link was refused. It is removed where it is empty, and
+    the link is refused before the directory is looked into.
+  - *The user's attributes file, named from the top of the working
+    tree.* `core.attributesFile` (and `core.excludesFile`) with a name
+    that does not say where it starts was read from where the command
+    was started, and not found from anywhere but the top: Git reads it
+    from the top.
+  - *The way on from a publish that stopped is one the workspace has.*
+    It named `nv checkpoint` for every workspace; where no conditions
+    are declared that command has nothing to run, and where they are
+    declared and what passes them is not committed (`[commit] each` is
+    not set) it commits nothing: there the way on is `nv commit`.
+  - *What a killed checkout left beside its target is removed for what
+    it is, not for its name.* A directory named as a checkout names its
+    own (`.<name>.nv-checkout-<pid>`, of a process that is gone) was
+    removed with everything in it, whoever had made it.
+  - *A file listed as left to settle has the length of its markers at
+    every moment.* When one of two such files was settled, the lengths
+    were written without it before the list was: a kill between the two
+    left it listed with no length, and its markers, put back, were then
+    looked for at the length the rules give now. The lengths are written
+    for the files listed until now and those to be listed, then the
+    list, then the lengths of the listed alone (`NV_DIE_AT` between).
+  - *The way on from a publish that stopped, where the file that
+    declares the conditions is the path that stopped it.* What `nv.toml`
+    says in the workspace is not what it says once it is as the ref has
+    it (gone there, it declares nothing, and `nv checkpoint` has nothing
+    to run): the way named is `nv commit`.
+  - *The copy of a tree does not start for a command that is gone.* On
+    Linux the `cp` a checkout runs asks to be killed with the command
+    that started it; a command killed before `cp` had asked was not
+    there to be told of. `cp` now looks, once it has asked, whether that
+    command is still its parent, and does not start otherwise. (No test
+    makes a kill fall between a fork and the two calls after it; the
+    kills of the checkout tests fall where they fall.)
+  What is said still costs nothing that shows (the tree and history of
+  the lines above, made again; 4-core Linux VM, tmpfs, medians of 61
+  against the binary before, in turn, three rounds, read through a
+  pipe): `nv git ls-tree -r HEAD` 14.3, 15.4 and 14.8 ms before, 15.1,
+  14.5 and 14.0 after; `nv git log` 5.8, 6.0 and 5.5, then 5.8, 5.7 and
+  5.6; `nv git rev-parse HEAD` 1.9, 2.1 and 2.0, then 2.0, 2.0 and 2.2.
+  A `nv git diff` of a change of 20 MB, which goes through the file
+  (medians of 9, two rounds; the file on ext4): 138.6 and 140.0 ms
+  before, 144.0 and 143.8 after.
 - **What Git says first, where more than one thing is wrong** (case 83).
   A `--diff-filter` with a letter Git has no kind of change for is Git's
   error and exit 129, for `diff`, `log` and `show`, whatever else the
@@ -2983,9 +3168,97 @@ Fixed since, of `nv git` and of rules (the same list; cases 70 to 84):
   `.nv/writing`, in a directory named for the process and thread, and
   renamed into place; a kill left it there and nothing took it away. The
   first write of the next command removes the directories of processes
-  that are gone. A checkout into a new directory, killed before the
-  directory is a workspace, still leaves its `.nv-<pid>-<n>` beside the
-  file it was making.
+  that are gone. A checkout of part of a tree into a new directory,
+  killed before the directory was a workspace, left its `.nv-<pid>-<n>`
+  beside the file it was making (in 27 of 35 kills that landed on the
+  way, of 3,000 files), and the next checkout said only that the
+  directory was not empty. The directory's `.nv` is made before its
+  first file now, with a note of the checkout in it: a file being made
+  is under `.nv/writing` there too, and a directory left half made says
+  what it is (and is finished by the next checkout of that commit: the
+  next item). And a checkout of a whole tree, killed
+  while the store's copy of that tree was built, left the half-built
+  copy in the store (`trees/<id>.tmp<pid>`) for good, one for every kill
+  (30 after 30 kills): the next tree built removes those whose process
+  is gone. And the empty file a checkout asks the file system about
+  names with (`.nv-case-probe-<pid>`), left in the new directory by a
+  kill, made the next checkout refuse the directory as not empty: it is
+  removed, once its process is gone, and the checkout goes on.
+- **A checkout that was stopped is finished by the next checkout of that
+  commit.** A directory a killed checkout left was refused as that by
+  the next one, and had to be removed by hand. The note in it names the
+  commit; a checkout of that commit into it looks at everything that is
+  there before it writes anything, links not followed, and what is there
+  has to be what the commit has there: the same bytes (as the line
+  endings asked for write them), the same mode, a link to the same
+  place. A file that is not, or one the commit does not have, is named,
+  and nothing is written: nv writes over no file it cannot give back,
+  and the files of a checkout that never became a workspace are recorded
+  nowhere. Otherwise what is missing is written, what is there stays as
+  it is, and the directory is a workspace. A checkout of another commit
+  into it is refused, and says which commit it is of. While a checkout
+  makes a directory it holds it, as a command holds a workspace: a
+  second checkout of it waits, and then finds a workspace and refuses.
+  What the directory is, is asked once it is held, by both: of two
+  checkouts that found it empty, the second, where the first was killed
+  with files written, finishes what is there (the same commit) or
+  refuses (another), and does not write its files over them as it did
+  when the look before the wait was believed (a reviewer of the pull
+  request, as the next three). The directory becomes a workspace last,
+  with its index written: killed between the two it was a workspace
+  with no index, to which nothing it tracked had changed and every file
+  was new; it is a checkout that was stopped until then. The note a
+  kill after that leaves is removed by the first snapshot. The files
+  that were there are counted as files: a link to another repository is
+  a directory and none of them. And what a whole checkout makes beside
+  its target is named for the target only while that leaves the name
+  room (200 bytes) and is text, and for a hash of its name otherwise: a
+  directory with a name of 250 bytes could not be checked out into, nor,
+  through `workspace::checkout`, one with a name of 200 bytes that are
+  not UTF-8 (written out as text they are 600). A command is not given
+  such a name: an argument that is not UTF-8 is refused as that, exit 2
+  (125 for `nv git`), where it was a panic.
+  Made to happen at each place a kill leaves something (`NV_DIE_AT`:
+  the note written, the files written, the index written, the workspace
+  said, a whole tree put in place), and
+  in the random kills of the two tests before it: every directory a
+  kill left with something in it is finished and is then the tree.
+  Holding the directory costs a checkout nothing that shows (19,600
+  files of 30 lines in 1,400 directories, 4-core Linux VM, tmpfs,
+  medians of 15 against the binary before, in turn, two rounds): a
+  whole checkout 174.0 and 173.6 ms before, 174.7 and 171.1 after; one
+  directory of 1,400 files 12.0 and 12.2 ms before, 12.1 and 12.4
+  after. Finishing a whole checkout of those files that was stopped
+  with all of them there, each read and compared, takes 111 to 116 ms
+  (five runs); one of the directory with 28 of its files there, 11 to
+  13 ms (three). Measured again with what the review changed, the same
+  tree made again on that VM on a slower day, against the same binary
+  before (medians of 15, in turn, two rounds, twice): a whole checkout
+  198.7, 230.3, 205.8 and 205.0 ms before, 203.7, 205.7, 206.5 and
+  192.4 after; the directory 16.3, 16.2, 14.7 and 16.3 ms before, 16.5,
+  16.4, 13.9 and 15.8 after; finishing the whole one 131 to 157 ms
+  (five), the directory's 13 to 17 ms (three). A trusting snapshot,
+  which now also takes away a note a killed checkout left (medians of
+  101, three rounds): 3.02, 2.96 and 2.94 ms before, 2.58, 2.51 and
+  2.68 after.
+- **Rules of what is left out that nothing was noted of are a reason to
+  look once.** The rules that are not files of the tree (`.nv/exclude`,
+  Git's `info/exclude`) are noted when a snapshot is taken, and a
+  trusting look (`--recorded`) that finds them changed looks at
+  everything. In a workspace with no such note (one made before they
+  were noted) nothing said they had changed, and the first trusting
+  snapshot noted them as it found them: a file a rule had kept out, and
+  that no rule keeps out any more, was not seen until something walked.
+  No note is now a reason to look at everything, once. A workspace says
+  when it is made that no snapshot was taken in it yet, so in one made
+  by this version the first trusting look is at what was reported, as
+  before: nothing was kept out there that a report was spent on.
+  A trusting snapshot of one reported file among 19,600 (4-core Linux
+  VM, tmpfs, process start included, medians of 101 against the binary
+  before, in turn, three rounds): 2.68, 2.85 and 3.29 ms before, 2.49,
+  2.60 and 3.07 after; the first one after a checkout 3.26 ms before and
+  2.82 after (once each). With the note taken away, the one that looks
+  at everything took 69.4 ms, and the next 3.2.
 - **A command that only looks says that an undo or a sync was cut
   short.** `git status`, `diff`, `log` and the others that write nothing
   went on as if nothing were the matter, where `add` and `commit` refuse;
@@ -3308,7 +3581,37 @@ Until these limits were put in, a command that found the workspace's lock
 held went on without it once its wait failed: two writers at once. It now
 stops.
 
+A command that only looks holds the workspace while it reads, and not
+while what it found is read. It used to: a listing longer than a pipe
+holds, with a pager left open behind it (`nv git log | less`), held the
+workspace for as long as the pager stayed open, and every other command
+there, the hook after a tool's write among them, waited its 60 s and gave
+up. `nv status`, `since`, `log` and `pending`, and under `nv git` every
+command but those that change files or commits (`add`, `rm`, `mv`,
+`restore`, `reset`, `commit`, `checkout`, `switch`, `merge`, `pull`,
+`push`) and `init`, `clone` and `fetch`, now keep what they say and write
+it once they have let go of the workspace, a line on stderr in its place
+among those on stdout. `nv git log` lets go as soon as it knows where it
+starts: from there it reads only the store, as any number may at once,
+and writes as it goes, 64 KB at a time. What is kept in memory is 16 MB
+at most: what a command says past that is kept in a file with no name,
+where files of the moment go (`TMPDIR`), and written from there once the
+workspace is let go of. Where no such file can be made, it is written
+while the workspace is held, as all was.
+
+What a command said and could not write is how it ends: `nv: what the
+command said was not written, or not all of it`, with the system's
+reason, exit 2, and 128 under `nv git`, where Git ends so. A command
+stopped at its time limit before it let go of the workspace has written
+none of what it found, and says that too. Stopped by a signal, it writes
+none of it and says nothing: part of a listing reads as all of one.
+
 ## Not done
+
+- An argument that is not UTF-8 (a file name in another encoding) is
+  refused, by `nv git` as by the rest, and beside a Git repository too,
+  where Git itself would take it. Such a file in the tree is recorded
+  and committed as it is; it cannot be named on a command line.
 
 - On a file system that folds case, a file or directory renamed only in
   case with `mv` keeps its old name in nv's commits, as in Git's there;
@@ -3487,8 +3790,10 @@ stops.
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
   files the store's ready copies take 517 MB where `.git` is 16 MB.
-- A checkout killed half-way leaves a directory that is not a workspace,
-  to be removed by hand.
+- A checkout killed half-way leaves a directory that is not a workspace.
+  The next checkout of the same commit into it finishes it; one of
+  another commit, or one that finds a file there that is not the
+  commit's, refuses and says which.
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.

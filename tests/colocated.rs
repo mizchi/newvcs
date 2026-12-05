@@ -30,7 +30,7 @@ fn text(out: &Output) -> String {
 
 fn ok(dir: &Path, script: &str) -> String {
   let out = sh(dir, script);
-  assert!(out.status.success(), "`{script}` failed:\n{}", text(&out));
+  assert!(out.status.success(), "`{script}` failed ({}):\n{}", out.status, text(&out));
   String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -204,6 +204,62 @@ fn what_git_would_not_commit_nv_does_not_either() {
   let _ = std::fs::remove_file(dir.join("../colocated-rules-global-ignore"));
 }
 
+/// Line endings Git is asked for outside the tree: by its own attributes file beside the
+/// repository, which is read before the tree's, and by the user's, read after. Git wrote the
+/// files by those rules and stores them by those rules; nv read the tree's files only, and
+/// called every such file changed for as long as it stayed.
+#[test]
+fn line_endings_asked_for_outside_the_tree_are_read_as_git_reads_them() {
+  let dir = adopted("eol-beyond");
+  let crlf = |file: &str| std::fs::read(dir.join(file)).unwrap().windows(2).filter(|w| w == b"\r\n").count();
+  // Git's own file: the files are written with CRLF by Git, and are not changed.
+  ok(&dir, "printf '*.txt text eol=crlf\n' > .git/info/attributes && rm a.txt d/x.txt && git checkout -- . && git status --porcelain");
+  assert_eq!((crlf("a.txt"), crlf("d/x.txt")), (3, 1));
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null; $NV since . base"), "");
+  // An edit is stored as Git stores it, and nv's record of it is the commit's.
+  ok(&dir, "printf 'one\r\ntwo\r\nthree\r\nfour\r\n' > a.txt && $NV commit . 'four' >/dev/null");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:a.txt | od -An -c | tr -s ' \n' ' '"), "o n e \\n t w o \\n t h r e e \\n f o u r \\n");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // It is above the tree's files: what they say of the same path does not count.
+  ok(&dir, "printf '*.txt -text\n' > .gitattributes && $NV commit . 'the tree says otherwise' >/dev/null");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // The user's file is below them, and a macro defined beside the repository is known in the tree.
+  ok(
+    &dir,
+    "printf '*.md text eol=crlf\n*.txt text eol=lf\n' > ../colocated-eol-beyond-attributes && git config core.attributesFile \"$PWD/../colocated-eol-beyond-attributes\"",
+  );
+  // And one the tree's top file defines is known beside the repository.
+  ok(
+    &dir,
+    "printf '[attr]win text eol=crlf\n*.txt text eol=crlf\n*.ini dos\n' > .git/info/attributes && printf '[attr]dos text eol=crlf\n*.txt -text\n*.cfg win\nplain.md -text\n' > .gitattributes",
+  );
+  ok(
+    &dir,
+    "printf 'a\r\nb\r\n' > n.md && printf 'a\r\nb\r\n' > plain.md && printf 'k\r\n' > k.cfg && printf 's\r\n' > s.ini && $NV commit . 'four kinds' >/dev/null",
+  );
+  assert_eq!(
+    ok(&dir, "for f in n.md plain.md k.cfg s.ini; do git cat-file -p HEAD:$f | od -An -c | tr -s ' \n' ' '; echo; done"),
+    "a \\n b \\n \n a \\r \\n b \\r \\n \n k \\n \n s \\n"
+  );
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // What nv writes there, it writes by the same rules: a file brought back has Git's bytes.
+  ok(&dir, "$NV mark . kept >/dev/null && printf 'changed\r\n' > n.md && $NV restore . kept >/dev/null");
+  assert_eq!(crlf("n.md"), 2);
+  assert_eq!(ok(&dir, "git status --porcelain; $NV status . 2>/dev/null"), "");
+  let _ = std::fs::remove_file(dir.join("../colocated-eol-beyond-attributes"));
+  // A file named from the top of the working tree (with the rules the files here were written
+  // by, and one more), as Git reads the name, wherever the command
+  // was started (a reviewer of the pull request: read from where the command stood, it was not
+  // found from anywhere else, and a file Git stores with LF was one nv took for changed).
+  ok(
+    &dir,
+    "printf '*.md text eol=crlf\n*.txt text eol=lf\n*.rel text eol=crlf\n' > .git/attributes-of-mine && git config core.attributesFile .git/attributes-of-mine",
+  );
+  ok(&dir, "printf 'r\r\ns\r\n' > r.rel && here=$PWD && cd .. && $NV commit \"$here\" 'a relative name' >/dev/null");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:r.rel | od -An -c | tr -s ' \n' ' '"), "r \\n s \\n");
+  assert_eq!(ok(&dir, "git status --porcelain; here=$PWD && cd .. && $NV status \"$here\" 2>/dev/null; $NV check \"$here\""), "in step");
+}
+
 #[test]
 fn a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole() {
   let dir = adopted("moved-from");
@@ -217,8 +273,18 @@ fn a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole() {
     &to,
     "i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo \"edit $i\" >> a.txt; echo $i > k$i.txt; $NV commit . \"c $i\" >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.03))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; rm -f .git/index.lock; done; true",
   );
-  ok(&to, "git fsck --strict && $NV commit . 'the rest' >/dev/null; git status --porcelain");
-  assert_eq!(ok(&to, "git status --porcelain; $NV status . 2>/dev/null; $NV check ."), "in step");
+  // (What the commit of the rest said is kept for the assertion after it: once, on macOS in CI,
+  // Git was a commit ahead of nv here, and nothing said how that commit had ended.)
+  let rest = sh(&to, "git fsck --strict && $NV commit . 'the rest' >/dev/null; code=$?; git status --porcelain; exit $code");
+  let stands = sh(&to, "git status --porcelain; $NV status . 2>/dev/null; $NV check .");
+  assert!(
+    stands.status.success() && String::from_utf8_lossy(&stands.stdout).trim() == "in step",
+    "{}\nafter the commit of the rest ended with {}:\n{}\n{}",
+    text(&stands),
+    rest.status,
+    text(&rest),
+    text(&sh(&to, "git log --format='%h %s' -5; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp; true"))
+  );
   assert_eq!(ok(&to, "git show HEAD:a.txt | tail -1; git ls-files | grep -c '^k'"), "edit 100\n100");
 }
 
@@ -402,6 +468,37 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
   // Without looking at any file nobody reported, the next publishing has all of them.
   ok(&dir, "$NV commit . rest --recorded >/dev/null 2>&1; git fsck --strict >/dev/null");
   assert_eq!(ok(&dir, "git status --porcelain; git ls-files | grep -c '^new-'"), "150");
+}
+
+/// The step that makes Git's commit outlives the command that started it, by design: killed, the
+/// command leaves the step committing. The next command waits for that step before it asks
+/// whether a Git is running: a lock of Git's that is there while the step lives is the step's
+/// Git, not somebody else's. (Seen once on macOS in CI as Git a commit ahead of nv, after a
+/// hundred killed commits and one that was refused over the ref's lock and said so to nobody.)
+#[test]
+fn a_commit_waits_for_the_step_a_killed_commit_left_committing() {
+  let dir = adopted("waits-for-the-step");
+  // A hook that holds Git's commit for a while, a lock of Git's there meanwhile, as one is while
+  // Git writes a ref.
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n: > .git/hook-started\\n: > .git/HEAD.lock\\nsleep 2\\nrm -f .git/HEAD.lock\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(
+    &dir,
+    "echo first >> a.txt; $NV commit . first >/dev/null 2>&1 & pid=$!; i=0; while [ ! -e .git/hook-started ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; test -e .git/hook-started && kill -9 $pid; wait $pid 2>/dev/null; test -e .git/HEAD.lock",
+  );
+  // The command is gone and its step is in the hook still. The next commit is made once the
+  // step's is, and on it.
+  let said = ok(&dir, "rm .git/hooks/pre-commit && echo second > new.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
+  // A lock of Git's with no step of nv's alive is somebody else's Git, or one that was stopped:
+  // refused at once, as before, with nothing touched.
+  let out = sh(&dir, ": > .git/HEAD.lock && echo third >> a.txt && $NV commit . third");
+  assert!(!out.status.success() && text(&out).contains("Git's lock `.git/HEAD.lock` is there"), "{}", text(&out));
+  assert_eq!(ok(&dir, "rm .git/HEAD.lock && git log --format=%s -1"), "second");
 }
 
 #[test]

@@ -27,7 +27,7 @@ fn text(out: &Output) -> String {
 
 fn ok(dir: &Path, script: &str) -> String {
   let out = sh(dir, script);
-  assert!(out.status.success(), "`{script}` failed:\n{}", text(&out));
+  assert!(out.status.success(), "`{script}` failed ({}):\n{}", out.status, text(&out));
   String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 

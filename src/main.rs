@@ -5,6 +5,39 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+// Everything said on stdout goes through `output`, which keeps what a command that only looks
+// says until the workspace is let go of: these stand where the standard ones would.
+macro_rules! println {
+  () => {
+    newvcs::output::say(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    newvcs::output::say(line.as_bytes())
+  }};
+}
+macro_rules! print {
+  ($($arg:tt)*) => {
+    newvcs::output::say(format!($($arg)*).as_bytes())
+  };
+}
+macro_rules! eprintln {
+  () => {
+    newvcs::output::say_aside(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    newvcs::output::say_aside(line.as_bytes())
+  }};
+}
+macro_rules! eprint {
+  ($($arg:tt)*) => {
+    newvcs::output::say_aside(format!($($arg)*).as_bytes())
+  };
+}
+
 const USAGE: &str = "\
 nv: an experiment in keeping Git's object ids without Git's storage
 
@@ -445,6 +478,9 @@ fn run(args: &[String]) -> Result<()> {
         done.materialised,
         ms(started)
       );
+      if let Some(there) = done.finished {
+        println!("finished a checkout that was stopped there: {there} of them were there, as the commit has them");
+      }
     }
     "status" => {
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
@@ -685,7 +721,7 @@ fn run(args: &[String]) -> Result<()> {
       // The last push was not heard back from, and may have landed: where the workspace stands is
       // found out first, as `nv sync` finds it, so that nothing is made again that the ref has.
       if workspace::unheard_push(&ws).is_some() {
-        let synced = remote::sync(&mut store, &mut ws, AUTHOR)?;
+        let synced = caught_up(&mut store, &mut ws)?;
         println!("{}", describe(&synced, &ws.root));
         if !synced.conflicts.is_empty() {
           eprintln!("nv: settle those files, then `nv publish` again");
@@ -757,7 +793,7 @@ fn run(args: &[String]) -> Result<()> {
               .iter()
               .map(|id| newvcs::commit::Commit::load(&mut store, id).map(|c| message_of(&c).lines().next().unwrap_or_default().to_string()))
               .collect::<Result<_>>()?;
-            let synced = remote::sync(&mut store, &mut ws, AUTHOR)?;
+            let synced = caught_up(&mut store, &mut ws)?;
             // Put on a newer tip, the commits' change is not what their bodies were written of:
             // written again, of the change as it will land.
             if synced.conflicts.is_empty()
@@ -1360,6 +1396,35 @@ fn counted(n: usize, what: &str) -> String {
 /// comes next in them.
 static AS_GIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The sync a publish makes on the way. Where the ref and the commits changed a path in ways
+/// that are not text to merge (a file gone on one side and edited on the other), the sync
+/// touches nothing and says to commit, which a writer whose commits the conditions make does
+/// not do. To a publish that is a stop for the writer, as a clash is: exit 1, the commits kept,
+/// and the way on in the commands such a writer has.
+fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
+  let why = match remote::sync(store, ws, AUTHOR) {
+    Ok(synced) => return Ok(synced),
+    Err(why) => why,
+  };
+  // Beside Git a publish rebuilds nothing, and the writer there commits: the sync's own words.
+  let Some(paths) = remote::unmergeable(&why).filter(|_| !newvcs::colocated::shared(&ws.root)) else { return Err(why) };
+  println!("{paths}");
+  let name = ws.remote_ref.as_deref().unwrap_or("<ref>");
+  // Who commits it: the conditions, where the workspace declares some and has what passes them
+  // committed (`[commit] each`). Where it declares none `nv checkpoint` has nothing to run and
+  // says so, and where they only run it commits nothing: there the writer commits.
+  // And where the file that declares them is itself one of the paths, what it says here is not
+  // what it says once it is as the ref has it (gone, it declares none): the writer commits.
+  let theirs = paths.rsplit(": ").next().is_some_and(|named| named.split(", ").any(|path| path == "nv.toml"));
+  let conditions =
+    !theirs && newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|config| !config.checks.is_empty() && config.commit_each);
+  let committed = if conditions { "have that committed (`nv checkpoint <dir>`)" } else { "commit that (`nv commit <dir> <message>`)" };
+  eprintln!(
+    "nv: the commits are made, and not pushed, and nothing was touched. To go on: `nv fetch <dir>`, then make each of those paths what the ref has (`nv git show origin/{name}:<path> > <path>`, or remove the path where the ref has none), {committed}, and `nv publish` again; the change is then made again, on top. Or set the unpushed work aside with `nv restore <dir> pushed`, which says under which id it is kept."
+  );
+  std::process::exit(1);
+}
+
 fn describe(s: &remote::Synced, root: &Path) -> String {
   let nothing = s.commits == 0
     && s.written == 0
@@ -1621,7 +1686,23 @@ fn main() -> ExitCode {
   // Output cut short by `| head` is the reader's choice, not a failure to report.
   // SAFETY: called once, before any thread or output exists.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-  let args: Vec<String> = std::env::args().skip(1).collect();
+  // An argument that is not text is not one nv takes, beside Git either: said, and nothing done.
+  let mut args: Vec<String> = Vec::new();
+  for given in std::env::args_os().skip(1) {
+    match given.into_string() {
+      Ok(text) => args.push(text),
+      Err(given) => {
+        let as_git = args.first().is_some_and(|a| a == "git");
+        let which = given.to_string_lossy();
+        if as_git {
+          eprintln!("nv: an argument that is not UTF-8 (`{which}`) is not supported");
+        } else {
+          eprintln!("nv: an argument is not UTF-8: `{which}`");
+        }
+        return ExitCode::from(if as_git { 125 } else { 2 });
+      }
+    }
+  }
   // A limit that is not a number is not taken as the default: said, and nothing done.
   if let Some(why) = newvcs::limits::given_wrongly() {
     let as_git = args.first().is_some_and(|a| a == "git");
@@ -1775,7 +1856,22 @@ fn main() -> ExitCode {
     }
     _ => None,
   };
-  match run(&args) {
+  // A command that only looks, and may say a great deal, holds the workspace while it reads and
+  // not while somebody reads what it says (a pager left open held it against every other
+  // command): what it says is kept, and written when the workspace is let go of.
+  if matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
+    newvcs::output::keep();
+  }
+  let done = run(&args);
+  // (For a test to have the command's time run out here, with what it found not yet written.)
+  newvcs::limits::pause_at("found");
+  drop(_lock);
+  // What it said and could not write is how it ends, where it had otherwise done what was asked.
+  let done = match (done, newvcs::output::settle()) {
+    (Ok(()), Err(why)) => Err(why),
+    (done, _) => done,
+  };
+  match done {
     Ok(()) => ExitCode::SUCCESS,
     // Git's push says it was refused with 1, as its other failures to do what was asked.
     Err(e) => {

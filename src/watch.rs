@@ -37,8 +37,14 @@ fn watch_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
   (unsafe { libc::flock(file.as_raw_fd(), how) } == 0).then_some(file)
 }
 
+/// Whether a watcher lives: whether its lock is held. Asked with a lock that others who ask can
+/// hold at the same time, so that two commands asking at once do not take each other for a
+/// watcher; only a watcher holds it alone.
 pub fn alive(root: &Path) -> bool {
-  root.join(".nv").join("watch.lock").exists() && watch_lock(root, false).is_none()
+  use std::os::fd::AsRawFd;
+  let Ok(file) = std::fs::File::options().append(true).open(root.join(".nv").join("watch.lock")) else { return false };
+  // SAFETY: the descriptor is open for as long as `file` is.
+  unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
 }
 
 /// Whether the workspace is meant to be watched: someone started a watcher
@@ -176,8 +182,21 @@ pub fn settle(root: &Path) -> bool {
 pub fn watch(root: &Path, author: &str) -> Result<()> {
   let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
   Workspace::open(&root)?;
-  // One watcher to a workspace, and the lock is how others know it lives.
-  let Some(_alive) = watch_lock(&root, false) else { return Err(format!("{} is watched already", root.display())) };
+  // One watcher to a workspace, and the lock is how others know it lives. A command that is
+  // asking whether one lives holds the lock for a moment, with others: tried again for a while,
+  // since only another watcher holds it for longer.
+  let asked = Instant::now();
+  let _alive = loop {
+    match watch_lock(&root, false) {
+      Some(lock) => break lock,
+      None if asked.elapsed() < Duration::from_millis(300) => std::thread::sleep(Duration::from_millis(3)),
+      None => return Err(format!("{} is watched already", root.display())),
+    }
+  };
+  // The number an earlier watcher left is nobody's to signal from here on: that watcher is gone
+  // (this one has its lock), and the number may be any process's by now. Until this watcher has
+  // written its own, stopping it finds none.
+  let _ = std::fs::remove_file(root.join(".nv").join("watch.pid"));
   // Whoever started the watcher may stop reading what it says. That is no reason to stop watching.
   // SAFETY: set once, before anything is written.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -276,5 +295,33 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
         let _ = std::fs::remove_file(question);
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Asking whether a watcher lives is not being one: commands that ask at the same moment do
+  /// not find each other. (Each took the watcher's own lock to ask, and so each could be taken
+  /// by another for a watcher: one that was gone was then not started again, and `--stop` sent
+  /// its signal to whatever process had the number a dead watcher left in `watch.pid`.)
+  #[test]
+  fn asking_whether_a_watcher_lives_is_not_taken_for_one() {
+    let root = std::env::temp_dir().join(format!("nv-watch-asking-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".nv")).unwrap();
+    std::fs::write(root.join(".nv").join("watch.lock"), b"").unwrap();
+    let found: Vec<usize> = std::thread::scope(|scope| {
+      let asking: Vec<_> = (0..8).map(|_| scope.spawn(|| (0..4000).filter(|_| alive(&root)).count())).collect();
+      asking.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    assert_eq!(found.iter().sum::<usize>(), 0, "{found:?}");
+    // And a watcher that lives is found by all of them.
+    let held = watch_lock(&root, false).expect("nobody holds it");
+    assert!(alive(&root));
+    drop(held);
+    assert!(!alive(&root));
+    let _ = std::fs::remove_dir_all(&root);
   }
 }

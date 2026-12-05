@@ -35,6 +35,35 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+// Everything said on stdout here goes through `output`, which keeps what a command that only
+// looks says until the workspace is let go of: these stand where the standard ones would.
+macro_rules! println {
+  () => {
+    crate::output::say(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    crate::output::say(line.as_bytes())
+  }};
+}
+#[allow(unused_macros)]
+macro_rules! print {
+  ($($arg:tt)*) => {
+    crate::output::say(format!($($arg)*).as_bytes())
+  };
+}
+macro_rules! eprintln {
+  () => {
+    crate::output::say_aside(b"\n")
+  };
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    crate::output::say_aside(line.as_bytes())
+  }};
+}
+
 /// Exit code for "nv does not speak this".
 const UNSUPPORTED: i32 = 125;
 
@@ -177,12 +206,13 @@ struct Repo {
   store: Store,
   /// Where the command was run, relative to the workspace root.
   prefix: Vec<u8>,
-  /// Held for as long as the repository is open: one writer at a time.
-  _lock: std::fs::File,
+  /// Held for as long as the repository is open: one writer at a time. A command that only
+  /// reads the store from some point on lets go of it there (`let_go`).
+  _lock: Option<std::fs::File>,
 }
 
 fn out(bytes: &[u8]) {
-  let _ = std::io::stdout().write_all(bytes);
+  crate::output::say(bytes);
 }
 
 /// A command killed between moving the workspace to a new commit and moving its branch there
@@ -272,13 +302,21 @@ impl Repo {
         // Git counts its own objects. Those are the ones here that have a Git id, when the history came from Git.
         let objects = store.git_count().max(store.stats.objects);
         ABBREV.store(abbrev_for(objects), std::sync::atomic::Ordering::Relaxed);
-        return Ok(Repo { ws, store, prefix, _lock });
+        return Ok(Repo { ws, store, prefix, _lock: Some(_lock) });
       }
       match dir.parent() {
         Some(parent) => dir = parent,
         None => return fatal(128, "fatal: not a git repository (or any of the parent directories): .nv"),
       }
     }
+  }
+
+  /// The workspace is let go of, for a command that from here on only reads the store, which
+  /// any number read at once, and may say a great deal (a log): another command need not wait
+  /// until somebody has read it all. What it says from here on is written as it comes.
+  fn let_go(&mut self) {
+    self._lock = None;
+    crate::output::let_go();
   }
 
   fn meta(&self, name: &str) -> PathBuf {
@@ -539,13 +577,18 @@ impl Repo {
   }
 
   fn blob_oid(&mut self, id: &Id) -> Res<String> {
+    Ok(hex(&self.blob_id(id)?))
+  }
+
+  /// Git's id of a blob, as its twenty bytes.
+  fn blob_id(&mut self, id: &Id) -> Res<crate::store::GitOid> {
     if let Some(oid) = self.store.git_of(id) {
-      return Ok(hex(&oid));
+      return Ok(oid);
     }
     let bytes = self.store.get(id)?.ok_or_else(|| "a blob is missing from the store".to_string())?;
     let oid = git_hash("blob", &bytes);
     self.store.map_git(Kind::Blob, *id, oid)?;
-    Ok(hex(&oid))
+    Ok(oid)
   }
 
   /// `origin/<ref>` (or `origin`) where the workspace pushes to a ref of nv's: the ref's tip as
@@ -847,7 +890,7 @@ impl Repo {
 /// A path as Git prints it: in double quotes with C escapes when it holds
 /// bytes Git will not print bare. `status` also quotes a path with a space.
 pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
-  let plain = |b: u8| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
+  let plain = printed_bare;
   if path.iter().all(|&b| plain(b)) && !(and_spaces && path.contains(&b' ')) {
     return path.to_vec();
   }
@@ -865,15 +908,28 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
   out
 }
 
+/// A byte Git prints as it is in a path.
+fn printed_bare(b: u8) -> bool {
+  (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\'
+}
+
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
 fn git_ordered(store: &mut Store, dir: &Id) -> Res<Vec<(Vec<u8>, Entry)>> {
-  let mut entries: Vec<(Vec<u8>, Entry)> = store.dir(dir)?.iter().map(|(name, entry)| (name.clone(), *entry)).collect();
-  fn as_git<'a>((name, entry): &'a (Vec<u8>, Entry)) -> impl Iterator<Item = u8> + 'a {
+  let dir = store.dir(dir)?;
+  Ok(in_git_order(&dir).into_iter().map(|(name, entry)| (name.to_vec(), entry)).collect())
+}
+
+/// The same, of a directory that is read: its names where they are, not copies of them.
+fn in_git_order(dir: &crate::manifest::Dir) -> Vec<(&[u8], Entry)> {
+  let mut entries: Vec<(&[u8], Entry)> = dir.iter().map(|(name, entry)| (name.as_slice(), *entry)).collect();
+  fn as_git<'a>((name, entry): &'a (&[u8], Entry)) -> impl Iterator<Item = u8> + 'a {
     name.iter().copied().chain(entry.is_dir().then_some(b'/'))
   }
   // They come in the order of their names, which is Git's wherever no directory is compared.
-  entries.sort_by(|a, b| if a.1.is_dir() || b.1.is_dir() { as_git(a).cmp(as_git(b)) } else { a.0.cmp(&b.0) });
-  Ok(entries)
+  if entries.iter().any(|(_, entry)| entry.is_dir()) {
+    entries.sort_by(|a, b| if a.1.is_dir() || b.1.is_dir() { as_git(a).cmp(as_git(b)) } else { a.0.cmp(b.0) });
+  }
+  entries
 }
 
 fn kind_name(entry: &Entry) -> &'static str {
@@ -1468,6 +1524,23 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
 }
 
 pub fn run(args: &[String]) -> i32 {
+  let code = answered(args);
+  // Whatever held the workspace has let go of it: what was kept to be said is said. Where it
+  // could not be written, the command that had otherwise done what was asked did not answer:
+  // 128, as Git ends on a write to its output that failed.
+  match crate::output::settle() {
+    Err(why) => {
+      eprintln!("{why}");
+      if code == 0 { 128 } else { code }
+    }
+    Ok(()) => code,
+  }
+}
+
+/// The commands that change the workspace: they say what they say as they go.
+const WRITES: &[&str] = &["add", "rm", "mv", "restore", "reset", "commit", "checkout", "switch", "merge", "pull", "push"];
+
+fn answered(args: &[String]) -> i32 {
   let mut args = args;
   let mut at = PathBuf::from(".");
   while let [flag, dir, rest @ ..] = args {
@@ -1563,8 +1636,7 @@ pub fn run(args: &[String]) -> i32 {
   // from them until it is finished (third pass).
   let open = || {
     let mut repo = Repo::open(&at)?;
-    let writes =
-      matches!(command.as_str(), "add" | "rm" | "mv" | "restore" | "reset" | "commit" | "checkout" | "switch" | "merge" | "pull" | "push");
+    let writes = WRITES.contains(&command.as_str());
     // A move of the files cut short (`switch`, `reset --hard`, `merge`) is finished first by a
     // command that writes, and said by one that only looks, which changes nothing.
     if let Some(cut) = workspace::moved_half(&repo.ws) {
@@ -1597,6 +1669,11 @@ pub fn run(args: &[String]) -> i32 {
     }
     Ok(repo)
   };
+  // One that only looks holds the workspace while it reads, not while somebody reads what it
+  // says. (Not `init`, `clone` and `fetch`, which take their time and say how they get on.)
+  if !WRITES.contains(&command.as_str()) && !matches!(command.as_str(), "init" | "clone" | "fetch") {
+    crate::output::keep();
+  }
   let result = permitted(command, &rest).and_then(|()| unhooked(&at, command, &rest)).and_then(|()| match command.as_str() {
     "init" => init(&at, &rest),
     "clone" => clone(&at, &rest),
@@ -2927,8 +3004,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   for (path, entry) in &changes {
     let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
     let Some(bytes) = repo.store.get(&entry.id)? else { continue };
-    let lines = || bytes.split(|&b| b == b'\n');
-    if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
       marked.push(String::from_utf8_lossy(path).into_owned());
     }
   }
@@ -2937,8 +3013,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(
       128,
       format!(
-        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit.",
-        marked.join(", ")
+        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
+        marked.join(", "),
+        crate::drivers::MEANT
       ),
     );
   }
@@ -3449,6 +3526,8 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   let start = repo.resolve(from.unwrap_or("HEAD"))?;
+  // From here on only the store is read, and a history may be long: the workspace is let go of.
+  repo.let_go();
   // Newest first by committer date; of two made at the same second, the one reached first.
   let mut queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id)> = Default::default();
   let mut seen = std::collections::HashSet::new();
@@ -4337,12 +4416,13 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
 
 /// `(path, entry)` for the tree `dir`, in Git's order; below subdirectories too when `recursive`.
 fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into: &mut Vec<(Vec<u8>, Entry)>) -> Res<()> {
-  for (name, entry) in git_ordered(store, dir)? {
+  let dir = store.dir(dir)?;
+  for (name, entry) in in_git_order(&dir) {
     let len = at.len();
     if len > 0 {
       at.push(b'/');
     }
-    at.extend_from_slice(&name);
+    at.extend_from_slice(name);
     if entry.is_dir() && recursive {
       listing(store, &entry.id, at, recursive, into)?;
     } else {
@@ -4353,16 +4433,39 @@ fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into:
   Ok(())
 }
 
-fn entry_line(repo: &mut Repo, path: &[u8], entry: &Entry) -> Res<Vec<u8>> {
-  let oid = match entry.mode {
-    m if m == crate::manifest::MODE_DIR => repo.tree_oid(Some(entry.id))?,
-    MODE_GITLINK => hex(&entry.id[..20]),
-    _ => repo.blob_oid(&entry.id)?,
-  };
-  let mut line = format!("{:06o} {} {oid}\t", entry.mode, kind_name(entry)).into_bytes();
-  line.extend_from_slice(&quoted(path, false));
-  line.push(b'\n');
-  Ok(line)
+/// A line of `ls-tree`, put at the end of `lines`: written where it goes, digit by digit. Made
+/// by `format!` and copied, a line of a large tree cost five allocations and a third of the
+/// command.
+fn entry_line(repo: &mut Repo, lines: &mut Vec<u8>, path: &[u8], entry: &Entry) -> Res<()> {
+  fn hexed(lines: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+      lines.extend_from_slice(&[b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]]);
+    }
+  }
+  // Six octal digits: no mode of a tree's entry has more.
+  lines.extend((0..6).rev().map(|digit| b'0' + ((entry.mode >> (digit * 3)) & 7) as u8));
+  lines.push(b' ');
+  lines.extend_from_slice(kind_name(entry).as_bytes());
+  lines.push(b' ');
+  match entry.mode {
+    m if m == crate::manifest::MODE_DIR => {
+      let oid = repo.tree_oid(Some(entry.id))?;
+      lines.extend_from_slice(oid.as_bytes());
+    }
+    MODE_GITLINK => hexed(lines, &entry.id[..20]),
+    _ => {
+      let oid = repo.blob_id(&entry.id)?;
+      hexed(lines, &oid);
+    }
+  }
+  lines.push(b'\t');
+  if path.iter().all(|&b| printed_bare(b)) {
+    lines.extend_from_slice(path);
+  } else {
+    lines.extend_from_slice(&quoted(path, false));
+  }
+  lines.push(b'\n');
+  Ok(())
 }
 
 fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -4431,12 +4534,12 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut lines = Vec::new();
   for (path, entry) in entries.iter().filter(|(p, _)| wanted(p)) {
     // A path that was asked for by name is told from where the command was run, as Git tells it.
-    let path = if only.is_some() && !by_path { repo.shown(path) } else { path.clone() };
+    let path = if only.is_some() && !by_path { std::borrow::Cow::Owned(repo.shown(path)) } else { std::borrow::Cow::Borrowed(path) };
     if names {
       lines.extend_from_slice(&quoted(&path, false));
       lines.push(b'\n');
     } else {
-      lines.extend_from_slice(&entry_line(&mut repo, &path, entry)?);
+      entry_line(&mut repo, &mut lines, &path, entry)?;
     }
     if lines.len() >= 64 << 10 {
       out(&lines);
@@ -4493,9 +4596,11 @@ fn cat_file(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     (_, Kind::Blob) => out(&repo.store.get(&id)?.ok_or_else(missing)?),
     (_, Kind::Tree) => {
+      let mut lines = Vec::new();
       for (name, entry) in git_ordered(&mut repo.store, &id)? {
-        out(&entry_line(&mut repo, &name, &entry)?);
+        entry_line(&mut repo, &mut lines, &name, &entry)?;
       }
+      out(&lines);
     }
     (_, Kind::Commit) => {
       let commit = Commit::load(&mut repo.store, &id)?;

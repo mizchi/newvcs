@@ -1,7 +1,9 @@
 //! Line endings, as `.gitattributes` asks for them: `text`, `text=auto`,
 //! `eol=lf`, `eol=crlf`, `-text` and `binary`. A file whose rules say CRLF
 //! is written to a workspace with CRLF and read back as LF, so that what is
-//! stored is what Git would store.
+//! stored is what Git would store. Where Git shares the directory, its own
+//! `.git/info/attributes` and the user's attributes file are asked as well,
+//! as Git asks them.
 //!
 //! The attribute files are parsed and their patterns matched by gitoxide
 //! (`gix-attributes`, `gix-glob`). Which rule wins and what it does to the
@@ -56,16 +58,18 @@ enum Name {
 
 /// The macros that may set `text` or `eol`: Git's own `binary` (`-diff -merge -text`) first,
 /// then those the top `.gitattributes` defines (`[attr]<name> <attributes>`); Git takes them
-/// from there and from no file below it. A name defined twice is as its last definition.
+/// from there and from no file below it. A name defined twice is as its last definition. Given
+/// more files than the top one (the user's before it, Git's own after), the later file's
+/// definition is the name's, as the file Git asks first is.
 struct Macros {
   names: Vec<String>,
   said: Vec<Vec<(Name, Said)>>,
 }
 
 impl Macros {
-  fn of(top: &[u8]) -> Macros {
+  fn of(files: &[&[u8]]) -> Macros {
     let mut names = vec!["binary".to_string()];
-    let lines: Vec<_> = gix_attributes::parse(top).flatten().collect();
+    let lines: Vec<_> = files.iter().flat_map(|file| gix_attributes::parse(file).flatten()).collect();
     for (kind, _, _) in &lines {
       if let gix_attributes::parse::Kind::Macro(name) = kind
         && !names.iter().any(|n| n == name.as_str())
@@ -190,6 +194,25 @@ pub struct Eols {
   macros: Option<Macros>,
   /// What a file no rule speaks of is: as it is, unless Git's `core.autocrlf` says otherwise.
   otherwise: How,
+  /// The rules of the files that are not of the tree, where Git shares the directory: Git's own
+  /// (`.git/info/attributes`), asked before the tree's with the path from the top, and the
+  /// user's (`core.attributesFile`), asked after them. Read when the top file is.
+  above: Vec<Rule>,
+  below: Vec<Rule>,
+}
+
+/// The attribute files of a workspace that are not of its tree: `(Git's own, the user's)`.
+/// Only where Git shares the directory: there Git wrote the files by these rules and stores
+/// them by these rules. Elsewhere the files of a workspace are clones of a tree written by the
+/// tree's rules alone, and are read by those.
+fn beyond(root: &Path) -> (Vec<u8>, Vec<u8>) {
+  if !crate::colocated::shared(root) {
+    return Default::default();
+  }
+  (
+    std::fs::read(root.join(".git").join("info").join("attributes")).unwrap_or_default(),
+    crate::git::global_attributes(root).and_then(|file| std::fs::read(file).ok()).unwrap_or_default(),
+  )
 }
 
 /// What `core.autocrlf` of the Git repository in `root`, if there is one, makes of a file with no rule.
@@ -209,15 +232,22 @@ fn configured(root: &Path) -> How {
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {
-    Eols { root: Some(root.to_path_buf()), dirs: HashMap::new(), macros: None, otherwise: configured(root) }
+    Eols {
+      root: Some(root.to_path_buf()),
+      dirs: HashMap::new(),
+      macros: None,
+      otherwise: configured(root),
+      above: Vec::new(),
+      below: Vec::new(),
+    }
   }
 
   /// The rules of the given `.gitattributes` files: `(directory, content)`.
   pub fn of_files(files: impl IntoIterator<Item = (Vec<u8>, Arc<Vec<u8>>)>) -> Self {
     let files: Vec<(Vec<u8>, Arc<Vec<u8>>)> = files.into_iter().collect();
-    let macros = Macros::of(files.iter().find(|(dir, _)| dir.is_empty()).map_or(&[][..], |(_, bytes)| bytes.as_slice()));
+    let macros = Macros::of(&[files.iter().find(|(dir, _)| dir.is_empty()).map_or(&[][..], |(_, bytes)| bytes.as_slice())]);
     let dirs = files.into_iter().map(|(dir, bytes)| (dir, rules(&bytes, &macros))).filter(|(_, rules)| !rules.is_empty()).collect();
-    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs }
+    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs, above: Vec::new(), below: Vec::new() }
   }
 
   /// No file will be converted, whatever its path.
@@ -230,6 +260,8 @@ impl Eols {
     if self.root.is_some() {
       self.dirs.clear();
       self.macros = None;
+      self.above.clear();
+      self.below.clear();
     }
   }
 
@@ -240,8 +272,10 @@ impl Eols {
     let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
     if self.macros.is_none() {
       let top = file(b"").unwrap_or_default();
-      let macros = Macros::of(&top);
+      let (above, below) = beyond(root);
+      let macros = Macros::of(&[&below, &top, &above]);
       self.dirs.insert(Vec::new(), rules(&top, &macros));
+      (self.above, self.below) = (rules(&above, &macros), rules(&below, &macros));
       self.macros = Some(macros);
     }
     if !self.dirs.contains_key(dir) {
@@ -254,19 +288,11 @@ impl Eols {
     if self.none() {
       return How::AsIs;
     }
-    // The file's own directory first, the root last; in a file, the last line first.
-    let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
-    let mut filled = Filled::default();
-    loop {
-      let (dir, relative) = match ends.pop() {
-        Some(end) => (&path[..end], &path[end + 1..]),
-        None => (&path[..0], path),
-      };
+    // In a file, the last line first; a line is matched only where it would say something
+    // not said yet.
+    fn ask(rules: &[Rule], relative: &[u8], filled: &mut Filled, macros: &Macros) {
       let base = relative.rfind_byte(b'/').map(|at| at + 1);
-      self.read(dir);
-      let Some(macros) = &self.macros else { break };
-      for rule in self.dirs.get(dir).map_or(&[][..], Vec::as_slice).iter().rev() {
-        // A line is matched only where it would say something not said yet.
+      for rule in rules.iter().rev() {
         if rule.said.iter().any(|(name, _)| !filled.has(*name))
           && rule.pattern.matches_repo_relative_path(relative.as_bstr(), base, Some(false), Case::Sensitive, Mode::NO_MATCH_SLASH_LITERAL)
         {
@@ -275,7 +301,25 @@ impl Eols {
           }
         }
       }
-      if dir.is_empty() || (filled.text.is_some() && filled.eol.is_some()) {
+    }
+    // Git's own file before any of the tree's; then the file's own directory first, the root
+    // last; the user's file after them all.
+    let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
+    let mut filled = Filled::default();
+    self.read(b"");
+    if let (false, Some(macros)) = (self.above.is_empty(), &self.macros) {
+      ask(&self.above, path, &mut filled, macros);
+    }
+    while !(filled.text.is_some() && filled.eol.is_some()) {
+      let (dir, relative) = match ends.pop() {
+        Some(end) => (&path[..end], &path[end + 1..]),
+        None => (&path[..0], path),
+      };
+      self.read(dir);
+      let Some(macros) = &self.macros else { break };
+      ask(self.dirs.get(dir).map_or(&[][..], Vec::as_slice), relative, &mut filled, macros);
+      if dir.is_empty() {
+        ask(&self.below, path, &mut filled, macros);
         break;
       }
     }

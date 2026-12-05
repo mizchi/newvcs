@@ -247,9 +247,18 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
   ))
 }
 
+const CANNOT_MERGE: &str = "the ref and this workspace both changed, in ways that cannot be merged as text: ";
+
+/// The line of a sync's refusal that names the paths that cannot be merged as text, where
+/// that is what it refused over: for a command that has the sync made on the way, and whose
+/// writer goes on in other words than the sync's.
+pub fn unmergeable(why: &str) -> Option<&str> {
+  why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
+}
+
 fn cannot_merge(paths: &[String]) -> String {
   format!(
-    "the ref and this workspace both changed, in ways that cannot be merged as text: {}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
@@ -743,14 +752,14 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     for (path, entry) in &commit.changes {
       let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK) else { continue };
       let Some(bytes) = store.get(&entry.id)? else { continue };
-      let lines = || bytes.split(|&b| b == b'\n');
-      if lines().any(|line| line == b"<<<<<<< yours") && lines().any(|line| line == b">>>>>>> theirs") {
+      if crate::drivers::holds_both(&ws.root, path, &bytes) {
         // A commit after it does not take the markers out of the one that has them: the commits
         // not pushed are made one again, with the file settled.
         let back = chain.len();
         return Err(format!(
-          "`{}` holds both versions between the markers a sync leaves, in a commit not pushed yet. Nothing was sent.\nA commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again.",
-          String::from_utf8_lossy(path)
+          "`{}` holds both versions between the markers a sync leaves, in a commit not pushed yet. Nothing was sent.\nA commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again. {}",
+          String::from_utf8_lossy(path),
+          crate::drivers::MEANT
         ));
       }
     }
@@ -1301,10 +1310,18 @@ fn arrived_files(ws: &Workspace) -> std::path::PathBuf {
 }
 
 fn note_arrived(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>) -> Result<()> {
+  note_arrived_as(ws, path, entry, None)
+}
+
+/// `note_arrived`, of a file written with both versions between markers of this length: a
+/// fourth word of its line. An arrival finished after a kill looks for the markers it wrote,
+/// whatever length the attributes give the path by then.
+fn note_arrived_as(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>, markers: Option<usize>) -> Result<()> {
   use std::io::Write;
-  let line = match entry {
-    Some((mode, id)) => format!("{} {mode:o} {}\n", hex(path), hex(&id)),
-    None => format!("{} -\n", hex(path)),
+  let line = match (entry, markers) {
+    (Some((mode, id)), Some(markers)) => format!("{} {mode:o} {} {markers}\n", hex(path), hex(&id)),
+    (Some((mode, id)), None) => format!("{} {mode:o} {}\n", hex(path), hex(&id)),
+    (None, _) => format!("{} -\n", hex(path)),
   };
   std::fs::File::options()
     .append(true)
@@ -1330,6 +1347,22 @@ fn arrived(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, Option<(u32, Id
       _ => continue,
     };
     out.insert(path, entry);
+  }
+  out
+}
+
+/// The length of the markers of each file an arrival noted it wrote with both versions, as it
+/// last wrote it.
+fn arrived_markers(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, usize> {
+  let text = std::fs::read_to_string(arrived_files(ws)).unwrap_or_default();
+  let mut out = std::collections::HashMap::new();
+  for line in text.lines() {
+    let mut words = line.split(' ');
+    let Some(path) = words.next().and_then(unhex) else { continue };
+    match words.nth(2).and_then(|markers| markers.parse().ok()) {
+      Some(markers) => out.insert(path, markers),
+      None => out.remove(&path),
+    };
   }
   out
 }
@@ -1785,15 +1818,20 @@ fn arrive_from(
     let (disk_mode, bytes) = workspace::content_at(&ws.root, path).ok()??;
     (disk_mode == mode && crate::store::object_id(Kind::Blob, &bytes) == id).then_some((mode, bytes))
   };
-  let holds_both = |bytes: &[u8]| {
-    let mut lines = bytes.split(|&b| b == b'\n');
-    lines.any(|line| line.starts_with(b"<<<<<<<")) && lines.any(|line| line.starts_with(b">>>>>>>"))
-  };
+  // The length of the markers of each file left with both versions: asked of the attributes
+  // when the file is merged, before anything of the arrival is written (a `.gitattributes`
+  // among it gives the path another length from then on), and of the arrival's own note for a
+  // file it wrote before a kill.
+  let wrote_markers = if resuming { arrived_markers(ws) } else { Default::default() };
+  let mut given: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+  let length_now = |path: &[u8]| crate::drivers::marker_size(&ws_root, path);
   for (path, ours) in &published {
     match theirs.iter().find(|(other, _)| other == path) {
       Some((_, their)) => match (file(ours), file(their)) {
         (Some(ours), Some(_)) if let Some((mode, bytes)) = as_written(path) => {
-          if holds_both(&bytes) {
+          let length = wrote_markers.get(path).copied().unwrap_or_else(|| length_now(path));
+          if crate::drivers::holds_a_marker_of(&bytes, length) {
+            given.insert(path.clone(), length);
             unsettled.insert(path.clone());
           } else {
             merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &bytes, Some(ours.id))? });
@@ -1806,6 +1844,7 @@ fn arrive_from(
               merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &text, Some(ours.id))? });
             }
             Some(_) => {
+              given.insert(path.clone(), length_now(path));
               unsettled.insert(path.clone());
             }
             None => clash.push(name(path)),
@@ -1876,6 +1915,7 @@ fn arrive_from(
           }
         }
         Some((text, false, mode)) => {
+          given.insert(path.clone(), length_now(path));
           outcome.insert(path.clone(), Outcome::Both(text, mode));
         }
         None => clash.push(name(path)),
@@ -2013,11 +2053,15 @@ fn arrive_from(
         && let Ok(disk) = &disk
       {
         match outcome.remove(&path) {
-          // Left for a person, as it was or edited since: still to be settled.
+          // Left for a person, as it was or edited since: still to be settled, and with the
+          // markers it was written with.
           Some(Outcome::Both(..)) => {
             match new {
               Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
               None => index.remove(&path),
+            }
+            if let Some(length) = wrote_markers.get(&path) {
+              given.insert(path.clone(), *length);
             }
             done.conflicts.push(name(&path));
           }
@@ -2059,6 +2103,9 @@ fn arrive_from(
                 Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
                 None => index.remove(&path),
               }
+              if let Some(length) = wrote_markers.get(&path) {
+                given.insert(path.clone(), *length);
+              }
               done.conflicts.push(name(&path));
               continue;
             }
@@ -2069,6 +2116,7 @@ fn arrive_from(
             None => None,
           };
           // Text is merged; a link is not, and its target is never written through.
+          let length = length_now(&path);
           let merged = match (ours, wanted) {
             (Some(ours), Some(theirs)) if ours.mode != crate::manifest::MODE_LINK && theirs.mode != crate::manifest::MODE_LINK => {
               three_way(store, &path, on_disk, ours, theirs)?
@@ -2098,7 +2146,8 @@ fn arrive_from(
                 if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
               });
               std::fs::write(&file, text).map_err(|e| e.to_string())?;
-              note_arrived(ws, &path, Some((mode, written)))?;
+              note_arrived_as(ws, &path, Some((mode, written)), Some(length))?;
+              given.insert(path.clone(), length);
               match new {
                 Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
                 None => index.remove(&path),
@@ -2134,7 +2183,10 @@ fn arrive_from(
         use std::os::unix::fs::PermissionsExt;
         let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string())?;
-        note_arrived(ws, &path, Some((if bits == 0o755 { 0o100755 } else { 0o100644 }, written)))?;
+        // With the length its markers were merged with, where it was merged here: a file taken
+        // as an earlier arrival wrote it has that arrival's.
+        let length = given.get(&path).copied().unwrap_or_else(|| length_now(&path));
+        note_arrived_as(ws, &path, Some((if bits == 0o755 { 0o100755 } else { 0o100644 }, written)), Some(length))?;
         match new {
           Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
           None => index.remove(&path),
@@ -2333,7 +2385,7 @@ compared
   }
   crate::limits::die_at("arrive-written");
   done.conflicts.sort();
-  workspace::set_unsettled(ws, &done.conflicts)?;
+  workspace::set_unsettled(ws, &done.conflicts, &given)?;
   if !done.conflicts.is_empty() {
     // What the files were settled against is named by Git's ids: what Git does not have of
     // those commits' files is brought in first (a store that synced has only what it wrote).

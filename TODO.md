@@ -12,8 +12,9 @@ binary; each item gets a failing test or Git case before its fix.
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
 - [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
-  "An object is read and written without making a zstd context for it"): `ls-tree -r` is twice
-  Git's (a line costs a look into the table of Git ids and three allocations), `reset --hard`
+  "An object is read and written without making a zstd context for it"): `ls-tree -r` is 1.8 to
+  2 times Git's (after a line stopped costing five allocations: what is left is reading the
+  directories, each hashed and each name checked and put in a map), `reset --hard`
   twice where it writes 2,000 files (after it stopped walking the tree five times; ahead of Git
   where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
   `fsck` are ahead of Git.
@@ -28,17 +29,14 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] Where Git defines a driver or an attribute that nv still does not read: `includeIf` under
   `hasconfig:`, and the system's files (`/etc/gitconfig`, `/etc/gitattributes`); and `text` and
-  `eol` from `.git/info/attributes` or the user's attributes file (`merge` and `filter` are read
-  there).
+  `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
+  is a clone of a tree written by the tree's rules; beside Git both files are read).
 - [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
 
 ### From the second pass
 
-- [ ] `conflict-marker-size` is not read: a driver is given `%L` 7, and nv writes markers of 7.
-- [ ] A file whose text holds an example of a sync's markers at the start of lines (documentation)
-  can be committed with `nv git commit` and never pushed.
 - [ ] A `git pull --rebase` that clashes only with an edit not committed speaks nv's verbs, and
   `rebase --continue` there is not spoken (Git refuses the pull over unstaged changes).
 - [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
@@ -60,13 +58,15 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
+- [ ] Seen once in a run of every test at once, as one user, and not again in 15 runs of that
+  suite and 150 of the test under load: `nv commit` beside Git ended without success after
+  saying only that it had taken in Git's commits, with no error
+  (`a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed`). Every way out of that
+  command that is not a signal says why; the tests now say how a command that failed ended.
 - [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
   that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] An undo after a kill that was itself killed after it was done, and before it said so: the
   state it kept is named nowhere but in `nv log`.
-- [ ] In a checkout to a new directory, a file being written when the command is killed before
-  the directory's `.nv` exists is left as `.nv-<pid>-<n>` beside the file. (Under `.nv/writing`
-  the next command that writes removes what a dead process left.)
 - [ ] A list item whose whole text is one of the placeholder words (`- None` in a list of states,
   `- todo` as a column) is taken for a placeholder, and both sides' edits of it are kept.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
@@ -90,7 +90,7 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
-  Git's (19–24 ms against 9).
+  Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
   `git status` with Git's defaults, where on oxc it is ahead. To be measured again on quiet
   hardware before the claim in "What must hold" is called held.
@@ -98,8 +98,6 @@ scripts against the binary; each item gets a failing test or Git case before its
 ### Output
 
 - [ ] `nv pending` can show "checkpoint: unit passed (conditions not run on it)".
-- [ ] A publish that stops over a file the developer removed and the other writer edited exits
-  2, not 1, with advice a developer that never commits cannot follow.
 - [ ] With a writer that never stops, `nv pending --wait` said "settled" while writes still came,
   and said `runner.log` would say why the conditions were not run; it did not.
 
@@ -159,8 +157,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   the target in one twin (3 times in a random campaign, 0 in 300 isolated tries). A push after
   an unheard push answered "0 commits taken" with exit 0 once.
 - [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
-- [ ] A change to `.nv/exclude` made before a workspace's first snapshot by this version is not
-  seen by `--recorded` until something walks: nothing was noted to compare it with.
 
 ## Speed (oxc, 4-core Linux VM; see "Tuning on Linux" in the README)
 

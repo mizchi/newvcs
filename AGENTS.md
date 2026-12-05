@@ -89,8 +89,11 @@ tracked asks about what is tracked.
   not make history noisy. A snapshot never reaches Git, a server or
   `nv git log`; to those it is an uncommitted change.
 - **One writer at a time in a workspace, any number on a store.** Every
-  command holds the workspace's lock while it runs; a watcher holds it per
-  snapshot. Workspaces share a store and append to it at once: an append
+  command holds the workspace's lock while it reads or changes the
+  workspace; a watcher holds it per snapshot. A command that only looks
+  writes what it found after it has let go, and a log lets go once it
+  knows where it starts and reads only the store: nobody waits on a
+  reader that does not read. Workspaces share a store and append to it at once: an append
   holds the segment, takes in what others appended since it last looked,
   and only then writes. Nothing that names an object (a root, a Git id, a
   ref) is written before the object is.
