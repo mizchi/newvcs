@@ -1,0 +1,459 @@
+# The server
+
+The ref everyone pushes to: how pushes land, who may read and write, and where contents are kept.
+
+## Pushing at once
+
+`server/test/e2e.ts`, against the Durable Object under `cf dev` on the same
+laptop. Every writer commits on top of its own last accepted commit and never
+fetches, as an agent in its own workspace would.
+
+| Writers | Pushes | Accepted without a retry | Kept aside as conflicts | Pushes/s | p50 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 400 | 400 | 0 | 212 | 4.0 ms | 14.4 ms |
+| 16, disjoint paths | 1,600 | 1,600 | 0 | 419 | 35.0 ms | 74.0 ms |
+| 64, disjoint paths | 3,200 | 3,200 | 0 | 524 | 117.6 ms | 167 ms |
+| 16, every 10th push on one shared file | 1,600 | 1,450 | 150 | 479 | 31.1 ms | 60.5 ms |
+
+Each push here carries the contents it names, and the server checks that
+every content a commit names is there before it takes the commit. Before
+that check existed the test named contents it never sent, and the same
+table read 723 to 774 pushes a second: those were pushes no workspace
+could have checked out.
+
+A refused push is its writer's to merge and send again. The server keeps
+it aside for whoever wants to see what was refused (`divergent/<ref>`),
+and a ref keeps the newest 64 of them: the older ones leave, with those
+of their commits that no push still kept holds and no ref took. Before
+(#30) each stayed for ever, a row and its commits, which on the last line
+of the table is 150 rows for 1,600 pushes. The contents that came with a
+refused push stay: see ["Not done"](limitations.md).
+
+How the cost of one push grows (`server/test/bench.ts`, medians):
+
+| | 1 | 10 | 100 | 1,000 | 10,000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Commits the writer's base is behind the tip | 5.6 ms | 5.3 ms | 4.6 ms | 4.1 ms | 3.9 ms |
+| Paths changed by the commit, a content each | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
+
+Since the server merges `merge=union` paths, it also keeps every change to
+every path (`path_index`, a row beside the one it had), to check what a push
+says a path was at its base. Measured on a 4-core Linux VM, the code before and
+after run back to back, twice each (the VM is far slower than the machine of
+the table above, for both): a push of 1,000 paths 653 to 732 ms before and 722
+to 724 after, of 10,000 paths 35.5 to 38.8 s before and 35.9 to 38.8 s after;
+64 writers on one repository 126 to 128 pushes a second before and 107 to 111
+after, which is the row. On 8 and 64 repositories, 124 to 128 before and 110 to
+128 after.
+
+How far behind a writer is does not matter: the server keeps, for each path,
+the position at which it last changed, and looks up the pushed paths. What a
+push costs is its own paths, each a row written and a content hashed.
+Spreading 64 writers over 1, 8 or 64 repositories gave the same 515 to 557
+pushes a second, because the local
+runtime is one process; whether separate Durable Objects scale apart in
+production has not been measured.
+
+Through `nv` on the playwright store a push takes 13 to 27 ms: one request
+carrying the commit and the contents it names, answered with what the ref
+went through meanwhile. A sync with nothing to do takes 10 ms, and a
+workspace's first contact with a ref 23 to 52 ms (it asks the server where it
+stands instead of walking the history).
+
+After each run the ref's history is one line (each commit's parent is the
+commit before it), every commit's id is the hash of its bytes, and accepted
+plus kept-aside equals pushed. These are local numbers: there is no network
+and no replication in them. In production a Durable Object confirms each
+write with three of five followers before answering.
+
+`tests/remote.rs` runs three workspaces, each with its own store and its own
+import of one Git history, against that server: one holding everything, one
+holding a single directory, one arriving late. They push in turn and at
+cross purposes, one of them is refused over a file both changed, and the
+commit they end on is exported to Git and passes `git fsck`.
+
+What a push and a sync promise, each with a test in `tests/remote.rs` or
+`server/test/e2e.ts`, and each there because a reviewer broke the version
+before:
+
+- **A push of several commits is one request and lands whole or not at
+  all.** Its paths, all of them together, are checked against everything
+  the ref took since the chain's base. Sent a commit at a time, the second
+  commit's parent was by then the tip, nothing was checked, and it wrote
+  over a change it had never seen.
+- **A push that is sent again gets the answer it got.** The server keeps,
+  for the last commit of each push that landed, where it landed. A writer
+  that was killed before it heard back repeats the push and goes on.
+- **A ref started by a workspace holds every commit made since the
+  workspace was**, not only the newest; the workspace remembers the commit
+  it was made at.
+- **A push that is refused has a way out, and it is `nv sync`.** Files both
+  sides changed are merged as text, by the code `git merge` uses
+  (`gix-merge`). Where the two changed different lines the result is the
+  workspace's change on top of theirs, and the push then goes through.
+  Where they changed the same lines the file is left holding both versions
+  between Git's markers, as a change not yet recorded, unless
+  `.gitattributes` gives it `merge=union` (below); the sync exits 1,
+  as `git pull` does, and `nv commit` refuses while a file from that sync
+  still holds the markers. A file that has both a line `<<<<<<< yours` and
+  a line `>>>>>>> theirs` is taken for one whoever wrote them: text that
+  shows a sync's markers at the start of lines (documentation of nv) is
+  not committed or pushed as it is. The way out is Git's, for its own
+  markers: the attribute `conflict-marker-size`. The markers of a path are
+  as long as it says (`doc.md conflict-marker-size=32` in
+  `.gitattributes`), for a sync and for `nv git merge`, a driver is told
+  that length (`%L`), and a file is taken for unsettled by markers of that
+  length only: lines of seven are text there. The refusals say so. The
+  attribute is read from the files on disk, as `merge` is, when a command
+  writes or looks for markers, and a marker is 255 long at most (the
+  merge borrowed from gitoxide counts in a byte; Git has no limit). What cannot be merged as text (a file one side
+  removed, a binary file, a file `.gitattributes` says is not merged)
+  stops the sync with nothing touched. The way on
+  from there is `nv restore <dir> pushed`: the workspace goes to the ref
+  as it last saw it, and what it had beyond that (commits not pushed,
+  snapshots, the files) is set aside under an id it prints, to be read
+  with `nv since` or written out beside the workspace with `nv checkout`.
+- **A list every writer adds to need not be a conflict.** A file of
+  entries, one to a line (imports, a changelog, names exported), meets
+  the same lines changed by every writer after the first, though no two
+  disagree. Given `merge=union` in `.gitattributes`, as Git users give a
+  changelog, a sync keeps both sides' lines and goes on. Union is only
+  right where each entry is a line of its own and order does not matter:
+  two writers who each wrote `__all__ = ["theirs"]` on one line get both
+  lines, and the second assignment wins. Where the conditions run behind
+  writes (`auto`), they are run on what a sync or a push made, so that
+  `nv pending` says whether the merged commit passes; a union that went
+  wrong is caught there, when the conditions look at it. A sync that put
+  a commit of the workspace's own on a newer tip says so, and where to hear
+  how they end; without `auto`, it says they have not run on it.
+- **The server merges such a list itself, and the push lands.** A push
+  refused only over paths `merge=union` gives would cost its writer a sync
+  and a second push, every writer after the first, every time. So a push
+  says, of each such path it changes, what the path was at its base and
+  what the `.gitattributes` above it said there, and sends those contents
+  with it. Where the ref clashes only on such paths, the server merges each
+  one, commit by commit, on what the ref has, with the code a sync uses
+  (`src/union.rs`, compiled to WebAssembly in `server/merger`, so that the
+  bytes are the same), and the push lands with the merged contents. `nv
+  push` names the paths; the workspace is brought to what landed, and a
+  later sync knows the commits for its own though their contents differ.
+  What the pusher says is checked against the ref's own history wherever
+  it has one: what a path was at the base, the rules at the base. Where the
+  ref has none (the path is as it was before the ref began), it is taken
+  on the pusher's word. That gives a writer nothing it could not have by
+  syncing and pushing whatever it liked on top, and a union never drops a
+  line of anyone's. Not merged, and refused as before: rules that changed
+  on the ref since the base or change in the push, a path removed, a mode
+  changed, a binary file, a content the repository was not sent, a
+  directory moving above or below the path, and a ref that began before
+  the server indexed every change to every path (one row per path a commit
+  changes, beside the row it had). A merged push writes the bucket twice:
+  the contents it brought, then the merged ones. A file over 256 KiB is
+  not merged here: the push is refused and its writer's sync merges it, so
+  that no push holds the server for longer than a moment. Where pushes
+  arrive at once, a merge made on a tip that moved is made again, up to
+  sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
+  read as Git reads them, here and in a sync: set, a macro says what its
+  attributes say; defined anywhere but the top file, it is not one. A
+  file new on both sides, which the ref's history says was not there at
+  the base, is merged on nothing, as Git and a sync merge it.
+- **What a workspace pushed is its own work, not a change of someone
+  else's.** A file committed, edited again and then pushed stays as
+  edited, the edit an unpublished change on the commit; a file committed
+  and then removed stays removed. The first version compared the pushed
+  commit with the files as if another writer had made it: a conflict with
+  oneself, a deletion undone, a push of bytes reported refused that had
+  landed.
+- **A workspace moved back catches up; it does not take back.** After a
+  reset to an older commit the workspace asks the server where that
+  commit stands, and a sync brings what the ref has since. Before, the
+  difference was read as the workspace having removed those files, and
+  its next push removed them for everyone.
+- **A sync can be undone, and undone means undone.**
+  `nv restore <dir> before-sync` puts back the files as they were, a file
+  that was never recorded among them, and what the workspace believed of
+  the ref, so that a push is refused again as it was. Going back to a
+  state from before the last sync any other way is refused: the first
+  version printed that state's id and invited a plain `restore` to it,
+  which put the old files on top of the new commits, and the next commit
+  and push then removed the other writer's work for everyone without a
+  word. A reviewer followed the invitation and found that. The price is
+  that a mark made before a sync is no longer somewhere to go back to;
+  and once the workspace has pushed, there is no sync left to undo.
+- **Nothing moves while a file is unsettled.** Until the files a sync left
+  with both versions are edited and committed, `nv sync` and `nv push`
+  refuse, as `git pull` does. A second sync used to forget which files
+  those were, and the next commit and push published the markers.
+- **A merge keeps what each side did to a file's mode** as well as to its
+  text: one side making a file executable and the other editing it gives
+  an executable file with the edit.
+- **A sync that is killed is finished by the next one.** Before it writes
+  the first file it notes which tip it is arriving at (`.nv/arriving`);
+  whoever finds the note completes that arrival from what is recorded,
+  rather than taking half-written files for the workspace's own work. Forty
+  pushes killed at a random moment each, with another writer moving the
+  ref in between, all recover by `nv push || (nv sync && nv push)`.
+- **`nv export` after a sync fetches what it lacks.** A sync brings the
+  contents of the tip, not of every commit on the way; writing that
+  history into Git needs Git's id of each version, so the missing ones are
+  fetched then.
+
+The server still compares paths, not lines: two writers who change
+different functions of one file do not both land without a retry. The
+second is refused, syncs (which merges) and pushes again. That is one
+round trip more than Git's `pull --rebase`, and it is the writer's client
+that does the merging, where the files are.
+
+## Who may read and who may write
+
+The server took anything from anyone who could reach it
+(mizchi/newvcs#29). Every request bears a key now
+(`Authorization: Bearer <key>`), and the server looks at it before it
+reads anything else of the request.
+
+- **The server's own key** is a secret of the deployment, `NV_ADMIN`, of
+  twenty characters or more. Whoever bears it may do anything in every
+  repository, and it alone makes keys. A server given no such secret
+  answers every request with 503: a deployment that forgot it is closed,
+  not open. (`pnpm dev` writes one into `.dev.vars` for the local server,
+  `local-dev-key-not-a-secret`, which is what the tests bear.)
+- **A key of a repository** may read it, or read it and write to it.
+  `nv grant <url> <label> read|write` asks the server to make one: 32
+  random bytes, said once in the answer and kept on the server only as
+  their SHA-256, under the label. `nv keys <url>` lists labels and what
+  each may do; `nv revoke <url> <label>` takes one back, and the next
+  request with it is refused; granting a label again replaces its key.
+  A key opens nothing in a repository it was not given.
+- **The same key for a second repository**: `nv grant <url> <label>
+  read|write <url-of-the-other>` gives the key that has the label there
+  the label here too, by its hash. That is how one person has one key
+  on a server, and how `adopt/trees?from=` is allowed: taking contents
+  over from another repository by naming their ids needs a key that may
+  write to the one and read the other. It asked no permission before.
+  A `from` that is not `/<owner>/<repo>` is refused (400): spelled any
+  other way it was taken for no source at all and went past the check,
+  which a reviewer given two keys and the server's address found. It
+  took nothing over, so nothing was read; it is refused so that it
+  never can be.
+- **Reading** is everything that changes nothing (`since`, `refs`, `log`,
+  `locate`, `fetch`, a GET of an object); **writing** is `push`, `adopt`
+  and the upload of a large file. A key that may only read gets 403 on a
+  push before its body is read, so nothing of it reaches the bucket.
+
+Whoever has no key cannot make the server keep anything. Asking whether
+a key opens a repository stores nothing: a repository's tables are made
+when someone with a key first needs them, where before any request for
+any name made them (74 KB each on the local server; an empty 4 KB file
+now, which is the local server's own doing).
+
+On the client a key is kept outside every workspace, because a workspace
+is cloned, forked and handed around: `nv key <url>` reads it from
+standard input (so that it is in no shell history and no list of
+processes) and keeps it in `~/.config/nv/keys` (`NV_KEYS` names another
+file), which is created for its owner alone and is not used at all while
+others may read it. A request bears the key kept for the longest address
+it is under: a repository, an owner, or a whole server. `NV_TOKEN` gives
+one to a single command. A key is never sent over plain http to another
+machine: the command refuses before it sends anything.
+
+```
+printf '%s\n' "$NV_ADMIN" | nv key https://nv.example.com     # the deployer, once
+nv grant https://nv.example.com/me/project ann write > ann.key  # and hands ann.key to Ann
+nv key https://nv.example.com/me/project < ann.key              # Ann, once
+nv clone https://nv.example.com/me/project main
+```
+
+What it costs: the server asks the repository's object whom a key
+belongs to before it does anything, one more round trip to it. With
+`server/test/bench.ts` cut down to its second row (31 pushes each, three
+runs, the local server on a 4-core Linux VM, far slower than the machine
+of the table in ["Pushing at once"](#pushing-at-once)): a push of one path took 24.9, 28.2
+and 29.7 ms before; 24.3, 29.7 and 31.1 ms with the server's own key,
+which is compared without asking the repository; 30.8, 33.6 and 34.4 ms
+with a key of the repository. About 4 ms a request here, the same for a
+push of 1,000 paths (539 to 634 ms before, 575 to 606 after). Keeping
+the answer in the worker for some seconds would take it away, and a key
+taken back would open the repository for those seconds: not done.
+
+Speaking https at all was missing from the client: `ureq` was built
+without TLS, so a deployed server could not have been reached. It is
+built with `rustls` and the system's certificates now (`SSL_CERT_FILE`
+too), and each request goes through the proxy `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY` names for it, except to this machine and to
+hosts `NO_PROXY` names. Tried against three public https hosts through a
+proxy that re-signs with a CA of its own: each answered 404, and `nv
+clone` said the ref is not there. The price: 127.9 s to 141.6 s to
+build from clean (the same VM), 4.87 MB to 6.19 MB stripped, and a
+dependency tree of 464 lines where it was 393.
+
+A reviewer who did not write it was given the server's address, a key
+that reads one repository and one that writes to it, and told to read or
+write another repository, to write with the reading key, to reach
+`keys/` without the server's own key, and to make the server store
+anything with no key or a made-up one. About 85 requests: odd spellings
+of the path, every method, headers that proxies honour, two
+`Authorization` headers, uploads of 2 MB with no key. None got through,
+and a repository that exists answered as one that does not. The one
+thing found is the `from` above. (A `HEAD` that took six seconds was
+`curl -X HEAD` waiting for a body: `curl -I` is answered in 60 ms.)
+
+Not done: a key that expires; a key for one ref, or for reading some
+paths and not others; a limit on how much or how often a key may write;
+a record of which key pushed which commit; a key anyone may read a
+public repository with.
+
+## Where the server keeps contents
+
+The server kept each file's content as an object of its own in the bucket,
+under the repository's name, and every byte went through the worker. It
+now keeps two kinds of object, both named by what is in them and so
+written once:
+
+- `packs/<hash>`: the contents that came with one push, end to end. Where
+  each is in the pack is a row in the repository's own table.
+- `objects/<id>`: one content by itself, for what a writer sends outside a
+  push because it is large (a megabyte or more). It is streamed into the
+  bucket and hashed on the way, and never held whole.
+
+Names are not per repository, so the same content is stored once for all
+of them. What a repository may read is what its table says it was given:
+another repository asking for the same id gets a 404 until it has sent the
+bytes itself. Knowing a hash is not having the content.
+
+Against a local `cf dev`, the same requests before and after:
+
+| | one object per file | packs | packs, compiled hash |
+| --- | ---: | ---: | ---: |
+| Push of 200 small files: writes to the bucket | 200 | 1 | 1 |
+| Push of 200 small files (335 KB) | 99 ms | 46 ms | 21 ms |
+| Fetch of those 200 | 54 ms | 15 ms | 14 ms |
+| Push of 2,000 small files (3.5 MB) | 1,195 ms | 392 ms | 157 ms |
+| Fetch of those 2,000 | 1,584 ms | 103 ms | 100 ms |
+| 8 MB by itself | 597 ms | 362 ms | 106 ms |
+| 256 MB by itself | 9.9 s | 11.4 s | 3.0 s |
+
+The times are of a simulation on one machine, where a write to the bucket
+costs no network; the count of writes is what carries over, since the real
+bucket is billed and rate-limited per operation. Locally nothing stops a
+worker from holding 256 MB, so the old server passes the last row where a
+deployed one would not; after the same requests its `workerd` held 1.6 GB
+against 0.9 GB for the new one, which is suggestive and no more.
+
+The last column is the same server with its hashing changed. The first two
+hash in JavaScript, which the local runtime does at about 25 MB a second,
+and that was most of a push and nearly all of a large upload. The server
+now hashes with the `blake3` crate nv itself uses, compiled to WebAssembly
+with SIMD (`server/hasher`, 28 KB as `server/src/blake3.wasm`, rebuilt by
+`pnpm run build:hasher`): 2.2 GB a second in node against 98 MB a second
+for the JavaScript one there. With the hash left out altogether the 256 MB
+upload still takes 2.75 s, so what is left is the stream and the local
+bucket. The compiled side allocates nothing and holds one hasher; a
+content being hashed while another arrives has its 1.9 KB of state kept on
+the JavaScript side, so an upload that is abandoned leaves nothing behind.
+A test hashes the same bytes with both, at sizes around every boundary and
+in pieces of any size.
+
+`nv push` sends a file of a megabyte or more by itself ahead of the push
+that names it, and `nv sync` fetches such files one by one; a test pushes
+fifty small files and one of 3 MB and finds one pack and one object in the
+bucket.
+
+### Compressed, one content at a time (#30)
+
+The server kept every content as it is. For the last 300 commits of oxc
+that is 207.5 MB, where Git's pack of the same commits is 16.9 MiB. A
+client now sends each content of a push as a zstd frame where the frame
+is the smaller (`?z=1`: a byte that says how, and for a frame how many
+bytes it holds), the server keeps the frame as it came, and hands it back
+as a frame to a client that asks for frames. The server never compresses.
+It reads a frame for three things: to work out the name of what is in it,
+which is still never taken on anyone's word; to merge a `merge=union`
+path; and to answer a client that does not take frames.
+
+A ref started from nothing, given oxc's last 300 commits with a push
+each and then cloned three times (a 4-core Linux VM, the local `cf dev`,
+both binaries against the same server):
+
+| | as it is | frames |
+| --- | ---: | ---: |
+| What the bucket holds of 18,754 contents | 207.5 MB | 35.2 MB |
+| The first push, the whole tree (17,535 files, 87 MB) | 9.7 s | 7.9 s |
+| The other 299 pushes together | 33.1 s | 28.9 s |
+| A clone | 6.1–6.5 s | 4.9–5.1 s |
+
+Nothing is slower for it: there is less to send, to hash on the way in
+and to write. A push of contents sent as they are, which the server's own
+tests still make, costs what it did (`bench.ts`, one path: 24–31 ms
+before, 23–27 ms now; a thousand paths: 538–582 ms before, 476–486 ms
+now, on the same VM, where the numbers of the table further up are from
+a faster machine).
+
+What a frame may be is decided before it is read. It says how large its
+content is and how much memory reading it takes; a frame that holds more
+or less than was said of it, that has bytes after it, that needs a
+dictionary, or that asks for a window of more than 16 MB is refused, and
+a content sent compressed is 16 MB at most. A frame of 2 KB that unpacks
+to 64 MB is refused after the megabyte it was said to be, not after 64.
+The client holds a server's answer to the same: `tests/lying_server.rs`
+has a server say a byte more, a byte less, eight megabytes of nothing
+and no frame at all, and nothing is written. The decoder is `ruzstd`
+0.8.3 compiled to WebAssembly (`server/unpacker`, 64 KB as
+`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`): 261 MB
+a second in node, checked against Node's own zstd at three levels.
+
+Large is now what is large as it is sent. A snapshot of 1.7 MB is a frame
+of some tens of kilobytes and goes with the push; before, each version of
+it went to the bucket by itself, whole (21 of the 300 commits' contents,
+30 MB of the 207). A file whose frame is a megabyte or more still goes by
+itself and is kept as it is.
+
+Not done: one content is compressed by itself, so two versions of a file
+share nothing, which is where Git's pack is half the size; a large file
+sent by itself is not compressed; contents the server took before this
+stay as they are. A server from before this takes each frame for a
+content and refuses every push of a new client ("names contents this
+repository was not sent"), and the client says so; a new server takes
+both.
+
+### What a ref may hold, and what a push looks like
+
+What the fifteenth round's server reviewer asked to have written down:
+
+- **Names.** Two names are one on a ref, and the second is refused, when
+  a file system that folds them takes them for one: case folded in full
+  (`ß` and `SS`, `ı` and `I`), composed and decomposed characters (APFS,
+  HFS+), the characters HFS+ leaves out of a name (U+200C to U+200F,
+  U+202A to U+202E, U+206A to U+206F, U+FEFF), and what NTFS drops or
+  stops at (dots and spaces at the end, a `:` and what follows). The check
+  of `.git`, `.nv` and a link at `.gitmodules` folds further, through
+  Unicode compatibility (`ｇｉｔ`) and NTFS's short names (`GIT~1`),
+  since a name that is any of those to some program is refused whether or
+  not a file system takes it so; two names of one ref are compared only
+  as file systems compare them. A backslash, a `:` stream, and NTFS's
+  reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
+  Windows, and Git takes them.
+- **A file where a directory is to be.** A change at `x/y` where the ref
+  has a file `x` replaces the file: `x` is gone from the tree that
+  follows, as when Git writes a directory where a file was.
+- **A rename only in case** (`README` to `readme`) in one commit is a
+  removal and an addition, and is pushed as one; two commits that each
+  hold one of the spellings, the first never removed, are refused.
+- **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
+  its body frames (a little-endian u32 of the length, then the bytes):
+  the `M` commits, oldest first, each on the one before; with
+  `stated=1`, one frame of JSON saying, for the paths the commits change
+  that `.gitattributes` merges by union, what each was at the chain's
+  base and the rules above it, so that the server can merge them; then
+  the contents the commits name. With `z=1` each content's frame (its
+  u32 counts what follows) starts with a byte: 0, and the bytes as they
+  are; or 1, a little-endian u32 of how many bytes the content holds
+  unpacked (not the length of what follows it), and the zstd frame, to
+  the frame's end. A zstd frame is one with nothing after it, no
+  dictionary, no checksum, a window of 16 MB at most, and exactly the
+  bytes it said it holds; anything else is refused (`server/unpacker`).
+  A client takes a frame the server hands it when it unpacks to exactly
+  the bytes it was said to hold, 16 MB at most, and those hash to the
+  content's name; what the server took, a client can read.
+- **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
+  the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
+  where no key has that label.

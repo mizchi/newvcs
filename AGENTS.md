@@ -22,13 +22,13 @@ hold", the change is wrong.
    store byte for byte as it found it, damaged or not.
 
 The order is the priority. When two of these pull apart, the lower number
-wins, and the README says what was given up.
+wins, and the documentation (`docs/`) says what was given up.
 
 ## What must hold
 
 Each line is a property with a number behind it. A change that moves a
 number the wrong way by more than 5% is not done until it is explained in
-the README or undone. "Tree" means the files of one commit.
+the documentation (`docs/`) or undone. "Tree" means the files of one commit.
 
 ### Cost
 
@@ -273,7 +273,7 @@ Every adoption follows the same steps:
    Check that both walk the same files before believing a difference.
 4. If a number in "Cost" moved, tune until it is back, or write down why
    it is worth it.
-5. Record before and after in the README, with clean build time, stripped
+5. Record before and after in the documentation (`docs/performance.md`), with clean build time, stripped
    binary size and dependency count when a crate is added.
 
 The first version of the `gix-ignore` change cost 4 ms on a 62 ms `status`,
@@ -297,7 +297,7 @@ because the borrowed code is known to be good.
 ## How it is checked by someone else
 
 Before a release, and after any change to how commands behave, reviewers
-who did not write the code are given the binary, the README and a use case,
+who did not write the code are given the binary, the documentation and a use case,
 and asked to find where it is slower than Git, where it is less safe, and
 where it is wrong. They are told that a reproduction of a failure is worth
 more than a confirmation. The first round found a lost update on the
@@ -315,10 +315,10 @@ what the reviewer thought of, and what is left is what nobody thought of.
 
 - Tests first: the case or test fails, then the code makes it pass.
 - `pkf run ci` passes before work is called done.
-- A number in the README was measured, on the machine and inputs it names.
+- A number in the documentation was measured, on the machine and inputs it names.
   Change the code that produced it and the number is measured again or
   marked as older than the change.
-- Limits go in the README under "Not done" or beside the feature, in plain
+- Limits go in `docs/limitations.md` ("Not done") or beside the feature, in plain
   words, when they are found.
 - Benchmark data lives in a scratch directory outside the repository and is
   removed as soon as its numbers are written down.

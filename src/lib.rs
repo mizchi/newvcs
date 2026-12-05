@@ -59,7 +59,7 @@ pub type Result<T> = std::result::Result<T, String>;
 /// machine that goes down keeps it. On macOS `fsync` leaves it in the drive's cache; `F_FULLFSYNC`
 /// is what reaches the disk there. Only at the edges (a commit, a push, a note, before a file nv
 /// tracks is written over), never on the way a snapshot records: see "A machine that goes down" in
-/// the README.
+/// `docs/safety.md`.
 pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
   #[cfg(target_os = "macos")]
   {

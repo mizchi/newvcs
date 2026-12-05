@@ -3,7 +3,7 @@
 ## From the thirteenth round
 
 Found by the thirteenth round of independent review and not fixed yet (the rest is fixed and
-listed in the README under "The thirteenth round"). The reproductions are scripts against the
+listed in `docs/review-history.md` under "The thirteenth round"). The reproductions are scripts against the
 binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
@@ -13,7 +13,7 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
-- [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (README,
+- [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (`docs/review-history.md`,
   "An object is read and written without making a zstd context for it"): `ls-tree -r` is 1.8 to
   2 times Git's (after a line stopped costing five allocations: what is left is reading the
   directories, each hashed and each name checked and put in a map), `reset --hard`
@@ -70,7 +70,7 @@ binary; each item gets a failing test or Git case before its fix.
 ## From the twelfth round
 
 Found by the twelfth round of independent review and not fixed yet (the rest of what it found is
-fixed, and listed in the README under "The twelfth round"). The reviewers' reproductions were
+fixed, and listed in `docs/review-history.md` under "The twelfth round"). The reviewers' reproductions were
 scripts against the binary; each item gets a failing test or Git case before its fix.
 
 ### Slower than Git
@@ -80,7 +80,7 @@ scripts against the binary; each item gets a failing test or Git case before its
   Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
 - [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
   `git status` with Git's defaults, where on oxc it is ahead. After the untracked look stopped
-  copying and hashing every path three times (README), 27.4 ms against Git's 21.3–23.9 on 17,000
+  copying and hashing every path three times (`docs/review-history.md`), 27.4 ms against Git's 21.3–23.9 on 17,000
   files in 850 directories, 4 cores: 73.9 million instructions against Git's 37.4 (callgrind).
   What is left: `status_at` copies every index path for its list of what to compare (the index
   is moved into `finish`, so the list cannot borrow from it), and a directory's names are each
@@ -97,7 +97,7 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 Defects found by the eleventh round of independent review and not fixed yet. Most severe
 first within each group. Each one gets a failing test before its fix (AGENTS.md), and moves
-to "What reviewers found" in the README when it is fixed. What was fixed is listed there, under
+to [`docs/review-history.md`](docs/review-history.md) when it is fixed. What was fixed is listed there, under
 "What the eleventh round found and is now fixed".
 
 ## Data loss
@@ -105,7 +105,7 @@ to "What reviewers found" in the README when it is fixed. What was fixed is list
 Nothing known. The one seen once (an old set-aside state restored after a killed `nv restore
 pushed`, and the next commit undid others' values) needs what the fifteenth round fixed: a
 setting aside killed half-way left the ref's files on the workspace's own commit, and a restore
-killed half-way was recorded as it stood (README, "The fifteenth round"). `formal/loss` finds
+killed half-way was recorded as it stood (`docs/review-history.md`, "The fifteenth round"). `formal/loss` finds
 both, and nothing else, within its bounds.
 
 ## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
@@ -134,7 +134,7 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   reported file, so the rest shows as added since.
 - [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
 
-## Speed (oxc, 4-core Linux VM; see "Tuning on Linux" in the README)
+## Speed (oxc, 4-core Linux VM; see ["Tuning on Linux"](docs/performance.md#tuning-on-linux) )
 
 - [ ] Publishing beside Git: `nv commit --recorded` 79 ms against `git commit -qam` 37 ms. Git's
   index is written twice (`git add` into nv's copy, then Git's commit, 17 ms each for 2 MB);
@@ -169,7 +169,7 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   runner (a reviewer's, not confirmed): the condition is in a process group of its own, and
   nothing stops it when the runner is gone.
 - [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed).
-  What it left unclear in the README: whether `nv pending --wait`'s "on disk" is what is on disk
+  What it left unclear in the documentation: whether `nv pending --wait`'s "on disk" is what is on disk
   or what is recorded, what becomes of untracked files a condition writes, and that `nv pending
   --wait` exits 2 when it gives up. Ask again with a random tester of their own.
 - [ ] Conditions run in the workspace, not a copy: a write made while they run makes the run
