@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { folded } from "../src/commit.ts";
-import { refoldLive, type Sql } from "../src/live.ts";
+import { refoldLive, spellNames, unspell, type Sql } from "../src/live.ts";
 
 /// The few calls of a Durable Object's `storage.sql` that `refoldLive` makes, on node's SQLite.
 function sqlite(): Sql & { db: DatabaseSync } {
@@ -44,11 +44,39 @@ test("a table folded by an older fold is folded again, once", () => {
   assert.ok(rows(sql).includes("main x c"), "a table already of this fold is not read again");
 });
 
-test("names of one ref the fold now takes for one are counted, and one of them kept", () => {
+test("names of one ref the fold now takes for one are counted, and both kept", () => {
   const sql = sqlite();
   for (const path of ["notes", "notes."]) sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)").run("main", path, path);
   assert.equal(refoldLive(sql), 1);
-  assert.deepEqual(rows(sql), ["main notes notes"]);
+  assert.deepEqual(rows(sql), ["main notes notes", "main notes notes."]);
+});
+
+test("a spelling the ref keeps beside another of the same fold stays known when the other goes", () => {
+  // A review of mizchi/newvcs#44: folded again, the table kept one of `x` and `x\u200c`, which
+  // the ref's tree holds both of. Once `x` was removed, nothing said the ref had the other, and
+  // a push of `X` was taken: a ref no case-folding client could check out.
+  const sql = sqlite();
+  for (const path of ["x", "x\u200c"]) sql.db.prepare("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)").run("main", path, path);
+  assert.equal(refoldLive(sql), 1);
+  // Each spelling the ref has may be set again; a third may not.
+  spellNames(sql, "main", ["x"]);
+  spellNames(sql, "main", ["x\u200c"]);
+  assert.throws(() => spellNames(sql, "main", ["X"]), /macOS and Windows take/);
+  unspell(sql, "main", "x", true);
+  assert.deepEqual(rows(sql), [`main ${folded("x")} x\u200c`]);
+  assert.throws(() => spellNames(sql, "main", ["X"]), /x\u200c/);
+  unspell(sql, "main", "x\u200c", true);
+  spellNames(sql, "main", ["X"]);
+  assert.deepEqual(rows(sql), [`main ${folded("x")} X`]);
+});
+
+test("a directory left with nothing in it is no spelling of the ref", () => {
+  const sql = sqlite();
+  refoldLive(sql);
+  spellNames(sql, "main", ["D", "D/f"]);
+  assert.throws(() => spellNames(sql, "main", ["d", "d/g"]), /`D`/);
+  unspell(sql, "main", "D/f", true);
+  spellNames(sql, "main", ["d", "d/g"]);
 });
 
 test("a table of a repository new to this server is marked folded as it is", () => {
@@ -79,6 +107,6 @@ test("a table of many names is folded again a page at a time", () => {
   assert.equal(refoldLive(counted), 1);
   assert.ok(most <= 1000, `${most} rows read at once`);
   const all = sql.db.prepare("SELECT folded, path FROM live ORDER BY path").all();
-  assert.equal(all.length, 2501);
+  assert.equal(all.length, 2502);
   assert.ok(all.every((r) => r.folded === folded(String(r.path))));
 });

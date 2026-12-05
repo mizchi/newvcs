@@ -67,7 +67,14 @@ test("the check of .git folds as the check of two names does, and both leave out
   assert.ok(modulesLink(".g\u0131tmodules", 0o120000));
   for (const [one, other] of [["x", "x\u200c"], ["x", "\ufeffX"], ["git", "g\u0131t"], ["a\u202ab", "AB"], ["d/x", "d/x\u206a"]]) {
     assert.equal(folded(one!), folded(other!), `${one} and ${other}`);
-  }
+  }  // As `manifest::fold_name` folds them: the dots and spaces NTFS drops are dropped first, and only
+  // then what HFS+ leaves out. `a.\u200c` is `a.` to HFS+, and to NTFS a name with no dot at its
+  // end, so neither takes it for `a` (a review of mizchi/newvcs#44: the server took it for `a`,
+  // and refused a push of both that the client had committed).
+  assert.equal(folded("a.\u200c"), "a.");
+  assert.notEqual(folded("a.\u200c"), folded("a"));
+  assert.equal(folded("d/a \u200c"), "d/a ");
+  assert.equal(folded("a\u200c."), "a");
 });
 
 test("a commit may remove a name and set the one a case-folding file system takes for it", () => {

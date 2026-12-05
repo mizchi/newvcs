@@ -74,7 +74,7 @@ import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { type Attested, type Landed, type May, Repo, type Placed, type Stated, type Step } from "./repo.ts";
-import { PACKED_MAX, unpacking } from "./unpack.ts";
+import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
@@ -129,7 +129,7 @@ const unpack = unpacking(compiledUnpacker);
 /// The content these bytes of the bucket are: themselves, or what the frame they are holds.
 function contentOf(c: Placed, stored: Uint8Array): Uint8Array {
   if (c.raw === undefined) return stored;
-  const bytes = unpack(stored, c.raw);
+  const bytes = unpack(asKept(stored), c.raw);
   if (!bytes) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
   return bytes;
 }
@@ -613,7 +613,7 @@ export default {
                 const name = new Uint8Array(36);
                 name.set(c.id);
                 new DataView(name.buffer).setUint32(32, c.raw, true);
-                return [name, stored];
+                return [name, asKept(stored)];
               });
             }),
           );
