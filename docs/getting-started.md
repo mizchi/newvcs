@@ -179,14 +179,18 @@ nv snapshot .
 a6141452e852e9207dd368ec57c290642bf42eef1cb7c269c718ba5134441667 in 0.7 ms
 ```
 
-`nv status` compares the files with the last recorded state, not with
-the last commit. Right after a snapshot it lists nothing and says on
-standard error that something is recorded and not published:
+`nv status` compares the files with the last commit, recorded or not, so
+after the snapshot it still lists `greet.py`, and says on standard error
+that it is recorded and waits only to be published:
 
 ```
-looked at 2 files, read 1, in 0.3 ms
-nv: 1 paths are recorded and not yet published: `nv since <dir> base` lists them, `nv commit` publishes them
+M greet.py
+looked at 2 files, read 1, in 0.9 ms
+nv: 1 of these are recorded in snapshots and not yet published: `nv commit` publishes them
 ```
+
+`nv status . --unrecorded` lists only what no snapshot has yet, here
+nothing: it is how to see that a watcher or a hook kept up.
 
 To see what the next commit holds, ask against `base` (the last commit),
 or as Git would:

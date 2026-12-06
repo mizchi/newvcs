@@ -13,9 +13,6 @@ workspaces of a local server's ref, one beside Git); what they found and what wa
 - [ ] The second request of a command, where there is one (a sync whose contents do not fit in
   the answer to `since`, a first sync that asks where it stands), opens a connection again
   (`docs/limitations.md`).
-- [ ] With a watcher, `nv status` is nearly always empty (it lists what no snapshot has yet), and
-  all three agents read that as nothing to commit before finding `nv since <dir> base`. Whether
-  it should list what is not committed instead is a decision, not made.
 
 ## From the thirteenth round
 

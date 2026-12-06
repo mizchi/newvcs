@@ -74,9 +74,13 @@ before it is used. A bit that changed on disk is a refusal that names the
 object, not a file restored with other bytes in it; `nv verify` checks
 every object this way before it compares ids with Git's.
 
-`nv status` lists what no snapshot has yet. It also says, without listing,
-how many paths are recorded and not yet published (`nv since <dir> base`
-lists those), and whether Git has moved since nv last looked.
+`nv status` lists what is not committed, against the last commit, whether
+a snapshot, a watcher or a hook recorded it or not: with a watcher running
+it is not empty after every write, and an agent does not take it for
+nothing to commit. It says, without listing, how many of those are
+recorded and wait only to be published, and whether Git has moved since nv
+last looked. `nv status <dir> --unrecorded` lists only what no snapshot
+has yet, which is how to see that the writes were all reported.
 
 There are three ways to look for what changed, and a command says which:
 

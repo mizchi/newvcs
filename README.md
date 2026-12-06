@@ -69,7 +69,7 @@ nv recover <store> <dir>                   put back from that copy what was cut 
 nv checkout <store> <rev> <dir> [prefix…]  a workspace of the given path prefixes (all, if none)
 nv fork <dir> <new-dir>                    clone a workspace copy-on-write, build output included
 
-nv status <dir>
+nv status <dir> [--unrecorded]             what is not committed, recorded or not
 nv snapshot <dir> [--recorded | --tracked] record what is on disk as a commit nobody else sees
 nv record <dir> <path>…                    say that these paths were written
 nv hook claude                             the same, from a Claude Code hook

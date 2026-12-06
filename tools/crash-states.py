@@ -1172,8 +1172,9 @@ def check_state(ctx, ws):
   head0 = re.search(r"^head ([0-9a-f]{64})", w0, re.M)
   head0 = head0.group(1) if head0 else None
 
-  # A. Looking. Nothing here may change anything, nor say what is not so.
-  st = run([nv, "status", "."], ws)
+  # A. Looking. Nothing here may change anything, nor say what is not so. Against the head, which
+  # is what the golden states are of: what no snapshot has yet.
+  st = run([nv, "status", ".", "--unrecorded"], ws)
   log.append(st)
   if st["rc"] == 0 and not st["out"].strip() and head0 in golden and differs(disk0, golden[head0]) and not notes:
     findings.append(("status-says-clean", f"head {head0[:12]}, yet differ: {', '.join(differs(disk0, golden[head0])[:4])}"))

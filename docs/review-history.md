@@ -2469,11 +2469,17 @@ Fixed after, each with a test that failed first:
   milliseconds; the watcher answers now once it reads the question's own
   event, inotify keeping the order of writes (32 ms to 6.4 ms;
   [Writers that change files all day](agents.md)).
+- The one that cost most: with a watcher, `nv status` was nearly always
+  empty, since it listed what no snapshot had yet, and all three read
+  that as nothing to commit before finding `nv since <dir> base`. It
+  lists what is not committed now, recorded or not, and says how many of
+  those wait only to be published; `nv status <dir> --unrecorded` lists
+  what no snapshot has. Its time did not move (23.7 to 23.2 ms on 17,000
+  files with nothing changed, 26.9 to 25.9 ms with 50 recorded and not
+  committed, on a four-core Linux VM where Git took 20.3 ms).
 
 What they found and is not fixed is in `TODO.md` under "From
-dogfooding". The one that cost most is that last: with a watcher, `nv
-status` is nearly always empty, and all three read it as nothing to
-commit before finding `nv since <dir> base`.
+dogfooding".
 
 An agent wrote [Getting started](getting-started.md) in a workspace of
 this repository, with nv as its only version control: a watcher

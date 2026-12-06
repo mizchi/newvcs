@@ -73,7 +73,7 @@ are tested by `python3 -m unittest discover -s tools -p 'test_crash_states.py'`.
 - **Names**: every ref, `roots.map` and `git.map` record, `base`/`head`/`pushed` of
   `.nv/workspace`, `.nv/oplog`, marks and notes name an object `objects.seg` has (the
   segment is scanned as nv's `scan` does).
-- **Looking**: `nv status` saying nothing changed, or `nv since . <id>` saying nothing
+- **Looking**: `nv status --unrecorded` saying nothing changed, or `nv since . <id>` saying nothing
   differs, while the files differ from that state in the run that did not crash.
 - **Going back** (in a copy): `nv restore . <id>` to each logged id gives the files the
   same restore gave in the uncrashed run; a state from before the command still

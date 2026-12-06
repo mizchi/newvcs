@@ -141,8 +141,6 @@
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
   removes and moves what the link leads to). `nv git switch -c` and
   `reset --soft` refuse in the middle of a merge, as Git does.
-- `nv status` lists what no snapshot has yet, not what differs from the
-  last commit; `nv since <dir> base` lists that.
 - A server refuses names that differ only in case or composition, on any
   platform: a repository with `README` and `readme` cannot be pushed,
   though Git on Linux holds it. nv checks a tree for such names once,
