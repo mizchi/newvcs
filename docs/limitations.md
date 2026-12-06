@@ -20,7 +20,11 @@
 - On a file system that folds case, a file or directory renamed only in
   case with `mv` keeps its old name in nv's commits, as in Git's there;
   `nv git mv` renames a file, and refuses a directory (`git mv d D`), as
-  Git does.
+  Git does. A file new to nv is put under each directory as the index
+  spells it, and one reported (`nv record`, a hook) is spelt as its
+  directory lists it: that costs a listing of each directory on its way,
+  for a reported file the index does not have, where the file system
+  folds case and nowhere else.
 
 - The server checks a push against the spellings of the ref's paths it
   has kept since those checks were added: a ref older than them was not
