@@ -2446,7 +2446,11 @@ paths and there is no `blame` (a loop of `nv git show` over 300 commits
 found it in 0.6 s); `nv status` lists nothing once the watcher has
 snapshotted, so `nv git status` or `nv since <dir> base` is the command
 to ask; every `--recorded` command took about 100 ms with the watcher
-running, where the same command walking this 434-file tree took 6 ms;
+running, where the same command walking this 434-file tree took 6 ms,
+because the watcher was never idle: on Linux it took the directories and
+`.gitignore` files it opened itself for writes (inotify's opens, which
+`notify` 8 reports), and used 11 minutes of CPU in 16 with nothing
+written;
 the settling commit held the allowlist that named the renamed case but
 not the rename itself, which stayed uncommitted until a second commit;
 and the `Settled:` trailer was added as a paragraph of its own, after
