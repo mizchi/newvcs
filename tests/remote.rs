@@ -5585,6 +5585,54 @@ fn a_push_put_on_a_newer_tip_brings_the_others_contents_in_its_answer() {
   assert!(said.contains("theirs\nmine\n"), "{said}");
 }
 
+/// Beside Git, what the user staged is in Git's index: a sync over a path the ref changed and the
+/// user staged is refused before anything is touched, as without Git, and a push that landed and
+/// caught up keeps the staged copy as a state before Git's index takes the ref's (seventeenth
+/// round: the staged copy was replaced by the ref's, and `before-sync` did not bring it back).
+#[test]
+fn beside_git_a_sync_over_a_path_staged_in_gits_index_is_refused() {
+  let Some((root, url)) = shared_file("staged-beside-git") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && sed -i 's/^line 10$/theirs/' shared.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && sed -i 's/^line 2$/staged/' shared.txt && git add shared.txt && echo tail >> shared.txt && git show :shared.txt | md5sum > ../staged.md5 && $NV sync . 2>&1; echo sync=$?; git show :shared.txt | md5sum | cmp - ../staged.md5 && echo staged-kept; git log -1 --format=%s"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("sync=2") && said.contains("shared.txt") && said.contains("staged-kept"), "{said}");
+  assert!(said.trim_end().ends_with("first"), "nothing moved: {said}");
+  // Too late to refuse: a push of another file lands on the newer tip and catches up. What was
+  // staged is kept as a state, and said; a state from before Git moved is looked at apart.
+  let (code, said) =
+    script(&root.join("d"), "echo other > other.txt && git add other.txt && git commit -qm other other.txt && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let kept =
+    said.split("is kept as ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_hexdigit()).next()).unwrap_or_default().to_string();
+  assert!(!kept.is_empty(), "{said}");
+  let (code, said) =
+    script(&root.join("d"), &format!("$NV checkout .nv/store {kept} ../kept >/dev/null && grep -c '^staged$' ../kept/shared.txt"));
+  assert_eq!((code, said.trim()), (0, "1"), "{said}");
+}
+
+/// Beside Git, `origin/<ref>` is Git's own remote's, not the server's ref: a fetch there says
+/// where the ref is by the Git id its commit will have, and that Git sees it once a sync brings
+/// it (dogfooding: the fetch said `origin/main` was at an nv id, and `nv git show origin/main:<path>`
+/// printed another commit's file).
+#[test]
+fn beside_git_a_fetch_names_the_refs_tip_by_its_git_id_and_not_as_origin() {
+  let Some((root, url)) = shared_file("fetch-beside-git") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo two > a.txt && $NV commit . two >/dev/null && $NV push . >/dev/null && git rev-parse --short=12 HEAD && cd ../d && $NV fetch ."
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let pushed = said.lines().find(|l| l.len() == 12 && l.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or("none").to_string();
+  assert!(!said.contains("origin/main is at"), "{said}");
+  assert!(said.contains(&format!("Git id {pushed}")) && said.contains("nv sync"), "{said}");
+}
+
 /// Beside Git, a sync that clashed over a commit of this workspace's own leaves Git on that
 /// commit, without the file it held out. Settling is Git's: the file added and the commit
 /// amended, as the sync says, and what lands is the one commit with the settled file. `nv commit`
@@ -5613,12 +5661,24 @@ fn beside_git_a_clash_is_settled_by_amending_the_commit_it_held_the_file_out_of(
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("git commit --amend --no-edit") && !said.contains("needs a message"), "{said}");
   assert_eq!(script(&root.join("d"), "git rev-parse HEAD").1, head, "nothing was touched");
+  // A push before the amend says the same, and nothing of a rebase Git is not in (dogfooding:
+  // `git rebase --continue` was advised beside Git).
+  let (code, said) = script(&root.join("d"), "$NV push . 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("git commit --amend --no-edit") && !said.contains("rebase"), "{said}");
+  // The amend as said carries the `Settled:` line a commit of nv's would have (dogfooding: the
+  // history beside Git did not say where two writers' work met).
+  let amend = said.split('`').find(|part| part.starts_with("git commit --amend")).unwrap_or_default().to_string();
+  assert!(amend.contains("--trailer 'Settled: shared.txt with "), "{said}");
   let (code, said) = script(
     &root.join("d"),
-    "git add shared.txt && git commit -q --amend --no-edit && $NV push . 2>&1 && git log --format=%s -3 && git show --stat --format= HEAD",
+    &format!(
+      "git add shared.txt && {amend} -q && $NV push . 2>&1 && git log --format=%s -3 && git show --stat --format= HEAD && git log -1 --format=%B"
+    ),
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("mine-d\ntheirs-d\n") && said.contains("shared.txt"), "{said}");
+  assert!(said.lines().any(|l| l.starts_with("Settled: shared.txt with ")), "{said}");
 
   // Settled in a commit of its own instead: the push is refused, and the way to fold is said.
   let (_, said) = script(&root, &clash("e", 10));

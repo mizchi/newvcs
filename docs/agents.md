@@ -365,7 +365,10 @@ workspace last saw it, from a sync, a push or a fetch, whichever came
 furthest along the ref; `log`, `show`, `diff` and `status` compare with
 it, as Git's do after `git fetch`. `git rebase origin/<ref>` is not
 spoken: nv puts work on the ref's tip as it is now (`pull --rebase`), not
-on a tip fetched earlier.
+on a tip fetched earlier. Beside Git (`nv adopt`) none of this holds:
+`nv git` is Git there, `origin/<ref>` is Git's own remote's, and Git has
+the ref's commits only once `nv sync` brings them; `nv fetch` names the
+tip by the Git id its commit will have.
 
 A `git pull --rebase` that left files with both versions says what comes
 next in Git's verbs: `git add` them and `git rebase --continue`, or

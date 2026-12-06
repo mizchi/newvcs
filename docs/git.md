@@ -38,7 +38,7 @@ refused as it was written:
 | `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
 | `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%`. `-p` (`--patch`), `--stat`, `--name-only` or `--name-status` for each commit (a merge shows none, as Git's default); `-S <text>`; paths after `--`, or named without it, simplified as Git's default (a merge with the same at those paths as a parent is followed down that parent alone) |
-| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Not a file with changes not committed (`blame HEAD -- <file>` blames it as committed), nor across a commit that moved it, which Git follows |
+| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Followed across a commit that moved the whole file, as Git follows it without `-M` or `-C`, with each line's name in a column of its own where any came from another name. `-L` once, a range of numbers: `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>`, `<start>,` (to the end), `,<end>`, read as Git reads them. Not several `-L`, a range found by a regular expression (`/re/`) or a function's (`:<name>`); not a file with changes not committed (`blame HEAD -- <file>` blames it as committed) |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
 | `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
@@ -242,7 +242,7 @@ Where it is not Git even inside those commands:
 
 What is not spoken at all is a long list, and an ordinary day runs into
 it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
-`rebase`, `cherry-pick`, `blame -L`, `switch -`, a detached `HEAD`. A
+`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -345,7 +345,12 @@ all of Git has it by keeping Git in the directory.
   `src/gitcli.rs` and `tests/remote.rs`, lines a block moved past (a `}`, an
   empty line). `log -- src/watch.rs` took 18 ms where Git took 22 to 29,
   `blame` of it 22 ms against 36, `blame src/gitcli.rs` 81 ms against 215
-  (the `fast` build, a 4-core Linux VM).
+  (the `fast` build, a 4-core Linux VM). Following a file across a move
+  did not change that: `blame src/gitcli.rs`, which no commit moved, took
+  85 ms of CPU before and 81 after (median of 40, release builds, the
+  same VM busy with other builds), and a move costs the diff of the
+  commit that made it, as in Git. 240 random histories of edits, moves
+  with and without an edit, removals and additions gave Git's bytes.
 - Where Git's words or columns changed between versions, nv's are Git
   2.43's: `blame` keeps a column for a boundary's `^` when no line shown
   is from one (Git 2.56 does not, and prints the ids a character

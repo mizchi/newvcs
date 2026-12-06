@@ -1180,7 +1180,7 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
   ),
   ("show", &["--name-status", "--name-only", "--stat", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "--"]),
   ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--diff-filter=*", "--"]),
-  ("blame", &["--"]),
+  ("blame", &["-L=", "--"]),
   ("rev-parse", &["--short", "--abbrev-ref", "--show-toplevel"]),
   ("cat-file", &["-t", "-p", "-e"]),
   ("ls-tree", &["-r", "--name-only"]),
@@ -1228,7 +1228,7 @@ fn permitted(command: &str, args: &[&str]) -> Res<()> {
       // The option's value is whatever comes next, even if it looks like an option.
       Some(option) if option.ends_with('=') => {
         if it.next().is_none() {
-          return fatal(129, format!("error: option `{arg}` requires a value"));
+          return no_value(command, arg);
         }
       }
       Some(_) if arg == "--" => break,
@@ -1237,6 +1237,19 @@ fn permitted(command: &str, args: &[&str]) -> Res<()> {
     }
   }
   Ok(())
+}
+
+/// An option that takes a value given last, with none, in Git's words: its parser's "switch `m'"
+/// of a letter (the last of a cluster, `-am`), "option `file'" of a word; and `log -n`, which is
+/// the revision parser's and exits 128.
+fn no_value<T>(command: &str, arg: &str) -> Res<T> {
+  if command == "log" && arg == "-n" {
+    return fatal(128, "error: -n requires an argument");
+  }
+  match arg.strip_prefix("--") {
+    Some(word) => fatal(129, format!("error: option `{word}' requires a value")),
+    None => fatal(129, format!("error: switch `{}' requires a value", arg.chars().last().unwrap_or('-'))),
+  }
 }
 
 /// Short options run together (`-qa`, `-qaF <file>`, `-m<text>`) as the options they are, as Git's
@@ -3938,12 +3951,27 @@ fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
   Ok(Some(Fail { code: UNSUPPORTED, message }))
 }
 
-/// `blame <file>`, `blame <rev> [--] <file>`: for each line, the commit that last changed it. As
-/// Git does without `-M` or `-C`: a commit's lines that a parent has, by a diff of the two, are that
-/// parent's to answer for, the first parent first; a parent with the very same file takes them all.
-/// What no parent has is the commit's. The diff is nv's (`textdiff`), not Git's engine: where
-/// several shortest diffs exist and Git's heuristics choose, a line can be put on another commit.
+/// `blame [-L <range>] <file>`, `blame [-L <range>] <rev> [--] <file>`: for each line (of the
+/// range, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
+/// commit's lines that a parent has, by a diff of the two, are that parent's to answer for, the
+/// first parent first; a parent with the very same file takes them all. A parent without the file
+/// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
+/// does for a whole file, and a line from another name is shown with that name. What no parent
+/// has is the commit's. The diff is nv's (`textdiff`), not Git's engine: where several shortest
+/// diffs exist and Git's heuristics choose, a line can be put on another commit.
 fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
+  let mut ranges = Vec::new();
+  let mut it = args.iter();
+  while let Some(&arg) = it.next() {
+    match arg {
+      "--" => break,
+      "-L" => ranges.extend(it.next().copied()),
+      _ => {}
+    }
+  }
+  if ranges.len() > 1 {
+    return unsupported("blame` with more than one `-L");
+  }
   let (revisions, paths) = if has(args, "--") {
     revisions_and_paths(&repo, "blame", args)?
   } else {
@@ -3971,14 +3999,14 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => f,
   })?;
   repo.let_go();
-  let file_at = |store: &mut Store, commit: &Id| -> Res<Option<Id>> {
+  let file_at = |store: &mut Store, commit: &Id, path: &[u8]| -> Res<Option<Id>> {
     Ok(match root_of(store, commit)? {
-      Some(root) => lookup(store, root, &path)?.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK).map(|e| e.id),
+      Some(root) => lookup(store, root, path)?.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK).map(|e| e.id),
       None => None,
     })
   };
   let shown_path = String::from_utf8_lossy(&path).into_owned();
-  let Some(blob) = file_at(&mut repo.store, &start)? else {
+  let Some(blob) = file_at(&mut repo.store, &start, &path)? else {
     return fatal(128, format!("fatal: no such path '{shown_path}' in {}", named.unwrap_or("HEAD")));
   };
   let read = |store: &mut Store, blob: &Id| -> Res<std::sync::Arc<Vec<u8>>> {
@@ -3986,48 +4014,70 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let text = read(&mut repo.store, &blob)?;
   let count = textdiff::lines(&text).len();
-  // Each commit still to answer: its file, and its lines as (line of the file blamed, line here).
+  // The lines shown, from 0, the last not included: all of them, or those `-L` names. Git reads
+  // the range once it has the file, so a file that is not there is said before a range that is wrong.
+  let (first, end) = match ranges.first() {
+    Some(spec) => blame_range(spec, count, &shown_path)?,
+    None => (0, count),
+  };
+  // Each commit and name still to answer: its file, and its lines as (line of the file blamed,
+  // line here).
   let mut pending: Suspects = Default::default();
   let mut queue: Queue = Default::default();
   let mut reached = 0;
-  let mut blamed: Vec<Option<(Id, bool)>> = vec![None; count];
-  let mut hand =
-    |store: &mut Store, queue: &mut Queue, pending: &mut Suspects, commit: Id, blob: Id, lines: Vec<(usize, usize)>| -> Res<()> {
-      match pending.entry(commit) {
-        std::collections::hash_map::Entry::Occupied(mut was) => was.get_mut().1.extend(lines),
-        std::collections::hash_map::Entry::Vacant(slot) => {
-          slot.insert((blob, lines));
-          let (_, rest) = Commit::told(store, &commit)?;
-          queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), commit));
-          reached += 1;
+  // Each line's commit, the name the file had there, and whether the commit is a root.
+  let mut blamed: Vec<Option<(Id, Vec<u8>, bool)>> = vec![None; count];
+  let mut hand = |store: &mut Store,
+                  queue: &mut Queue,
+                  pending: &mut Suspects,
+                  suspect: (Id, Vec<u8>),
+                  blob: Id,
+                  lines: Vec<(usize, usize)>|
+   -> Res<()> {
+    match pending.entry(suspect) {
+      std::collections::hash_map::Entry::Occupied(mut was) => was.get_mut().1.extend(lines),
+      std::collections::hash_map::Entry::Vacant(slot) => {
+        let (commit, file) = slot.key().clone();
+        slot.insert((blob, lines));
+        let (_, rest) = Commit::told(store, &commit)?;
+        queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), commit, file));
+        reached += 1;
+      }
+    }
+    Ok(())
+  };
+  hand(&mut repo.store, &mut queue, &mut pending, (start, path.clone()), blob, (first..end).map(|n| (n, n)).collect())?;
+  while let Some((_, _, commit, file)) = queue.pop() {
+    let Some((blob, mut lines)) = pending.remove(&(commit, file.clone())) else { continue };
+    let parents = Commit::parents_of(&mut repo.store, &commit)?;
+    // What each parent has of the file, and under which name: its own, or, where no parent has
+    // the very same content under it, the name a parent without it had for what this commit
+    // moved there. A parent whose file moved here as it was takes every line, the first such.
+    let mut theirs: Vec<Option<(Vec<u8>, Id)>> = Vec::with_capacity(parents.len());
+    for parent in &parents {
+      theirs.push(file_at(&mut repo.store, parent, &file)?.map(|their| (file.clone(), their)));
+    }
+    let same = |theirs: &[Option<(Vec<u8>, Id)>]| theirs.iter().position(|their| their.as_ref().is_some_and(|(_, b)| *b == blob));
+    if same(&theirs).is_none() {
+      for (parent, their) in parents.iter().zip(theirs.iter_mut()) {
+        if their.is_none() {
+          *their = moved_to(&mut repo, parent, &commit, &file)?;
+          if their.as_ref().is_some_and(|(_, b)| *b == blob) {
+            break;
+          }
         }
       }
-      Ok(())
-    };
-  hand(&mut repo.store, &mut queue, &mut pending, start, blob, (0..count).map(|n| (n, n)).collect())?;
-  while let Some((_, _, commit)) = queue.pop() {
-    let Some((blob, mut lines)) = pending.remove(&commit) else { continue };
-    let parents = Commit::parents_of(&mut repo.store, &commit)?;
-    let mut theirs = Vec::with_capacity(parents.len());
-    for parent in &parents {
-      theirs.push(file_at(&mut repo.store, parent)?);
     }
-    if let Some(at) = theirs.iter().position(|b| *b == Some(blob)) {
-      hand(&mut repo.store, &mut queue, &mut pending, parents[at], blob, lines)?;
+    if let Some(at) = same(&theirs)
+      && let Some((name, their_blob)) = theirs[at].clone()
+    {
+      hand(&mut repo.store, &mut queue, &mut pending, (parents[at], name), their_blob, lines)?;
       continue;
-    }
-    // Git follows a file that a commit moved; nv does not, and says so rather than answer otherwise.
-    if !parents.is_empty() && theirs.iter().all(Option::is_none) {
-      let from = root_of(&mut repo.store, &parents[0])?;
-      let to = root_of(&mut repo.store, &commit)?;
-      if between(&mut repo, from, to)?.iter().any(|c| c.path == path && c.from.is_some()) {
-        return unsupported("blame` of a file across a commit that moved it");
-      }
     }
     let mine_bytes = read(&mut repo.store, &blob)?;
     let mine = textdiff::lines(&mine_bytes);
-    for (parent, their_blob) in parents.iter().zip(&theirs) {
-      let Some(their_blob) = their_blob else { continue };
+    for (parent, their) in parents.iter().zip(&theirs) {
+      let Some((their_file, their_blob)) = their else { continue };
       if lines.is_empty() {
         break;
       }
@@ -4052,16 +4102,17 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
       lines = stays;
       if !passed.is_empty() {
         let passed = passed.into_iter().map(|(line, here)| (line, kept[here].unwrap_or(here))).collect();
-        hand(&mut repo.store, &mut queue, &mut pending, *parent, *their_blob, passed)?;
+        hand(&mut repo.store, &mut queue, &mut pending, (*parent, their_file.clone()), *their_blob, passed)?;
       }
     }
     for (line, _) in lines {
-      blamed[line] = Some((commit, parents.is_empty()));
+      blamed[line] = Some((commit, file.clone(), parents.is_empty()));
     }
   }
-  // Written as Git writes it: the commit (a root one marked `^`), the author, when, the line.
+  // Written as Git writes it: the commit (a root one marked `^`), the name the file had there
+  // where any line came from another name, the author, when, the line.
   let mut said: std::collections::HashMap<Id, (String, String, String)> = Default::default();
-  for (id, _) in blamed.iter().flatten() {
+  for (id, _, _) in blamed.iter().flatten() {
     if said.contains_key(id) {
       continue;
     }
@@ -4072,13 +4123,24 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     said.insert(*id, (oid, name.to_string(), iso_date(seconds, zone)));
   }
   let widest = said.values().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
-  let digits = count.to_string().len();
+  // Names are padded to the longest as Git's `printf` pads them: by bytes. The line number's
+  // column is as wide as the last line shown needs, as the author's is as wide as the longest
+  // name shown needs.
+  let names = blamed.iter().flatten().any(|(_, file, _)| *file != path);
+  let longest = blamed.iter().flatten().map(|(_, file, _)| file.len()).max().unwrap_or(0);
+  let digits = end.to_string().len();
   let mut written = Vec::new();
-  for (n, line) in textdiff::lines(&text).into_iter().enumerate() {
-    let Some((id, root)) = blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
-    let (oid, name, when) = &said[&id];
-    let hash = if root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + 1].to_string() };
-    written.extend_from_slice(format!("{hash} ({name:<widest$} {when} {:>digits$}) ", n + 1).as_bytes());
+  for (n, line) in textdiff::lines(&text).into_iter().enumerate().take(end).skip(first) {
+    let Some((id, file, root)) = &blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
+    let (oid, name, when) = &said[id];
+    let hash = if *root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + 1].to_string() };
+    written.extend_from_slice(hash.as_bytes());
+    if names {
+      written.push(b' ');
+      written.extend_from_slice(file);
+      written.resize(written.len() + longest - file.len(), b' ');
+    }
+    written.extend_from_slice(format!(" ({name:<widest$} {when} {:>digits$}) ", n + 1).as_bytes());
     written.extend_from_slice(line);
     if !line.ends_with(b"\n") {
       written.push(b'\n');
@@ -4088,11 +4150,96 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
-/// Commits still to answer in a `blame`: each with its file, and its lines as (line of the file
-/// blamed, line in that commit's file).
-type Suspects = std::collections::HashMap<Id, (Id, Vec<(usize, usize)>)>;
+/// The lines one `-L` of `blame` names in a file of `lines` lines, from 0 and the last not
+/// included, read as Git 2.43 reads a range of numbers (`line-range.c`, `builtin/blame.c`):
+/// `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>` (the lines that end at `<start>`),
+/// either side left out (from the first line, to the last), an end before the start (the two
+/// swapped), an end past the last line (the last line). Numbers are read as C's `strtol` reads
+/// them, spaces and a sign before the digits included. A regular expression and `:<funcname>`
+/// are refused as not spoken.
+fn blame_range(spec: &str, lines: usize, path: &str) -> Res<(usize, usize)> {
+  // `strtol`: spaces, a sign, digits; and what comes after them. None where there are no digits.
+  fn number(text: &str) -> Option<(i64, &str)> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, unsigned) = match text.as_bytes().first() {
+      Some(b'-') => (true, &text[1..]),
+      Some(b'+') => (false, &text[1..]),
+      _ => (false, text),
+    };
+    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+      return None;
+    }
+    let value = unsigned[..digits].bytes().fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+    Some((if negative { -value } else { value }, &unsigned[digits..]))
+  }
+  let invalid = |n: i64| fatal(128, format!("fatal: -L invalid line number: {n}"));
+  if spec.starts_with(':') || spec.starts_with("^:") {
+    return unsupported(format_args!("blame -L {spec}` (a function's lines"));
+  }
+  let regex = || unsupported(format_args!("blame -L {spec}` (a range found by a regular expression"));
+  // Git's start and end, from 1; 0 where the range leaves one out.
+  let (mut start, mut end) = (0i64, 0i64);
+  let mut rest = spec;
+  if let Some((n, after)) = number(rest) {
+    if n <= 0 {
+      return invalid(n);
+    }
+    (start, rest) = (n, after);
+  } else {
+    // A `^` before the start is taken whatever follows; before a `/`, it anchors a search.
+    rest = rest.strip_prefix('^').unwrap_or(rest);
+    if rest.starts_with('/') {
+      return regex();
+    }
+  }
+  if let Some(after) = rest.strip_prefix(',') {
+    rest = after;
+    // An end of `+<count>` or `-<count>` counts from the start (from the first line where none was given).
+    let from = start + 1;
+    match rest.as_bytes().first() {
+      Some(&sign @ (b'+' | b'-')) => {
+        if let Some((n, after)) = number(&rest[1..]) {
+          if n == 0 {
+            return fatal(128, "fatal: -L invalid empty range");
+          }
+          let n = if sign == b'-' { n.saturating_neg() } else { n };
+          end = if n > 0 { from.saturating_add(n) - 2 } else { (from + n).max(1) };
+          rest = after;
+        }
+      }
+      _ => {
+        if let Some((n, after)) = number(rest) {
+          if n <= 0 {
+            return invalid(n);
+          }
+          (end, rest) = (n, after);
+        } else if rest.starts_with('/') {
+          return regex();
+        }
+      }
+    }
+  }
+  if !rest.is_empty() {
+    return fatal(129, "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
+  }
+  if start != 0 && end != 0 && end < start {
+    std::mem::swap(&mut start, &mut end);
+  }
+  let count = i64::try_from(lines).unwrap_or(i64::MAX);
+  if (count == 0 && (start != 0 || end != 0)) || count < start {
+    let plural = if count == 1 { "" } else { "s" };
+    return fatal(128, format!("fatal: file {path} has only {count} line{plural}"));
+  }
+  let last = if end < 1 || count < end { count } else { end };
+  Ok(((start.max(1) - 1) as usize, last as usize))
+}
+
+/// Commits still to answer in a `blame`, each with the name the file had there: its content, and
+/// its lines as (line of the file blamed, line in that commit's file).
+type Suspects = std::collections::HashMap<(Id, Vec<u8>), (Id, Vec<(usize, usize)>)>;
 /// Commits newest first by committer date; of two made at the same second, the one reached first.
-type Queue = std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id)>;
+type Queue = std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id, Vec<u8>)>;
 
 /// A date as `git blame` prints it: `2023-11-15 07:16:00 +0900`, in the zone it was made in.
 fn iso_date(seconds: i64, zone: &str) -> String {
@@ -4332,6 +4479,12 @@ fn between(repo: &mut Repo, from: Option<Id>, to: Option<Id>) -> Res<Vec<FileCha
 /// `between`, kept to the paths at or below `within` where it is given. As in Git, the paths
 /// are applied before moves are paired: a move with one end outside them is the other end alone.
 fn between_within(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Option<&[Vec<u8>]>) -> Res<Vec<FileChange>> {
+  let changes = unpaired(repo, from, to, within)?;
+  Ok(pair_renames(attributed(repo, changes)))
+}
+
+/// `between_within` before moves are paired: each path that changed, in the order of paths.
+fn unpaired(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Option<&[Vec<u8>]>) -> Res<Vec<FileChange>> {
   let mut changes = Vec::new();
   for (path, entry) in diff(&mut repo.store, from, to)? {
     if within.is_some_and(|within| !is_within(&path, within)) {
@@ -4346,7 +4499,28 @@ fn between_within(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Opt
     changes.push(FileChange { path, from: None, score: 0, old, new, binary: false });
   }
   changes.sort_by(|a, b| a.path.cmp(&b.path));
-  Ok(pair_renames(attributed(repo, changes)))
+  Ok(changes)
+}
+
+/// The file a commit moved to `path`, where its parent has none there: its name and content in
+/// the parent. As `git blame` asks (`find_rename`), the moves from the parent to the commit are
+/// paired as a diff pairs them, with `path` the one added file looked for, so that any file the
+/// commit removed may be the one, whatever else it added.
+fn moved_to(repo: &mut Repo, parent: &Id, commit: &Id, path: &[u8]) -> Res<Option<(Vec<u8>, Id)>> {
+  let (Some(from), to) = (root_of(&mut repo.store, parent)?, root_of(&mut repo.store, commit)?) else { return Ok(None) };
+  let changes = unpaired(repo, Some(from), to, None)?;
+  let Some((dest, new)) = changes.iter().find(|c| c.path == path && c.old.is_none()).and_then(|c| Some((c, c.new.as_ref()?))) else {
+    return Ok(None);
+  };
+  let removed: Vec<(&FileChange, &Side)> = changes.iter().filter(|c| c.new.is_none()).filter_map(|c| Some((c, c.old.as_ref()?))).collect();
+  fn moved<'a>(change: &'a FileChange, side: &'a Side) -> Moved<'a> {
+    Moved { path: &change.path, mode: side.mode, content: side.oid.as_bytes(), bytes: &side.bytes }
+  }
+  let gone: Vec<Moved> = removed.iter().map(|(change, side)| moved(change, side)).collect();
+  let Some(&(i, _, _)) = rename_pairs(&gone, &[moved(dest, new)]).first() else { return Ok(None) };
+  let old = removed[i].0.path.clone();
+  let Some(entry) = lookup(&mut repo.store, from, &old)? else { return Ok(None) };
+  Ok(Some((old, entry.id)))
 }
 
 /// The index against the last commit (`cached`), or the working tree against the index; kept to

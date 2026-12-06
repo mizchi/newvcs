@@ -6,7 +6,7 @@ Three agents did real work on this repository with nv as their only version cont
 workspaces of a local server's ref, one beside Git); what they found and what was fixed is in
 `docs/review-history.md` under "Dogfooding". Not fixed yet:
 
-- [ ] `nv git blame` does not follow a file across a commit that moved it, and takes no `-L`;
+- [ ] `nv git blame` takes `-L` only once and only as numbers (not `/re/` or `:<funcname>`);
   where several shortest diffs exist it can put a line on another commit than Git does (12 to 35
   lines of 3,000 to 7,000 in this repository's largest files, `docs/git.md`), as `show` and
   `diff` can show other lines.

@@ -4689,6 +4689,21 @@ fn settling(ws: &Workspace) -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+/// Beside Git, settling is Git's to commit: `git commit` with what completes the commit the files
+/// were held out of (`amend`: `--amend --no-edit`, where Git is on it), and a `--trailer` for each
+/// file noted as left with both versions, the `Settled:` line a commit of nv's would have
+/// (dogfooding: amended as advised, the history did not say where two writers' work met).
+pub fn git_settling_commit(ws: &Workspace, amend: bool) -> String {
+  let mut line = if amend { "git commit --amend --no-edit".to_string() } else { "git commit".to_string() };
+  for (path, against) in settling(ws) {
+    let value = if against.is_empty() { format!("Settled: {path}") } else { format!("Settled: {path} with {}", against.join(", ")) };
+    line.push_str(" --trailer '");
+    line.push_str(&value.replace('\'', "'\\''"));
+    line.push('\'');
+  }
+  line
+}
+
 fn set_settling(ws: &Workspace, entries: &[(String, Vec<String>)]) -> Result<()> {
   if entries.is_empty() {
     let _ = std::fs::remove_file(settling_file(ws));
@@ -5496,8 +5511,11 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   // What the snapshots held is, from here on, a difference between the files and the commit
   // like any other: a command that trusts reported writes is told of those paths again.
   let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  // (Not told, a commit made in Git's terms of part of them left the rest recorded nowhere, and
+  // `nv commit --recorded` found nothing to commit: dogfooding.)
   let (from, to) = (tree(store, ws.base)?, tree(store, ws.head)?);
-  let _ = (from, to);
+  let held: Vec<Vec<u8>> = crate::manifest::diff(store, from, to)?.into_iter().map(|(path, _)| path).collect();
+  ws.note(&held)?;
   // Where the snapshots were, so that nv's own commands find them again: a look in Git's terms
   // is not to change what a later `nv commit` publishes.
   if let Some(head) = ws.head {

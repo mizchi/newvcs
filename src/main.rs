@@ -730,11 +730,13 @@ fn run(args: &[String]) -> Result<()> {
         let subject = said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string();
         return Err(if ws.base == Some(short) {
           format!(
-            "beside Git, settling is Git's to commit: `git add {names}` and `git commit --amend --no-edit` complete the commit of yours Git is on ({subject}), under its message; `nv commit <dir> <message>` would make the settling a commit of its own. Nothing was touched."
+            "beside Git, settling is Git's to commit: `git add {names}` and `{}` complete the commit of yours Git is on ({subject}), under its message; `nv commit <dir> <message>` would make the settling a commit of its own. Nothing was touched.",
+            workspace::git_settling_commit(&ws, true)
           )
         } else {
           format!(
-            "beside Git, settling is Git's to commit: `git add {names}` and `git commit`. The commit of yours they were held out of ({subject}) is not the one Git is on, and keeps what else it changed. Nothing was touched."
+            "beside Git, settling is Git's to commit: `git add {names}` and `{}`. The commit of yours they were held out of ({subject}) is not the one Git is on, and keeps what else it changed. Nothing was touched.",
+            workspace::git_settling_commit(&ws, false)
           )
         });
       }
@@ -1482,6 +1484,19 @@ fn run(args: &[String]) -> Result<()> {
       let short = |id: &Option<newvcs::Id>| id.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string());
       if done.tip == done.was && !args.iter().any(|a| a == "--quiet") {
         println!("nothing new on `{name}`: origin/{name} is at {}, as it was", short(&done.tip));
+      } else if !args.iter().any(|a| a == "--quiet") && newvcs::colocated::shared(&ws.root) {
+        // Beside Git, `origin/<ref>` is Git's own remote's, and Git has none of these commits until a
+        // sync brings them: the tip is named by the Git id its commit will have (dogfooding: the nv
+        // id, said to be `origin/main`, sent `nv git show origin/main:<path>` to another commit).
+        let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
+        let git = match done.tip {
+          Some(tip) => newvcs::git::git_id_of(&mut store, &tip).map(|oid| hex(&oid)[..12].to_string())?,
+          None => "nothing".to_string(),
+        };
+        println!(
+          "fetched {commits} of `{name}`: its tip is {} (Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
+          short(&done.tip)
+        );
       } else if !args.iter().any(|a| a == "--quiet") {
         let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
         println!(
@@ -1681,10 +1696,18 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       } else if newvcs::colocated::shared(root) && newvcs::workspace::settles_into(root).is_some() {
         // Beside Git, settling is Git's: the commit it is on, amended, where that is the one the
         // files were held out of (dogfooding: `nv commit` with no message was advised, and refused).
-        if Workspace::open(root).is_ok_and(|ws| ws.base.is_some() && ws.base == newvcs::workspace::settles_into(root)) {
-          "Edit them and `git add` them, then `git commit --amend --no-edit`: Git is on the commit of yours that changed them last, and they complete it, under its message. Then `nv push`."
-        } else {
-          "Edit them, `git add` them and `git commit`: the commit of yours that changed them last is not the one Git is on, and keeps what else it changed. Then `nv push`."
+        match Workspace::open(root) {
+          Ok(ws) if ws.base.is_some() && ws.base == newvcs::workspace::settles_into(root) => format!(
+            "Edit them and `git add` them, then `{}`: Git is on the commit of yours that changed them last, and they complete it, under its message. Then `nv push`.",
+            newvcs::workspace::git_settling_commit(&ws, true)
+          )
+          .leak(),
+          Ok(ws) => format!(
+            "Edit them, `git add` them and `{}`: the commit of yours that changed them last is not the one Git is on, and keeps what else it changed. Then `nv push`.",
+            newvcs::workspace::git_settling_commit(&ws, false)
+          )
+          .leak(),
+          Err(_) => "Edit them, `git add` them and `git commit`, then `nv push`.",
         }
       } else {
         if newvcs::workspace::settles_into(root).is_some() && s.folded > 1 {

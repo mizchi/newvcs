@@ -201,6 +201,25 @@ fn a_commit_of_edits_removals_new_files_and_a_hooks_additions_is_whole() {
   ok(&dir, "git fsck --strict");
 }
 
+/// Git stopped after its branch moved and before it wrote the index the commit was made from (a
+/// hook past the time limit): Git's index is brought up to the commit, so that the user's next
+/// `git commit` does not take it back (seventeenth round: since the paths went in by `commit
+/// --include`, the index was put back as it was before them, and `git status` showed the commit
+/// reverted).
+#[test]
+fn a_commit_git_was_stopped_in_after_its_branch_moved_leaves_the_index_at_the_commit() {
+  let dir = adopted("stopped-after-ref");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ \"$1\" = committed ] && [ -e ../stopped-after-ref-slow ] && sleep 5\\nexit 0\\n' > .git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction",
+  );
+  ok(&dir, "echo four >> a.txt && rm d/x.txt && touch ../stopped-after-ref-slow");
+  let out = sh(&dir, "NV_GIT_TIMEOUT=2 $NV commit . 'stopped' 2>&1; rm ../stopped-after-ref-slow");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "stopped", "{}", text(&out));
+  assert_eq!(ok(&dir, "git status --porcelain; git diff --cached --name-only"), "", "{}", text(&out));
+  assert_eq!(ok(&dir, "ls .git | grep 'index.*lock'; ls .nv | grep git-index-publishing; true"), "");
+}
+
 #[test]
 fn what_git_would_not_commit_nv_does_not_either() {
   let dir = adopted("rules");

@@ -1057,6 +1057,59 @@ fn staged_in_git(root: &Path) -> Result<(bool, Vec<Staged>)> {
   Ok((out.status.success(), listed))
 }
 
+/// Beside Git, the paths the user staged in Git's index apart from Git's HEAD. A sync must not
+/// take these over (seventeenth round: the staged copy of a path the ref changed was dropped, in
+/// no file, index or state). Where Git cannot say, nothing is assumed.
+pub fn staged_in_gits_index(root: &Path) -> Result<Vec<Vec<u8>>> {
+  let (said, listed) = staged_in_git(root)?;
+  if !said {
+    return Err("Git could not say what is staged in its index. Nothing was touched".into());
+  }
+  Ok(listed.into_iter().map(|(_, path)| path).collect())
+}
+
+/// What Git's index has for these paths, its contents put in the store: each path with its
+/// entry, `None` where the index has none (a removal staged).
+pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Option<Entry>)>> {
+  use std::os::unix::ffi::OsStrExt;
+  let mut joined = Vec::new();
+  for path in paths {
+    joined.extend_from_slice(path);
+    joined.push(0);
+  }
+  let named: Vec<std::ffi::OsString> =
+    literally(&joined).split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| std::ffi::OsStr::from_bytes(p).to_os_string()).collect();
+  let out = looking(git(root)).args(["ls-files", "-s", "-z", "--"]).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  let mut found: std::collections::HashMap<Vec<u8>, Option<Entry>> = paths.iter().map(|path| (path.clone(), None)).collect();
+  for line in out.stdout.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+    let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+    let (head, path) = (&line[..tab], &line[tab + 1..]);
+    let mut fields = head.split(|&b| b == b' ');
+    let (Some(mode), Some(oid), Some(b"0")) = (fields.next(), fields.next(), fields.next()) else { continue };
+    let Some(mode) = std::str::from_utf8(mode).ok().and_then(|m| u32::from_str_radix(m, 8).ok()) else { continue };
+    if !found.contains_key(path) || mode == crate::manifest::MODE_GITLINK {
+      continue;
+    }
+    let blob = git(root)
+      .args(["cat-file", "blob", std::str::from_utf8(oid).unwrap_or_default()])
+      .output()
+      .map_err(|e| format!("cannot run git: {e}"))?;
+    if !blob.status.success() {
+      return Err(format!(
+        "Git's index names {} for {}, and Git does not have it",
+        String::from_utf8_lossy(oid),
+        String::from_utf8_lossy(path)
+      ));
+    }
+    let id = store.put(crate::store::Kind::Blob, &blob.stdout, None)?;
+    found.insert(path.to_vec(), Some(Entry { mode, id }));
+  }
+  Ok(paths.iter().map(|path| (path.clone(), found.remove(path).flatten())).collect())
+}
+
 /// Git's index file and the commit its HEAD names, as they stand; `None` where either is not to
 /// be relied on (no index, no commit, or an index written within the last tick).
 fn index_stamp(root: &Path) -> Option<String> {
@@ -1240,14 +1293,22 @@ pub fn publish_step(args: &[String]) -> i32 {
     if let Some(after) = &after {
       note_published(dir, before, after);
     }
-    // All of the index was nv's to commit: the one the commit was made from is the index now.
-    if (how == "all" || how == "include") && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+    // All of the index was nv's to commit: the one the commit was made from is the index now, once
+    // Git has written it. Git stopped after the branch moved and before that (a hook past the time
+    // limit) leaves the index as it was before the paths went in (seventeenth round: renamed into
+    // place, it took the commit back at the user's next `git commit`).
+    let mut lock = own.as_os_str().to_owned();
+    lock.push(".lock");
+    let written = code == 0 && !Path::new(&lock).exists();
+    if (how == "all" || how == "include") && written && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
     } else {
       // This step made the commit (HEAD moved while it ran, from the commit it was told of): it is
       // nv's, whatever a hook did to its message.
       let _ = bring_index_up(dir, true);
       let _ = std::fs::remove_file(own);
+      // Git is gone, by now: what it locked of nv's index is nobody's.
+      let _ = std::fs::remove_file(&lock);
     }
   }
   code

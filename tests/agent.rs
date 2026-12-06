@@ -2650,3 +2650,17 @@ fn a_hook_given_a_path_that_is_not_there_takes_nothing_out() {
   ok(&fresh, "$NV commit . first >/dev/null");
   assert_eq!(ok(&fresh, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '"), "a.txt d/x.txt");
 }
+
+/// A commit of part of what was recorded (`nv git add` of one file, `nv git commit`) leaves the
+/// rest of it reported: a command that trusts reported writes still finds the other file's edit
+/// (dogfooding: `nv commit --recorded` said "nothing to commit" with the edit on disk, which
+/// `nv git status` showed).
+#[test]
+fn a_commit_of_part_of_what_was_recorded_keeps_the_rest_reported() {
+  let dir = workspace("commit-part-of-recorded");
+  ok(&dir, "echo a2 >> a.txt && echo b2 >> b.txt && $NV record . a.txt b.txt && $NV snapshot . --recorded >/dev/null");
+  ok(&dir, "$NV git add a.txt && $NV git commit -q -m 'a only'");
+  assert_eq!(ok(&dir, "$NV git status --short"), "M b.txt");
+  ok(&dir, "$NV commit . 'b too' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show --format=%s --name-status HEAD; $NV git status --short"), "b too\n\nM\tb.txt");
+}

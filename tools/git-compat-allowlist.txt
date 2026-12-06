@@ -110,3 +110,6 @@
 109-reading-history.sh
 110-blame.sh
 111-config-subcommands.sh
+112-blame-a-range-of-lines.sh
+113-blame-across-a-move.sh
+114-an-option-without-its-value.sh

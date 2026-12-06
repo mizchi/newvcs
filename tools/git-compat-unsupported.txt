@@ -39,7 +39,11 @@ diff --word-diff
 log --graph
 log -S ''
 log -p --stat
-blame -L 1,2 a.txt
+blame -L 1,1 -L 2,2 a.txt
+blame -L /b/,+1 a.txt
+blame -L 1,/b/ a.txt
+blame -L ^/b/ a.txt
+blame -L :a a.txt
 log --all
 log --author=someone
 commit --fixup HEAD

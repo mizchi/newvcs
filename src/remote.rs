@@ -257,8 +257,17 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
     if waiting.is_empty() {
       return Ok(());
     }
+    // Beside Git, settling is Git's: no rebase is in progress there, and the commit Git is on is
+    // amended where it is the one the files were held out of (dogfooding).
+    let how = if crate::colocated::shared(&ws.root) {
+      let amend = ws.base.is_some() && ws.base == workspace::settles_into(&ws.root);
+      format!("`git add` them and `{}` complete that commit", workspace::git_settling_commit(ws, amend))
+    } else {
+      "`nv commit <dir>` completes that commit (with `nv git`: `git add` them and `git rebase --continue`, or `git commit -m <message>`)"
+        .to_string()
+    };
     return Err(format!(
-      "these were settled and are not yet in the commit the last sync held them out of: {}\n`nv commit <dir>` completes that commit (with `nv git`: `git add` them and `git rebase --continue`, or `git commit -m <message>`); or `nv restore <dir> before-sync` undoes that sync.",
+      "these were settled and are not yet in the commit the last sync held them out of: {}\n{how}; or `nv restore <dir> before-sync` undoes that sync.",
       waiting.join(", ")
     ));
   }
@@ -731,7 +740,8 @@ fn not_left_empty(store: &mut Store, ws: &Workspace) -> Result<()> {
   // Something after it: what settled the files. Nothing after it, and the settling is still to commit.
   if workspace::pending(store, ws)?.last().is_some_and(|(last, _)| last == id) {
     return Err(format!(
-      "the push was refused: {subject} holds nothing until the files the last sync held out of it are settled. Settle them, `git add` them and `git commit --amend --no-edit`, and push again"
+      "the push was refused: {subject} holds nothing until the files the last sync held out of it are settled. Settle them, `git add` them and `{}`, and push again",
+      workspace::git_settling_commit(ws, true)
     ));
   }
   let named = crate::git::git_id_of(store, id)
@@ -2009,24 +2019,36 @@ fn arrive_from(
   // brings (thirteenth round): refused, or, where it is too late for that, unstaged. A change of
   // this workspace's own that landed is not the ref's: what was staged after it stands on it
   // (fourth pass: a push of one's own commit unstaged the file staged since).
-  let staged = workspace::staged_apart(store, ws)?;
+  // Beside Git the staging is in Git's index, and the same holds of it (seventeenth round: a sync
+  // wrote the ref's version into Git's index over what the user had staged).
+  let beside_git = crate::colocated::shared(&ws.root);
+  let staged = if beside_git { crate::colocated::staged_in_gits_index(&ws.root)? } else { workspace::staged_apart(store, ws)? };
   let hit: Vec<Vec<u8>> = staged.into_iter().filter(|p| theirs.iter().any(|(t, _)| paths_conflict(t, p))).collect();
   if !hit.is_empty() {
     let named = hit.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>();
     if staging == Staging::Refuse && !resuming {
+      let (add, commit, unstage) = if beside_git {
+        ("`git add`", "`git commit`", "`git restore --staged <path>`")
+      } else {
+        ("`nv git add`", "`nv git commit`", "`nv git restore --staged <path>`")
+      };
       return Err(format!(
-        "these are staged with `nv git add`, and the ref changed them: {}. Nothing was touched.\nThe staged copy would not have what the ref brings, and a commit of it would take that out again: commit them first (`nv git commit`), or unstage them (`nv git restore --staged <path>`), then sync.",
+        "these are staged with {add}, and the ref changed them: {}. Nothing was touched.\nThe staged copy would not have what the ref brings, and a commit of it would take that out again: commit them first ({commit}), or unstage them ({unstage}), then sync.",
         named.join(", ")
       ));
     }
     // What was staged is kept, as a state of its own, before it is unstaged: a staged copy that is
-    // not what is on disk would otherwise be in no file, index or state (second pass).
-    let entries = workspace::staged_entries(&ws.root, &hit);
+    // not what is on disk would otherwise be in no file, index or state (second pass). Beside Git,
+    // Git's index takes the ref's version of these paths as Git follows.
+    let entries =
+      if beside_git { crate::colocated::staged_entries_in_git(store, &ws.root, &hit)? } else { workspace::staged_entries(&ws.root, &hit) };
     let kept = Commit { parents: ws.head.into_iter().collect(), rest: rest_of_staged(author), changes: entries }.store(store)?;
     root_of(store, &kept)?;
     store.flush()?;
     ws.log("unstaged", &kept)?;
-    workspace::unstage(&ws.root, &hit)?;
+    if !beside_git {
+      workspace::unstage(&ws.root, &hit)?;
+    }
     done.unstaged = named;
     done.unstaged_kept = Some(kept);
   }
