@@ -1280,8 +1280,9 @@ fn run(args: &[String]) -> Result<()> {
       // commit can join: said where it is begun, since the next writer finds out by being refused.
       if let (Some(parent), false) = (done.begun_on, quiet) {
         let named = match newvcs::git::git_id_of(&mut store, &parent) {
-          Ok(oid) => hex(&oid)[..7].to_string(),
-          Err(_) => format!("{} (nv's id)", &hex(&parent)[..12]),
+          // Whole, so that `nv checkout <store> <commit>` takes it as it is said.
+          Ok(oid) => hex(&oid),
+          Err(_) => format!("{} (nv's id)", hex(&parent)),
         };
         println!(
           "`{}` begins on {named}, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)",

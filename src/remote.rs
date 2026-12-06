@@ -1177,8 +1177,9 @@ fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::
     first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
   if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
     return Err(format!(
-      "`{name}` was started on top of commit {}, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nImport that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> <rev> <dir>; nv remote <dir> {url} {name}; nv sync <dir>",
-      &hex(&parent)[..12]
+      "`{name}` was started on top of commit {}, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nImport that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>",
+      &hex(&parent)[..12],
+      hex(&parent)
     ));
   }
   Ok(())

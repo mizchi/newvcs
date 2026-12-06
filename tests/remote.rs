@@ -4499,6 +4499,10 @@ fn a_push_that_starts_a_ref_on_history_the_server_lacks_says_so() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit"), "{said}");
   assert!(said.contains("`main` begins on") && said.contains("was not given") && said.contains("nv clone"), "{said}");
+  // Named so that `nv checkout` takes it (dogfooding: seven digits of Git's id were not taken).
+  let named = said.split("begins on ").nth(1).and_then(|rest| rest.split([' ', ',']).next()).unwrap_or_default();
+  let mut store = Store::open(&root.join("store-zed")).unwrap();
+  assert!(store.resolve(named).is_some(), "{named} is not a revision: {said}");
   // Not of a later push, nor of a ref started from nothing.
   let (code, said) = script(&zed.dir, "echo z2 > z.txt && $NV commit . two >/dev/null && $NV push .");
   assert_eq!(code, 0, "{said}");
@@ -4606,6 +4610,15 @@ fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
   let (code, said) = script(&root, &format!("$NV clone {other} main fay; ls fay 2>/dev/null"));
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("which the server was never given") && said.contains("nv import") && !root.join("fay").exists(), "{said}");
+  // The way it gives is one that can be followed as written: the commit it names is one
+  // `nv checkout` takes (dogfooding: a 12-digit prefix was "unknown revision").
+  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default();
+  run(
+    ".",
+    &format!(
+      "$NV import repo store-fay >/dev/null && $NV checkout store-fay {rev} fay >/dev/null && $NV remote fay {other} main && $NV sync fay >/dev/null && test \"$(cat fay/a.txt)\" = zed"
+    ),
+  );
 }
 
 #[test]
