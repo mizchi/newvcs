@@ -1,6 +1,101 @@
 # Architecture
 
-How nv stores and names things, and why.
+How nv stores and names things, and why. The diagrams are maps: the code
+and the sections they lead to say exactly what happens.
+
+## The parts
+
+```mermaid
+flowchart TB
+  subgraph machine["One machine"]
+    direction TB
+    writers["Writers: agents, editors, people"]
+    subgraph ws["Workspaces (each a directory with .nv/)"]
+      w1["workspace A<br/>src/ only"]
+      w2["workspace B<br/>whole tree"]
+      w3["fork of B"]
+    end
+    store[("Store<br/>append-only segment<br/>objects named by BLAKE3")]
+    git[("Git repository<br/>beside a workspace<br/>(nv adopt)")]
+    writers --> ws
+    ws -- "snapshots, commits" --> store
+    store -- "copy-on-write clones" --> ws
+    w2 <-. "Git commits, nv follows" .-> git
+  end
+  subgraph cloud["Server (a Cloudflare Worker)"]
+    worker["Worker<br/>keys, routes"]
+    do["Durable Object<br/>one per repository<br/>orders its refs"]
+    bucket[("Bucket<br/>file contents, in packs")]
+    worker --> do
+    worker --> bucket
+  end
+  ws <-- "push, sync, clone" --> worker
+```
+
+- A **store** holds every object of every repository it was given, once.
+  Any number of workspaces and processes append to it at once.
+- A **workspace** owns its files and shares the store. It is a set of path
+  prefixes, so it holds part of the tree or all of it.
+- A **Git repository** may share a workspace's directory. Then Git is Git,
+  and nv follows it ([Beside Git](#beside-git)).
+- The **server** agrees on refs and nothing else. File contents need no
+  agreement, so they go straight to a bucket.
+
+## The code
+
+```mermaid
+flowchart TB
+  main["main.rs<br/>the command line"]
+  subgraph cli["Entry points"]
+    direction LR
+    gitcli["gitcli: nv git"]
+    colocated["colocated: beside Git"]
+    watch["watch: file events"]
+    checks["checks: checkpoints"]
+  end
+  subgraph core["Workspaces"]
+    direction LR
+    workspace["workspace: checkout, snapshot,<br/>commit, restore, fork"]
+    index["index: sizes and times"]
+    remote["remote: push, sync, clone"]
+    links["links: other repositories' directories"]
+  end
+  subgraph merge["Merging and Git's rules"]
+    direction LR
+    textdiff["textdiff"]
+    drivers["drivers: merge drivers"]
+    union["union: merge=union"]
+    eol["eol: line endings"]
+    ignore["ignore: gix-ignore"]
+  end
+  subgraph objects["Objects"]
+    direction LR
+    commit["commit: a commit as its changes"]
+    manifest["manifest: one tree per directory"]
+    git["git: import, export, Git's ids"]
+    mirror["mirror: a second copy"]
+    store["store: segment and indexes"]
+  end
+  main --> cli
+  main --> core
+  cli --> core
+  core --> merge
+  core --> objects
+  cli --> objects
+```
+
+`limits` (how long anything waits), `keys` (the server's keys on a client)
+and `output` (what a command prints) are used throughout.
+
+The server is in `server/src`:
+
+| File | What it does |
+| --- | --- |
+| `index.ts` | the routes, and the key a request bears, checked before its body is read |
+| `repo.ts` | the Durable Object: refs, history, which path changed when, where each content is |
+| `commit.ts`, `tree.ts` | where commits and trees from outside are decoded and checked |
+| `live.ts` | the names a ref holds, folded as a case-folding file system folds them |
+| `merger.wasm`, `unpacker.wasm`, `blake3.wasm` | merging `merge=union` files, checking compressed contents, hashing; built from the Rust beside them |
 
 ## The model
 
@@ -46,6 +141,220 @@ How nv stores and names things, and why.
   contents are fetched only for paths inside the workspace's view, so what
   others do elsewhere in the repository costs a narrow workspace nothing.
 
+### Objects
+
+```mermaid
+flowchart LR
+  c2["commit c2"] -- "first parent" --> c1["commit c1"]
+  c2 -- "changes against c1" --> ch1["src/a.rs → blob"]
+  c2 --> ch2["docs/b.md → removed"]
+  c2 --> ch3["vendor/lib → tree<br/>(a link: a directory set whole)"]
+  c2 -. "root, derived and cached" .-> t["tree /"]
+  t --> ts["tree src/"]
+  t --> tv["tree vendor/lib"]
+  ts --> b1["blob a.rs"]
+  c2 -. "Git's id, a map" .-> g["SHA-1"]
+```
+
+A commit names what it changed, not the whole tree. The tree is worked out
+from the parent's tree and the changes, one directory object at a time,
+and cached. Git's ids are kept in a map beside the objects. Every commit
+imported from Git must give back its Git id, and one made here is given
+the id Git would give it.
+
+### A file's versions
+
+```mermaid
+flowchart LR
+  v1["v1<br/>full copy"] --> v2["v2<br/>delta on v1"] --> v3["v3<br/>delta on v2"] --> dots["…"] --> v32["v32<br/>delta"] --> v33["v33<br/>full copy"] --> v34["v34<br/>delta on v33"]
+```
+
+Each version is zstd with the version before it as the dictionary, and a
+chain is cut with a full copy at 32 links (`MAX_CHAIN` in `src/store.rs`),
+so reading a version never decodes more than 32 others. A directory is
+stored against the directory it replaces in the same way.
+
+## On disk
+
+```mermaid
+flowchart LR
+  subgraph wsdir["A workspace directory"]
+    files["the files"]
+    subgraph nvdir[".nv/"]
+      wsfile["workspace<br/>where the store is,<br/>base, head"]
+      idx["index + index.log<br/>sizes and times"]
+      oplog["oplog<br/>the workspace's operations"]
+      marks["marks/<br/>named states"]
+      lock["lock"]
+      gh["git-head<br/>where Git and nv last agreed<br/>(beside Git)"]
+    end
+  end
+  subgraph storedir["A store directory"]
+    seg["objects.seg<br/>every object, appended"]
+    oidx["objects.idx<br/>where each object is"]
+    gmap["git.map, git.idx<br/>Git's id of each object"]
+    rmap["roots.map, roots.idx<br/>each commit's root tree"]
+    refs["refs/<br/>names of repositories"]
+    blobs["files/<br/>each content once, as a file"]
+    trees["trees/<br/>the two most recent whole trees"]
+  end
+  wsfile -- "names" --> storedir
+  blobs -- "clonefile" --> files
+  trees -- "one directory clone" --> files
+```
+
+- Only `objects.seg`, `git.map` and `roots.map` are logs. The `.idx`
+  files are indexes of them, recomputable, and replaced whole. Opening the
+  store maps `objects.idx` and reads only what was appended since it was
+  written, so it costs the same however large the store is.
+- Opening the store writes nothing. A command that appends holds the
+  segment, takes in what other workspaces appended since it last looked,
+  and only then writes. Nothing that names an object is written before the
+  object.
+- A file that says where something stands (`workspace`, a mark, a ref) is
+  replaced whole, never edited in place, so a process killed at any moment
+  leaves the old one or the new one.
+
+## Workspaces
+
+```mermaid
+flowchart LR
+  store[("Store")] -- "nv checkout store rev dir src/" --> a["workspace: src/ only<br/>a clone per file"]
+  store -- "nv checkout store rev dir" --> b["workspace: everything<br/>one clone of a whole tree"]
+  b -- "nv fork b c" --> c["fork: one directory clone,<br/>build output included"]
+  c -. "the store's logs,<br/>the same files under a second name" .- store
+```
+
+A checkout of part of the tree writes only the files under its prefixes,
+and knows nothing of the rest. A checkout of everything clones one of the
+whole trees the store keeps, and applies the difference if it is not the
+one asked for. A fork clones a workspace directory, including what was
+built in it, and shares the store's logs. That is why nothing writes a log
+anywhere but at its end.
+
+## Recording and publishing
+
+```mermaid
+sequenceDiagram
+  participant W as Writer
+  participant H as Hook or watcher
+  participant N as nv
+  participant S as Store
+  participant G as Git or the server
+  W->>W: writes src/a.rs
+  W-->>H: (a tool finished, or a file event)
+  H->>N: nv record / snapshot --recorded
+  N->>S: append the blob, the changed directories,<br/>and a snapshot commit
+  Note over N,S: costs what was written,<br/>not the size of the tree
+  W->>N: nv mark green / nv restore green
+  W->>N: nv commit "message"
+  N->>S: one commit of the snapshots since the last commit
+  N->>G: (beside Git) git commit, from the files
+  W->>N: nv push
+  N->>G: the commits the ref has not seen
+```
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> Written: a file is written
+  Written --> Snapshot: reported, or found by a walk
+  Snapshot --> Snapshot: more writes, nv restore
+  Snapshot --> Committed: nv commit
+  Committed --> Pushed: nv push lands
+  Committed --> Committed: refused, nv sync merges
+  note right of Snapshot
+    private: not in nv git log,
+    never seen by Git or a server
+  end note
+```
+
+What changed is found in one of three ways, cheapest first:
+
+| How | Used by | Costs |
+| --- | --- | --- |
+| The writer says which paths it wrote | `nv record`, the hook, the watcher, `--recorded` | the paths reported |
+| Only what the index knows, and its directories | `--tracked`, `nv git diff`, `commit -a` | files tracked |
+| A walk of the tree, comparing sizes and times | `nv status`, a snapshot nobody reported | files walked, stat only |
+
+Reported writes are believed only when nothing can have been missed: a
+command given `--recorded` waits for a running watcher to say it has caught
+up, starts one that should be running, and walks when events were dropped
+([Writers that change files all day](agents.md)).
+
+## Pushing
+
+```mermaid
+sequenceDiagram
+  participant C as nv push
+  participant W as Worker
+  participant B as Bucket
+  participant D as Durable Object of the repository
+  C->>W: one request: the commits after the ref<br/>position it last saw, then their contents
+  W->>W: the key may write? (before the body is read)
+  W->>B: the contents, as one pack
+  W->>D: the commits
+  D->>D: check every commit and path
+  D->>D: which of its paths changed since its base?
+  D-->>W: updated, rebased, merged or conflict
+  W-->>C: the answer, with the commits since
+  C->>C: catch up with what it was told
+```
+
+```mermaid
+flowchart TB
+  push["A push of commits on base B"] --> tip{"Is the ref at B?"}
+  tip -- yes --> updated["updated:<br/>the ref moves to them"]
+  tip -- no --> touched{"Did anything since B<br/>change the same paths?"}
+  touched -- no --> rebased["rebased:<br/>the same changes on the tip,<br/>new ids, the ref moves"]
+  touched -- "only merge=union paths" --> merged["merged on the server,<br/>as nv sync would, and lands"]
+  touched -- yes --> conflict["conflict:<br/>refused and kept aside;<br/>the writer syncs, merges,<br/>and pushes again"]
+```
+
+"Since" is one lookup per path in a table of where each path last
+changed, so a writer a million commits behind costs what one at the tip
+does. Contents go to the bucket before the commit reaches the Durable
+Object, so a ref never names a content the bucket lacks. A push sent twice
+gets the answer it got the first time ([The server](server.md)).
+
+## Catching up
+
+```mermaid
+flowchart LR
+  since["GET since/ref<br/>the commits after<br/>the position last seen"] --> check["decode and check<br/>each commit"]
+  check --> trees["derive the trees<br/>locally"]
+  trees --> fetch["fetch the contents<br/>inside this workspace's view"]
+  fetch --> mine["merge this workspace's<br/>commits with the ref's,<br/>as committed"]
+  mine --> top["put what the files became<br/>since, on top, uncommitted"]
+  top --> done["before-sync<br/>says how to undo it"]
+```
+
+What others changed outside the workspace's prefixes costs it a few
+hundred bytes of commit and no contents. A file both sides changed is
+merged as text. Where that does not settle it, the file is left with both
+versions between markers, and nothing moves (no other sync, no push)
+until it is edited and committed or the sync is undone with
+`nv restore <dir> before-sync`.
+
+## Beside Git
+
+```mermaid
+flowchart LR
+  user["A person or a tool<br/>running git"] --> gitcmd["Git, as it is"]
+  gitcmd --> gitrepo[(".git")]
+  nvcmd["nv commands"] -- "first, take in<br/>Git's moves" --> follow["follow Git:<br/>commits and paths new to nv"]
+  follow --> gitrepo
+  nvcmd -- "nv commit" --> own["an index of nv's own"] --> gitcommit["git commit<br/>Git's hooks, identity, rules"] --> gitrepo
+  gitcommit -. "then Git's index,<br/>by a process that outlives nv" .-> gitrepo
+```
+
+Where Git shares the directory, `nv git` runs Git, and nothing of nv's
+stops or wraps a Git command. nv writes down the state in which the two
+last agreed, and a command that builds on where the workspace stands takes
+Git's moves in first. A commit is made by Git, from the files, in an index
+of nv's own, so the user's staging stays the user's, and if no commit comes
+of it Git's index was never touched ([Sharing a directory with Git](git.md#sharing-a-directory-with-git)).
+
 ## One namespace, and directories shared across it
 
 Every repository in a store has a name, `/<owner>/<repo>`, which is a ref
@@ -57,6 +366,19 @@ by being there with the same id:
 $ nv link work vendor/lib /mizchi/lib src
 $ cat work/nv.links
 vendor/lib	/mizchi/lib	9f3c…	src
+```
+
+```mermaid
+flowchart LR
+  subgraph lib["/mizchi/lib"]
+    lroot["tree /"] --> lsrc["tree src/<br/>id 9f3c…"]
+  end
+  subgraph work["/mizchi/work"]
+    wroot["tree /"] --> wv["tree vendor/"]
+    wv --> wlib["vendor/lib<br/>id 9f3c…"]
+    links["nv.links<br/>vendor/lib ← /mizchi/lib src 9f3c…"]
+  end
+  wlib == "the same directory object" === lsrc
 ```
 
 - Nothing is stored twice, and the commit does not list the files. A link
