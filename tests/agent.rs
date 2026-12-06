@@ -2581,3 +2581,42 @@ fn status_lists_what_is_not_committed_and_unrecorded_what_no_snapshot_has() {
   let (code, said) = code_of(&dir, "$NV status . --recorded");
   assert!(code != 0 && said.contains("unknown option `--recorded`"), "{said}");
 }
+
+/// On a file system that folds case, a path is spelled as the index has it where the index has
+/// it, and as the disk has it where it is new, however a writer reported it (eleventh round,
+/// "Wrong history"): a directory renamed only in case, a file reported in other letters, a file
+/// replaced by a directory of another spelling. Git with `core.ignorecase` keeps the same. Only
+/// where the file system folds case; elsewhere these are other names.
+#[test]
+fn on_a_file_system_that_folds_case_a_path_keeps_one_spelling_however_it_is_reported() {
+  let dir = workspace("fold-spelling");
+  if ok(&dir, "test -e A.TXT && echo yes || echo no") != "yes" {
+    return;
+  }
+  let tree = |dir: &Path| ok(dir, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '");
+  // A directory renamed only in case, and a file new in it: one directory, as the index spells it.
+  ok(&dir, "mv d tmp && mv tmp D && echo n > D/n.txt && $NV commit . 'n in D' >/dev/null");
+  assert_eq!(tree(&dir), "a.txt b.txt d/n.txt d/x.txt ", "by a walk");
+  // The same, reported in other letters, then recorded from the report alone.
+  ok(&dir, "echo m > D/m.txt && $NV record . D/m.txt && $NV commit . 'm in D' --recorded >/dev/null");
+  assert_eq!(tree(&dir), "a.txt b.txt d/m.txt d/n.txt d/x.txt ", "by a report");
+  // Through the hook, a path in other letters at every level.
+  let full = std::fs::canonicalize(&dir).unwrap();
+  ok(&dir, "echo l > d/l.txt");
+  let event = format!(
+    r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/D/L.TXT"}}}}"#,
+    full.display()
+  );
+  assert!(sh_with(&dir, "$NV hook claude", &event).status.success());
+  ok(&dir, "$NV commit . 'l in d' --recorded >/dev/null");
+  assert_eq!(tree(&dir), "a.txt b.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "by the hook");
+  // A file new to the index, reported in other letters than it has on disk: the disk's.
+  ok(&dir, "echo c > c.txt && $NV record . C.TXT && $NV commit . 'c' --recorded >/dev/null");
+  assert_eq!(tree(&dir), "a.txt b.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "a new file, as on disk");
+  // A tracked file replaced by a directory of another spelling, reported by the file in it.
+  ok(&dir, "rm b.txt && mkdir B.TXT && echo x > B.TXT/x && $NV record . B.TXT/x && $NV commit . 'b is a directory' --recorded >/dev/null");
+  assert_eq!(tree(&dir), "B.TXT/x a.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "the file is gone");
+  // What was committed can be checked out again, every path once.
+  ok(&dir, &format!("$NV fork . {}", dir.with_file_name("agent-fold-spelling-fork").display()));
+  assert_eq!(ok(&dir, "$NV git status --porcelain; $NV status . 2>/dev/null"), "");
+}

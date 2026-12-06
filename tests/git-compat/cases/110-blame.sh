@@ -4,7 +4,9 @@
 git init -q -b main repo && cd repo
 t=1700000100
 tick() { t=$((t + 60)); export GIT_COMMITTER_DATE="$t -0500" GIT_AUTHOR_DATE="$t +0900"; }
-mkdir src && printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n' > src/n.txt && printf 'top' > top.txt
+# (Every blame here shows a line of the root commit: where none is shown, Git 2.43 keeps a
+# column for its `^` and later Git does not.)
+mkdir src && printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n' > src/n.txt && printf 'top\n' > top.txt
 tick; git add -A && git commit -q -m base
 export GIT_AUTHOR_NAME="Bo"
 printf '1\n2\ntwo-ish\n3\n4\n5\n6\n7\n8\n9\n10\n11\n' > src/n.txt && printf 'top\nmore' > top.txt

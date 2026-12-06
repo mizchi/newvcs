@@ -346,6 +346,12 @@ all of Git has it by keeping Git in the directory.
   empty line). `log -- src/watch.rs` took 18 ms where Git took 22 to 29,
   `blame` of it 22 ms against 36, `blame src/gitcli.rs` 81 ms against 215
   (the `fast` build, a 4-core Linux VM).
+- Where Git's words or columns changed between versions, nv's are Git
+  2.43's: `blame` keeps a column for a boundary's `^` when no line shown
+  is from one (Git 2.56 does not, and prints the ids a character
+  shorter), and `config --get --unset` says "only one action at a time"
+  (2.56: "options '--get' and '--unset' cannot be used together"). The
+  cases avoid these lines, so that they pass under both.
 
 ## Sharing a directory with Git
 
