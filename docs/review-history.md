@@ -2614,3 +2614,68 @@ recorded; it now asks about the paths that do. On a generated tree of
 17,000 files `nv commit --recorded` went from 80.5–91.6 ms to 55.5–58.9,
 against Git's 25.6–27.1 (a test commits an edit, a removal, a new file and
 what a hook stages, and finds them all in the one commit).
+
+## The seventeenth round
+
+Five reviewers this time, each with the binary, the documentation and a
+use case, and one more round of dogfooding: three agents using nv on nv
+itself. The reviewers of the client wrote random testers with an oracle of
+their own (real Git in a twin directory, or a model of the files), and one
+was handed the server's address and nothing else.
+
+What they found and is fixed, with a test that failed first:
+
+- **A killed `nv git commit -a`, then `nv git reset --hard`,** left the files
+  the commit before while nv believed them HEAD's. A commit, where files do
+  not move with the head, now notes what the index is to say before the
+  head is written, and the next command applies it.
+- **A staged new file read through a link** that had replaced its directory
+  committed the bytes the link led to. A path beyond a link is not read.
+- **A directory that may not be listed** made its staged files look removed,
+  and `add -A` or `commit -a` committed the removal. Such a file is
+  unknowable, and left as staged.
+- **A sync over a path staged in Git's index** dropped the staged copy, in
+  no file, index or state. Beside Git, a sync is refused over what Git's
+  index has staged, as it was over `nv git add`'s.
+- **A sync that stopped on a clash undid an uncommitted removal** of the
+  file; it is now refused before anything is touched, and says how on.
+- **A push that landed, whose catching-up was refused,** forgot that it had
+  pushed. It keeps where it stood.
+- **Git stopped after its branch moved and before its index was written**
+  (a hook past the time limit) left the index of the commit before; the
+  next `git commit` took the commit back. The index is brought up to the
+  commit, not renamed over from nv's copy.
+- **A `git add` made while `nv commit` ran beside Git was lost** when the
+  index was brought up to the commit. nv now holds `.git/index.lock` as
+  `git commit` does, made whole under its own name and linked into place,
+  and saying that it is nv's: a kill at any moment leaves no lock, or one
+  the next command takes away. Git's own is left, and named.
+- **A recorded edit of a file Git is told to leave as it is**
+  (`skip-worktree`, `assume-unchanged`) was left out of the commit
+  silently. It stops the commit, named.
+- **`--recorded` forgot** a path a commit held back (its removal staged
+  with `git rm --cached`) and the paths a `git reset --soft` left
+  different from Git's commit; a walk had them. Both are reported again.
+- **A look rewrote Git's index**: asking Git whether filtered files are its
+  commit's ran `git diff HEAD`, which refreshes and writes the index
+  whatever `GIT_OPTIONAL_LOCKS` says. It runs on a copy.
+- **`[commit] each` never committed beside Git.** A state that passed and is
+  still what the files are is committed by Git, from the files.
+- **A commit that completes a stopped sync, killed after the commit was
+  made,** forgot the stop; and **a run killed while it wrote what passed**
+  left a commit that `nv pending` said nothing had passed on. Both write in
+  the order that errs towards doing work again.
+- **`before-sync` after a sync that brought nothing** undid the sync before
+  it, taking back what another writer had pushed. A sync that brings
+  nothing is the last sync, and there is then nothing to undo.
+- **The server handed a 3 MB file inline** when asked for more than the
+  1 MiB the documentation says: it now hands over 1 MiB at most, and names
+  any file of 1 MiB or more to be fetched by itself, however it came.
+- **Another repository's commit could be named with other bytes after its
+  Git id,** a second nv id for one Git commit. Server and client both
+  refuse it, in a commit and in a tree.
+
+From dogfooding: `nv git blame -L`, an option given without its value
+(cases 112–114), a partial `nv git commit` that forgot reported writes, and
+a fetch beside Git that named the ref's tip by nv's id. What is left is in
+`TODO.md` and ["Not done"](limitations.md).

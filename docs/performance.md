@@ -369,6 +369,15 @@ a publishing there are none. What is left, from Git's trace: Git's commit
 back 3 ms, and nv's own 25 ms, most of it two processes started (nv for the
 commit's step, and Git) rather than work.
 
+The seventeenth round made the commit hold Git's index lock while it runs,
+read which paths Git is told to leave alone from the `ls-files` it ran
+already, and made following a move of Git's look at the paths the move
+changed. Measured on a tree of the same size (17,000 files in 100
+directories, no filter), the binary before and after alternating, medians
+of 15 runs in each of four rounds: following one raw `git commit`
+(`nv reconcile`) 12.3 ms before and 12.2 after, and `nv commit --recorded`
+of one path 60 ms before and 58 after. Neither moved.
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note

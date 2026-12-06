@@ -5843,3 +5843,26 @@ fn a_killed_commit_that_completes_a_stop_does_not_forget_the_stop() {
     assert_eq!(lines.iter().filter(|l| l.starts_with('@')).copied().collect::<Vec<_>>(), ["@mine", "@other", "@init"], "{point}: {said}");
   }
 }
+
+/// A sync that brought nothing is the last sync: undoing the last sync then takes back nothing,
+/// and not the sync before it (seventeenth round: `before-sync` took back what the sync before
+/// had brought, and the edit made since went to `before-undo`).
+#[test]
+fn undoing_a_sync_that_brought_nothing_takes_back_nothing() {
+  let Some((root, url)) = shared_file("before-sync-noop") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("one.txt", "one\n");
+  ann.commit("a: one");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  bob.write("from-bob.txt", "b\n");
+  bob.commit("b: a file");
+  bob.push().unwrap();
+  ann.sync().unwrap();
+  ann.write("one.txt", "one\nedited\n");
+  let nothing = ann.sync().unwrap();
+  assert_eq!(nothing.commits, 0);
+  let _ = workspace::restore_before_sync(&mut ann.store, &mut ann.ws, AUTHOR, Look::Everywhere);
+  assert_eq!(ann.read("from-bob.txt").as_deref(), Some("b\n"), "what the sync before brought is kept");
+  assert_eq!(ann.read("one.txt").as_deref(), Some("one\nedited\n"), "and the edit made since");
+}

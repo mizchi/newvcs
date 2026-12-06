@@ -163,6 +163,19 @@ const fetched = await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", b
 assert.equal(fetched.status, 200);
 assert.equal((await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", body: hex(blobIdOf(payload)) + "\n" })).status, 404, "a file is not handed out as a directory");
 
+// ---------------------------------------------------------------- one Git commit, one nv id
+// Another repository's commit is Git's id and twelve zero bytes. Other bytes there would make a
+// second nv id of one Git commit (seventeenth round): refused in a commit and in a tree.
+{
+  const padded = new Uint8Array(32).fill(0x12);
+  const zeroed = Uint8Array.from([...new Uint8Array(20).fill(0x12), ...new Uint8Array(12)]);
+  const at = await tip();
+  assert.equal((await push("main", commit(at.tip, [{ path: text("sub"), entry: { mode: 0o160000, id: padded } }]))).status, 400, "a padded gitlink was taken");
+  assert.deepEqual(await tip(), at);
+  assert.equal((await adopt(tree([0o160000, text("sub"), padded]))).status, 400, "a tree with a padded gitlink was taken");
+  assert.equal((await adopt(tree([0o160000, text("sub"), zeroed]))).status, 200);
+}
+
 // ---------------------------------------------------------------- history a ref cannot hold
 const head = await tip();
 const merge = encode({ parents: [Uint8Array.from(head.tip.match(/../g)!.map((b) => parseInt(b, 16))), new Uint8Array(32).fill(0xab)], rest, changes: [] });
@@ -182,7 +195,19 @@ for (const bad of ["abc", "-1", "1e3", "01", "", "0x10"]) assert.equal((await fe
   const length = new DataView(answer.buffer).getUint32(0, true);
   const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length)));
   assert.equal(head.z, true);
-  assert.ok(answer.length < (4 << 20) + 65536, "no more than the server's bound of contents");
+  assert.ok(answer.length < (1 << 20) + 65536, "no more than the server's bound of contents: 1 MiB, as docs/server.md says");
+}
+{
+  // A file of 1 MiB or more is not handed over inline, however it came to the server: named among
+  // those to fetch by themselves (seventeenth round: one sent in a push's body went inline, 3 MB).
+  const big = new Uint8Array(1_500_000).map((_, i) => (i * 2654435761) >>> 24);
+  const from = await tip();
+  assert.equal((await push("main", commit(from.tip, [{ path: text("big.bin"), entry: { mode: 0o100644, id: blobIdOf(big) } }]), big)).status, 200);
+  const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=${from.seq}&inline=9999999999999999`)).arrayBuffer());
+  const length = new DataView(answer.buffer).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { direct?: string[] };
+  assert.ok(answer.length < 65536, `a file of 1 MiB went inline: ${answer.length} bytes`);
+  assert.deepEqual(head.direct, [hex(blobIdOf(big))]);
 }
 // ---------------------------------------------------------------- names a file system takes for one
 const twins: [string, string][] = [

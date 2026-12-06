@@ -69,6 +69,7 @@ export function decode(bytes: Uint8Array): Commit {
     const entry = kind === 0 ? null : { mode: u32(), id: take(32) };
     if (!pathOk(path)) throw new Error("a commit names a path no tree may have");
     if (entry && !MODES.includes(entry.mode)) throw new Error("a commit gives a path a mode no file has");
+    if (entry && !gitlinkOk(entry.mode, entry.id)) throw new Error("a commit names another repository's commit by more than its Git id");
     if (entry && modulesLink(utf8.decode(path).split("/").pop()!, entry.mode)) throw new Error("a commit sets a link where Git looks for .gitmodules, which no tree may have");
     changes.push({ path, entry });
   }
@@ -160,6 +161,12 @@ export function linkOk(target: Uint8Array): boolean {
 }
 
 /// A file, one that can be run, a link, a directory, another repository's commit.
+/// Another repository's commit is named by Git's id and twelve zero bytes (`padded` on the other
+/// side): other bytes there would be a second nv id for one Git commit (seventeenth round).
+export function gitlinkOk(mode: number, id: Uint8Array): boolean {
+  return mode !== 0o160000 || id.subarray(20).every((b) => b === 0);
+}
+
 export const MODES = [0o100644, 0o100755, 0o100664, 0o120000, 0o40000, 0o160000];
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 

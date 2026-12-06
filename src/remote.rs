@@ -1269,6 +1269,12 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     if ws.pushed != knew {
       ws.save()?;
     }
+    // This is the last sync, and it brought nothing: undoing it takes back nothing, and the sync
+    // before it is no longer the one to undo (seventeenth round: `before-sync` took back what that
+    // one had brought). Unless it finished one a kill cut short, which is then the last.
+    if finished.is_none() {
+      workspace::Standing::forget(ws);
+    }
     return Ok(Synced::default());
   }
   take_commits(store, &url, &answer)?;
@@ -2091,14 +2097,19 @@ fn arrive_from(
   for (path, entry) in &theirs {
     if path.len() > room {
       return Err(format!(
-        "the ref has `{}…`, a path longer than this file system takes here ({room} bytes, below {}). Nothing was touched; a workspace nearer the top of the disk could hold it.",
+        "the ref has `{}…`, a path longer than nv writes here: {} bytes at most, counted from the top of the disk, which leaves {room} below {} (the length macOS takes; Linux would take more). Nothing was touched; a workspace nearer the top of the disk could hold it.",
         String::from_utf8_lossy(&path[..60.min(path.len())]),
+        crate::manifest::MAX_PATH,
         ws.root.display()
       ));
     }
     if let Some(dir) = entry.filter(|e| e.is_dir()) {
-      crate::manifest::folded_twins_within(store, dir.id, path, room)
-        .map_err(|why| format!("{why}: longer than this file system takes here ({room} bytes). Nothing was touched."))?;
+      crate::manifest::folded_twins_within(store, dir.id, path, room).map_err(|why| {
+        format!(
+          "{why}: longer than nv writes here ({room} bytes below the workspace, {} counted from the top of the disk). Nothing was touched.",
+          crate::manifest::MAX_PATH
+        )
+      })?;
     }
   }
   let theirs_files = workspace::removals_first(expand(store, from, &theirs)?);

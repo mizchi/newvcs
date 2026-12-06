@@ -1,5 +1,26 @@
 # TODO
 
+## From the seventeenth round
+
+- [ ] `nv git status` reads every `.gitignore` each time; with one in every directory it is
+  slower than Git (G5).
+- [ ] Smaller differences from Git: the exit code of a merge stopped by an untracked file, a
+  removed file that stops a switch, `reset` that removes the directory it is run from, the
+  similarity index of a rename, `./` in a status path, a link that loops, `add` of an ignored
+  directory that became a file, empty directories removed, an empty `.git` directory, a merge
+  on an unborn branch (G6).
+- [ ] `nv restore` writes line endings as the attributes are now, not as they were when the state
+  was recorded (A7); a file stored with CRLF that Git calls clean is `M` to `nv status` (A8); a
+  conflict from `git stash pop` is called "staged in part" (A9).
+- [ ] A finished restore can leave an empty directory; a `git-index-publishing.<pid>` of a killed
+  publishing stays until the next one (C6).
+- [ ] A watcher that stopped is not said by `nv status` (DA2); a workspace following `main` says
+  "no branch", and `nv git log main` is ambiguous there (DA3); `rev-parse` of two revisions is
+  refused, and a fresh fork inherits the note that a watcher ran (DA5).
+- [ ] A workspace that sees part of the tree asks for contents once more each sync (Y5); `nv
+  verify` once said "a parent without a git id" on a fork with hard-linked logs, not reproduced
+  (Y3).
+
 ## From dogfooding
 
 Three agents did real work on this repository with nv as their only version control (two on

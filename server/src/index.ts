@@ -91,8 +91,13 @@ export { Repo };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 
-/// The most bytes of contents the answer to `since` hands over, whatever a client asks for.
-const INLINE_MAX = 4 << 20;
+/// The most bytes of contents the answer to `since` hands over, whatever a client asks for: what
+/// docs/server.md says it carries.
+const INLINE_MAX = 1 << 20;
+
+/// A file this large or larger is never handed over inline, however it came (a client sends one by
+/// itself, and one that sent it in a push's body is not taken at its word): it is named to fetch.
+const INLINE_FILE_MAX = 1 << 20;
 
 function frames(bytes: Uint8Array): Uint8Array[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -193,8 +198,9 @@ async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: num
   let spent = 0;
   for (const id of wanted) {
     const c = found.get(hex(id));
-    if (c && !c.pack) direct.push(hex(id));
-    if (!c?.pack || spent + c.length > budget) continue;
+    const large = c !== undefined && (!c.pack || (c.raw ?? c.length) >= INLINE_FILE_MAX);
+    if (large) direct.push(hex(id));
+    if (!c || large || spent + c.length > budget) continue;
     spent += c.length;
     out.push(c);
   }

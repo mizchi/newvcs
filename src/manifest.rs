@@ -260,6 +260,12 @@ pub fn modules_link_said(path: &[u8]) -> String {
 /// The modes an entry may have: a file (with whatever permissions Git has ever
 /// written: 644, 755, and in its first weeks 664), a link, a directory, another
 /// repository's commit. What kind of thing it is must be one of those.
+/// Another repository's commit is named by Git's id and twelve zero bytes: other bytes there would
+/// be a second nv id for one Git commit (seventeenth round). Held to where a commit or a tree comes in.
+pub fn gitlink_ok(mode: u32, id: &Id) -> bool {
+  mode != MODE_GITLINK || id[20..].iter().all(|&b| b == 0)
+}
+
 pub fn mode_ok(mode: u32) -> bool {
   match mode & 0o170000 {
     0o100000 => mode & !0o170777 == 0,
@@ -296,6 +302,9 @@ pub fn decode(mut bytes: &[u8]) -> Result<Dir> {
     }
     if !mode_ok(mode) {
       return Err(format!("a tree gives `{}` a mode no file has", String::from_utf8_lossy(&name)));
+    }
+    if !gitlink_ok(mode, &id) {
+      return Err(format!("a tree names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&name)));
     }
     if modules_link(&name, mode) {
       return Err(format!("a tree has an entry no tree may have: {}", modules_link_said(&name)));

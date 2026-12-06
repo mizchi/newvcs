@@ -4603,7 +4603,7 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   }
   let Some(was) = Standing::kept(ws) else {
     return Err(
-      "there is no catching-up to undo: this workspace has not synced since it was made, or has pushed since it last did".to_string(),
+      "there is no catching-up to undo: this workspace has not synced since it was made, has pushed since it last did, or its last sync brought nothing".to_string(),
     );
   };
   let head = was.head.ok_or("before it caught up, this workspace had no commit to go back to")?;

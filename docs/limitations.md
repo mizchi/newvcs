@@ -183,6 +183,23 @@
   link at any name Windows takes for `.gitmodules`; a regular file named
   `.gitmodules` is taken. A checkout of such a tree on Windows is not
   tested (sixteenth round).
+- The server takes a path of up to 1,024 bytes, counted from the top of
+  the tree. A client counts from the top of the disk, as macOS does, and
+  refuses a sync or a clone that would write a longer one: a workspace
+  deep in the disk cannot take what one near its top pushed (seventeenth
+  round). The server does not know where its clients are.
+- A push's contents are unpacked one at a time, each held to 16 MB, and
+  nothing bounds what one push unpacks in all but the size of its body
+  and the Worker's own limits: a writer can make the server spend that
+  (a few kilobytes made a gigabyte, seventeenth round). A fetch that does
+  not ask for compressed contents (`z=1`) gets them as they are.
+- A commit whose message holds a NUL, or that gives a file mode 100664,
+  is taken, by the server and the client: Git's history has both, and
+  every imported commit has to give back its Git id. `git fsck --strict`
+  of such a history warns.
+- Changes in another order, or a removal of a path the parent does not
+  have, make a commit another nv id for the same Git commit; neither the
+  server nor the client refuses them (seventeenth round).
 - The server refuses no body for the length it declares: a large file
   streams into the bucket at whatever length it says (a 10 GB claim is
   not refused up front), and a body sent half-way is held open as long
