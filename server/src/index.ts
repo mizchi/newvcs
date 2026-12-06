@@ -350,6 +350,13 @@ export default {
           return json({ error: may ? `this key may read ${name} and not write to it` : `this key opens nothing in ${name}` }, 403);
         }
       }
+      // An object is read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth
+      // round), and a POST is not an unknown operation.
+      if (what === "objects" && request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
+        const refused = json({ error: `an object is read with GET or written with PUT, not ${request.method}` }, 405);
+        refused.headers.set("allow", "GET, HEAD, PUT");
+        return refused;
+      }
       if (request.method === "POST") {
         if (what === "push" && !refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
         if (what === "push") {
@@ -623,10 +630,6 @@ export default {
         return json({ error: `unknown operation ${what}` }, 404);
       }
       if (what === "objects") {
-        // Read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth round).
-        if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
-          return json({ error: `an object is read with GET or written with PUT, not ${request.method}` }, 405);
-        }
         const id = unhex(arg);
         const key = `objects/${hex(id)}`;
         if (request.method === "PUT") {

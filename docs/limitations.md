@@ -162,17 +162,28 @@
 - Names Windows cannot write are taken, by the server and the client, as
   Git on Linux takes them: a backslash, a drive letter (`C:x`), an NTFS
   stream (`a.txt:s`), a device name (`nul`, `aux.c`, `lpt1.txt`), a name
-  that ends in a dot or is only dots and spaces. Only names Windows takes
-  for `.git`, `.nv` or `.gitmodules` are refused. A checkout of such a
-  tree on Windows is not tested (sixteenth round).
+  that ends in a dot or is only dots and spaces. What is refused is a
+  name Windows takes for `.git` or `.nv`, a name Windows takes for `..`
+  (`.. `, or `..` as a part between backslashes: `..\x`, `x\..`), and a
+  link at any name Windows takes for `.gitmodules`; a regular file named
+  `.gitmodules` is taken. A checkout of such a tree on Windows is not
+  tested (sixteenth round).
 - The server refuses no body for the length it declares: a large file
   streams into the bucket at whatever length it says (a 10 GB claim is
   not refused up front), and a body sent half-way is held open as long
   as the platform holds it (under `wrangler dev`, without end).
   Handing a directory over (`adopt/trees`) costs about 10 ms for each
-  content the repository lacks, with no limit on how many: one of 37,000
-  entries ran past 30 s, without delaying other repositories (sixteenth
-  round).
+  content the repository lacks, with no limit on how many but the one on
+  files: a directory handed over holds at most 4,194,304 files below it
+  (`MAX_FILES` in `server/src/tree.ts`), as a push's directories do. One of
+  37,000 entries ran past 30 s, without delaying other repositories
+  (sixteenth round).
+- A tree a server stored before the sixteenth round with a link named
+  `gi7eba~1` (one of the short names Windows can give `.gitmodules`) is
+  no longer decoded: handing over a directory that holds it is refused,
+  and a client refuses it where it arrives, as it refuses such a link in
+  a new tree. Such a tree is one Git would not check out either; it is
+  not rewritten in place, since the store is append-only.
 - Names that differ only in case, in nv's own Git commands on a file
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only

@@ -2336,3 +2336,22 @@ Found by the server reviewer:
   when it is cloned. Left as it is. Names Windows cannot write, a body
   held open, and the cost of handing a large directory over are under
   ["Not done"](limitations.md).
+
+Found by the bot reviewing the pull request of this round, each with a
+test that failed first:
+
+- **A sync that found its own push landed forgot `before-sync`**, so a
+  sync that then stopped on a file offered a way back that was not
+  there. It keeps it, with the push noted, and undoing it goes back to a
+  workspace whose push is still to be heard of, never one that forgot it
+  pushed.
+- **Completing a stop beside another edit** kept what `nv git add` had
+  staged of the completed files; refused a file settled to the other
+  writer's version whose rules write it with CRLF; and, where conditions
+  are declared, published a tree they never ran on. The staging goes, the
+  file is compared as it would be recorded, and the completion is refused
+  with the conditions declared unless `--no-checks` is given.
+- The markers of a stop were read through a link; a clone that could not
+  fetch old contents said so for another store too; a push found landed
+  saved the workspace without a sync. POST on an object was an unknown
+  operation (404); it is refused with the rest, with `Allow`.

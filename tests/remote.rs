@@ -5163,8 +5163,9 @@ fn a_workspace_file_a_crash_emptied_after_a_sync_stands_where_the_sync_went() {
 /// Found by the sixteenth round's random tester of many writers: a push that landed unheard and
 /// was then found on the ref by a sync. The sync knew the push had landed, and still left
 /// `before-sync` to go back to: back past the workspace's own push, after which its next push was
-/// refused over its own commit and an amend made that commit again. Once the workspace knows it
-/// has pushed, there is no sync left to undo, whether or not that sync brought others' commits.
+/// refused over its own commit and an amend made that commit again. Undoing such a sync goes back
+/// to a workspace whose push is still to be heard of, never to one that forgot it pushed: the
+/// push stays, and an amend of the pushed commit is refused (PR 46's review).
 #[test]
 fn a_push_found_landed_by_a_sync_leaves_no_sync_to_undo() {
   if std::env::var("NV_SERVER").is_err() {
@@ -5184,11 +5185,9 @@ fn a_push_found_landed_by_a_sync_leaves_no_sync_to_undo() {
     let (code, said) = run("w1", "$NV sync .");
     assert_eq!(code, 0, "{said}");
     assert!(!root.join("w1/.nv/pushing").exists(), "the sync found the push: {said}");
-    // Undoing the sync would go back past the push. Where the workspace already knew where it
-    // stood before the sync brought another writer's commit, undoing goes back to the push.
+    // Undoing the sync goes back to the push, still to be heard of, and never past it.
     let (code, said) = run("w1", "$NV restore . before-sync");
     if code == 0 {
-      assert!(others, "going back past its own push: {said}");
       assert_eq!(run("w1", "head -1 a.txt").1, "W1\n", "the push is kept: {said}");
       let (code, said) = run("w1", "$NV push .");
       assert!(code == 0 || said.contains("w2.txt") || said.contains("sync"), "not refused over its own commit: {said}");
@@ -5260,6 +5259,102 @@ fn a_settled_stop_completes_beside_an_edit_not_committed() {
   assert_eq!(ok("w2", "$NV git status --short"), " M b.txt\n");
 }
 
+/// The settling staged with `nv git add`, completed beside an edit not committed: what was staged
+/// went into the commit, and stays staged no longer (PR 46's review). Only the edit beside it is
+/// left, as it was, not staged.
+#[test]
+fn a_settling_staged_and_completed_beside_an_edit_is_staged_no_more() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settle-staged-beside-edit");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
+  ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w2 edits a' && echo 'being worked on' > b.txt");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "the sync stops on a.txt: {said}");
+  std::fs::write(root.join("w2/a.txt"), "1\n2 by both\n3\n4\n5\n6\n").unwrap();
+  ok("w2", "$NV git add a.txt");
+  let said = ok("w2", "$NV commit .");
+  assert!(said.contains("b.txt"), "says what stays uncommitted: {said}");
+  let staged = std::fs::read_to_string(root.join("w2/.nv/git-staged")).unwrap_or_default();
+  assert!(staged.is_empty(), "a.txt went into the commit: {staged:?}");
+  // An edit of a.txt after the commit is a change not staged, as any other.
+  std::fs::write(root.join("w2/a.txt"), "1\n2 by both\n3 later\n4\n5\n6\n").unwrap();
+  assert_eq!(ok("w2", "$NV git status --short"), " M a.txt\n M b.txt\n");
+  assert_eq!(ok("w2", "$NV git diff --cached --name-only"), "");
+}
+
+/// Settled to what the commit below has, in a file whose rules store it with LF and write it with
+/// CRLF, beside an edit not committed: the file is settled as it is when nothing else changed,
+/// not refused as not added because its bytes on disk are not those stored (PR 46's review).
+#[test]
+fn a_crlf_file_settled_to_theirs_completes_beside_an_edit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settle-crlf-beside-edit");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok("w1", "echo 'c.txt text eol=crlf' > .gitattributes && printf '1\\r\\n2\\r\\n3\\r\\n' > c.txt && $NV commit . 'crlf' && $NV push .");
+  ok("w2", "$NV sync .");
+  ok("w1", "printf '1\\r\\n2 by w1\\r\\n3\\r\\n' > c.txt && $NV commit . 'w1 edits c' && $NV push .");
+  ok("w2", "printf '1\\r\\n2 by w2\\r\\n3\\r\\n' > c.txt && $NV commit . 'w2 edits c' && echo 'being worked on' > b.txt");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "the sync stops on c.txt: {said}");
+  std::fs::write(root.join("w2/c.txt"), "1\r\n2 by w1\r\n3\r\n").unwrap();
+  let said = ok("w2", "$NV commit .");
+  assert!(said.contains("b.txt"), "says what stays uncommitted: {said}");
+  ok("w2", "$NV push .");
+  assert_eq!(ok("w2", "$NV git status --short"), " M b.txt\n");
+}
+
+/// Where conditions are declared, a commit is of a state that passed them. Completing a stop beside
+/// an edit not committed would publish the settled files without that edit, a state the
+/// conditions never ran on: refused, with the way on (PR 46's review).
+#[test]
+fn a_stop_completed_beside_an_edit_is_not_published_unchecked() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settle-beside-edit-checked");
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok(
+    "w1",
+    "printf '[checks.pair]\\nrun = \"! grep -q both a.txt || grep -q ready b.txt\"\\n' > nv.toml && echo 'not yet' > b.txt && $NV commit . 'conditions' && $NV push .",
+  );
+  ok("w2", "$NV sync .");
+  ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
+  ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w2 edits a'");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "the sync stops on a.txt: {said}");
+  std::fs::write(root.join("w2/a.txt"), "1\n2 by both\n3\n4\n5\n6\n").unwrap();
+  std::fs::write(root.join("w2/b.txt"), "ready\n").unwrap();
+  let (code, said) = run("w2", "$NV commit .");
+  assert_ne!(code, 0, "the commit would be without b.txt, which the conditions ran with: {said}");
+  assert!(said.contains("b.txt") && said.contains("--no-checks"), "{said}");
+  let log = ok("w2", "$NV git log --format=%s -1");
+  assert_eq!(log, "w2 edits a\n", "nothing was made: {log}");
+  // Told to, it commits as before.
+  let said = ok("w2", "$NV commit . --no-checks");
+  assert!(said.contains("b.txt"), "{said}");
+  assert_eq!(ok("w2", "$NV git status --short"), " M b.txt\n");
+}
+
 /// A stop settled by taking the other writer's version: `nv commit <dir> <message>` said "nothing
 /// to commit" and ended with 0, and the stop was still there, so the push after it was refused
 /// (sixteenth round). It is refused, and says how the stop is gone on from.
@@ -5312,4 +5407,37 @@ fn a_stop_whose_file_has_no_markers_does_not_say_it_has() {
   assert!(!said.contains("Each holds both versions"), "{said}");
   assert!(said.contains("a.txt") && said.contains("no markers"), "{said}");
   ok("w2", "$NV commit . && $NV push .");
+}
+
+/// A sync that found the workspace's own unheard push on the ref, and stopped on a conflict with an
+/// edit not committed, offered `nv restore <dir> before-sync` and had thrown away what that goes
+/// back to (a review of mizchi/newvcs#46). Going back keeps the push known as one that may have
+/// landed, so that its commit is not amended or made again.
+#[test]
+fn a_stopped_sync_that_found_its_own_push_can_be_undone() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("found-landed-stopped");
+  // The push lands on a newer tip than w1 has seen, put there by the server under another id.
+  assert_eq!(run("w2", "echo w2 > b.txt && $NV commit . 'w2 b' >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  assert_eq!(
+    run("w2", "$NV git pull --rebase -q && sed -i 's/^3$/by w2/' a.txt && $NV commit . w2 >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  run("w1", "sed -i 's/^3$/by w1, not committed/' a.txt");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 1, "the sync stops on a.txt: {said}");
+  assert!(said.contains("before-sync"), "{said}");
+  let (code, said) = run("w1", "$NV restore . before-sync");
+  assert_eq!(code, 0, "what the sync offered: {said}");
+  assert_eq!(run("w1", "sed -n 1p a.txt; sed -n 3p a.txt").1, "W1\nby w1, not committed\n");
+  let (code, said) = run("w1", "$NV git commit -q --amend -m again");
+  assert_ne!(code, 0, "amending a commit the ref has: {said}");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(!run("w1", "$NV git log --format=%s").1.contains("again"));
 }

@@ -1096,7 +1096,10 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   let mut walked = 0;
   while let Some(id) = at.filter(|_| walked < 10_000) {
     if id == last {
-      ws.save()?;
+      // Where the workspace stands, on the disk before the note goes: lost to a machine going down
+      // while the note's removal was kept, the push's commits would be unpushed work to amend (a
+      // review of mizchi/newvcs#46).
+      ws.save_durable()?;
       workspace::Standing::forget(ws);
       let _ = std::fs::remove_file(workspace::unheard(ws));
       return Ok(());
@@ -1302,20 +1305,24 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
 /// outside the workspace's view. They are fetched here, if there are any.
 pub fn fetch_for_export(store: &mut Store, ws: &Workspace) -> Result<usize> {
   let fetched = fetch_history(store, ws, ws.base);
+  let mut unfetched = UNFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+  unfetched.retain(|(dir, _)| *dir != store.dir);
   if let Err(why) = &fetched {
-    *UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+    unfetched.push((store.dir.clone(), why.clone()));
   }
   fetched
 }
 
-/// Why the contents history needs could not be fetched in this process, if they could not.
-/// Callers that go on without them say this where a content turns out to be missing, rather
-/// than only that the store lacks it (sixteenth round: a clone with no key said "blob … is not
-/// in the store", as if something were lost).
-static UNFETCHED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Why the contents history needs could not be fetched into a store in this process, the last
+/// time they were asked for and could not be. Callers that go on without them say this where a
+/// content of that store turns out to be missing, rather than only that the store lacks it
+/// (sixteenth round: a clone with no key said "blob … is not in the store", as if something were
+/// lost). Of that store only, and forgotten when a fetch into it succeeds (a review of
+/// mizchi/newvcs#46).
+static UNFETCHED: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
-pub fn unfetched() -> Option<String> {
-  UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub fn unfetched(store: &Store) -> Option<String> {
+  UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(dir, _)| *dir == store.dir).map(|(_, why)| why.clone())
 }
 
 /// The file contents the history from `from` needs for its Git ids and this store does not have.
@@ -2610,7 +2617,10 @@ compared
     && let Some((own, _, count)) = own_landed
     && (count >= sent || own == last)
   {
-    workspace::Standing::forget(ws);
+    // What this arrival kept for `before-sync` is from after the push: going back to it keeps the
+    // push known as one that may have landed (a review of mizchi/newvcs#46: forgetting it took
+    // away the undo the arrival offered).
+    workspace::Standing::found_push_landed(ws)?;
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(done)

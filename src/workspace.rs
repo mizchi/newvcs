@@ -1988,6 +1988,17 @@ pub(crate) fn content_at(root: &Path, path: &[u8]) -> std::result::Result<Option
   }
 }
 
+/// The bytes of a regular file at `path` in the workspace, read neither through a link at its own
+/// path nor beyond one on the way to it: anything else is `None` (a review of mizchi/newvcs#46: a
+/// file a sync said was conflicted, made a link to a FIFO before the sync was finished, was
+/// read through it, and the sync waited on the FIFO).
+pub fn regular_file_at(root: &Path, path: &[u8]) -> Option<Vec<u8>> {
+  match content_at(root, path) {
+    Ok(Some((mode, bytes))) if mode != MODE_LINK && mode != MODE_GITLINK => Some(bytes),
+    _ => None,
+  }
+}
+
 fn read_content(path: &Path, meta: &std::fs::Metadata) -> Result<Content> {
   if meta.file_type().is_symlink() {
     let to = std::fs::read_link(path).map_err(|e| e.to_string())?;
@@ -4222,8 +4233,29 @@ impl Standing {
         let _ = std::fs::remove_file(&kept);
       }
     }
+    let _ = std::fs::remove_file(Self::pushing(ws));
     let id = |id: Option<Id>| id.map_or("-".to_string(), |id| hex(&id));
     crate::write_whole(&Self::file(ws), format!("{} {} {} {}\n", id(self.head), id(self.base), id(self.pushed), self.seq))
+  }
+
+  /// The note of a push not heard back from, as it stood when the catching-up was kept: going back
+  /// puts it back, so that what was pushed is not taken for unpushed work.
+  fn pushing(ws: &Workspace) -> PathBuf {
+    ws.root.join(META).join("before-sync-pushing")
+  }
+
+  /// The catching-up that was kept found the workspace's push on the ref, and that push's note is
+  /// about to go. Going back to before it would leave the push's commits as unpushed work, to be
+  /// amended or pushed again: the note goes with what is kept, and comes back with it (a review
+  /// of mizchi/newvcs#46: the record was removed, and the undo the sync had offered refused).
+  pub(crate) fn found_push_landed(ws: &Workspace) -> Result<()> {
+    if !Self::file(ws).exists() {
+      return Ok(());
+    }
+    match std::fs::read(unheard(ws)) {
+      Ok(note) => crate::write_durable(&Self::pushing(ws), note),
+      Err(_) => Ok(()),
+    }
   }
 
   /// Note the commit the catching-up left the workspace on: undoing it is offered only while the
@@ -4244,6 +4276,7 @@ impl Standing {
   pub(crate) fn forget(ws: &Workspace) {
     let _ = std::fs::remove_file(Self::file(ws));
     let _ = std::fs::remove_file(ws.root.join(META).join("before-sync-staged"));
+    let _ = std::fs::remove_file(Self::pushing(ws));
   }
 
   pub fn kept(ws: &Workspace) -> Option<Standing> {
@@ -4261,7 +4294,10 @@ impl Standing {
 /// refused as it was before, and a sync will merge again.
 pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Restored> {
   // A push of what the sync made may have landed: undoing the sync would make its commits again.
-  not_unheard(ws, "undoing the last sync")?;
+  // An undo cut short after it put back the note of a push from before the sync is finished.
+  if !undoing(ws).exists() {
+    not_unheard(ws, "undoing the last sync")?;
+  }
   let Some(was) = Standing::kept(ws) else {
     return Err(
       "there is no catching-up to undo: this workspace has not synced since it was made, or has pushed since it last did".to_string(),
@@ -4303,6 +4339,11 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
   };
   let note = format!("{} {}\n", hex(&head), based.map_or("-".to_string(), |id| hex(&id)));
   let done = restore_noted(store, ws, head, author, look, Going::Undo(&note), None)?;
+  // A push the catching-up found on the ref is, back before it, one not heard back from: noted
+  // before the workspace says it is back there, so that its commits are never taken for unpushed.
+  if let Ok(pushing) = std::fs::read(Standing::pushing(ws)) {
+    crate::write_durable(&unheard(ws), pushing)?;
+  }
   (ws.base, ws.pushed, ws.seq) = (was.base, was.pushed, was.seq);
   ws.save()?;
   take_branch_along(store, ws, based)?;
@@ -4735,12 +4776,15 @@ fn reworded(rest: &[u8], message: &str, committer: &str) -> Vec<u8> {
 /// where there is no such commit. Where other files changed too, the settled files complete it
 /// all the same and the others stay as they are, changes not committed, named in what is returned
 /// (sixteenth round: refused, and refused again with a message, nothing of nv's own went on).
+/// `checked` where declared conditions passed on the files as they are: then the others make it
+/// an error, since the commit would be of a state the conditions never ran on.
 pub fn complete_settling(
   store: &mut Store,
   ws: &mut Workspace,
   author: &str,
   look: Look,
   reword: Option<(&str, &str)>,
+  checked: bool,
 ) -> Result<Option<(Id, Vec<String>)>> {
   let Some((_, paths)) = incomplete(store, ws)? else { return Ok(None) };
   snapshot(store, ws, author, look)?;
@@ -4752,6 +4796,14 @@ pub fn complete_settling(
   let other: Vec<String> =
     changes.iter().filter(|(path, _)| !paths.contains(path)).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
   if !other.is_empty() {
+    // The conditions ran on the files as they are, these with them: the commit would be of a
+    // state they never ran on (PR 46's review).
+    if checked {
+      return Err(format!(
+        "the conditions passed with {} as they are, and the commit the settling completes would be without them: a state they never ran on. Commit with `--no-checks` to complete it all the same, those staying changes not committed, or put them back as they were and commit again",
+        other.join(", ")
+      ));
+    }
     let settled: Vec<Change> = changes.into_iter().filter(|(path, _)| paths.contains(path)).collect();
     return Ok(complete_settling_staged(store, ws, settled, author, reword)?.map(|id| (id, other)));
   }
@@ -4800,6 +4852,7 @@ pub fn complete_settling_staged(
   // pass: refused as not added, the pull could not be gone on from with Git's verbs).
   let below = ws.base.map_or(Ok(None), |id| root_of(store, &id))?;
   let mut as_below = std::collections::HashSet::new();
+  let (mut eols, modes) = (Eols::of_workspace(&ws.root, &ws.store), modes_trusted(&ws.root));
   for path in &paths {
     let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { continue };
     let marked = crate::drivers::holds_a_marker(&ws.root, path, &bytes);
@@ -4807,7 +4860,13 @@ pub fn complete_settling_staged(
       Some(root) => crate::manifest::lookup(store, root, path)?,
       None => None,
     };
-    if !marked && there.is_some_and(|e| e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes)) {
+    // As it would be recorded: a file its rules store with LF is the commit's in CRLF on disk
+    // (PR 46's review: refused as not added beside another edit).
+    let same = there.is_some_and(|e| {
+      (e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes))
+        || recorded_as(&ws.root.join(to_path(path)), path, None, &mut eols, modes) == Some(e)
+    });
+    if !marked && same {
       as_below.insert(path.clone());
     }
   }
@@ -6166,6 +6225,26 @@ mod tests {
   /// What is at a path, for finishing an arrival: a file or a link is read, nothing else is (a
   /// pipe would be waited on for ever), and what cannot be read is said apart from what is not
   /// there (reviewed with the twelfth round's fixes).
+  #[test]
+  fn a_regular_file_is_read_and_nothing_through_a_link() {
+    let root = std::env::temp_dir().join(format!("nv-regular-at-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("f"), b"text").unwrap();
+    std::fs::write(root.join("d/g"), b"g").unwrap();
+    let fifo = std::ffi::CString::new(root.join("p").as_os_str().as_bytes()).unwrap();
+    // SAFETY: a path the test owns.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    std::os::unix::fs::symlink("p", root.join("to-fifo")).unwrap();
+    std::os::unix::fs::symlink("f", root.join("to-file")).unwrap();
+    std::os::unix::fs::symlink("d", root.join("e")).unwrap();
+    assert_eq!(regular_file_at(&root, b"f").as_deref(), Some(&b"text"[..]));
+    for path in [&b"p"[..], b"to-fifo", b"to-file", b"e/g", b"d", b"missing"] {
+      assert_eq!(regular_file_at(&root, path), None, "{}", String::from_utf8_lossy(path));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
   #[test]
   fn content_at_reads_files_and_links_and_nothing_else() {
     let root = std::env::temp_dir().join(format!("nv-content-at-{}", std::process::id()));

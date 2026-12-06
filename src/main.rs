@@ -627,11 +627,17 @@ fn run(args: &[String]) -> Result<()> {
           }
           _ => (String::new(), None),
         };
-        if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None)? {
+        if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None, GATED.get().is_some())? {
           // Everything on disk is in it: what `nv git add` had set apart is spent (second pass).
           if besides.is_empty() {
             let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
           } else {
+            // What was staged went into the commit, but for the paths left out of it (PR 46's review).
+            let spent: Vec<Vec<u8>> = workspace::staged_paths(&ws.root)
+              .into_iter()
+              .filter(|path| !besides.iter().any(|b| b.as_bytes() == path.as_slice()))
+              .collect();
+            workspace::unstage(&ws.root, &spent)?;
             println!("{} stay as they are, changes not committed: `nv commit <dir> <message>` commits them", besides.join(", "));
           }
           if Some(id) == below {
@@ -1532,10 +1538,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   // An edit not committed, put back on top, may have taken the lines both changed with it: such
   // a file holds no markers, and is said to hold none (sixteenth round: told it held both versions).
-  let (marked, unmarked): (Vec<&String>, Vec<&String>) = s
-    .conflicts
-    .iter()
-    .partition(|path| std::fs::read(root.join(path)).is_ok_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes)));
+  let (marked, unmarked): (Vec<&String>, Vec<&String>) = s.conflicts.iter().partition(|path| {
+    newvcs::workspace::regular_file_at(root, path.as_bytes())
+      .is_some_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes))
+  });
   let holding = match (marked.is_empty(), unmarked.is_empty()) {
     (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
     (true, _) => format!(
