@@ -3510,6 +3510,20 @@ pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
       return Err("more than 100,000 commits since the ref: this workspace does not stand on it".to_string());
     }
   }
+  // The history it ended at was not met: a commit the ref had was made again here (an amend, a
+  // reset and a commit). What came before that commit is the ref's still, not made here: the
+  // chain ends at the first commit the ref's history, as last seen, also has.
+  if let Some(until) = until.filter(|_| at.is_none()) {
+    let mut theirs = std::collections::HashSet::new();
+    let mut at = Some(until);
+    while let Some(id) = at.filter(|id| theirs.len() <= 100_000 && theirs.insert(*id)) {
+      at = Commit::load(store, &id)?.parents.first().copied();
+    }
+    theirs.extend(ws.start);
+    if let Some(met) = chain.iter().position(|(id, _)| theirs.contains(id)) {
+      chain.truncate(met);
+    }
+  }
   chain.reverse();
   Ok(chain)
 }

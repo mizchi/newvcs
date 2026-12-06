@@ -1058,3 +1058,23 @@ fn the_commit_a_killed_publishing_leaves_is_nvs_own() {
     ok(&dir, "git checkout -q -- .");
   }
 }
+
+/// Dogfooding: a commit the ref already had, amended with Git, made `nv pending` list the whole
+/// history as made here, back to the first commit, and a push tell of the workspace's own commit
+/// as someone else's. What is not pushed ends where the history the ref had is met again.
+#[test]
+fn an_amended_commit_the_ref_had_leaves_the_history_before_it_pushed() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-amend-start");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(
+    &dir,
+    "git init -q -b main . && echo a > a.txt && git add -A && git commit -q -m one && echo b > b.txt && git add -A && git commit -q -m two",
+  );
+  ok(&dir, "$NV adopt .");
+  assert_eq!(ok(&dir, "$NV pending . 2>/dev/null"), "nothing committed here that is not pushed");
+  ok(&dir, "git commit -q --amend -m 'two, amended'");
+  let pending = ok(&dir, "$NV pending . 2>/dev/null");
+  assert!(pending.contains("two, amended"), "{pending}");
+  assert!(!pending.contains(" one "), "the commit both stand on is no commit made here: {pending}");
+}

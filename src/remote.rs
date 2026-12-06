@@ -658,6 +658,19 @@ fn union_statement(store: &mut Store, chain: &[Commit]) -> Result<(Option<String
   Ok((Some(serde_json::json!({ "union": union, "attributes": attributes }).to_string()), named, paths))
 }
 
+/// Whether `at` is the commit `from` or one on its line of first parents.
+fn stands_on(store: &mut Store, from: Option<Id>, at: &Id) -> bool {
+  let mut on = from;
+  for _ in 0..100_000 {
+    match on {
+      Some(id) if id == *at => return true,
+      Some(id) => on = Commit::load(store, &id).ok().and_then(|c| c.parents.first().copied()),
+      None => return false,
+    }
+  }
+  true
+}
+
 /// Send the workspace's published commits that the ref has not seen, and
 /// catch up with the ref. One request per commit: it carries the commit and
 /// the file contents the commit names, and its answer carries what the ref
@@ -698,6 +711,8 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // oracle of formal/stop: a workspace that had synced sent it again, and could be killed before
   // hearing once more; one that had not asked, and caught up).
   let unheard = workspace::unheard_push(ws);
+  // What the workspace last heard the ref was at, before it asks where it stands.
+  let heard_at = ws.pushed;
   if unheard.is_some() {
     (ws.pushed, ws.seq) = (None, 0);
   }
@@ -828,13 +843,31 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     Some("conflict") => {
       heard();
       let paths: Vec<&str> = answer["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+      // The ref's tip as last seen is not under what was sent: a commit this workspace pushed was
+      // made again here (an amend, a reset and a commit), and what the ref took is its own.
+      let remade = heard_at.filter(|at| !stands_on(store, ws.base, at)).map(|pushed| {
+        let subject = Commit::load(store, &pushed).ok().map(|c| {
+          let said = String::from_utf8_lossy(&c.rest).into_owned();
+          said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
+        });
+        format!(
+          "\nThe ref is at {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back, and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
+          // Beside Git, by the id Git has for it.
+          crate::git::git_id_of(store, &pushed).map_or_else(|_| hex(&pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
+          subject.unwrap_or_default()
+        )
+      });
+      // What the ref took is not what it took since this workspace last saw it, where that was
+      // this workspace's own commit.
       let behind = answer["behind"]
         .as_u64()
+        .filter(|_| remade.is_none())
         .map(|n| format!(" took {n} {} since this workspace last saw it, and", if n == 1 { "commit" } else { "commits" }))
         .unwrap_or_default();
       return Err(format!(
-        "the push was refused: the ref{behind} has changes to the same paths: {}.\n`nv sync` brings them in and merges them with yours; then push again",
-        paths.join(", ")
+        "the push was refused: the ref{behind} has changes to the same paths: {}.\n`nv sync` brings them in and merges them with yours; then push again{}",
+        paths.join(", "),
+        remade.unwrap_or_default()
       ));
     }
     Some("unknown-base") => {
