@@ -273,6 +273,32 @@ fn a_watcher_reports_what_no_tool_did() {
   ok(&dir, "$NV since . start --recorded");
 }
 
+/// A watcher costs nothing while nothing is written (dogfooding: on Linux it took the files it
+/// opened itself while recording, a `.gitignore` and the directories it listed, for writes, and
+/// recorded again, without end: 65% of a core in a workspace of 434 files, and every command
+/// given `--recorded` waited 100 to 200 ms for it to say it had caught up).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_watcher_spends_nothing_while_nothing_is_written() {
+  let dir = workspace("watch-idle");
+  ok(&dir, "printf 'out/\\n' > .gitignore && mkdir -p d/e f && printf '*.log\\n' > d/.gitignore && echo e > d/e/e.txt && echo f > f/f.txt");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . start && $NV watch . --start");
+  ok(&dir, "echo a2 > a.txt && $NV since . start --recorded >/dev/null");
+  let ticks = || -> u64 {
+    let pid = std::fs::read_to_string(dir.join(".nv/watch.pid")).unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
+    // utime and stime, the 14th and 15th fields, counted after the name in parentheses.
+    let after = &stat[stat.rfind(')').unwrap() + 2..];
+    after.split(' ').skip(11).take(2).map(|n| n.parse::<u64>().unwrap()).sum()
+  };
+  std::thread::sleep(std::time::Duration::from_millis(500));
+  let before = ticks();
+  std::thread::sleep(std::time::Duration::from_secs(2));
+  let spent = ticks() - before;
+  ok(&dir, "$NV watch . --stop");
+  assert!(spent <= 2, "the watcher spent {spent} ticks of CPU in 2 s with nothing written");
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");

@@ -270,7 +270,16 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
     if event.as_ref().map_or(true, |event| event.need_rescan()) {
       missed.set(true);
     }
-    for path in event.map(|e| e.paths).unwrap_or_default() {
+    // A file opened, read or closed unwritten is not a write. On Linux these are reported too,
+    // and recording opens files itself (a `.gitignore`, the directories it lists): taken for
+    // writes, each recording would bring on the next, for ever. A file closed after it was
+    // written is kept, though the write itself is reported as well.
+    let written = |event: &notify::Event| match event.kind {
+      notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => true,
+      notify::EventKind::Access(_) => false,
+      _ => true,
+    };
+    for path in event.ok().filter(written).map(|e| e.paths).unwrap_or_default() {
       // A file someone made to ask whether every write before it has been recorded.
       if path.parent() == Some(&root.join(".nv")) && path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"asked-")) {
         asked.push(path);
