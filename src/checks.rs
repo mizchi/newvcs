@@ -295,9 +295,12 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
       continue;
     }
     let log = std::fs::File::create(dir.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
-    let mut command = std::process::Command::new("sh");
+    // Through a guard of its own, in the condition's process group: a runner killed outright
+    // (SIGKILL, which it cannot act on) leaves nothing of the condition running behind it.
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command
-      .arg("-c")
+      .arg("condition-step")
+      .arg(std::process::id().to_string())
       .arg(&check.run)
       .current_dir(root)
       .env("NV_STATE", hex(&state))
@@ -1017,6 +1020,51 @@ pub fn start_behind(root: &Path) {
   // A command that ends first leaves the runner to be reaped as any orphan is.
   if let Ok(mut child) = command.spawn() {
     std::thread::spawn(move || child.wait());
+  }
+}
+
+/// Not a command for a person: the guard a condition runs under, the leader of its process group.
+/// It runs the condition with `sh -c` and ends as it ended; and should the runner that started it
+/// be gone (killed outright, so that it could stop nothing), it stops the whole group, itself
+/// included. `args` is the runner's process id and the condition.
+pub fn condition_step(args: &[String]) -> i32 {
+  let [runner, script] = args else {
+    eprintln!("nv: condition-step takes a process id and a condition");
+    return 2;
+  };
+  let Ok(runner) = runner.parse::<i32>() else {
+    eprintln!("nv: condition-step: `{runner}` is not a process id");
+    return 2;
+  };
+  // SAFETY: getppid(2) and kill(2) of this process's own group, which this process leads.
+  let orphaned = || unsafe { libc::getppid() } != runner;
+  let stop_all = || -> ! {
+    unsafe { libc::kill(0, libc::SIGKILL) };
+    std::process::exit(137)
+  };
+  if orphaned() {
+    stop_all();
+  }
+  let mut child = match std::process::Command::new("sh").arg("-c").arg(script).spawn() {
+    Ok(child) => child,
+    Err(e) => {
+      eprintln!("nv: cannot start the condition: {e}");
+      return 127;
+    }
+  };
+  loop {
+    match child.try_wait() {
+      Ok(Some(status)) => {
+        use std::os::unix::process::ExitStatusExt;
+        return status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+      }
+      Ok(None) => {}
+      Err(_) => return 1,
+    }
+    if orphaned() {
+      stop_all();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
   }
 }
 

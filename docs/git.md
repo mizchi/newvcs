@@ -37,7 +37,8 @@ refused as it was written:
 | `reset` | `--soft` `--mixed` `--hard` `-q`, a revision or paths |
 | `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
-| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%` |
+| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%`. `-p` (`--patch`), `--stat`, `--name-only` or `--name-status` for each commit (a merge shows none, as Git's default); `-S <text>`; paths after `--`, or named without it, simplified as Git's default (a merge with the same at those paths as a parent is followed down that parent alone) |
+| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Not a file with changes not committed (`blame HEAD -- <file>` blames it as committed), nor across a commit that moved it, which Git follows |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
 | `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
@@ -47,7 +48,7 @@ refused as it was written:
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` (listing and deleting each alone: Git's error for both, and a refusal for either with `-a` or `-m`) |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
 | `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort` (alone). It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
-| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver`; `--unset` of one of them (exit 5 where it is not set) |
+| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver`; `--unset` of one of them (exit 5 where it is not set); `set <key> <value>`, `get <key>` and `unset <key>`, the forms a Git later than 2.43 names in its hints, as the same |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
 Revisions are `HEAD` (or `@`), a branch (also as `refs/heads/<name>`), a
@@ -240,8 +241,8 @@ Where it is not Git even inside those commands:
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
-it: `diff HEAD`, `diff <path>`, `log -p`, `log -- <path>`, `stash`,
-`rebase`, `cherry-pick`, `blame`, `switch -`, a detached `HEAD`. A
+it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
+`rebase`, `cherry-pick`, `blame -L`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -336,7 +337,21 @@ all of Git has it by keeping Git in the directory.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
 - Patches come from a plain shortest-edit diff. Where Git's heuristics pick
-  among equally short ones, the lines shown can differ.
+  among equally short ones, the lines shown can differ, and so can the
+  commit `blame` puts a line on, which follows from the same diff. On this
+  repository's 327 commits: `log -p -- <file>` and `blame` gave Git's bytes
+  for `src/watch.rs` and `docs/review-history.md`; `blame` put 12 to 35
+  lines of 3,000 to 7,000 elsewhere in `src/main.rs`, `src/remote.rs`,
+  `src/gitcli.rs` and `tests/remote.rs`, lines a block moved past (a `}`, an
+  empty line). `log -- src/watch.rs` took 18 ms where Git took 22 to 29,
+  `blame` of it 22 ms against 36, `blame src/gitcli.rs` 81 ms against 215
+  (the `fast` build, a 4-core Linux VM).
+- Where Git's words or columns changed between versions, nv's are Git
+  2.43's: `blame` keeps a column for a boundary's `^` when no line shown
+  is from one (Git 2.56 does not, and prints the ids a character
+  shorter), and `config --get --unset` says "only one action at a time"
+  (2.56: "options '--get' and '--unset' cannot be used together"). The
+  cases avoid these lines, so that they pass under both.
 
 ## Sharing a directory with Git
 

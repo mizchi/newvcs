@@ -6,36 +6,10 @@ Three agents did real work on this repository with nv as their only version cont
 workspaces of a local server's ref, one beside Git); what they found and what was fixed is in
 `docs/review-history.md` under "Dogfooding". Not fixed yet:
 
-- [ ] Beside Git, a sync that clashed leaves Git on the commit the clash came from, emptied of
-  the files it held out, and the file as an unstaged change (` M`, not `UU`): `git commit -am`
-  and `nv push` then put the empty commit on the ref. Settling with `nv commit` with no message
-  folds it in; plain Git does not know to.
-- [ ] `nv git status` in a workspace with no Git beside it says "Not currently on any branch."
-  and then "Your branch is up to date with 'main'"; `nv git branch` prints nothing and `nv git
-  rev-parse --abbrev-ref HEAD` prints `HEAD`.
-- [ ] After a sync that clashed over uncommitted edits, `nv pending` says nothing is committed
-  and then that the settled files "go into the last commit above"; the sync says to `nv commit`,
-  which then asks for a message. Both should say that a message is needed.
-- [ ] A file that quotes the markers a sync writes (`<<<<<<< yours`, `>>>>>>> theirs`) as an
-  example is refused by `nv commit` (mizchi/newvcs#28: refused whatever became of
-  `.nv/conflicts`), with words that say a sync left them when none did; `nv git commit` refuses
-  it with Git's `fatal:` and 128 where Git commits it. `conflict-marker-size` in
-  `.gitattributes` is the way out, and the refusal names it.
-- [ ] Reading history in `nv git`: `log -p`, `log --stat`, `log -S`, `log -- <path>` and `blame`
-  are refused (`docs/git.md`); finding where a line came from took a loop of `nv git show`.
-- [ ] Every push and sync to the local server took 0.3 to 2 s (the first sync of a workspace 2 s
-  for one file), where the Cost table has 4 to 6 ms for a push measured at the server. Not looked
-  into: the local runtime, shared by three agents, or the client.
-- [ ] On Linux a command given `--recorded` waits about 25 ms for a running watcher (its quiet
-  wait), where inotify keeps events in order and may not need it.
-- [ ] Settling a clash with `nv commit` and no message left out a rename staged with it, and the
-  commit named the renamed file in the allowlist it settled while its tree had the old name.
-- [ ] Smaller: `nv log` prints times as milliseconds since 1970; `nv push` with nothing to push
-  says what it sent (nothing) but not that there was nothing; `nv commit --recorded` prints a
-  time that leaves out the wait for the watcher; `nv fetch` and `nv remote` print nothing; the
-  help's "`~N` (N recorded states ago)" reads as counting restores and syncs, which it does not.
-- [ ] `docs/getting-started.md` starts from a Git repository; `nv git init` starts a workspace
-  with no Git, and the page does not say so (an agent concluded there was no way to).
+- [ ] `nv git blame` does not follow a file across a commit that moved it, and takes no `-L`;
+  where several shortest diffs exist it can put a line on another commit than Git does (12 to 35
+  lines of 3,000 to 7,000 in this repository's largest files, `docs/git.md`), as `show` and
+  `diff` can show other lines.
 
 ## From the thirteenth round
 
@@ -45,8 +19,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] `git config set <key> <value>`, which a later Git than 2.43 names in its hints: nv speaks
-  only `git config <key> <value>`, so a user of that Git who follows the hint is refused.
 - [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
@@ -73,21 +45,10 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
 
-### From the second pass
-
-- [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
-  three pushes at once. Looked for again with `tools/many-writers.py` asking every workspace
-  `rev-parse origin/main`, `log HEAD` and `log origin/main` after every step (8 runs of 150 to 200
-  steps, three writers, a quarter of the commits, pushes and syncs killed, half of them with Git
-  beside): not seen.
-
 ### From the third pass
 
 - [ ] `merge_cst.py` can run a comment into the statement before it (`print(x)# comment`): the
   read-back takes it, as the comment is still a unit of its own (1 of 2,800 random merges).
-- [ ] Seen in a random tester, not made again: `git log HEAD` answered "blob is not in the store"
-  right after a `git pull --rebase` that went through, in a workspace with no fork; and after a
-  pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 
@@ -114,20 +75,25 @@ scripts against the binary; each item gets a failing test or Git case before its
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
   Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
-- [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
-  `git status` with Git's defaults, where on oxc it is ahead. After the untracked look stopped
-  copying and hashing every path three times (`docs/review-history.md`), 27.4 ms against Git's 21.3–23.9 on 17,000
-  files in 850 directories, 4 cores: 73.9 million instructions against Git's 37.4 (callgrind).
-  What is left: `status_at` copies every index path for its list of what to compare (the index
-  is moved into `finish`, so the list cannot borrow from it), and a directory's names are each
-  an `OsString`. To be measured again on quiet hardware before the claim in "What must hold"
-  is called held.
+- [ ] `nv git status` against `git status` on a generated tree of 17,000 files in 850
+  directories, 4 cores: 15.6–20.4 ms against Git's 21.5–22.4 (`docs/performance.md`, "Status on
+  a generated tree"), 45 million instructions against Git's 37. To be measured again on quiet
+  hardware, and on oxc, before the claim in "What must hold" is called held there.
 
 ### Seen, not reproduced
 
-- [ ] Through a proxy that dropped answers, a fork that synced cleanly then could not `nv git log`:
-  "blob … is not in the store", gone after later syncs; and `nv pending` printed a Git id as
-  `-------` once. Perhaps one cause: a commit in a shared store naming content it lacks.
+- [ ] "blob … is not in the store" from `nv git log` or `rev-parse origin/main`, seen three times
+  before the sixteenth round and never made again: after three pushes at once (thirteenth round,
+  second pass); right after a `git pull --rebase` that went through (third pass, where also
+  `origin/main` stayed on an older tip after a pull that finished a killed one); and in a fork
+  that synced through a proxy that dropped answers (twelfth round, with `nv pending` printing a
+  Git id as `-------`). Looked for again with `tools/missing-content.py`: clones, forks sharing
+  their store, a workspace beside Git, pushes, syncs, pulls and fetches two or three at once,
+  a quarter of commands killed and up to four in ten requests lost before or after the server
+  acted or cut half-way; every workspace asked for `log HEAD`, `rev-parse origin/main`, `log
+  origin/main` and `pending` after each step, and a successful catch-up held to having seen the
+  ref where it was. 48 runs, 11,400 steps, about 3,500 requests lost: not seen. The tester
+  finds a fetch that takes in only its tip's contents (one run of three at 150 steps).
 
 ## From the eleventh round
 
@@ -165,19 +131,16 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 - [ ] (unconfirmed) A push after an unheard push answered "0 commits taken" with exit 0 once.
   (What was seen of killed restores is what the restore's note now finishes.)
-- [ ] (fifteenth round, not made again) A hook given a path that does not exist removed an
-  ancestor file from the state; the first state a hook makes in a fresh workspace holds only the
-  reported file, so the rest shows as added since.
-- [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
 
 ## Speed (oxc, 4-core Linux VM; see ["Tuning on Linux"](docs/performance.md#tuning-on-linux) )
 
-- [ ] Publishing beside Git: `nv commit --recorded` 79 ms against `git commit -qam` 37 ms. Git's
-  index is written twice (`git add` into nv's copy, then Git's commit, 17 ms each for 2 MB);
-  `git commit --only <paths>` could do both in one, but its handling of hooks that stage files
-  and of new files has to be gone through first.
-- [ ] `nv git diff --stat` 19.7 ms against Git's 14.2: what is left is a stat of every tracked file
-  and the paths of the index (17,002 allocations).
+- [ ] Publishing beside Git: `nv commit --recorded` 55–59 ms against `git commit -qam` 24–27 on
+  a generated tree of 17,000 files (`docs/performance.md`). Git's index is written once now. What
+  is left: `diff --cached` and `ls-files` before the commit (what Git's index has could be read
+  from Git's commit where nothing is staged, but an intent-to-add entry is in the index and not
+  in `diff --cached`), and starting nv again for the commit's step.
+- [ ] `nv git diff --stat` 13.3–13.5 ms against Git's 11.0–13.0 on the generated tree (it was
+  19.7 against 14.2 on oxc before): what is left is a stat of every tracked file.
 - [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and
   `git.map` likewise; `objects.idx` up to 512 objects.
 
@@ -201,9 +164,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 ## Checkpoints
 
-- [ ] A runner killed with SIGKILL leaves the condition it was running running, beside the next
-  runner (a reviewer's, not confirmed): the condition is in a process group of its own, and
-  nothing stops it when the runner is gone.
 - [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed).
   What it left unclear in the documentation: whether `nv pending --wait`'s "on disk" is what is on disk
   or what is recorded, what becomes of untracked files a condition writes, and that `nv pending

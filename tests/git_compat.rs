@@ -358,3 +358,36 @@ fn a_file_added_with_nv_git_is_tracked_to_a_look_at_the_tracked_files() {
   assert!(said.contains("0 files written, 0 removed"), "{said}");
   assert_eq!(sh("$NV git status --porcelain; cat new.txt"), "A  new.txt\nnew\n");
 }
+
+/// `blame` answers only for a file as committed, and does not follow a file a commit moved,
+/// where Git would: each is refused as not supported, not answered otherwise.
+#[test]
+fn blame_refuses_what_it_does_not_answer_as_git() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("blame-refused");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+  assert!(git(&["add", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+  assert!(git(&["blame", "a.txt"]).status.success());
+  // Changed on disk and not committed: refused, and blamed as committed when asked so.
+  std::fs::write(dir.join("a.txt"), "one\n2\n").unwrap();
+  let out = git(&["blame", "a.txt"]);
+  assert_eq!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stdout));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+  let out = git(&["blame", "HEAD", "--", "a.txt"]);
+  assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).lines().nth(1).is_some_and(|l| l.ends_with(") two")));
+  // Moved by a commit: refused.
+  std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+  assert!(git(&["mv", "a.txt", "b.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "moved"]).status.success());
+  let out = git(&["blame", "b.txt"]);
+  assert_eq!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stdout));
+}

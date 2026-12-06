@@ -53,11 +53,11 @@ nv: an experiment in keeping Git's object ids without Git's storage
         its end, their Git ids and roots, and refs naming what it no longer had
   nv checkout <store> <rev> <dir> [prefix...]
         Write the files under the prefixes (all, if none) as a workspace
-  nv status <dir>
-        The files that differ from the last recorded state: what no snapshot or
-        watcher has yet, not all that changed since the last commit (`nv since
-        <dir> base` lists that). How many paths are recorded and not published
-        is said after the list
+  nv status <dir> [--unrecorded]
+        The files that differ from the last commit: what is not committed,
+        whether a snapshot or watcher recorded it or not. With --unrecorded,
+        only what no snapshot has yet, and how many paths are recorded and not
+        published is said after the list
   nv snapshot <dir> [--recorded | --tracked]
         Record what is on disk as a commit nobody else sees. With --recorded,
         look only at the paths given to `nv record`; with --tracked, only at
@@ -122,7 +122,8 @@ nv: an experiment in keeping Git's object ids without Git's storage
         The workspace's operations
   nv restore <dir> <state> [--recorded]
         Make the files what they were at a recorded state: a name given with
-        `nv mark`, `base` (the last commit), `~N` (N recorded states ago), the
+        `nv mark`, `base` (the last commit), `~N` (the state recorded N
+        before the newest, `~0`: restores and syncs are not counted), the
         start of an id, `before-sync` (which undoes the last `nv sync`, files
         and all), or `pushed` (the ref as last seen: commits made here and not
         pushed are set aside, under an id it prints). What is on disk is
@@ -390,7 +391,7 @@ fn warn_outside(ws: &Workspace) {
 
 fn run(args: &[String]) -> Result<()> {
   let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(|| USAGE.to_string());
-  let started = Instant::now();
+  let started = *STARTED.get_or_init(Instant::now);
   let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
   // `--recorded` after the arguments: the writer reported every write, so the tree need not be walked.
   // `--tracked`: only the files already known, as `git commit -a` looks; what is new is not found.
@@ -536,22 +537,49 @@ fn run(args: &[String]) -> Result<()> {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }
-      let (mut found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      let unrecorded = args.iter().any(|a| a == "--unrecorded");
+      let (found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      let blob = |(mode, bytes): &workspace::Content| newvcs::manifest::Entry {
+        mode: *mode,
+        id: newvcs::store::object_id(newvcs::store::Kind::Blob, bytes),
+      };
+      // Each path that differs: what it is now, and what it is compared with. By default that is
+      // the last commit, so what snapshots recorded and the walk found since are put together; the
+      // snapshots are a diff of two trees, which costs what they changed, not the tree's size.
+      type Listed = (Option<newvcs::manifest::Entry>, Option<newvcs::manifest::Entry>, bool);
+      let mut listed: std::collections::BTreeMap<Vec<u8>, Listed> = std::collections::BTreeMap::new();
+      if !unrecorded && ws.head != ws.base {
+        let mut store = Store::open(&ws.store)?;
+        let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
+        let (from, to) = (root(ws.base)?, root(ws.head)?);
+        for (path, now) in newvcs::manifest::diff(&mut store, from, to)? {
+          let was = match from {
+            Some(tree) => newvcs::manifest::lookup(&mut store, tree, &path)?.filter(|e| !e.is_dir()),
+            None => None,
+          };
+          listed.insert(path, (now, was, true));
+        }
+      }
+      for (path, new, old) in found {
+        let now = new.as_ref().map(blob);
+        // Where no snapshot changed the path, the last commit has what the last snapshot has.
+        listed.entry(path).and_modify(|(n, ..)| *n = now).or_insert((now, old, false));
+      }
       // A file Git takes for what its commit has, though its bytes are not the commit's (a clean
       // filter): what a snapshot records of it is the file, and it is nothing to publish.
-      let same = if found.is_empty() && ws.head == ws.base {
+      let same = if listed.is_empty() && ws.head == ws.base {
         newvcs::colocated::SameToGit::default()
       } else {
         newvcs::colocated::SameToGit::of(&ws.root)
       };
-      found.retain(|(path, new, old)| {
-        let now = new
-          .as_ref()
-          .map(|(mode, bytes)| newvcs::manifest::Entry { mode: *mode, id: newvcs::store::object_id(newvcs::store::Kind::Blob, bytes) });
-        same.is_empty() || !same.same(path, now, *old)
-      });
-      for (path, new, old) in found {
-        let mark = match (new.is_some(), old.is_some()) {
+      // How many of those listed a snapshot has: they wait only to be published.
+      let mut recorded = 0;
+      for (path, (now, was, in_snapshot)) in listed {
+        if now == was || (!same.is_empty() && same.same(&path, now, was)) {
+          continue;
+        }
+        recorded += usize::from(in_snapshot);
+        let mark = match (now.is_some(), was.is_some()) {
           (true, true) => 'M',
           (true, false) => 'A',
           _ => 'D',
@@ -566,19 +594,25 @@ fn run(args: &[String]) -> Result<()> {
       if let Err(why) = workspace::interrupted(&ws) {
         eprintln!("nv: {why}");
       }
-      // What this lists is what no snapshot has yet. Two other things a reader would want to
-      // know are said, not listed: looking changes nothing, so neither is acted on here.
+      // Other things a reader would want to know are said, not listed: looking changes nothing,
+      // so none of them is acted on here.
       if matches!(newvcs::colocated::drift(&ws), Some(newvcs::colocated::Drift::GitMoved(_) | newvcs::colocated::Drift::BothMoved(_))) {
         eprintln!(
           "nv: Git has moved since nv last looked, so this is against the commit nv knows. `nv reconcile <dir>` takes Git's move in; so does anything that records or publishes."
         );
       }
+      // What is recorded and waits only to be published is said, and what publishes it: of the
+      // list, or, listing only what no snapshot has, besides it.
       if ws.head != ws.base {
-        let mut store = Store::open(&ws.store)?;
-        let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
-        let (from, to) = (root(ws.base)?, root(ws.head)?);
-        let changed = newvcs::manifest::diff(&mut store, from, to)?;
-        let unpublished = changed.len() - newvcs::colocated::same_as_committed(&mut store, &ws, &changed)?.len();
+        let unpublished = if unrecorded {
+          let mut store = Store::open(&ws.store)?;
+          let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
+          let (from, to) = (root(ws.base)?, root(ws.head)?);
+          let changed = newvcs::manifest::diff(&mut store, from, to)?;
+          changed.len() - newvcs::colocated::same_as_committed(&mut store, &ws, &changed)?.len()
+        } else {
+          recorded
+        };
         if unpublished > 0 {
           // Where each state that passes is committed, that is what commits these, not a command.
           let each = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|c| c.commit_each && !c.checks.is_empty());
@@ -587,7 +621,11 @@ fn run(args: &[String]) -> Result<()> {
           } else {
             "`nv commit` publishes them"
           };
-          eprintln!("nv: {unpublished} paths are recorded and not yet published: `nv since <dir> base` lists them, {then}");
+          if unrecorded {
+            eprintln!("nv: {unpublished} paths are recorded and not yet published: `nv since <dir> base` lists them, {then}");
+          } else {
+            eprintln!("nv: {unpublished} of these are recorded in snapshots and not yet published: {then}");
+          }
         }
       }
     }
@@ -677,6 +715,28 @@ fn run(args: &[String]) -> Result<()> {
           }
           return Ok(());
         }
+      }
+      // Beside Git, the settling of what a sync held out of a commit of this workspace's own is a
+      // commit of Git's: the commit Git is on, amended. Said, where asking for a message would send
+      // the settling into a commit of its own and leave that one empty (dogfooding).
+      if given.is_none()
+        && newvcs::colocated::shared(&ws.root)
+        && config.as_ref().is_none_or(|c| c.message.is_none())
+        && let Some((short, paths)) = workspace::incomplete(&mut store, &ws)?
+      {
+        let names = paths.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(" ");
+        let commit = newvcs::commit::Commit::load(&mut store, &short)?;
+        let said = String::from_utf8_lossy(&commit.rest).into_owned();
+        let subject = said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string();
+        return Err(if ws.base == Some(short) {
+          format!(
+            "beside Git, settling is Git's to commit: `git add {names}` and `git commit --amend --no-edit` complete the commit of yours Git is on ({subject}), under its message; `nv commit <dir> <message>` would make the settling a commit of its own. Nothing was touched."
+          )
+        } else {
+          format!(
+            "beside Git, settling is Git's to commit: `git add {names}` and `git commit`. The commit of yours they were held out of ({subject}) is not the one Git is on, and keeps what else it changed. Nothing was touched."
+          )
+        });
       }
       // Refused before anything is recorded: a refused command changes nothing.
       if given.is_none() && config.as_ref().is_none_or(|c| c.message.is_none()) {
@@ -1010,6 +1070,11 @@ fn run(args: &[String]) -> Result<()> {
           let said = String::from_utf8_lossy(&commit.rest).into_owned();
           said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string()
         });
+        // Committed once the conditions pass, where nv.toml says each passing state is; otherwise
+        // by `nv commit`, which needs a message unless they complete a commit of this workspace's
+        // (dogfooding: "they go into the last commit above" was said with no commit above, and
+        // `nv commit` then asked for a message).
+        let auto = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|c| c.commit_each);
         let into = match into {
           Some(first) if !held.is_empty() => {
             format!(
@@ -1017,12 +1082,17 @@ fn run(args: &[String]) -> Result<()> {
             )
           }
           Some(first) => format!("they go into {first}, which they complete"),
-          None => "they go into the last commit above, which they complete".to_string(),
+          None if auto && !chain.is_empty() => "they go into the last commit above, which they complete".to_string(),
+          None if auto => "they are a commit of their own".to_string(),
+          None => "`nv commit <dir> <message>` commits them, as a commit of their own".to_string(),
         };
-        println!(
-          "still holding both versions, and so in none of the commits above: {}. Once they are settled and the conditions pass, {into}",
-          unsettled.join(", ")
-        );
+        let when = match (auto, workspace::settles_into(&ws.root).is_some()) {
+          (true, _) => "Once they are settled and the conditions pass, ",
+          (false, true) => "Once they are settled, `nv commit <dir>` with no message: ",
+          (false, false) => "Once they are settled, ",
+        };
+        let in_none = if chain.is_empty() { "" } else { ", and so in none of the commits above" };
+        println!("still holding both versions{in_none}: {}. {when}{into}", unsettled.join(", "));
       }
       if let Some(settled) = SETTLED.get() {
         println!("{settled}");
@@ -1138,13 +1208,17 @@ fn run(args: &[String]) -> Result<()> {
       Some(_) => return Err(USAGE.to_string()),
     },
     "log" => {
+      // The time as one word, in UTC (dogfooding: milliseconds since 1970 were read by nobody).
       for (at, what, id) in Workspace::open(Path::new(arg(1)?))?.operations() {
-        println!("{at} {what:<8} {id}");
+        println!("{} {what:<8} {id}", newvcs::utc_millis(at));
       }
     }
     "remote" => {
       let (url, name) = server_ref(arg(2)?, arg(3)?)?;
+      // Said, so that a typo in the address or the name is seen before the first push (dogfooding).
+      let said = format!("`{}` follows `{name}` on {url}: `nv sync` catches up with it, `nv push` publishes to it", arg(1)?);
       Workspace::open(Path::new(arg(1)?))?.set_remote(url, name)?;
+      println!("{said}");
     }
     "key" => {
       let url = arg(1)?;
@@ -1337,6 +1411,15 @@ fn run(args: &[String]) -> Result<()> {
             ms(started)
           );
         }
+      } else if landed == 0 && done.contents_sent == 0 && done.synced.conflicts.is_empty() && !quiet {
+        // Every commit is on the ref already (dogfooding: "0 file contents sent" read as a failure).
+        println!(
+          "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",
+          ws.remote_ref.as_deref().unwrap_or("?"),
+          ws.remote.as_deref().unwrap_or("?"),
+          describe(&done.synced, &ws.root),
+          ms(started)
+        );
       } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
@@ -1397,7 +1480,9 @@ fn run(args: &[String]) -> Result<()> {
       let done = remote::fetch(&mut store, &mut ws)?;
       let name = ws.remote_ref.clone().unwrap_or_default();
       let short = |id: &Option<newvcs::Id>| id.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string());
-      if done.tip != done.was && !args.iter().any(|a| a == "--quiet") {
+      if done.tip == done.was && !args.iter().any(|a| a == "--quiet") {
+        println!("nothing new on `{name}`: origin/{name} is at {}, as it was", short(&done.tip));
+      } else if !args.iter().any(|a| a == "--quiet") {
         let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
         println!(
           "fetched {commits} of `{name}`: origin/{name} is at {} (was {}); nothing on disk changed, `nv sync` puts the workspace on it",
@@ -1579,8 +1664,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   };
   if !s.conflicts.is_empty() {
     text.push_str(&format!(
-      "\nboth sides changed the same lines of: {}\n{holding}, and each is left out of the commit put on the ref's tip. {}",
+      "\nboth sides changed the same lines of: {}\n{holding}{}. {}",
       s.conflicts.join(", "),
+      // Where the clash was with edits not committed, no commit was put on the tip to leave them out of.
+      if newvcs::workspace::settles_into(root).is_some() { ", and each is left out of the commit put on the ref's tip" } else { "" },
       if newvcs::checks::load(root).ok().flatten().is_some_and(|c| c.commit_each) && s.folded > 1 {
         "Edit them: once the conditions pass on them, they complete the commit of yours put on the tip, under its message. Then `nv push`."
       } else if newvcs::checks::load(root).ok().flatten().is_some_and(|c| c.commit_each) {
@@ -1591,13 +1678,21 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
         } else {
           "Edit them and `git add` them, then `git rebase --continue`: they complete the commit of yours that changed them last, under its message, or under a new one given with `git commit -m <message>` instead; each earlier commit of yours that changed them gets its own version of them. Then `git push`."
         }
+      } else if newvcs::colocated::shared(root) && newvcs::workspace::settles_into(root).is_some() {
+        // Beside Git, settling is Git's: the commit it is on, amended, where that is the one the
+        // files were held out of (dogfooding: `nv commit` with no message was advised, and refused).
+        if Workspace::open(root).is_ok_and(|ws| ws.base.is_some() && ws.base == newvcs::workspace::settles_into(root)) {
+          "Edit them and `git add` them, then `git commit --amend --no-edit`: Git is on the commit of yours that changed them last, and they complete it, under its message. Then `nv push`."
+        } else {
+          "Edit them, `git add` them and `git commit`: the commit of yours that changed them last is not the one Git is on, and keeps what else it changed. Then `nv push`."
+        }
       } else {
         if newvcs::workspace::settles_into(root).is_some() && s.folded > 1 {
           "Edit them, then `nv commit <dir>` with no message: they complete the commit of yours put on the tip, under its message. Then `nv push`."
         } else if newvcs::workspace::settles_into(root).is_some() {
           "Edit them, then `nv commit <dir>` with no message: each commit of yours that changed them gets its own version of them, with what the settling brought in, and the last of them the settled one, each under its message (`nv pending` lists what each is held out of). Then `nv push`."
         } else {
-          "Edit them, then `nv commit` and `nv push`."
+          "Edit them, then `nv commit <dir> <message>` and `nv push`."
         }
       }
     ));
@@ -1689,7 +1784,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("mirror", 2, 2, &[]),
   ("recover", 2, 2, &[]),
   ("checkout", 3, usize::MAX, &[]),
-  ("status", 1, 1, &[]),
+  ("status", 1, 1, &["--unrecorded"]),
   ("record", 2, usize::MAX, &[]),
   ("snapshot", 1, 1, &["--recorded", "--tracked"]),
   ("commit", 1, 2, &["--recorded", "--tracked", "--no-checks"]),
@@ -1735,8 +1830,7 @@ const SHORT: &str = "\
 nv: version control for many writers committing often, exchangeable with Git
 
 Every day, in a workspace <dir>:
-  nv status <dir>                 what changed that no snapshot has yet; `nv since <dir> base`
-                                  lists all that changed since the last commit
+  nv status <dir>                 what changed since the last commit, recorded or not
   nv commit <dir> [<message>]     commit what is on disk; given no message after a sync
                                   that clashed, complete the commits it held files out of
   nv push <dir>                   send the commits to the ref; refused where it changed them too
@@ -1814,7 +1908,13 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
   Ok(Some(plain))
 }
 
+/// When the process began: a time a command says is the whole of it, the wait for a watcher
+/// before `run` included (dogfooding: `nv commit --recorded` said a few milliseconds of a commit
+/// that had waited far longer).
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 fn main() -> ExitCode {
+  STARTED.get_or_init(Instant::now);
   // Output cut short by `| head` is the reader's choice, not a failure to report.
   // SAFETY: called once, before any thread or output exists.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -1844,7 +1944,7 @@ fn main() -> ExitCode {
   // Every command has a limit to how long it runs. A watcher is no command but a process that
   // stays; the step that makes a commit beside Git has its own limit, on Git.
   let stays = args.first().is_some_and(|a| a == "watch") && args.len() == 2;
-  if !stays && args.first().is_none_or(|a| a != "publish-step") {
+  if !stays && args.first().is_none_or(|a| a != "publish-step" && a != "condition-step") {
     newvcs::limits::watch_the_clock(&args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
   }
   // Git's verbs for the ref a workspace pushes to are nv's own push and sync (`toward_the_ref`).
@@ -1866,6 +1966,10 @@ fn main() -> ExitCode {
   // Not a command for a person: the part of publishing beside Git that runs as its own process.
   if args.first().is_some_and(|a| a == "publish-step") {
     return ExitCode::from(newvcs::colocated::publish_step(&args[1..]) as u8);
+  }
+  // Not a command for a person either: the guard a condition of a checkpoint runs under.
+  if args.first().is_some_and(|a| a == "condition-step") {
+    return ExitCode::from(newvcs::checks::condition_step(&args[1..]) as u8);
   }
   // Started by a hook of a commit nv is publishing, on the workspace it is publishing: that
   // publishing holds the workspace, and waiting for it would be waiting for oneself.

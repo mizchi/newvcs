@@ -97,16 +97,17 @@ fn doubted(mut indexed: Indexed) -> Indexed {
 
 /// Which entries a walk of the disk came across.
 pub struct Seen {
-  base: Vec<bool>,
+  /// Which of the base's entries, by number: a walk of one directory notes what it came across,
+  /// and costs nothing in the size of the index (a map of every entry for each directory walked
+  /// was most of what a walk of a tree of small directories did).
+  base: Vec<u32>,
   other: BTreeSet<Vec<u8>>,
 }
 
 impl Seen {
   /// Take in what another walk of the same index came across.
   pub fn merge(&mut self, other: Seen) {
-    for (mine, theirs) in self.base.iter_mut().zip(other.base) {
-      *mine |= theirs;
-    }
+    self.base.extend(other.base);
     self.other.extend(other.other);
   }
 }
@@ -212,11 +213,19 @@ impl Index {
     (path, if self.in_doubt { doubted(fixed(f)) } else { fixed(f) })
   }
 
+  /// The path of the base's entry `i`, and nothing decoded of the rest: what a search compares.
+  fn base_path(&self, i: usize) -> &[u8] {
+    let map = self.base.as_ref().expect("an index with entries has a base");
+    let offset = |k: usize| u64::from_le_bytes(map[HEADER + k * 8..HEADER + k * 8 + 8].try_into().unwrap()) as usize;
+    let records = HEADER + (self.count + 1) * 8;
+    &map[records + offset(i)..records + offset(i + 1) - self.fixed]
+  }
+
   fn base_find(&self, path: &[u8]) -> Option<usize> {
     let (mut lo, mut hi) = (0, self.count);
     while lo < hi {
       let mid = (lo + hi) / 2;
-      match self.base_at(mid).0.cmp(path) {
+      match self.base_path(mid).cmp(path) {
         std::cmp::Ordering::Less => lo = mid + 1,
         std::cmp::Ordering::Greater => hi = mid,
         std::cmp::Ordering::Equal => return Some(mid),
@@ -243,9 +252,9 @@ impl Index {
     let (mut lo, mut hi) = (0, self.count);
     while lo < hi {
       let mid = (lo + hi) / 2;
-      if self.base_at(mid).0 < prefix.as_slice() { lo = mid + 1 } else { hi = mid }
+      if self.base_path(mid) < prefix.as_slice() { lo = mid + 1 } else { hi = mid }
     }
-    (lo..self.count).map(|i| self.base_at(i).0).take_while(|path| below(path)).any(|path| !self.overlay.contains_key(path))
+    (lo..self.count).map(|i| self.base_path(i)).take_while(|path| below(path)).any(|path| !self.overlay.contains_key(path))
   }
 
   /// The paths the index holds below this directory, in path order: a search for where they
@@ -256,7 +265,7 @@ impl Index {
     let (mut lo, mut hi) = (0, self.count);
     while lo < hi {
       let mid = (lo + hi) / 2;
-      if self.base_at(mid).0 < prefix.as_slice() { lo = mid + 1 } else { hi = mid }
+      if self.base_path(mid) < prefix.as_slice() { lo = mid + 1 } else { hi = mid }
     }
     let mut paths: BTreeSet<Vec<u8>> = (lo..self.count)
       .map(|i| self.base_at(i).0)
@@ -291,7 +300,7 @@ impl Index {
   }
 
   pub fn seen(&self) -> Seen {
-    Seen { base: vec![false; self.count], other: BTreeSet::new() }
+    Seen { base: Vec::new(), other: BTreeSet::new() }
   }
 
   /// `get`, noting in `seen` that the path was come across.
@@ -301,14 +310,18 @@ impl Index {
       return *value;
     }
     let i = self.base_find(path)?;
-    seen.base[i] = true;
+    seen.base.push(i as u32);
     Some(self.base_at(i).1)
   }
 
   /// The entries a walk did not come across: files that are gone.
   pub fn unseen(&self, seen: &Seen) -> Vec<(Vec<u8>, Indexed)> {
     let mut out = Vec::new();
-    for i in (0..self.count).filter(|&i| !seen.base[i]) {
+    let mut came = vec![false; self.count];
+    for &i in &seen.base {
+      came[i as usize] = true;
+    }
+    for i in (0..self.count).filter(|&i| !came[i]) {
       let (path, indexed) = self.base_at(i);
       if !self.overlay.contains_key(path) {
         out.push((path.to_vec(), indexed));

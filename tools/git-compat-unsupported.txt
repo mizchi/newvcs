@@ -7,7 +7,6 @@ rebase side
 cherry-pick side
 revert HEAD
 stash
-blame a.txt
 clean -fd
 submodule status
 worktree list
@@ -38,8 +37,9 @@ diff --numstat
 show --numstat
 diff --word-diff
 log --graph
-log --stat
-log -p
+log -S ''
+log -p --stat
+blame -L 1,2 a.txt
 log --all
 log --author=someone
 commit --fixup HEAD
@@ -112,3 +112,5 @@ merge ORIG_HEAD
 branch --show-current -D side
 tag -a -m x -d side
 merge --abort side
+config get --all user.name
+config set --append user.name someone

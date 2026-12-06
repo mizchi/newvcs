@@ -1,6 +1,6 @@
 // Routes to the repository's Durable Object:
 //
-//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1]
+//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1][&inline=B]
 //                                     body: frames, M commits (one if not said) each on the one
 //                                     before, then, with `stated`, what the pusher says of the
 //                                     paths it changes that merge by union (JSON, `Attested`),
@@ -10,8 +10,16 @@
 //                                     bytes the frame holds (1), which is how it is kept
 //                                     -> PushResult, with the commits since N if asked. A push
 //                                        that clashes only on such paths is merged here, as
-//                                        `nv sync` would merge it, and lands; the answer names them
-//   GET  /<owner>/<repo>/since/<ref>?after=N  -> { tip, seq, since: the commits after N } | 404
+//                                        `nv sync` would merge it, and lands; the answer names them.
+//                                        With `inline`, a push that lands is answered as `since` is,
+//                                        less the contents the push sent
+//   GET  /<owner>/<repo>/since/<ref>?after=N[&inline=B]
+//                                     -> { tip, seq, since: the commits after N } | 404. With
+//                                        `inline`, frames: that answer with `z: true`, and then up
+//                                        to B bytes (4 MiB at most) of the contents its commits
+//                                        name, as `fetch/objects?z=1` hands them over: the last
+//                                        version of each path first, then those between;
+//                                        and `direct`: the large ones, each fetched by itself
 //   POST /<owner>/<repo>/locate/<ref>         body: commit ids, 32 bytes each, newest first
 //                                     -> the first one the ref's history holds, and its position | 404
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
@@ -83,6 +91,9 @@ export { Repo };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 
+/// The most bytes of contents the answer to `since` hands over, whatever a client asks for.
+const INLINE_MAX = 4 << 20;
+
 function frames(bytes: Uint8Array): Uint8Array[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const out: Uint8Array[] = [];
@@ -122,6 +133,73 @@ function packed(contents: Uint8Array[]): [Uint8Array, number[]] {
 }
 
 const steps = (since: Step[]) => since.map((s) => ({ seq: s.seq, id: s.id, bytes: hex(s.bytes) }));
+
+/// Contents kept in packs, read from the bucket: one read for each pack, and of only the bytes
+/// wanted when it is one content. As id and bytes in turn: to a client that takes frames (`z`), a
+/// content kept as one goes as it is kept, and how many bytes it holds after its id; to any
+/// other, as the content it holds.
+async function readPacked(env: Env, found: Placed[], z: boolean): Promise<Uint8Array[]> {
+  const packs = new Map<string, Placed[]>();
+  for (const c of found) if (c.pack) packs.set(hex(c.pack), [...(packs.get(hex(c.pack)) ?? []), c]);
+  const read = await Promise.all(
+    [...packs].map(async ([pack, wanted]) => {
+      const only = wanted.length === 1 ? wanted[0]! : null;
+      // An empty content alone: a range of no bytes is one the bucket refuses (thirteenth round).
+      if (only && only.length === 0) return [only.id, new Uint8Array()];
+      const object = await env.OBJECTS.get(`packs/${pack}`, only ? { range: { offset: only.at, length: only.length } } : {});
+      if (!object) throw new Error(`pack ${pack} is not in the bucket`);
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      return wanted.flatMap((c) => {
+        const stored = only ? bytes : bytes.subarray(c.at, c.at + c.length);
+        if (c.raw === undefined) return [c.id, stored];
+        if (!z) return [c.id, contentOf(c, stored)];
+        const name = new Uint8Array(36);
+        name.set(c.id);
+        new DataView(name.buffer).setUint32(32, c.raw, true);
+        return [name, asKept(stored)];
+      });
+    }),
+  );
+  return read.flat();
+}
+
+/// The contents the commits `since` a position name, to be handed over with them, up to `budget`
+/// bytes as kept: the last version of each path first, newest commit first, and then the versions
+/// between (a workspace beside Git wants those too, for Git's id of each commit). A content kept by
+/// itself is large and not among them, nor is a directory set whole or another repository's commit,
+/// nor what the asker `sent`. The large ones are named (`direct`), so that the asker fetches each
+/// by itself without first asking which they are.
+async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: number, sent: Set<string>): Promise<{ out: Placed[]; direct: string[] }> {
+  const last: Uint8Array[] = [];
+  const between: Uint8Array[] = [];
+  // What the asker sent is not handed back: a push that lands as it was asks the bucket nothing.
+  const seen = new Set<string>(sent);
+  const paths = new Set<string>();
+  for (const step of [...since].reverse()) {
+    for (const change of decode(step.bytes).changes) {
+      const entry = change.entry;
+      if (!entry || entry.mode === MODE_DIR || entry.mode === MODE_GITLINK || seen.has(hex(entry.id))) continue;
+      seen.add(hex(entry.id));
+      const path = hex(change.path);
+      (paths.has(path) ? between : last).push(entry.id);
+      paths.add(path);
+    }
+  }
+  const wanted = [...last, ...between];
+  if (wanted.length === 0 || budget === 0) return { out: [], direct: [] };
+  const found = new Map((await repo.where(wanted)).map((c) => [hex(c.id), c]));
+  const out: Placed[] = [];
+  const direct: string[] = [];
+  let spent = 0;
+  for (const id of wanted) {
+    const c = found.get(hex(id));
+    if (c && !c.pack) direct.push(hex(id));
+    if (!c?.pack || spent + c.length > budget) continue;
+    spent += c.length;
+    out.push(c);
+  }
+  return { out, direct };
+}
 
 const merger = merging(compiledMerger);
 const unpack = unpacking(compiledUnpacker);
@@ -316,7 +394,21 @@ export default {
     const after = said !== null ? Number(said) : null;
     // A position in a ref's history; -1 is before its first commit, which is at 0.
     if (after !== null && !(Number.isSafeInteger(after) && after >= -1)) return json({ error: "`after` is a position in a ref's history: a whole number, -1 or more" }, 400);
+    // How many bytes of contents a client takes in the answer to `since`, at most `INLINE_MAX`.
+    const askedInline = url.searchParams.get("inline");
+    if (askedInline !== null && !/^(0|[1-9][0-9]{0,15})$/.test(askedInline)) return json({ error: "`inline` is a number of bytes: a whole number, 0 or more" }, 400);
+    const inline = askedInline !== null ? Math.min(Number(askedInline), INLINE_MAX) : null;
     const body = async () => new Uint8Array(await request.arrayBuffer());
+    // An answer that carries commits; with `inline`, frames: the answer, and then the contents its
+    // commits name that fit, less those the asker sent, as a fetch with `z` hands them over (one
+    // request where a catch-up was two).
+    const withContents = async (answer: object, since: Step[], sent: { id: Uint8Array }[]) => {
+      if (inline === null) return json(answer);
+      const { out, direct } = await inlined(repo, since, inline, new Set(sent.map((c) => hex(c.id))));
+      const contents = await readPacked(env, out, true);
+      const head = direct.length > 0 ? { ...answer, z: true, direct } : { ...answer, z: true };
+      return new Response(framed([new TextEncoder().encode(JSON.stringify(head)), ...contents]));
+    };
     try {
       // Who asks, before anything is read of what they sent.
       const who = await asker(request, env);
@@ -429,10 +521,10 @@ export default {
           const result = await repo.push(arg, commits, after, placed);
           if (result.status === "conflict" && attested) {
             const merged = await mergeOnServer(env, repo, arg, commits, attested, after);
-            if (merged) return json({ ...merged, since: steps(merged.since) });
+            if (merged) return withContents({ ...merged, since: steps(merged.since) }, merged.since, contents);
           }
           if (result.status === "conflict" || result.status === "unknown-base") return json(result, 409);
-          return json({ ...result, since: steps(result.since) });
+          return withContents({ ...result, since: steps(result.since) }, result.since, contents);
         }
         if (what === "locate") {
           const ids = await body();
@@ -600,32 +692,9 @@ export default {
           const ids = [...new Set((await request.text()).split("\n").filter(Boolean))].map(unhex);
           const found = await repo.where(ids);
           const frames_ = url.searchParams.get("z") === "1";
-          // By pack: one read of the bucket for each, and of only the bytes wanted when it is one content.
-          const packs = new Map<string, Placed[]>();
-          for (const c of found) if (c.pack) packs.set(hex(c.pack), [...(packs.get(hex(c.pack)) ?? []), c]);
-          const read = await Promise.all(
-            [...packs].map(async ([pack, wanted]) => {
-              const only = wanted.length === 1 ? wanted[0]! : null;
-              // An empty content alone: a range of no bytes is one the bucket refuses (thirteenth round).
-              if (only && only.length === 0) return [only.id, new Uint8Array()];
-              const object = await env.OBJECTS.get(`packs/${pack}`, only ? { range: { offset: only.at, length: only.length } } : {});
-              if (!object) throw new Error(`pack ${pack} is not in the bucket`);
-              const bytes = new Uint8Array(await object.arrayBuffer());
-              // To a client that takes frames (`z`), a content kept as one goes as it is kept, and
-              // how many bytes it holds after its id; to any other, as the content it holds.
-              return wanted.flatMap((c) => {
-                const stored = only ? bytes : bytes.subarray(c.at, c.at + c.length);
-                if (c.raw === undefined) return [c.id, stored];
-                if (!frames_) return [c.id, contentOf(c, stored)];
-                const name = new Uint8Array(36);
-                name.set(c.id);
-                new DataView(name.buffer).setUint32(32, c.raw, true);
-                return [name, asKept(stored)];
-              });
-            }),
-          );
+          const read = await readPacked(env, found, frames_);
           const direct = found.filter((c) => !c.pack).map((c) => hex(c.id));
-          return new Response(framed([new TextEncoder().encode(JSON.stringify(frames_ ? { direct, z: true } : { direct })), ...read.flat()]));
+          return new Response(framed([new TextEncoder().encode(JSON.stringify(frames_ ? { direct, z: true } : { direct })), ...read]));
         }
         return json({ error: `unknown operation ${what}` }, 404);
       }
@@ -674,7 +743,8 @@ export default {
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       if (what === "since") {
         const result = await repo.since(arg, after ?? 0);
-        return result ? json({ ...result, since: steps(result.since) }) : json({ error: "no such ref" }, 404);
+        if (!result) return json({ error: "no such ref" }, 404);
+        return withContents({ ...result, since: steps(result.since) }, result.since, []);
       }
       if (what === "refs") {
         const head = await repo.head(arg);

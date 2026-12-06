@@ -20,7 +20,11 @@
 - On a file system that folds case, a file or directory renamed only in
   case with `mv` keeps its old name in nv's commits, as in Git's there;
   `nv git mv` renames a file, and refuses a directory (`git mv d D`), as
-  Git does.
+  Git does. A file new to nv is put under each directory as the index
+  spells it, and one reported (`nv record`, a hook) is spelt as its
+  directory lists it: that costs a listing of each directory on its way,
+  for a reported file the index does not have, where the file system
+  folds case and nowhere else.
 
 - The server checks a push against the spellings of the ref's paths it
   has kept since those checks were added: a ref older than them was not
@@ -29,7 +33,11 @@
   off only by the command's own limit (30 minutes).
 
 - Publishing a commit beside Git is two to four times slower than
-  `git commit`. On oxc as it is now (17,002 files, 22,530 commits; a
+  `git commit` (on a generated tree of 17,000 files, after Git's index
+  stopped being written twice, 55–59 ms against Git's 24–27: see
+  "Publishing beside Git on a generated tree" in
+  [performance](performance.md); the oxc numbers below are older than
+  that change). On oxc as it is now (17,002 files, 22,530 commits; a
   4-core Linux VM, ext4, Git 2.43; medians of 25 runs), `nv commit
   --recorded` takes 90 to 94 ms, `--tracked` 150, where `git commit -qam`
   takes 39. Until the eleventh round's fixes `--recorded` took 143 to 147
@@ -141,13 +149,20 @@
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
   removes and moves what the link leads to). `nv git switch -c` and
   `reset --soft` refuse in the middle of a merge, as Git does.
-- `nv status` lists what no snapshot has yet, not what differs from the
-  last commit; `nv since <dir> base` lists that.
 - A server refuses names that differ only in case or composition, on any
   platform: a repository with `README` and `readme` cannot be pushed,
   though Git on Linux holds it. nv checks a tree for such names once,
   the first time it is checked out on a file system that folds them.
-- Each request to a server is made on a new connection.
+- Each request to a server is made on a new connection, and over https
+  pays for TLS again ([Over a network](performance.md#over-a-network)): a
+  connection kept for the next request would be read and written with no
+  limit on how long the server may stay silent, as `ureq` 2 sets none on a
+  connection it hands back. It costs little because there is rarely a
+  second request: a push, a sync, a fetch and a clone are one request each
+  (counted with `NV_TRACE_HTTP=1`), with small contents in the answer. A
+  workspace's first push asks where the ref is first; a sync makes one
+  more request for each file over 1 MB, and one for small contents that
+  did not fit in the first answer's megabyte.
 - A ref started on history imported from Git cannot be cloned from the
   server alone: the commit it stands on was never sent. Whoever joins it
   imports that repository first.
@@ -394,9 +409,10 @@
 - Nothing searches the snapshots for the one that broke a test.
 - The watcher has been run at length on macOS; on Linux by the tests and
   by one round of agents dogfooding it, which found it never idle (fixed;
-  [Writers that change files all day](agents.md)). On Linux a command given
-  `--recorded` waits about 25 ms for a running watcher to say it has
-  caught up, where a walk of a small tree takes less.
+  [Writers that change files all day](agents.md)). On macOS a command
+  given `--recorded` waits about 25 ms for a running watcher to say it
+  has caught up (FSEvents keeps no order, so a pause in the writes is
+  waited for), where a walk of a small tree takes less.
   Copy-on-write clones are APFS's, and Btrfs's and XFS's through
   `cp --reflink=auto`: on another file system (ext4) a checkout or fork
   copies, keeping the times files were written, so that the index that

@@ -81,6 +81,12 @@ before:
   the ref took since the chain's base. Sent a commit at a time, the second
   commit's parent was by then the tip, nothing was checked, and it wrote
   over a change it had never seen.
+- **A sync that brings small contents is one request, and so is a push
+  put on a newer tip.** The answer carries up to 1 MiB of the contents its
+  commits name (`inline`); the client keeps only what a commit of the
+  answer names, under the id it hashes to. Two requests where one would
+  do cost a round trip and a connection each over a network
+  ([Over a network](performance.md#over-a-network)).
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
   that was killed before it heard back repeats the push and goes on.

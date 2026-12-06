@@ -74,9 +74,13 @@ before it is used. A bit that changed on disk is a refusal that names the
 object, not a file restored with other bytes in it; `nv verify` checks
 every object this way before it compares ids with Git's.
 
-`nv status` lists what no snapshot has yet. It also says, without listing,
-how many paths are recorded and not yet published (`nv since <dir> base`
-lists those), and whether Git has moved since nv last looked.
+`nv status` lists what is not committed, against the last commit, whether
+a snapshot, a watcher or a hook recorded it or not: with a watcher running
+it is not empty after every write, and an agent does not take it for
+nothing to commit. It says, without listing, how many of those are
+recorded and wait only to be published, and whether Git has moved since nv
+last looked. `nv status <dir> --unrecorded` lists only what no snapshot
+has yet, which is how to see that the writes were all reported.
 
 There are three ways to look for what changed, and a command says which:
 
@@ -192,9 +196,19 @@ directories it lists), so each snapshot brought on the next. Measured on a
 builds, before and after it takes only writes: idle, 258 and 0 ticks of
 CPU in 3 s; `nv since --recorded` after a write, 98 and 33 ms (median of
 11), where the same command walking the tree takes 6 to 7 ms. The 25 ms
-left over is the quiet the watcher waits for before it says it has caught
-up, which on Linux, where inotify keeps events in order, may be more than
-is needed.
+left over was the quiet the watcher waited for before it said it had
+caught up. On Linux inotify keeps the events of every directory in one
+queue, in the order the writes were made, and `notify` hands them on in
+that order: once the watcher reads the event of a question, the events of
+every write made before it are read too, so it answers then, without
+waiting for a pause (on macOS, where FSEvents keeps no order, it still
+waits for one). A write followed at once by `nv since --recorded`, 200
+files, a 4-core Linux VM: 32.1 ms before, 6.4 ms after (median of 40;
+release build before, the `fast` profile after). A file written every
+5 ms no longer keeps such a command waiting to its two-second limit and
+then walking. Checked against a walk after each of 100 bursts of up to
+2,000 writes, removals, directory renames and writes from other
+processes: no difference.
 
 ### Checkpoints: what the tests passed on
 
@@ -258,6 +272,13 @@ file, even with the same bytes, makes every run of it prove nothing (the
 runner gives up after its twenty rounds); and a file that was not tracked,
 made and removed again during a run with nothing reporting either, is not
 seen.
+
+A condition runs as `sh -c` under a guard of nv's (`nv condition-step`),
+in a process group of its own with everything it starts. Past its
+`timeout`, or when the runner is stopped by a signal it can act on, the
+group is stopped. When the runner is killed outright (SIGKILL), the guard
+sees it gone within 50 ms and stops the group, itself included: no
+condition goes on running beside the next runner.
 
 With `auto = true` a watcher starts the runs too, after each snapshot that
 recorded something: a writer that only writes files needs neither a hook

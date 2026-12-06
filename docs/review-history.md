@@ -2435,10 +2435,51 @@ found, and fixed here, each with a test that failed first:
   said `nv status` lists what changed since the last commit, where it
   lists what no snapshot has yet.
 
+Fixed after, each with a test that failed first:
+
+- Beside Git, a sync that clashed left Git on the commit the clash came
+  from, emptied of the files it held out, and `git commit -am` then
+  pushed the empty commit. `nv push` now refuses a commit left empty
+  that way and says how to fold the settling into it (`git commit
+  --amend --no-edit`, or a soft reset and `git commit -C` where it is not
+  the last), and the sync and `nv commit` say the same.
+- Settling with `nv commit` and no message left out a rename staged with
+  it: staged paths now go into the settling.
+- After a clash over edits never committed, `nv pending` and the sync
+  said the settled files went into a commit there was none of; they say
+  now that a message is needed.
+- `nv git status` with no Git beside it and no branch said "Your branch
+  is up to date"; `nv git branch` printed nothing. It says it is on no
+  branch, and only that.
+- A file that quotes a sync's markers is refused in words that do not
+  say a sync left them (a file the last sync did leave is still said to
+  hold both versions), and `nv git commit` refuses either with exit 125
+  and "not supported", not Git's `fatal:`.
+- `nv git log` takes `-p`, `--stat`, `--name-only`, `--name-status`,
+  `-S <text>` and paths, simplified as Git's default; `nv git blame`
+  answers for a file as committed (cases 109 and 110).
+- `nv log` printed milliseconds since 1970; it prints the time in UTC,
+  one word. `nv push` with nothing to push says so; `nv fetch` that
+  found nothing, and `nv remote`, say what they did. A time a command
+  prints includes the wait for the watcher. The help's `~N` says that
+  restores and syncs are not counted. Getting started says how to begin
+  with `nv git init`.
+- On Linux a command given `--recorded` waited 25 ms for the watcher's
+  quiet, and to its limit while a file was written every few
+  milliseconds; the watcher answers now once it reads the question's own
+  event, inotify keeping the order of writes (32 ms to 6.4 ms;
+  [Writers that change files all day](agents.md)).
+- The one that cost most: with a watcher, `nv status` was nearly always
+  empty, since it listed what no snapshot had yet, and all three read
+  that as nothing to commit before finding `nv since <dir> base`. It
+  lists what is not committed now, recorded or not, and says how many of
+  those wait only to be published; `nv status <dir> --unrecorded` lists
+  what no snapshot has. Its time did not move (23.7 to 23.2 ms on 17,000
+  files with nothing changed, 26.9 to 25.9 ms with 50 recorded and not
+  committed, on a four-core Linux VM where Git took 20.3 ms).
+
 What they found and is not fixed is in `TODO.md` under "From
-dogfooding". The one that cost most is that last: with a watcher, `nv
-status` is nearly always empty, and all three read it as nothing to
-commit before finding `nv since <dir> base`.
+dogfooding".
 
 An agent wrote [Getting started](getting-started.md) in a workspace of
 this repository, with nv as its only version control: a watcher
@@ -2496,3 +2537,80 @@ the settling commit held the allowlist that named the renamed case but
 not the rename itself, which stayed uncommitted until a second commit;
 and the `Settled:` trailer was added as a paragraph of its own, after
 the `Co-Authored-By:` lines, which then end no trailer block.
+
+## Before calling it usable
+
+What was left of the rounds, taken in the order of what would hurt a user
+most.
+
+A store that names content it lacks was seen three times and made again
+none: `nv git log` or `rev-parse origin/main` answering "blob … is not in
+the store" after pushes at once, after a `git pull --rebase`, and in a fork
+that synced through a proxy that dropped answers. `tools/missing-content.py`
+looks for it: clones of a ref (which fetch only what they need), forks
+sharing their store, a workspace beside Git, every command toward the
+server through a proxy that loses a request before the server acts, its
+answer after, or the second half of the answer, and pushes, syncs, pulls
+and fetches two or three at once, a quarter of commands killed. After each
+step every workspace says its history and the ref's as Git ids, and a
+catch-up that succeeded has to have seen the ref where it was before. 48
+runs of 60 to 300 steps (11,400 in all, about 3,500 requests lost) found
+nothing. To know that it would, it was run against a client whose fetch
+took in the contents of the tip alone, undoing a thirteenth-round fix: it
+said "blob … is not in the store" in one run of three. The three
+sightings predate the sixteenth round's fix to Git ids in a clone and the
+thirteenth's to what a fetch takes in; the entry stays in `TODO.md` until
+it is seen again or not, with the tester to look with.
+
+Three smaller items. A hook given a path that is not there (a name never
+made, one under a file, one through a link, a dangling link's, a
+directory's) was said in the fifteenth round to have taken an ancestor
+file out of the state; a test sends each of them and finds the state as
+it was, and the first state a hook makes in a fresh workspace holds the
+whole tree, not only the reported file. Not made again; the test stays.
+Snapshot ids that differed for identical sequences are as meant: a
+snapshot's header has its time in seconds, so two runs that cross a
+second apart differ. And a checkpoint runner killed outright left its
+condition running, in a process group of its own that nothing stopped
+(a reviewer's, fourteenth round): confirmed with a test that kills the
+runner and finds the condition and its child alive. A condition now runs
+under a guard, the leader of its group, that stops the group once the
+runner that started it is gone.
+
+A sync whose answer named a file over 1 MB asked the server for it by a
+`POST` of the wanted ids, which answered that the file was to be fetched
+by itself, and only then fetched it: three requests where two do. The
+answer to `since` now names the large contents it left out (`direct`),
+and the client fetches those at once. Every command toward the server is
+now one request in the common case (counted with `NV_TRACE_HTTP=1`), so
+that a connection made again for a second request costs little.
+
+`git config set <key> <value>`, which a Git later than 2.43 names in its
+hints, was refused, so a user who followed the hint was stopped. `set`,
+`get` and `unset` are now the older forms under other words (case 111,
+which says only that there is nothing to compare where the real Git is
+2.43, and compares on the macOS CI's Git); their options beyond `--local`
+(`--all`, `--append`, `--value`) are refused.
+
+`git status` with Git's defaults, which "What must hold" says `status` stays
+ahead of, was 1.3–1.75 times quicker than `nv git status` on a generated
+tree of 17,000 files in 850 directories on four cores, where on oxc nv had
+been ahead. Found with callgrind: every index path was copied into the list
+of what to compare, the walk listed every file for a second pass instead of
+comparing it as it came, the look for untracked files hashed every tracked
+path into a set, and a directory's names were each an `OsString`. With all
+four gone, `nv git status` is 15.6–20.4 ms against Git's 21.5–22.4 there,
+and a walking `nv snapshot` 28.0 → 17.9 ms ("Status on a generated tree" in
+`docs/performance.md`); the outputs are the same bytes as before.
+
+Publishing beside Git was twice `git commit` and more. Git's index was
+written twice, by `git add` into nv's copy of it and again by Git's commit;
+where nothing of the user's is staged, the paths Git's index has are now
+staged by the commit itself (`commit --include`), and only new files are
+added first. And with any filter configured (`git-lfs` installed for every
+repository is one), taking the commit in asked Git about every tracked file,
+when after a publishing nothing of Git's commit differs from what nv
+recorded; it now asks about the paths that do. On a generated tree of
+17,000 files `nv commit --recorded` went from 80.5–91.6 ms to 55.5–58.9,
+against Git's 25.6–27.1 (a test commits an edit, a removal, a new file and
+what a hook stages, and finds them all in the one commit).

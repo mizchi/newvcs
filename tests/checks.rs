@@ -296,3 +296,21 @@ fn a_checkpoint_asked_for_while_the_runner_runs_waits_for_it() {
   assert!(!ran.contains("start\nstart"), "the conditions ran twice at once:\n{ran}");
   assert_eq!(ok(&dir, "$NV git show HEAD:x"), "x");
 }
+
+/// A runner killed with SIGKILL, which it cannot act on, leaves no condition running behind it:
+/// what the condition started is stopped with it, child and grandchild (a reviewer, fourteenth
+/// round: the condition is in a process group of its own, and nothing stopped it when the runner
+/// was gone).
+#[test]
+fn a_runner_killed_outright_leaves_no_condition_running() {
+  let dir =
+    workspace("killed-runner", "[checks.slow]\nrun = \"echo $$ > cond.pid; sleep 60 & echo $! > child.pid; wait\"\ntimeout = 120\n");
+  let said = ok(
+    &dir,
+    "$NV checkpoint . >/dev/null 2>&1 & p=$!; for i in $(seq 100); do test -s child.pid && break; sleep 0.1; done; kill -KILL $p; wait $p; sleep 1; for f in cond.pid child.pid; do case \"$(ps -o stat= -p $(cat $f))\" in ''|Z*) echo \"$f gone\";; *) echo \"$f alive\";; esac; done",
+  );
+  // (A zombie is gone: where nobody reaps orphans, as in some containers, that is what is left.
+  // Whatever is left is stopped here, so that a failure leaves nothing behind either.)
+  let _ = sh(&dir, "kill -KILL $(cat cond.pid) $(cat child.pid) 2>/dev/null");
+  assert_eq!(said, "cond.pid gone\nchild.pid gone", "{said}");
+}
