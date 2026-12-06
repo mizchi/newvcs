@@ -2591,3 +2591,14 @@ hints, was refused, so a user who followed the hint was stopped. `set`,
 which says only that there is nothing to compare where the real Git is
 2.43, and compares on the macOS CI's Git); their options beyond `--local`
 (`--all`, `--append`, `--value`) are refused.
+
+`git status` with Git's defaults, which "What must hold" says `status` stays
+ahead of, was 1.3–1.75 times quicker than `nv git status` on a generated
+tree of 17,000 files in 850 directories on four cores, where on oxc nv had
+been ahead. Found with callgrind: every index path was copied into the list
+of what to compare, the walk listed every file for a second pass instead of
+comparing it as it came, the look for untracked files hashed every tracked
+path into a set, and a directory's names were each an `OsString`. With all
+four gone, `nv git status` is 15.6–20.4 ms against Git's 21.5–22.4 there,
+and a walking `nv snapshot` 28.0 → 17.9 ms ("Status on a generated tree" in
+`docs/performance.md`); the outputs are the same bytes as before.

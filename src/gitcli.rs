@@ -3316,24 +3316,42 @@ struct Line {
 fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
   // What Git tracks, looked at as `--tracked` looks; what it does not, by a look of its own that
   // reads no file (mizchi/newvcs#13).
-  let states = repo.states_of_tracked()?;
-  // What Git has in its index: the files of HEAD and what was added.
-  // A file of HEAD's the index no longer has is not among them: those are few, and looked for
-  // only where there are some.
-  let dropped: workspace::PathSet =
-    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice().into()).collect();
+  // What Git has in its index: the files of HEAD and what was added, less what was taken out.
+  // Known from the staging alone, so that what is not tracked is looked for while what is
+  // tracked is looked at, each on threads of its own.
+  let staged = repo.staged();
   let index = repo.ws.load_index();
   let mut tracked: Vec<&[u8]> = index.entries_borrowed().into_iter().map(|(p, _)| p).collect();
-  if !dropped.is_empty() {
-    tracked.retain(|p| !dropped.contains(*p));
+  if staged.values().any(|entry| entry.is_none()) {
+    tracked.retain(|p| !matches!(staged.get(*p), Some(None)));
   }
-  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.as_slice()));
-  let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
-  let mut holding = workspace::PathSet::default();
-  for path in &tracked {
-    workspace::holding_dirs(&mut holding, path, Into::into);
-  }
-  let holds_tracked = |dir: &[u8]| holding.contains(dir);
+  tracked.extend(staged.iter().filter(|(_, entry)| entry.is_some()).map(|(p, _)| p.as_slice()));
+  let (states, untracked) = {
+    let repo: &Repo = repo;
+    let tracked = &tracked;
+    std::thread::scope(|scope| {
+      let ws = &repo.ws;
+      let looking = scope.spawn(move || workspace::untracked_shown(ws, tracked));
+      let states = repo.states_of_tracked();
+      (states, looking.join().unwrap_or_else(|_| Err("the look for files not tracked stopped".to_string())))
+    })
+  };
+  let states = states?;
+  let mut untracked: std::collections::BTreeSet<Vec<u8>> = untracked?.into_iter().collect();
+  // The directories that hold something tracked, asked about only for an untracked file the
+  // look at what is tracked came across: made the first time, and only then.
+  let holding = std::cell::OnceCell::new();
+  let holds_tracked = |dir: &[u8]| {
+    holding
+      .get_or_init(|| {
+        let mut holding = workspace::PathSet::default();
+        for path in &tracked {
+          workspace::holding_dirs(&mut holding, path, Into::into);
+        }
+        holding
+      })
+      .contains(dir)
+  };
   let mut lines: Vec<Line> = Vec::new();
   for (path, state) in &states {
     if state.untracked() {

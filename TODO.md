@@ -75,14 +75,10 @@ scripts against the binary; each item gets a failing test or Git case before its
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
   Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
   Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
-- [ ] On a generated tree of 20,000 files under other load, `nv git status` took 1.3–1.75 times
-  `git status` with Git's defaults, where on oxc it is ahead. After the untracked look stopped
-  copying and hashing every path three times (`docs/review-history.md`), 27.4 ms against Git's 21.3–23.9 on 17,000
-  files in 850 directories, 4 cores: 73.9 million instructions against Git's 37.4 (callgrind).
-  What is left: `status_at` copies every index path for its list of what to compare (the index
-  is moved into `finish`, so the list cannot borrow from it), and a directory's names are each
-  an `OsString`. To be measured again on quiet hardware before the claim in "What must hold"
-  is called held.
+- [ ] `nv git status` against `git status` on a generated tree of 17,000 files in 850
+  directories, 4 cores: 15.6–20.4 ms against Git's 21.5–22.4 (`docs/performance.md`, "Status on
+  a generated tree"), 45 million instructions against Git's 37. To be measured again on quiet
+  hardware, and on oxc, before the claim in "What must hold" is called held there.
 
 ### Seen, not reproduced
 
@@ -142,8 +138,8 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   index is written twice (`git add` into nv's copy, then Git's commit, 17 ms each for 2 MB);
   `git commit --only <paths>` could do both in one, but its handling of hooks that stage files
   and of new files has to be gone through first.
-- [ ] `nv git diff --stat` 19.7 ms against Git's 14.2: what is left is a stat of every tracked file
-  and the paths of the index (17,002 allocations).
+- [ ] `nv git diff --stat` 13.3–13.5 ms against Git's 11.0–13.0 on the generated tree (it was
+  19.7 against 14.2 on oxc before): what is left is a stat of every tracked file.
 - [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and
   `git.map` likewise; `objects.idx` up to 512 objects.
 

@@ -311,6 +311,35 @@ workspace of one directory with nothing else on disk; forks that carry
 build output; a directory of another repository standing in this one as
 an ordinary directory, by its id.
 
+## Status on a generated tree
+
+Measured on a generated tree of 17,000 files of 30 lines in 850
+directories, on a 4-core Xeon VM (2.1 GHz, tmpfs, Git 2.43), the old binary
+and the new one in the same `hyperfine` run, medians of 40 runs, Git beside
+them in the same run (two runs each; both numbers given where they
+differ). Outputs compared byte for byte between the two binaries. The oxc
+figures above and in `AGENTS.md` are older than this change.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv git status` (no Git beside it) / `git status` | 30.3–30.8 ms | 15.6–20.4 ms | 21.5–22.4 ms |
+| `nv status` | 27.7 ms | 15.8–18.3 ms | |
+| `nv snapshot` (walking) | 28.0 ms | 17.9 ms | |
+| `nv snapshot --tracked` | 11.5 ms | 10.0 ms | |
+| `nv git diff --stat` | 15.4–16.9 ms | 13.3–13.5 ms | 11.0–13.0 ms |
+
+Instructions (callgrind) for `nv git status`: 74 million before, 45 million
+after; Git's are 37 million. What changed: the list of what to compare
+borrows the index's paths instead of copying each one, and the tree walk
+compares a file with its record as it comes to it, on the thread that
+found it, where it used to list every file for a second pass. The look
+for files Git does not track runs beside the look at tracked ones, and
+finds a tracked path by a binary search in a sorted list rather than in a
+set of every path hashed. A directory is listed with `readdir` into one
+buffer, not as an `OsString` per name. A note of which index records were
+seen is a list of their numbers, not a map. `nv snapshot --recorded` did
+not move (2.4 ms).
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note
