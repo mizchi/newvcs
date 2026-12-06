@@ -2664,3 +2664,17 @@ fn a_commit_of_part_of_what_was_recorded_keeps_the_rest_reported() {
   ok(&dir, "$NV commit . 'b too' --recorded >/dev/null");
   assert_eq!(ok(&dir, "$NV git show --format=%s --name-status HEAD; $NV git status --short"), "b too\n\nM\tb.txt");
 }
+
+/// A run killed while it writes down what it found: the next commit does not take the
+/// conditions for passed where `nv pending` cannot say they did (seventeenth round: the commit
+/// skipped them, and `nv pending` said they were not run on it).
+#[test]
+fn a_run_killed_while_it_says_what_passed_is_run_again_or_said_whole() {
+  let dir = workspace("run-said");
+  ok(&dir, "printf '[checks.unit]\\nrun = \"true\"\\n' > nv.toml && $NV commit . init --no-checks >/dev/null && echo 2 > f");
+  let _ = code_of(&dir, "NV_DIE_AT=run-said $NV commit . c");
+  ok(&dir, "$NV commit . c");
+  let pending = ok(&dir, "$NV pending .");
+  let line = pending.lines().find(|line| line.contains("  c  ")).unwrap_or_default().to_string();
+  assert!(line.contains("(passed unit)"), "{pending}");
+}

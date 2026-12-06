@@ -214,11 +214,66 @@ fn wait_for_step(root: &Path) -> Result<()> {
   Ok(())
 }
 
+/// Where a publishing notes that it holds Git's index lock: the lock file's inode. Written after
+/// the lock is taken and removed before it is let go, so that a lock it names is one nv took, and
+/// a lock without it (a kill between the two) is left to the user, as one a killed Git leaves.
+const INDEX_HELD: &str = "git-index-held";
+
+/// Take Git's index lock, as `git commit` holds it while it runs: a `git add` from elsewhere
+/// meanwhile is refused, as Git refuses it, rather than taken and then lost when the index is
+/// brought up to the commit. Let go of by the committing step, or by this guard where no step
+/// was started.
+struct IndexHeld {
+  root: PathBuf,
+  handed: bool,
+}
+
+impl Drop for IndexHeld {
+  fn drop(&mut self) {
+    if !self.handed {
+      let_go_of_index(&self.root);
+    }
+  }
+}
+
+fn hold_index(root: &Path) -> Result<IndexHeld> {
+  use std::os::unix::fs::MetadataExt;
+  let lock = root.join(".git").join("index.lock");
+  let file = std::fs::File::options().write(true).create_new(true).open(&lock).map_err(|e| match e.kind() {
+    std::io::ErrorKind::AlreadyExists => "Git's lock `.git/index.lock` is there: another Git is running, or one was stopped and left it behind. Nothing was touched.\nOnce no Git is running here, remove it and try again."
+      .to_string(),
+    _ => format!("cannot take Git's index lock: {e}"),
+  })?;
+  let inode = file.metadata().map_err(|e| e.to_string())?.ino();
+  let held = IndexHeld { root: root.to_path_buf(), handed: false };
+  if let Err(why) = crate::write_whole(&meta(root, INDEX_HELD), inode.to_string().as_bytes()) {
+    let _ = std::fs::remove_file(&lock);
+    return Err(why);
+  }
+  Ok(held)
+}
+
+/// Let go of Git's index lock if it is the one nv noted taking.
+fn let_go_of_index(root: &Path) {
+  use std::os::unix::fs::MetadataExt;
+  let note = meta(root, INDEX_HELD);
+  let Ok(said) = std::fs::read_to_string(&note) else { return };
+  let lock = root.join(".git").join("index.lock");
+  let ours = std::fs::symlink_metadata(&lock).is_ok_and(|meta| said.trim() == meta.ino().to_string());
+  let _ = std::fs::remove_file(&note);
+  if ours {
+    let _ = std::fs::remove_file(&lock);
+  }
+}
+
 pub fn locked(root: &Path) -> Result<()> {
   if !shared(root) {
     return Ok(());
   }
   wait_for_step(root)?;
+  // A lock on Git's index that a publishing of nv's took and was killed holding: no step of one
+  // is alive now, and the workspace is this command's, so it is nobody's.
+  let_go_of_index(root);
   let dir = root.join(".git");
   let mut locks = vec![PathBuf::from("index.lock"), PathBuf::from("HEAD.lock")];
   if let Some(branch) =
@@ -723,6 +778,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   }
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
+  let mut index_held = hold_index(&dir)?;
   match std::fs::copy(&index, &own) {
     // With the index's own time: Git takes a file whose record is as new as the index file for
     // racily clean, and reads it, comparing times to the second. A copy made later is newer than
@@ -957,6 +1013,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     // SAFETY: `setsid` is safe to call between fork and exec.
     unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
+    // Git's index lock is the step's to let go of now, however this command ends.
+    index_held.handed = true;
     feed(&mut child, &literally(&listed(if how == "all" { &including } else { &all })))?;
     child.wait_with_output().map_err(|e| e.to_string())?
   };
@@ -1301,15 +1359,20 @@ pub fn publish_step(args: &[String]) -> i32 {
     lock.push(".lock");
     let written = code == 0 && !Path::new(&lock).exists();
     if (how == "all" || how == "include") && written && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+      crate::limits::die_at("publish-step-index-written");
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
+      let_go_of_index(dir);
     } else {
       // This step made the commit (HEAD moved while it ran, from the commit it was told of): it is
-      // nv's, whatever a hook did to its message.
+      // nv's, whatever a hook did to its message. Git is let at its index to bring it up.
+      let_go_of_index(dir);
       let _ = bring_index_up(dir, true);
       let _ = std::fs::remove_file(own);
       // Git is gone, by now: what it locked of nv's index is nobody's.
       let _ = std::fs::remove_file(&lock);
     }
+  } else {
+    let_go_of_index(dir);
   }
   code
 }

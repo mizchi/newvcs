@@ -1122,3 +1122,65 @@ fn an_amended_commit_the_ref_had_leaves_the_history_before_it_pushed() {
   assert!(pending.contains("two, amended"), "{pending}");
   assert!(!pending.contains(" one "), "the commit both stand on is no commit made here: {pending}");
 }
+
+/// `[commit] each` beside Git: a state every condition passed on, and that is still what the
+/// files are, is committed by Git (seventeenth round: it was never committed there, and
+/// `nv checkpoint` said the files had moved on though nothing had changed).
+#[test]
+fn a_state_that_passed_is_committed_by_git_where_the_runner_commits_each() {
+  let dir = adopted("each");
+  ok(
+    &dir,
+    "printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && git add nv.toml && git commit -qm conditions",
+  );
+  let said = ok(&dir, "echo four >> a.txt && $NV checkpoint .");
+  assert!(said.contains("committed as"), "{said}");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "checkpoint: unit passed");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt");
+  assert_eq!(ok(&dir, "git status --short"), "", "Git's index is the commit");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+  // Nothing more to commit: said so, and nothing made.
+  let again = ok(&dir, "$NV checkpoint .");
+  assert!(again.contains("committed already"), "{again}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), git);
+}
+
+/// While nv's commit beside Git runs, Git's index is locked as it is during `git commit`: a
+/// `git add` from elsewhere is refused there, as Git refuses it, and not taken and then lost
+/// when the commit brings the index up to itself (seventeenth round: the staging was lost
+/// without a word).
+#[test]
+fn git_s_index_is_locked_while_nv_commits_beside_it() {
+  let dir = adopted("index-locked");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -qm b");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n( unset GIT_INDEX_FILE; git add b.txt ) 2> ../index-locked-err\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "echo more >> a.txt && echo b2 >> b.txt && $NV record . a.txt && $NV commit . c1 --recorded >/dev/null");
+  let err = std::fs::read_to_string(dir.parent().unwrap().join("index-locked-err")).unwrap_or_default();
+  assert!(err.contains("index.lock"), "the add was refused as during `git commit`: {err}");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "M b.txt", "nothing the user staged was taken and lost");
+  assert!(!dir.join(".git/index.lock").exists());
+}
+
+/// A commit killed while it holds Git's index lock leaves it behind; the next nv command that
+/// needs Git's index knows the lock for its own and takes it away, and one that is not nv's is
+/// left alone and named.
+#[test]
+fn a_lock_on_git_s_index_left_by_a_killed_commit_is_taken_away_by_the_next() {
+  let dir = adopted("index-lock-left");
+  let _ = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publish-step-index-written $NV commit . c1");
+  assert!(dir.join(".git/index.lock").exists(), "the kill left the lock");
+  ok(&dir, "echo again >> a.txt && $NV commit . c2 >/dev/null");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "git log --format=%s | head -2"), "c2\nc1");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  // Git's own lock is Git's.
+  ok(&dir, "touch .git/index.lock && echo third >> a.txt");
+  let out = sh(&dir, "$NV commit . c3");
+  assert!(!out.status.success() && text(&out).contains("index.lock"), "{}", text(&out));
+  assert!(dir.join(".git/index.lock").exists());
+}

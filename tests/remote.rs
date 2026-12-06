@@ -5816,3 +5816,30 @@ fn a_push_whose_catching_up_was_refused_leaves_the_workspace_where_it_stood() {
   assert_eq!(history(&mut bob).iter().filter(|m| *m == "bob adds x.txt").count(), 1, "{:?}", history(&mut bob));
   assert_eq!(bob.read("x.txt").as_deref(), Some("bob\n"));
 }
+
+/// The commit that completes a stop, killed before the workspace names it or once it has: the
+/// next `nv commit` completes the stopped commit, under its message and with what it was settled
+/// against, and nothing is pushed empty (seventeenth round: the notes of the stop were removed
+/// first, and a kill forgot it).
+#[test]
+fn a_killed_commit_that_completes_a_stop_does_not_forget_the_stop() {
+  for point in ["commit-made", "commit-named"] {
+    let Some((root, url)) = shared_file(&format!("settle-killed-{point}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "$NV git init -q -b main w && printf '1\\n2\\n3\\n' > w/f && $NV commit w init >/dev/null && $NV remote w {url} main >/dev/null && $NV push w >/dev/null && $NV clone {url} main o >/dev/null \
+         && printf '1\\nO\\n3\\n' > o/f && $NV commit o other >/dev/null && $NV push o >/dev/null \
+         && printf '1\\nW\\n3\\n' > w/f && $NV commit w mine >/dev/null && $NV sync w >/dev/null 2>&1; printf '1\\nWO\\n3\\n' > w/f \
+         && NV_DIE_AT={point} $NV commit w >/dev/null 2>&1; $NV commit w >/dev/null 2>&1; $NV push w >/dev/null && cd w && $NV git log --format='@%s%n%b' | grep -v '^$'"
+      ),
+    );
+    assert_eq!(code, 0, "{point}: {said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+      lines.first() == Some(&"@mine") && lines.get(1).is_some_and(|l| l.starts_with("Settled: f with ")),
+      "{point}: the stopped commit, completed, is the last: {said}"
+    );
+    assert_eq!(lines.iter().filter(|l| l.starts_with('@')).copied().collect::<Vec<_>>(), ["@mine", "@other", "@init"], "{point}: {said}");
+  }
+}

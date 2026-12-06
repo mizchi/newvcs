@@ -3502,12 +3502,15 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
     return Ok(None);
   }
   refuse_filtered(ws, &changes)?;
-  let rest = with_settled(store, ws, rest, &changes)?;
+  let (rest, settling_left) = with_settled(store, ws, rest, &changes)?;
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
   ws.log_commits(store, &[id])?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
+  if let Some(left) = settling_left {
+    set_settling(ws, &left)?;
+  }
   Ok(Some(id))
 }
 
@@ -3616,6 +3619,7 @@ fn commit_state_with(
   refuse_filtered(ws, &changes)?;
   // The settling of files a sync left out of this workspace's own commit completes that commit,
   // under its message: not a commit of its own after one that falls short of what it says.
+  let mut spent = Spent::default();
   let id = match incomplete(store, ws)? {
     Some((short, paths))
       if changes.iter().all(|(path, _)| paths.contains(path)) || (with_others && changes.iter().any(|(path, _)| paths.contains(path))) =>
@@ -3696,19 +3700,21 @@ fn commit_state_with(
         Some(made) => made,
         None => return Err("nothing was made of the settling".to_string()),
       };
-      // Spent: the note of what was settled against, and of what the commits were made from.
+      // Spent: the note of what was settled against, and of what the commits were made from;
+      // written once the workspace names what was made (`spent`).
       let left = unsettled(ws);
-      set_settling(ws, &settling(ws).into_iter().filter(|(path, _)| left.contains(path)).collect::<Vec<_>>())?;
-      set_incomplete(ws, None, &[])?;
+      spent.settling = Some(settling(ws).into_iter().filter(|(path, _)| left.contains(path)).collect::<Vec<_>>());
+      spent.incomplete = true;
       let last_was = ws.base;
       // The settling does not answer for the message: what was said of its base still stands.
       if let Some((_, under)) = moved_under(ws).filter(|(id, _)| Some(*id) == last_was || *id == short) {
-        set_moved(ws, Some(made), &under)?;
+        spent.moved = Some((made, under));
       }
       made
     }
     _ => {
-      let rest = with_settled(store, ws, rest, &changes)?;
+      let (rest, settling_left) = with_settled(store, ws, rest, &changes)?;
+      spent.settling = settling_left;
       Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?
     }
   };
@@ -3728,10 +3734,32 @@ fn commit_state_with(
     ws.log("snapshot", &head)?;
   }
   let based = ws.base;
+  crate::limits::die_at("commit-made");
   (ws.base, ws.head) = (Some(id), Some(head));
   ws.save()?;
+  crate::limits::die_at("commit-named");
+  // Only now are the notes of the stop spent: killed before the workspace named the commit, they
+  // still say what the next commit is to complete (seventeenth round: removed first, a kill in
+  // between forgot the stop, and an empty commit and a settling without its trailer were pushed).
+  if let Some(left) = spent.settling {
+    set_settling(ws, &left)?;
+  }
+  if spent.incomplete {
+    set_incomplete(ws, None, &[])?;
+  }
+  if let Some((made, under)) = spent.moved {
+    set_moved(ws, Some(made), &under)?;
+  }
   take_branch_along(store, ws, based)?;
   Ok(Some(id))
+}
+
+/// The notes a commit spends, written once the workspace names it.
+#[derive(Default)]
+struct Spent {
+  settling: Option<Settling>,
+  incomplete: bool,
+  moved: Option<(Id, Vec<String>)>,
 }
 
 /// The commits published here and not pushed, oldest first: since the ref's tip as this workspace
@@ -4778,16 +4806,19 @@ pub(crate) fn note_settling(store: &mut Store, ws: &Workspace, tip: Id, common: 
 
 /// A commit's message, with a `Settled:` line for each file it holds that a sync left with both
 /// versions, now settled: which, and against whose commits. Those are then no longer noted.
-fn with_settled(_store: &mut Store, ws: &Workspace, rest: Vec<u8>, changes: &[Change]) -> Result<Vec<u8>> {
+/// What is still to be noted comes back with the message, for the caller to write once the
+/// workspace names the commit: killed before that, the note still says what the next commit is to
+/// say (seventeenth round: the stop was forgotten).
+fn with_settled(_store: &mut Store, ws: &Workspace, rest: Vec<u8>, changes: &[Change]) -> Result<(Vec<u8>, Option<Settling>)> {
   let all = settling(ws);
   if all.is_empty() {
-    return Ok(rest);
+    return Ok((rest, None));
   }
   let left = unsettled(ws);
   let (taken, kept): (Vec<_>, Vec<_>) =
     all.into_iter().partition(|(path, _)| !left.contains(path) && changes.iter().any(|(changed, _)| changed.as_slice() == path.as_bytes()));
   if taken.is_empty() {
-    return Ok(rest);
+    return Ok((rest, None));
   }
   let lines: Vec<String> = taken
     .iter()
@@ -4797,9 +4828,11 @@ fn with_settled(_store: &mut Store, ws: &Workspace, rest: Vec<u8>, changes: &[Ch
       },
     )
     .collect();
-  set_settling(ws, &kept)?;
-  Ok(with_trailers(rest, &lines))
+  Ok((with_trailers(rest, &lines), Some(kept)))
 }
+
+/// What the settling note is to say once a commit is named: each path, and what it was settled against.
+type Settling = Vec<(String, Vec<String>)>;
 
 /// The message of two commits as one: their summary lines joined by `; `, their bodies one after
 /// the other, under the author and committer of the second.

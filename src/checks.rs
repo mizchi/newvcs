@@ -341,12 +341,15 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     }
     let line = |(name, outcome, _): &(String, Outcome, Duration)| format!("{name} {outcome:?}\n");
     let said: String = run.results.iter().map(line).collect();
-    crate::write_whole(&dir.join(hex(&state)), &said)?;
-    // And under its files: a commit of the same files, made again, passed as well.
+    // Under its files first: a commit of the same files, made again, passed as well. What a
+    // commit trusts, to run nothing again, is written last, so that a run killed between the two
+    // is run again rather than taken for passed where nothing else says so.
     let mut store = Store::open(&ws.store)?;
     if let Some(tree) = root_of(&mut store, &state)? {
-      crate::write_whole(&dir.join(format!("tree-{}", hex(&tree))), said)?;
+      crate::write_whole(&dir.join(format!("tree-{}", hex(&tree))), &said)?;
     }
+    crate::limits::die_at("run-said");
+    crate::write_whole(&dir.join(hex(&state)), said)?;
   }
   Ok(run)
 }
@@ -443,7 +446,26 @@ pub fn commit_checkpoint(root: &Path, config: &Config, state: &Id, author: &str)
     }
     _ => *state,
   };
-  let made = workspace::commit_state(&mut store, &mut ws, files, rest, author)?;
+  // Beside a Git repository it is Git that commits, from the files: only a state that is still
+  // what they are can be committed there, and it is, by Git's rules as any commit made there is.
+  let made = if crate::colocated::shared(root) {
+    let now = match ws.head {
+      Some(head) => root_of(&mut store, &head)? == root_of(&mut store, state)?,
+      None => false,
+    };
+    if !now {
+      return Err(
+        "the files have changed since it passed, and beside Git a commit is made from the files: the next state that passes is committed"
+          .to_string(),
+      );
+    }
+    match crate::colocated::commit(&mut store, &mut ws, author, &message, workspace::Look::Recorded)? {
+      Some(_) => ws.base,
+      None => None,
+    }
+  } else {
+    workspace::commit_state(&mut store, &mut ws, files, rest, author)?
+  };
   // Which commit was the runner's own, for a command to say so: a note, nothing depends on it.
   if let Some(id) = made {
     let _ = crate::write_whole(&runs_dir(root).join("committed"), hex(&id).as_bytes());
