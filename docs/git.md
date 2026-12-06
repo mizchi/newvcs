@@ -315,9 +315,10 @@ all of Git has it by keeping Git in the directory.
   system whose line ending is LF. A `.gitattributes` gone from the disk
   and still in the index (the last commit's, with what `nv git` staged
   over it) is read from the index for what goes in, as Git reads it, and
-  `nv git add`, `commit -a` and `diff` warn, as Git does unless
-  `core.safecrlf` says otherwise, of a file whose line endings a checkout
-  would not give back ("CRLF will be replaced by LF"). Where `add` of a
+  `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
+  file whose line endings a checkout would not give back ("CRLF will be
+  replaced by LF"). `core.safecrlf` is not read: the warning is given
+  whatever it says, and it never refuses a file. Where `add` of a
   directory also stages the removal of a `.gitattributes` in it, Git has
   taken the file out of its index before it reads the files beside it and
   nv reads them by the index as it was: they are stored as the removed
@@ -388,11 +389,20 @@ There Git is Git:
   Git has it). What nv records of a file is the file: one Git stores
   through a clean filter (a token replaced, outputs stripped) is recorded
   with the bytes on disk, and going back to a state gives them back. Where
-  a filter is configured, nv asks Git which files are as committed after
-  following a commit, and notes those whose bytes are not the commit's
-  (`.nv/git-same`, by the ids of both), as it does for files Git found
-  nothing to commit in: `nv status`, `nv since <dir> base` and
-  `nv commit` do not call them changed, as Git does not.
+  a filter may be configured (a `[filter` section in the repository's, the
+  user's or the system's configuration, in the environment, or a file any
+  of them includes, which is not followed and is taken as one), nv asks
+  Git which files are as committed after following a commit, and notes
+  those whose bytes are not the commit's (`.nv/git-same`, by the ids of
+  both), as it does for files Git found nothing to commit in once Git has
+  said, by `git diff`, that they are the commit's: `nv status`,
+  `nv since <dir> base` and `nv commit` do not call them changed, as Git
+  does not. The note holds a hash of Git's rules for those files (its
+  filters and line-ending settings, and their attributes as `git
+  check-attr` gives them); once the rules are not what they were, nothing
+  in it is believed. Reading the note costs two Git processes, and
+  following a commit where a filter may be configured two more (a global
+  Git LFS is one); neither is measured.
 - **What the user staged is the user's.** If the user has staged nothing,
   the commit is the plain one of the whole index. If they have, it is a
   commit of nv's paths only (`--only`), and their staging is left. A
@@ -402,7 +412,11 @@ There Git is Git:
   nv recorded of it is not published over that. `nv commit` names it,
   publishes the rest, and fails when it is all there is, rather than say
   there is nothing to commit while `nv status` says it is recorded and
-  not published; `git add` of it, then `nv commit`, publishes it. The
+  not published; `git add` of it, then `nv commit`, publishes it. A file
+  Git's rules leave out (`git rm --cached`, then a line in `.gitignore`)
+  is the exception: its removal is published with the rest, as
+  `git commit` would publish it, also when it is all there is, and the
+  file stays on disk. The
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was
@@ -436,9 +450,10 @@ A commit the step makes after the command that started it was killed is
 the workspace's own: the step notes which commit it made, on which
 (`.nv/git-published`), and the next command takes it in as a commit of
 the workspace, not as a move Git made on its own, after waiting for a
-step that is still running. States recorded before it are still
-somewhere `nv restore` goes (sixteenth round: taken for Git's, it put
-every one of them out of reach).
+step that is still running. States recorded before it, since the last
+sync, are still somewhere `nv restore` goes (sixteenth round: taken for
+Git's, it put every one of them out of reach); one from before the last
+sync is not, as anywhere, and `before-sync` is how a sync is undone.
 
 Killing `nv commit` at a random moment a hundred times, in a test, leaves
 Git's history and `fsck` clean every time, and the next `nv commit`

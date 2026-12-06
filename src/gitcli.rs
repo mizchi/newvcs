@@ -3995,7 +3995,10 @@ fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
 fn attributed(repo: &Repo, mut changes: Vec<FileChange>) -> Vec<FileChange> {
   let marked = crate::drivers::not_diffed(&repo.ws.root, changes.iter().map(|c| c.path.as_slice()));
   for change in &mut changes {
-    change.binary = marked.contains(&change.path);
+    // What the attributes say is about a file's bytes: a link is its target, a line, whatever its
+    // name (PR 46's review). Where a link becomes a file, the file's half is binary (`patch`).
+    let a_file = [&change.old, &change.new].into_iter().flatten().any(|side| side.mode != MODE_LINK);
+    change.binary = a_file && marked.contains(&change.path);
   }
   changes
 }
@@ -4109,7 +4112,7 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
         score: 0,
         old: old.cloned(),
         new: new.cloned(),
-        binary: change.binary,
+        binary: change.binary && old.or(new).is_some_and(|side| side.mode != MODE_LINK),
       };
       text.extend(patch(&[half(Some(old), None), half(None, Some(new))]));
       continue;

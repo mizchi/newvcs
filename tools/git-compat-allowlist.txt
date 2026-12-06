@@ -104,3 +104,4 @@
 103-a-tracked-file-under-an-ignored-directory.sh
 104-a-file-that-is-now-a-directory.sh
 105-line-endings-a-checkout-would-not-give-back.sh
+106-a-link-the-attributes-call-binary.sh

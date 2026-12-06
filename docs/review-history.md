@@ -2355,3 +2355,24 @@ test that failed first:
   fetch old contents said so for another store too; a push found landed
   saved the workspace without a sync. POST on an object was an unknown
   operation (404); it is refused with the rest, with `Allow`.
+
+Found by the bot in a second pass over the same pull request:
+
+- **A hook that printed "nothing to commit" and failed** made nv note
+  the files as Git's commit's, and after the hook was gone `nv commit`
+  still had nothing to do. Git is now asked (`git diff`) which files
+  differ from its commit before any is noted, and a commit with files
+  that differ is a refusal.
+- **The note of files Git takes for its commit's outlived Git's rules**:
+  with the filter changed to keep the bytes, the file stayed hidden. The
+  note holds a hash of the rules it was made under, and is not believed
+  under others.
+- **Only a filter in `.git/config` made nv ask Git**; one in the user's
+  or the system's configuration (a global Git LFS) was not followed.
+- **A link was shown as binary** where the attributes call its name
+  `binary`; Git shows its target (case 106).
+- **A watcher kept the `core.fileMode` it first read**; it is read again
+  for each look.
+- Eight places in the documentation said more than the code does, among
+  them `core.safecrlf`, removals of ignored files, and when `.nv/.git`
+  keeps the store from `git clean -fdx`.

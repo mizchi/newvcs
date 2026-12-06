@@ -2049,17 +2049,26 @@ fn unchanged(known: &Indexed, meta: &std::fs::Metadata, ctimes: Ctimes, modes: b
 /// where Git shares the directory, which is true unless it is set false. Where it is false, Git
 /// keeps the mode its index has for a file, and gives one new to it no executable bit; so does
 /// a look of nv's (sixteenth round: a file made executable was a change to nv alone, recorded,
-/// and never published). Read once a command.
+/// and never published). Read once a look: a watcher, which lives for many, reads it again for
+/// each (`forget_modes`, PR 46's review: it kept the value it first read).
 pub(crate) fn modes_trusted(root: &Path) -> bool {
-  static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
   if !crate::colocated::shared(root) {
     return true;
   }
-  let mut known = KNOWN.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+  let mut known = MODES_KNOWN.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
   *known.entry(root.to_path_buf()).or_insert_with(|| {
     !crate::git::config_value(root, "core", "filemode")
       .is_some_and(|value| ["false", "no", "off", "0"].contains(&value.trim().to_ascii_lowercase().as_str()))
   })
+}
+
+static MODES_KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
+
+/// A new look is about to begin: `core.fileMode` is read again for the workspace at `root`.
+pub(crate) fn forget_modes(root: &Path) {
+  if let Some(known) = MODES_KNOWN.get() {
+    known.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(root);
+  }
 }
 
 /// The mode Git gives a file found on disk with `mode`, where the index has `known` for it:
@@ -3034,6 +3043,7 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
 
 /// `snapshot`, saying also what its look found: which files may not be read, among others.
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
+  forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
   interrupted(ws)?;
   // A checkout killed after it had made this a workspace and before it took its note away left
@@ -6222,9 +6232,22 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 mod tests {
   use super::*;
 
-  /// What is at a path, for finishing an arrival: a file or a link is read, nothing else is (a
-  /// pipe would be waited on for ever), and what cannot be read is said apart from what is not
-  /// there (reviewed with the twelfth round's fixes).
+  /// `core.fileMode` is read once a look, not once a process: a watcher sees it changed.
+  #[test]
+  fn git_s_file_mode_setting_is_read_again_for_each_look() {
+    let root = std::env::temp_dir().join(format!("nv-modes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "[core]\n\tfilemode = false\n").unwrap();
+    assert!(!modes_trusted(&root));
+    std::fs::write(root.join(".git/config"), "[core]\n\tfilemode = true\n").unwrap();
+    assert!(!modes_trusted(&root), "read once a look");
+    forget_modes(&root);
+    assert!(modes_trusted(&root), "the next look reads it again");
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  /// The markers of a stop are read from a regular file at the path, never through a link.
   #[test]
   fn a_regular_file_is_read_and_nothing_through_a_link() {
     let root = std::env::temp_dir().join(format!("nv-regular-at-{}", std::process::id()));
@@ -6245,6 +6268,9 @@ mod tests {
     let _ = std::fs::remove_dir_all(&root);
   }
 
+  /// What is at a path, for finishing an arrival: a file or a link is read, nothing else is (a
+  /// pipe would be waited on for ever), and what cannot be read is said apart from what is not
+  /// there (reviewed with the twelfth round's fixes).
   #[test]
   fn content_at_reads_files_and_links_and_nothing_else() {
     let root = std::env::temp_dir().join(format!("nv-content-at-{}", std::process::id()));

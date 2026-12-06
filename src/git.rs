@@ -52,6 +52,28 @@ pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
   configured(root, section, key, || None)
 }
 
+/// Whether Git's configuration for the repository in `root` may set a filter: a `[filter` section
+/// in any of its files, or a key `filter.` in the environment. A file that includes another, or
+/// a key in the environment that includes one, may: it is not followed here, and is taken as
+/// setting one. Read from the files; no process is started (PR 46's review: only the
+/// repository's own file was read, and a filter of the user's was not followed).
+pub fn may_set_filters(root: &Path) -> bool {
+  let sets = |text: &str| {
+    let text = text.to_ascii_lowercase();
+    text.contains("[filter") || text.contains("[include")
+  };
+  if config_sources(root).iter().any(|file| std::fs::read_to_string(file).is_ok_and(|text| sets(&text))) {
+    return true;
+  }
+  std::env::var("GIT_CONFIG_PARAMETERS").is_ok_and(|text| {
+    let text = text.to_ascii_lowercase();
+    text.contains("filter.") || text.contains("include")
+  }) || std::env::vars().any(|(name, value)| {
+    let value = value.to_ascii_lowercase();
+    name.starts_with("GIT_CONFIG_KEY_") && (value.starts_with("filter.") || value.starts_with("include"))
+  })
+}
+
 /// As `config_value`, with what nv keeps of its own for a workspace with no Git beside it
 /// (`own`) where Git has the repository's file: under the environment, over the user's files.
 pub fn configured(root: &Path, section: &str, key: &str, own: impl FnOnce() -> Option<String>) -> Option<String> {

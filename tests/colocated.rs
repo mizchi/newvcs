@@ -791,6 +791,62 @@ fn a_file_under_a_clean_filter_is_recorded_as_it_is_on_disk() {
   assert_eq!(ok(&dir, "cat app.env"), "token=th1rdEF\nhost=d");
 }
 
+/// Git takes a file for its commit's only under its rules as they are: with the clean filter
+/// changed to keep the bytes, the file is a change again to Git, and to nv (PR 46's review: the
+/// note of what Git had taken for the commit's still hid it, and `nv commit` had nothing to do).
+#[test]
+fn a_file_git_took_for_the_commits_is_a_change_once_its_filter_changes() {
+  let dir = adopted("filter-changed");
+  ok(&dir, "git config filter.strip.clean \"sed 's/^token=.*/token=XXXXXXXX/'\" && git config filter.strip.smudge cat");
+  ok(
+    &dir,
+    "echo '*.env filter=strip' > .gitattributes && printf 'token=XXXXXXXX\\nhost=a\\n' > app.env && git add -A && git commit -qm env",
+  );
+  ok(&dir, "printf 'token=s3cr3tAB\\nhost=b\\n' > app.env && git commit -qam 'host b' && $NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, &format!("git status --porcelain; {LISTED}")), "");
+  ok(&dir, "git config filter.strip.clean cat && touch app.env");
+  assert_eq!(ok(&dir, "git status --porcelain"), "M app.env");
+  let listed = ok(&dir, LISTED);
+  assert!(listed.contains("app.env") || listed.contains("1 paths are recorded and not yet published"), "nv says it changed too: {listed}");
+  ok(&dir, "$NV commit . 'keep the token' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:app.env"), "token=s3cr3tAB\nhost=b");
+}
+
+/// A filter set in the user's configuration, not the repository's, is Git's all the same: the
+/// file Git takes for its commit's is not a change nv has to publish (PR 46's review: only a
+/// filter in `.git/config` made nv ask Git, as a global Git LFS has none there).
+#[test]
+fn a_filter_set_in_the_users_configuration_is_followed_too() {
+  let dir = adopted("filter-global");
+  let global = dir.with_file_name("colocated-filter-global.gitconfig");
+  std::fs::write(&global, "[filter \"strip\"]\n\tclean = sed 's/^token=.*/token=XXXXXXXX/'\n\tsmudge = cat\n").unwrap();
+  let with = format!("export GIT_CONFIG_GLOBAL={}", global.display());
+  ok(
+    &dir,
+    &format!(
+      "{with} && echo '*.env filter=strip' > .gitattributes && printf 'token=XXXXXXXX\\nhost=a\\n' > app.env && git add -A && git commit -qm env"
+    ),
+  );
+  ok(&dir, &format!("{with} && printf 'token=s3cr3tAB\\nhost=b\\n' > app.env && git commit -qam 'host b' && $NV snapshot . >/dev/null"));
+  assert_eq!(ok(&dir, &format!("{with} && git status --porcelain; {LISTED}")), "");
+  assert_eq!(ok(&dir, &format!("{with} && $NV commit . nothing")), "nothing to commit");
+}
+
+/// A hook that says no is a no, whatever it prints: one that prints "nothing to commit" did not
+/// make the files Git's commit's (PR 46's review: they were noted as the commit's, and once the
+/// hook was gone `nv commit` still had nothing to commit).
+#[test]
+fn a_hook_that_says_nothing_to_commit_and_fails_is_a_refusal() {
+  let dir = adopted("hook-says-nothing");
+  ok(&dir, "printf '#!/bin/sh\\necho nothing to commit\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "echo edited > a.txt");
+  let held = sh(&dir, "$NV commit . 'edit a'");
+  assert!(!held.status.success(), "Git did not commit: {}", text(&held));
+  ok(&dir, "rm .git/hooks/pre-commit");
+  ok(&dir, "$NV commit . 'edit a' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "edited");
+}
+
 /// What nv runs Git with is not handed on to the user's hooks: a pre-commit hook that picks
 /// files by a pattern (`git diff --cached -- '*.py'`) sees them, and its no is a no, also where
 /// the user has staged something of their own and only nv's paths are committed (sixteenth

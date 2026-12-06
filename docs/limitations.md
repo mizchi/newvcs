@@ -251,15 +251,22 @@
   `git commit` is what records it.
 - Beside Git, the store is inside the working tree (`.nv/`), kept from
   Git by a line of `.git/info/exclude` and by being, to Git, a repository
-  of its own (`.nv/.git`): `git clean -fdx` and `git stash --all` leave
-  it, but `git clean -ffdx` removes it, and with it every snapshot and
-  mark. `git clean -ffdx -e .nv` keeps it. So does any tool that removes
-  untracked directories without asking Git; nothing of nv's can stop
-  them, and the store is not moved out of the directory for it.
+  of its own (`.nv/.git`): once that is there, `git clean -fdx` and
+  `git stash --all` leave it, but `git clean -ffdx` removes it, and with
+  it every snapshot and mark. `git clean -ffdx -e .nv` keeps it.
+  `.nv/.git` is made by `nv adopt`, and in a directory adopted before nv
+  did this, by the next command that follows Git; until then, or where it
+  could not be made (making it is not a reason for a command to fail),
+  `git clean -fdx` and `git stash --all` remove `.nv/` too. A tool that
+  removes untracked directories without asking Git removes it with every
+  snapshot and mark; nothing of nv's can stop it, and the store is not
+  moved out of the directory for it.
 - Beside Git, a file whose removal the user staged while it is still on
   disk (`git rm --cached`, or after `git reset --soft`) is not published
   by `nv commit`, which names it and fails when nothing else is to be
-  published, until the user stages it again or commits the removal.
+  published, until the user stages it again or commits the removal. One
+  Git's rules leave out is the exception: its removal is published with
+  the rest, also when it is all there is, and the file stays on disk.
 - In a workspace with no Git beside it, `nv git` reads the user's Git
   configuration for who they are, what to leave out (`core.excludesFile`),
   line endings (`core.autocrlf`), the first branch's name, aliases and

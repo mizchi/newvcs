@@ -293,8 +293,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
 /// (a filter, `core.autocrlf`): for those, comparing bytes would call every
 /// such file changed.
 fn move_to(store: &mut Store, ws: &mut Workspace, target: Option<Id>) -> Result<()> {
-  let config = std::fs::read_to_string(ws.root.join(".git").join("config")).unwrap_or_default().to_ascii_lowercase();
-  if !config.contains("[filter") {
+  if !crate::git::may_set_filters(&ws.root) {
     return workspace::move_head(store, ws, target);
   }
   // The paths Git finds changed against its index, and those it has staged: every other is as committed.
@@ -323,8 +322,13 @@ impl SameToGit {
   /// where nothing was ever noted, and then nothing is read but whether the note is there.
   pub fn of(root: &Path) -> SameToGit {
     let Ok(bytes) = std::fs::read(meta(root, SAME_TO_GIT)) else { return SameToGit::default() };
+    let mut records = bytes.split(|&b| b == 0).filter(|record| !record.is_empty());
+    // Made under rules of Git's that are not the rules now (a filter changed, an attribute
+    // dropped): Git may not take those files for the commit's any more, and nothing is (PR 46's
+    // review). A note with no rules recorded is of no known rules.
+    let Some(made_under) = records.next().and_then(|first| first.strip_prefix(b"rules ")) else { return SameToGit::default() };
     let mut known: std::collections::HashMap<Vec<u8>, Vec<(Entry, Entry)>> = std::collections::HashMap::new();
-    for record in bytes.split(|&b| b == 0).filter(|record| !record.is_empty()) {
+    for record in records {
       let mut fields = record.splitn(5, |&b| b == b' ');
       let mut entry = || -> Option<Entry> {
         let mode = u32::from_str_radix(std::str::from_utf8(fields.next()?).ok()?, 8).ok()?;
@@ -336,6 +340,11 @@ impl SameToGit {
       {
         known.entry(path.to_vec()).or_default().push((now, committed));
       }
+    }
+    let mut paths: Vec<&Vec<u8>> = known.keys().collect();
+    paths.sort();
+    if rules_for(root, paths.into_iter().map(Vec::as_slice)).as_bytes() != made_under {
+      return SameToGit::default();
     }
     SameToGit(known)
   }
@@ -382,13 +391,39 @@ fn note_same(store: &mut Store, ws: &Workspace, same: Vec<workspace::SameToGit>)
       _ => Ok(()),
     };
   }
-  let mut bytes = Vec::new();
+  let mut bytes = format!("rules {}", rules_for(&ws.root, kept.iter().map(|(path, _, _)| path.as_slice()))).into_bytes();
+  bytes.push(0);
   for (path, (now_mode, now), (mode, committed)) in kept {
     bytes.extend_from_slice(format!("{now_mode:o} {} {mode:o} {} ", hex(&now), hex(&committed)).as_bytes());
     bytes.extend_from_slice(&path);
     bytes.push(0);
   }
   crate::write_whole(&note, bytes)
+}
+
+/// What decides how Git stores these paths, hashed: its filters and line-ending settings, from
+/// every configuration it reads, and their attributes as Git finds them. Two Git processes, run
+/// only where a note of files Git takes for the commit's is there to be read or written.
+fn rules_for<'a>(root: &Path, paths: impl Iterator<Item = &'a [u8]>) -> String {
+  let mut all = Vec::new();
+  if let Ok(out) = looking(git(root)).args(["config", "-z", "--get-regexp", r"^(filter\.|core\.(autocrlf|eol)$)"]).output() {
+    all.extend_from_slice(&out.stdout);
+  }
+  all.push(0);
+  let listed: Vec<u8> = paths.flat_map(|path| path.iter().copied().chain([0])).collect();
+  let asked = looking(git(root))
+    .args(["check-attr", "-z", "--stdin", "filter", "text", "eol", "crlf", "ident", "working-tree-encoding"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .spawn();
+  if let Ok(mut child) = asked {
+    let _ = feed(&mut child, &listed);
+    if let Ok(out) = child.wait_with_output() {
+      all.extend_from_slice(&out.stdout);
+    }
+  }
+  hex(&crate::store::object_id(crate::store::Kind::Blob, &all))
 }
 
 /// Of the paths that differ between the commit the workspace is on and its recorded state,
@@ -899,6 +934,24 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       || said(&committed).contains("nothing to commit")
       || said(&committed).contains("no changes added to commit")
     {
+      // Only Git's word that the files are its commit's makes them so, not what a hook that
+      // failed printed (PR 46's review: a hook's "nothing to commit" and exit 1 was taken for it).
+      let differ: std::collections::HashSet<Vec<u8>> = match after {
+        Some(_) => {
+          let out = looking(git(&dir))
+            .args(["diff", "--name-only", "-z", "--no-renames", "HEAD"])
+            .output()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+          if !out.status.success() {
+            return Err(format!("Git did not make the commit, and cannot say what differs from its commit:\n{}", said(&committed)));
+          }
+          out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect()
+        }
+        None => changed.iter().map(|(path, _)| path.clone()).collect(),
+      };
+      if changed.iter().any(|(path, _)| differ.contains(path)) {
+        return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", said(&committed)));
+      }
       // Git took every file it was given for what its commit has (a clean filter, `ident`): so
       // does nv from here on, and `nv status` stops calling them recorded and not published.
       let tree = match ws.base {
