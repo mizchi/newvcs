@@ -2420,7 +2420,7 @@ An agent implemented `nv git config --unset` (case 107) in a clone of
 this repository adopted by nv beside Git, joined to the same server ref.
 It captured Git 2.43's answers first, recorded with `nv snapshot`,
 `nv mark` and a watcher, published with `nv commit` (a Git commit, 0.19 s
-against Git's own 0.03 s) and `nv push`, and committed once with plain
+where `git commit -am` took 0.09 s) and `nv push`, and committed once with plain
 `git commit` to see nv follow it. nv followed every move Git made
 (`nv check` said so, and a `git reset --hard` was undone with
 `nv restore '~0'`). What surprised was the other direction: a push the
