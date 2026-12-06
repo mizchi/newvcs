@@ -5764,3 +5764,55 @@ fn a_file_quoting_the_markers_is_refused_without_saying_a_sync_left_them() {
   );
   assert_eq!((code, said.as_str()), (0, "doc\n"));
 }
+
+/// A file removed and not committed, whose commits clash with the ref's in the same lines: a file
+/// with both versions cannot hold the removal, so the sync is refused, naming it, with nothing
+/// touched (seventeenth round: the file came back with both versions, and the removal was gone).
+#[test]
+fn an_uncommitted_removal_of_a_file_that_clashes_is_not_undone_by_a_sync() {
+  let Some((root, url)) = shared_file("uncommitted-removal") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  replace_line(&ann, "shared.txt", 2, "ann's two");
+  ann.commit("ann");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 2, "bob's two");
+  bob.commit("bob");
+  std::fs::remove_file(bob.dir.join("shared.txt")).unwrap();
+  let head = bob.ws.head;
+  let refused = bob.sync().unwrap_err();
+  assert!(refused.contains("shared.txt") && refused.contains("not committed") && refused.contains("Nothing was touched"), "{refused}");
+  assert!(bob.read("shared.txt").is_none(), "the removal stands");
+  assert_eq!(Workspace::open(&bob.dir).unwrap().base, head, "nothing moved");
+}
+
+/// A push that landed and whose catching up was refused (an edit not committed that cannot be
+/// merged with what the ref took): the workspace still stands where it last saw the ref, the push
+/// is known to have been heard, and once the edit is out of the way a sync finds the push its own
+/// (seventeenth round: the workspace forgot the ref, `restore pushed` was refused, the next push
+/// said it had gone unheard, and a sync took the push for someone else's).
+#[test]
+fn a_push_whose_catching_up_was_refused_leaves_the_workspace_where_it_stood() {
+  let Some((root, url)) = shared_file("push-catch-up-refused") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("b.bin", "\0one");
+  ann.commit("ann adds b.bin");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  ann.write("b.bin", "\0two");
+  ann.commit("ann changes b.bin");
+  ann.push().unwrap();
+  bob.write("x.txt", "bob\n");
+  bob.commit("bob adds x.txt");
+  bob.write("b.bin", "\0three");
+  let (pushed, seq) = (bob.ws.pushed, bob.ws.seq);
+  let refused = bob.push().unwrap_err();
+  assert!(refused.contains("the push landed") && refused.contains("b.bin"), "{refused}");
+  let ws = Workspace::open(&bob.dir).unwrap();
+  assert_eq!((ws.pushed, ws.seq), (pushed, seq), "where it stood on the ref");
+  assert!(workspace::unheard_push(&ws).is_none(), "the push was heard back from");
+  bob.ws = ws;
+  bob.write("b.bin", "\0two");
+  bob.sync().unwrap();
+  assert_eq!(history(&mut bob).iter().filter(|m| *m == "bob adds x.txt").count(), 1, "{:?}", history(&mut bob));
+  assert_eq!(bob.read("x.txt").as_deref(), Some("bob\n"));
+}

@@ -499,7 +499,31 @@ impl Workspace {
     if self.fell_back {
       return Index::empty(&self.root.join(META));
     }
-    Index::open(&self.root.join(META))
+    let mut index = Index::open(&self.root.join(META));
+    // A commit killed after the head and before the index noted what the index is to say: taken
+    // as said while the head is that commit. The entries are the commit's, whenever it is the head.
+    if let Ok(text) = std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD)) {
+      let mut lines = text.lines();
+      if self.head.is_some_and(|head| lines.next().and_then(unhex).is_some_and(|id| id == head)) {
+        for line in lines {
+          let mut fields = line.split(' ');
+          let Some(path) = fields.next().and_then(unhex) else { continue };
+          let entry = match (fields.next().and_then(|m| u32::from_str_radix(m, 8).ok()), fields.next().and_then(unhex)) {
+            (Some(mode), Some(id)) => Id::try_from(id).ok().map(|id| Entry { mode, id }),
+            _ => None,
+          };
+          match entry {
+            Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
+              index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
+            }
+            Some(_) => {}
+            None if index.get(&path).is_some() => index.remove(&path),
+            None => {}
+          }
+        }
+      }
+    }
+    index
   }
 
   /// Note an operation. A state is logged before anything names it (before the head moves to
@@ -5704,6 +5728,7 @@ pub fn commit_entries_as(
   replacing: Option<&Commit>,
 ) -> Result<Id> {
   let mut index = ws.load_index();
+  let index_changes: Vec<(Vec<u8>, Option<Entry>)> = changes.iter().map(|(path, entry)| (path.clone(), *entry)).collect();
   for (path, entry) in &changes {
     match entry {
       // Known to be this entry in the commit; whether the file is, the next look will say.
@@ -5722,10 +5747,33 @@ pub fn commit_entries_as(
     root_of(store, &id)?;
   }
   ws.log_commits(store, &[id])?;
+  // The files do not move with the head here: killed between the head and the index, the index
+  // would say the commit before's entries of files that are the commit's, and they would be put
+  // back as that commit's (seventeenth round). What the index is to say is noted first, and taken
+  // as said by whoever opens the index while the head is this commit (`load_index`).
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  crate::write_whole(&ahead, index_ahead_note(&id, &index_changes))?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
+  crate::limits::die_at("commit-head-saved");
   index.save()?;
+  let _ = std::fs::remove_file(&ahead);
   Ok(id)
+}
+
+/// Where a commit notes the entries the index is to have once the head is the commit.
+const INDEX_AHEAD: &str = "index-ahead";
+
+/// The commit, then each path with the entry it is to have (`-` for none), all in hex.
+fn index_ahead_note(id: &Id, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
+  let mut text = format!("{}\n", hex(id));
+  for (path, entry) in changes {
+    match entry {
+      Some(entry) => text.push_str(&format!("{} {:o} {}\n", hex(path), entry.mode, hex(&entry.id))),
+      None => text.push_str(&format!("{} -\n", hex(path))),
+    }
+  }
+  text
 }
 
 /// Write these entries to their paths, without the workspace taking them as

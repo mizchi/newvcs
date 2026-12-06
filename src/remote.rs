@@ -995,13 +995,17 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   if let Some(tip) = tip {
     let commits = done.synced.commits;
     let landed_at = tip.seq;
+    // Refused, the catching up touched nothing: the workspace still stands where it last saw the
+    // ref, and the note of the push stays until a catching up finds it there (seventeenth round:
+    // forgetting where it stood made the ref go back to it, `restore pushed` refused, and the
+    // push its own taken for someone else's).
+    // The push was heard back from, all the same: where it landed is known, and the next catching
+    // up finds its commits on the ref by what they are. A note of it left would have the next push
+    // forget where the workspace stands, and say a push went unheard that was not.
+    let _ = landed_at;
     let arrived = arrive(store, ws, &url, tip, author, Staging::Unstage);
     if arrived.is_err() {
-      // The ref has these commits, under ids the server gave them. Where the workspace stands on
-      // the ref is asked again next time, and its commits are known there by what they are.
-      let _ = landed_at;
-      (ws.pushed, ws.seq) = (None, 0);
-      ws.save()?;
+      heard();
     }
     done.synced = arrived.map_err(|why| {
       format!(
@@ -2312,7 +2316,18 @@ fn arrive_from(
     }
   }
   // A file the two commits changed in the same lines: both versions, the workspace's being the
-  // file as it is now.
+  // file as it is now. One removed since, and not committed, is not a file that can hold both:
+  // left with both versions, its removal would be undone without a word (seventeenth round).
+  let removed_since: Vec<String> =
+    unsettled.iter().filter(|path| unpublished.iter().any(|(other, now)| other == *path && file(now).is_none())).map(|p| name(p)).collect();
+  if !removed_since.is_empty() {
+    let mut removed_since = removed_since;
+    removed_since.sort();
+    return Err(format!(
+      "removed here and not committed, where the commits on both sides changed the same lines: {}. Nothing was touched.\nA file left with both versions cannot hold its removal: put it back as last committed (`nv git restore <path>`, or `git restore <path>` beside Git), sync and settle it, then remove it again.",
+      removed_since.join(", ")
+    ));
+  }
   for path in &unsettled {
     if let Some((mode, bytes)) = as_written(path) {
       outcome.insert(path.clone(), Outcome::Both(bytes, mode));

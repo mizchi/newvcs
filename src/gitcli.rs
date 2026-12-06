@@ -204,9 +204,26 @@ fn kind(mode: u32) -> u32 {
   mode & 0o170000
 }
 
+/// Whether what is at `path` cannot be known: a directory on the way may not be searched, or the
+/// file may not be read. Such a file is as the index has it, not gone, as it is left out of a
+/// look over the tree (seventeenth round: a staged file in a directory that may not be listed was
+/// taken for removed, and its removal committed).
+fn unknowable(root: &Path, path: &[u8]) -> bool {
+  let full = root.join(std::ffi::OsStr::from_bytes(path));
+  match std::fs::symlink_metadata(&full) {
+    Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+    Ok(meta) => meta.is_file() && std::fs::File::open(&full).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+  }
+}
+
 /// The mode and bytes of a file at `path`, if a file (or a link) is there and can be read.
+/// Nothing is read beyond a link: where one of the directories on the way is a link, the file is
+/// not there (seventeenth round: a staged file was read, and committed, from where the link led).
 fn on_disk_as_is(root: &Path, path: &[u8]) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
   use std::os::unix::fs::PermissionsExt;
+  if workspace::link_on_the_way(root, path).is_some() {
+    return None;
+  }
   let full = root.join(std::ffi::OsStr::from_bytes(path));
   let meta = std::fs::symlink_metadata(&full).ok()?;
   if meta.file_type().is_symlink() {
@@ -950,6 +967,7 @@ impl Repo {
         // Staged, and not reported by the look over the tree: under a directory the rules now
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
+        (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
         (_, Some(staged)) => match on_disk_as_is(&self.ws.root, &path) {
           Some((mode, bytes)) if mode == staged.mode && crate::store::object_id(Kind::Blob, &bytes) == staged.id => (None, true),
           other => (other, false),
@@ -2321,8 +2339,11 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
       // (A directory standing there is not the file.)
       // Unless the index had let it go and the rules now leave it out: then it stays out, as an
       // untracked file the rules ignore is not added.
+      // (Nor is a file beyond a link that stands where one of its directories was: seventeenth
+      // round, the removal of a file was not committed where the link led to one of its name.)
       None
-        if std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir())
+        if workspace::link_on_the_way(&repo.ws.root, path).is_none()
+          && std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir())
           && !(state.index.is_none() && crate::ignore::is_ignored(&repo.ws.root, path)) =>
       {
         state.head

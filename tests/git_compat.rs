@@ -384,10 +384,79 @@ fn blame_refuses_what_it_does_not_answer_as_git() {
   assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
   let out = git(&["blame", "HEAD", "--", "a.txt"]);
   assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).lines().nth(1).is_some_and(|l| l.ends_with(") two")));
-  // Moved by a commit: refused.
+  // Moved by a commit: followed across the move, as Git follows it (case 113).
   std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
   assert!(git(&["mv", "a.txt", "b.txt"]).status.success());
   assert!(git(&["commit", "-q", "-m", "moved"]).status.success());
   let out = git(&["blame", "b.txt"]);
-  assert_eq!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stdout));
+  assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).lines().all(|l| l.contains(" a.txt ")), "{out:?}");
+}
+
+/// A commit killed once the workspace names it and before the index has its entries: the next
+/// command takes the index to have them, and a `reset --hard` leaves the files the commit's
+/// (seventeenth round: the index's old entries were written back over the committed files, and
+/// the files of the commit before were then taken for HEAD's).
+#[test]
+fn a_commit_killed_before_its_index_leaves_the_files_the_commits() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-index");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh("$NV git init -q -b main && echo 1 > a.txt && echo 1 > b.txt && $NV git add -A && $NV git commit -qm one");
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("echo 2 >> a.txt && echo 2 >> b.txt && NV_DIE_AT=commit-head-saved $NV git commit -qam two");
+  assert_eq!(code, Some(137), "the commit was killed: {said}");
+  let (code, said) = sh(
+    "$NV git status --porcelain && $NV git reset -q --hard && $NV git status --porcelain && cat a.txt b.txt && $NV git show HEAD:a.txt && $NV git show HEAD:b.txt",
+  );
+  assert_eq!((code, said.as_str()), (Some(0), "1\n2\n1\n2\n1\n2\n1\n2\n"));
+}
+
+/// A directory that may not be listed holds a file staged with an edit: the staged edit stands,
+/// and is committed, as Git commits it; nothing in the directory is taken for gone (seventeenth
+/// round: `add -A` staged its removal, and the commit removed it). Run as a user the mode binds.
+#[test]
+fn a_staged_file_in_a_directory_that_may_not_be_listed_is_not_taken_for_gone() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unlistable-staged");
+  let _ = std::process::Command::new("chmod").args(["-R", "u+rwx"]).arg(&dir).status();
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo 1 > top && mkdir -p sec/in && echo 1 > sec/in/f && echo 1 > sec/in/new0 && $NV git add top sec/in/f && $NV git commit -qm c \
+     && echo 2 > sec/in/f && echo new > sec/in/new && $NV git add sec && chmod 000 sec/in \
+     && $NV git status --porcelain 2>/dev/null && $NV git add -A 2>/dev/null && $NV git commit -qm x 2>/dev/null; chmod 755 sec/in \
+     && $NV git log --name-status --format=%s -n1 && $NV git status --porcelain",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  // As root the mode binds nothing, and the directory is listed: the same then holds.
+  assert_eq!(said, "M  sec/in/f\nA  sec/in/new\nA  sec/in/new0\nx\n\nM\tsec/in/f\nA\tsec/in/new\nA\tsec/in/new0\n");
 }
