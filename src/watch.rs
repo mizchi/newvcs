@@ -110,8 +110,17 @@ pub fn start(root: &Path) -> Result<String> {
 pub fn stop(root: &Path) -> Result<String> {
   let meta = root.join(".nv");
   let _ = std::fs::remove_file(meta.join("watch.expected"));
+  let pid = std::fs::read_to_string(meta.join("watch.pid")).unwrap_or_default();
+  let was = alive(root);
   halt(root);
-  Ok(status(root))
+  if alive(root) {
+    return Err(format!("the watcher (process {}) did not stop: {}", pid.trim(), status(root)));
+  }
+  Ok(if was {
+    format!("stopped the watcher (process {}); not watched", pid.trim())
+  } else {
+    "no watcher was running; not watched".to_string()
+  })
 }
 
 /// Whether the watcher that is alive was started on another path than the workspace is at now:
@@ -270,7 +279,16 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
     if event.as_ref().map_or(true, |event| event.need_rescan()) {
       missed.set(true);
     }
-    for path in event.map(|e| e.paths).unwrap_or_default() {
+    // A file opened, read or closed unwritten is not a write. On Linux these are reported too,
+    // and recording opens files itself (a `.gitignore`, the directories it lists): taken for
+    // writes, each recording would bring on the next, for ever. A file closed after it was
+    // written is kept, though the write itself is reported as well.
+    let written = |event: &notify::Event| match event.kind {
+      notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => true,
+      notify::EventKind::Access(_) => false,
+      _ => true,
+    };
+    for path in event.ok().filter(written).map(|e| e.paths).unwrap_or_default() {
       // A file someone made to ask whether every write before it has been recorded.
       if path.parent() == Some(&root.join(".nv")) && path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"asked-")) {
         asked.push(path);

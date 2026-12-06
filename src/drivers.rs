@@ -294,11 +294,32 @@ fn run(root: &Path, command: &str, path: &[u8], base: &[u8], ours: &[u8], theirs
     if let Some(code) = status.code().filter(|code| *code > 128) {
       return Err(format!("{what}{KILLED}an exit of {code}: nothing of the merge was taken from it"));
     }
-    let result = std::fs::read(root.join(&a)).map_err(|e| format!("{what} left no result: {e}"))?;
+    let result = result_of(root, &a).map_err(|e| format!("{what} left no result: {e}"))?;
     Ok((result, status.success()))
   })();
   let _ = std::fs::remove_dir_all(&at);
   done
+}
+
+/// What a driver left in `%A` (`a`, named from `root`, where it ran). A driver that put a link
+/// there is read through it, as Git reads it; and as Git's `%A` is a file in the top directory,
+/// a link of a relative name leads from there, not from `.nv`, where nv's is. What the link
+/// leads to must be a file: a pipe would have the merge wait on it for ever.
+fn result_of(root: &Path, a: &str) -> std::io::Result<Vec<u8>> {
+  use std::io::Read;
+  use std::os::unix::fs::OpenOptionsExt;
+  let at = root.join(a);
+  let at = match std::fs::read_link(&at) {
+    Ok(to) => root.join(to),
+    Err(_) => at,
+  };
+  let mut file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&at)?;
+  if !file.metadata()?.is_file() {
+    return Err(std::io::Error::other(format!("{} is not a file", at.display())));
+  }
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes)?;
+  Ok(bytes)
 }
 
 #[cfg(test)]
@@ -324,6 +345,27 @@ mod tests {
     for text in [&b"<<<<<<< mine\n>>>>>>> theirs\n"[..], b" <<<<<<< yours\n>>>>>>> theirs\n", b"<<<<<<<yours\n>>>>>>> theirs\n", b""] {
       assert!(!holds_both(&root, b"f.txt", text), "{}", String::from_utf8_lossy(text));
     }
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  /// A driver's result left as a link is read through it, from the top directory as Git's would
+  /// be; one that leads to a pipe is no result, and the merge does not wait on it.
+  #[test]
+  fn a_result_left_as_a_link_is_read_from_the_top() {
+    let root = std::env::temp_dir().join(format!("nv-drivers-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".nv/merge-1-0")).unwrap();
+    std::fs::write(root.join("kept.txt"), "kept\n").unwrap();
+    std::os::unix::fs::symlink("kept.txt", root.join(".nv/merge-1-0/A")).unwrap();
+    assert_eq!(result_of(&root, ".nv/merge-1-0/A").unwrap(), b"kept\n");
+    std::fs::remove_file(root.join(".nv/merge-1-0/A")).unwrap();
+    std::os::unix::fs::symlink(root.join("kept.txt"), root.join(".nv/merge-1-0/A")).unwrap();
+    assert_eq!(result_of(&root, ".nv/merge-1-0/A").unwrap(), b"kept\n");
+    let fifo = std::ffi::CString::new(root.join("pipe").into_os_string().into_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    std::fs::remove_file(root.join(".nv/merge-1-0/A")).unwrap();
+    std::os::unix::fs::symlink("pipe", root.join(".nv/merge-1-0/A")).unwrap();
+    assert!(result_of(&root, ".nv/merge-1-0/A").is_err());
     let _ = std::fs::remove_dir_all(&root);
   }
 

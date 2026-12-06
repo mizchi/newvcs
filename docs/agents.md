@@ -182,7 +182,19 @@ was 21.9 s, 218 KB more in the stripped binary.
 Not done: nothing searches the snapshots for the one that broke a test,
 `~N` counts states in the workspace's own log (not across forks), a
 watcher does not come back after a restart of the machine until something
-asks for it, and it has only been run on macOS.
+asks for it, and it has been run at length on macOS only.
+
+On Linux, until the dogfooding round, the watcher was never idle. inotify
+reports a file opened or read, `notify` passes that on, and the watcher
+took it for a write; recording opens files itself (a `.gitignore`, the
+directories it lists), so each snapshot brought on the next. Measured on a
+4-core Linux VM in a checkout of this repository (433 files), release
+builds, before and after it takes only writes: idle, 258 and 0 ticks of
+CPU in 3 s; `nv since --recorded` after a write, 98 and 33 ms (median of
+11), where the same command walking the tree takes 6 to 7 ms. The 25 ms
+left over is the quiet the watcher waits for before it says it has caught
+up, which on Linux, where inotify keeps events in order, may be more than
+is needed.
 
 ### Checkpoints: what the tests passed on
 

@@ -392,7 +392,11 @@
   the same form. Nothing is skipped by name, so a workspace without rules
   sees its `target` and `node_modules`.
 - Nothing searches the snapshots for the one that broke a test.
-- The watcher has been run on macOS, and on Linux by the tests only.
+- The watcher has been run at length on macOS; on Linux by the tests and
+  by one round of agents dogfooding it, which found it never idle (fixed;
+  [Writers that change files all day](agents.md)). On Linux a command given
+  `--recorded` waits about 25 ms for a running watcher to say it has
+  caught up, where a walk of a small tree takes less.
   Copy-on-write clones are APFS's, and Btrfs's and XFS's through
   `cp --reflink=auto`: on another file system (ext4) a checkout or fork
   copies, keeping the times files were written, so that the index that

@@ -4499,6 +4499,10 @@ fn a_push_that_starts_a_ref_on_history_the_server_lacks_says_so() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit"), "{said}");
   assert!(said.contains("`main` begins on") && said.contains("was not given") && said.contains("nv clone"), "{said}");
+  // Named so that `nv checkout` takes it (dogfooding: seven digits of Git's id were not taken).
+  let named = said.split("begins on ").nth(1).and_then(|rest| rest.split([' ', ',']).next()).unwrap_or_default();
+  let mut store = Store::open(&root.join("store-zed")).unwrap();
+  assert!(store.resolve(named).is_some(), "{named} is not a revision: {said}");
   // Not of a later push, nor of a ref started from nothing.
   let (code, said) = script(&zed.dir, "echo z2 > z.txt && $NV commit . two >/dev/null && $NV push .");
   assert_eq!(code, 0, "{said}");
@@ -4606,6 +4610,15 @@ fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
   let (code, said) = script(&root, &format!("$NV clone {other} main fay; ls fay 2>/dev/null"));
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("which the server was never given") && said.contains("nv import") && !root.join("fay").exists(), "{said}");
+  // The way it gives is one that can be followed as written: the commit it names is one
+  // `nv checkout` takes (dogfooding: a 12-digit prefix was "unknown revision").
+  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default();
+  run(
+    ".",
+    &format!(
+      "$NV import repo store-fay >/dev/null && $NV checkout store-fay {rev} fay >/dev/null && $NV remote fay {other} main && $NV sync fay >/dev/null && test \"$(cat fay/a.txt)\" = zed"
+    ),
+  );
 }
 
 #[test]
@@ -5440,4 +5453,25 @@ fn a_stopped_sync_that_found_its_own_push_can_be_undone() {
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 1, "{said}");
   assert!(!run("w1", "$NV git log --format=%s").1.contains("again"));
+}
+
+/// Dogfooding: beside Git, a commit pushed and then amended with Git was refused as if the ref had
+/// taken someone else's change since the workspace last saw it ("the ref took 1 commit"); the
+/// commit is the workspace's own, made again. The refusal says so, and what is pending is the
+/// amended commit alone.
+#[test]
+fn a_pushed_commit_amended_with_git_is_said_to_be_the_workspaces_own() {
+  let Some((root, url)) = shared_file("amended") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo b > b.txt && $NV commit . two >/dev/null && $NV push . >/dev/null && git commit -q --amend -m 'two, amended' && $NV pending . && $NV push ."
+    ),
+  );
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("two, amended") && !said.contains(" first "), "{said}");
+  assert!(
+    said.contains("which this workspace pushed and has since made again") && !said.contains("since this workspace last saw it"),
+    "{said}"
+  );
 }

@@ -2396,3 +2396,103 @@ no untracked file): a file the commit does not have is now a change Git
 refused. A hook that put a file back as committed no longer makes the
 edit it undid pass for the commit's, since the note is asked of Git
 again.
+
+## Dogfooding
+
+Three agents did work on this repository with nv as their only version
+control, all on one ref of a local server at once: two in workspaces
+checked out of a store of the repository's history (a getting-started
+page; a merge driver's `%A` left as a link), and one in a clone of the
+Git repository, adopted (`nv git config --unset`). Their paragraphs
+follow. Every push landed, the server put several on a newer tip, a clash
+over a shared allowlist was settled through nv's own flow, and nothing
+was lost. Their work was brought into the Git repository by `nv export`
+of the ref, with every commit's Git id as the server had it. What they
+found, and fixed here, each with a test that failed first:
+
+- The watcher was never idle on Linux: it took its own opens of a
+  `.gitignore` and of directories for writes (inotify's opens, which
+  `notify` 8 reports), and each snapshot brought on the next. Idle, 258
+  ticks of CPU in 3 s and now 0; `nv since --recorded` after a write, 98
+  ms and now 33 (a checkout of this repository, 433 files, release builds
+  on a 4-core Linux VM).
+- `nv git config` wrote a value as given, and a line break in it set
+  another key: `core.hooksPath`, or a merge driver, a command a merge runs.
+  Such a value is now refused.
+- A commit pushed and then amended with Git made `nv pending` list every
+  commit back to the first as made here, and the push said the ref had
+  taken someone else's commit. What is pending ends where the ref's line
+  is met again, and the refusal says the commit is the workspace's own,
+  made again.
+- A `Settled:` line went into a paragraph of its own after a message's
+  `Co-Authored-By:`, which then ended no trailer block.
+- `nv checkout <store> main` after an import was "unknown revision", as
+  was the short id `git log` prints, and so was the twelve-digit id the
+  clone refusal gave in the very command it said to run. The import names
+  the branch, says how to check it out, and every id nv gives for this is
+  whole; an unknown revision says which forms are taken.
+- `nv watch --stop` answered "not watched", read as a failure; the help
+  said `nv status` lists what changed since the last commit, where it
+  lists what no snapshot has yet.
+
+What they found and is not fixed is in `TODO.md` under "From
+dogfooding". The one that cost most is that last: with a watcher, `nv
+status` is nearly always empty, and all three read it as nothing to
+commit before finding `nv since <dir> base`.
+
+An agent wrote [Getting started](getting-started.md) in a workspace of
+this repository, with nv as its only version control: a watcher
+recording, small commits pushed to a local server while two other agents
+pushed to the same ref, and every command on the page run first on a toy
+repository. The everyday loop (edit, `nv commit`, `nv push`, `nv sync`
+when refused) worked, and a clash was settled with nv's own flow; a
+second push to other files landed without a sync. What got in the way
+was smaller: `nv status` lists nothing right after a snapshot; `nv
+checkout` takes `HEAD` or a full id but not `main` or a short Git id;
+`nv commit` prints nv's id in a workspace and Git's in an adopted one;
+`~1` is not the state a restore just set aside; and a page that quotes
+a sync's markers is refused by `nv commit`, as `nv git commit` is with
+Git's `fatal:` where Git would commit, until `.gitattributes` gives the
+page another `conflict-marker-size`. There is no way to start a
+repository without Git. Pushes and syncs took 0.3 to 2 s against the
+local server.
+
+An agent implemented `nv git config --unset` (case 107) in a clone of
+this repository adopted by nv beside Git, joined to the same server ref.
+It captured Git 2.43's answers first, recorded with `nv snapshot`,
+`nv mark` and a watcher, published with `nv commit` (a Git commit, 0.19 s
+where `git commit -am` took 0.09 s) and `nv push`, and committed once with plain
+`git commit` to see nv follow it. nv followed every move Git made
+(`nv check` said so, and a `git reset --hard` was undone with
+`nv restore '~0'`). What surprised was the other direction: a push the
+server put on a newer tip rewrote the Git commit just made (another id,
+recorded in Git's reflog as `nv: where nv is`); `nv status` lists what
+no snapshot has, so a file Git calls untracked is `A` and then not
+shown at all; and after `git commit --amend` of a pushed commit,
+`nv pending` lists the commits the ref began on as not pushed, and the
+push is refused as if someone else had taken the ref forward.
+
+An agent made a merge driver that replaces `%A` with a link read
+through it from the top directory, as Git's is (case 108; nv's `%A` is
+under `.nv`, so `ln -s ../result %A` was read from there and the merge
+failed with "left no result"), in a workspace checked out from the
+seed store with a watcher recording and no Git beside it. Edit, `nv
+mark`, `nv commit`, `nv push`, a refused push, `nv sync` with a clash in
+`tools/git-compat-allowlist.txt` (two agents had both taken case 107),
+settling, `nv commit` with no message, `nv rebuild` to fold in the
+renumbering, and the push the server put on a newer tip all worked
+without falling back to Git. What got in the way: finding where a TODO
+line came from, since `nv git log` takes no `-p`, `--stat`, `-S` or
+paths and there is no `blame` (a loop of `nv git show` over 300 commits
+found it in 0.6 s); `nv status` lists nothing once the watcher has
+snapshotted, so `nv git status` or `nv since <dir> base` is the command
+to ask; every `--recorded` command took about 100 ms with the watcher
+running, where the same command walking this 434-file tree took 6 ms,
+because the watcher was never idle: on Linux it took the directories and
+`.gitignore` files it opened itself for writes (inotify's opens, which
+`notify` 8 reports), and used 11 minutes of CPU in 16 with nothing
+written;
+the settling commit held the allowlist that named the renamed case but
+not the rename itself, which stayed uncommitted until a second commit;
+and the `Settled:` trailer was added as a paragraph of its own, after
+the `Co-Authored-By:` lines, which then end no trailer block.

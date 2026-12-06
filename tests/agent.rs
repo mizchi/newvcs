@@ -273,6 +273,32 @@ fn a_watcher_reports_what_no_tool_did() {
   ok(&dir, "$NV since . start --recorded");
 }
 
+/// A watcher costs nothing while nothing is written (dogfooding: on Linux it took the files it
+/// opened itself while recording, a `.gitignore` and the directories it listed, for writes, and
+/// recorded again, without end: 65% of a core in a workspace of 434 files, and every command
+/// given `--recorded` waited 100 to 200 ms for it to say it had caught up).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_watcher_spends_nothing_while_nothing_is_written() {
+  let dir = workspace("watch-idle");
+  ok(&dir, "printf 'out/\\n' > .gitignore && mkdir -p d/e f && printf '*.log\\n' > d/.gitignore && echo e > d/e/e.txt && echo f > f/f.txt");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . start && $NV watch . --start");
+  ok(&dir, "echo a2 > a.txt && $NV since . start --recorded >/dev/null");
+  let ticks = || -> u64 {
+    let pid = std::fs::read_to_string(dir.join(".nv/watch.pid")).unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
+    // utime and stime, the 14th and 15th fields, counted after the name in parentheses.
+    let after = &stat[stat.rfind(')').unwrap() + 2..];
+    after.split(' ').skip(11).take(2).map(|n| n.parse::<u64>().unwrap()).sum()
+  };
+  std::thread::sleep(std::time::Duration::from_millis(500));
+  let before = ticks();
+  std::thread::sleep(std::time::Duration::from_secs(2));
+  let spent = ticks() - before;
+  ok(&dir, "$NV watch . --stop");
+  assert!(spent <= 2, "the watcher spent {spent} ticks of CPU in 2 s with nothing written");
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");
@@ -300,8 +326,11 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   assert!(sh_with(&dir, "$NV hook claude", &event).status.success());
   assert!(ok(&dir, "$NV watch . --status").contains("watched by"));
   assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nA again.txt\nA down.txt");
-  // Stopped on purpose, it is not expected, and nobody starts it.
-  ok(&dir, "$NV watch . --stop");
+  // Stopped on purpose, it is not expected, and nobody starts it. What stopping did is said
+  // (dogfooding: "not watched", the words of a workspace nobody watched, read as a failure).
+  let stopped = ok(&dir, "$NV watch . --stop");
+  assert!(stopped.starts_with("stopped the watcher (process "), "{stopped}");
+  assert!(ok(&dir, "$NV watch . --stop").contains("no watcher was running"));
   assert!(ok(&dir, "$NV watch . --status").contains("not watched"));
   ok(&dir, "echo quiet > quiet.txt && $NV since . start --recorded");
   assert!(ok(&dir, "$NV watch . --status").contains("not watched"));
@@ -2454,4 +2483,24 @@ fn a_write_reported_during_a_snapshot_is_not_forgotten() {
     );
     assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "after `{first}` and a snapshot {look}, the hook recorded b.txt");
   }
+}
+
+/// Dogfooding: after `nv import`, `nv checkout <store> main <dir>` was "unknown revision", as
+/// was the short id `git log` prints, and nothing said what would be taken. The branch the
+/// repository is on is named in the store as HEAD is, the import says how to check it out, and
+/// a revision that is not known says what is.
+#[test]
+fn an_imported_branch_is_a_revision_checkout_takes() {
+  let dir = fresh("import-names");
+  ok(
+    &dir,
+    "git init -q -b main repo && cd repo && echo a > a.txt && git add -A && git -c user.name=a -c user.email=a@example.com commit -qm one",
+  );
+  let said = ok(&dir, "$NV import repo store");
+  assert!(said.contains("nv checkout store HEAD <dir>") || said.contains("nv checkout store main <dir>"), "{said}");
+  assert_eq!(ok(&dir, "$NV checkout store main ws >/dev/null && cat ws/a.txt"), "a");
+  let out = sh_with(&dir, "$NV checkout store $(git -C repo rev-parse --short HEAD) ws2", "");
+  assert_eq!(out.status.code(), Some(2));
+  let said = text(&out);
+  assert!(said.contains("in full") && said.contains("HEAD") && said.contains("main"), "{said}");
 }

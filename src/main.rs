@@ -54,6 +54,10 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv checkout <store> <rev> <dir> [prefix...]
         Write the files under the prefixes (all, if none) as a workspace
   nv status <dir>
+        The files that differ from the last recorded state: what no snapshot or
+        watcher has yet, not all that changed since the last commit (`nv since
+        <dir> base` lists that). How many paths are recorded and not published
+        is said after the list
   nv snapshot <dir> [--recorded | --tracked]
         Record what is on disk as a commit nobody else sees. With --recorded,
         look only at the paths given to `nv record`; with --tracked, only at
@@ -407,6 +411,7 @@ fn run(args: &[String]) -> Result<()> {
       let rev = args.get(3).map_or("HEAD", String::as_str);
       let done = git::import(&mut store, Path::new(arg(1)?), rev, limit)?;
       // What was imported can be asked for by the name it was asked for by: `nv checkout <store> HEAD <dir>`.
+      let mut checkout_as = None;
       let plain = rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) && !rev.contains("..") && !rev.starts_with('/');
       if limit.is_none() && plain {
         let tip = std::process::Command::new("git")
@@ -418,6 +423,20 @@ fn run(args: &[String]) -> Result<()> {
         let tip = tip.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).and_then(|oid| store.resolve(&oid));
         if let Some(tip) = tip {
           store.set_ref(rev, tip)?;
+          // And by the branch HEAD is on, as `git log` and the user call it (dogfooding: `nv
+          // checkout <store> main` was "unknown revision" after an import of `main`).
+          let branch =
+            std::process::Command::new("git").arg("-C").arg(arg(1)?).args(["symbolic-ref", "-q", "--short", "HEAD"]).output().ok();
+          let branch = branch.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|name| {
+            rev == "HEAD"
+              && !name.is_empty()
+              && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+              && !name.contains("..")
+          });
+          if let Some(branch) = branch {
+            store.set_ref(&branch, tip)?;
+          }
+          checkout_as = Some(rev.to_string());
         }
       }
       println!(
@@ -434,6 +453,9 @@ fn run(args: &[String]) -> Result<()> {
       }
       if !done.mismatches.is_empty() {
         return Err(format!("{} commits did not map back to their git ids", done.mismatches.len()));
+      }
+      if let Some(rev) = checkout_as {
+        println!("a workspace of it: nv checkout {} {rev} <dir>", arg(2)?);
       }
     }
     "mirror" => {
@@ -485,7 +507,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "checkout" => {
       let mut store = Store::open(Path::new(arg(1)?))?;
-      let commit = store.resolve(arg(2)?).ok_or_else(|| format!("unknown revision `{}`", args[2]))?;
+      let commit = store.resolve(arg(2)?).ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       println!(
@@ -1280,8 +1302,9 @@ fn run(args: &[String]) -> Result<()> {
       // commit can join: said where it is begun, since the next writer finds out by being refused.
       if let (Some(parent), false) = (done.begun_on, quiet) {
         let named = match newvcs::git::git_id_of(&mut store, &parent) {
-          Ok(oid) => hex(&oid)[..7].to_string(),
-          Err(_) => format!("{} (nv's id)", &hex(&parent)[..12]),
+          // Whole, so that `nv checkout <store> <commit>` takes it as it is said.
+          Ok(oid) => hex(&oid),
+          Err(_) => format!("{} (nv's id)", hex(&parent)),
         };
         println!(
           "`{}` begins on {named}, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)",
@@ -1610,6 +1633,17 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   text
 }
 
+/// A revision `nv checkout` does not know, and what it would take: the store's refs by name, or a
+/// commit's id in full (dogfooding: the short id `git log` prints was refused with no more said).
+fn unknown_revision(store: &Store, rev: &str) -> String {
+  let mut names: Vec<String> = store.refs_under("").into_iter().map(|(name, _)| name).collect();
+  names.sort();
+  let named = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+  format!(
+    "unknown revision `{rev}`: a commit is named by a ref of the store ({named}), or by its id in full, Git's (40 digits) or nv's (64)"
+  )
+}
+
 fn print_stats(store: &Store) {
   let s = store.stats;
   let on_disk = |name: &str| std::fs::metadata(PathBuf::from(&store.dir).join(name)).map_or(0, |m| m.len()) as f64 / 1e6;
@@ -1701,7 +1735,8 @@ const SHORT: &str = "\
 nv: version control for many writers committing often, exchangeable with Git
 
 Every day, in a workspace <dir>:
-  nv status <dir>                 what changed since the last commit
+  nv status <dir>                 what changed that no snapshot has yet; `nv since <dir> base`
+                                  lists all that changed since the last commit
   nv commit <dir> [<message>]     commit what is on disk; given no message after a sync
                                   that clashed, complete the commits it held files out of
   nv push <dir>                   send the commits to the ref; refused where it changed them too

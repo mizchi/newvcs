@@ -47,7 +47,7 @@ refused as it was written:
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` (listing and deleting each alone: Git's error for both, and a refusal for either with `-a` or `-m`) |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
 | `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort` (alone). It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
-| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
+| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver`; `--unset` of one of them (exit 5 where it is not set) |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
 Revisions are `HEAD` (or `@`), a branch (also as `refs/heads/<name>`), a
@@ -266,8 +266,10 @@ all of Git has it by keeping Git in the directory.
   path, both sides' lines are kept, ours first, and the path is merged.
   `merge=<name>` is merged by the command `merge.<name>.driver` gives, as
   in Git (`%O %A %B %L %P %S %X %Y`, the result left in `%A`, exit 0 where
-  it is clean), wherever the workspace's configuration (`nv git config
-  merge.<name>.driver <command>`) or Git's defines it, never the
+  it is clean; a driver that replaces `%A` with a link is read through it,
+  a relative one from the top directory, where Git's `%A` is), wherever
+  the workspace's configuration (`nv git config merge.<name>.driver
+  <command>`) or Git's defines it, never the
   repository's files; a name nobody defined is the text merge. Git's
   configuration is read where Git reads it and in its order: the
   environment (`GIT_CONFIG_COUNT` with its keys and values), the

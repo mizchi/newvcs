@@ -3510,6 +3510,20 @@ pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
       return Err("more than 100,000 commits since the ref: this workspace does not stand on it".to_string());
     }
   }
+  // The history it ended at was not met: a commit the ref had was made again here (an amend, a
+  // reset and a commit). What came before that commit is the ref's still, not made here: the
+  // chain ends at the first commit the ref's history, as last seen, also has.
+  if let Some(until) = until.filter(|_| at.is_none()) {
+    let mut theirs = std::collections::HashSet::new();
+    let mut at = Some(until);
+    while let Some(id) = at.filter(|id| theirs.len() <= 100_000 && theirs.insert(*id)) {
+      at = Commit::load(store, &id)?.parents.first().copied();
+    }
+    theirs.extend(ws.start);
+    if let Some(met) = chain.iter().position(|(id, _)| theirs.contains(id)) {
+      chain.truncate(met);
+    }
+  }
   chain.reverse();
   Ok(chain)
 }
@@ -4635,8 +4649,14 @@ pub(crate) fn with_trailers(rest: Vec<u8>, lines: &[String]) -> Vec<u8> {
   }
   let body = said.trim_end();
   // After a paragraph of trailers, more of them; after anything else, a paragraph of their own.
-  let last = body.rsplit("\n\n").next().unwrap_or_default();
-  let trailing = !last.is_empty() && last.lines().all(|l| l.starts_with("Settled: "));
+  // A trailer is a token, a colon and a value, as Git reads one; and the summary line is never
+  // one, however it reads (it is the message's first paragraph).
+  let message = said.split_once("\n\n").map_or("", |(_, m)| m.trim_end());
+  let last = message.rsplit_once("\n\n").map_or("", |(_, last)| last);
+  let trailer = |line: &str| {
+    line.split_once(": ").is_some_and(|(token, _)| !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+  };
+  let trailing = !last.is_empty() && last.lines().all(trailer);
   let joined = new.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
   format!("{body}{}{joined}\n", if trailing { "\n" } else { "\n\n" }).into_bytes()
 }
@@ -6231,6 +6251,23 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Dogfooding: a `Settled:` line after a message's own trailers (`Co-Authored-By:`) went into
+  /// a paragraph of its own, and Git reads only the last paragraph as trailers. It joins them; a
+  /// message whose last paragraph is prose, or is its summary line, gets a paragraph for it.
+  #[test]
+  fn a_settled_line_joins_the_trailers_a_message_has() {
+    let rest = |message: &str| format!("tree x\nauthor a <a> 1 +0000\n\n{message}").into_bytes();
+    let settled = ["Settled: a.txt with 1234567".to_string()];
+    let said = |message: &str| String::from_utf8(with_trailers(rest(message), &settled)).unwrap();
+    assert!(
+      said("Fix it\n\nWhy.\n\nCo-Authored-By: A <a@example.com>\nSession: x\n")
+        .ends_with("\n\nCo-Authored-By: A <a@example.com>\nSession: x\nSettled: a.txt with 1234567\n")
+    );
+    assert!(said("Fix it\n\nWhy it is so.\n").ends_with("Why it is so.\n\nSettled: a.txt with 1234567\n"));
+    assert!(said("Fix: a summary that reads as one\n").ends_with("one\n\nSettled: a.txt with 1234567\n"));
+    assert!(said("Fix it\n\nSettled: b.txt\n").ends_with("\n\nSettled: b.txt\nSettled: a.txt with 1234567\n"));
+  }
 
   /// `core.fileMode` is read once a look, not once a process: a watcher sees it changed.
   #[test]
