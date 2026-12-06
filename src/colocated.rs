@@ -214,10 +214,9 @@ fn wait_for_step(root: &Path) -> Result<()> {
   Ok(())
 }
 
-/// Where a publishing notes that it holds Git's index lock: the lock file's inode. Written after
-/// the lock is taken and removed before it is let go, so that a lock it names is one nv took, and
-/// a lock without it (a kill between the two) is left to the user, as one a killed Git leaves.
-const INDEX_HELD: &str = "git-index-held";
+/// What Git's index lock holds while a publishing of nv's holds it: Git keeps the next index in
+/// that file, and nv nothing, so a lock that says this is nv's, and one that does not is Git's.
+const INDEX_HELD: &[u8] = b"held by nv while it publishes; no Git is writing this\n";
 
 /// Take Git's index lock, as `git commit` holds it while it runs: a `git add` from elsewhere
 /// meanwhile is refused, as Git refuses it, rather than taken and then lost when the index is
@@ -236,33 +235,45 @@ impl Drop for IndexHeld {
   }
 }
 
+/// The lock is made whole under a name of this process's own and linked into place, which only
+/// one can do: a kill at any moment leaves no lock, or one that says it is nv's.
 fn hold_index(root: &Path) -> Result<IndexHeld> {
-  use std::os::unix::fs::MetadataExt;
-  let lock = root.join(".git").join("index.lock");
-  let file = std::fs::File::options().write(true).create_new(true).open(&lock).map_err(|e| match e.kind() {
+  let dir = root.join(".git");
+  let mine = dir.join(format!("nv-index-held.{}", std::process::id()));
+  std::fs::write(&mine, INDEX_HELD).map_err(|e| format!("cannot take Git's index lock: {e}"))?;
+  let linked = std::fs::hard_link(&mine, dir.join("index.lock"));
+  let _ = std::fs::remove_file(&mine);
+  linked.map_err(|e| match e.kind() {
     std::io::ErrorKind::AlreadyExists => "Git's lock `.git/index.lock` is there: another Git is running, or one was stopped and left it behind. Nothing was touched.\nOnce no Git is running here, remove it and try again."
       .to_string(),
     _ => format!("cannot take Git's index lock: {e}"),
   })?;
-  let inode = file.metadata().map_err(|e| e.to_string())?.ino();
-  let held = IndexHeld { root: root.to_path_buf(), handed: false };
-  if let Err(why) = crate::write_whole(&meta(root, INDEX_HELD), inode.to_string().as_bytes()) {
-    let _ = std::fs::remove_file(&lock);
-    return Err(why);
-  }
-  Ok(held)
+  Ok(IndexHeld { root: root.to_path_buf(), handed: false })
 }
 
-/// Let go of Git's index lock if it is the one nv noted taking.
+/// Let go of Git's index lock if it is one nv took.
 fn let_go_of_index(root: &Path) {
-  use std::os::unix::fs::MetadataExt;
-  let note = meta(root, INDEX_HELD);
-  let Ok(said) = std::fs::read_to_string(&note) else { return };
-  let lock = root.join(".git").join("index.lock");
-  let ours = std::fs::symlink_metadata(&lock).is_ok_and(|meta| said.trim() == meta.ino().to_string());
-  let _ = std::fs::remove_file(&note);
-  if ours {
+  let dir = root.join(".git");
+  let lock = dir.join("index.lock");
+  if std::fs::read(&lock).is_ok_and(|said| said == INDEX_HELD) {
     let _ = std::fs::remove_file(&lock);
+  }
+}
+
+/// Whether the process of this id has ended.
+fn gone(pid: i32) -> bool {
+  // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+  (unsafe { libc::kill(pid, 0) }) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// What a publishing killed while it took Git's index lock left under a name of its own.
+fn clear_index_held(root: &Path) {
+  let dir = root.join(".git");
+  for left in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+    let name = left.file_name();
+    if name.to_str().and_then(|n| n.strip_prefix("nv-index-held.")).and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone) {
+      let _ = std::fs::remove_file(left.path());
+    }
   }
 }
 
@@ -274,6 +285,7 @@ pub fn locked(root: &Path) -> Result<()> {
   // A lock on Git's index that a publishing of nv's took and was killed holding: no step of one
   // is alive now, and the workspace is this command's, so it is nobody's.
   let_go_of_index(root);
+  clear_index_held(root);
   let dir = root.join(".git");
   let mut locks = vec![PathBuf::from("index.lock"), PathBuf::from("HEAD.lock")];
   if let Some(branch) =
@@ -495,7 +507,8 @@ fn differ_from_head(root: &Path, paths: &[&Vec<u8>]) -> Option<std::collections:
   use std::os::unix::ffi::OsStrExt;
   let mut differ = std::collections::HashSet::new();
   for some in paths.chunks(2048) {
-    let out = looking(git(root))
+    let (mut command, _copy) = looking_on_a_copy(root).ok()?;
+    let out = command
       .env("GIT_LITERAL_PATHSPECS", "1")
       .args(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"])
       .args(some.iter().map(|path| std::ffi::OsStr::from_bytes(path)))
@@ -541,6 +554,36 @@ pub fn same_as_committed(store: &mut Store, ws: &Workspace, changed: &[(Vec<u8>,
 fn looking(mut command: std::process::Command) -> std::process::Command {
   command.env("GIT_OPTIONAL_LOCKS", "0");
   command
+}
+
+/// A copy of Git's index for a Git that looks to read, and to write if it will: `git diff HEAD`
+/// refreshes the index it reads and writes it back, `GIT_OPTIONAL_LOCKS` or not (seventeenth
+/// round: a look, and a commit a hook refused, rewrote Git's index). Removed when dropped.
+struct IndexCopy(Option<PathBuf>);
+
+impl Drop for IndexCopy {
+  fn drop(&mut self) {
+    if let Some(copy) = &self.0 {
+      let _ = std::fs::remove_file(copy);
+    }
+  }
+}
+
+/// `looking`, on a copy of Git's index: kept for as long as the copy is.
+fn looking_on_a_copy(root: &Path) -> Result<(std::process::Command, IndexCopy)> {
+  let index = root.join(".git").join("index");
+  let mut command = looking(git(root));
+  let Ok(when) = std::fs::metadata(&index).and_then(|meta| meta.modified()) else { return Ok((command, IndexCopy(None))) };
+  // By its whole path, as Git reads a relative one from where it is started; with the index's
+  // own time, as Git takes a file noted in the second the index was written for racily clean.
+  let copy = std::fs::canonicalize(root).map_err(|e| e.to_string())?.join(".nv").join(format!("git-index-looking.{}", std::process::id()));
+  let guard = IndexCopy(Some(copy.clone()));
+  std::fs::copy(&index, &copy)
+    .and_then(|_| std::fs::File::options().write(true).open(&copy))
+    .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)))
+    .map_err(|e| format!("cannot copy Git's index to {}: {e}", copy.display()))?;
+  command.env("GIT_INDEX_FILE", &copy);
+  Ok((command, guard))
 }
 
 /// Say how the two stand. The exit code is 0 only when they are in step.
@@ -636,11 +679,23 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
+      let root_of = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
       if ws.head != ws.base {
-        let root_of = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
         let (from, to) = (root_of(store, ws.base)?, root_of(store, ws.head)?);
         for (path, _) in crate::manifest::diff(store, from, to)? {
           let _ = ws.record(&path);
+        }
+      }
+      // And the paths where Git's commit is not what nv took the files for: Git may have moved
+      // without writing them (`git reset --soft`), and they then differ from where it is.
+      // Only where the file is still as nv noted it: one Git wrote as it moved is Git's commit's.
+      if ws.head != id {
+        let (from, to) = (root_of(store, ws.head)?, root_of(store, id)?);
+        let index = ws.load_index();
+        for (path, _) in crate::manifest::diff(store, from, to)? {
+          if workspace::still_as_indexed(ws, &index, &path) {
+            let _ = ws.record(&path);
+          }
         }
       }
       // Git wrote the files as it moved, so only what nv believes has to change.
@@ -772,7 +827,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // be writing the index that one built.
   let nv_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?.join(".nv");
   for left in std::fs::read_dir(&nv_dir).into_iter().flatten().flatten() {
-    if left.file_name().to_string_lossy().starts_with("git-index-publishing") {
+    let name = left.file_name().to_string_lossy().into_owned();
+    // And a copy a look was killed with: only once its process is gone, as another may be reading its own.
+    let looker_gone = name.strip_prefix("git-index-looking.").and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone);
+    if name.starts_with("git-index-publishing") || looker_gone {
       let _ = std::fs::remove_file(left.path());
     }
   }
@@ -858,20 +916,43 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // What Git's index has of the paths that changed. A path gone from the disk that the index does
   // not have either (the user removed it with Git already) is nothing to add.
   let mut in_index = std::collections::HashSet::new();
+  // And of those, the ones Git is told to leave as they are (`skip-worktree`, `assume-unchanged`):
+  // Git would not commit an edit of one, and nv does not leave it out unsaid.
+  let mut let_be = Vec::new();
   // `ls-files` reads no list of paths from a file: they are given as arguments, some at a time.
   for some in changed.chunks(256) {
     let names: Vec<std::ffi::OsString> =
       some.iter().map(|(path, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(&dir, path))).collect();
     let known = looking(git(&dir))
       .env("GIT_LITERAL_PATHSPECS", "1")
-      .args(["ls-files", "-z", "--"])
+      .args(["ls-files", "-v", "-z", "--"])
       .args(&names)
       .output()
       .map_err(|e| format!("cannot run git: {e}"))?;
     if !known.status.success() {
       return Err(format!("Git would not say what its index has:\n{}", said(&known)));
     }
-    in_index.extend(known.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
+    // Each `<tag> <path>`: `S` for skip-worktree, a small letter for assume-unchanged.
+    for line in known.stdout.split(|&b| b == 0).filter(|line| line.len() > 2) {
+      let path = line[2..].to_vec();
+      let how = match line[0] {
+        b'S' | b's' => Some("skip-worktree"),
+        tag if tag.is_ascii_lowercase() => Some("assume-unchanged"),
+        _ => None,
+      };
+      if let Some(how) = how
+        && some.iter().any(|(changed, entry)| entry.is_some() && git_name(&dir, changed) == path)
+      {
+        let_be.push(format!("{} ({how})", String::from_utf8_lossy(&path)));
+      }
+      in_index.insert(path);
+    }
+  }
+  if !let_be.is_empty() {
+    return Err(format!(
+      "Git is told to leave these as they are, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
+      let_be.join(", ")
+    ));
   }
   // A file Git does not track and its rules leave out is not committed, though nv has it recorded:
   // the user took it out of Git and wrote the rule since.
@@ -903,11 +984,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // A removal nv recorded of a file that is on disk again and not in Git's index (the user
   // removed it from Git with `git rm --cached`): the removal is the user's, staged by them, and
   // naming the path to `git commit --only` would put the file back in.
-  let held: Vec<String> = changed
-    .iter()
-    .filter(|(path, _)| untracked_by_user.contains(path))
-    .map(|(path, _)| String::from_utf8_lossy(&git_name(&dir, path)).into_owned())
-    .collect();
+  let held_back: Vec<Vec<u8>> = changed.iter().filter(|(path, _)| untracked_by_user.contains(path)).map(|(path, _)| path.clone()).collect();
+  let held: Vec<String> = held_back.iter().map(|path| String::from_utf8_lossy(&git_name(&dir, path)).into_owned()).collect();
   let held_said = format!(
     "these are recorded, and Git's index has their removal staged while the file is still on disk, not tracked: whether they are tracked is the user's to say, and nv does not publish over it: {}\n`git add` them and `nv commit` again to publish what nv recorded, or `git commit` to publish their removal",
     held.join(", ")
@@ -1033,10 +1111,9 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       // failed printed (PR 46's review: a hook's "nothing to commit" and exit 1 was taken for it).
       let differ: std::collections::HashSet<Vec<u8>> = match after {
         Some(_) => {
-          let out = looking(git(&dir))
-            .args(["diff", "--name-only", "-z", "--no-renames", "HEAD"])
-            .output()
-            .map_err(|e| format!("cannot run git: {e}"))?;
+          let (mut command, _copy) = looking_on_a_copy(&dir)?;
+          let out =
+            command.args(["diff", "--name-only", "-z", "--no-renames", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
           if !out.status.success() {
             return Err(format!("Git did not make the commit, and cannot say what differs from its commit:\n{}", said(&committed)));
           }
@@ -1081,6 +1158,11 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   move_to(store, ws, Some(id))?;
   store.flush()?;
   write_point(&dir, &Point { git: Some(oid.clone()), branch, nv: Some(id) })?;
+  // What was held back is still what nv recorded and did not publish: reported again, so that a
+  // commit that trusts reported writes names it, and publishes it once the user adds it back.
+  if !held_back.is_empty() {
+    ws.record_all(&held_back.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+  }
   Ok(Some(oid))
 }
 

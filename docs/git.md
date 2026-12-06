@@ -493,8 +493,9 @@ and adds a 252 MB store beside a 283 MB `.git`. That is the price of
 admission and it is paid once; `--undo` takes 10 ms.
 
 Not done here: a Git worktree or submodule (`.git` as a file) is not
-recognised. A file marked `skip-worktree` that was edited stops
-`nv commit` (Git will not add it); files a sparse checkout keeps out of
+recognised. A file marked `skip-worktree` or `assume-unchanged` that nv
+recorded an edit of stops `nv commit`, which names it (Git would not
+commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` does not

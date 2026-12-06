@@ -400,8 +400,19 @@ fn publishing_leaves_what_the_user_staged_as_the_user_staged_it() {
   assert_eq!(ok(&dir, "git status --porcelain; git show HEAD:us.txt | tail -1"), "formatted");
   // A file Git is told to leave out of the tree stops the commit, with the index as it was.
   ok(&dir, "rm .git/hooks/pre-commit && git update-index --skip-worktree d/x.txt && echo skipped >> d/x.txt && echo plain >> a.txt");
+  let before = ok(&dir, "git rev-parse HEAD");
   let out = sh(&dir, "$NV commit . 'with a skipped file'");
+  assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("skip-worktree"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "nothing committed without it unsaid (seventeenth round)");
   assert_eq!(ok(&dir, "git diff --cached --name-only | wc -l").trim(), "0", "{}", text(&out));
+  // Nor one Git is told to take for unchanged.
+  ok(&dir, "git update-index --no-skip-worktree d/x.txt && git update-index --assume-unchanged d/x.txt");
+  let out = sh(&dir, "$NV commit . 'with a file taken for unchanged'");
+  assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("assume-unchanged"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), before);
+  // Told to look again, Git commits it.
+  ok(&dir, "git update-index --no-assume-unchanged d/x.txt && $NV commit . 'with it' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt\nd/x.txt");
 }
 
 #[test]
@@ -612,9 +623,14 @@ fn what_a_seventh_reviewer_found_beside_git_stays_fixed() {
     &dir,
     "echo new > g.txt && $NV commit . 'nv publishes g.txt' >/dev/null && echo a2 >> a.txt && $NV snapshot . >/dev/null && git reset -q --hard",
   );
-  ok(&dir, "$NV commit . x --recorded >/dev/null 2>&1; git reset -q --soft HEAD~1 && $NV commit . y --recorded >/dev/null 2>&1; true");
-  assert_eq!(ok(&dir, "git status --porcelain | tr ' ' _"), "A__g.txt");
-  ok(&dir, "git commit -q -m 'the user commits it'");
+  ok(&dir, "$NV commit . x --recorded >/dev/null 2>&1; git reset -q --soft HEAD~1 && git status --porcelain > ../seventh-staged");
+  assert_eq!(std::fs::read_to_string(dir.parent().unwrap().join("seventh-staged")).unwrap(), "A  g.txt\n");
+  // What the soft reset left different from Git's commit is published as a walk would publish
+  // it, and nothing staged is lost on the way (seventeenth round: trusting reported writes, it
+  // was said to be nothing to commit).
+  ok(&dir, "$NV commit . y --recorded >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git status --porcelain; git show --name-only --format= HEAD"), "g.txt");
+  ok(&dir, "git commit -q --allow-empty -m 'the user commits it'");
   // A new file nv recorded is still published after a commit Git made on its own.
   ok(&dir, "echo new > n1.txt && echo a3 >> a.txt && $NV mark . m1 >/dev/null && echo x2 >> d/x.txt && git commit -q -am 'by git'");
   ok(&dir, "echo a4 >> a.txt && $NV commit . pub --tracked >/dev/null");
@@ -1183,4 +1199,55 @@ fn a_lock_on_git_s_index_left_by_a_killed_commit_is_taken_away_by_the_next() {
   let out = sh(&dir, "$NV commit . c3");
   assert!(!out.status.success() && text(&out).contains("index.lock"), "{}", text(&out));
   assert!(dir.join(".git/index.lock").exists());
+}
+
+/// A path a commit held back (its removal staged by the user with `git rm --cached`, its file
+/// edited) stays reported: the next `--recorded` commit names it again, and once the user adds it
+/// back, publishes it (seventeenth round: it said there was nothing to commit, and the way on it
+/// had given published nothing).
+#[test]
+fn a_path_a_commit_held_back_is_still_reported_after_it() {
+  let dir = adopted("held-back");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -qm b");
+  ok(&dir, "git rm -q --cached a.txt && echo a2 >> a.txt && echo b2 >> b.txt && $NV record . a.txt b.txt");
+  let first = sh(&dir, "$NV commit . c1 --recorded");
+  assert!(first.status.success() && text(&first).contains("a.txt"), "{}", text(&first));
+  let again = sh(&dir, "$NV commit . c2 --recorded");
+  assert!(!again.status.success() && text(&again).contains("a.txt"), "{}", text(&again));
+  ok(&dir, "git add a.txt && $NV commit . c3 --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git show --name-only --format= HEAD"), "c3\na.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Git taking back a commit nv published (`git reset --soft HEAD~1`) leaves files that differ from
+/// where Git now is: following that move hands their paths to the reported writes, and a commit
+/// that trusts them publishes them (seventeenth round: it said there was nothing to commit).
+#[test]
+fn files_a_reset_of_git_s_left_different_are_reported_to_a_recorded_commit() {
+  let dir = adopted("reset-soft");
+  ok(&dir, "echo n > n.txt && echo more >> a.txt && $NV record . n.txt a.txt && $NV commit . c1 --recorded >/dev/null");
+  ok(&dir, "git reset -q --soft HEAD~1");
+  let out = ok(&dir, "$NV commit . c2 --recorded");
+  assert!(!out.contains("nothing to commit"), "{out}");
+  assert_eq!(ok(&dir, "git log --format=%s | head -1; git show --name-only --format= HEAD"), "c2\na.txt\nn.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Asking Git whether a filtered file is its commit's does not write Git's index: not from a look,
+/// and not from a commit a hook refused (seventeenth round: `git diff HEAD` refreshed the index
+/// and wrote it, though no lock was to be taken).
+#[test]
+fn asking_git_about_a_filtered_file_leaves_its_index_as_it_was() {
+  let dir = adopted("filtered-look");
+  ok(
+    &dir,
+    "git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge cat && echo '*.f filter=up' > .gitattributes && echo E > e.f && git add -A && git commit -qm filtered",
+  );
+  ok(&dir, "echo lower > e.f && $NV commit . c1 >/dev/null && git status -s >/dev/null && sleep 1.1");
+  ok(&dir, "cp e.f e.tmp && mv e.tmp e.f && cp .git/index ../filtered-i0 && $NV status . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "cmp .git/index ../filtered-i0 && echo same"), "same", "a look wrote Git's index");
+  ok(&dir, "cp e.f e.tmp && mv e.tmp e.f && cp .git/index ../filtered-i1");
+  ok(&dir, "printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && echo a2 >> a.txt");
+  assert!(!sh(&dir, "$NV commit . c2").status.success());
+  assert_eq!(ok(&dir, "cmp .git/index ../filtered-i1 && echo same"), "same", "a refused commit wrote Git's index");
 }

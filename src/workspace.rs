@@ -2053,6 +2053,19 @@ enum Ctimes {
   CopiedBy(u64),
 }
 
+/// Whether what is at `path` is still what the index has for it, going by what the file system
+/// says: the file unchanged since it was noted, or nothing there where the index has nothing.
+/// For a move made without writing the files (`git reset --soft`): a path the move changed whose
+/// file is still as noted is now a difference from where the head is.
+pub(crate) fn still_as_indexed(ws: &Workspace, index: &Index, path: &[u8]) -> bool {
+  let meta = std::fs::symlink_metadata(ws.root.join(to_path(path)));
+  match index.get(path) {
+    // Noted too lately to be sure of (`RACY_NANOS`): it may be, and is taken to be.
+    Some(known) => meta.is_ok_and(|meta| known.mtime == 0 || unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root))),
+    None => meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+  }
+}
+
 /// Whether a file is, going by what the file system says of it, still what the index has.
 /// `ctimes` is whether the index's notes of when files last changed are about these files:
 /// they are not in a copy of the workspace, where every file is a new file.
