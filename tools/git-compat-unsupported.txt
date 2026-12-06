@@ -72,7 +72,8 @@ fetch --all
 clone --depth 1 . ../shallow
 clone --bare . ../bare
 config --global user.name someone
-config --unset user.name
+config --unset user.name someone
+config --unset core.editor
 ls-tree -l HEAD
 cat-file -s HEAD
 cat-file --batch

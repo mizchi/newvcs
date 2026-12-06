@@ -464,8 +464,7 @@ impl Repo {
 
   fn config(&self, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(self.meta("git-config")).ok()?;
-    // A section's name and a variable's are the same in any case, as Git has them.
-    text.lines().rev().find_map(|l| l.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()))
+    text.lines().rev().find_map(|l| l.split_once('=').filter(|(k, _)| same_key(k, key)).map(|(_, v)| v.to_string()))
   }
 
   /// The index, as far as it differs from HEAD: for each path that was
@@ -1179,7 +1178,7 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
   ("checkout", &["-q", "--quiet", "-b=", "--"]),
   ("switch", &["-q", "--quiet", "-c="]),
   ("merge", &["-q", "--quiet", "--no-ff", "--ff-only", "--no-edit", "--no-verify", "--abort", "-m="]),
-  ("config", &["--get", "--local"]),
+  ("config", &["--get", "--local", "--unset"]),
   ("fsck", &["--full", "--strict", "--no-dangling"]),
   ("fetch", &["-q", "--quiet"]),
   ("remote", &["-v", "--verbose"]),
@@ -5923,7 +5922,44 @@ fn settable(key: &str) -> bool {
       .is_some_and(|(name, field)| !name.is_empty() && !name.contains(['\n', '=']) && matches!(field, "name" | "driver"))
 }
 
+/// Whether two keys of Git's configuration are one: a section's name and a variable's are the
+/// same in any case, the name between them (`merge.<name>.driver`) only as it is written.
+fn same_key(a: &str, b: &str) -> bool {
+  let parts = |key: &str| {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let (middle, name) = rest.rsplit_once('.').map_or(("", rest), |(middle, name)| (middle, name));
+    (section.to_string(), middle.to_string(), name.to_string())
+  };
+  let ((sa, ma, na), (sb, mb, nb)) = (parts(a), parts(b));
+  sa.eq_ignore_ascii_case(&sb) && ma == mb && na.eq_ignore_ascii_case(&nb)
+}
+
+/// `config --unset <key>`: the key taken out of the workspace's own configuration, however often
+/// it was set there. Git's exit 5 where it is not set, and then the file is not written.
+fn unset(repo: &Repo, args: &[&str]) -> Res<i32> {
+  if has(args, "--get") {
+    return fatal(129, "error: only one action at a time");
+  }
+  let key = match positional("config", args)[..] {
+    [key] if settable(key) => key,
+    [key] => return unsupported(format_args!("config --unset {key}")),
+    [_, _] => return unsupported("config --unset` of the values that match a pattern"),
+    _ => return fatal(129, "error: wrong number of arguments, should be from 1 to 2"),
+  };
+  let path = repo.meta("git-config");
+  let text = std::fs::read_to_string(&path).unwrap_or_default();
+  let kept: Vec<&str> = text.lines().filter(|l| !l.split_once('=').is_some_and(|(k, _)| same_key(k, key))).collect();
+  if kept.len() == text.lines().count() {
+    return Ok(5);
+  }
+  crate::write_whole(&path, kept.iter().map(|l| format!("{l}\n")).collect::<String>())?;
+  Ok(0)
+}
+
 fn config(repo: Repo, args: &[&str]) -> Res<i32> {
+  if has(args, "--unset") {
+    return unset(&repo, args);
+  }
   match positional("config", args)[..] {
     // What is set here, or where Git would look next: the environment above it, the user's below.
     [key] => match crate::git::config_key(key)
