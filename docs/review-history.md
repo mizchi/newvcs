@@ -2430,3 +2430,24 @@ no snapshot has, so a file Git calls untracked is `A` and then not
 shown at all; and after `git commit --amend` of a pushed commit,
 `nv pending` lists the commits the ref began on as not pushed, and the
 push is refused as if someone else had taken the ref forward.
+
+An agent made a merge driver that replaces `%A` with a link read
+through it from the top directory, as Git's is (case 108; nv's `%A` is
+under `.nv`, so `ln -s ../result %A` was read from there and the merge
+failed with "left no result"), in a workspace checked out from the
+seed store with a watcher recording and no Git beside it. Edit, `nv
+mark`, `nv commit`, `nv push`, a refused push, `nv sync` with a clash in
+`tools/git-compat-allowlist.txt` (two agents had both taken case 107),
+settling, `nv commit` with no message, `nv rebuild` to fold in the
+renumbering, and the push the server put on a newer tip all worked
+without falling back to Git. What got in the way: finding where a TODO
+line came from, since `nv git log` takes no `-p`, `--stat`, `-S` or
+paths and there is no `blame` (a loop of `nv git show` over 300 commits
+found it in 0.6 s); `nv status` lists nothing once the watcher has
+snapshotted, so `nv git status` or `nv since <dir> base` is the command
+to ask; every `--recorded` command took about 100 ms with the watcher
+running, where the same command walking this 434-file tree took 6 ms;
+the settling commit held the allowlist that named the renamed case but
+not the rename itself, which stayed uncommitted until a second commit;
+and the `Settled:` trailer was added as a paragraph of its own, after
+the `Co-Authored-By:` lines, which then end no trailer block.
