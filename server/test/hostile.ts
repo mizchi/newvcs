@@ -102,6 +102,16 @@ assert.equal((await fetch(`${server}/${other}/objects/${id}`)).status, 404);
 // The right bytes, sent again by someone else, are taken, and stored once.
 assert.equal((await fetch(`${server}/${other}/objects/${id}`, { method: "PUT", body: large })).status, 204);
 assert.deepEqual(new Uint8Array(await (await fetch(`${server}/${other}/objects/${id}`)).arrayBuffer()), large);
+// A method the route does not take is refused, not answered as a read (sixteenth round: DELETE
+// and PATCH of an object came back 200 with its bytes). And a malformed address names the shape
+// it should have, once.
+for (const method of ["DELETE", "PATCH", "POST"]) {
+  const refused = await fetch(`${server}/${repo}/objects/${id}`, { method });
+  assert.equal(refused.status, 405, method);
+  assert.equal(refused.headers.get("allow"), "GET, HEAD, PUT", method);
+}
+const shape = (await (await fetch(`${server}/${repo}/objects`)).json()) as { error: string };
+assert.equal(shape.error, "expected /<owner>/<repo>/<operation>/<name>");
 // ---------------------------------------------------------------- directories set whole
 // A tree, as nv writes one: mode, name length, name, id; names in order.
 const tree = (...entries: [number, Uint8Array, Uint8Array][]) =>

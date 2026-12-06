@@ -254,13 +254,22 @@ fn claude_hook() -> Option<()> {
     Some(_) => Look::Recorded,
     None => Look::Everywhere,
   };
-  workspace::snapshot(&mut store, &mut ws, AUTHOR, look).ok()?;
+  // A snapshot that is refused (a command cut short while writing files here, say) leaves the
+  // write noted and unrecorded: the session is told why, or it goes on as if its writes were
+  // kept (sixteenth round). The tool is not failed: the write itself happened.
+  let refused = workspace::snapshot(&mut store, &mut ws, AUTHOR, look).err();
   // Where the repository declares conditions to run behind writes, they are started here.
-  newvcs::checks::start_behind(&root);
+  if refused.is_none() {
+    newvcs::checks::start_behind(&root);
+  }
   // What a supervisor told this writer goes to the session, as context for its next turn.
-  let told = newvcs::checks::take_told(&root);
+  let mut told: Vec<String> =
+    newvcs::checks::take_told(&root).iter().map(|line| format!("told by the supervisor of this workspace: {line}")).collect();
+  if let Some(why) = refused {
+    told.push(format!("nv did not record this write in {}: {why}", root.display()));
+  }
   if !told.is_empty() {
-    let context = told.iter().map(|line| format!("told by the supervisor of this workspace: {line}")).collect::<Vec<_>>().join("\n");
+    let context = told.join("\n");
     println!("{}", serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }));
   }
   Some(())
@@ -505,7 +514,20 @@ fn run(args: &[String]) -> Result<()> {
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
       }
-      let (found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      let (mut found, looked) = workspace::status(&ws, Look::Everywhere)?;
+      // A file Git takes for what its commit has, though its bytes are not the commit's (a clean
+      // filter): what a snapshot records of it is the file, and it is nothing to publish.
+      let same = if found.is_empty() && ws.head == ws.base {
+        newvcs::colocated::SameToGit::default()
+      } else {
+        newvcs::colocated::SameToGit::of(&ws.root)
+      };
+      found.retain(|(path, new, old)| {
+        let now = new
+          .as_ref()
+          .map(|(mode, bytes)| newvcs::manifest::Entry { mode: *mode, id: newvcs::store::object_id(newvcs::store::Kind::Blob, bytes) });
+        same.is_empty() || !same.same(path, now, *old)
+      });
       for (path, new, old) in found {
         let mark = match (new.is_some(), old.is_some()) {
           (true, true) => 'M',
@@ -516,6 +538,12 @@ fn run(args: &[String]) -> Result<()> {
       }
       eprintln!("looked at {} files, read {}, in {:.1} ms", looked.stats, looked.reads, ms(started));
       warn_outside(&ws);
+      // A command cut short while writing files leaves them half one state and half another, and
+      // nothing records until it is finished: said here too, or status is the one command that
+      // shows the half-written files as edits and does not say why (sixteenth round).
+      if let Err(why) = workspace::interrupted(&ws) {
+        eprintln!("nv: {why}");
+      }
       // What this lists is what no snapshot has yet. Two other things a reader would want to
       // know are said, not listed: looking changes nothing, so neither is acted on here.
       if matches!(newvcs::colocated::drift(&ws), Some(newvcs::colocated::Drift::GitMoved(_) | newvcs::colocated::Drift::BothMoved(_))) {
@@ -527,7 +555,8 @@ fn run(args: &[String]) -> Result<()> {
         let mut store = Store::open(&ws.store)?;
         let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
         let (from, to) = (root(ws.base)?, root(ws.head)?);
-        let unpublished = newvcs::manifest::diff(&mut store, from, to)?.len();
+        let changed = newvcs::manifest::diff(&mut store, from, to)?;
+        let unpublished = changed.len() - newvcs::colocated::same_as_committed(&mut store, &ws, &changed)?.len();
         if unpublished > 0 {
           // Where each state that passes is committed, that is what commits these, not a command.
           let each = newvcs::checks::load(&ws.root).ok().flatten().is_some_and(|c| c.commit_each && !c.checks.is_empty());
@@ -598,9 +627,19 @@ fn run(args: &[String]) -> Result<()> {
           }
           _ => (String::new(), None),
         };
-        if let Some(id) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None)? {
+        if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None, GATED.get().is_some())? {
           // Everything on disk is in it: what `nv git add` had set apart is spent (second pass).
-          let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
+          if besides.is_empty() {
+            let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
+          } else {
+            // What was staged went into the commit, but for the paths left out of it (PR 46's review).
+            let spent: Vec<Vec<u8>> = workspace::staged_paths(&ws.root)
+              .into_iter()
+              .filter(|path| !besides.iter().any(|b| b.as_bytes() == path.as_slice()))
+              .collect();
+            workspace::unstage(&ws.root, &spent)?;
+            println!("{} stay as they are, changes not committed: `nv commit <dir> <message>` commits them", besides.join(", "));
+          }
           if Some(id) == below {
             println!(
               "{} in {:.0} ms: the settling left {what} with nothing in it, so it is dropped, and what came after it is on top",
@@ -688,6 +727,13 @@ fn run(args: &[String]) -> Result<()> {
               &hex(&based.unwrap_or_default())[..12]
             ),
           }
+        }
+        // Nothing to commit and a stop still to go on from: said with 0, the stop stayed and the
+        // push after it was refused (sixteenth round).
+        None if workspace::incomplete(&mut store, &ws)?.is_some() => {
+          return Err(
+            "nothing to commit under this message: the files the last sync held out of a commit of this workspace's are settled, and what is left is to complete that commit. `nv commit <dir>` with no message completes it, under its own message; `nv restore <dir> before-sync` undoes the sync".into(),
+          );
         }
         None => println!("nothing to commit"),
       }
@@ -1490,9 +1536,27 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.moved_under.join("; ")
     ));
   }
+  // An edit not committed, put back on top, may have taken the lines both changed with it: such
+  // a file holds no markers, and is said to hold none (sixteenth round: told it held both versions).
+  let (marked, unmarked): (Vec<&String>, Vec<&String>) = s.conflicts.iter().partition(|path| {
+    newvcs::workspace::regular_file_at(root, path.as_bytes())
+      .is_some_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes))
+  });
+  let holding = match (marked.is_empty(), unmarked.is_empty()) {
+    (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
+    (true, _) => format!(
+      "{} no markers: the edit not committed, put back on top, took the lines both changed with it, and what is on disk is what you left there",
+      if unmarked.len() == 1 { "It has" } else { "They have" }
+    ),
+    (false, false) => format!(
+      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, put back on top, took the lines both changed with it",
+      marked.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", "),
+      unmarked.iter().map(|p| format!("{p} has")).collect::<Vec<_>>().join(", ")
+    ),
+  };
   if !s.conflicts.is_empty() {
     text.push_str(&format!(
-      "\nboth sides changed the same lines of: {}\nEach holds both versions between <<<<<<< and >>>>>>> markers, and is left out of the commit put on the ref's tip. {}",
+      "\nboth sides changed the same lines of: {}\n{holding}, and each is left out of the commit put on the ref's tip. {}",
       s.conflicts.join(", "),
       if newvcs::checks::load(root).ok().flatten().is_some_and(|c| c.commit_each) && s.folded > 1 {
         "Edit them: once the conditions pass on them, they complete the commit of yours put on the tip, under its message. Then `nv push`."
@@ -1698,7 +1762,9 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
     } else {
       // Refused, not ignored: `--recoded` for `--recorded` would otherwise quietly do the slow thing.
       let known = if options.is_empty() { "it takes none".to_string() } else { format!("it takes {}", options.join(", ")) };
-      return Err(format!("nv {command}: unknown option `{arg}` ({known})\n{}", usage_of(command)));
+      // A path that begins with `-` is taken for an option, as by Git: after `--` it is a path.
+      let path = if *most == usize::MAX { "; a path that begins with `-` goes after `--`" } else { "" };
+      return Err(format!("nv {command}: unknown option `{arg}` ({known}{path})\n{}", usage_of(command)));
     }
   }
   let count = plain.len() - 1;

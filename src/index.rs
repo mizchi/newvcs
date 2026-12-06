@@ -248,6 +248,33 @@ impl Index {
     (lo..self.count).map(|i| self.base_at(i).0).take_while(|path| below(path)).any(|path| !self.overlay.contains_key(path))
   }
 
+  /// The paths the index holds below this directory, in path order: a search for where they
+  /// begin, and no look at any other.
+  pub fn paths_under(&self, dir: &[u8]) -> Vec<Vec<u8>> {
+    let prefix = [dir, b"/"].concat();
+    let below = |path: &[u8]| path.starts_with(&prefix);
+    let (mut lo, mut hi) = (0, self.count);
+    while lo < hi {
+      let mid = (lo + hi) / 2;
+      if self.base_at(mid).0 < prefix.as_slice() { lo = mid + 1 } else { hi = mid }
+    }
+    let mut paths: BTreeSet<Vec<u8>> = (lo..self.count)
+      .map(|i| self.base_at(i).0)
+      .take_while(|path| below(path))
+      .filter(|path| !self.overlay.contains_key(*path))
+      .map(<[u8]>::to_vec)
+      .collect();
+    paths.extend(
+      self
+        .overlay
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| below(path))
+        .filter(|(_, value)| value.is_some())
+        .map(|(path, _)| path.clone()),
+    );
+    paths.into_iter().collect()
+  }
+
   pub fn insert(&mut self, path: Vec<u8>, indexed: Indexed) {
     self.pending.push(SET);
     self.pending.extend_from_slice(&(path.len() as u32).to_le_bytes());
@@ -395,6 +422,26 @@ mod tests {
     assert_eq!(index.get(b"b"), Some(file(2)));
     assert_eq!(index.get(b"a").unwrap().mtime, 0);
     assert_eq!(index.get(b"a").unwrap().entry, file(1).entry);
+  }
+
+  /// What is below a directory is found by a search, base and log together, and is what a pass
+  /// over every entry would find (sixteenth round: `status` made that pass once a staged path).
+  #[test]
+  fn the_paths_under_a_directory_are_those_a_pass_over_all_would_find() {
+    let d = dir("under");
+    let base: Vec<&[u8]> = vec![b"a", b"a.b", b"a/b", b"a/c/d", b"a0", b"ab/c", b"b/x"];
+    Index::create(&d, base.iter().map(|p| (p.to_vec(), file(1))).collect()).unwrap();
+    let mut index = Index::open(&d);
+    index.insert(b"a/bb".to_vec(), file(2));
+    index.remove(b"a/b");
+    index.insert(b"a-/x".to_vec(), file(3));
+    index.insert(b"c/y".to_vec(), file(4));
+    for dir in [&b"a"[..], b"a/c", b"ab", b"b", b"c", b"z", b"a/b"] {
+      let prefix = [dir, b"/"].concat();
+      let passed: Vec<Vec<u8>> = index.entries().into_iter().map(|(p, _)| p).filter(|p| p.starts_with(&prefix)).collect();
+      assert_eq!(index.paths_under(dir), passed, "{}", String::from_utf8_lossy(dir));
+    }
+    assert_eq!(names(&index.paths_under(b"a").into_iter().map(|p| (p, file(0))).collect::<Vec<_>>()), ["a/bb", "a/c/d"]);
   }
 
   #[test]

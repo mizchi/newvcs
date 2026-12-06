@@ -199,6 +199,35 @@ pub struct Eols {
   /// user's (`core.attributesFile`), asked after them. Read when the top file is.
   above: Vec<Rule>,
   below: Vec<Rule>,
+  /// Where a `.gitattributes` that is not on disk is read from instead, for what goes in.
+  from_index: Option<FromIndex>,
+}
+
+/// A `.gitattributes` gone from the disk is read from the index, as Git reads the attributes of
+/// what goes into its index (sixteenth round: nv read none, and stored a file with the CRLF Git
+/// takes out): the workspace's index, with what `nv git` staged over it. Opened when a file is
+/// first missed, and the store only when one is found there.
+struct FromIndex {
+  root: PathBuf,
+  store: PathBuf,
+  opened: Option<(crate::index::Index, crate::gitcli::Staged)>,
+}
+
+impl FromIndex {
+  fn read(&mut self, dir: &[u8]) -> Option<Vec<u8>> {
+    let (index, staged) =
+      self.opened.get_or_insert_with(|| (crate::index::Index::open(&self.root.join(".nv")), crate::gitcli::staged_of(&self.root)));
+    let path = if dir.is_empty() { b".gitattributes".to_vec() } else { [dir, b"/.gitattributes"].concat() };
+    let entry = match staged.get(&path) {
+      Some(entry) => (*entry)?,
+      None => index.get(&path)?.entry,
+    };
+    if entry.mode != 0o100644 && entry.mode != 0o100755 {
+      return None;
+    }
+    let mut store = crate::store::Store::open(&self.store).ok()?;
+    store.get(&entry.id).ok()?.map(|bytes| bytes.to_vec())
+  }
 }
 
 /// The attribute files of a workspace that are not of its tree: `(Git's own, the user's)`.
@@ -239,7 +268,16 @@ impl Eols {
       otherwise: configured(root),
       above: Vec::new(),
       below: Vec::new(),
+      from_index: None,
     }
+  }
+
+  /// `of_worktree`, for what goes in from the files of a workspace: a `.gitattributes` gone from
+  /// the disk is read from the index (`FromIndex`).
+  pub fn of_workspace(root: &Path, store: &Path) -> Self {
+    let mut eols = Eols::of_worktree(root);
+    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None });
+    eols
   }
 
   /// The rules of the given `.gitattributes` files: `(directory, content)`.
@@ -247,7 +285,7 @@ impl Eols {
     let files: Vec<(Vec<u8>, Arc<Vec<u8>>)> = files.into_iter().collect();
     let macros = Macros::of(&[files.iter().find(|(dir, _)| dir.is_empty()).map_or(&[][..], |(_, bytes)| bytes.as_slice())]);
     let dirs = files.into_iter().map(|(dir, bytes)| (dir, rules(&bytes, &macros))).filter(|(_, rules)| !rules.is_empty()).collect();
-    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs, above: Vec::new(), below: Vec::new() }
+    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs, above: Vec::new(), below: Vec::new(), from_index: None }
   }
 
   /// No file will be converted, whatever its path.
@@ -268,11 +306,15 @@ impl Eols {
   /// The rules of a directory's file, read when first asked for; the top file before any, since
   /// its macros are what the others' lines are read with.
   fn read(&mut self, dir: &[u8]) {
-    let Some(root) = &self.root else { return };
-    let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+    let Some(root) = self.root.clone() else { return };
+    let from_index = &mut self.from_index;
+    let mut file = |dir: &[u8]| {
+      crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"))
+        .or_else(|| from_index.as_mut().and_then(|from| from.read(dir)))
+    };
     if self.macros.is_none() {
       let top = file(b"").unwrap_or_default();
-      let (above, below) = beyond(root);
+      let (above, below) = beyond(&root);
       let macros = Macros::of(&[&below, &top, &above]);
       self.dirs.insert(Vec::new(), rules(&top, &macros));
       (self.above, self.below) = (rules(&above, &macros), rules(&below, &macros));
@@ -428,6 +470,30 @@ pub fn to_store(how: How, bytes: &[u8]) -> Option<Vec<u8>> {
     }
   }
   Some(out)
+}
+
+/// What Git warns of a file whose line endings would not come back as they are from what is
+/// stored of it (`core.safecrlf`, which warns unless told otherwise): CRLF that the store turns to
+/// LF and a checkout would not give back, or LF that a checkout would make CRLF.
+/// `stored` is what `to_store` made of `raw`.
+pub fn round_trip_warning(how: How, raw: &[u8], stored: Option<&[u8]>) -> Option<&'static str> {
+  if !matches!(how, How::Text { .. }) {
+    return None;
+  }
+  let stored = stored.unwrap_or(raw);
+  let back = to_worktree(how, stored);
+  let back = back.as_deref().unwrap_or(stored);
+  if back == raw {
+    return None;
+  }
+  let (before, after) = (stats(raw), stats(back));
+  if before.crlf > 0 && after.crlf == 0 {
+    Some("CRLF will be replaced by LF")
+  } else if before.lone_lf > 0 && after.lone_lf == 0 {
+    Some("LF will be replaced by CRLF")
+  } else {
+    None
+  }
 }
 
 #[cfg(test)]

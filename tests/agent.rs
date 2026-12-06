@@ -2403,3 +2403,55 @@ fn an_index_a_crash_left_ahead_of_the_head_is_made_the_heads_again() {
   assert_eq!(ok(&dir, "$NV git status --short"), "M d/x.txt");
   assert_eq!(ok(&dir, "$NV git diff --stat | tail -1"), "1 file changed, 1 insertion(+), 1 deletion(-)");
 }
+
+/// A restore killed while writing files leaves nothing recorded until it is finished. `nv status`
+/// listed the half-written files as edits and said nothing of why, and the hook recorded nothing
+/// and said nothing either, so a writer went on as if its writes were kept (sixteenth round).
+#[test]
+fn a_restore_cut_short_is_said_by_status_and_by_the_hook() {
+  let dir = workspace("restore-cut-short-said");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  ok(&dir, "$NV mark . A && echo a2 > a.txt && echo b2 > b.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "$NV status .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("cut short") && said.contains("nv restore"), "status says so: {said}");
+  // A tool writes a file: the hook cannot record it, and tells the session why.
+  std::fs::write(dir.join("d/x.txt"), "by a tool\n").unwrap();
+  let event = format!(
+    r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/d/x.txt"}}}}"#,
+    full.display()
+  );
+  let out = sh_with(&dir, "$NV hook claude", &event);
+  assert!(out.status.success(), "{}", text(&out));
+  let told: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("the hook says something: {}", text(&out)));
+  let context = told["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default();
+  assert!(context.contains("cut short") && context.contains("nv restore"), "{context}");
+  // Finished, the write the hook noted is recorded by the next snapshot.
+  ok(&dir, "$NV restore . A");
+  assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "a1\nby a tool");
+}
+
+/// A write reported while another command's snapshot was between reading the reports and
+/// forgetting them was forgotten with them: the hook took the lock after it, found no report,
+/// and returned with its file unrecorded, behind a watcher too (sixteenth round). Only what a
+/// snapshot read is forgotten.
+#[test]
+fn a_write_reported_during_a_snapshot_is_not_forgotten() {
+  let dir = workspace("reported-during-snapshot");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  let event = format!(
+    r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/b.txt"}}}}"#,
+    full.display()
+  );
+  for (first, look) in [("echo a2 > a.txt && $NV record . a.txt && ", "--recorded"), ("", "--recorded"), ("echo a3 > a.txt && ", "")] {
+    ok(
+      &dir,
+      &format!(
+        "{first}(NV_PAUSE_AT=snapshot-looked $NV snapshot . {look} >/dev/null) & sleep 1 && echo new >> b.txt && echo '{event}' | $NV hook claude && wait"
+      ),
+    );
+    assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "after `{first}` and a snapshot {look}, the hook recorded b.txt");
+  }
+}

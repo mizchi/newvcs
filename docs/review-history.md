@@ -2215,3 +2215,184 @@ What the round left as it is: commands that only look write caches and
 notes in `.nv` (under ["Not done"](limitations.md)).
 
 What a machine that goes down keeps, and what the crash model found, is in [Kills, crashes and waits](safety.md#a-machine-that-goes-down).
+
+## The sixteenth round
+
+Five reviewers who had not written the code: one at the server with its
+address alone, one driving syncs between writers at random, one killing
+commands and machines at random against a model of its own, one with
+real Git in a twin directory for `nv git`, and one with Git beside nv
+in one directory (`nv adopt`). Each fix below has a test that failed
+first.
+
+Found by the sync reviewer:
+
+- **A push found landed by a sync left a sync to undo.** A push killed
+  before its answer came back, found landed by the next `nv sync`, left
+  the standing kept for `before-sync` from the sync before: going back
+  to it took the workspace's own pushed commit back off the files, and
+  the next push offered it again. A push, found landed by whichever
+  command, now ends what a sync before it kept.
+- **A settled stop beside an edit nobody committed was a dead end.**
+  `nv commit` with no message refused because another file had changed
+  too, and with a message refused because the commit held out would stay
+  empty. With no message, the settled files complete the commit, and the
+  other edit stays as it was, uncommitted, and is named.
+- **A stop settled to the other writer's version said "nothing to
+  commit" and ended with 0** when given a message, and the push after it
+  was refused. It is refused with a way on.
+- **A stop whose file had no markers was said to have them.** An edit
+  not committed, put back on top of the merge, can take the lines both
+  sides changed with it. The sync says which files hold markers and
+  which hold none.
+
+Found by the crash reviewer:
+
+- **A write a hook reported was forgotten while another snapshot was
+  looking.** A snapshot forgot every report when it was done, including
+  one a hook appended while it looked; the hook then found nothing to
+  record, and returned with its file unrecorded, behind a watcher as
+  without one. A snapshot now forgets what it read and nothing after
+  it, and a report is appended under the journal's own lock to the file
+  that is at its name. `snapshot --recorded` of one file in 100,000, on
+  the 4-core Linux VM, medians of 40 interleaved: 3.44 ms before, 3.52
+  ms after.
+- **A restore killed half-way was silent in `status` and in the hook.**
+  `nv status` listed the half-written files as edits and exited 0 without
+  a word; the hook recorded nothing and said nothing. `status` says the
+  restore was cut short and how to finish it, and the hook tells the
+  session its write was not recorded and why.
+- **A clone said only "blob … is not in the store"** where `nv git log`
+  could not fetch the older contents Git's ids need, because no key was
+  kept for the server. It says that fetching failed and why, with the
+  command that keeps a key.
+- **Going back over 2,000 files is five times `git checkout`**, for the
+  sync of each file a restore makes before it lets go of its note. That
+  is the price of a machine going down mid-restore leaving a restore to
+  finish; it is measured in [Performance](performance.md#going-back-over-many-files).
+
+Found by the reviewer with Git beside nv:
+
+- **A file under a clean filter was recorded as the filter's output.**
+  After a commit, nv took every file Git called clean for the commit's
+  bytes, so a token a clean filter keeps out of Git was recorded, and
+  restored, as the placeholder put in its place. What nv records of a
+  file is the file now; where Git takes it for the commit's all the
+  same, a note (`.nv/git-same`) keeps `status`, `since` and `commit`
+  from calling it a change.
+- **A Git hook saw `GIT_LITERAL_PATHSPECS=1`** from the commit nv had
+  Git make. Paths go to Git as `:(literal)` pathspecs, and the hook gets
+  the environment Git would give it.
+- **An edit held back by a soft reset was never published, silently.**
+  A file whose removal the user staged while it is on disk is the user's
+  to decide about, as in the fifteenth round; `nv commit` now names it,
+  and fails when it is all there is.
+- **`core.fileMode=false` was not read**: a file made executable was a
+  change to nv alone. It is read once a command, beside Git only.
+- **`git clean -fdx` and `git stash --all` removed `.nv`.** `.nv` holds
+  an empty repository of its own now, which Git leaves alone (`-ffdx`
+  still removes it: under ["Not done"](limitations.md)).
+- **A commit killed while Git made it was taken for Git's own** on the
+  next command. The commit step notes what it is making, and the commit
+  is taken in as the workspace's.
+- A refused commit rewrote Git's index file (`git diff` writes it); the
+  commands nv runs only to look no longer do. `nv commit --recorded` on
+  15,002 files: 128.4 ms before, 117.2 ms after, medians of 30.
+
+Found by the reviewer with real Git in a twin directory, for `nv git`
+where it answers itself (cases 96 to 105):
+
+- **A file and a directory of one name stood in the index together.**
+  After `mv c b` over a file `b`, or `add b/x` where `b` had been a file,
+  the staged entry stood beside the old one; a commit and a switch away
+  and back lost a file. Staging a path now drops whatever stands above or
+  below it, as Git's index does.
+- **Options Git refuses together were taken** (`tag -l -d`, `branch
+  --show-current -d`, `merge --abort` with more): refused in Git's words
+  where its message is one line, as not supported where it prints its
+  usage.
+- **A `.gitattributes` the index has and the disk not was not read**; it
+  is, where files are compared and recorded.
+- **`binary` and `-diff` were ignored** by `diff`, `show` and `--stat`.
+- **A link that leads nowhere, named without `--`,** was taken for a
+  revision.
+- Smaller differences of output: a message of only sign-offs, tabs in
+  `log`, the changes a switch lists, the advice for a path under an
+  ignored directory, a file that became a directory, and Git's warnings
+  about line endings.
+- **`status` cost a walk of the index for each staged file**: with 1,000
+  of 15,000 files staged it took 889 ms where Git takes 23; it is 39 ms.
+
+Found by the server reviewer:
+
+- **A symbolic link named `gi7eba~1` was taken** where NTFS takes the
+  name for `.gitmodules`: Git's short name for it begins with `gi7eba`,
+  not with the name's own first letters. Both sides refuse it.
+- **DELETE and PATCH on an object answered with the object**, as a GET;
+  they are refused (405). The error for a malformed address named the
+  owner twice.
+- A new ref may start on a commit the server was never given: that is a
+  ref started on history imported from Git, which the client explains
+  when it is cloned. Left as it is. Names Windows cannot write, a body
+  held open, and the cost of handing a large directory over are under
+  ["Not done"](limitations.md).
+
+Found by the bot reviewing the pull request of this round, each with a
+test that failed first:
+
+- **A sync that found its own push landed forgot `before-sync`**, so a
+  sync that then stopped on a file offered a way back that was not
+  there. It keeps it, with the push noted, and undoing it goes back to a
+  workspace whose push is still to be heard of, never one that forgot it
+  pushed.
+- **Completing a stop beside another edit** kept what `nv git add` had
+  staged of the completed files; refused a file settled to the other
+  writer's version whose rules write it with CRLF; and, where conditions
+  are declared, published a tree they never ran on. The staging goes, the
+  file is compared as it would be recorded, and the completion is refused
+  with the conditions declared unless `--no-checks` is given.
+- The markers of a stop were read through a link; a clone that could not
+  fetch old contents said so for another store too; a push found landed
+  saved the workspace without a sync. POST on an object was an unknown
+  operation (404); it is refused with the rest, with `Allow`.
+
+Found by the bot in a second pass over the same pull request:
+
+- **A hook that printed "nothing to commit" and failed** made nv note
+  the files as Git's commit's, and after the hook was gone `nv commit`
+  still had nothing to do. Git is now asked (`git diff`) which files
+  differ from its commit before any is noted, and a commit with files
+  that differ is a refusal.
+- **The note of files Git takes for its commit's outlived Git's rules**:
+  with the filter changed to keep the bytes, the file stayed hidden. The
+  note holds a hash of the rules it was made under, and is not believed
+  under others.
+- **Only a filter in `.git/config` made nv ask Git**; one in the user's
+  or the system's configuration (a global Git LFS) was not followed.
+- **A link was shown as binary** where the attributes call its name
+  `binary`; Git shows its target (case 106).
+- **A watcher kept the `core.fileMode` it first read**; it is read again
+  for each look.
+- Eight places in the documentation said more than the code does, among
+  them `core.safecrlf`, removals of ignored files, and when `.nv/.git`
+  keeps the store from `git clean -fdx`.
+
+And in a third look at three of the replies: the error of a content
+missing from a store whose fetch had failed named the content as never
+fetched, though the fetch was of another history; it now says the
+content is missing and, beside that, that a fetch failed. The
+documentation said Git syncs its loose objects (by default it syncs its
+packs), and that a server refuses a directory handed over that holds an
+old `gi7eba~1` link, where it is the fetch of one that fails.
+
+The bot also found that a hash of the rules missed what a filter reads
+beyond them: with the script `sed -f` runs changed, Git took the touched
+file for a change and nv did not. The note is now checked by asking Git
+(`git diff HEAD`, of the noted files alone) each time it is read, which
+replaces the hash and its two processes with one. In the same look,
+a hook that said "nothing to commit" and failed over a file new to Git
+was still taken for a commit with nothing in it (`git diff HEAD` lists
+no untracked file): a file the commit does not have is now a change Git
+refused. A hook that put a file back as committed no longer makes the
+edit it undid pass for the commit's, since the note is asked of Git
+again.

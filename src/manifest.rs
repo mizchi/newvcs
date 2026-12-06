@@ -224,11 +224,11 @@ pub fn modules_link(name: &[u8], mode: u32) -> bool {
     .to_lowercase();
   let trimmed = folded.trim_end_matches(['.', ' ']).as_bytes();
   // NTFS's short names of it: `GITMOD~1` to `~4`, and where those are taken, what is left of
-  // `gi7eb`, a `~` and digits, eight characters in all.
+  // `gi7eba` (Git's `is_ntfs_dot_generic`), a `~` and digits, eight characters in all.
   let fallback = || {
     let Some(tilde) = trimmed.iter().position(|&b| b == b'~') else { return false };
     trimmed.len() == 8
-      && b"gi7eb".starts_with(&trimmed[..tilde])
+      && b"gi7eba".starts_with(&trimmed[..tilde])
       && trimmed[tilde + 1] != b'0'
       && trimmed[tilde + 1..].iter().all(u8::is_ascii_digit)
   };
@@ -600,6 +600,8 @@ mod tests {
       b"GITMOD~1",
       b"gitmod~4",
       b"gi7eb~12",
+      b"gi7eba~1",
+      b"GI7EBA~9",
       b"sub\\.gitmodules",
       ".git\u{200c}modules".as_bytes(),
       ".\u{ff47}itmodules".as_bytes(),
@@ -607,7 +609,9 @@ mod tests {
       assert!(modules_link(name, MODE_LINK), "{:?} was taken as a link", String::from_utf8_lossy(name));
       assert!(!modules_link(name, 0o100644), "{:?} was refused as a file", String::from_utf8_lossy(name));
     }
-    for name in [&b".gitmodule"[..], b".gitmodules2", b"gitmodules", b".gitignore", b"gitmod~5", b"~1", b"x.gitmodules"] {
+    for name in
+      [&b".gitmodule"[..], b".gitmodules2", b"gitmodules", b".gitignore", b"gitmod~5", b"~1", b"x.gitmodules", b"gi7ebab~1", b"gi7eba~0"]
+    {
       assert!(!modules_link(name, MODE_LINK), "{:?} was refused", String::from_utf8_lossy(name));
     }
     let id = [7u8; 32];

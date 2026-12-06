@@ -40,7 +40,12 @@ the files. Build output and anything else nv does not track stays put.
 A `<dir>` may be the top of a workspace or any directory inside it, and
 paths given to `nv record` are told from that directory. Only paths inside
 the workspace are taken: not `../x`, not an absolute path elsewhere, not a
-path through a directory that is a symbolic link.
+relative path through a directory that is a symbolic link. An absolute path
+is resolved first: `/workspace/link/f`, where `link` leads to `real` inside
+the workspace, is recorded as `real/f`, and one whose link leads out of the
+workspace is refused. A path that begins with
+`-` is taken for an option and refused, as Git takes it: given after `--`
+(`nv record <dir> -- -n`), or as `./-n`, it is a path.
 
 On a file system that does not tell `A.txt` from `a.txt`, or a letter with
 an accent from the letter followed by the accent (macOS, by default), a

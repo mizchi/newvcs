@@ -159,6 +159,32 @@
   directory of another repository. The key that asks has to read the
   other repository; whoever may read it may take any content of it whose
   id they know, which is what reading it is.
+- Names Windows cannot write are taken, by the server and the client, as
+  Git on Linux takes them: a backslash, a drive letter (`C:x`), an NTFS
+  stream (`a.txt:s`), a device name (`nul`, `aux.c`, `lpt1.txt`), a name
+  that ends in a dot or is only dots and spaces. What is refused is a
+  name Windows takes for `.git` or `.nv`, a name Windows takes for `..`
+  (`.. `, or `..` as a part between backslashes: `..\x`, `x\..`), and a
+  link at any name Windows takes for `.gitmodules`; a regular file named
+  `.gitmodules` is taken. A checkout of such a tree on Windows is not
+  tested (sixteenth round).
+- The server refuses no body for the length it declares: a large file
+  streams into the bucket at whatever length it says (a 10 GB claim is
+  not refused up front), and a body sent half-way is held open as long
+  as the platform holds it (under `wrangler dev`, without end).
+  Handing a directory over (`adopt/trees`) costs about 10 ms for each
+  content the repository lacks, with no limit on how many but the one on
+  files: a directory handed over holds at most 4,194,304 files below it
+  (`MAX_FILES` in `server/src/tree.ts`), as a push's directories do. One of
+  37,000 entries ran past 30 s, without delaying other repositories
+  (sixteenth round).
+- A tree a server stored before the sixteenth round with a link named
+  `gi7eba~1` (one of the short names Windows can give `.gitmodules`) is
+  no longer decoded: a fetch of a directory that holds it
+  (`fetch/trees`) fails, a client that hands such a directory over is
+  refused, and a client refuses it where it arrives, as it refuses such a link in
+  a new tree. Such a tree is one Git would not check out either; it is
+  not rewritten in place, since the store is append-only.
 - Names that differ only in case, in nv's own Git commands on a file
   system that does not tell them apart: `nv git add Src/Lib` takes the
   name as typed where Git takes nothing, and a rename that changes only
@@ -224,6 +250,24 @@
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.
+- Beside Git, the store is inside the working tree (`.nv/`), kept from
+  Git by a line of `.git/info/exclude` and by being, to Git, a repository
+  of its own (`.nv/.git`): once that is there, `git clean -fdx` and
+  `git stash --all` leave it, but `git clean -ffdx` removes it, and with
+  it every snapshot and mark. `git clean -ffdx -e .nv` keeps it.
+  `.nv/.git` is made by `nv adopt`, and in a directory adopted before nv
+  did this, by the next command that follows Git; until then, or where it
+  could not be made (making it is not a reason for a command to fail),
+  `git clean -fdx` and `git stash --all` remove `.nv/` too. A tool that
+  removes untracked directories without asking Git removes it with every
+  snapshot and mark; nothing of nv's can stop it, and the store is not
+  moved out of the directory for it.
+- Beside Git, a file whose removal the user staged while it is still on
+  disk (`git rm --cached`, or after `git reset --soft`) is not published
+  by `nv commit`, which names it and fails when nothing else is to be
+  published, until the user stages it again or commits the removal. One
+  Git's rules leave out is the exception: its removal is published with
+  the rest, also when it is all there is, and the file stays on disk.
 - In a workspace with no Git beside it, `nv git` reads the user's Git
   configuration for who they are, what to leave out (`core.excludesFile`),
   line endings (`core.autocrlf`), the first branch's name, aliases and

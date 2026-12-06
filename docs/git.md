@@ -43,10 +43,10 @@ refused as it was written:
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
 | `cat-file` | `-t` `-p` `-e` for commits, trees, blobs and tags, by revision or `<rev>:<path>` |
 | `ls-tree` | `-r` `--name-only`, a revision or `<rev>:<path>`, one path (`dir/` lists what is in it) |
-| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current`, `-d`, `-D` |
-| `tag` | list, create, `-a` / `-m` for an annotated one, `-d` |
+| `branch` | list, create (from `origin/<branch>` it follows that branch), `--show-current` (alone: with `-d` or `-D` it is refused, as Git refuses it), `-d`, `-D` |
+| `tag` | list, create, `-a` / `-m` for an annotated one, `-d` (listing and deleting each alone: Git's error for both, and a refusal for either with `-a` or `-m`) |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
-| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort`. It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
+| `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort` (alone). It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
 | `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver` |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
@@ -312,7 +312,20 @@ all of Git has it by keeping Git in the directory.
   markers, whatever it cannot decide. It assumes what it merged is tested
   afterwards, as the conditions behind writes test what a sync made.
   Line endings are read as Git does with `core.autocrlf` unset on a
-  system whose line ending is LF. Filters, `ident` and
+  system whose line ending is LF. A `.gitattributes` gone from the disk
+  and still in the index (the last commit's, with what `nv git` staged
+  over it) is read from the index for what goes in, as Git reads it, and
+  `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
+  file whose line endings a checkout would not give back ("CRLF will be
+  replaced by LF"). `core.safecrlf` is not read: the warning is given
+  whatever it says, and it never refuses a file. Where `add` of a
+  directory also stages the removal of a `.gitattributes` in it, Git has
+  taken the file out of its index before it reads the files beside it and
+  nv reads them by the index as it was: they are stored as the removed
+  file said. `diff`, `show` and their `--stat` show a file whose
+  attributes say `-diff` or `binary` as Git shows a binary file, by the
+  attributes on disk, for history too; a driver named by `diff=<name>` is
+  not run, and its file is shown as text. Filters, `ident` and
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
   would keep its CRLF.
@@ -329,6 +342,17 @@ all of Git has it by keeping Git in the directory.
 well: the history of the commit Git is on is imported, the files are left
 alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
 of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
+
+`.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
+commit), made by `nv adopt` and, for a directory adopted before nv did
+this, by the next command that follows Git. To Git, `.nv/` is then a
+repository inside the working tree, and `git clean -fdx` (an everyday way
+to drop build output) leaves it alone, as `git stash --all` does: each of
+them took `.nv/` away before, and every snapshot and mark with it. Git
+removes such a directory only when told twice, `git clean -ffdx`; there
+`-e .nv` keeps it (`git clean -ffdx -e .nv`). Were the line in
+`.git/info/exclude` lost, `git add -A` refuses (`'.nv/' does not have a
+commit checked out`) instead of taking the store into Git.
 
 There Git is Git:
 
@@ -355,17 +379,57 @@ There Git is Git:
   `.git/info/exclude`, `core.excludesFile`, a clean filter or
   `core.autocrlf` keeps out or changes is kept out or changed; the author
   is Git's; a `pre-commit` hook runs, may change what is committed, and
-  its refusal is a refusal. nv's own look at the files reads the same
-  exclude files and `core.autocrlf`, and asks Git which files are as
-  committed where a filter is configured.
+  its refusal is a refusal. The hook runs in the environment nv was
+  given: the paths are handed to Git as pathspecs of their own taken
+  literally (`:(literal)<path>`), not by setting `GIT_LITERAL_PATHSPECS`,
+  which a hook's `git diff --cached -- '*.py'` would inherit and match
+  nothing with. nv's own look at the files reads the same exclude files,
+  `core.autocrlf` and `core.fileMode` (where it is false, a file's
+  executable bit is not a change, and a new file is not executable, as
+  Git has it). What nv records of a file is the file: one Git stores
+  through a clean filter (a token replaced, outputs stripped) is recorded
+  with the bytes on disk, and going back to a state gives them back. Where
+  a filter may be configured (a `[filter` section in the repository's, the
+  user's or the system's configuration, in the environment, or a file any
+  of them includes, which is not followed and is taken as one), nv asks
+  Git which files are as committed after following a commit, and notes
+  those whose bytes are not the commit's (`.nv/git-same`, by the ids of
+  both), as it does for files Git found nothing to commit in once Git has
+  said, by `git diff`, that they are the commit's: `nv status`,
+  `nv since <dir> base` and `nv commit` do not call them changed, as Git
+  does not. Each time the note is read, Git is asked again, of its files
+  alone, which differ from its commit (`git diff HEAD`), and a file Git
+  says differs is a change: so the note follows Git's rules as they are
+  now, the filters and line endings of every configuration, their
+  attributes, and what a filter reads beyond them (a script it runs), and
+  as Git does, it takes a file nothing touched as its index has it.
+  Reading the note costs one Git process (and the filter, for a file that
+  was touched), and following a commit where a filter may be configured
+  two more (a global Git LFS is one); neither is measured.
 - **What the user staged is the user's.** If the user has staged nothing,
   the commit is the plain one of the whole index. If they have, it is a
-  commit of nv's paths only (`--only`), and their staging is left. The
+  commit of nv's paths only (`--only`), and their staging is left. A
+  file whose removal the user staged while it is still on disk
+  (`git rm --cached`, or a `git reset --soft` to a commit whose file the
+  index lacks) is not tracked, and whether it is is theirs to say: what
+  nv recorded of it is not published over that. `nv commit` names it,
+  publishes the rest, and fails when it is all there is, rather than say
+  there is nothing to commit while `nv status` says it is recorded and
+  not published; `git add` of it, then `nv commit`, publishes it. A file
+  Git's rules leave out (`git rm --cached`, then a line in `.gitignore`)
+  is the exception: its removal is published with the rest, as
+  `git commit` would publish it, also when it is all there is, and the
+  file stays on disk. The
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was
   killed), Git's index was never changed. A file staged in part is
   refused by name: which of its lines go in is the user's to say. A
+  commit refused, by a hook or for such a file, leaves Git's index file
+  as it was, byte for byte: the Git commands nv runs only to look take no
+  optional lock (`GIT_OPTIONAL_LOCKS=0`), and where `git diff` would note
+  the times of files it found unchanged in the index all the same, nv
+  asks `git status` instead. A
   removal or a rename made with `git rm` or `git mv` is published like
   any other change. (Staging in Git's own index first, as an earlier
   version did, left nv's staging behind whenever nv was killed, and the
@@ -384,6 +448,15 @@ There Git is Git:
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then
 brought along in the same command.
+
+A commit the step makes after the command that started it was killed is
+the workspace's own: the step notes which commit it made, on which
+(`.nv/git-published`), and the next command takes it in as a commit of
+the workspace, not as a move Git made on its own, after waiting for a
+step that is still running. States recorded before it, since the last
+sync, are still somewhere `nv restore` goes (sixteenth round: taken for
+Git's, it put every one of them out of reach); one from before the last
+sync is not, as anywhere, and `before-sync` is how a sync is undone.
 
 Killing `nv commit` at a random moment a hundred times, in a test, leaves
 Git's history and `fsck` clean every time, and the next `nv commit`
@@ -405,8 +478,11 @@ is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` does not
 take Git's moves in, because looking changes nothing; it says when Git
 has moved, and what it then lists is against the commit nv knows. Only the history behind the commit Git is on is imported, and
-more when Git goes elsewhere. A file stored through a filter is known to
-be as committed only until it is touched; after that nv, which compares
-bytes, calls it changed where Git would run the filter and call it the
-same. Of Git's configuration the system's file, `include.path`, every
+more when Git goes elsewhere. A file stored through a filter whose bytes
+are not the commit's is taken for the commit's only once Git has said so
+(after a commit, or when Git found nothing to commit in it): until then
+`nv status` lists it, where Git would run the filter and call it the
+same. A Git command nv starts that writes Git's index (`git add`, `git
+reset`) runs a `post-index-change` hook with `GIT_NO_LAZY_FETCH=1` in its
+environment; the commit's own hooks run without it. Of Git's configuration the system's file, `include.path`, every
 kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.

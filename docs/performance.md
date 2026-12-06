@@ -91,6 +91,33 @@ means of 20 runs: `diff HEAD` 20.4 ms, Git 16.3; `diff --stat HEAD~5`
 that machine plain `git diff` is 23.2 ms against Git's 16.2: the gap is
 that of `git diff`, which the table above measured on another.
 
+`nv git status` looks at the staged paths besides the tracked files, and
+for each it used to pass over every entry of the index for what was below
+it: 1 ms a staged path in a tree of 15,000 files. It now searches the
+index for them. On 15,000 files in 1,500 directories (a sixteenth-round
+reviewer's shape) on a shared Linux VM of four cores, medians of 20 to 30
+runs, Git 2.43 measured in the same moment:
+
+| | before | now | Git |
+| --- | ---: | ---: | ---: |
+| `status --porcelain`, 1,000 files staged | 888.7 ms | 38.8 ms | 23.4 ms |
+| `status`, 1,000 files staged | 915.2 ms | 36.6 ms | 25.9 ms |
+| `status --porcelain`, 1,000 files changed, none staged | 35.7 ms | 35.3 ms | 27.1 ms |
+| `status`, clean | 27.0 ms | 26.1 ms | 19.6 ms |
+| `add -A`, clean | 41.6 ms | 42.3 ms | 19.4 ms |
+| `add -A`, 1,000 files changed | 43.3 ms | 44.7 ms | 35.7 ms |
+
+A staged file is still read where its stage is not the last commit's, as
+the index of `nv git` keeps no size and time for what it staged: that is
+what the 10 ms between a clean `status` and one with 1,000 staged is. On
+this tree nv is behind Git where it was ahead on oxc, and `add -A` of a
+clean tree, which walks it with the rules of what is left out and looks
+at what is not tracked, takes twice Git's time: not looked into yet.
+`add -A` of changed files is 1–2 ms slower than before, from reading a
+`.gitattributes` gone from the disk out of the index (the index is
+searched for each directory of a file read) and from the check that a
+staged name is not both a file and a directory.
+
 ## Against Git, with writers in each other's way
 
 Sixteen working copies of playwright, each committing to its own file and
@@ -227,3 +254,26 @@ tree; a server that puts non-overlapping pushes on the tip itself; a
 workspace of one directory with nothing else on disk; forks that carry
 build output; a directory of another repository standing in this one as
 an ordinary directory, by its id.
+
+## Going back over many files
+
+A restore makes every file it wrote durable before it lets go of the note
+that says it is under way, so that a machine that goes down mid-way leaves a
+restore to finish, never files the workspace takes for a state they are not
+(see [Safety](safety.md)). Git syncs its packs (`core.fsync`; loose objects
+only where it is configured to) but not the files a checkout writes. On the
+4-core Linux VM above (ext4), 2,000 files in 40 directories, each changed,
+medians of six runs interleaved (sixteenth round):
+
+| | nv | Git |
+| --- | ---: | ---: |
+| `nv restore <dir> base` / `git checkout HEAD~1 -- .` | 759 ms | 150 ms |
+
+Half of nv's time in system calls is the 2,049 `fdatasync`s (eight threads
+issue them), and most of the rest is opening each file five times. Going
+back over a few files, which is what a writer does, costs its ten syncs
+and one for each file: the cost row in `AGENTS.md` (5–6 ms on oxc) is from
+before the syncs, which add about 15 ms on this VM (see
+[Safety](safety.md)), and has not been measured again. A `syncfs` of the whole file system in
+place of a sync for each file would cost what other processes have left
+unwritten, not what the restore wrote, and is not used.
