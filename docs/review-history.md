@@ -2399,6 +2399,47 @@ again.
 
 ## Dogfooding
 
+Three agents did work on this repository with nv as their only version
+control, all on one ref of a local server at once: two in workspaces
+checked out of a store of the repository's history (a getting-started
+page; a merge driver's `%A` left as a link), and one in a clone of the
+Git repository, adopted (`nv git config --unset`). Their paragraphs
+follow. Every push landed, the server put several on a newer tip, a clash
+over a shared allowlist was settled through nv's own flow, and nothing
+was lost. Their work was brought into the Git repository by `nv export`
+of the ref, with every commit's Git id as the server had it. What they
+found, and fixed here, each with a test that failed first:
+
+- The watcher was never idle on Linux: it took its own opens of a
+  `.gitignore` and of directories for writes (inotify's opens, which
+  `notify` 8 reports), and each snapshot brought on the next. Idle, 258
+  ticks of CPU in 3 s and now 0; `nv since --recorded` after a write, 98
+  ms and now 33 (a checkout of this repository, 433 files, release builds
+  on a 4-core Linux VM).
+- `nv git config` wrote a value as given, and a line break in it set
+  another key: `core.hooksPath`, or a merge driver, a command a merge runs.
+  Such a value is now refused.
+- A commit pushed and then amended with Git made `nv pending` list every
+  commit back to the first as made here, and the push said the ref had
+  taken someone else's commit. What is pending ends where the ref's line
+  is met again, and the refusal says the commit is the workspace's own,
+  made again.
+- A `Settled:` line went into a paragraph of its own after a message's
+  `Co-Authored-By:`, which then ended no trailer block.
+- `nv checkout <store> main` after an import was "unknown revision", as
+  was the short id `git log` prints, and so was the twelve-digit id the
+  clone refusal gave in the very command it said to run. The import names
+  the branch, says how to check it out, and every id nv gives for this is
+  whole; an unknown revision says which forms are taken.
+- `nv watch --stop` answered "not watched", read as a failure; the help
+  said `nv status` lists what changed since the last commit, where it
+  lists what no snapshot has yet.
+
+What they found and is not fixed is in `TODO.md` under "From
+dogfooding". The one that cost most is that last: with a watcher, `nv
+status` is nearly always empty, and all three read it as nothing to
+commit before finding `nv since <dir> base`.
+
 An agent wrote [Getting started](getting-started.md) in a workspace of
 this repository, with nv as its only version control: a watcher
 recording, small commits pushed to a local server while two other agents

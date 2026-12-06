@@ -1,5 +1,42 @@
 # TODO
 
+## From dogfooding
+
+Three agents did real work on this repository with nv as their only version control (two on
+workspaces of a local server's ref, one beside Git); what they found and what was fixed is in
+`docs/review-history.md` under "Dogfooding". Not fixed yet:
+
+- [ ] Beside Git, a sync that clashed leaves Git on the commit the clash came from, emptied of
+  the files it held out, and the file as an unstaged change (` M`, not `UU`): `git commit -am`
+  and `nv push` then put the empty commit on the ref. Settling with `nv commit` with no message
+  folds it in; plain Git does not know to.
+- [ ] `nv git status` in a workspace with no Git beside it says "Not currently on any branch."
+  and then "Your branch is up to date with 'main'"; `nv git branch` prints nothing and `nv git
+  rev-parse --abbrev-ref HEAD` prints `HEAD`.
+- [ ] After a sync that clashed over uncommitted edits, `nv pending` says nothing is committed
+  and then that the settled files "go into the last commit above"; the sync says to `nv commit`,
+  which then asks for a message. Both should say that a message is needed.
+- [ ] A file that quotes the markers a sync writes (`<<<<<<< yours`, `>>>>>>> theirs`) as an
+  example is refused by `nv commit` (mizchi/newvcs#28: refused whatever became of
+  `.nv/conflicts`), with words that say a sync left them when none did; `nv git commit` refuses
+  it with Git's `fatal:` and 128 where Git commits it. `conflict-marker-size` in
+  `.gitattributes` is the way out, and the refusal names it.
+- [ ] Reading history in `nv git`: `log -p`, `log --stat`, `log -S`, `log -- <path>` and `blame`
+  are refused (`docs/git.md`); finding where a line came from took a loop of `nv git show`.
+- [ ] Every push and sync to the local server took 0.3 to 2 s (the first sync of a workspace 2 s
+  for one file), where the Cost table has 4 to 6 ms for a push measured at the server. Not looked
+  into: the local runtime, shared by three agents, or the client.
+- [ ] On Linux a command given `--recorded` waits about 25 ms for a running watcher (its quiet
+  wait), where inotify keeps events in order and may not need it.
+- [ ] Settling a clash with `nv commit` and no message left out a rename staged with it, and the
+  commit named the renamed file in the allowlist it settled while its tree had the old name.
+- [ ] Smaller: `nv log` prints times as milliseconds since 1970; `nv push` with nothing to push
+  says what it sent (nothing) but not that there was nothing; `nv commit --recorded` prints a
+  time that leaves out the wait for the watcher; `nv fetch` and `nv remote` print nothing; the
+  help's "`~N` (N recorded states ago)" reads as counting restores and syncs, which it does not.
+- [ ] `docs/getting-started.md` starts from a Git repository; `nv git init` starts a workspace
+  with no Git, and the page does not say so (an agent concluded there was no way to).
+
 ## From the thirteenth round
 
 Found by the thirteenth round of independent review and not fixed yet (the rest is fixed and
