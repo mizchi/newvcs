@@ -54,6 +54,10 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv checkout <store> <rev> <dir> [prefix...]
         Write the files under the prefixes (all, if none) as a workspace
   nv status <dir>
+        The files that differ from the last recorded state: what no snapshot or
+        watcher has yet, not all that changed since the last commit (`nv since
+        <dir> base` lists that). How many paths are recorded and not published
+        is said after the list
   nv snapshot <dir> [--recorded | --tracked]
         Record what is on disk as a commit nobody else sees. With --recorded,
         look only at the paths given to `nv record`; with --tracked, only at
@@ -1731,7 +1735,8 @@ const SHORT: &str = "\
 nv: version control for many writers committing often, exchangeable with Git
 
 Every day, in a workspace <dir>:
-  nv status <dir>                 what changed since the last commit
+  nv status <dir>                 what changed that no snapshot has yet; `nv since <dir> base`
+                                  lists all that changed since the last commit
   nv commit <dir> [<message>]     commit what is on disk; given no message after a sync
                                   that clashed, complete the commits it held files out of
   nv push <dir>                   send the commits to the ref; refused where it changed them too
