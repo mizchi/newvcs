@@ -5968,6 +5968,11 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
       Some(value) => println!("{value}"),
       None => return Ok(1),
     },
+    // A value is kept as one line of `key=value`: a line break in it would end that line and
+    // begin another key's (dogfooding: an alias set `user.email`, and could set a driver).
+    [key, value] if !has(args, "--get") && settable(key) && value.contains(['\n', '\r']) => {
+      return unsupported(format_args!("config {key}` of a value of more than one line"));
+    }
     [key, value] if !has(args, "--get") && settable(key) => {
       let mut file = std::fs::File::options().append(true).create(true).open(repo.meta("git-config")).map_err(|e| e.to_string())?;
       writeln!(file, "{key}={value}").map_err(|e| e.to_string())?;
