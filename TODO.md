@@ -50,21 +50,10 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
 
-### From the second pass
-
-- [ ] Seen once, not made again: `rev-parse origin/main` answered "blob is not in the store" after
-  three pushes at once. Looked for again with `tools/many-writers.py` asking every workspace
-  `rev-parse origin/main`, `log HEAD` and `log origin/main` after every step (8 runs of 150 to 200
-  steps, three writers, a quarter of the commits, pushes and syncs killed, half of them with Git
-  beside): not seen.
-
 ### From the third pass
 
 - [ ] `merge_cst.py` can run a comment into the statement before it (`print(x)# comment`): the
   read-back takes it, as the comment is still a unit of its own (1 of 2,800 random merges).
-- [ ] Seen in a random tester, not made again: `git log HEAD` answered "blob is not in the store"
-  right after a `git pull --rebase` that went through, in a workspace with no fork; and after a
-  pull that finished a killed one, `origin/main` stayed on an older tip (5 times in 4 runs).
 - [ ] Several pushes at once, each within the union bound, to different repositories, hold an
   unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
 
@@ -102,9 +91,18 @@ scripts against the binary; each item gets a failing test or Git case before its
 
 ### Seen, not reproduced
 
-- [ ] Through a proxy that dropped answers, a fork that synced cleanly then could not `nv git log`:
-  "blob … is not in the store", gone after later syncs; and `nv pending` printed a Git id as
-  `-------` once. Perhaps one cause: a commit in a shared store naming content it lacks.
+- [ ] "blob … is not in the store" from `nv git log` or `rev-parse origin/main`, seen three times
+  before the sixteenth round and never made again: after three pushes at once (thirteenth round,
+  second pass); right after a `git pull --rebase` that went through (third pass, where also
+  `origin/main` stayed on an older tip after a pull that finished a killed one); and in a fork
+  that synced through a proxy that dropped answers (twelfth round, with `nv pending` printing a
+  Git id as `-------`). Looked for again with `tools/missing-content.py`: clones, forks sharing
+  their store, a workspace beside Git, pushes, syncs, pulls and fetches two or three at once,
+  a quarter of commands killed and up to four in ten requests lost before or after the server
+  acted or cut half-way; every workspace asked for `log HEAD`, `rev-parse origin/main`, `log
+  origin/main` and `pending` after each step, and a successful catch-up held to having seen the
+  ref where it was. 48 runs, 11,400 steps, about 3,500 requests lost: not seen. The tester
+  finds a fetch that takes in only its tip's contents (one run of three at 150 steps).
 
 ## From the eleventh round
 

@@ -2537,3 +2537,27 @@ the settling commit held the allowlist that named the renamed case but
 not the rename itself, which stayed uncommitted until a second commit;
 and the `Settled:` trailer was added as a paragraph of its own, after
 the `Co-Authored-By:` lines, which then end no trailer block.
+
+## Before calling it usable
+
+What was left of the rounds, taken in the order of what would hurt a user
+most.
+
+A store that names content it lacks was seen three times and made again
+none: `nv git log` or `rev-parse origin/main` answering "blob … is not in
+the store" after pushes at once, after a `git pull --rebase`, and in a fork
+that synced through a proxy that dropped answers. `tools/missing-content.py`
+looks for it: clones of a ref (which fetch only what they need), forks
+sharing their store, a workspace beside Git, every command toward the
+server through a proxy that loses a request before the server acts, its
+answer after, or the second half of the answer, and pushes, syncs, pulls
+and fetches two or three at once, a quarter of commands killed. After each
+step every workspace says its history and the ref's as Git ids, and a
+catch-up that succeeded has to have seen the ref where it was before. 48
+runs of 60 to 300 steps (11,400 in all, about 3,500 requests lost) found
+nothing. To know that it would, it was run against a client whose fetch
+took in the contents of the tip alone, undoing a thirteenth-round fix: it
+said "blob … is not in the store" in one run of three. The three
+sightings predate the sixteenth round's fix to Git ids in a clone and the
+thirteenth's to what a fetch takes in; the entry stays in `TODO.md` until
+it is seen again or not, with the tester to look with.
