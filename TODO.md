@@ -33,7 +33,6 @@ binary; each item gets a failing test or Git case before its fix.
   of a Git built with a prefix other than `/usr`; and `text` and
   `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
   is a clone of a tree written by the tree's rules; beside Git both files are read).
-- [ ] A driver that replaces `%A` with a link is read through (as Git does).
 - [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
   random merges).
 

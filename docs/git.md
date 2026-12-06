@@ -266,8 +266,10 @@ all of Git has it by keeping Git in the directory.
   path, both sides' lines are kept, ours first, and the path is merged.
   `merge=<name>` is merged by the command `merge.<name>.driver` gives, as
   in Git (`%O %A %B %L %P %S %X %Y`, the result left in `%A`, exit 0 where
-  it is clean), wherever the workspace's configuration (`nv git config
-  merge.<name>.driver <command>`) or Git's defines it, never the
+  it is clean; a driver that replaces `%A` with a link is read through it,
+  a relative one from the top directory, where Git's `%A` is), wherever
+  the workspace's configuration (`nv git config merge.<name>.driver
+  <command>`) or Git's defines it, never the
   repository's files; a name nobody defined is the text merge. Git's
   configuration is read where Git reads it and in its order: the
   environment (`GIT_CONFIG_COUNT` with its keys and values), the

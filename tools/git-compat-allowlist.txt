@@ -106,3 +106,4 @@
 105-line-endings-a-checkout-would-not-give-back.sh
 106-a-link-the-attributes-call-binary.sh
 107-config-unset.sh
+108-a-driver-that-leaves-a-link.sh
