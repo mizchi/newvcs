@@ -340,6 +340,35 @@ buffer, not as an `OsString` per name. A note of which index records were
 seen is a list of their numbers, not a map. `nv snapshot --recorded` did
 not move (2.4 ms).
 
+## Publishing beside Git on a generated tree
+
+The same generated tree (17,000 files, 850 directories, a 1.4 MB index) as
+a Git repository adopted by nv, on the same VM; three files edited and
+reported before each run, medians of 30 runs, the old binary and the new
+one in the same `hyperfine` run, Git's own commit in a twin repository.
+Git's configuration has `git-lfs` installed system-wide (a `filter.lfs`
+section), as many machines do; "no filter" is with
+`GIT_CONFIG_NOSYSTEM=1`. Commit signing is off, as signing alone took
+66 ms of each commit in the session's own configuration.
+
+| | before | after | Git (`commit -qam`) |
+| --- | ---: | ---: | ---: |
+| `nv commit --recorded` | 80.5–91.6 ms | 55.5–58.9 ms | 25.6–27.1 ms |
+| `nv commit --recorded`, no filter | 69.8 ms | 55.1 ms | 23.7 ms |
+| `nv commit --tracked` | 93.9 ms | 66.7 ms | |
+
+Two things went. Where nothing of the user's is staged, the paths Git's
+index has are staged by Git's commit itself (`commit --include`), and only
+a file new to Git goes through `git add` first: Git's index is written once
+where it was written twice. And taking Git's commit in asked Git, wherever
+any filter was configured, which files differ from its index and which are
+staged, with a stat of every tracked file (12.7 ms here): it now asks only
+about the paths Git's commit has other than as nv recorded them, and after
+a publishing there are none. What is left, from Git's trace: Git's commit
+21 ms, `diff --cached` and `ls-files` 3 ms each, reading the new commit
+back 3 ms, and nv's own 25 ms, most of it two processes started (nv for the
+commit's step, and Git) rather than work.
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note

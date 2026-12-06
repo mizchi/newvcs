@@ -134,10 +134,11 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 ## Speed (oxc, 4-core Linux VM; see ["Tuning on Linux"](docs/performance.md#tuning-on-linux) )
 
-- [ ] Publishing beside Git: `nv commit --recorded` 79 ms against `git commit -qam` 37 ms. Git's
-  index is written twice (`git add` into nv's copy, then Git's commit, 17 ms each for 2 MB);
-  `git commit --only <paths>` could do both in one, but its handling of hooks that stage files
-  and of new files has to be gone through first.
+- [ ] Publishing beside Git: `nv commit --recorded` 55–59 ms against `git commit -qam` 24–27 on
+  a generated tree of 17,000 files (`docs/performance.md`). Git's index is written once now. What
+  is left: `diff --cached` and `ls-files` before the commit (what Git's index has could be read
+  from Git's commit where nothing is staged, but an intent-to-add entry is in the index and not
+  in `diff --cached`), and starting nv again for the commit's step.
 - [ ] `nv git diff --stat` 13.3–13.5 ms against Git's 11.0–13.0 on the generated tree (it was
   19.7 against 14.2 on oxc before): what is left is a stat of every tracked file.
 - [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and

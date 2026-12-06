@@ -33,7 +33,11 @@
   off only by the command's own limit (30 minutes).
 
 - Publishing a commit beside Git is two to four times slower than
-  `git commit`. On oxc as it is now (17,002 files, 22,530 commits; a
+  `git commit` (on a generated tree of 17,000 files, after Git's index
+  stopped being written twice, 55–59 ms against Git's 24–27: see
+  "Publishing beside Git on a generated tree" in
+  [performance](performance.md); the oxc numbers below are older than
+  that change). On oxc as it is now (17,002 files, 22,530 commits; a
   4-core Linux VM, ext4, Git 2.43; medians of 25 runs), `nv commit
   --recorded` takes 90 to 94 ms, `--tracked` 150, where `git commit -qam`
   takes 39. Until the eleventh round's fixes `--recorded` took 143 to 147

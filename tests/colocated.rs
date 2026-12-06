@@ -176,6 +176,31 @@ fn work_recorded_between_commits_is_published_as_one_commit_by_git() {
   assert_eq!(ok(&dir, "git log -1 --format='%an <%ae>'"), "Real <real@example.com>");
 }
 
+/// Where nothing of the user's is staged, the paths Git knows are staged by the commit itself
+/// (`commit --include`) and only new files by `git add` first: an edit, a removal, a new file and
+/// what a hook stages all land in the one commit, and Git's index is left as that commit.
+#[test]
+fn a_commit_of_edits_removals_new_files_and_a_hooks_additions_is_whole() {
+  let dir = adopted("include");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\necho hooked > hooked.txt && echo by-hook >> a.txt && git add hooked.txt a.txt\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "echo four >> a.txt && rm d/x.txt && echo new > new.txt && $NV record . a.txt d/x.txt new.txt");
+  ok(&dir, "$NV commit . 'all of it' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "M\ta.txt\nD\td/x.txt\nA\thooked.txt\nA\tnew.txt");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "one\ntwo\nthree\nfour\nby-hook");
+  assert_eq!(ok(&dir, "git status --porcelain; git diff --cached --name-only"), "");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+  // Edits of files Git knows, and nothing new: no `git add` at all.
+  ok(&dir, "rm .git/hooks/pre-commit && echo five >> a.txt && echo again >> new.txt && $NV record . a.txt new.txt");
+  ok(&dir, "$NV commit . 'edits' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\tnew.txt");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  ok(&dir, "git fsck --strict");
+}
+
 #[test]
 fn what_git_would_not_commit_nv_does_not_either() {
   let dir = adopted("rules");

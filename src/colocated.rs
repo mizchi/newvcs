@@ -296,10 +296,33 @@ fn move_to(store: &mut Store, ws: &mut Workspace, target: Option<Id>) -> Result<
   if !crate::git::may_set_filters(&ws.root) {
     return workspace::move_head(store, ws, target);
   }
+  // Git is asked only about the paths the move gives an entry: the others are not asked about
+  // below. After a publishing, Git's commit is what nv recorded, and there are none.
+  let root = |store: &mut Store, id: Option<Id>| match id {
+    Some(id) => root_of(store, &id),
+    None => Ok(None),
+  };
+  let (from, to) = (root(store, ws.head)?, root(store, target)?);
+  let moving: Vec<Vec<u8>> =
+    crate::manifest::diff(store, from, to)?.into_iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| path).collect();
+  if moving.is_empty() {
+    return workspace::move_head(store, ws, target);
+  }
+  // A few are named to Git, which then looks at those alone; many are a look at every file.
+  let named: Vec<std::ffi::OsString> = if moving.len() <= 256 {
+    let listed: Vec<u8> = moving.iter().flat_map(|path| git_name(&ws.root, path).into_iter().chain([0])).collect();
+    literally(&listed)
+      .split(|&b| b == 0)
+      .filter(|spec| !spec.is_empty())
+      .map(|spec| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(spec.to_vec()))
+      .collect()
+  } else {
+    Vec::new()
+  };
   // The paths Git finds changed against its index, and those it has staged: every other is as committed.
   let mut changed = std::collections::HashSet::new();
-  for args in [&["diff-files", "--name-only", "-z"][..], &["diff-index", "--cached", "--name-only", "-z", "HEAD"][..]] {
-    let out = looking(git(&ws.root)).args(args).output().map_err(|e| format!("cannot run git: {e}"))?;
+  for args in [&["diff-files", "--name-only", "-z", "--"][..], &["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"][..]] {
+    let out = looking(git(&ws.root)).args(args).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
     changed.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
   }
   let same = workspace::move_head_trusting(store, ws, target, &|path| !changed.contains(path))?;
@@ -889,6 +912,13 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       return Err(format!("Git would not read its commit into an index, and its index is as it was:\n{}", said(&fresh)));
     }
   }
+  // Where all of the index is nv's, the paths Git's index has are staged by the commit itself
+  // (`commit --include`), which writes the index once where `git add` and the commit wrote it
+  // twice; only a file new to Git is added first, as the commit takes no path it does not know.
+  let including: Vec<&Vec<u8>> =
+    if how == "all" { to_add.iter().copied().filter(|path| in_index.contains(&git_name(&dir, path))).collect() } else { Vec::new() };
+  let to_add: Vec<&Vec<u8>> =
+    if how == "all" { to_add.into_iter().filter(|path| !in_index.contains(&git_name(&dir, path))).collect() } else { to_add };
   if !to_add.is_empty() {
     let added = with_own(&["add", "-A", "--ignore-errors"], &listed(&to_add))?;
     // A path Git ignores is not an error here: it is simply not committed.
@@ -918,7 +948,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .arg("publish-step")
       .arg(std::fs::canonicalize(&dir).map_err(|e| e.to_string())?)
       .arg(&own)
-      .arg(how)
+      .arg(if how == "all" && !including.is_empty() { "include" } else { how })
       .arg(&before_text)
       .arg(message)
       .stdin(std::process::Stdio::piped())
@@ -927,7 +957,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     // SAFETY: `setsid` is safe to call between fork and exec.
     unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
-    feed(&mut child, &literally(&listed(&all)))?;
+    feed(&mut child, &literally(&listed(if how == "all" { &including } else { &all })))?;
     child.wait_with_output().map_err(|e| e.to_string())?
   };
   let (branch, after) = git_head(&dir);
@@ -1184,7 +1214,9 @@ pub fn publish_step(args: &[String]) -> i32 {
     Some(theirs) => commit.env("GIT_NO_LAZY_FETCH", theirs),
     None => commit.env_remove("GIT_NO_LAZY_FETCH"),
   };
-  if how == "some" {
+  if how == "include" {
+    commit.args(["--include", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+  } else if how == "some" {
     // Each path comes as a pathspec of its own taken literally (`literally`): nothing of nv's is
     // put in the environment the hooks of the commit inherit, where it would change what the
     // Git commands they run do (sixteenth round: `GIT_LITERAL_PATHSPECS` made a hook's `'*.py'`
@@ -1209,7 +1241,7 @@ pub fn publish_step(args: &[String]) -> i32 {
       note_published(dir, before, after);
     }
     // All of the index was nv's to commit: the one the commit was made from is the index now.
-    if how == "all" && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+    if (how == "all" || how == "include") && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
     } else {
       // This step made the commit (HEAD moved while it ran, from the commit it was told of): it is

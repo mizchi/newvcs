@@ -2602,3 +2602,15 @@ path into a set, and a directory's names were each an `OsString`. With all
 four gone, `nv git status` is 15.6–20.4 ms against Git's 21.5–22.4 there,
 and a walking `nv snapshot` 28.0 → 17.9 ms ("Status on a generated tree" in
 `docs/performance.md`); the outputs are the same bytes as before.
+
+Publishing beside Git was twice `git commit` and more. Git's index was
+written twice, by `git add` into nv's copy of it and again by Git's commit;
+where nothing of the user's is staged, the paths Git's index has are now
+staged by the commit itself (`commit --include`), and only new files are
+added first. And with any filter configured (`git-lfs` installed for every
+repository is one), taking the commit in asked Git about every tracked file,
+when after a publishing nothing of Git's commit differs from what nv
+recorded; it now asks about the paths that do. On a generated tree of
+17,000 files `nv commit --recorded` went from 80.5–91.6 ms to 55.5–58.9,
+against Git's 25.6–27.1 (a test commits an edit, a removal, a new file and
+what a hook stages, and finds them all in the one commit).
