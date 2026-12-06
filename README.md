@@ -7,9 +7,9 @@
 > what was written, and many agents writing to one branch at once. It is
 > not meant for real work, and it is not safe for it.
 >
-> - Fifteen rounds of independent review have each found ways to lose data
+> - Sixteen rounds of independent review have each found ways to lose data
 >   that the tests had not ([What reviewers found](docs/review-history.md)). Each was fixed;
->   there is no reason to think the sixteenth will find none.
+>   there is no reason to think the seventeenth will find none.
 > - The on-disk format, the commands and the server protocol will change
 >   without notice or migration.
 > - The server has never been deployed. It takes requests only with a key
@@ -34,6 +34,29 @@ but its author. Workspaces and stores are local; any number of processes
 and workspaces may use one store at once. The server (`server/`) has only
 run on a local Durable Object and bucket: it has not been deployed.
 [Not done](docs/limitations.md) lists what is missing.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  writer["A writer<br/>(an agent, an editor)"] -- "writes files" --> files["Files of a workspace"]
+  writer -. "says what it wrote<br/>(nv record, the hook)" .-> nv
+  watcher["nv watch<br/>(file events)"] -. "reports writes" .-> nv
+  files --- watcher
+  nv["nv<br/>snapshot · commit · restore"] -- "appends objects" --> store[("Store<br/>BLAKE3 ids,<br/>Git ids derived")]
+  store -- "clones files<br/>copy-on-write" --> files
+  nv <-- "nv push · nv sync" --> server["Server<br/>one Durable Object per repository<br/>+ a bucket of contents"]
+  nv <-- "nv adopt: Git commits,<br/>nv follows" --> git[("A Git repository<br/>in the same directory")]
+  store -- "nv export<br/>(same commit ids)" --> git
+```
+
+A writer records what it wrote as private snapshots, in milliseconds,
+whatever the size of the tree. `nv commit` publishes the snapshots since
+the last commit as one commit. `nv push` sends commits to a server that
+orders each ref by itself, so that writers who touched different paths
+both land. Every commit can be written out to Git with the id Git would
+give it. [Architecture](docs/architecture.md) has the details and more
+diagrams.
 
 ## What it does
 
@@ -105,56 +128,31 @@ do the slow thing.
 | --- | --- |
 | [Git](docs/git.md) | what `nv git` speaks, and sharing a directory with a Git repository (`nv adopt`) |
 | [Writers that change files all day](docs/agents.md) | recording as an agent writes: the hook, the watcher, checkpoints |
-| [Architecture](docs/architecture.md) | the model (commits as changes, trees per directory, the store, workspaces), one namespace and linked directories, why these choices |
+| [Architecture](docs/architecture.md) | diagrams of the parts and the code; the model (commits as changes, trees per directory, the store, workspaces); recording, pushing and catching up; one namespace and linked directories; why these choices |
 | [Performance](docs/performance.md) | what was measured against Git and Jujutsu, on which machines, and the tuning on Linux |
 | [The server](docs/server.md) | pushing at once, who may read and write, where contents are kept |
 | [Kills, crashes and waits](docs/safety.md) | how long nv waits, what a machine that goes down keeps, the models checked against nv |
 | [Not done](docs/limitations.md) | what is missing or known to differ |
 | [What reviewers found](docs/review-history.md) | every round of independent review, and what was fixed |
 
-Elsewhere: [`AGENTS.md`](AGENTS.md) (what must hold, and the costs nv must keep), [`TODO.md`](TODO.md)
+Elsewhere: [`CONTRIBUTING.md`](CONTRIBUTING.md) (setting up, building and testing), [`AGENTS.md`](AGENTS.md) (what must hold, and the costs nv must keep), [`TODO.md`](TODO.md)
 (what is found and not fixed), [`formal/`](formal) (the TLA+ models, each with its README),
 [`tools/crash-states.md`](tools/crash-states.md) (the crash explorer), [`reports/`](reports) (dated
 reports of pieces of work), [`eval/`](eval) (benchmarks of agents using nv).
 
 ## Building and testing
 
-```
-cargo test
+```bash
 cargo build --release   # target/release/nv
+```
+
+```bash
 pkf run ci              # fmt, clippy, tests
-cargo test --profile fast   # while working on nv
 ```
 
-The release profile is built with fat LTO and one codegen unit, and a change
-to one file takes a minute to rebuild. The `fast` profile is optimized but
-not linked whole, and rebuilds in seconds; the tests pass on it as on
-release. Numbers in this README and in `docs/` are measured with release builds only.
-
-The end-to-end tests build a Git repository with `git`, so `git` has to be on
-the path. Some tests make files unreadable with `chmod 000`, which does not
-stop root: run them as another user.
-
-On Linux (ext4, Git 2.43, the tests run as an unprivileged user and against
-a local server) everything passes but the check that a hook's
-process is gone after it was stopped: it can still be seen there for a
-moment until it is reaped, and for ever in a container whose first process
-reaps nothing (the hook's `sleep` is killed, and stays a zombie of it).
-
-The server:
-
-```
-cd server && pnpm install
-pnpm test                # the commit encoding, against an id pinned on the Rust side
-pnpm typecheck
-pnpm dev -- --port 8799  # then: NV_SERVER=http://localhost:8799 pnpm test:e2e
-                         # and:  NV_SERVER=http://localhost:8799 node test/keys.ts
-                         # and:  NV_SERVER=http://localhost:8799 node test/packed.ts
-                         # and:  NV_SERVER=http://localhost:8799 NV_TOKEN=local-dev-key-not-a-secret cargo test --test remote
-```
-
-`pnpm dev` gives the local server a key of its own (`.dev.vars`), which
-the tests bear; a deployment is given its own with the secret `NV_ADMIN`.
+What you need, the faster build to work with, running the tests as a user
+other than root, the Git compatibility cases and the local server are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
