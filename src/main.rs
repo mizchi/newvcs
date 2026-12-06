@@ -407,6 +407,7 @@ fn run(args: &[String]) -> Result<()> {
       let rev = args.get(3).map_or("HEAD", String::as_str);
       let done = git::import(&mut store, Path::new(arg(1)?), rev, limit)?;
       // What was imported can be asked for by the name it was asked for by: `nv checkout <store> HEAD <dir>`.
+      let mut checkout_as = None;
       let plain = rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) && !rev.contains("..") && !rev.starts_with('/');
       if limit.is_none() && plain {
         let tip = std::process::Command::new("git")
@@ -418,6 +419,20 @@ fn run(args: &[String]) -> Result<()> {
         let tip = tip.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).and_then(|oid| store.resolve(&oid));
         if let Some(tip) = tip {
           store.set_ref(rev, tip)?;
+          // And by the branch HEAD is on, as `git log` and the user call it (dogfooding: `nv
+          // checkout <store> main` was "unknown revision" after an import of `main`).
+          let branch =
+            std::process::Command::new("git").arg("-C").arg(arg(1)?).args(["symbolic-ref", "-q", "--short", "HEAD"]).output().ok();
+          let branch = branch.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|name| {
+            rev == "HEAD"
+              && !name.is_empty()
+              && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+              && !name.contains("..")
+          });
+          if let Some(branch) = branch {
+            store.set_ref(&branch, tip)?;
+          }
+          checkout_as = Some(rev.to_string());
         }
       }
       println!(
@@ -434,6 +449,9 @@ fn run(args: &[String]) -> Result<()> {
       }
       if !done.mismatches.is_empty() {
         return Err(format!("{} commits did not map back to their git ids", done.mismatches.len()));
+      }
+      if let Some(rev) = checkout_as {
+        println!("a workspace of it: nv checkout {} {rev} <dir>", arg(2)?);
       }
     }
     "mirror" => {
@@ -485,7 +503,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "checkout" => {
       let mut store = Store::open(Path::new(arg(1)?))?;
-      let commit = store.resolve(arg(2)?).ok_or_else(|| format!("unknown revision `{}`", args[2]))?;
+      let commit = store.resolve(arg(2)?).ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       println!(
@@ -1609,6 +1627,17 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str("\nthe workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up, files and all");
   }
   text
+}
+
+/// A revision `nv checkout` does not know, and what it would take: the store's refs by name, or a
+/// commit's id in full (dogfooding: the short id `git log` prints was refused with no more said).
+fn unknown_revision(store: &Store, rev: &str) -> String {
+  let mut names: Vec<String> = store.refs_under("").into_iter().map(|(name, _)| name).collect();
+  names.sort();
+  let named = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+  format!(
+    "unknown revision `{rev}`: a commit is named by a ref of the store ({named}), or by its id in full, Git's (40 digits) or nv's (64)"
+  )
 }
 
 fn print_stats(store: &Store) {

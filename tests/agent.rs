@@ -2484,3 +2484,23 @@ fn a_write_reported_during_a_snapshot_is_not_forgotten() {
     assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "after `{first}` and a snapshot {look}, the hook recorded b.txt");
   }
 }
+
+/// Dogfooding: after `nv import`, `nv checkout <store> main <dir>` was "unknown revision", as
+/// was the short id `git log` prints, and nothing said what would be taken. The branch the
+/// repository is on is named in the store as HEAD is, the import says how to check it out, and
+/// a revision that is not known says what is.
+#[test]
+fn an_imported_branch_is_a_revision_checkout_takes() {
+  let dir = fresh("import-names");
+  ok(
+    &dir,
+    "git init -q -b main repo && cd repo && echo a > a.txt && git add -A && git -c user.name=a -c user.email=a@example.com commit -qm one",
+  );
+  let said = ok(&dir, "$NV import repo store");
+  assert!(said.contains("nv checkout store HEAD <dir>") || said.contains("nv checkout store main <dir>"), "{said}");
+  assert_eq!(ok(&dir, "$NV checkout store main ws >/dev/null && cat ws/a.txt"), "a");
+  let out = sh_with(&dir, "$NV checkout store $(git -C repo rev-parse --short HEAD) ws2", "");
+  assert_eq!(out.status.code(), Some(2));
+  let said = text(&out);
+  assert!(said.contains("in full") && said.contains("HEAD") && said.contains("main"), "{said}");
+}

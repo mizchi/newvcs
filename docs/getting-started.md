@@ -63,15 +63,17 @@ store: 4 objects (0 as deltas), 0.0 MB raw, 0.0 MB in the segment, 0.0 MB of git
   trees               1 objects       0.0 MB raw      0.0 MB stored
   commits             1 objects       0.0 MB raw      0.0 MB stored
 git ids reproduced: 1 of 1
+a workspace of it: nv checkout store HEAD <dir>
 ```
 
-The Git repository is left as it was.
+The Git repository is left as it was. The store names what was imported
+`HEAD`, and by the branch the repository was on (`main`).
 
 ### Make a workspace
 
 A workspace is a directory of files checked out of a store. Name the
-commit to check out as `HEAD` (what the import ended on), a full 40-digit
-Git id or a full nv id:
+commit to check out by a ref of the store (`HEAD`, `main`), or by a full
+40-digit Git id or a full nv id:
 
 ```bash
 nv checkout store HEAD alice
@@ -81,9 +83,10 @@ nv checkout store HEAD alice
 2 files, 0.0 MB, 2 blobs read from the store, in 39 ms
 ```
 
-Branch names (`main`) and short ids (`e733af4`) are not taken here:
-`nv checkout store main <dir>` says ``unknown revision `main` `` and
-writes nothing. Inside the workspace, `nv git` answers Git's everyday commands
+Short ids (`e733af4`) are not taken here: `nv checkout store e733af4
+<dir>` says ``unknown revision `e733af4`: a commit is named by a ref of
+the store (HEAD, main), or by its id in full, Git's (40 digits) or nv's
+(64)`` and writes nothing. Inside the workspace, `nv git` answers Git's everyday commands
 from the store:
 
 ```bash
@@ -283,7 +286,7 @@ nv push alice
   2  git d102f3f  nv 4740bd06396c  Add a script that greets the world  (conditions not run on it)
        A main.py
 pushed 2 commits: 2 as they were, 0 put on a newer tip; `main` on http://localhost:8799/dog/hello-walk-b is now at d102f3f
-`main` begins on e733af4, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)
+`main` begins on e733af4aa80fafd32efc4830293c8438680667c4, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)
 2 file contents sent; nothing else came from the ref in 1042 ms
 ```
 
@@ -297,7 +300,7 @@ nv clone http://localhost:8799/dog/hello-walk-b main carol
 
 ```
 `main` was started on top of commit 99b59f979018, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.
-Import that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> <rev> <dir>; nv remote <dir> http://localhost:8799/dog/hello-walk-b main; nv sync <dir>
+Import that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> 99b59f979018282b6dce9ecf191e32785e7690be8f192b9561543e36a4a772fe <dir>; nv remote <dir> http://localhost:8799/dog/hello-walk-b main; nv sync <dir>
 ```
 
 Do what it says. Here the store already has that history, so the second
