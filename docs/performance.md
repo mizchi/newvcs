@@ -260,8 +260,8 @@ an ordinary directory, by its id.
 A restore makes every file it wrote durable before it lets go of the note
 that says it is under way, so that a machine that goes down mid-way leaves a
 restore to finish, never files the workspace takes for a state they are not
-(see [Safety](safety.md)). Git syncs its packs and objects (`core.fsync`)
-but not the files a checkout writes. On the
+(see [Safety](safety.md)). Git syncs its packs (`core.fsync`; loose objects
+only where it is configured to) but not the files a checkout writes. On the
 4-core Linux VM above (ext4), 2,000 files in 40 directories, each changed,
 medians of six runs interleaved (sixteenth round):
 

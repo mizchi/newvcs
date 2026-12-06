@@ -2376,3 +2376,11 @@ Found by the bot in a second pass over the same pull request:
 - Eight places in the documentation said more than the code does, among
   them `core.safecrlf`, removals of ignored files, and when `.nv/.git`
   keeps the store from `git clean -fdx`.
+
+And in a third look at three of the replies: the error of a content
+missing from a store whose fetch had failed named the content as never
+fetched, though the fetch was of another history; it now says the
+content is missing and, beside that, that a fetch failed. The
+documentation said Git syncs its loose objects (by default it syncs its
+packs), and that a server refuses a directory handed over that holds an
+old `gi7eba~1` link, where it is the fetch of one that fails.

@@ -1195,7 +1195,11 @@ pub fn git_blob_of(store: &mut Store, id: &Id, emit: &mut dyn FnMut(&str, &[u8])
     return Ok(oid);
   }
   let bytes = store.get(id)?.ok_or_else(|| match crate::remote::unfetched(store) {
-    Some(why) => format!("Git's id needs the content {}, which this store never had and could not fetch: {why}", hex(id)),
+    // Said beside the missing content, not as its cause: the fetch was of the history the
+    // workspace stands on, and the content may be of another (a review of mizchi/newvcs#46).
+    Some(why) => {
+      format!("Git's id needs the content {}, which is not in this store; an earlier fetch of this store's history failed: {why}", hex(id))
+    }
     None => format!("blob {} is not in the store", hex(id)),
   })?;
   let oid = git_hash("blob", &bytes);

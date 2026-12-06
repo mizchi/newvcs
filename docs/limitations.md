@@ -180,8 +180,9 @@
   (sixteenth round).
 - A tree a server stored before the sixteenth round with a link named
   `gi7eba~1` (one of the short names Windows can give `.gitmodules`) is
-  no longer decoded: handing over a directory that holds it is refused,
-  and a client refuses it where it arrives, as it refuses such a link in
+  no longer decoded: a fetch of a directory that holds it
+  (`fetch/trees`) fails, a client that hands such a directory over is
+  refused, and a client refuses it where it arrives, as it refuses such a link in
   a new tree. Such a tree is one Git would not check out either; it is
   not rewritten in place, since the store is append-only.
 - Names that differ only in case, in nv's own Git commands on a file

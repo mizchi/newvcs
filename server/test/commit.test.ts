@@ -143,6 +143,9 @@ test("a link at .gitmodules is no entry of a commit or a tree", () => {
   const tree = (name: string, mode: number) => Uint8Array.of(...u32(mode), ...u32(text(name).length), ...text(name), ...id);
   assert.throws(() => decodeTree(tree(".gitmodules", 0o120000)), /gitmodules/);
   assert.throws(() => decodeTree(tree(".GITMODULES", 0o120000)), /gitmodules/);
+  // The decoding of a tree read back from the store (`fetch/trees`) as well as of one handed over.
+  assert.throws(() => decodeTree(tree("gi7eba~1", 0o120000)), /gitmodules/);
+  assert.throws(() => decodeTree(tree("GITMOD~1", 0o120000)), /gitmodules/);
   assert.doesNotThrow(() => decodeTree(tree(".gitmodules", 0o100644)));
   assert.doesNotThrow(() => decodeTree(tree(".gitattributes", 0o120000)));
   const commit = (path: string, mode: number): Commit => ({ parents: [], rest: text("author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n"), changes: [{ path: text(path), entry: { mode, id } }] });
