@@ -19,8 +19,10 @@ the top of the repository:
 cargo build --release
 ```
 
-The binary is `target/release/nv`; put it on your `PATH`. A clean release
-build takes a few minutes, since it is linked whole. `nv help` lists the
+The binary is `target/release/nv`; put it on your `PATH`. The release
+build is linked whole, so it is slow from clean: 6 minutes 31 seconds
+here, in a fresh copy of the repository. `nv --version` says it is
+there. `nv help` lists the
 everyday commands, `nv help all` every one, and `nv help <command>` one.
 
 ## Bring in a Git repository
