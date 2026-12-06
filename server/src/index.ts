@@ -78,6 +78,7 @@
 // knowing an id is not having the content.
 
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } from "./commit.ts";
+import { BodyRefused, type Bounds, guarded, readBody, saidLength } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
@@ -90,6 +91,25 @@ import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree
 export { Repo };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+
+/// What the server takes of a request's body, other than an object's (`docs/server.md`, "Limits"):
+/// a push, a list of ids, directories handed over. It is held whole in memory, and a push's
+/// contents are copied once more into the pack that goes to the bucket.
+const BODY: Bounds = { max: 32 << 20, idleMs: 20_000, baseMs: 30_000, bytesPerSecond: 256 << 10 };
+
+/// And of one content sent by itself, which is streamed into the bucket and never held: at most
+/// what the bucket takes in one write.
+const OBJECT: Bounds = { ...BODY, max: 4 * 1024 ** 3 };
+
+/// What a push may unpack in all, past the bytes it sent: one content of the most a content may
+/// be, and 32 times the body. Each content is bounded by itself; this bounds them together, so
+/// that the work a push makes the server do is what it sent times a constant (seventeenth round:
+/// a few kilobytes of frames made a gigabyte). A client sends what would be past it by itself.
+const UNPACK_RATIO = 32;
+const unpackBound = (sent: number) => PACKED_MAX + UNPACK_RATIO * sent;
+
+/// How many bytes a push hashes before it lets other requests go first.
+const YIELD_EVERY = 1 << 20;
 
 /// The most bytes of contents the answer to `since` hands over, whatever a client asks for: what
 /// docs/server.md says it carries.
@@ -404,7 +424,8 @@ export default {
     const askedInline = url.searchParams.get("inline");
     if (askedInline !== null && !/^(0|[1-9][0-9]{0,15})$/.test(askedInline)) return json({ error: "`inline` is a number of bytes: a whole number, 0 or more" }, 400);
     const inline = askedInline !== null ? Math.min(Number(askedInline), INLINE_MAX) : null;
-    const body = async () => new Uint8Array(await request.arrayBuffer());
+    const body = () => readBody(request, BODY);
+    const bodyText = async () => new TextDecoder().decode(await body());
     // An answer that carries commits; with `inline`, frames: the answer, and then the contents its
     // commits name that fit, less those the asker sent, as a fetch with `z` hands them over (one
     // request where a catch-up was two).
@@ -459,7 +480,8 @@ export default {
         if (what === "push" && !refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
         if (what === "push") {
           // The commits of the push, oldest first, then the contents they name.
-          const all = frames(await body());
+          const pushed = await body();
+          const all = frames(pushed);
           const count = Number(url.searchParams.get("commits") ?? 1);
           if (!Number.isInteger(count) || count < 1 || all.length < count) return json({ error: "a push carries a commit" }, 400);
           // Their own bytes: a view into the request would take the whole request along to the object.
@@ -477,10 +499,26 @@ export default {
           // more than one is ever unpacked.
           const squeezed = url.searchParams.get("z") === "1";
           const contents: Sent[] = [];
+          let unpacked = 0;
+          let hashed = 0;
           for (const frame of all.slice(count + (stated ? 1 : 0))) {
+            // What it says it holds counts before it is unpacked; one said to be past the bound of
+            // a content is refused as that, unread.
+            const raw = squeezed && frame[0] === 1 && frame.length >= 5 ? new DataView(frame.buffer, frame.byteOffset + 1, 4).getUint32(0, true) : 0;
+            if (raw <= PACKED_MAX) unpacked += raw;
+            if (unpacked > unpackBound(pushed.length)) {
+              return json({ error: `a push unpacks at most 16 MB more than ${UNPACK_RATIO} times what it sends (${unpackBound(pushed.length).toLocaleString("en-US")} bytes for this one): send the rest by itself` }, 413);
+            }
             const sent = sentAs(frame, squeezed);
             if ("error" in sent) return json(sent, 400);
             contents.push(sent);
+            // Hashing is work on the one thread every request here shares: others go between, a
+            // megabyte at a time, rather than wait for the whole push.
+            hashed += raw || frame.length;
+            if (hashed >= YIELD_EVERY) {
+              hashed = 0;
+              await new Promise((done) => setTimeout(done, 0));
+            }
           }
           // All of them go into the bucket as one object, each as it came.
           const placed: Placed[] = [];
@@ -669,7 +707,7 @@ export default {
           const packs = new Map<string, Uint8Array>();
           const out: Uint8Array[] = [];
           const seen = new Set<string>();
-          let level = [...new Set((await request.text()).split("\n").filter(Boolean))].map(unhex);
+          let level = [...new Set((await bodyText()).split("\n").filter(Boolean))].map(unhex);
           while (level.length > 0) {
             const found = await repo.where(level);
             const asTrees = await repo.trees(level);
@@ -695,7 +733,7 @@ export default {
         if (what === "fetch") {
           // Each content once, however often it is asked for: an answer is no larger than what the
           // repository holds (twelfth round: one id a thousand times was a thousand copies).
-          const ids = [...new Set((await request.text()).split("\n").filter(Boolean))].map(unhex);
+          const ids = [...new Set((await bodyText()).split("\n").filter(Boolean))].map(unhex);
           const found = await repo.where(ids);
           const frames_ = url.searchParams.get("z") === "1";
           const read = await readPacked(env, found, frames_);
@@ -708,8 +746,10 @@ export default {
         const id = unhex(arg);
         const key = `objects/${hex(id)}`;
         if (request.method === "PUT") {
-          const length = Number(request.headers.get("content-length"));
-          if (!request.body || !Number.isFinite(length)) return json({ error: "an upload says how long it is" }, 411);
+          const length = saidLength(request, OBJECT);
+          if (!request.body || length === null) return json({ error: "an upload says how long it is" }, 411);
+          // Cut where it stops coming, or runs past what it said.
+          const arrival = guarded(request.body, OBJECT, length);
           // Into the bucket as it arrives, hashed on the way: the content is never held whole.
           // It goes under a name of its own first. The name it claims is shared by every
           // repository, and bytes that turn out not to be what they claim must never have been there.
@@ -721,7 +761,12 @@ export default {
             },
           });
           const arriving = `uploads/${crypto.randomUUID()}`;
-          await env.OBJECTS.put(arriving, request.body.pipeThrough(hashing).pipeThrough(new FixedLengthStream(length)));
+          try {
+            await env.OBJECTS.put(arriving, arrival.pipeThrough(hashing).pipeThrough(new FixedLengthStream(length)));
+          } catch (error) {
+            await env.OBJECTS.delete(arriving);
+            throw arrival.refused ?? error;
+          }
           try {
             if (hex(hasher.digest()) !== arg) return json({ error: "the bytes do not hash to that id" }, 400);
             // Stored once: if it is there already, these bytes are the same bytes.
@@ -765,6 +810,7 @@ export default {
       }
       return json({ error: `unknown operation ${what}` }, 404);
     } catch (error) {
+      if (error instanceof BodyRefused) return json({ error: error.message }, error.status);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }
   },

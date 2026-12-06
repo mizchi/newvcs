@@ -70,8 +70,12 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] `merge_cst.py` can run a comment into the statement before it (`print(x)# comment`): the
   read-back takes it, as the comment is still a unit of its own (1 of 2,800 random merges).
-- [ ] Several pushes at once, each within the union bound, to different repositories, hold an
-  unrelated repository's reads for 2–2.7 s on the local runtime (5 at once).
+- [ ] Several pushes at once, to different repositories, hold an unrelated repository's reads on
+  the local runtime (`cf dev`, a 4-core Linux VM). Five merged by union at once: the longest read
+  0.87–0.99 s, 0.47 s since a push lets other requests go between each megabyte it hashes. Five
+  of 24 MB each: 3.6–4.7 s, 2.2–2.9 s since. What is left of a 24 MB push is the runtime moving
+  its body (1 s) and writing it to the local bucket (0.6–1 s); hashing it is 0.22 s. Not measured
+  on Cloudflare, where a request's body and the bucket are not the Worker's thread.
 
 ### From the fourth pass
 

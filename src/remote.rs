@@ -318,6 +318,12 @@ fn frame(out: &mut Vec<u8>, bytes: &[u8]) {
 const PACKED_MAX: usize = 16 << 20;
 const _: () = assert!(LARGE <= PACKED_MAX);
 
+/// What a server takes in one body of a push, and how much more than what it was sent it unpacks:
+/// a content of `PACKED_MAX`, and `UNPACK_RATIO` times the body (`BODY` and `unpackBound`,
+/// `server/src/index.ts`). A push keeps within both, and sends what would be past them by itself.
+const PUSH_BODY_MAX: usize = 32 << 20;
+const UNPACK_RATIO: usize = 32;
+
 /// How hard a content is compressed for a push: the level the local store uses, where a
 /// megabyte takes three milliseconds.
 const PACK_LEVEL: i32 = 3;
@@ -1102,23 +1108,57 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
   merge_with.dedup();
   done.sent_for_merge = merge_with.len();
   let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
+  // By itself and ahead of the push: it is streamed into the bucket and never passes through the
+  // object that orders the ref, which could not hold it.
+  let by_itself = |id: &Id, bytes: &[u8], done: &mut Pushed| -> Result<()> {
+    let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(id))), Some(bytes))?;
+    if status != 204 {
+      return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
+    }
+    done.large_sent += 1;
+    Ok(())
+  };
+  // Each content to go with the push: its name, its bytes, and its frame where it has one.
+  type Going = (Id, std::sync::Arc<Vec<u8>>, Option<Vec<u8>>);
+  let mut going: Vec<Going> = Vec::new();
   for id in named.into_iter().chain(merge_with) {
     let bytes = store.get(&id)?.ok_or_else(|| format!("blob {} is not in the store", hex(&id)))?;
     // Large is what is large as it is sent: three megabytes of text that are a frame of a
     // hundred kilobytes go with the push like any other content.
     let packed = packed_for_push(&bytes, &mut packer)?;
     if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
-      // By itself and ahead of the push: it is streamed into the bucket and never passes
-      // through the object that orders the ref, which could not hold it.
-      let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(&id))), Some(&bytes))?;
-      if status != 204 {
-        return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
-      }
-      done.large_sent += 1;
+      by_itself(&id, &bytes, done)?;
     } else {
-      frame_content(&mut body, &bytes, packed.as_deref());
+      going.push((id, bytes, packed));
     }
     done.contents_sent += 1;
+  }
+  // And what would take the push past what the server takes in one body, or have it unpack more
+  // than it takes for what was sent: those that weigh most as sent, or that unpack to the most
+  // for what they weigh, go by themselves until the rest is within both.
+  let framed = |bytes: &[u8], packed: &Option<Vec<u8>>| 4 + packed.as_ref().map_or(1 + bytes.len(), |p| 5 + p.len());
+  let mut length = body.len() + going.iter().map(|(_, bytes, packed)| framed(bytes, packed)).sum::<usize>();
+  let mut unpacked: usize = going.iter().filter(|(_, _, packed)| packed.is_some()).map(|(_, bytes, _)| bytes.len()).sum();
+  loop {
+    let pick = if length > PUSH_BODY_MAX {
+      (0..going.len()).max_by_key(|&i| framed(&going[i].1, &going[i].2))
+    } else if unpacked > PACKED_MAX + UNPACK_RATIO * length {
+      (0..going.len()).filter(|&i| going[i].2.is_some()).max_by(|&a, &b| {
+        (going[a].1.len() * going[b].2.as_ref().unwrap().len()).cmp(&(going[b].1.len() * going[a].2.as_ref().unwrap().len()))
+      })
+    } else {
+      None
+    };
+    let Some(pick) = pick else { break };
+    let (id, bytes, packed) = going.remove(pick);
+    length -= framed(&bytes, &packed);
+    if packed.is_some() {
+      unpacked -= bytes.len();
+    }
+    by_itself(&id, &bytes, done)?;
+  }
+  for (_, bytes, packed) in &going {
+    frame_content(&mut body, bytes, packed.as_deref());
   }
   done.contents_sent -= done.sent_for_merge;
   Ok((body, stated.is_some()))

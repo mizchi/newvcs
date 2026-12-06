@@ -2679,3 +2679,25 @@ From dogfooding: `nv git blame -L`, an option given without its value
 (cases 112–114), a partial `nv git commit` that forgot reported writes, and
 a fetch beside Git that named the ref's tip by nv's id. What is left is in
 `TODO.md` and ["Not done"](limitations.md).
+
+Then the server's own limits that the round had left in "Not done", each
+with a test that failed first:
+
+- **A 10 GB claim was taken up front, and a body sent half-way held the
+  server** as long as the platform held it. A request's body is now read
+  within bounds (`server/src/body.ts`): 32 MiB for what is held in memory,
+  4 GiB for a content sent by itself, refused before a byte is read where
+  the length said is past it; given up on when it has not come whole in
+  30 s and a second for each 256 KiB, and a body streamed after 20 s of
+  nothing. Read a part at a time, each part setting a clock, a push of a
+  thousand small contents was a fifth slower; a body that says its length
+  is now read whole, against its time in all.
+- **A few kilobytes made a gigabyte of unpacking.** A push unpacks at most
+  16 MB more than 32 times its body. The client sends what would take a
+  push past that, or past the 32 MiB of a body, by itself.
+- **Pushes held other repositories' reads.** A push lets other requests go
+  between each megabyte it hashes; what is left is measured in `TODO.md`.
+
+Changes in another order were not made a refusal: nv itself writes a
+link's commit out of the order of paths, and refs hold such commits
+(["Not done"](limitations.md)).

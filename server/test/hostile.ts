@@ -10,7 +10,8 @@
 import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { blobHasher, blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
-import "./key.ts";
+import { request as httpRequest } from "node:http";
+import { admin } from "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const stamp = Date.now();
@@ -549,5 +550,47 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   // A position is a number written as one.
   for (const bad of ["0x1", "1e0", "+1", "%201", "01", "", "-0"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=${bad}`)).status, 400, `after=${bad}`);
   assert.equal((await fetch(`${server}/${repo}/since/main?after=-1`)).status, 200);
+}
+// ---------------------------------------------------------------- bodies within bounds
+// A length said up front past what the server takes is refused before a byte of it is read, and
+// a body that stops coming is given up on (seventeenth round: a 10 GB claim was taken, and a body
+// sent half-way was held as long as the platform held it).
+{
+  /// A request that says it is `length` bytes, sends `sent` of them, and then nothing more.
+  const half = (method: string, path: string, length: number, sent: Uint8Array, waitMs: number) =>
+    new Promise<{ status: number; body: string; ms: number }>((done, fail) => {
+      const started = Date.now();
+      const at = new URL(`${server}${path}`);
+      const asked = httpRequest(
+        { host: at.hostname, port: at.port, path: at.pathname + at.search, method, headers: { "content-length": String(length), authorization: `Bearer ${admin}` } },
+        (answer) => {
+          let body = "";
+          answer.on("data", (part) => (body += part));
+          answer.on("end", () => {
+            clearTimeout(timer);
+            asked.destroy();
+            done({ status: answer.statusCode!, body, ms: Date.now() - started });
+          });
+        },
+      );
+      asked.on("error", (error) => (clearTimeout(timer), fail(error)));
+      const timer = setTimeout(() => (asked.destroy(), fail(new Error(`${method} ${path}: no answer in ${waitMs} ms`))), waitMs);
+      asked.write(sent);
+    });
+  const now = await tip();
+  const pushed = frame(commit(now.tip, [{ path: text("b.txt"), entry: { mode: 0o100644, id: blobIdOf(good) } }]), good);
+  const claim = await half("POST", `/${repo}/push/main`, 10 * 1024 ** 3, pushed, 10_000);
+  assert.equal(claim.status, 413, claim.body);
+  assert.match(claim.body, /at most/);
+  const object = await half("PUT", `/${repo}/objects/${hex(blobIdOf(good))}`, 10 * 1024 ** 3, good, 10_000);
+  assert.equal(object.status, 413, object.body);
+  // Half of a push, and then nothing: given up on in a time a writer that means well never needs.
+  const stalled = await half("POST", `/${repo}/push/main`, pushed.length + 10, pushed, 60_000);
+  assert.equal(stalled.status, 408, stalled.body);
+  assert.ok(stalled.ms < 40_000, `${stalled.ms} ms`);
+  const upload = await half("PUT", `/${repo}/objects/${hex(blobIdOf(good))}`, good.length + 10, good, 60_000);
+  assert.equal(upload.status, 408, upload.body);
+  // Nothing of any of it moved the ref.
+  assert.deepEqual(await tip(), now);
 }
 console.log("ok");

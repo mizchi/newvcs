@@ -188,23 +188,25 @@
   refuses a sync or a clone that would write a longer one: a workspace
   deep in the disk cannot take what one near its top pushed (seventeenth
   round). The server does not know where its clients are.
-- A push's contents are unpacked one at a time, each held to 16 MB, and
-  nothing bounds what one push unpacks in all but the size of its body
-  and the Worker's own limits: a writer can make the server spend that
-  (a few kilobytes made a gigabyte, seventeenth round). A fetch that does
-  not ask for compressed contents (`z=1`) gets them as they are.
+- A fetch that does not ask for compressed contents (`z=1`) gets them as
+  they are, unpacked by the server: what it costs is what the answer
+  holds, as a read of any content by itself is. What one push unpacks is
+  bounded (["The server"](server.md), "What one request may be").
 - A commit whose message holds a NUL, or that gives a file mode 100664,
   is taken, by the server and the client: Git's history has both, and
   every imported commit has to give back its Git id. `git fsck --strict`
   of such a history warns.
 - Changes in another order, or a removal of a path the parent does not
   have, make a commit another nv id for the same Git commit; neither the
-  server nor the client refuses them (seventeenth round).
-- The server refuses no body for the length it declares: a large file
-  streams into the bucket at whatever length it says (a 10 GB claim is
-  not refused up front), and a body sent half-way is held open as long
-  as the platform holds it (under `wrangler dev`, without end).
-  Handing a directory over (`adopt/trees`) costs about 10 ms for each
+  server nor the client refuses them (seventeenth round). The order
+  cannot be required without breaking what exists: nv writes a link's
+  commit with the directory before `nv.links` (`vendor/lib`, then
+  `nv.links`), out of the order of paths, and refs hold such commits. A
+  removal of a path the parent lacks is a question of the parent's tree,
+  which the server does not keep for every commit. Two such commits are
+  never on one ref (both are children of one parent, and a ref is one
+  line), so the harm is a Git id that names two nv commits of two refs.
+- Handing a directory over (`adopt/trees`) costs about 10 ms for each
   content the repository lacks, with no limit on how many but the one on
   files: a directory handed over holds at most 4,194,304 files below it
   (`MAX_FILES` in `server/src/tree.ts`), as a push's directories do. One of

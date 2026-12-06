@@ -337,6 +337,66 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
 }
 
 #[test]
+fn a_push_past_what_the_server_takes_in_one_body_sends_the_rest_by_itself() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-bounded");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/bounded-{}-{unique}", std::process::id());
+  let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
+  writer.commit_empty_is_none();
+  // Three files of nine megabytes that are nearly all zeros: a few hundred bytes each as frames,
+  // twenty-seven megabytes for the server to unpack, past the 16 MB and 32 times what a push
+  // sends that it takes (seventeenth round).
+  let zeros = |last: u8| {
+    let mut bytes = vec![0u8; 9 << 20];
+    *bytes.last_mut().unwrap() = last;
+    bytes
+  };
+  for n in 1..=3u8 {
+    std::fs::write(writer.dir.join(format!("zeros-{n}.bin")), zeros(n)).unwrap();
+  }
+  writer.commit("three files of zeros");
+  let pushed = writer.push().unwrap();
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (3, 2), "{pushed:?}");
+  // And thirty-four of a megabyte less a little that do not compress: each goes with a push, and
+  // all of them are past the 32 MB a push's body may be.
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  let mut noise = || {
+    let mut bytes = Vec::with_capacity(1 << 20);
+    while bytes.len() < (1 << 20) - 64 {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate((1 << 20) - 64);
+    bytes
+  };
+  let noisy: Vec<Vec<u8>> = (0..34).map(|_| noise()).collect();
+  for (i, bytes) in noisy.iter().enumerate() {
+    std::fs::write(writer.dir.join(format!("noise-{i}.bin")), bytes).unwrap();
+  }
+  writer.commit("thirty-four megabytes of noise");
+  let pushed = writer.push().unwrap();
+  assert_eq!(pushed.contents_sent, 34, "{pushed:?}");
+  assert!((1..=4).contains(&pushed.large_sent), "{pushed:?}");
+  // What went by itself comes back as what went with the push does.
+  reader.sync().unwrap();
+  for n in 1..=3u8 {
+    assert!(std::fs::read(reader.dir.join(format!("zeros-{n}.bin"))).unwrap() == zeros(n), "zeros-{n}.bin");
+  }
+  for (i, bytes) in noisy.iter().enumerate() {
+    assert!(&std::fs::read(reader.dir.join(format!("noise-{i}.bin"))).unwrap() == bytes, "noise-{i}.bin");
+  }
+}
+
+#[test]
 fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again() {
   let Ok(server) = std::env::var("NV_SERVER") else {
     eprintln!("NV_SERVER is not set: skipping the test against a server");

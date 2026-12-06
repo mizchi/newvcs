@@ -460,6 +460,26 @@ What the fifteenth round's server reviewer asked to have written down:
   A client takes a frame the server hands it when it unpacks to exactly
   the bytes it was said to hold, 16 MB at most, and those hash to the
   content's name; what the server took, a client can read.
+- **What one request may be.** A push's body, a list of ids and the
+  directories handed over are held whole in memory, and are 32 MiB at
+  most; a content sent by itself is streamed into the bucket, and is
+  4 GiB at most. A length said up front past either is refused (413)
+  before a byte of the body is read, and a body that runs past it, said
+  or not, is refused when it does. A body that has not come whole within
+  30 s and a second for each 256 KiB it said it would be is given up on
+  (408); one that said no length, and a content streamed into the bucket,
+  also when nothing of it comes for 20 s. What a push unpacks in all is at most
+  16 MB more than 32 times its body, or it is refused (413) before the
+  frame that would take it past is read: a few kilobytes no longer make
+  a gigabyte of work. The client keeps within both bounds and sends what
+  would take a push past them by itself, as it sends a large file: the
+  heaviest as sent first where the body is too long, the most compressed
+  first where it would unpack too much. A push hashes its contents a
+  megabyte at a time and lets other requests go between. None of it costs
+  a push anything to speak of: `bench.ts`, run with the code before and
+  after in turn on one local `cf dev` (a 4-core Linux VM, medians of 15,
+  three rounds each), one path 29–35 ms before and 29–34 after, a
+  thousand paths 504–537 ms before and 491–565 after.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
   where no key has that label.
