@@ -812,6 +812,29 @@ fn a_file_git_took_for_the_commits_is_a_change_once_its_filter_changes() {
   assert_eq!(ok(&dir, "git show HEAD:app.env"), "token=s3cr3tAB\nhost=b");
 }
 
+/// A filter's own inputs are Git's rules too: with the script it runs changed and nothing in the
+/// configuration or the attributes, Git takes the touched file for a change, and so does nv (PR
+/// 46's review: the note was believed while the configuration and the attributes were as they
+/// had been).
+#[test]
+fn a_file_git_took_for_the_commits_is_a_change_once_its_filter_script_changes() {
+  let dir = adopted("filter-script-changed");
+  ok(&dir, "git config filter.strip.clean 'sed -f .git/clean.sed' && git config filter.strip.smudge cat");
+  ok(&dir, "echo 's/^token=.*/token=XXXXXXXX/' > .git/clean.sed");
+  ok(
+    &dir,
+    "echo '*.env filter=strip' > .gitattributes && printf 'token=XXXXXXXX\\nhost=a\\n' > app.env && git add -A && git commit -qm env",
+  );
+  ok(&dir, "printf 'token=s3cr3tAB\\nhost=b\\n' > app.env && git commit -qam 'host b' && $NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, &format!("git status --porcelain; {LISTED}")), "");
+  ok(&dir, "echo 's/^host=.*/host=b/' > .git/clean.sed && touch app.env");
+  assert_eq!(ok(&dir, "git status --porcelain"), "M app.env");
+  let listed = ok(&dir, LISTED);
+  assert!(listed.contains("app.env") || listed.contains("1 paths are recorded and not yet published"), "nv says it changed too: {listed}");
+  ok(&dir, "$NV commit . 'keep the token' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:app.env"), "token=s3cr3tAB\nhost=b");
+}
+
 /// A filter set in the user's configuration, not the repository's, is Git's all the same: the
 /// file Git takes for its commit's is not a change nv has to publish (PR 46's review: only a
 /// filter in `.git/config` made nv ask Git, as a global Git LFS has none there).
@@ -843,6 +866,38 @@ fn a_hook_that_says_nothing_to_commit_and_fails_is_a_refusal() {
   let held = sh(&dir, "$NV commit . 'edit a'");
   assert!(!held.status.success(), "Git did not commit: {}", text(&held));
   ok(&dir, "rm .git/hooks/pre-commit");
+  ok(&dir, "$NV commit . 'edit a' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "edited");
+}
+
+/// A file new to Git is not its commit's, whatever `git diff HEAD` leaves out: a hook that says
+/// "nothing to commit" and fails over one is a refusal too (PR 46's review: only files Git
+/// tracks were asked about, and the new file's commit was taken for one with nothing in it).
+#[test]
+fn a_hook_that_says_nothing_to_commit_over_a_new_file_is_a_refusal() {
+  let dir = adopted("hook-says-nothing-new");
+  ok(&dir, "printf '#!/bin/sh\\necho nothing to commit\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "echo new > b.txt");
+  let held = sh(&dir, "$NV commit . 'add b'");
+  assert!(!held.status.success(), "Git did not commit: {}", text(&held));
+  ok(&dir, "rm .git/hooks/pre-commit");
+  ok(&dir, "$NV commit . 'add b' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:b.txt"), "new");
+}
+
+/// A hook that puts a file back as committed, says "nothing to commit" and fails has Git take
+/// the file on disk for its commit's, not the bytes nv was publishing: once those bytes are
+/// back, they are a change to publish (PR 46's review: they were noted as the commit's).
+#[test]
+fn a_hook_that_puts_a_file_back_does_not_make_its_edit_the_commits() {
+  let dir = adopted("hook-puts-back");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\ngit show HEAD:a.txt > a.txt\\necho nothing to commit\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "echo edited > a.txt");
+  let _ = sh(&dir, "$NV commit . 'edit a'");
+  ok(&dir, "rm .git/hooks/pre-commit && echo edited > a.txt");
   ok(&dir, "$NV commit . 'edit a' >/dev/null");
   assert_eq!(ok(&dir, "git show HEAD:a.txt"), "edited");
 }

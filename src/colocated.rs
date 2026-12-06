@@ -308,9 +308,10 @@ fn move_to(store: &mut Store, ws: &mut Workspace, target: Option<Id>) -> Result<
 
 /// Where nv notes the files Git takes for what its commit has though their bytes are not the
 /// commit's: one record for each, `<mode> <id> <mode> <id> <path>` and a NUL, what nv records of
-/// the file first, then what the commit has. Ids name contents, so a record stays true for as
-/// long as Git's rules for the path are what they were; one whose commit side is no longer the
-/// commit's is dropped when the note is next written.
+/// the file first, then what the commit has. Ids name contents, but whether Git takes the one
+/// for the other is its rules' to say, and those change (a filter, an attribute, a script a
+/// filter runs): a record is believed only once Git, asked as the note is read, agrees. One whose
+/// commit side is no longer the commit's is dropped when the note is next written.
 const SAME_TO_GIT: &str = "git-same";
 
 /// The files Git takes for its commit's, as noted (`SAME_TO_GIT`).
@@ -323,10 +324,11 @@ impl SameToGit {
   pub fn of(root: &Path) -> SameToGit {
     let Ok(bytes) = std::fs::read(meta(root, SAME_TO_GIT)) else { return SameToGit::default() };
     let mut records = bytes.split(|&b| b == 0).filter(|record| !record.is_empty());
-    // Made under rules of Git's that are not the rules now (a filter changed, an attribute
-    // dropped): Git may not take those files for the commit's any more, and nothing is (PR 46's
-    // review). A note with no rules recorded is of no known rules.
-    let Some(made_under) = records.next().and_then(|first| first.strip_prefix(b"rules ")) else { return SameToGit::default() };
+    // A note from before Git was asked about each of its files when it is read (PR 46's review)
+    // is of no known rules.
+    if records.next() != Some(ASKED) {
+      return SameToGit::default();
+    }
     let mut known: std::collections::HashMap<Vec<u8>, Vec<(Entry, Entry)>> = std::collections::HashMap::new();
     for record in records {
       let mut fields = record.splitn(5, |&b| b == b' ');
@@ -341,11 +343,14 @@ impl SameToGit {
         known.entry(path.to_vec()).or_default().push((now, committed));
       }
     }
+    // Git takes a file for its commit's under the rules it has now: its filters and line endings
+    // from every configuration, their attributes, and what a filter itself reads (a script it
+    // runs). Only Git knows all of that, so Git is asked again, of the noted files alone, as it
+    // would answer `git diff HEAD`; a file it says differs is a change (PR 46's review).
     let mut paths: Vec<&Vec<u8>> = known.keys().collect();
     paths.sort();
-    if rules_for(root, paths.into_iter().map(Vec::as_slice)).as_bytes() != made_under {
-      return SameToGit::default();
-    }
+    let Some(differ) = differ_from_head(root, &paths) else { return SameToGit::default() };
+    known.retain(|path, _| !differ.contains(path));
     SameToGit(known)
   }
 
@@ -391,7 +396,7 @@ fn note_same(store: &mut Store, ws: &Workspace, same: Vec<workspace::SameToGit>)
       _ => Ok(()),
     };
   }
-  let mut bytes = format!("rules {}", rules_for(&ws.root, kept.iter().map(|(path, _, _)| path.as_slice()))).into_bytes();
+  let mut bytes = ASKED.to_vec();
   bytes.push(0);
   for (path, (now_mode, now), (mode, committed)) in kept {
     bytes.extend_from_slice(format!("{now_mode:o} {} {mode:o} {} ", hex(&now), hex(&committed)).as_bytes());
@@ -401,29 +406,31 @@ fn note_same(store: &mut Store, ws: &Workspace, same: Vec<workspace::SameToGit>)
   crate::write_whole(&note, bytes)
 }
 
-/// What decides how Git stores these paths, hashed: its filters and line-ending settings, from
-/// every configuration it reads, and their attributes as Git finds them. Two Git processes, run
-/// only where a note of files Git takes for the commit's is there to be read or written.
-fn rules_for<'a>(root: &Path, paths: impl Iterator<Item = &'a [u8]>) -> String {
-  let mut all = Vec::new();
-  if let Ok(out) = looking(git(root)).args(["config", "-z", "--get-regexp", r"^(filter\.|core\.(autocrlf|eol)$)"]).output() {
-    all.extend_from_slice(&out.stdout);
-  }
-  all.push(0);
-  let listed: Vec<u8> = paths.flat_map(|path| path.iter().copied().chain([0])).collect();
-  let asked = looking(git(root))
-    .args(["check-attr", "-z", "--stdin", "filter", "text", "eol", "crlf", "ident", "working-tree-encoding"])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null())
-    .spawn();
-  if let Ok(mut child) = asked {
-    let _ = feed(&mut child, &listed);
-    if let Ok(out) = child.wait_with_output() {
-      all.extend_from_slice(&out.stdout);
+/// The first record of the note: its files are asked about again, of Git, each time it is read.
+const ASKED: &[u8] = b"asked";
+
+/// Of these paths, those Git says differ from its commit (`git diff HEAD`, which takes a file as
+/// its index has it where nothing about the file changed, and filters it again where something
+/// did). None where Git could not say. One Git process for a few thousand paths, run only where a
+/// note of files Git takes for the commit's is there to be read.
+fn differ_from_head(root: &Path, paths: &[&Vec<u8>]) -> Option<std::collections::HashSet<Vec<u8>>> {
+  use std::os::unix::ffi::OsStrExt;
+  let mut differ = std::collections::HashSet::new();
+  for some in paths.chunks(2048) {
+    let out = looking(git(root))
+      .env("GIT_LITERAL_PATHSPECS", "1")
+      .args(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"])
+      .args(some.iter().map(|path| std::ffi::OsStr::from_bytes(path)))
+      .stdin(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .output()
+      .ok()?;
+    if !out.status.success() {
+      return None;
     }
+    differ.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
   }
-  hex(&crate::store::object_id(crate::store::Kind::Blob, &all))
+  Some(differ)
 }
 
 /// Of the paths that differ between the commit the workspace is on and its recorded state,
@@ -949,23 +956,28 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
         }
         None => changed.iter().map(|(path, _)| path.clone()).collect(),
       };
-      if changed.iter().any(|(path, _)| differ.contains(path)) {
-        return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", said(&committed)));
-      }
-      // Git took every file it was given for what its commit has (a clean filter, `ident`): so
-      // does nv from here on, and `nv status` stops calling them recorded and not published.
+      // A file new to Git is not its commit's, and `git diff HEAD` leaves out a file Git does not
+      // track (PR 46's review).
       let tree = match ws.base {
         Some(base) => root_of(store, &base)?,
         None => None,
       };
       let mut same = Vec::new();
       for (path, now) in &changed {
-        let committed = match tree {
+        let theirs = match tree {
           Some(tree) => crate::manifest::lookup(store, tree, path)?,
           None => None,
         };
-        if let (Some(now), Some(committed)) = (now, committed) {
-          same.push((path.clone(), *now, committed));
+        if differ.contains(path) || (now.is_some() && theirs.is_none()) {
+          return Err(format!(
+            "Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}",
+            said(&committed)
+          ));
+        }
+        // Git took every file it was given for what its commit has (a clean filter, `ident`): so
+        // does nv, for as long as Git, asked again each time the note is read, still does.
+        if let (Some(now), Some(theirs)) = (now, theirs) {
+          same.push((path.clone(), *now, theirs));
         }
       }
       note_same(store, ws, same)?;

@@ -397,12 +397,15 @@ There Git is Git:
   both), as it does for files Git found nothing to commit in once Git has
   said, by `git diff`, that they are the commit's: `nv status`,
   `nv since <dir> base` and `nv commit` do not call them changed, as Git
-  does not. The note holds a hash of Git's rules for those files (its
-  filters and line-ending settings, and their attributes as `git
-  check-attr` gives them); once the rules are not what they were, nothing
-  in it is believed. Reading the note costs two Git processes, and
-  following a commit where a filter may be configured two more (a global
-  Git LFS is one); neither is measured.
+  does not. Each time the note is read, Git is asked again, of its files
+  alone, which differ from its commit (`git diff HEAD`), and a file Git
+  says differs is a change: so the note follows Git's rules as they are
+  now, the filters and line endings of every configuration, their
+  attributes, and what a filter reads beyond them (a script it runs), and
+  as Git does, it takes a file nothing touched as its index has it.
+  Reading the note costs one Git process (and the filter, for a file that
+  was touched), and following a commit where a filter may be configured
+  two more (a global Git LFS is one); neither is measured.
 - **What the user staged is the user's.** If the user has staged nothing,
   the commit is the plain one of the whole index. If they have, it is a
   commit of nv's paths only (`--only`), and their staging is left. A

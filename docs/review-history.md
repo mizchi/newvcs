@@ -2384,3 +2384,15 @@ content is missing and, beside that, that a fetch failed. The
 documentation said Git syncs its loose objects (by default it syncs its
 packs), and that a server refuses a directory handed over that holds an
 old `gi7eba~1` link, where it is the fetch of one that fails.
+
+The bot also found that a hash of the rules missed what a filter reads
+beyond them: with the script `sed -f` runs changed, Git took the touched
+file for a change and nv did not. The note is now checked by asking Git
+(`git diff HEAD`, of the noted files alone) each time it is read, which
+replaces the hash and its two processes with one. In the same look,
+a hook that said "nothing to commit" and failed over a file new to Git
+was still taken for a commit with nothing in it (`git diff HEAD` lists
+no untracked file): a file the commit does not have is now a change Git
+refused. A hook that put a file back as committed no longer makes the
+edit it undid pass for the commit's, since the note is asked of Git
+again.
