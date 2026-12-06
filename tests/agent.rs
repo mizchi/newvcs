@@ -299,6 +299,42 @@ fn a_watcher_spends_nothing_while_nothing_is_written() {
   assert!(spent <= 2, "the watcher spent {spent} ticks of CPU in 2 s with nothing written");
 }
 
+/// A command given `--recorded` says how long it took, the wait for the watcher included
+/// (dogfooding: `nv commit --recorded` printed the time after the wait, a few milliseconds of a
+/// command that took far longer). A watcher stopped in its tracks is waited for to the limit.
+#[cfg(unix)]
+#[test]
+fn a_time_said_includes_the_wait_for_the_watcher() {
+  let dir = workspace("watch-time");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV watch . --start");
+  let said = ok(
+    &dir,
+    "kill -STOP $(cat .nv/watch.pid) && echo a2 > a.txt && $NV commit . two --recorded 2>/dev/null; kill -CONT $(cat .nv/watch.pid)",
+  );
+  ok(&dir, "$NV watch . --stop");
+  let took: f64 =
+    said.split(" in ").nth(1).and_then(|rest| rest.split(" ms").next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+  assert!(took >= 2000.0, "the watcher was waited for two seconds, and the commit said {took} ms: {said}");
+}
+
+/// On Linux the events of writes come in the order they were made, so a question to the watcher
+/// is answered once its own event is read, however busy the workspace is: it waited for 25 ms
+/// without an event, and a file written every few milliseconds kept every command given
+/// `--recorded` waiting to its limit, and then walking.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_a_watcher_answers_while_writes_go_on() {
+  let dir = workspace("watch-busy");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . start && $NV watch . --start");
+  let said = text(&sh_with(
+    &dir,
+    "( i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo $i > busy.log; perl -e 'select(undef,undef,undef,0.005)'; done ) & busy=$!; perl -e 'select(undef,undef,undef,0.1)'; echo a2 > a.txt; $NV since . start --recorded; kill $busy; wait",
+    "",
+  ));
+  ok(&dir, "$NV watch . --stop");
+  assert!(said.contains("M a.txt") && !said.contains("has not caught up"), "{said}");
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");
@@ -915,7 +951,8 @@ fn a_marker_at_the_end_of_a_crlf_line_is_a_marker() {
   for commit in ["$NV commit . both", "$NV git commit -qam both"] {
     let out = sh_with(&dir, commit, "");
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains("both versions") && said.contains("a.txt"), "`{commit}` took the file: {said}");
+    // No sync left it: refused for the markers, without saying a sync left them.
+    assert!(!out.status.success() && said.contains("markers") && said.contains("a.txt"), "`{commit}` took the file: {said}");
   }
   // A line that goes on after the name is not one of a sync's.
   ok(&dir, "printf '<<<<<<< yours truly\\r\\n>>>>>>> theirs too\\r\\n' > a.txt && $NV commit . text");
@@ -1779,6 +1816,10 @@ fn a_snapshot_killed_at_any_moment_leaves_every_state_it_reached_named() {
   }
   for line in ok(&dir, "$NV log .").lines() {
     assert_eq!(line.split_whitespace().nth(2).map(str::len), Some(64), "{line}");
+    // The time is read by people (dogfooding: milliseconds since 1970 were not): UTC, one word.
+    let at = line.split_whitespace().next().unwrap_or_default().as_bytes();
+    let shape = b"0000-00-00T00:00:00.000Z";
+    assert!(at.len() == shape.len() && at.iter().zip(shape).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == s }), "{line}");
   }
   // Every file written is in some state the log names: going back loses none of them.
   ok(&dir, "$NV snapshot . >/dev/null; $NV restore . green >/dev/null");

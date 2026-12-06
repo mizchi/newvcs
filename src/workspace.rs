@@ -1286,11 +1286,16 @@ fn refuse_sync_markers_in(store: &mut Store, ws: &Workspace, state: Option<Id>) 
   if found.is_empty() {
     return Ok(());
   }
-  Err(format!(
-    "these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
-    found.join(", "),
-    crate::drivers::MEANT
-  ))
+  // Files the last sync left with both versions are said to be so; others only have lines that
+  // look like its markers (dogfooding: an example quoting them was said to hold both versions).
+  let unsettled = unsettled(ws);
+  if found.iter().any(|path| unsettled.contains(path)) {
+    return Err(format!(
+      "these still hold both versions between <<<<<<< and >>>>>>> markers, from the last sync: {}\nEdit them to what they should be, then commit.",
+      found.join(", ")
+    ));
+  }
+  Err(crate::drivers::marked_said(&found.join(", ")))
 }
 
 /// The bytes of a regular file at `path` itself: `None` for a link (not followed), a pipe or a
@@ -4567,15 +4572,20 @@ fn joined_rest(first: &[u8], second: &[u8]) -> Vec<u8> {
 /// The commits a sync put on the tip with nothing in them until the files it held out of them
 /// are settled: what a settling made a commit of its own would leave empty.
 pub fn waiting_on_settling(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
+  Ok(left_empty(store, ws)?.into_iter().map(|(_, subject)| subject).collect())
+}
+
+/// The same, as each commit and its subject, oldest first.
+pub fn left_empty(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, String)>> {
   let Some(into) = settles_into(&ws.root) else { return Ok(Vec::new()) };
   let from = made_from(ws);
   Ok(
     pending(store, ws)?
       .into_iter()
       .filter(|(id, c)| c.changes.is_empty() && (from.contains_key(id) || *id == into))
-      .map(|(_, c)| {
+      .map(|(id, c)| {
         let said = String::from_utf8_lossy(&c.rest).into_owned();
-        said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string()
+        (id, said.split_once("\n\n").map_or("", |(_, m)| m).trim().lines().next().unwrap_or_default().to_string())
       })
       .collect(),
   )
@@ -4834,7 +4844,12 @@ pub fn complete_settling(
         other.join(", ")
       ));
     }
-    let settled: Vec<Change> = changes.into_iter().filter(|(path, _)| paths.contains(path)).collect();
+    // What was staged (`nv git add`, `mv`, `rm`) goes in with the settled files, as at Git's rebase
+    // stopped there; the rest stays as it is (dogfooding: a rename staged with the settling stayed
+    // out, and the commit named the new name in a file it settled).
+    let staged = staged_paths(&ws.root);
+    let settled: Vec<Change> = changes.into_iter().filter(|(path, _)| paths.contains(path) || staged.contains(path)).collect();
+    let other: Vec<String> = other.into_iter().filter(|path| !staged.contains(&path.as_bytes().to_vec())).collect();
     return Ok(complete_settling_staged(store, ws, settled, author, reword)?.map(|id| (id, other)));
   }
   // Nothing changed against the commit the sync made: the files held out were settled to what it has.

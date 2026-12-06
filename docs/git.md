@@ -37,7 +37,8 @@ refused as it was written:
 | `reset` | `--soft` `--mixed` `--hard` `-q`, a revision or paths |
 | `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
-| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%` |
+| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%`. `-p` (`--patch`), `--stat`, `--name-only` or `--name-status` for each commit (a merge shows none, as Git's default); `-S <text>`; paths after `--`, or named without it, simplified as Git's default (a merge with the same at those paths as a parent is followed down that parent alone) |
+| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Not a file with changes not committed (`blame HEAD -- <file>` blames it as committed), nor across a commit that moved it, which Git follows |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
 | `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
@@ -240,8 +241,8 @@ Where it is not Git even inside those commands:
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
-it: `diff HEAD`, `diff <path>`, `log -p`, `log -- <path>`, `stash`,
-`rebase`, `cherry-pick`, `blame`, `switch -`, a detached `HEAD`. A
+it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
+`rebase`, `cherry-pick`, `blame -L`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -336,7 +337,15 @@ all of Git has it by keeping Git in the directory.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
 - Patches come from a plain shortest-edit diff. Where Git's heuristics pick
-  among equally short ones, the lines shown can differ.
+  among equally short ones, the lines shown can differ, and so can the
+  commit `blame` puts a line on, which follows from the same diff. On this
+  repository's 327 commits: `log -p -- <file>` and `blame` gave Git's bytes
+  for `src/watch.rs` and `docs/review-history.md`; `blame` put 12 to 35
+  lines of 3,000 to 7,000 elsewhere in `src/main.rs`, `src/remote.rs`,
+  `src/gitcli.rs` and `tests/remote.rs`, lines a block moved past (a `}`, an
+  empty line). `log -- src/watch.rs` took 18 ms where Git took 22 to 29,
+  `blame` of it 22 ms against 36, `blame src/gitcli.rs` 81 ms against 215
+  (the `fast` build, a 4-core Linux VM).
 
 ## Sharing a directory with Git
 

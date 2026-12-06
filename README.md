@@ -117,8 +117,9 @@ nv help [command | all], nv --version     the everyday commands; one command; al
 
 A state is a name given with `nv mark`, `base` (the last commit), `pushed`
 (the ref's tip when the workspace last looked), `before-sync` (where the
-workspace stood before its last `nv sync`), `~N` (N recorded states ago)
-or the start of an id. An option a command does not take is an error,
+workspace stood before its last `nv sync`), `~N` (the state recorded N
+before the newest one, `~0`; restores and syncs are not counted) or the
+start of an id. An option a command does not take is an error,
 not something ignored: `--recoded` for `--recorded` would otherwise quietly
 do the slow thing.
 

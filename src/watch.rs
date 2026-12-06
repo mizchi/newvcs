@@ -23,6 +23,9 @@ use crate::{Result, hex};
 const QUIET: Duration = Duration::from_millis(25);
 /// However long a burst goes on, it is recorded at least this often.
 const AT_MOST: Duration = Duration::from_millis(250);
+/// Whether the events of writes arrive in the order the writes were made (inotify keeps one
+/// queue for every directory it watches; FSEvents does not keep the order).
+const ORDERED: bool = cfg!(target_os = "linux");
 
 /// Watch a workspace until killed. Prints `watching <dir>` once events are
 /// being received, then a line for every snapshot taken.
@@ -311,6 +314,23 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
     }
     let started = Instant::now();
     while started.elapsed() < AT_MOST {
+      // On Linux inotify queues the events of every directory watched in the order the writes
+      // were made, and they are handed on in that order: once a question's own event is here,
+      // so is that of every write made before it was asked. What is queued is taken, and the
+      // question answered, without waiting for the writes to pause (dogfooding: a command given
+      // `--recorded` waited 25 ms for every answer, and to its limit while a file was written
+      // every few milliseconds). Elsewhere (FSEvents) the order is not kept: a pause is waited for.
+      if ORDERED && !asked.is_empty() {
+        loop {
+          match events.try_recv() {
+            Ok(event) => take(&mut paths, &mut asked, event),
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+          }
+        }
+        quiet = true;
+        break;
+      }
       match events.recv_timeout(QUIET) {
         Ok(event) => take(&mut paths, &mut asked, event),
         Err(RecvTimeoutError::Timeout) => {

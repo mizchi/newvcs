@@ -117,6 +117,14 @@ fn lengths(root: &Path, path: &[u8]) -> [Option<usize>; 2] {
 }
 
 /// What a refusal over `holds_both` adds: how a file that is meant to hold such lines says so.
+/// What a refusal of files with a sync's markers in them says: that they have such lines, not
+/// that a sync left them (dogfooding: an example quoting them was said to hold both versions).
+pub fn marked_said(paths: &str) -> String {
+  format!(
+    "these have lines that are the markers a sync writes where it cannot merge (<<<<<<< yours ... >>>>>>> theirs): {paths}\nIf a sync left them, edit them to what they should be, then commit. {MEANT}"
+  )
+}
+
 pub const MEANT: &str = "A file that is meant to hold such lines says so as it does to Git: `<path> conflict-marker-size=<another length>` in `.gitattributes`, and markers of seven are text there.";
 
 /// The attribute files that are not of the tree: Git's own beside the workspace, and the user's

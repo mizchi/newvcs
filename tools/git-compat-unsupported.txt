@@ -7,7 +7,6 @@ rebase side
 cherry-pick side
 revert HEAD
 stash
-blame a.txt
 clean -fd
 submodule status
 worktree list
@@ -38,8 +37,9 @@ diff --numstat
 show --numstat
 diff --word-diff
 log --graph
-log --stat
-log -p
+log -S ''
+log -p --stat
+blame -L 1,2 a.txt
 log --all
 log --author=someone
 commit --fixup HEAD

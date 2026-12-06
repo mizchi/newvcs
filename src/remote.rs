@@ -718,6 +718,43 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
   Ok(done)
 }
 
+/// Beside Git, a commit of this workspace's own that a sync left with nothing in it until the
+/// files it held out are settled, and those files committed after it by Git (`git commit -a`):
+/// pushed, the empty commit would be on the ref under a message that says what it did not do
+/// (dogfooding). Refused, with the line that folds what came after it into it, under its message.
+fn not_left_empty(store: &mut Store, ws: &Workspace) -> Result<()> {
+  if !crate::colocated::shared(&ws.root) {
+    return Ok(());
+  }
+  let empty = workspace::left_empty(store, ws)?;
+  let Some((id, subject)) = empty.first() else { return Ok(()) };
+  // Something after it: what settled the files. Nothing after it, and the settling is still to commit.
+  if workspace::pending(store, ws)?.last().is_some_and(|(last, _)| last == id) {
+    return Err(format!(
+      "the push was refused: {subject} holds nothing until the files the last sync held out of it are settled. Settle them, `git add` them and `git commit --amend --no-edit`, and push again"
+    ));
+  }
+  let named = crate::git::git_id_of(store, id)
+    .map(|oid| hex(&oid))
+    .map_err(|why| format!("the push was refused: {subject} holds nothing, and its Git id is not known: {why}"))?;
+  let short = &named[..7];
+  Err(format!(
+    "the push was refused: {} {} nothing, the files the last sync held out of {} having been committed after {}: {}. Fold everything after the first into it, under its message, and push again:\n  $ git reset --soft {short}~1 && git commit -q -C {short}",
+    if empty.len() == 1 { "this commit of yours" } else { "these commits of yours" },
+    if empty.len() == 1 { "holds" } else { "hold" },
+    if empty.len() == 1 { "it" } else { "them" },
+    if empty.len() == 1 { "it" } else { "them" },
+    empty
+      .iter()
+      .map(|(id, subject)| match crate::git::git_id_of(store, id) {
+        Ok(oid) => format!("{subject} ({})", &hex(&oid)[..7]),
+        Err(_) => subject.clone(),
+      })
+      .collect::<Vec<_>>()
+      .join(", ")
+  ))
+}
+
 fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, finished: &mut Option<Synced>) -> Result<Pushed> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
@@ -726,6 +763,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   *finished = resume(store, ws, &url, author)?;
   settled(store, ws)?;
+  not_left_empty(store, ws)?;
   let mut done = Pushed::default();
   // The last push was not heard back from, and may have landed: where the workspace stands is
   // asked for, not taken from what it last heard, so that what landed is not sent again (the
@@ -788,7 +826,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
         // not pushed are made one again, with the file settled.
         let back = chain.len();
         return Err(format!(
-          "`{}` holds both versions between the markers a sync leaves, in a commit not pushed yet. Nothing was sent.\nA commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again. {}",
+          "`{}` has lines that are the markers a sync writes where it cannot merge, in a commit not pushed yet. Nothing was sent.\nIf a sync left them, a commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again. {}",
           String::from_utf8_lossy(path),
           crate::drivers::MEANT
         ));

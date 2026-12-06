@@ -2435,6 +2435,41 @@ found, and fixed here, each with a test that failed first:
   said `nv status` lists what changed since the last commit, where it
   lists what no snapshot has yet.
 
+Fixed after, each with a test that failed first:
+
+- Beside Git, a sync that clashed left Git on the commit the clash came
+  from, emptied of the files it held out, and `git commit -am` then
+  pushed the empty commit. `nv push` now refuses a commit left empty
+  that way and says how to fold the settling into it (`git commit
+  --amend --no-edit`, or a soft reset and `git commit -C` where it is not
+  the last), and the sync and `nv commit` say the same.
+- Settling with `nv commit` and no message left out a rename staged with
+  it: staged paths now go into the settling.
+- After a clash over edits never committed, `nv pending` and the sync
+  said the settled files went into a commit there was none of; they say
+  now that a message is needed.
+- `nv git status` with no Git beside it and no branch said "Your branch
+  is up to date"; `nv git branch` printed nothing. It says it is on no
+  branch, and only that.
+- A file that quotes a sync's markers is refused in words that do not
+  say a sync left them (a file the last sync did leave is still said to
+  hold both versions), and `nv git commit` refuses either with exit 125
+  and "not supported", not Git's `fatal:`.
+- `nv git log` takes `-p`, `--stat`, `--name-only`, `--name-status`,
+  `-S <text>` and paths, simplified as Git's default; `nv git blame`
+  answers for a file as committed (cases 109 and 110).
+- `nv log` printed milliseconds since 1970; it prints the time in UTC,
+  one word. `nv push` with nothing to push says so; `nv fetch` that
+  found nothing, and `nv remote`, say what they did. A time a command
+  prints includes the wait for the watcher. The help's `~N` says that
+  restores and syncs are not counted. Getting started says how to begin
+  with `nv git init`.
+- On Linux a command given `--recorded` waited 25 ms for the watcher's
+  quiet, and to its limit while a file was written every few
+  milliseconds; the watcher answers now once it reads the question's own
+  event, inotify keeping the order of writes (32 ms to 6.4 ms;
+  [Writers that change files all day](agents.md)).
+
 What they found and is not fixed is in `TODO.md` under "From
 dogfooding". The one that cost most is that last: with a watcher, `nv
 status` is nearly always empty, and all three read it as nothing to

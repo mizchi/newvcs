@@ -192,9 +192,19 @@ directories it lists), so each snapshot brought on the next. Measured on a
 builds, before and after it takes only writes: idle, 258 and 0 ticks of
 CPU in 3 s; `nv since --recorded` after a write, 98 and 33 ms (median of
 11), where the same command walking the tree takes 6 to 7 ms. The 25 ms
-left over is the quiet the watcher waits for before it says it has caught
-up, which on Linux, where inotify keeps events in order, may be more than
-is needed.
+left over was the quiet the watcher waited for before it said it had
+caught up. On Linux inotify keeps the events of every directory in one
+queue, in the order the writes were made, and `notify` hands them on in
+that order: once the watcher reads the event of a question, the events of
+every write made before it are read too, so it answers then, without
+waiting for a pause (on macOS, where FSEvents keeps no order, it still
+waits for one). A write followed at once by `nv since --recorded`, 200
+files, a 4-core Linux VM: 32.1 ms before, 6.4 ms after (median of 40;
+release build before, the `fast` profile after). A file written every
+5 ms no longer keeps such a command waiting to its two-second limit and
+then walking. Checked against a walk after each of 100 bursts of up to
+2,000 writes, removals, directory renames and writes from other
+processes: no difference.
 
 ### Checkpoints: what the tests passed on
 

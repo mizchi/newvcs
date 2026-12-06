@@ -399,9 +399,10 @@
 - Nothing searches the snapshots for the one that broke a test.
 - The watcher has been run at length on macOS; on Linux by the tests and
   by one round of agents dogfooding it, which found it never idle (fixed;
-  [Writers that change files all day](agents.md)). On Linux a command given
-  `--recorded` waits about 25 ms for a running watcher to say it has
-  caught up, where a walk of a small tree takes less.
+  [Writers that change files all day](agents.md)). On macOS a command
+  given `--recorded` waits about 25 ms for a running watcher to say it
+  has caught up (FSEvents keeps no order, so a pause in the writes is
+  waited for), where a walk of a small tree takes less.
   Copy-on-write clones are APFS's, and Btrfs's and XFS's through
   `cp --reflink=auto`: on another file system (ext4) a checkout or fork
   copies, keeping the times files were written, so that the index that

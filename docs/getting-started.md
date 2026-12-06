@@ -25,11 +25,34 @@ here, in a fresh copy of the repository. `nv --version` says it is
 there, `nv help` lists the everyday commands, `nv help all` every one,
 and `nv help <command>` one.
 
+## Start with nothing
+
+`nv git init` starts a workspace with no Git beside it and a store of its
+own inside it (`.nv/store`); in it, `nv git` answers Git's commands
+itself:
+
+```bash
+nv git init -q -b main fresh
+cd fresh
+printf '# Fresh\n' > README.md
+nv commit . "First commit"
+nv git log --oneline
+cd ..
+```
+
+```
+85fa7c5ca1fbd2d2373d0b05911c94da50c392034b6e0b0a2de782a650bdf9f1 in 5 ms
+af115cd First commit
+```
+
+The rest of this page starts from a Git repository instead, which is
+where most projects are.
+
 ## Bring in a Git repository
 
-nv has no `init`: a project starts as a Git repository, and nv either
-imports its history into a store of its own or adopts the repository in
-place. Here is a toy one:
+A project that is a Git repository already is either imported, its
+history copied into a store of nv's, or adopted in place. Here is a toy
+one:
 
 ```bash
 git init -q -b main hello
@@ -281,6 +304,7 @@ nv push alice
 ```
 
 ```
+`alice` follows `main` on http://localhost:8799/dog/hello-walk-b: `nv sync` catches up with it, `nv push` publishes to it
   1  git e3e5045  nv 5663ef4b31e9  Add farewell  (conditions not run on it)
        M greet.py
   2  git d102f3f  nv 4740bd06396c  Add a script that greets the world  (conditions not run on it)
@@ -290,7 +314,7 @@ pushed 2 commits: 2 as they were, 0 put on a newer tip; `main` on http://localho
 2 file contents sent; nothing else came from the ref in 1042 ms
 ```
 
-The second line matters. The commits imported from Git are not sent: the
+The line that begins `` `main` begins on `` matters. The commits imported from Git are not sent: the
 ref starts on top of them. So a second workspace cannot be made with
 `nv clone`, which says so:
 
@@ -314,6 +338,7 @@ nv sync bob
 
 ```
 2 files, 0.0 MB, 0 blobs read from the store, in 9 ms
+`bob` follows `main` on http://localhost:8799/dog/hello-walk-b: `nv sync` catches up with it, `nv push` publishes to it
 caught up 2 commits: 2 files written, 0 removed, 0 contents fetched, 0 changes outside the view left alone in 1042 ms
 ```
 
@@ -456,8 +481,8 @@ pushed 1 commit: 0 as they were, 1 put on a newer tip (yours: b47156b); `main` o
 ## Go back
 
 Every snapshot, commit, sync and restore is in the workspace's log,
-`nv log .`, oldest first (the first column is the time in milliseconds
-since 1970). Name a state you may want again with `nv mark`:
+`nv log .`, oldest first (the first column is the time, in UTC). Name a
+state you may want again with `nv mark`:
 
 ```bash
 cd alice

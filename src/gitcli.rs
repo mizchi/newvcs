@@ -1117,16 +1117,7 @@ fn date(seconds: i64, zone: &str) -> String {
   let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
   let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
   let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
-  // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-  let z = days + 719_468;
-  let era = z.div_euclid(146_097);
-  let doe = z.rem_euclid(146_097);
-  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let day = doy - (153 * mp + 2) / 5 + 1;
-  let month = if mp < 10 { mp + 3 } else { mp - 9 };
-  let year = yoe + era * 400 + (month <= 2) as i64;
+  let (year, month, day) = crate::civil(days);
   let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
   let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(month - 1) as usize];
   format!("{weekday} {name} {day} {:02}:{:02}:{:02} {year} {zone}", secs / 3600, secs % 3600 / 60, secs % 60)
@@ -1167,9 +1158,29 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
     ],
   ),
   ("status", &["--porcelain", "--short", "-s", "-b", "--branch", "-sb", "-bs"]),
-  ("log", &["--oneline", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "-n=", "-n#", "-#", "--"]),
+  (
+    "log",
+    &[
+      "--oneline",
+      "--format=*",
+      "--pretty=format:*",
+      "--pretty=tformat:*",
+      "-n=",
+      "-n#",
+      "-#",
+      "-p",
+      "--patch",
+      "--stat",
+      "--name-only",
+      "--name-status",
+      "-S=",
+      "-S*",
+      "--",
+    ],
+  ),
   ("show", &["--name-status", "--name-only", "--stat", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "--"]),
   ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--diff-filter=*", "--"]),
+  ("blame", &["--"]),
   ("rev-parse", &["--short", "--abbrev-ref", "--show-toplevel"]),
   ("cat-file", &["-t", "-p", "-e"]),
   ("ls-tree", &["-r", "--name-only"]),
@@ -1827,6 +1838,7 @@ fn answered(args: &[String]) -> i32 {
     "commit" => commit(open()?, &rest),
     "status" => status(open()?, &rest),
     "log" => log(open()?, &rest),
+    "blame" => blame(open()?, &rest),
     "show" => show(open()?, &rest),
     "diff" => diff_command(open()?, &rest),
     "rev-parse" => rev_parse(open()?, &rest),
@@ -3146,6 +3158,17 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       out(as_commit_says(long_status(&mut repo, &lines, &untracked)?).as_bytes());
       return Ok(1);
     }
+    if let Some(refusal) = markers_refused(&mut repo, &staged)? {
+      for (path, was) in &notes_before {
+        match was {
+          Some(bytes) => crate::write_whole(path, bytes)?,
+          None => {
+            let _ = std::fs::remove_file(path);
+          }
+        }
+      }
+      return Err(refusal);
+    }
     let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
       Ok(done) => done,
       Err(why) => return fatal(128, format!("fatal: {why}")),
@@ -3203,24 +3226,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let changes: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
   // A file holding both versions between the markers a sync writes is not published, as `nv
   // commit` does not publish it (the oracle of formal/stop: `commit -a` published them).
-  let mut marked = Vec::new();
-  for (path, entry) in &changes {
-    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
-    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
-    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
-      marked.push(String::from_utf8_lossy(path).into_owned());
-    }
-  }
-  if !marked.is_empty() {
+  if let Some(refusal) = markers_refused(&mut repo, &changes)? {
     repo.set_staged(&staged_before)?;
-    return fatal(
-      128,
-      format!(
-        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
-        marked.join(", "),
-        crate::drivers::MEANT
-      ),
-    );
+    return Err(refusal);
   }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
     // There is nothing to commit, and why is what status says: of the index as the commit
@@ -3476,7 +3484,9 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push_str("\nNo commits yet\n\n");
   }
   let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-  match upstream(repo)? {
+  // On no branch, Git says nothing of one followed.
+  let followed = if repo.branch().is_some() { upstream(repo)? } else { None };
+  match followed {
     Some(Upstream { ahead, behind, server: Some(url), name }) => {
       let name = name.strip_prefix("origin/").unwrap_or(&name);
       let there = format!("'{name}' at {url}");
@@ -3736,46 +3746,59 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       limit = count(arg.trim_start_matches("-n").trim_start_matches('-'))?;
     }
   }
-  // `--` with nothing after it says only that what came before is a revision; what comes after it
-  // are paths, which a log is not kept to here (but a path outside is Git's refusal).
-  let dashes = args.iter().position(|a| *a == "--");
-  if let Some(at) = dashes
-    && at + 1 < args.len()
-  {
-    for path in &args[at + 1..] {
-      repo.inside(path)?;
-    }
-    return unsupported("log` of paths");
+  // What each commit shows of what it changed: nothing, or a diff, a stat or the names.
+  let patched = has(args, "-p") || has(args, "--patch");
+  let listing = ["--stat", "--name-only", "--name-status"].iter().any(|o| has(args, o));
+  if patched && listing {
+    return unsupported("log -p` with a stat or names (two ways of listing at once)");
   }
-  let from = match positional("log", &args[..dashes.unwrap_or(args.len())])[..] {
+  let showing = patched || listing;
+  // `-S <text>`: only commits where the times the text is in a file changed, as Git's pickaxe.
+  let pickaxe: Option<Vec<u8>> = args.iter().enumerate().find_map(|(i, a)| match *a {
+    "-S" => args.get(i + 1).map(|t| t.as_bytes().to_vec()),
+    a => a.strip_prefix("-S").filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec()),
+  });
+  // An empty text is a bug in Git 2.43 (it aborts): refused here, not answered.
+  if pickaxe.as_ref().is_some_and(|t| t.is_empty()) {
+    return unsupported("log -S` of an empty text");
+  }
+  // Revisions, then paths: after `--`, or else names that are files and not revisions.
+  let (revisions, within) = match args.iter().position(|a| *a == "--") {
+    Some(_) => revisions_and_paths(&repo, "log", args)?,
+    None => revisions_then_paths(&mut repo, positional("log", args))?,
+  };
+  let from = match revisions[..] {
     [] => None,
     [from] => Some(from),
-    _ => return unsupported("log` of more than one revision, or of paths"),
+    _ => return unsupported("log` of more than one revision"),
   };
   if repo.ws.head.is_none() && from.is_none() {
     let branch = repo.branch().unwrap_or_default();
     return fatal(128, format!("fatal: your current branch '{branch}' does not have any commits yet"));
   }
-  if let Some(named) = from
-    && dashes.is_none()
-    && repo.names_on_disk(named)
-  {
-    if repo.resolve_any(named).is_err() {
-      return unsupported("log` of paths");
-    }
-    return fatal(
-      128,
-      format!(
-        "fatal: ambiguous argument '{named}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
-      ),
-    );
-  }
+  let dashes = has(args, "--");
   let start = repo.resolve(from.unwrap_or("HEAD")).map_err(|f| match (dashes, from) {
-    (Some(_), Some(from)) => bad_revision(from, f),
+    (true, Some(from)) => bad_revision(from, f),
     _ => f,
   })?;
   // From here on only the store is read, and a history may be long: the workspace is let go of.
   repo.let_go();
+  let within = within.as_deref();
+  // Whether two trees have the same at every path given: a directory's id says all below it.
+  let same_at = |store: &mut Store, a: Option<Id>, b: Option<Id>, paths: &[Vec<u8>]| -> Res<bool> {
+    for path in paths {
+      let at = |store: &mut Store, root: Option<Id>| -> Res<Option<(u32, Id)>> {
+        Ok(match root {
+          Some(root) => lookup(store, root, path)?.map(|e| (e.mode, e.id)),
+          None => None,
+        })
+      };
+      if at(store, a)? != at(store, b)? {
+        return Ok(false);
+      }
+    }
+    Ok(true)
+  };
   // Newest first by committer date; of two made at the same second, the one reached first.
   let mut queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id)> = Default::default();
   let mut seen = std::collections::HashSet::new();
@@ -3789,10 +3812,59 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Ok(())
   };
   push(&mut repo.store, &mut queue, start)?;
+  let oneline =
+    args.iter().rev().find(|a| **a == "--oneline" || a.starts_with("--format=") || a.starts_with("--pretty=")) == Some(&"--oneline");
   let mut shown = 0;
   while let Some((_, _, id)) = queue.pop() {
     if shown == limit {
       break;
+    }
+    let parents = Commit::parents_of(&mut repo.store, &id)?;
+    let root = root_of(&mut repo.store, &id)?;
+    // Kept to paths, as Git simplifies a history by default: a commit with the same at those
+    // paths as a parent is not shown, and a merge with the same as one of its parents is
+    // followed down that parent alone.
+    let mut follow = parents.clone();
+    let mut relevant = true;
+    if let Some(paths) = within {
+      let mut roots = Vec::with_capacity(parents.len());
+      for p in &parents {
+        roots.push(root_of(&mut repo.store, p)?);
+      }
+      if parents.is_empty() {
+        relevant = !same_at(&mut repo.store, None, root, paths)?;
+      } else {
+        for (p, parent_root) in parents.iter().zip(&roots) {
+          if same_at(&mut repo.store, *parent_root, root, paths)? {
+            relevant = false;
+            follow = vec![*p];
+            break;
+          }
+        }
+      }
+    }
+    for p in follow {
+      push(&mut repo.store, &mut queue, p)?;
+    }
+    if !relevant {
+      continue;
+    }
+    // What it changed against its first parent, where that is shown or searched; a merge shows
+    // nothing of its own, and is not searched.
+    let mut changes = Vec::new();
+    if (showing || pickaxe.is_some()) && parents.len() <= 1 {
+      let from = match parents.first() {
+        Some(p) => root_of(&mut repo.store, p)?,
+        None => None,
+      };
+      changes = between_within(&mut repo, from, root, within)?;
+    }
+    if let Some(text) = &pickaxe {
+      let count = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.windows(text.len()).filter(|w| *w == text.as_slice()).count());
+      changes.retain(|c| count(&c.old) != count(&c.new));
+      if changes.is_empty() {
+        continue;
+      }
     }
     if shown > 0 && (format.is_none() || (separates && format != Some(""))) {
       println!();
@@ -3803,12 +3875,215 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if format.is_some() && !separates && !(format == Some("") && text.is_empty()) {
       println!();
     }
-    shown += 1;
-    for p in Commit::parents_of(&mut repo.store, &id)? {
-      push(&mut repo.store, &mut queue, p)?;
+    if showing && !changes.is_empty() {
+      // Before what it changed, an empty line, except after `--oneline` or a format that is
+      // empty; after a format that separates, the newline that ends its line.
+      if format != Some("") && !oneline {
+        println!();
+      }
+      out(&rendered(args, &changes)?);
     }
+    shown += 1;
   }
   Ok(0)
+}
+
+/// Files among `changes` that hold the markers a sync writes, refused as what `nv git commit`
+/// does not do (Git commits them): with exit 125 and nv's words, not Git's. Files the last sync
+/// left with both versions are said to be so; others only have lines that look like markers.
+fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
+  let mut marked = Vec::new();
+  for (path, entry) in changes {
+    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
+    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
+    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
+      marked.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  if marked.is_empty() {
+    return Ok(None);
+  }
+  let unsettled = workspace::unsettled(&repo.ws);
+  let message = if marked.iter().any(|path| unsettled.contains(path)) {
+    format!(
+      "nv: `git commit` of files the last sync left with both versions in them, between <<<<<<< and >>>>>>> markers, is not supported: {}\nEdit them to what they should be, then commit.",
+      marked.join(", ")
+    )
+  } else {
+    let said = crate::drivers::marked_said(&marked.join(", "));
+    format!(
+      "nv: `git commit` of files with a sync's markers in them is not supported: {}\n{}",
+      marked.join(", "),
+      said.split_once('\n').map_or("", |(_, rest)| rest)
+    )
+  };
+  Ok(Some(Fail { code: UNSUPPORTED, message }))
+}
+
+/// `blame <file>`, `blame <rev> [--] <file>`: for each line, the commit that last changed it. As
+/// Git does without `-M` or `-C`: a commit's lines that a parent has, by a diff of the two, are that
+/// parent's to answer for, the first parent first; a parent with the very same file takes them all.
+/// What no parent has is the commit's. The diff is nv's (`textdiff`), not Git's engine: where
+/// several shortest diffs exist and Git's heuristics choose, a line can be put on another commit.
+fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
+  let (revisions, paths) = if has(args, "--") {
+    revisions_and_paths(&repo, "blame", args)?
+  } else {
+    match positional("blame", args)[..] {
+      [file] => (vec![], Some(vec![repo.inside(file)?])),
+      [rev, file] => (vec![rev], Some(vec![repo.inside(file)?])),
+      _ => return unsupported("blame` of other than one file"),
+    }
+  };
+  let path = match (revisions.len(), paths.as_deref()) {
+    (0 | 1, Some([path])) => path.clone(),
+    _ => return unsupported("blame` of other than one file, at one revision"),
+  };
+  let named = revisions.first().copied();
+  // With no revision Git blames the file as it is on disk, lines not committed among them:
+  // nv answers only for a file as it was committed.
+  if named.is_none()
+    && let Some(state) = repo.states_at(false, std::slice::from_ref(&path))?.get(&path)
+    && (state.index.map(|e| e.id) != state.head.map(|e| e.id) || !state.disk_is_index)
+  {
+    return unsupported("blame` of a file with changes not committed (`git blame HEAD -- <file>` blames it as committed)");
+  }
+  let start = repo.resolve(named.unwrap_or("HEAD")).map_err(|f| match named {
+    Some(named) => bad_revision(named, f),
+    None => f,
+  })?;
+  repo.let_go();
+  let file_at = |store: &mut Store, commit: &Id| -> Res<Option<Id>> {
+    Ok(match root_of(store, commit)? {
+      Some(root) => lookup(store, root, &path)?.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK).map(|e| e.id),
+      None => None,
+    })
+  };
+  let shown_path = String::from_utf8_lossy(&path).into_owned();
+  let Some(blob) = file_at(&mut repo.store, &start)? else {
+    return fatal(128, format!("fatal: no such path '{shown_path}' in {}", named.unwrap_or("HEAD")));
+  };
+  let read = |store: &mut Store, blob: &Id| -> Res<std::sync::Arc<Vec<u8>>> {
+    Ok(store.get(blob)?.ok_or_else(|| "a file is missing from the store".to_string())?)
+  };
+  let text = read(&mut repo.store, &blob)?;
+  let count = textdiff::lines(&text).len();
+  // Each commit still to answer: its file, and its lines as (line of the file blamed, line here).
+  let mut pending: Suspects = Default::default();
+  let mut queue: Queue = Default::default();
+  let mut reached = 0;
+  let mut blamed: Vec<Option<(Id, bool)>> = vec![None; count];
+  let mut hand =
+    |store: &mut Store, queue: &mut Queue, pending: &mut Suspects, commit: Id, blob: Id, lines: Vec<(usize, usize)>| -> Res<()> {
+      match pending.entry(commit) {
+        std::collections::hash_map::Entry::Occupied(mut was) => was.get_mut().1.extend(lines),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+          slot.insert((blob, lines));
+          let (_, rest) = Commit::told(store, &commit)?;
+          queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), commit));
+          reached += 1;
+        }
+      }
+      Ok(())
+    };
+  hand(&mut repo.store, &mut queue, &mut pending, start, blob, (0..count).map(|n| (n, n)).collect())?;
+  while let Some((_, _, commit)) = queue.pop() {
+    let Some((blob, mut lines)) = pending.remove(&commit) else { continue };
+    let parents = Commit::parents_of(&mut repo.store, &commit)?;
+    let mut theirs = Vec::with_capacity(parents.len());
+    for parent in &parents {
+      theirs.push(file_at(&mut repo.store, parent)?);
+    }
+    if let Some(at) = theirs.iter().position(|b| *b == Some(blob)) {
+      hand(&mut repo.store, &mut queue, &mut pending, parents[at], blob, lines)?;
+      continue;
+    }
+    // Git follows a file that a commit moved; nv does not, and says so rather than answer otherwise.
+    if !parents.is_empty() && theirs.iter().all(Option::is_none) {
+      let from = root_of(&mut repo.store, &parents[0])?;
+      let to = root_of(&mut repo.store, &commit)?;
+      if between(&mut repo, from, to)?.iter().any(|c| c.path == path && c.from.is_some()) {
+        return unsupported("blame` of a file across a commit that moved it");
+      }
+    }
+    let mine_bytes = read(&mut repo.store, &blob)?;
+    let mine = textdiff::lines(&mine_bytes);
+    for (parent, their_blob) in parents.iter().zip(&theirs) {
+      let Some(their_blob) = their_blob else { continue };
+      if lines.is_empty() {
+        break;
+      }
+      let their_bytes = read(&mut repo.store, their_blob)?;
+      let their_lines = textdiff::lines(&their_bytes);
+      let (removed, added) = textdiff::changed(&their_lines, &mine);
+      // Which line of the parent's each unchanged line of this commit's is.
+      let mut kept = vec![None; mine.len()];
+      let (mut i, mut j) = (0, 0);
+      while i < their_lines.len() && j < mine.len() {
+        if removed[i] {
+          i += 1;
+        } else if added[j] {
+          j += 1;
+        } else {
+          kept[j] = Some(i);
+          i += 1;
+          j += 1;
+        }
+      }
+      let (passed, stays): (Vec<_>, Vec<_>) = lines.into_iter().partition(|(_, here)| kept[*here].is_some());
+      lines = stays;
+      if !passed.is_empty() {
+        let passed = passed.into_iter().map(|(line, here)| (line, kept[here].unwrap_or(here))).collect();
+        hand(&mut repo.store, &mut queue, &mut pending, *parent, *their_blob, passed)?;
+      }
+    }
+    for (line, _) in lines {
+      blamed[line] = Some((commit, parents.is_empty()));
+    }
+  }
+  // Written as Git writes it: the commit (a root one marked `^`), the author, when, the line.
+  let mut said: std::collections::HashMap<Id, (String, String, String)> = Default::default();
+  for (id, _) in blamed.iter().flatten() {
+    if said.contains_key(id) {
+      continue;
+    }
+    let oid = repo.git_oid(id)?;
+    let (_, rest) = Commit::told(&mut repo.store, id)?;
+    let author = told(&rest).author;
+    let (name, _, seconds, zone) = who(&author);
+    said.insert(*id, (oid, name.to_string(), iso_date(seconds, zone)));
+  }
+  let widest = said.values().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
+  let digits = count.to_string().len();
+  let mut written = Vec::new();
+  for (n, line) in textdiff::lines(&text).into_iter().enumerate() {
+    let Some((id, root)) = blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
+    let (oid, name, when) = &said[&id];
+    let hash = if root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + 1].to_string() };
+    written.extend_from_slice(format!("{hash} ({name:<widest$} {when} {:>digits$}) ", n + 1).as_bytes());
+    written.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+      written.push(b'\n');
+    }
+  }
+  out(&written);
+  Ok(0)
+}
+
+/// Commits still to answer in a `blame`: each with its file, and its lines as (line of the file
+/// blamed, line in that commit's file).
+type Suspects = std::collections::HashMap<Id, (Id, Vec<(usize, usize)>)>;
+/// Commits newest first by committer date; of two made at the same second, the one reached first.
+type Queue = std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id)>;
+
+/// A date as `git blame` prints it: `2023-11-15 07:16:00 +0900`, in the zone it was made in.
+fn iso_date(seconds: i64, zone: &str) -> String {
+  let sign = if zone.starts_with('-') { -1 } else { 1 };
+  let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
+  let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
+  let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
+  let (year, month, day) = crate::civil(days);
+  format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} {zone}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 /// One side of a changed file: its mode, its bytes, and Git's id for them.
@@ -4951,6 +5226,11 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
     (None, _) if has(args, "--show-current") => println!("{}", repo.branch().unwrap_or_default()),
     (None, []) => {
       let current = repo.branch();
+      // On no branch, the commit is listed first as Git lists it where it cannot say where HEAD
+      // was detached (dogfooding: nothing was printed).
+      if current.is_none() && repo.ws.head.is_some() {
+        println!("* (no branch)");
+      }
       for name in repo.branches() {
         println!("{} {name}", if Some(&name) == current.as_ref() { '*' } else { ' ' });
       }
