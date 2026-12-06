@@ -326,8 +326,11 @@ fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   assert!(sh_with(&dir, "$NV hook claude", &event).status.success());
   assert!(ok(&dir, "$NV watch . --status").contains("watched by"));
   assert_eq!(ok(&dir, "$NV since . start --recorded"), "M a.txt\nA again.txt\nA down.txt");
-  // Stopped on purpose, it is not expected, and nobody starts it.
-  ok(&dir, "$NV watch . --stop");
+  // Stopped on purpose, it is not expected, and nobody starts it. What stopping did is said
+  // (dogfooding: "not watched", the words of a workspace nobody watched, read as a failure).
+  let stopped = ok(&dir, "$NV watch . --stop");
+  assert!(stopped.starts_with("stopped the watcher (process "), "{stopped}");
+  assert!(ok(&dir, "$NV watch . --stop").contains("no watcher was running"));
   assert!(ok(&dir, "$NV watch . --status").contains("not watched"));
   ok(&dir, "echo quiet > quiet.txt && $NV since . start --recorded");
   assert!(ok(&dir, "$NV watch . --status").contains("not watched"));

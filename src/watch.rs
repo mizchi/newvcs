@@ -110,8 +110,17 @@ pub fn start(root: &Path) -> Result<String> {
 pub fn stop(root: &Path) -> Result<String> {
   let meta = root.join(".nv");
   let _ = std::fs::remove_file(meta.join("watch.expected"));
+  let pid = std::fs::read_to_string(meta.join("watch.pid")).unwrap_or_default();
+  let was = alive(root);
   halt(root);
-  Ok(status(root))
+  if alive(root) {
+    return Err(format!("the watcher (process {}) did not stop: {}", pid.trim(), status(root)));
+  }
+  Ok(if was {
+    format!("stopped the watcher (process {}); not watched", pid.trim())
+  } else {
+    "no watcher was running; not watched".to_string()
+  })
 }
 
 /// Whether the watcher that is alive was started on another path than the workspace is at now:

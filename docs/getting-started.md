@@ -236,7 +236,7 @@ watched by process 7857
 watched by process 7857
 ```
 
-`nv watch . --stop` ends it, and answers `not watched`.
+`nv watch . --stop` ends it, and answers `stopped the watcher (process <pid>); not watched`.
 [Writers that change files all day](agents.md) has the watcher, the hook
 for agents, and checkpoints.
 
