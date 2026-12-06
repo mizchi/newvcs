@@ -107,6 +107,27 @@ fn body(response: ureq::Response) -> Result<Vec<u8>> {
 /// to do about it is the same wherever it was asked. The request bears the key this user has
 /// for its address, if there is one.
 fn send((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+  let started = std::time::Instant::now();
+  let done = send_untimed((method, url), payload);
+  // `NV_TRACE_HTTP=1`: each request on standard error, with its path (no query, which may name
+  // what is asked for at length), its answer and how long it took. For finding out where a
+  // command's time goes, and how many times it went to the server.
+  if std::env::var_os("NV_TRACE_HTTP").is_some_and(|v| v == "1") {
+    let path = url.split('?').next().unwrap_or_default().splitn(4, '/').nth(3).unwrap_or_default();
+    let said = match &done {
+      Ok((status, answer)) => format!("{status}, {} bytes", answer.len()),
+      Err(_) => "failed".to_string(),
+    };
+    eprintln!(
+      "nv: http {method} /{path}: {} bytes sent, {said}, in {:.1} ms",
+      payload.map_or(0, <[u8]>::len),
+      started.elapsed().as_secs_f64() * 1000.0
+    );
+  }
+  done
+}
+
+fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
   let key = crate::keys::for_request(url)?;
   let request = http_to(url)?.request(method, url);
   let request = match &key {

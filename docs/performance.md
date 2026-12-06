@@ -205,6 +205,44 @@ for something like twenty million commits at half a kilobyte each; and one
 object is expected to serve about a thousand requests a second, which is the
 ceiling for one repository whatever the number of writers.
 
+## Over a network
+
+How many times a command goes to the server does not grow with the
+commits or the files it carries. `NV_TRACE_HTTP=1` prints each request,
+which is how these were counted:
+
+| Command | Requests |
+| --- | --- |
+| `nv sync`, nothing new or catching up with contents already held | 1 (`since`) |
+| `nv sync` that brings contents | 2 (`since`, then every content it needs at once), and 1 more for each large file |
+| `nv push` of any number of commits | 1, and 1 more for contents it then needs where the server put them on a newer tip |
+| `nv clone` | 2 |
+| The first sync of a workspace that has to ask where it stands | 4 (`refs`, `locate`, `log`, `since`) |
+| The first push to a ref that does not exist yet | 2 |
+
+Each request is made on a new connection: a round trip to open it, and
+over https one more for TLS, before the round trip of the request. Each
+`nv` command is a process of its own, so nothing could be kept between
+commands; within one, a second request pays for its connection again.
+
+Measured on a 4-core Linux VM against the local server (`pnpm dev`),
+directly and through a proxy that adds 50 ms to every round trip and to
+opening a connection (no TLS), release builds, median of 5, a ref of 200
+files in 20 directories:
+
+| | direct | 50 ms round trip |
+| --- | ---: | ---: |
+| `nv sync`, nothing new | 36 ms | 146 ms |
+| `nv push`, one commit | 53 ms | 157 ms |
+| `nv sync`, one commit and its content | 134 ms | 294 ms |
+| `nv push`, put on a newer tip | 91 ms | 364 ms |
+| `nv clone` | 397 ms | 491 ms |
+
+A request with nothing to do takes 25 to 35 ms on the local server, and
+now and then 160 to 170 ms. In the dogfooding round, with three agents
+building Rust on the same four cores, pushes and syncs took 0.3 to 2 s
+there; the same commands on a quiet machine take what the table says.
+
 ## Tuning on Linux
 
 Measured on oxc (17,002 files, 22,530 commits) on a

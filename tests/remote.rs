@@ -5475,3 +5475,22 @@ fn a_pushed_commit_amended_with_git_is_said_to_be_the_workspaces_own() {
     "{said}"
   );
 }
+
+/// `NV_TRACE_HTTP=1` says each request a command made, so that how many times it went to the
+/// server can be counted: a sync with nothing new goes once, a push of several commits once.
+#[test]
+fn each_request_is_said_when_asked() {
+  let Some((root, url)) = shared_file("trace") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo a > z.txt && $NV commit . one >/dev/null && $NV push . >/dev/null && echo b > b.txt && $NV commit . two >/dev/null && echo c > c.txt && $NV commit . three >/dev/null && NV_TRACE_HTTP=1 $NV push . && NV_TRACE_HTTP=1 $NV sync . && $NV sync ."
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert!(lines.iter().filter(|l| l.contains("POST /") && l.contains("/push/main")).count() == 1, "{said}");
+  assert!(lines.iter().filter(|l| l.contains("GET /") && l.contains("/since/main")).count() == 1, "{said}");
+  assert!(lines.iter().all(|l| l.contains(" bytes sent, 200, ") && l.ends_with(" ms") && !l.contains('?')), "{said}");
+  assert_eq!(lines.len(), 2, "{said}");
+}

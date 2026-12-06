@@ -147,7 +147,12 @@
   platform: a repository with `README` and `readme` cannot be pushed,
   though Git on Linux holds it. nv checks a tree for such names once,
   the first time it is checked out on a file system that folds them.
-- Each request to a server is made on a new connection.
+- Each request to a server is made on a new connection, and over https
+  pays for TLS again ([Over a network](performance.md#over-a-network)): a
+  connection kept for the next request would be read and written with no
+  limit on how long the server may stay silent, as `ureq` 2 sets none on a
+  connection it hands back. A sync that brings contents makes two requests
+  where the contents could come with the first.
 - A ref started on history imported from Git cannot be cloned from the
   server alone: the commit it stands on was never sent. Whoever joins it
   imports that repository first.
