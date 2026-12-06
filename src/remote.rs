@@ -1401,6 +1401,9 @@ fn with_contents(answer: &[u8], asked: bool) -> Result<(serde_json::Value, Conte
   {
     let head = json(head)?;
     if head["z"].as_bool() == Some(true) {
+      // The large contents it names are fetched each by itself, without asking which they are.
+      let named = head["direct"].as_array().into_iter().flatten().filter_map(|id| id.as_str()).filter_map(unhex);
+      LARGE_NAMED.lock().unwrap_or_else(|e| e.into_inner()).extend(named.filter_map(|bytes| Id::try_from(bytes).ok()));
       let contents = handed_over(pairs, true)?;
       return Ok((head, contents));
     }
@@ -1445,14 +1448,37 @@ fn keep_inlined(store: &mut Store, came: &[Id], contents: Contents) -> Result<us
   Ok(kept)
 }
 
+/// The contents a server said, in this process, are large: each is fetched by itself. Only a
+/// hint: one that does not come that way is asked for with the rest.
+static LARGE_NAMED: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
+
 /// Bring contents from the server into the store: `(id, a version of the same
 /// file this store has, to store it against)`. One request, and one more for
-/// each large one. Returns how many came, and how many of those were large.
+/// each large one; the large ones the server named already are not asked about first. Returns
+/// how many came, and how many of those were large.
 fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> Result<(usize, usize)> {
   let (mut fetched, mut large) = (0, 0);
   if wanted.is_empty() {
     return Ok((0, 0));
   }
+  let named = LARGE_NAMED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+  let mut rest: Vec<(Id, Option<Id>)> = Vec::new();
+  for (id, base) in wanted {
+    if named.contains(id) {
+      let (status, bytes) = send(("GET", &format!("{url}/objects/{}", hex(id))), None)?;
+      if status == 200 {
+        store.put(Kind::Blob, &bytes, None)?;
+        fetched += 1;
+        large += 1;
+        continue;
+      }
+    }
+    rest.push((*id, *base));
+  }
+  if rest.is_empty() {
+    return Ok((fetched, large));
+  }
+  let wanted = &rest[..];
   let asked: String = wanted.iter().map(|(id, _)| hex(id) + "\n").collect();
   // `z`: this client takes a content as the zstd frame the server keeps it as.
   let (status, answer) = send(("POST", &format!("{url}/fetch/objects?z=1")), Some(asked.as_bytes()))?;

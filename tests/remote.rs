@@ -5552,6 +5552,19 @@ fn a_sync_that_brings_small_contents_is_one_request() {
   let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
   assert_eq!(lines.len(), 2, "{said}");
   assert!(lines[1].contains("POST /") && lines[1].contains("/fetch/objects"), "{said}");
+
+  // A large file is fetched by itself, straight away: the answer to `since` says which it is, and
+  // nothing asks the server what it already said (one request where it was two, beside the file).
+  let (code, said) = script(
+    &root,
+    "cd c && head -c 1500000 /dev/urandom > large.bin && echo small > small.txt && $NV commit . large >/dev/null && $NV push . >/dev/null && cd ../d && NV_TRACE_HTTP=1 $NV sync . && cmp large.bin ../c/large.bin && cat small.txt",
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert_eq!(lines.len(), 2, "{said}");
+  assert!(lines[0].contains("GET /") && lines[0].contains("/since/main"), "{said}");
+  assert!(lines[1].contains("GET /") && lines[1].contains("/objects/"), "{said}");
+  assert!(said.contains("\nsmall\n"), "{said}");
 }
 
 /// A push the server puts on a newer tip is one request too: what the others changed comes in

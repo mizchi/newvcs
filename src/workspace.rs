@@ -2354,6 +2354,9 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
       {
         return status(ws, Look::Everywhere);
       }
+      // Each path as the index spells it, where the file system takes other spellings for one.
+      let names = Names::of(ws, &index);
+      let reported: Vec<Vec<u8>> = if names.folds { reported.into_iter().map(|path| names.known(path).0).collect() } else { reported };
       // A path that was a directory and is now a file takes the files it held with it; a path that
       // was a file and is now a directory, or is now below one that was a file, takes that file.
       let mut also: Vec<Vec<u8>> = Vec::new();
@@ -2374,8 +2377,9 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
         while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
           let parent = &path[..upto + slash];
           upto += slash + 1;
-          if index.get(parent).is_some() {
-            also.push(parent.to_vec());
+          let parent = if names.folds { Cow::Owned(names.path_of(parent)) } else { Cow::Borrowed(parent) };
+          if index.get(&parent).is_some() {
+            also.push(parent.into_owned());
           }
         }
         if now.is_ok_and(|meta| meta.is_dir()) && index.get(path).is_some() {
@@ -2390,7 +2394,6 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
       reported.sort();
       reported.dedup();
       {
-        let names = Names::of(ws, &index);
         for path in reported {
           let ignored = rules.ignored(&path);
           let (path, known) = names.known(path);
@@ -2403,10 +2406,11 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
       // Two spellings reported of one file are one path, as the index knows it: looked at once.
       todo.sort_by(|a, b| a.0.cmp(&b.0));
       todo.dedup_by(|a, b| a.0 == b.0);
-      if names_fold(ws) {
+      if names.folds {
         let mut seen = std::collections::HashSet::new();
         todo.retain(|(path, _)| seen.insert(Names::fold(path)));
       }
+      drop(names);
       let (found, looked) = finish(ws, index, todo)?;
       // A file found with another name the workspace did not know of: which of its files that
       // name is, only a look at everything says.
@@ -2646,17 +2650,21 @@ pub fn spelt_on_disk(root: &Path, path: &[u8]) -> Option<Vec<u8>> {
   Some(spelt)
 }
 
+/// Every path of the index, and every directory of them, by its folded spelling.
+type Spellings = (std::collections::HashMap<Vec<u8>, Vec<u8>>, std::collections::HashMap<Vec<u8>, Vec<u8>>);
+
 struct Names<'a> {
   index: &'a Index,
   folds: bool,
-  known: std::sync::OnceLock<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+  root: PathBuf,
+  known: std::sync::OnceLock<Spellings>,
 }
 
 impl<'a> Names<'a> {
   fn of(ws: &Workspace, index: &'a Index) -> Self {
     // The workspace's own directory, asked for in capitals.
     let folds = ws.root.join(META.to_ascii_uppercase()).join("workspace").is_file();
-    Names { index, folds, known: std::sync::OnceLock::new() }
+    Names { index, folds, root: ws.root.clone(), known: std::sync::OnceLock::new() }
   }
 
   fn fold(path: &[u8]) -> Vec<u8> {
@@ -2666,23 +2674,63 @@ impl<'a> Names<'a> {
   /// The path to know a file by, for one the index does not have under the name it was found
   /// with: the path the index has it under, or the name with its characters composed.
   /// Every path of the index is folded once, the first time this is asked.
+  /// A path new to the index keeps the spelling the index has for each directory it is in: a
+  /// directory renamed only in case is still one directory, as Git with `core.ignorecase` has it.
   fn path_of(&self, found: &[u8]) -> Vec<u8> {
     if !self.folds {
       return found.to_vec();
     }
-    let known = self.known.get_or_init(|| self.index.entries().into_iter().map(|(path, _)| (Self::fold(&path), path)).collect());
-    match (known.get(&Self::fold(found)), std::str::from_utf8(found)) {
-      (Some(path), _) => path.clone(),
-      (None, Ok(text)) if !found.is_ascii() => composed(text).into_bytes(),
-      _ => found.to_vec(),
+    let (files, dirs) = self.known.get_or_init(|| {
+      let mut files = std::collections::HashMap::new();
+      let mut dirs = std::collections::HashMap::new();
+      for (path, _) in self.index.entries() {
+        // Each name folded once, the directories' folded spellings made from them as they go.
+        let mut folded: Vec<u8> = Vec::with_capacity(path.len());
+        let mut start = 0;
+        for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+          if start > 0 {
+            folded.push(b'/');
+          }
+          folded.extend(crate::manifest::fold_name(&path[start..at]));
+          dirs.entry(folded.clone()).or_insert_with(|| path[..at].to_vec());
+          start = at + 1;
+        }
+        if start > 0 {
+          folded.push(b'/');
+        }
+        folded.extend(crate::manifest::fold_name(&path[start..]));
+        files.insert(folded, path);
+      }
+      (files, dirs)
+    });
+    if let Some(path) = files.get(&Self::fold(found)) {
+      return path.clone();
     }
+    let found = match std::str::from_utf8(found) {
+      Ok(text) if !found.is_ascii() => composed(text).into_bytes(),
+      _ => found.to_vec(),
+    };
+    // The deepest directory the index has, as the index spells it.
+    let mut end = found.len();
+    while let Some(at) = found[..end].iter().rposition(|&b| b == b'/') {
+      if let Some(spelt) = dirs.get(&Self::fold(&found[..at])) {
+        let mut path = spelt.clone();
+        path.extend_from_slice(&found[at..]);
+        return path;
+      }
+      end = at;
+    }
+    found
   }
 
-  /// A path someone named, and what the index has for it.
+  /// A path someone named, and what the index has for it. One the index does not have is
+  /// spelt as the disk has it, below the directories the index spells: a file reported in
+  /// other letters than it was made with is the file that was made.
   fn known(&self, path: Vec<u8>) -> (Vec<u8>, Option<Indexed>) {
     match self.index.get(&path) {
       Some(known) => (path, Some(known)),
       None => {
+        let path = if self.folds { spelt_on_disk(&self.root, &path).unwrap_or(path) } else { path };
         let path = self.path_of(&path);
         let known = self.index.get(&path);
         (path, known)

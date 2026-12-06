@@ -109,3 +109,4 @@
 108-a-driver-that-leaves-a-link.sh
 109-reading-history.sh
 110-blame.sh
+111-config-subcommands.sh

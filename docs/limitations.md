@@ -149,8 +149,12 @@
   pays for TLS again ([Over a network](performance.md#over-a-network)): a
   connection kept for the next request would be read and written with no
   limit on how long the server may stay silent, as `ureq` 2 sets none on a
-  connection it hands back. A sync that brings contents makes two requests
-  where the contents could come with the first.
+  connection it hands back. It costs little because there is rarely a
+  second request: a push, a sync, a fetch and a clone are one request each
+  (counted with `NV_TRACE_HTTP=1`), with small contents in the answer. A
+  workspace's first push asks where the ref is first; a sync makes one
+  more request for each file over 1 MB, and one for small contents that
+  did not fit in the first answer's megabyte.
 - A ref started on history imported from Git cannot be cloned from the
   server alone: the commit it stands on was never sent. Whoever joins it
   imports that repository first.

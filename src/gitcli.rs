@@ -6237,6 +6237,32 @@ fn unset(repo: &Repo, args: &[&str]) -> Res<i32> {
 }
 
 fn config(repo: Repo, args: &[&str]) -> Res<i32> {
+  // The forms a Git later than 2.43 names in its hints (`config set <key> <value>`, `config get
+  // <key>`, `config unset <key>`) are the older ones under other words: no key is one word, so
+  // none of the three is ever a key. Mixed with the older actions, they are not spoken.
+  if let Some(verb) = positional("config", args).first().copied().filter(|v| matches!(*v, "set" | "get" | "unset")) {
+    if has(args, "--get") || has(args, "--unset") {
+      return unsupported(format_args!("config {}", args.join(" ")));
+    }
+    let mut rest: Vec<&str> = Vec::with_capacity(args.len());
+    let mut taken = false;
+    for arg in args {
+      if !taken && *arg == verb {
+        taken = true;
+        continue;
+      }
+      rest.push(arg);
+    }
+    let keys = positional("config", &rest).len();
+    return match (verb, keys) {
+      ("set", 2) | ("get", 1) => config(repo, &rest),
+      ("unset", 1) => {
+        rest.insert(0, "--unset");
+        unset(&repo, &rest)
+      }
+      _ => unsupported(format_args!("config {}", args.join(" "))),
+    };
+  }
   if has(args, "--unset") {
     return unset(&repo, args);
   }

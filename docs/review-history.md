@@ -2561,3 +2561,33 @@ said "blob … is not in the store" in one run of three. The three
 sightings predate the sixteenth round's fix to Git ids in a clone and the
 thirteenth's to what a fetch takes in; the entry stays in `TODO.md` until
 it is seen again or not, with the tester to look with.
+
+Three smaller items. A hook given a path that is not there (a name never
+made, one under a file, one through a link, a dangling link's, a
+directory's) was said in the fifteenth round to have taken an ancestor
+file out of the state; a test sends each of them and finds the state as
+it was, and the first state a hook makes in a fresh workspace holds the
+whole tree, not only the reported file. Not made again; the test stays.
+Snapshot ids that differed for identical sequences are as meant: a
+snapshot's header has its time in seconds, so two runs that cross a
+second apart differ. And a checkpoint runner killed outright left its
+condition running, in a process group of its own that nothing stopped
+(a reviewer's, fourteenth round): confirmed with a test that kills the
+runner and finds the condition and its child alive. A condition now runs
+under a guard, the leader of its group, that stops the group once the
+runner that started it is gone.
+
+A sync whose answer named a file over 1 MB asked the server for it by a
+`POST` of the wanted ids, which answered that the file was to be fetched
+by itself, and only then fetched it: three requests where two do. The
+answer to `since` now names the large contents it left out (`direct`),
+and the client fetches those at once. Every command toward the server is
+now one request in the common case (counted with `NV_TRACE_HTTP=1`), so
+that a connection made again for a second request costs little.
+
+`git config set <key> <value>`, which a Git later than 2.43 names in its
+hints, was refused, so a user who followed the hint was stopped. `set`,
+`get` and `unset` are now the older forms under other words (case 111,
+which says only that there is nothing to compare where the real Git is
+2.43, and compares on the macOS CI's Git); their options beyond `--local`
+(`--all`, `--append`, `--value`) are refused.

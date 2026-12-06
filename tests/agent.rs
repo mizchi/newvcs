@@ -2596,10 +2596,10 @@ fn on_a_file_system_that_folds_case_a_path_keeps_one_spelling_however_it_is_repo
   let tree = |dir: &Path| ok(dir, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '");
   // A directory renamed only in case, and a file new in it: one directory, as the index spells it.
   ok(&dir, "mv d tmp && mv tmp D && echo n > D/n.txt && $NV commit . 'n in D' >/dev/null");
-  assert_eq!(tree(&dir), "a.txt b.txt d/n.txt d/x.txt ", "by a walk");
+  assert_eq!(tree(&dir), "a.txt b.txt d/n.txt d/x.txt", "by a walk");
   // The same, reported in other letters, then recorded from the report alone.
   ok(&dir, "echo m > D/m.txt && $NV record . D/m.txt && $NV commit . 'm in D' --recorded >/dev/null");
-  assert_eq!(tree(&dir), "a.txt b.txt d/m.txt d/n.txt d/x.txt ", "by a report");
+  assert_eq!(tree(&dir), "a.txt b.txt d/m.txt d/n.txt d/x.txt", "by a report");
   // Through the hook, a path in other letters at every level.
   let full = std::fs::canonicalize(&dir).unwrap();
   ok(&dir, "echo l > d/l.txt");
@@ -2609,14 +2609,44 @@ fn on_a_file_system_that_folds_case_a_path_keeps_one_spelling_however_it_is_repo
   );
   assert!(sh_with(&dir, "$NV hook claude", &event).status.success());
   ok(&dir, "$NV commit . 'l in d' --recorded >/dev/null");
-  assert_eq!(tree(&dir), "a.txt b.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "by the hook");
+  assert_eq!(tree(&dir), "a.txt b.txt d/l.txt d/m.txt d/n.txt d/x.txt", "by the hook");
   // A file new to the index, reported in other letters than it has on disk: the disk's.
   ok(&dir, "echo c > c.txt && $NV record . C.TXT && $NV commit . 'c' --recorded >/dev/null");
-  assert_eq!(tree(&dir), "a.txt b.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "a new file, as on disk");
+  assert_eq!(tree(&dir), "a.txt b.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt", "a new file, as on disk");
   // A tracked file replaced by a directory of another spelling, reported by the file in it.
   ok(&dir, "rm b.txt && mkdir B.TXT && echo x > B.TXT/x && $NV record . B.TXT/x && $NV commit . 'b is a directory' --recorded >/dev/null");
-  assert_eq!(tree(&dir), "B.TXT/x a.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt ", "the file is gone");
+  assert_eq!(tree(&dir), "B.TXT/x a.txt c.txt d/l.txt d/m.txt d/n.txt d/x.txt", "the file is gone");
   // What was committed can be checked out again, every path once.
   ok(&dir, &format!("$NV fork . {}", dir.with_file_name("agent-fold-spelling-fork").display()));
   assert_eq!(ok(&dir, "$NV git status --porcelain; $NV status . 2>/dev/null"), "");
+}
+
+/// A hook given a path that is not there, below a file, through a link or past a link that
+/// leads nowhere records nothing it was not told of and takes nothing out of the state (fifteenth
+/// round, once and not made again); in a workspace with no commit, the first state it makes
+/// holds what it was told of, and the rest is still to be recorded.
+#[test]
+fn a_hook_given_a_path_that_is_not_there_takes_nothing_out() {
+  let dir = workspace("hook-nothing-there");
+  ok(&dir, "ln -s d l && ln -s nowhere dangling && $NV commit . links >/dev/null");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  for path in ["nosuch.txt", "d/nosuch/deeper.txt", "a.txt/inside", "l/x.txt", "l/nosuch", "dangling/x", "d"] {
+    let event = format!(
+      r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/{path}"}}}}"#,
+      full.display()
+    );
+    assert!(sh_with(&dir, "$NV hook claude", &event).status.success(), "{path}");
+    assert_eq!(ok(&dir, "$NV since . base 2>&1; $NV status . 2>/dev/null"), "nothing differs from base", "after {path}");
+  }
+  let fresh = fresh("hook-nothing-there-fresh");
+  ok(&fresh, "$NV git init -q -b main . && echo a > a.txt && mkdir d && echo x > d/x.txt");
+  let full = std::fs::canonicalize(&fresh).unwrap();
+  let event = format!(
+    r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/d/x.txt"}}}}"#,
+    full.display()
+  );
+  assert!(sh_with(&fresh, "$NV hook claude", &event).status.success());
+  assert_eq!(ok(&fresh, "$NV status . --unrecorded 2>/dev/null"), "A a.txt");
+  ok(&fresh, "$NV commit . first >/dev/null");
+  assert_eq!(ok(&fresh, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '"), "a.txt d/x.txt");
 }

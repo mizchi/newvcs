@@ -273,6 +273,13 @@ runner gives up after its twenty rounds); and a file that was not tracked,
 made and removed again during a run with nothing reporting either, is not
 seen.
 
+A condition runs as `sh -c` under a guard of nv's (`nv condition-step`),
+in a process group of its own with everything it starts. Past its
+`timeout`, or when the runner is stopped by a signal it can act on, the
+group is stopped. When the runner is killed outright (SIGKILL), the guard
+sees it gone within 50 ms and stops the group, itself included: no
+condition goes on running beside the next runner.
+
 With `auto = true` a watcher starts the runs too, after each snapshot that
 recorded something: a writer that only writes files needs neither a hook
 nor a command.

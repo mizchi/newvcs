@@ -10,9 +10,6 @@ workspaces of a local server's ref, one beside Git); what they found and what wa
   where several shortest diffs exist it can put a line on another commit than Git does (12 to 35
   lines of 3,000 to 7,000 in this repository's largest files, `docs/git.md`), as `show` and
   `diff` can show other lines.
-- [ ] The second request of a command, where there is one (a sync whose contents do not fit in
-  the answer to `since`, a first sync that asks where it stands), opens a connection again
-  (`docs/limitations.md`).
 
 ## From the thirteenth round
 
@@ -22,8 +19,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] `git config set <key> <value>`, which a later Git than 2.43 names in its hints: nv speaks
-  only `git config <key> <value>`, so a user of that Git who follows the hint is refused.
 - [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
@@ -140,10 +135,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 - [ ] (unconfirmed) A push after an unheard push answered "0 commits taken" with exit 0 once.
   (What was seen of killed restores is what the restore's note now finishes.)
-- [ ] (fifteenth round, not made again) A hook given a path that does not exist removed an
-  ancestor file from the state; the first state a hook makes in a fresh workspace holds only the
-  reported file, so the rest shows as added since.
-- [ ] Snapshot ids for identical sequences differed in 1 run of 8, with no look at all.
 
 ## Speed (oxc, 4-core Linux VM; see ["Tuning on Linux"](docs/performance.md#tuning-on-linux) )
 
@@ -176,9 +167,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 ## Checkpoints
 
-- [ ] A runner killed with SIGKILL leaves the condition it was running running, beside the next
-  runner (a reviewer's, not confirmed): the condition is in a process group of its own, and
-  nothing stops it when the runner is gone.
 - [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed).
   What it left unclear in the documentation: whether `nv pending --wait`'s "on disk" is what is on disk
   or what is recorded, what becomes of untracked files a condition writes, and that `nv pending

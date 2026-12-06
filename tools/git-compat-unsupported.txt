@@ -112,3 +112,5 @@ merge ORIG_HEAD
 branch --show-current -D side
 tag -a -m x -d side
 merge --abort side
+config get --all user.name
+config set --append user.name someone

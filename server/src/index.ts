@@ -18,7 +18,8 @@
 //                                        `inline`, frames: that answer with `z: true`, and then up
 //                                        to B bytes (4 MiB at most) of the contents its commits
 //                                        name, as `fetch/objects?z=1` hands them over: the last
-//                                        version of each path first, then those between
+//                                        version of each path first, then those between;
+//                                        and `direct`: the large ones, each fetched by itself
 //   POST /<owner>/<repo>/locate/<ref>         body: commit ids, 32 bytes each, newest first
 //                                     -> the first one the ref's history holds, and its position | 404
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
@@ -166,8 +167,9 @@ async function readPacked(env: Env, found: Placed[], z: boolean): Promise<Uint8A
 /// bytes as kept: the last version of each path first, newest commit first, and then the versions
 /// between (a workspace beside Git wants those too, for Git's id of each commit). A content kept by
 /// itself is large and not among them, nor is a directory set whole or another repository's commit,
-/// nor what the asker `sent`.
-async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: number, sent: Set<string>): Promise<Placed[]> {
+/// nor what the asker `sent`. The large ones are named (`direct`), so that the asker fetches each
+/// by itself without first asking which they are.
+async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: number, sent: Set<string>): Promise<{ out: Placed[]; direct: string[] }> {
   const last: Uint8Array[] = [];
   const between: Uint8Array[] = [];
   // What the asker sent is not handed back: a push that lands as it was asks the bucket nothing.
@@ -184,17 +186,19 @@ async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: num
     }
   }
   const wanted = [...last, ...between];
-  if (wanted.length === 0 || budget === 0) return [];
+  if (wanted.length === 0 || budget === 0) return { out: [], direct: [] };
   const found = new Map((await repo.where(wanted)).map((c) => [hex(c.id), c]));
   const out: Placed[] = [];
+  const direct: string[] = [];
   let spent = 0;
   for (const id of wanted) {
     const c = found.get(hex(id));
+    if (c && !c.pack) direct.push(hex(id));
     if (!c?.pack || spent + c.length > budget) continue;
     spent += c.length;
     out.push(c);
   }
-  return out;
+  return { out, direct };
 }
 
 const merger = merging(compiledMerger);
@@ -400,8 +404,10 @@ export default {
     // request where a catch-up was two).
     const withContents = async (answer: object, since: Step[], sent: { id: Uint8Array }[]) => {
       if (inline === null) return json(answer);
-      const contents = await readPacked(env, await inlined(repo, since, inline, new Set(sent.map((c) => hex(c.id)))), true);
-      return new Response(framed([new TextEncoder().encode(JSON.stringify({ ...answer, z: true })), ...contents]));
+      const { out, direct } = await inlined(repo, since, inline, new Set(sent.map((c) => hex(c.id))));
+      const contents = await readPacked(env, out, true);
+      const head = direct.length > 0 ? { ...answer, z: true, direct } : { ...answer, z: true };
+      return new Response(framed([new TextEncoder().encode(JSON.stringify(head)), ...contents]));
     };
     try {
       // Who asks, before anything is read of what they sent.

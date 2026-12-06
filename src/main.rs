@@ -1944,7 +1944,7 @@ fn main() -> ExitCode {
   // Every command has a limit to how long it runs. A watcher is no command but a process that
   // stays; the step that makes a commit beside Git has its own limit, on Git.
   let stays = args.first().is_some_and(|a| a == "watch") && args.len() == 2;
-  if !stays && args.first().is_none_or(|a| a != "publish-step") {
+  if !stays && args.first().is_none_or(|a| a != "publish-step" && a != "condition-step") {
     newvcs::limits::watch_the_clock(&args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
   }
   // Git's verbs for the ref a workspace pushes to are nv's own push and sync (`toward_the_ref`).
@@ -1966,6 +1966,10 @@ fn main() -> ExitCode {
   // Not a command for a person: the part of publishing beside Git that runs as its own process.
   if args.first().is_some_and(|a| a == "publish-step") {
     return ExitCode::from(newvcs::colocated::publish_step(&args[1..]) as u8);
+  }
+  // Not a command for a person either: the guard a condition of a checkpoint runs under.
+  if args.first().is_some_and(|a| a == "condition-step") {
+    return ExitCode::from(newvcs::checks::condition_step(&args[1..]) as u8);
   }
   // Started by a hook of a commit nv is publishing, on the workspace it is publishing: that
   // publishing holds the workspace, and waiting for it would be waiting for oneself.
