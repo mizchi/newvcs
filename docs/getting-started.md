@@ -22,8 +22,8 @@ cargo build --release
 The binary is `target/release/nv`; put it on your `PATH`. The release
 build is linked whole, so it is slow from clean: 6 minutes 31 seconds
 here, in a fresh copy of the repository. `nv --version` says it is
-there. `nv help` lists the
-everyday commands, `nv help all` every one, and `nv help <command>` one.
+there, `nv help` lists the everyday commands, `nv help all` every one,
+and `nv help <command>` one.
 
 ## Bring in a Git repository
 
@@ -65,7 +65,7 @@ store: 4 objects (0 as deltas), 0.0 MB raw, 0.0 MB in the segment, 0.0 MB of git
 git ids reproduced: 1 of 1
 ```
 
-The Git repository is not changed and not needed again.
+The Git repository is left as it was.
 
 ### Make a workspace
 
@@ -82,8 +82,8 @@ nv checkout store HEAD alice
 ```
 
 Branch names (`main`) and short ids (`e733af4`) are not taken here:
-`nv checkout store main alice` says ``unknown revision `main` `` and does
-nothing. Inside the workspace, `nv git` answers Git's everyday commands
+`nv checkout store main <dir>` says ``unknown revision `main` `` and
+writes nothing. Inside the workspace, `nv git` answers Git's everyday commands
 from the store:
 
 ```bash
@@ -125,8 +125,8 @@ An `nv commit` there is made by Git, from the files, so it is in
 `git log` and prints Git's id (in a workspace of a store it prints nv's,
 below). A commit Git makes on its own is taken in the next time nv is
 used: `nv check .` says who moved, and `nv reconcile .` takes it in at
-once. [Git](git.md) has the details. The rest of this page uses the
-imported workspace `alice`.
+once. [Git](git.md) has the details. The rest of this page is in the
+imported workspace, `alice` (`cd ../alice`).
 
 ## Edit, snapshot, commit
 
@@ -260,9 +260,10 @@ export NV_TOKEN=local-dev-key-not-a-secret
 ```
 
 The examples on this page used a server started this way and left
-running. A repository on the server is `http://localhost:8799/<owner>/<name>`; it
-comes into being with the first push. [The server](server.md) says how to
-give others keys of their own (`nv grant`, `nv key`).
+running. A repository on the server is
+`http://localhost:8799/<owner>/<name>`; it comes into being with the
+first push. [The server](server.md) says how to give others keys of
+their own (`nv grant`, `nv key`).
 
 ## Push and sync between two workspaces
 
