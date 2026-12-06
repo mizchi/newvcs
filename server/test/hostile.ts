@@ -174,6 +174,16 @@ assert.equal((await fetch(`${server}/t%zz/x/refs/main`)).status, 400, "a broken 
 assert.equal((await fetch(`${server}/t%2Fa/b/refs/main`)).status, 400, "a slash in an owner");
 for (const bad of ["abc", "-5", "1e300", "1.5"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=${bad}`)).status, 400, `after=${bad}`);
 assert.equal((await fetch(`${server}/${repo}/since/main?after=0`)).status, 200);
+for (const bad of ["abc", "-1", "1e3", "01", "", "0x10"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=${bad}`)).status, 400, `inline=${bad}`);
+{
+  // Asked for more than the server hands over in one answer: taken as its own bound, and
+  // answered in frames whose head says so.
+  const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=-1&inline=9999999999999999`)).arrayBuffer());
+  const length = new DataView(answer.buffer).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length)));
+  assert.equal(head.z, true);
+  assert.ok(answer.length < (4 << 20) + 65536, "no more than the server's bound of contents");
+}
 // ---------------------------------------------------------------- names a file system takes for one
 const twins: [string, string][] = [
   ["README", "readme"],

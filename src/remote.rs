@@ -841,9 +841,13 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   crate::write_durable(&workspace::unheard(ws), format!("{} {} {}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
-  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1", ws.seq, chain.len())), Some(&body))?;
+  // What the others changed comes with the answer, where the push lands on a newer tip.
+  let whole = ws.prefixes.is_empty();
+  let inline = if whole { format!("&inline={INLINE}") } else { String::new() };
+  let (_, answer) =
+    send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
-  let answer = json(&answer)?;
+  let (answer, inlined) = with_contents(&answer, whole)?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);
   let heard = || {
@@ -911,6 +915,8 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // Its own commits as they landed: taken with the others', and not counted among them.
   done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
   take_commits(store, &url, &answer)?;
+  let came: Vec<Id> = steps(&answer).collect();
+  let kept = keep_inlined(store, &came, inlined)?;
   // The ref's commits since the workspace last looked, less its own: counted whether or not the
   // store had them already, as a store shared with other workspaces does (twelfth round).
   done.synced.commits += steps(&answer).filter(|id| !done.landed.contains(id)).count();
@@ -958,6 +964,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
       .replace("commits are are on", "commits are on")
     })?;
     done.synced.commits = commits;
+    done.synced.contents_fetched += kept;
     // Its own commits under the ids the ref gave them are the push itself, not commits dropped.
     done.synced.superseded = 0;
   }
@@ -1193,14 +1200,13 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     *finished = Some(done.after(finished.take()));
   }
   let after = if joining { "-1".to_string() } else { ws.seq.to_string() };
-  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={after}")), None)?;
+  let (status, answer, inlined) = since(&url, &name, &after, ws.prefixes.is_empty())?;
   if joining && status == 404 {
     return Ok(Synced::default());
   }
   if status != 200 {
     return Err(format!("the server refused to say where the ref is ({status})"));
   }
-  let answer = json(&answer)?;
   if joining {
     whole_history(store, &url, &name, &answer)?;
   }
@@ -1215,8 +1221,11 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   }
   take_commits(store, &url, &answer)?;
   forward(store, ws.pushed, &tip.id)?;
-  let came = steps(&answer).count();
+  let came: Vec<Id> = steps(&answer).collect();
+  let kept = keep_inlined(store, &came, inlined)?;
+  let came = came.len();
   let mut done = arrive(store, ws, &url, tip, author, Staging::Refuse)?;
+  done.contents_fetched += kept;
   // Those of the ref's commits since the workspace last looked that are not its own, landed.
   done.commits = came.saturating_sub(done.own_landed);
   Ok(done)
@@ -1259,11 +1268,10 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
   if !find_place(store, ws, &url, &name)? {
     return Ok(Fetched { was, ..Default::default() });
   }
-  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={}", ws.seq)), None)?;
+  let (status, answer, inlined) = since(&url, &name, &ws.seq.to_string(), ws.prefixes.is_empty())?;
   if status != 200 {
     return Err(format!("the server refused to say where the ref is ({status})"));
   }
-  let answer = json(&answer)?;
   let tip = Tip { id: id_of(&answer["tip"])?, seq: answer["seq"].as_u64().unwrap_or(0) };
   let mut done = Fetched { was, tip: Some(tip.id), ..Default::default() };
   if Some(tip.id) == ws.pushed {
@@ -1278,6 +1286,7 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
   // made from its own files, and `log origin/<ref>` names each (thirteenth round).
   let mut wanted: Vec<(Id, Option<Id>)> = Vec::new();
   let came: Vec<Id> = steps(&answer).collect();
+  let kept = keep_inlined(store, &came, inlined)?;
   for id in came {
     let commit = Commit::load(store, &id)?;
     let from = match commit.parents.first() {
@@ -1297,11 +1306,105 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
       }
     }
   }
-  done.contents = fetch_contents(store, &url, &wanted)?.0;
+  done.contents = kept + fetch_contents(store, &url, &wanted)?.0;
   store.flush()?;
   // Named only once what it names is stored.
   workspace::set_fetched(ws, tip.id, tip.seq)?;
   Ok(done)
+}
+
+/// Contents a server handed over: the id it gave each, and the bytes.
+type Contents = Vec<(Id, Vec<u8>)>;
+
+/// The contents an answer hands over after its head: an id and the bytes in turn, and with
+/// `framed`, of a content handed over as a zstd frame, the id and how many bytes the frame holds.
+/// The id is what the server says; the bytes are hashed where they are stored.
+fn handed_over(pairs: &[&[u8]], framed: bool) -> Result<Contents> {
+  let mut unpacker = zstd::bulk::Decompressor::new().map_err(|e| format!("cannot read compressed contents: {e}"))?;
+  let mut out = Vec::with_capacity(pairs.len() / 2);
+  for pair in pairs.chunks(2) {
+    let [name, bytes] = pair else { return Err("the server's answer is cut short".to_string()) };
+    let id: Id = name.get(..32).and_then(|id| id.try_into().ok()).ok_or("the server's answer names a content by what is no id")?;
+    match name.len() {
+      32 => out.push((id, bytes.to_vec())),
+      36 if framed => out.push((id, unpacked(bytes, u32::from_le_bytes(name[32..].try_into().unwrap()) as usize, &mut unpacker)?)),
+      _ => return Err("the server's answer names a content by what is no id".to_string()),
+    }
+  }
+  Ok(out)
+}
+
+/// How many bytes of contents, as the server keeps them, a workspace takes in the answer to
+/// `since`: over a network the request after it costs a round trip or two, which a megabyte
+/// costs too on a link of ten megabytes a second. A workspace with a view takes none: the server
+/// does not know what is in view.
+const INLINE: usize = 1 << 20;
+
+/// Ask where the ref is, and what came after position `after`: the answer, and the contents that
+/// came with it. A server from before `inline` answers with the head alone.
+fn since(url: &str, name: &str, after: &str, whole: bool) -> Result<(u16, serde_json::Value, Contents)> {
+  let inline = if whole { format!("&inline={INLINE}") } else { String::new() };
+  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={after}{inline}")), None)?;
+  if status != 200 {
+    return Ok((status, serde_json::Value::Null, Vec::new()));
+  }
+  let (answer, contents) = with_contents(&answer, whole)?;
+  Ok((status, answer, contents))
+}
+
+/// An answer that carries commits, and, where contents were asked for with them (`inline`), the
+/// contents that came. A server that hands none over, or one from before `inline`, answers with
+/// the head alone, in JSON.
+fn with_contents(answer: &[u8], asked: bool) -> Result<(serde_json::Value, Contents)> {
+  // A head in JSON begins `{"`, which as the length of a frame is more than any answer holds.
+  if asked
+    && let Ok(parts) = frames(answer)
+    && let Some((head, pairs)) = parts.split_first()
+  {
+    let head = json(head)?;
+    if head["z"].as_bool() == Some(true) {
+      let contents = handed_over(pairs, true)?;
+      return Ok((head, contents));
+    }
+  }
+  Ok((json(answer)?, Vec::new()))
+}
+
+/// Store the contents that came with the ref's commits since the workspace last looked: each
+/// one a change of those commits names, and under the id it hashes to. Anything else is not
+/// taken. Each is kept against the version before it of the same path, where the store has it.
+/// Returns how many were kept.
+fn keep_inlined(store: &mut Store, came: &[Id], contents: Contents) -> Result<usize> {
+  if contents.is_empty() {
+    return Ok(0);
+  }
+  let mut contents: std::collections::HashMap<Id, Vec<u8>> = contents.into_iter().collect();
+  let Some(first) = came.first() else { return Ok(0) };
+  let mut kept = 0;
+  let before = match Commit::load(store, first)?.parents.first() {
+    Some(parent) => root_of(store, parent)?,
+    None => None,
+  };
+  let mut last: std::collections::HashMap<Vec<u8>, Id> = std::collections::HashMap::new();
+  for id in came {
+    for (path, entry) in Commit::load(store, id)?.changes {
+      let Some(entry) = entry.filter(|e| e.mode != MODE_GITLINK && !e.is_dir()) else { continue };
+      if let Some(bytes) = contents.remove(&entry.id)
+        && object_id(Kind::Blob, &bytes) == entry.id
+        && !store.contains(&entry.id)
+      {
+        let base = match (last.get(&path), before) {
+          (Some(id), _) => Some(*id),
+          (None, Some(root)) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()).map(|e| e.id),
+          (None, None) => None,
+        };
+        store.put(Kind::Blob, &bytes, base.filter(|base| store.contains(base)))?;
+        kept += 1;
+      }
+      last.insert(path, entry.id);
+    }
+  }
+  Ok(kept)
 }
 
 /// Bring contents from the server into the store: `(id, a version of the same
@@ -1322,18 +1425,10 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
   let (head, pairs) = answer.split_first().ok_or("the server's answer is empty")?;
   // A server that hands frames over says so; one from before that hands every content over as it is.
   let framed = json(head)?["z"].as_bool() == Some(true);
-  let mut unpacker = zstd::bulk::Decompressor::new().map_err(|e| format!("cannot read compressed contents: {e}"))?;
-  for pair in pairs.chunks(2) {
-    let [name, bytes] = pair else { return Err("the server's answer is cut short".to_string()) };
-    // A content's id, and after it, of one handed over as a frame, how many bytes the frame holds.
-    let (id, held) = match name.len() {
-      32 => (*name, None),
-      36 if framed => (&name[..32], Some(unpacked(bytes, u32::from_le_bytes(name[32..].try_into().unwrap()) as usize, &mut unpacker)?)),
-      _ => return Err("the server's answer names a content by what is no id".to_string()),
-    };
+  for (id, bytes) in handed_over(pairs, framed)? {
     // Stored under the id its bytes hash to; one that was not asked for is simply never looked up.
-    let base = wanted.iter().find(|(w, _)| w[..] == *id).and_then(|(_, base)| *base);
-    store.put(Kind::Blob, held.as_deref().unwrap_or(bytes), base)?;
+    let base = wanted.iter().find(|(w, _)| *w == id).and_then(|(_, base)| *base);
+    store.put(Kind::Blob, &bytes, base)?;
     fetched += 1;
   }
   // The large ones are not in the answer: each is its own object in the bucket.

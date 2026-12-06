@@ -647,8 +647,9 @@ fn a_ref_started_with_several_commits_has_them_all() {
   ann.commit("c1 once more");
   ann.push().unwrap();
   bob.sync().unwrap();
-  // Writing the history into Git needs the one in between, and fetches it.
-  assert_eq!(remote::fetch_for_export(&mut bob.store, &bob.ws).unwrap(), 1);
+  // Writing the history into Git needs the one in between, which came with the commits: nothing
+  // is left to fetch.
+  assert_eq!(remote::fetch_for_export(&mut bob.store, &bob.ws).unwrap(), 0);
   let tip = bob.ws.base.unwrap();
   git::export(&mut bob.store, &tip, &root.join("repo"), "refs/heads/from-bob").unwrap();
   sh(&root.join("repo"), "git fsck --strict --no-dangling");
@@ -5223,7 +5224,8 @@ fn a_clone_that_cannot_fetch_old_contents_says_why() {
   let (code, said) = script(
     &root,
     &format!(
-      "set -e; mkdir w && cd w && $NV git init -q && echo one > a.txt && $NV snapshot . && $NV commit . first \
+      // The first version is large: it does not come with the commits, as small ones do.
+      "set -e; mkdir w && cd w && $NV git init -q && head -c 1100000 /dev/urandom > a.txt && $NV snapshot . && $NV commit . first \
        && $NV remote . {url} main && $NV push . && echo two >> a.txt && $NV snapshot . && $NV commit . second && $NV push . \
        && cd .. && $NV clone {url} main c 2>&1"
     ),
@@ -5493,4 +5495,53 @@ fn each_request_is_said_when_asked() {
   assert!(lines.iter().filter(|l| l.contains("GET /") && l.contains("/since/main")).count() == 1, "{said}");
   assert!(lines.iter().all(|l| l.contains(" bytes sent, 200, ") && l.ends_with(" ms") && !l.contains('?')), "{said}");
   assert_eq!(lines.len(), 2, "{said}");
+}
+
+/// A sync that brings small contents is one request: they come in the answer to `since`, and only
+/// what does not fit in its budget is asked for after it (over a network each request is a round
+/// trip or two, and the second was most of a catch-up's time).
+#[test]
+fn a_sync_that_brings_small_contents_is_one_request() {
+  let Some((root, url)) = shared_file("inline") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo a > z.txt && $NV commit . one >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo b > b.txt && mkdir -p sub && echo c > sub/c.txt && echo changed >> a.txt && $NV commit . two >/dev/null && echo again >> b.txt && $NV commit . three >/dev/null && $NV push . >/dev/null && cd ../d && NV_TRACE_HTTP=1 $NV sync . && cat b.txt sub/c.txt a.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  // Beside Git, the version of `b.txt` between the two is wanted too, for Git's id of the commit.
+  assert_eq!(lines.len(), 1, "{said}");
+  assert!(lines[0].contains("GET /") && lines[0].contains("/since/main"), "{said}");
+  assert!(said.contains("b\nagain\nc\none\nchanged\n"), "{said}");
+
+  // Two contents that cannot be made smaller and do not fit together: one comes in the answer,
+  // and the other is asked for.
+  let (code, said) = script(
+    &root,
+    "cd c && head -c 700000 /dev/urandom > r1.bin && head -c 700000 /dev/urandom > r2.bin && $NV commit . big >/dev/null && $NV push . >/dev/null && cd ../d && NV_TRACE_HTTP=1 $NV sync . && cmp r1.bin ../c/r1.bin && cmp r2.bin ../c/r2.bin",
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert_eq!(lines.len(), 2, "{said}");
+  assert!(lines[1].contains("POST /") && lines[1].contains("/fetch/objects"), "{said}");
+}
+
+/// A push the server puts on a newer tip is one request too: what the others changed comes in
+/// the answer, and nothing is asked for after it.
+#[test]
+fn a_push_put_on_a_newer_tip_brings_the_others_contents_in_its_answer() {
+  let Some((root, url)) = shared_file("inline-push") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo a > z.txt && $NV commit . one >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > theirs.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine > mine.txt && $NV commit . mine >/dev/null && NV_TRACE_HTTP=1 $NV push . && cat theirs.txt mine.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert_eq!(lines.len(), 1, "{said}");
+  assert!(lines[0].contains("POST /") && lines[0].contains("/push/main"), "{said}");
+  assert!(said.contains("theirs\nmine\n"), "{said}");
 }

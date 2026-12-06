@@ -213,12 +213,22 @@ which is how these were counted:
 
 | Command | Requests |
 | --- | --- |
-| `nv sync`, nothing new or catching up with contents already held | 1 (`since`) |
-| `nv sync` that brings contents | 2 (`since`, then every content it needs at once), and 1 more for each large file |
-| `nv push` of any number of commits | 1, and 1 more for contents it then needs where the server put them on a newer tip |
+| `nv sync`, nothing new, or bringing contents that fit in the answer | 1 (`since`) |
+| `nv sync` that brings more than fits | 2 (`since`, then the rest at once), and 1 more for each large file |
+| `nv push` of any number of commits | 1, and 1 more for what of the others' contents did not fit in its answer |
 | `nv clone` | 2 |
 | The first sync of a workspace that has to ask where it stands | 4 (`refs`, `locate`, `log`, `since`) |
 | The first push to a ref that does not exist yet | 2 |
+
+The answer to `since`, and to a push the server put on a newer tip, carries
+the contents the commits in it name, up to 1 MiB as the server keeps them
+(`inline` in the protocol): the last version of each path first, then the
+versions between, which a workspace beside Git wants for Git's id of each
+commit. A large file (1 MiB and over) is never among them. A workspace with
+a view asks for none, since the server does not know what is in view; it
+asks for what it needs in a second request, as before. The client keeps
+only a content that a commit of the answer names, under the id it hashes
+to (`tests/lying_server.rs`).
 
 Each request is made on a new connection: a round trip to open it, and
 over https one more for TLS, before the round trip of the request. Each
@@ -227,16 +237,24 @@ commands; within one, a second request pays for its connection again.
 
 Measured on a 4-core Linux VM against the local server (`pnpm dev`),
 directly and through a proxy that adds 50 ms to every round trip and to
-opening a connection (no TLS), release builds, median of 5, a ref of 200
-files in 20 directories:
+opening a connection (no TLS), release builds, a ref of 200 files in 20
+directories. The first three rows and the last are the median of 5, before
+contents came with the answer (2e6980a); the two rows of before and after
+are the median of 15, the old and the new binary one after the other:
 
 | | direct | 50 ms round trip |
 | --- | ---: | ---: |
 | `nv sync`, nothing new | 36 ms | 146 ms |
 | `nv push`, one commit | 53 ms | 157 ms |
-| `nv sync`, one commit and its content | 134 ms | 294 ms |
-| `nv push`, put on a newer tip | 91 ms | 364 ms |
 | `nv clone` | 397 ms | 491 ms |
+| `nv sync`, one commit and its content: two requests (before) | 73 ms | 283 ms |
+| the same, one request | 48 ms | 152 ms |
+| `nv push`, put on a newer tip with one content of another's: two requests (before) | 89 ms | 296 ms |
+| the same, one request | 57 ms | 163 ms |
+
+A push that lands as it was takes what it took (54 ms before, 46 to 49
+after, direct, median of 15): with nothing of the others' to hand over,
+the server asks the bucket nothing more.
 
 A request with nothing to do takes 25 to 35 ms on the local server, and
 now and then 160 to 170 ms. In the dogfooding round, with three agents

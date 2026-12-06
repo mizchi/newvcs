@@ -23,10 +23,9 @@ workspaces of a local server's ref, one beside Git); what they found and what wa
   `.gitattributes` is the way out, and the refusal names it.
 - [ ] Reading history in `nv git`: `log -p`, `log --stat`, `log -S`, `log -- <path>` and `blame`
   are refused (`docs/git.md`); finding where a line came from took a loop of `nv git show`.
-- [ ] A sync that brings contents, and a push the server put on a newer tip, make a second
-  request for the contents: the answer to the first could carry small ones (`docs/performance.md`,
-  "Over a network": 294 ms where one request takes 146 at a 50 ms round trip). And the second
-  request of a command opens a connection again (`docs/limitations.md`).
+- [ ] The second request of a command, where there is one (a sync whose contents do not fit in
+  the answer to `since`, a first sync that asks where it stands), opens a connection again
+  (`docs/limitations.md`).
 - [ ] On Linux a command given `--recorded` waits about 25 ms for a running watcher (its quiet
   wait), where inotify keeps events in order and may not need it.
 - [ ] Settling a clash with `nv commit` and no message left out a rename staged with it, and the
