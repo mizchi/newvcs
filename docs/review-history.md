@@ -2396,3 +2396,22 @@ no untracked file): a file the commit does not have is now a change Git
 refused. A hook that put a file back as committed no longer makes the
 edit it undid pass for the commit's, since the note is asked of Git
 again.
+
+## Dogfooding
+
+An agent wrote [Getting started](getting-started.md) in a workspace of
+this repository, with nv as its only version control: a watcher
+recording, small commits pushed to a local server while two other agents
+pushed to the same ref, and every command on the page run first on a toy
+repository. The everyday loop (edit, `nv commit`, `nv push`, `nv sync`
+when refused) worked, and a clash was settled with nv's own flow; a
+second push to other files landed without a sync. What got in the way
+was smaller: `nv status` lists nothing right after a snapshot; `nv
+checkout` takes `HEAD` or a full id but not `main` or a short Git id;
+`nv commit` prints nv's id in a workspace and Git's in an adopted one;
+`~1` is not the state a restore just set aside; and a page that quotes
+a sync's markers is refused by `nv commit`, as `nv git commit` is with
+Git's `fatal:` where Git would commit, until `.gitattributes` gives the
+page another `conflict-marker-size`. There is no way to start a
+repository without Git. Pushes and syncs took 0.3 to 2 s against the
+local server.
