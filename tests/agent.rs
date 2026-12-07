@@ -1532,7 +1532,7 @@ fn what_a_sixth_reviewer_broke_in_recording_stays_fixed() {
   // A directory that became a file, reported as one path: the files it held go with it, and the way back is open.
   ok(&dir, "$NV mark . m0 >/dev/null && echo e >> a.txt && $NV mark . m1 >/dev/null");
   ok(&dir, "rm -r d && echo file > d && $NV record . d && $NV snapshot . --recorded >/dev/null");
-  assert_eq!(ok(&dir, "$NV since . m1"), "M d\nD d/x.txt");
+  assert_eq!(ok(&dir, "$NV since . m1"), "A d\nD d/x.txt");
   assert_eq!(ok(&dir, "$NV restore . m0 >/dev/null && cat d/x.txt && $NV status . --unrecorded 2>/dev/null"), "x1");
   // A file that became a directory, reported by a file inside it.
   ok(&dir, "rm b.txt && mkdir b.txt && echo in > b.txt/in.txt && $NV record . b.txt/in.txt && $NV mark . m2 --recorded >/dev/null");
@@ -2791,4 +2791,17 @@ fn a_restore_cut_short_finishes_over_a_directory_it_made_where_a_file_was() {
     assert!(!dir.join(".nv/restoring").exists(), "{name}");
     ok(&dir, "$NV snapshot . >/dev/null");
   }
+}
+
+/// Round 20: a path that was a directory at the mark, a file in a later snapshot and is gone now
+/// was listed as removed, though the mark never had a file there; and one that is a file now was
+/// listed as changed.
+#[test]
+fn since_lists_only_files_the_mark_had_as_removed() {
+  let dir = workspace("since-dir-file");
+  ok(&dir, "mkdir q && echo 1 > q/r && $NV mark . m1 >/dev/null");
+  ok(&dir, "rm -r q && echo f > q && $NV snapshot . >/dev/null && rm q");
+  assert_eq!(ok(&dir, "$NV since . m1"), "D q/r");
+  ok(&dir, "echo f > q");
+  assert_eq!(ok(&dir, "$NV since . m1"), "A q\nD q/r");
 }

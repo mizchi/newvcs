@@ -2992,3 +2992,82 @@ with something of the developer's staged:
   which nv has no record of. The new name of a rename Git pairs with a
   removal nv publishes goes with it
   (`a_rename_to_a_name_the_rules_leave_out_is_published_whole`).
+
+## The twentieth round
+
+Four reviewers: one given the server's address alone, and one each for
+sync, nv beside Git, and `nv git` against Git. Each wrote random testers
+with an oracle of its own: real Git in a twin directory, libzstd and Git's
+fsck for the server, a model of the ref for sync.
+
+The server:
+
+- **A frame the server unpacked and the client could not** (ruzstd takes
+  frames libzstd refuses: literals longer than a block, a block longer
+  than its window or its frame's content). One push of 17 bytes and no
+  client could sync, clone or push to the ref again. The server now
+  unpacks with libzstd at the client's version, compiled to WebAssembly.
+- **`.gitmodules` and `.gitattributes` that `git fsck` refuses** (a
+  submodule url or path that is an option, either name a directory, an
+  attributes line of 2,048 bytes or more) were taken, and the exported
+  history failed fsck. Both sides check the two files where they come in,
+  against 2,712 cases generated from Git 2.43's own fsck
+  (`tests/dotfile-cases.txt`). The server merged `merge=union` on a line
+  Git ignores; the attributes are now read as Git reads them.
+- **A push begun before its key was taken back landed after it.** The key
+  is asked about again once the body has come, and before an object is
+  placed.
+- **Ref names two directories spell two ways** (`A/b` beside `a`, `FEAT/y`
+  beside `feat/x`) were taken.
+- **A body of unsaid length** was given the time of the largest body;
+  it is given time for what has come.
+
+Sync: a killed arrival in which a directory of the ref became a file
+published the loss of the ref's file at the next sync (Y1), or stuck it
+(Y2); a restore cut short after it made a directory where a file was could
+not be finished (Y3). `nv since` listed paths the state never had as files
+(a directory there, a file since: `D`, or `M` where it should be `A`; Y5,
+and beside Git F5). A restore to a mark made before `restore pushed` takes
+the workspace off the commits made since without a word (Y4): not yet
+fixed, see `docs/limitations.md`.
+
+Beside Git:
+
+- **HEAD moved while Git made nv's commit.** The step took any move of
+  HEAD for its commit: a hook that reset HEAD before the commit landed
+  made Git refuse it, and nv said it had committed and named the commit
+  HEAD was reset to; one that moved HEAD after named somebody else's
+  commit as nv's; and a `git reset --soft` in another terminal while nv
+  prepared (it takes no lock) put the commit on another parent, which nv
+  took for none, leaving Git's index without the agent's change, so the
+  user's next `git commit` took it back. The step now finds its commit in
+  HEAD's log, the first commit written since it began, which nothing but
+  it can write while nv holds Git's index lock, and brings the index up to
+  that commit against its own parent
+  (`a_head_moved_while_git_commits_is_not_taken_for_nvs_commit`).
+- **What the model of the commit beside Git found** (`formal/colocated`,
+  five cases in its `conformance/`, each now a test): a `git add` between
+  nv reading what is staged and taking Git's lock went into nv's commit;
+  a commit whose step was killed was brought into Git's index after the
+  lock was let go of; HEAD moved was taken for nv's commit (above); nv's
+  commit made on a commit of the user's, its step killed, was taken in as
+  one of Git's; and a killed step's Git, slow to start, had its index
+  removed from under it and committed an empty tree, removing every file.
+- **A file left unmerged by `git stash pop`**, with no merge stopped: nv
+  published the agent's other change beside it, where Git commits nothing
+  (`nothing_is_published_while_git_has_a_file_unmerged`).
+- **A file marked with `git add -N`** was left out by `--tracked`, where
+  `git commit -a` commits it
+  (`a_file_marked_with_add_n_is_tracked_to_a_look_at_the_tracked_files`).
+- **`git add -f .` refuses** in an adopted directory, as the repository
+  that keeps `git clean -fdx` off `.nv/` is what keeps `-f` from staging
+  the store. Kept, and written down in `docs/git.md`.
+
+`nv git` against Git (case 120): a trailing slash on a file's path, which
+discarded edits; `merge --abort` over files edited since the merge
+stopped, which lost them; `add 'd/*'` through a link; `show` and
+`rev-parse` of a file named with no `--`; a mode-only change on one side
+of a merge; a file staged with CRLF under `text=auto`; and smaller
+differences in output. The merge of a file is Myers where ort's is
+histogram, and differs from Git in 10 of 200 random merges: written down,
+not changed, as gix-merge's histogram differs in 9.

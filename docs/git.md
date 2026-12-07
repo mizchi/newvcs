@@ -417,7 +417,11 @@ them took `.nv/` away before, and every snapshot and mark with it. Git
 removes such a directory only when told twice, `git clean -ffdx`; there
 `-e .nv` keeps it (`git clean -ffdx -e .nv`). Were the line in
 `.git/info/exclude` lost, `git add -A` refuses (`'.nv/' does not have a
-commit checked out`) instead of taking the store into Git.
+commit checked out`) instead of taking the store into Git. For the same
+reason `git add -f .` and `git add -f -A`, which set the exclude line
+aside, refuse with that message and stage nothing, where Git alone would
+stage every ignored file; `git add -f` of the files themselves
+(`git add -f build.log`) stages them as Git does.
 
 There Git is Git:
 

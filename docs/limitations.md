@@ -89,6 +89,11 @@
   the server is known only by pushing again, which sends it again as it was and hears whether
   it lands or is refused; a sync does not send it, and leaves the workspace unsure. A commit
   a sync made again on top of the ref is not one the push carried, and settles as any.
+- `restore pushed` sets the commits made since the last push aside, and a mark made before it
+  still names a state on top of them: restoring that mark takes the workspace off the commits
+  made after `restore pushed` (they leave `nv pending`) and says nothing of them. They are in
+  the log of operations (`nv log`) and can be restored to by id. Found in the twentieth round;
+  not yet fixed.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case both
@@ -330,10 +335,21 @@
   `.nv/.git` is made by `nv adopt`, and in a directory adopted before nv
   did this, by the next command that follows Git; until then, or where it
   could not be made (making it is not a reason for a command to fail),
-  `git clean -fdx` and `git stash --all` remove `.nv/` too. A tool that
+  `git clean -fdx` and `git stash --all` remove `.nv/` too. The same
+  repository makes `git add -f .` and `git add -f -A` refuse
+  (`'.nv/' does not have a commit checked out`) and stage nothing, where
+  Git alone stages every ignored file; without it they would stage the
+  store. `git add -f <file>` is unaffected. A tool that
   removes untracked directories without asking Git removes it with every
   snapshot and mark; nothing of nv's can stop it, and the store is not
   moved out of the directory for it.
+- Beside Git, a `git reset --soft` takes no lock that nv can hold. Made
+  while `nv commit` prepares, after nv copied Git's index and before Git
+  makes the commit, it puts nv's commit on the commit HEAD was reset to,
+  and what the reset left staged goes into nv's commit with nv's change,
+  as it would go into a `git commit` the user started just after the
+  reset. The commit is nv's all the same, and Git's index is brought up to
+  it (`formal/colocated/conformance/reset-soft-limit.sh`).
 - Beside Git, a file whose removal the user staged while it is still on
   disk (`git rm --cached`, or after `git reset --soft`) is not published
   by `nv commit`, which names it and fails when nothing else is to be

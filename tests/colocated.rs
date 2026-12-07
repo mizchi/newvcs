@@ -1569,3 +1569,153 @@ fn a_rename_to_a_name_the_rules_leave_out_is_published_whole() {
   assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), "M\ta.txt\nD\tx\nA\tx.log");
   assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
+
+/// Round 20: a file the user marked with `git add -N` is tracked to `git commit -a`, which commits
+/// it; `nv commit --tracked` left it out, and `snapshot --tracked` did not record it.
+#[test]
+fn a_file_marked_with_add_n_is_tracked_to_a_look_at_the_tracked_files() {
+  let dir = adopted("tracked-ita");
+  ok(&dir, "echo n1 > n1 && git add -N n1 && echo x >> a.txt && $NV commit . agent --tracked >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\tn1");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  // Asked again with nothing staged since: the mark is in the index all the same.
+  ok(&dir, "echo n2 > n2 && git add -N n2 && $NV snapshot . --tracked >/dev/null && echo n3 > n3 && git add -N n3");
+  ok(&dir, "$NV commit . more --tracked >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "A\tn2\nA\tn3");
+}
+
+/// Round 20: a `git stash pop` that left a file unmerged, with no merge or rebase stopped: Git
+/// refuses to commit until it is settled, and so does nv, where it published the agent's other
+/// change beside it.
+#[test]
+fn nothing_is_published_while_git_has_a_file_unmerged() {
+  let dir = adopted("unmerged-by-stash");
+  ok(&dir, "git rm -q d/x.txt && git stash -q && echo m >> d/x.txt && git commit -qam mod && (git stash pop >/dev/null 2>&1; true)");
+  ok(&dir, "echo agent >> a.txt");
+  let head = ok(&dir, "git rev-parse HEAD");
+  let said = ok(&dir, "$NV commit . agent 2>&1; echo rc=$?");
+  assert!(said.contains("not settled: d/x.txt") && said.contains("rc=2"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), head);
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt\nUD d/x.txt");
+}
+
+/// Round 20: HEAD moved while Git made nv's commit. A hook that moves HEAD before the commit
+/// lands makes Git refuse it, and nv said it had made one, naming the commit HEAD was moved to;
+/// one that moves HEAD after it lands left nv naming the other commit as its own.
+#[test]
+fn a_head_moved_while_git_commits_is_not_taken_for_nvs_commit() {
+  let dir = adopted("head-moved-in-commit");
+  ok(&dir, "echo m > m && git add m && git commit -qm m1");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft HEAD~1\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  let base = ok(&dir, "git rev-parse HEAD~1");
+  let said = ok(&dir, "echo agent >> a.txt && touch .git/do-reset && $NV commit . agent 2>&1; echo rc=$?");
+  assert!(said.contains("cannot lock ref") && said.ends_with("rc=2"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), base);
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt\nA  m");
+  // What nv recorded is published by the next commit, on where Git is now.
+  ok(&dir, "$NV commit . again >/dev/null");
+  assert_eq!(ok(&dir, "git rev-parse HEAD~1"), base);
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\tm");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+
+  // HEAD reset under the commit while nv prepares it, something of the user's staged (a hook of
+  // nv's own `git add` stands in for a command in another terminal): Git commits on where HEAD is
+  // then, and the commit is nv's all the same, with Git's index brought up to it (the user's next
+  // `git commit` took the agent's change back).
+  let dir = adopted("head-reset-under-commit");
+  ok(&dir, "echo m > m && git add m && git commit -qm m1");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft HEAD~1\\nexit 0\\n' > .git/hooks/post-index-change && chmod +x .git/hooks/post-index-change",
+  );
+  ok(&dir, "echo st >> d/x.txt && git add d/x.txt && git show HEAD:d/x.txt > d/x.txt && echo agent >> a.txt && touch .git/do-reset");
+  let said = ok(&dir, "$NV commit . agent");
+  assert!(said.starts_with(&ok(&dir, "git rev-parse HEAD")), "{said}");
+  assert_eq!(ok(&dir, "git show --name-status --format=%s HEAD"), "agent\n\nM\ta.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "MM d/x.txt\nA  m");
+  ok(&dir, "git commit -qm 'staged by the user'");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "one\ntwo\nthree\nagent");
+
+  let dir = adopted("head-moved-after-commit");
+  ok(&dir, "git checkout -qb other && echo o > o && git add o && git commit -qm o1 && git checkout -q main");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft other\\nexit 0\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit",
+  );
+  let said = ok(&dir, "echo agent >> a.txt && touch .git/do-reset && $NV commit . agent");
+  let made = ok(&dir, "git rev-parse 'HEAD@{1}'");
+  assert_eq!(ok(&dir, "git log -1 --format=%s 'HEAD@{1}'"), "agent");
+  assert!(said.starts_with(&made), "{said} is not {made}");
+  // nv's commit is nv's, and the hook's move one of Git's to follow.
+  let checked = sh(&dir, "$NV check .");
+  assert!(text(&checked).contains("Git moved") || checked.status.success(), "{}", text(&checked));
+  ok(&dir, "$NV reconcile . >/dev/null && $NV check .");
+  // Where Git is now is followed, as any move of Git's own: against it, the files are what `git
+  // commit -a` would commit.
+  ok(&dir, "$NV commit . more >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nD\to");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `staged-locked`): what the user stages
+/// after nv read what is staged and before it took Git's lock is the user's, not nv's to commit.
+#[test]
+fn what_is_staged_while_nv_prepares_is_left_to_the_user() {
+  let dir = adopted("staged-while-preparing");
+  ok(
+    &dir,
+    "echo agent >> a.txt && (NV_PAUSE_AT=snapshot-looked $NV commit . agent >/dev/null 2>&1 & sleep 1; echo y > d/x.txt; git add d/x.txt; echo x > d/x.txt; wait)",
+  );
+  assert_eq!(ok(&dir, "git show --name-only --format=%s HEAD"), "agent\n\na.txt");
+  assert_eq!(ok(&dir, "git diff --cached --name-only"), "d/x.txt");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `follow-line`): a commit of the user's made
+/// while nv prepared, and `nv commit` killed while its step made nv's commit on it. The next
+/// command takes nv's commit in as the workspace's own, not as one Git made on its own.
+#[test]
+#[cfg(target_os = "linux")]
+fn nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill() {
+  let dir = adopted("follow-line");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(
+    &dir,
+    "echo agent >> a.txt && here=$(pwd -P) && (NV_PAUSE_AT=snapshot-looked $NV commit . agent >/dev/null 2>&1 & nv=$!; sleep 1; \
+     echo y > d/x.txt; git add d/x.txt; git commit -q --no-verify -m developer; \
+     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; \
+     while pgrep -f \"publish-step $here\" >/dev/null; do sleep 0.1; done)",
+  );
+  let said = ok(&dir, "$NV reconcile .");
+  assert!(said.contains("an earlier `nv commit` made"), "{said}");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\ndeveloper");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `wait-git-alive`): `nv commit` and its step
+/// killed after the step started its Git and before that Git took the index nv built for it. The
+/// next command waits for that Git, and does not remove the index from under it: it committed an
+/// empty index, which removed every file.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index() {
+  let dir = adopted("wait-git-alive");
+  let slow = dir.parent().unwrap().join("slowgit-wait-git-alive.sh");
+  // Another user's run may have left it.
+  let _ = std::fs::remove_file(&slow);
+  std::fs::write(&slow, "#!/bin/sh\ncase \"$*\" in *\" commit \"*) [ -n \"${GIT_INDEX_FILE:-}\" ] && sleep 3 ;; esac\nexec git \"$@\"\n")
+    .unwrap();
+  std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+  ok(
+    &dir,
+    &format!(
+      "echo agent >> a.txt && here=$(pwd -P) && (NV_REAL_GIT={slow} $NV commit . agent >/dev/null 2>&1 & nv=$!; \
+       i=0; while ! pgrep -f \"slowgit-wait-git-alive.sh -C .* commit\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; \
+       kill -9 $nv; pkill -9 -f \"publish-step $here\"; true)",
+      slow = slow.display()
+    ),
+  );
+  ok(&dir, "$NV reconcile . >/dev/null 2>&1; while pgrep -f \"slowgit-wait-git-alive.sh -C $(pwd -P)\" >/dev/null; do sleep 0.1; done");
+  assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
+}

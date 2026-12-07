@@ -281,6 +281,24 @@ and `git commit --include a.txt` of it commits an empty tree, which removes ever
 point `nv.base` does not have. On `nv.base` it is therefore a race the developer can lose; one
 run of the bare round-19 script on `nv.base` held and a later one broke.
 
+### After the twentieth round
+
+All six hold on the build that fixed them (`run.sh`, one run, on a 4-core Linux VM). Each has a
+test in `tests/colocated.rs` that fails on the build before:
+
+- F1: what is staged is read before Git's lock, and the index read is checked again under it; if
+  Git's index changed in between, the commit is prepared again
+  (`what_is_staged_while_nv_prepares_is_left_to_the_user`).
+- F2: a commit the step did not live to note is found in HEAD's log by the command that started
+  the step, which brings Git's index up to it.
+- F3: the step finds its commit in HEAD's log, the first commit written since it began, not by
+  where HEAD is (`a_head_moved_while_git_commits_is_not_taken_for_nvs_commit`).
+- F4: `follow` honours the note of a published commit wherever that commit was made, if it is on
+  the line Git is on (`nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill`).
+- F5: a killed step's Git is waited for while it lives and is the Git started for this
+  workspace (`NV_PUBLISHING` in its environment), not only while it holds nv's copy
+  (`the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index`).
+
 ## What it lets pass
 
 **`git reset --soft` racing nv's commit.** The reset takes no lock on the index, so holding
@@ -295,8 +313,7 @@ lets it pass by allowing the commit HEAD was on as nv copied the index, which is
 of the commit.
 
 `conformance/reset-soft-limit.sh` shows it: nv's commit on `base` has `M a.txt A b`. The case
-says `BROKEN` and is not in `run.sh`'s default list. This belongs in `docs/limitations.md`;
-this model does not edit `docs/`.
+says `BROKEN` and is not in `run.sh`'s default list. It is in `docs/limitations.md`.
 
 ## What is not modelled
 

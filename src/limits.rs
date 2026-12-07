@@ -60,6 +60,11 @@ pub fn git_commit() -> Option<Duration> {
   seconds("NV_GIT_TIMEOUT", 300)
 }
 
+/// How many times `nv commit` beside Git prepares its commit again because Git's index changed
+/// between nv reading what is staged and nv taking Git's lock on it: a user's `git add` now and
+/// then is ordinary, a tool staging all the while is not waited out.
+pub const PREPARE_TRIES: u32 = 8;
+
 /// How many times a command may be handed from `nv git` to Git, one inside the other: Git runs
 /// a hook, the hook runs `git`, and that is nv again where nv stands in for it. A few deep is
 /// ordinary. A `git` that is nv itself, with nothing saying where the real one is, hands the

@@ -5696,6 +5696,10 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
       Some(root) => crate::manifest::lookup(store, root, &path)?,
       None => None,
     };
+    // A directory there is no file of that state's, unless the change sets a directory whole
+    // (twentieth round: a path that was a directory at the mark and a file since was listed as
+    // removed, or changed, though the mark had no file there).
+    let was = was.filter(|was| !was.is_dir() || entry.is_some_and(|entry| entry.is_dir()));
     then.insert(path.clone(), was);
     now.insert(path, entry);
   }
