@@ -742,6 +742,7 @@ fn a_git_that_is_nv_itself_is_not_handed_to_without_end() {
 fn a_name_no_tree_may_have_is_refused_before_it_is_recorded() {
   let dir = fresh("unnameable");
   ok(&dir, "$NV git init -q -b main . && echo a > a.txt && $NV commit . one && echo more >> a.txt");
+  let folds = ok(&dir, "test -e A.TXT && echo yes || echo no") == "yes";
   for (make, name) in [
     ("mkdir sub && echo x > sub/git~1", "sub/git~1"),
     ("mkdir sub && echo x > sub/.GIT", "sub/.GIT"),
@@ -750,6 +751,14 @@ fn a_name_no_tree_may_have_is_refused_before_it_is_recorded() {
     ("mkdir sub && ln -s ../a.txt sub/.GitModules", "sub/.GitModules"),
   ] {
     ok(&dir, make);
+    // Where names fold, `.GIT` is `.git` to the file system, and Git passes it over as it walks:
+    // so does nv (`on_a_file_system_that_folds_case_a_name_dot_git_in_capitals_is_passed_over`).
+    if folds && name == "sub/.GIT" {
+      ok(&dir, "$NV snapshot . >/dev/null");
+      assert_eq!(ok(&dir, "$NV since . base"), "M a.txt", "{name}");
+      ok(&dir, "rm -rf sub");
+      continue;
+    }
     for command in ["$NV snapshot .", "$NV commit . two"] {
       let (code, said) = code_of(&dir, command);
       assert_eq!(code, 2, "{command} with {name}: {said}");
@@ -2621,12 +2630,13 @@ fn on_a_file_system_that_folds_case_a_path_keeps_one_spelling_however_it_is_repo
   assert_eq!(ok(&dir, "$NV git status --porcelain; $NV status . 2>/dev/null"), "");
 }
 
-/// On a file system that folds case, a directory holding `.GIT` is a repository of its own to
-/// Git, which opens `.git` there and finds it: passed over by `git add .` and by `git status`.
-/// nv listed it and refused to add it (thirteenth round). Real Git, in a twin directory, is the
-/// oracle; only where the file system folds case.
+/// On a file system that folds case, Git compares each name it walks to `.git` without case, and
+/// passes `.GIT` over: `git add .` adds the rest of its directory and exits 0. nv listed it and
+/// refused to add it (thirteenth round, which took Git to pass over the whole directory; macOS
+/// CI's Git 2.56 adds the rest). Real Git, in a twin directory, is the oracle; only where the
+/// file system folds case.
 #[test]
-fn on_a_file_system_that_folds_case_a_directory_holding_dot_git_in_capitals_is_passed_over() {
+fn on_a_file_system_that_folds_case_a_name_dot_git_in_capitals_is_passed_over() {
   let top = fresh("fold-dot-git");
   if ok(&top, "touch probe && test -e PROBE && echo yes || echo no") != "yes" {
     return;

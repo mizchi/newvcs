@@ -299,7 +299,7 @@ fn a_file_stored_with_crlf_is_as_git_says_under_autocrlf() {
   assert_eq!(both(&dir), (String::new(), String::new()));
   // Published, the CRLF is in Git's commit as Git would have made it.
   ok(&dir, "printf 'more\\r\\n' >> w.txt && $NV commit . more >/dev/null");
-  assert_eq!(ok(&dir, "git show HEAD:w.txt | od -c | grep -c '\\r' || true"), "1");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:w.txt | cmp - w.txt && echo same"), "same", "the CRLF kept");
   assert_eq!(both(&dir), (String::new(), String::new()));
 }
 

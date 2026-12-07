@@ -2723,9 +2723,10 @@ Each with a test that failed first (mizchi/newvcs#59, #62 and #64):
   (A8): under `core.autocrlf` or `text=auto`, Git leaves CRLF in a file
   whose tracked content has CRLF (`has_crlf_in_index`), and nv took it
   out. nv now asks the same of what it tracks of the file.
-- **On a file system that folds case, a directory holding `.GIT`** is a
-  repository of its own, as Git opens it there; checked against Git by a
-  test that runs only on macOS.
+- **On a file system that folds case, an entry named `.GIT`** is passed
+  over, as Git compares each name it walks with `.git` without case, and
+  the rest of its directory is added as Git adds it; checked against Git
+  by a test that runs only where names fold.
 
 macOS CI had failed since case 113 was written: its Git, 2.56, keeps no
 column for a root commit's `^` in a `blame` where no line shown has one.

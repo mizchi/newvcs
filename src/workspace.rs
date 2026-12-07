@@ -2339,7 +2339,7 @@ impl Walk<'_> {
     let mut has_rules = false;
     for (name, _) in listed.iter() {
       // A directory with a repository of its own in it is that repository's, not this one's.
-      if !rel.is_empty() && git_dir_name(name, self.names.folds) {
+      if name == b".git" && !rel.is_empty() {
         return Ok(());
       }
       // Likewise a directory that is an nv workspace of its own.
@@ -2351,7 +2351,7 @@ impl Walk<'_> {
     let own_rules = has_rules && self.ignores.enter(rel);
     for (name, is_dir) in listed.iter() {
       // nv's own directory, and Git's, are the ones at the top: deeper, the names are names.
-      if rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes()) {
+      if (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, self.names.folds) {
         continue;
       }
       let len = rel.len();
@@ -2667,11 +2667,12 @@ impl Listing {
   }
 }
 
-/// Whether `name`, in a directory below the top, says the directory is a repository of its own:
-/// `.git`, and on a file system that folds case any spelling of it, which Git opens as `.git`
-/// there (thirteenth round: a directory holding `.GIT` was passed over by Git and listed by nv).
-fn git_dir_name(name: &[u8], folds: bool) -> bool {
-  name == b".git" || (folds && name.eq_ignore_ascii_case(b".git"))
+/// Whether a name is one Git passes over wherever it finds it: on a file system that folds case,
+/// any spelling of `.git` other than `.git` itself (which says a repository of its own), as Git
+/// with `core.ignorecase` compares names to `.git` (thirteenth round: nv listed `sub/.GIT` there
+/// and refused to add it, and Git added the rest of `sub` and left it out).
+fn passed_over(name: &[u8], folds: bool) -> bool {
+  folds && name.len() == 4 && name.eq_ignore_ascii_case(b".git")
 }
 
 /// What a directory lists, as the walk of `status` takes it: `None` for a repository or a
@@ -2687,18 +2688,19 @@ fn listed_names(dir: &Path, rel: &[u8], folds: bool) -> Result<Option<Listed>> {
   let mut has_rules = false;
   let mut skips = false;
   for (name, _) in listing.iter() {
-    if !rel.is_empty() && (git_dir_name(name, folds) || (name == META.as_bytes() && dir.join(META).join("workspace").is_file())) {
+    if !rel.is_empty() && (name == b".git" || (name == META.as_bytes() && dir.join(META).join("workspace").is_file())) {
       return Ok(None);
     }
     has_rules |= name == b".gitignore";
-    skips |= rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes());
+    skips |= (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, folds);
   }
   if !skips {
     return Ok(Some((listing, has_rules)));
   }
-  // At the top, nothing of nv's or Git's own.
+  // At the top, nothing of nv's or Git's own; anywhere, nothing Git passes over.
   let mut kept = Listing::default();
-  for (name, is_dir) in listing.iter().filter(|(name, _)| !SKIPPED.iter().any(|s| *name == s.as_bytes())) {
+  let skipped = |name: &[u8]| (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, folds);
+  for (name, is_dir) in listing.iter().filter(|(name, _)| !skipped(name)) {
     kept.bytes.extend_from_slice(name);
     kept.ends.push((kept.bytes.len() as u32, is_dir));
   }

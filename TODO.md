@@ -49,8 +49,10 @@ binary; each item gets a failing test or Git case before its fix.
 
 - [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): `git add
   .GITMODULES` of a link `.gitmodules` exits 0 there, where nv refuses it. Not looked into
-  further: no such file system was at hand. (A directory holding `.GIT` is now passed over as a
-  repository of its own where names fold, checked against Git by a test that runs on macOS.)
+  further: no such file system was at hand. (An entry `.GIT` is now passed over where names fold, as
+  Git passes it over, and the rest of its directory is added; checked against Git by a test
+  that runs on macOS, with a `.GIT` that names no repository. One that names a repository Git
+  can open has not been compared.)
 
 ### Merge drivers
 
