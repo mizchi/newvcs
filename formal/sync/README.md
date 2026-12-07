@@ -78,8 +78,10 @@ Each was then reproduced with nv against the server, and is a test that failed f
 formal/sync/check.sh
 ```
 
-runs every configuration twice: with the fixes nv has, where nothing may be violated, and with
-`Fixed = {}`, where the counterexample the configuration was written for has to be found again:
+runs every configuration with the fixes nv has, where nothing may be violated; with
+`Fixed = {}`, where the counterexample the configuration was written for has to be found again;
+and once with each fix left out on its own, so that each is seen to be needed and not carried by
+the other:
 
 | Configuration | What happens | With the fixes | Without them |
 | --- | --- | --- | --- |
@@ -92,6 +94,36 @@ runs every configuration twice: with the fixes nv has, where nothing may be viol
 With the fixes nothing is violated; the times are on a 4-core VM. Without them `Landed` also
 violates `CommittedWins` (the line changed back and lost); the checker names the first
 invariant it finds broken.
+
+Each fix left out on its own (`NoConflictWithSelf` every time):
+
+| Configuration | Without `landed-base` | Without `unheard-guard` |
+| --- | --- | --- |
+| `Landed` | depth 19, 201,218 states | nothing broken: not reachable (below) |
+| `Back-amend` | depth 19, 13,975 states | depth 11, 1,422 states |
+| `Back-aside` | depth 19, 20,366 states | depth 11, 2,939 states |
+| `Back-before-sync` | depth 19, 32,037 states | depth 20, 37,873 states |
+| `SameKeys` | depth 19, 201,218 states | nothing broken: not reachable (below) |
+
+`unheard-guard` guards only going back (amending, `restore pushed`, `restore before-sync`), and
+`Landed` and `SameKeys` have none (`GoingBack = {}`). There it breaks nothing, and each says so on
+an `Unexposed:` line, which `check.sh` holds it to. Before the per-fix runs, `Fixed = {}` was the
+only check, and it left out both fixes at once: nothing showed that `unheard-guard` was needed in
+any configuration on its own, nor `landed-base` in the three that go back.
+
+`SameKeys` reaches exactly as many states as `Landed`: 2,435,451 with the fixes, and 201,218
+without `landed-base`. A key decides something only where two commits change the same files to
+the same contents (`KeyEq`).
+
+A probe on `Landed` shows that this happens. It found, at depth 10, a commit of `a`'s and one of
+`b`'s that both change the line back. Each was its writer's second commit, though, and `Begin`
+looks for a second commit only after it has found the first. A first commit carries a write of
+its own writer's, so two of them never agree (this is reasoned from the model, not checked).
+
+The equal state counts agree with that: at these bounds the keys decide nothing, and `SameKeys`
+checks only that. It does not check what nv does when two commits agree in everything, author,
+message and second included. Checking that would take first commits that can agree, for example
+two writers making the same write.
 
 A counterexample prints as a story with `trace.py`:
 
