@@ -2921,25 +2921,30 @@ type Found = (crate::index::Seen, Vec<(Vec<u8>, Option<Indexed>)>);
 /// With `ctimes`, each file is compared with the index on the thread that came to it, and what
 /// was found comes back as parts of what a look found (`Part`), with nothing in `todo`.
 fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ctimes: Option<Ctimes>) -> Result<(Found, Vec<Part>)> {
-  let walk_one = |below: Below, split: bool, inline: &mut Option<Inline>| -> Result<(Found, Vec<Below>)> {
+  // What a directory was handed in is given back with what was found there, to be let go of by
+  // the thread that made it: freed by another, each piece waits on the allocator of the thread
+  // that made it, and four threads that walk small directories quickly wait on one another there
+  // (#55: 1,100 waits in a walk of 850 directories, 8 ms of 22).
+  let walk_one = |below: Below, split: bool, inline: &mut Option<Inline>| -> Result<(Found, Vec<Below>, Below)> {
     let Below { dir, mut rel, inside, ignores } = below;
     let mut walk =
       Walk { ignores, inside, ws, index, names, seen: index.seen(), todo: Vec::new(), later: split.then(Vec::new), inline: inline.take() };
     let walked = walk.dir(&dir, &mut rel);
     *inline = walk.inline.take();
     walked?;
-    Ok(((walk.seen, walk.todo), walk.later.unwrap_or_default()))
+    let spent = Below { dir, rel, inside: std::mem::take(&mut walk.inside), ignores: walk.ignores };
+    Ok(((walk.seen, walk.todo), walk.later.unwrap_or_default(), spent))
   };
   let new_inline = || ctimes.map(|ctimes| Inline::new(ws, ctimes));
   let mut inline = new_inline();
-  let (mut found, first) = walk_one(start, true, &mut inline)?;
+  let (mut found, first, _) = walk_one(start, true, &mut inline)?;
   let take = |found: &mut Found, (seen, todo): Found| {
     found.0.merge(seen);
     found.1.extend(todo);
   };
   let mut second = Vec::new();
   for below in first {
-    let (part, later) = walk_one(below, true, &mut inline)?;
+    let (part, later, _) = walk_one(below, true, &mut inline)?;
     take(&mut found, part);
     second.extend(later);
   }
@@ -2953,19 +2958,27 @@ fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ct
     return Ok((found, compared));
   }
   compared.extend(inline.map(Inline::part));
-  let queue = std::sync::Mutex::new(second);
-  type Walked = Result<(Vec<Found>, Option<Inline>)>;
+  // Each directory is taken by the next number: no lock shared by every thread. Walking a
+  // directory can take less time than a lock shared by four threads costs (#55: one held for a
+  // pop made 750 of the threads' waits in a walk of 850 directories).
+  let queue: Vec<std::sync::Mutex<Option<Below>>> = second.into_iter().map(|below| std::sync::Mutex::new(Some(below))).collect();
+  let next = std::sync::atomic::AtomicUsize::new(0);
+  type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>)>;
   let parts: Vec<Walked> = std::thread::scope(|scope| {
     let running: Vec<_> = (0..threads)
       .map(|_| {
         scope.spawn(|| {
           let mut mine = Vec::new();
+          let mut spent = Vec::new();
           let mut inline = new_inline();
           loop {
-            let Some(below) = queue.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.pop() else {
-              return Ok((mine, inline));
+            let Some(slot) = queue.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
+              return Ok((mine, inline, spent));
             };
-            mine.push(walk_one(below, false, &mut inline)?.0);
+            let Some(below) = slot.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.take() else { continue };
+            let (found, _, used) = walk_one(below, false, &mut inline)?;
+            mine.push(found);
+            spent.push(used);
           }
         })
       })
@@ -2973,7 +2986,7 @@ fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ct
     running.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("a thread walking the tree stopped".to_string()))).collect()
   });
   for part in parts {
-    let (walked, inline) = part?;
+    let (walked, inline, _spent) = part?;
     for one in walked {
       take(&mut found, one);
     }

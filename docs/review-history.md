@@ -2744,3 +2744,10 @@ Then the cost the round left (mizchi/newvcs#63):
   longer does. `a_view_catches_up_in_one_request_and_is_handed_only_what_it_sees`,
   and the server refuses an `under` that is not a path in hex, or more
   of them than a view may name.
+- **`status` parsed every `.gitignore` it walked past** (G5), wanted or
+  not, and with one in every directory that was 40% of `nv git status`.
+  A directory's rules are now parsed when a name below it is first
+  matched, and the walk's threads no longer free what another thread
+  allocated, which had made fewer instructions slower. Numbers in
+  [Performance](performance.md); outputs compared byte for byte with the
+  binary before.

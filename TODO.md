@@ -2,8 +2,6 @@
 
 ## From the seventeenth round
 
-- [ ] `nv git status` reads every `.gitignore` each time; with one in every directory it is
-  slower than Git (G5).
 - [ ] Smaller differences from Git: the exit code of a merge stopped by an untracked file, a
   removed file that stops a switch, `reset` that removes the directory it is run from, the
   similarity index of a rename, `./` in a status path, a link that loops, `add` of an ignored

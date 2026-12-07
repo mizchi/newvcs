@@ -345,6 +345,42 @@ buffer, not as an `OsString` per name. A note of which index records were
 seen is a list of their numbers, not a map. `nv snapshot --recorded` did
 not move (2.4 ms).
 
+## Status with a `.gitignore` in every directory
+
+A tree where every directory has its own rules (mizchi/newvcs#55): 17,000
+files of 30 lines in 850 directories, each directory with a 61-line
+`.gitignore`, and an ignored `x.log` in one directory of ten; on the same
+4-core VM (tmpfs, Git 2.43). The old binary and the new one alternate, run
+by run, 30 runs each; medians. oxc is the shallow clone above (17,640
+files) as nv's own workspace. Outputs, with untracked and ignored files
+added, are byte for byte the same from both binaries.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv git status` (no Git beside it), rules everywhere | 22.0 ms | 17.2 ms | 21.9 ms |
+| `nv status`, rules everywhere | 15.7 ms | 16.2 ms | |
+| `nv status`, rules everywhere, no `x.log` | 18.7 ms | 17.0 ms | |
+| `nv git status`, oxc | 22.7 ms | 21.6 ms | 37.5 ms |
+| `nv status`, oxc | 20.1 ms | 18.8 ms | |
+
+nv was not slower than Git here before this change (G5 was measured on a
+busier machine), but it parsed every rule file it walked past, wanted or
+not: 47 million of the 111 million instructions (callgrind) of
+`nv git status`, against Git's 44 million in all. A directory's rules are
+now parsed the first time a name below it has to be matched, which on a
+clean tree is never: 63 million instructions. With an untracked file in
+every directory every file is parsed, and nothing is saved.
+
+Fewer instructions first came out slower (24.4 ms against 16.5), with
+1,100 voluntary context switches in place of 88. The walk's threads freed
+what the main thread had allocated for each directory (the list of what
+to compare, the rules in force), and frees across threads contend in
+malloc; parsing the rules had hidden that by spacing them out
+(`MALLOC_ARENA_MAX=1` made it worse, which is how it was found). Each
+thread now hands back what it is done with, and the main thread frees it
+after the walk: 416 switches. Directories are handed out by an atomic
+counter over a list rather than taken from a shared vector under a lock.
+
 ## Publishing beside Git on a generated tree
 
 The same generated tree (17,000 files, 850 directories, a 1.4 MB index) as
