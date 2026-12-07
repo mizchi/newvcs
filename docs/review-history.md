@@ -2798,9 +2798,10 @@ Then the cost the round left (mizchi/newvcs#63):
   Git (`nv import`, `nv checkout`, `nv remote`, `nv sync`) left the
   workspace saying "Not currently on any branch" where a clone of the same
   ref is on it. `nv remote` now puts a workspace on no branch on the ref's
-  branch when that branch is where the workspace stands, or is not there
-  yet; elsewhere it would move a branch, and the workspace stays where it
-  is (`a_workspace_pointed_at_a_ref_is_on_its_branch_where_it_stands_there`).
+  branch when that branch is where the workspace stands, or, where the
+  store has no such branch yet, when the workspace was checked out by the
+  branch's name; elsewhere it would move a branch, and a workspace checked
+  out by `HEAD` or an id stays where it was put (`a_workspace_pointed_at_a_ref_is_on_its_branch_where_it_stands_there`).
   The "ambiguous `main`" seen with it was not made again.
 - **Lines placed where Git places them** (mizchi/newvcs#60): `show`,
   `diff`, `log -p` and `blame` choose among equally short diffs as Git

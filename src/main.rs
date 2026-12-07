@@ -514,6 +514,12 @@ fn run(args: &[String]) -> Result<()> {
       let commit = store.resolve(arg(2)?).ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
+      // Checked out by a branch's name, not by `HEAD` or an id: `nv remote` puts it on that branch
+      // where the store has none of the ref's yet (DA3), and leaves one checked out otherwise as it is.
+      let named = arg(2)?;
+      if named != "HEAD" && store.read_ref(named).or_else(|| store.read_ref(&format!("heads/{named}"))).is_some() {
+        newvcs::write_whole(&Path::new(arg(3)?).join(".nv").join("checked-out-as"), format!("{named}\n"))?;
+      }
       println!(
         "{} files, {:.1} MB, {} blobs read from the store, in {:.0} ms",
         done.files,
@@ -1247,12 +1253,14 @@ fn run(args: &[String]) -> Result<()> {
       let said = format!("`{}` follows `{name}` on {url}: `nv sync` catches up with it, `nv push` publishes to it", arg(1)?);
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
       ws.set_remote(url, name)?;
-      // On no branch, and standing where the ref's branch is (or with no such branch yet): on it
-      // from now on, as a clone of the ref is (DA3). Elsewhere, putting it there would move a branch.
+      // On no branch, and standing where the ref's branch is (or, with no such branch yet, checked
+      // out by its name): on it from now on, as a clone of the ref is (DA3). Elsewhere, putting it
+      // there would move a branch; checked out by `HEAD` or an id, it stays where it was put.
       let head_file = ws.root.join(".nv").join("git-head");
       if !newvcs::colocated::shared(&ws.root) && !std::fs::read_to_string(&head_file).is_ok_and(|text| text.starts_with("ref: ")) {
         let tip = Store::open(&ws.store)?.read_ref(&format!("heads/{name}"));
-        if tip.is_none() || tip == ws.head {
+        let named = std::fs::read_to_string(ws.root.join(".nv").join("checked-out-as")).is_ok_and(|was| was.trim() == name);
+        if (tip.is_none() && named) || (tip.is_some() && tip == ws.head) {
           newvcs::write_whole(&head_file, format!("ref: {name}\n"))?;
         }
       }

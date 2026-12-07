@@ -4951,7 +4951,8 @@ fn a_checkpoint_put_on_top_by_a_sync_does_not_say_it_passed_and_was_not_run() {
     "printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && $NV commit . 'Conditions' >/dev/null && $NV push .",
   );
   assert_eq!(code, 0, "{said}");
-  assert_eq!(run("w2", "$NV sync .").0, 0);
+  // The conditions w1 pushed run in w2 once w2 has read them and said so.
+  assert_eq!(run("w2", "$NV sync . && $NV trust .").0, 0);
   let (code, said) = run("w1", "echo c > c.txt && $NV checkpoint . >/dev/null && $NV pending .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("checkpoint: unit passed  (passed unit)"), "{said}");
@@ -5438,7 +5439,7 @@ fn a_stop_completed_beside_an_edit_is_not_published_unchecked() {
     "w1",
     "printf '[checks.pair]\\nrun = \"! grep -q both a.txt || grep -q ready b.txt\"\\n' > nv.toml && echo 'not yet' > b.txt && $NV commit . 'conditions' && $NV push .",
   );
-  ok("w2", "$NV sync .");
+  ok("w2", "$NV sync . && $NV trust .");
   ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
   ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w2 edits a'");
   let (code, said) = run("w2", "$NV sync .");

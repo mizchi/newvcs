@@ -1294,8 +1294,11 @@ fn git_s_index_is_locked_while_nv_commits_beside_it() {
 #[test]
 fn a_lock_on_git_s_index_left_by_a_killed_commit_is_taken_away_by_the_next() {
   let dir = adopted("index-lock-left");
+  // The step killed: the commit that started it lets go of the lock once the step has ended
+  // (round 18). Killed with it, the next command does.
   let _ = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publish-step-index-written $NV commit . c1");
-  assert!(dir.join(".git/index.lock").exists(), "the kill left the lock");
+  assert!(!dir.join(".git/index.lock").exists(), "the commit let go of the lock its step left");
+  ok(&dir, "printf 'held by nv while it publishes; no Git is writing this\\n' > .git/index.lock");
   ok(&dir, "echo again >> a.txt && $NV commit . c2 >/dev/null");
   assert!(!dir.join(".git/index.lock").exists());
   assert_eq!(ok(&dir, "git log --format=%s | head -2"), "c2\nc1");
