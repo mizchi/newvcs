@@ -2,12 +2,10 @@
 
 ## From the seventeenth round
 
-- [ ] Smaller differences from Git: the exit code of a merge stopped by an untracked file, a
-  removed file that stops a switch, `reset` that removes the directory it is run from, the
-  similarity index of a rename, `./` in a status path, a link that loops, `add` of an ignored
-  directory that became a file, empty directories removed, an empty `.git` directory, a merge
-  on an unborn branch (G6).
-- [ ] A conflict from `git stash pop` is called "staged in part" (A9).
+- [ ] Directories left empty: nv removed them where Git leaves them, in two runs of a random
+  tester (G6, seeds 76 and 142). Not made again: `mv`, `rm`, `rm --cached`, a merge and a
+  fast-forward, `checkout -- .`, `restore`, `switch` and `reset --hard` leave the same
+  directories as Git (mizchi/newvcs#58). The tester's scripts are gone.
 - [ ] A watcher that stopped is not said by `nv status` (DA2); a workspace following `main` says
   "no branch", and `nv git log main` is ambiguous there (DA3); `rev-parse` of two revisions is
   refused, and a fresh fork inherits the note that a watcher ran (DA5).

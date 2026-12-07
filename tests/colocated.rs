@@ -545,6 +545,25 @@ fn a_file_staged_in_part_and_a_bisect_are_the_users_to_finish() {
 }
 
 #[test]
+fn a_conflict_a_stash_left_is_called_a_conflict() {
+  let dir = adopted("stash-conflict");
+  // A stash popped over a commit that changed the same lines: the file holds both versions, and
+  // Git's index has it unmerged, not staged in part (seventeenth round).
+  ok(
+    &dir,
+    "echo stashed >> a.txt && git stash -q && echo committed >> a.txt && git commit -q -am committed && git stash pop -q >/dev/null 2>&1; true",
+  );
+  assert_eq!(ok(&dir, "git status --porcelain"), "UU a.txt");
+  let refused = sh(&dir, "$NV commit . settled");
+  let said = text(&refused);
+  assert!(!refused.status.success() && said.contains("not settled") && !said.contains("staged in part"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; git log --format=%s -1"), "UU a.txt\ncommitted");
+  // Settled and marked so, it is published.
+  ok(&dir, "printf 'a\\nstashed\\n' > a.txt && git add a.txt && $NV commit . settled >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1; git status --porcelain"), "settled");
+}
+
+#[test]
 fn what_a_fifth_reviewer_found_beside_git_stays_fixed() {
   let dir = adopted("fifth");
   ok(&dir, "echo k > keep.txt && echo k2 > keep2.txt && git add -A && git commit -q -m more");

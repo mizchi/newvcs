@@ -901,7 +901,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .filter(|path| staged_paths.contains(path))
       .map(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec)
       .collect();
-    let mut partly: Vec<String> = Vec::new();
+    let (mut partly, mut unsettled): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for some in candidates.chunks(256) {
       let out = looking(git(&dir))
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -912,14 +912,23 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       if !out.status.success() {
         return Err(format!("Git would not say what is staged:\n{}", said(&out)));
       }
-      // Each `XY path`: Y is how the file differs from what is staged.
-      partly.extend(
-        out
-          .stdout
-          .split(|&b| b == 0)
-          .filter(|line| line.len() > 3 && line[1] != b' ')
-          .map(|line| String::from_utf8_lossy(&line[3..]).into_owned()),
-      );
+      // Each `XY path`: Y is how the file differs from what is staged. A conflict Git has not seen
+      // settled (`UU`, `AA`, `DD`, or a `U` on either side) is no staging of the user's at all
+      // (seventeenth round: one a `git stash pop` left was called staged in part).
+      for line in out.stdout.split(|&b| b == 0).filter(|line| line.len() > 3) {
+        let path = String::from_utf8_lossy(&line[3..]).into_owned();
+        if line[0] == b'U' || line[1] == b'U' || &line[..2] == b"AA" || &line[..2] == b"DD" {
+          unsettled.push(path);
+        } else if line[1] != b' ' {
+          partly.push(path);
+        }
+      }
+    }
+    if !unsettled.is_empty() {
+      return Err(format!(
+        "these hold a conflict Git's index has not settled: {}\nSettle each, mark it settled with `git add`, and `nv commit` again. Nothing was touched.",
+        unsettled.join(", ")
+      ));
     }
     if !partly.is_empty() {
       return Err(format!(

@@ -218,7 +218,9 @@ pub const RENAME: u32 = 30_000;
 
 /// A content cut into spans as Git cuts it when it looks for renames (a line, or 64 bytes of
 /// one), each as Git's hash of it and its length, in the order of the hashes, the lengths of one
-/// hash added up. Two spans of one hash are one span to Git, and so they are here.
+/// hash added up. Two spans of one hash are one span to Git, and so they are here. What follows
+/// the last line feed, under 64 bytes, is no span: Git 2.43 does not count it, though it counts
+/// in the size (seventeenth round: a rename Git scores 72% was 85% here).
 pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
   let text = !binary(bytes);
   let mut all: Vec<(u32, u32)> = Vec::new();
@@ -237,9 +239,6 @@ pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
     }
     all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
     (first, second, length) = (0, 0, 0);
-  }
-  if length > 0 {
-    all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
   }
   all.sort_unstable_by_key(|span| span.0);
   all.dedup_by(|later, kept| {

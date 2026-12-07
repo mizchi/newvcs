@@ -2766,3 +2766,22 @@ Then the cost the round left (mizchi/newvcs#63):
   4.3, `switch` 52.6 became 44.6 against 39.2, `reset --hard` 46.8 became
   41.6 against 29.5. Outputs compared byte for byte with the binary before
   and with Git. `every_git_id_in_the_sorted_table_is_found_wherever_it_is`.
+- **Smaller differences from Git the seventeenth round found** (G6, A9,
+  mizchi/newvcs#58), now case 116: a merge that is not a fast-forward
+  stopped by an untracked file exits 2, as a strategy that failed, and says
+  so in Git's words (nv said "local changes", exit 1); a file removed and
+  not staged as removed is no change in a merge's way, and is written back;
+  `reset --hard`, `switch` and `checkout` refuse to put a file where the
+  directory they are run from is (nv removed it); a file shown from inside
+  the directory it now is, is `./`, and from below it `../` (nv said
+  `../b`); adding a file the rules leave out where a tracked directory was
+  is refused for the file, as Git refuses it; a last line with no line feed
+  after it is not counted in a rename's score, as Git 2.43 does not count it
+  (85% was 72% to Git); a file the index let go of that the rules leave out
+  is not removed by a hard reset; and a `.git` makes a directory a
+  repository of its own only where Git could open it. Beside Git, a
+  conflict a `git stash pop` left is called a conflict, not a file staged in
+  part (`a_conflict_a_stash_left_is_called_a_conflict`). Left as it is,
+  and written in [Git](git.md): a staged file under a directory that
+  became a link to itself is gone to nv, where Git cannot look through the
+  loop and keeps it staged.

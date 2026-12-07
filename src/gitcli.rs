@@ -129,6 +129,25 @@ fn both_revision_and_file<T>(name: &str) -> Res<T> {
   )
 }
 
+/// Whether a merge that writes `path` would write over a change made here: Git's word for it is
+/// a change in the index or in the file. A file removed and not staged as removed is neither
+/// (there is nothing on disk to lose), and Git writes it back (seventeenth round).
+fn overwrites(states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]) -> bool {
+  states.get(path).is_some_and(|s| s.unmerged || s.head != s.index || s.disk.is_some())
+}
+
+/// A merge that is not a fast-forward, stopped before it began by what Git does not track: the
+/// strategy failed, and Git exits 2 (seventeenth round: nv exited 1).
+fn untracked_stop_a_merge(blocking: &[String]) -> Res<i32> {
+  fatal(
+    2,
+    format!(
+      "error: The following untracked working tree files would be overwritten by merge:\n\t{}\nPlease move or remove them before you merge.\nAborting\nMerge with strategy ort failed.",
+      blocking.join("\n\t")
+    ),
+  )
+}
+
 fn fatal<T>(code: i32, message: impl Into<String>) -> Res<T> {
   Err(Fail { code, message: message.into() })
 }
@@ -1966,12 +1985,18 @@ impl Repo {
   /// A path of the repository as Git shows it to someone standing where the command was run.
   fn shown(&self, path: &[u8]) -> Vec<u8> {
     let here: Vec<&[u8]> = self.prefix.split(|&b| b == b'/').filter(|part| !part.is_empty()).collect();
-    let there: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
-    let shared = here.iter().zip(&there).take_while(|(a, b)| a == b).count().min(there.len().saturating_sub(1));
+    let dir = path.ends_with(b"/");
+    let there: Vec<&[u8]> = path.strip_suffix(b"/").unwrap_or(path).split(|&b| b == b'/').collect();
+    let shared = here.iter().zip(&there).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<&[u8]> = vec![b".."; here.len() - shared];
     parts.extend(&there[shared..]);
-    // The directory the command is run in, shown from inside it, is `./` to Git.
-    Some(parts.join(&b'/')).filter(|shown| !shown.is_empty()).unwrap_or_else(|| b"./".to_vec())
+    // The directory the command is run in, or one above it, is a directory to Git, shown with a
+    // slash: `./`, `../` (seventeenth round: a file `b` shown from inside a directory `b` was `../b`).
+    let mut shown = parts.join(&b'/');
+    if dir || shared == there.len() {
+      shown.extend_from_slice(if shown.is_empty() { b"./" } else { b"/" });
+    }
+    shown
   }
 }
 
@@ -2490,14 +2515,23 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     .filter(|(path, _)| !path.is_empty())
     .filter_map(|(path, arg)| {
       let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
-      let a_directory = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| meta.is_dir());
+      let meta = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
+      let a_directory = meta.as_ref().is_ok_and(|meta| meta.is_dir());
+      // A file where the index has a directory is that file to the rules (seventeenth round: one
+      // the rules leave out was added in silence, as a directory of tracked files is).
+      let a_file = meta.is_ok() && !a_directory;
       if a_directory {
         ends.push(path.len());
       }
       // Git names the outermost directory the rules leave out, not the file in it that was asked for.
       let below = match ends.iter().position(|&at| crate::ignore::is_ignored(&repo.ws.root, &path[..at])) {
         Some(first) => ends.len() - first - usize::from(a_directory),
-        None if !known.iter().any(|k| under(std::slice::from_ref(path), k)) && crate::ignore::is_ignored(&repo.ws.root, path) => 0,
+        None
+          if !known.iter().any(|k| if a_file { k == path } else { under(std::slice::from_ref(path), k) })
+            && crate::ignore::is_ignored(&repo.ws.root, path) =>
+        {
+          0
+        }
         None => return None,
       };
       Some((arg, below))
@@ -2944,7 +2978,10 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
       for (path, state) in &states {
-        let (Some(_), None, Some((mode, bytes))) = (state.head, state.index, state.disk.clone()) else { continue };
+        let (Some(_), None) = (state.head, state.index) else { continue };
+        // One the rules leave out is not in the look's answer, and is on disk all the same
+        // (seventeenth round: it was removed). Files let go of are few.
+        let Some((mode, bytes)) = state.disk.clone().or_else(|| on_disk_as_is(&repo.ws.root, path)) else { continue };
         let path = path.clone();
         let at = match target_root {
           Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
@@ -2983,6 +3020,15 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         .collect();
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
       let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
+      if let Some(here) = written_where_run(&repo, &planned) {
+        return fatal(
+          128,
+          format!(
+            "error: Refusing to remove '{here}' since it is the current working directory.\nfatal: Could not reset index file to revision '{}'.",
+            args.iter().rev().find(|a| !a.starts_with('-')).copied().unwrap_or("HEAD")
+          ),
+        );
+      }
       planned.meta =
         vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
       if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -5683,6 +5729,22 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
 }
 
 /// Make a move worked out whole: noted, done, and the note let go.
+/// The directory the command was run from, or one above it, where a move writes a file: Git
+/// will not take the directory someone stands in from under them (seventeenth round: nv did).
+fn written_where_run(repo: &Repo, planned: &workspace::Move) -> Option<String> {
+  if repo.prefix.is_empty() {
+    return None;
+  }
+  let here = repo.prefix.strip_suffix(b"/").unwrap_or(&repo.prefix);
+  planned
+    .files
+    .iter()
+    .filter(|(_, _, becomes)| !matches!(becomes, workspace::Becomes::Gone | workspace::Becomes::Untracked))
+    .map(|(path, ..)| path)
+    .find(|path| here == path.as_slice() || (here.starts_with(path) && here[path.len()] == b'/'))
+    .map(|path| String::from_utf8_lossy(path).into_owned())
+}
+
 fn carry(repo: &mut Repo, planned: workspace::Move) -> Res<()> {
   workspace::carry_out(&mut repo.store, &mut repo.ws, &planned)?;
   Ok(())
@@ -5716,6 +5778,9 @@ fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::
   let kept = staged_as(repo, target)?;
   match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], &kept, command) {
     Ok(mut planned) => {
+      if let Some(here) = written_where_run(repo, &planned) {
+        return fatal(1, format!("error: Refusing to remove the current working directory:\n\t{here}\n\nAborting"));
+      }
       if !kept.is_empty() {
         let mut staged = repo.staged();
         staged.retain(|path, _| !kept.contains(path));
@@ -6249,7 +6314,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     their_changes.retain(|(path, _)| !marked.iter().any(|(p, _)| p == path));
     let states = repo.states_of_tracked()?;
     let touched = their_changes.iter().map(|(p, _)| p).chain(marked.iter().map(|(p, _)| p));
-    let in_the_way: Vec<String> = touched.filter(|p| states.contains_key(*p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    let in_the_way: Vec<String> = touched.filter(|p| overwrites(&states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     if !in_the_way.is_empty() {
       return fatal(
         2,
@@ -6261,10 +6326,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
     if !blocking.is_empty() {
-      return fatal(
-        1,
-        format!("error: The following untracked working tree files would be overwritten by merge:\n\t{}\nAborting", blocking.join("\n\t")),
-      );
+      return untracked_stop_a_merge(&blocking);
     }
     say_merged();
     // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
@@ -6289,7 +6351,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // start. An untracked one in the way is the next check's.
   let states = repo.states_of_tracked()?;
   let in_the_way: Vec<String> =
-    their_changes.iter().map(|(p, _)| p).filter(|p| states.contains_key(*p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    their_changes.iter().map(|(p, _)| p).filter(|p| overwrites(&states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
   if !in_the_way.is_empty() {
     return fatal(
       2,
@@ -6304,10 +6366,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if given_message(args).is_some_and(|given| given.is_empty()) {
     let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
     if !blocking.is_empty() {
-      return fatal(
-        1,
-        format!("error: The following untracked working tree files would be overwritten by merge:\n\t{}\nAborting", blocking.join("\n\t")),
-      );
+      return untracked_stop_a_merge(&blocking);
     }
     say_merged();
     let mut planned = stopped_merge(&mut repo, &their_changes)?;
@@ -6315,7 +6374,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     carry(&mut repo, planned)?;
     return fatal(1, "error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.");
   }
-  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge") {
+  let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
+  if !blocking.is_empty() {
+    return untracked_stop_a_merge(&blocking);
+  }
+  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge", true) {
     Ok(planned) => planned,
     Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
   };

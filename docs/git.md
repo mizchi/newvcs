@@ -222,7 +222,13 @@ Where it is not Git even inside those commands:
 - `show --stat` of a merge prints no statistics, and the words of some
   errors (`mv`, `rm`, `switch` during a merge) are not Git's.
 - A directory with a Git repository of its own inside is left alone: Git
-  would record it as a submodule.
+  would record it as a submodule. A `.git` that Git could not open as a
+  repository (an empty directory, a file that names nothing) does not make
+  one, as it does not to Git.
+- A staged file under a directory that became a link to itself is gone to
+  nv (`AD`), as any file beyond a link is. Git cannot look through the
+  loop, says so, and keeps the file staged (`A `), and `commit -a` commits
+  it.
 - A tag of a tag, `show` of a merge that settled a conflict (Git shows
   both sides), and a merge where one side renamed a file the other edited
   are refused or stop, where Git goes on. A branch does not remember which

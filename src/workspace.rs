@@ -2355,7 +2355,7 @@ impl Walk<'_> {
     let mut has_rules = false;
     for (name, _) in listed.iter() {
       // A directory with a repository of its own in it is that repository's, not this one's.
-      if name == b".git" && !rel.is_empty() {
+      if name == b".git" && !rel.is_empty() && own_repository(dir) {
         return Ok(());
       }
       // Likewise a directory that is an nv workspace of its own.
@@ -2366,8 +2366,9 @@ impl Walk<'_> {
     }
     let own_rules = has_rules && self.ignores.enter(rel);
     for (name, is_dir) in listed.iter() {
-      // nv's own directory, and Git's, are the ones at the top: deeper, the names are names.
-      if (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, self.names.folds) {
+      // nv's own directory is the one at the top: deeper, the name is a name. `.git` is passed
+      // over wherever it is, as Git passes it over.
+      if (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || name == b".git" || passed_over(name, self.names.folds) {
         continue;
       }
       let len = rel.len();
@@ -2683,6 +2684,45 @@ impl Listing {
   }
 }
 
+/// Whether the `.git` in `dir` makes it a repository of its own, as Git decides it
+/// (`is_nonbare_repository_dir`): a directory with `objects`, `refs` and a `HEAD` that names a
+/// branch or a commit, or a file that says where such a directory is. A `.git` that cannot be
+/// read is taken for one, as Git takes it, to be safe. Anything else is a name Git passes over in
+/// a directory that is this repository's (seventeenth round: a directory holding an empty `.git`
+/// was listed as a repository, and its files were not added).
+fn own_repository(dir: &Path) -> bool {
+  fn git_directory(at: &Path) -> bool {
+    let head = match std::fs::symlink_metadata(at.join("HEAD")) {
+      Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(at.join("HEAD")).is_ok_and(|to| to.starts_with("refs")),
+      Ok(_) => std::fs::read(at.join("HEAD")).is_ok_and(|bytes| {
+        let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let named = line.strip_prefix(b"ref:").map(|rest| rest.trim_ascii_start());
+        match named {
+          Some(name) => name.starts_with(b"refs/"),
+          None => matches!(line.len(), 40 | 64) && line.iter().all(u8::is_ascii_hexdigit),
+        }
+      }),
+      Err(_) => false,
+    };
+    head && at.join("objects").is_dir() && at.join("refs").is_dir()
+  }
+  let git = dir.join(".git");
+  match std::fs::metadata(&git) {
+    Ok(meta) if meta.is_dir() => git_directory(&git),
+    Ok(_) => match std::fs::read(&git) {
+      Ok(bytes) => {
+        let Some(said) = bytes.strip_prefix(b"gitdir: ") else { return false };
+        let said = said.strip_suffix(b"\n").unwrap_or(said);
+        let said = said.strip_suffix(b"\r").unwrap_or(said);
+        git_directory(&dir.join(std::ffi::OsStr::from_bytes(said)))
+      }
+      Err(_) => true,
+    },
+    Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+  }
+}
+
 /// Whether a name is one Git passes over wherever it finds it: on a file system that folds case,
 /// any spelling of `.git` other than `.git` itself (which says a repository of its own), as Git
 /// with `core.ignorecase` compares names to `.git` (thirteenth round: nv listed `sub/.GIT` there
@@ -2704,18 +2744,21 @@ fn listed_names(dir: &Path, rel: &[u8], folds: bool) -> Result<Option<Listed>> {
   let mut has_rules = false;
   let mut skips = false;
   for (name, _) in listing.iter() {
-    if !rel.is_empty() && (name == b".git" || (name == META.as_bytes() && dir.join(META).join("workspace").is_file())) {
+    if !rel.is_empty()
+      && ((name == b".git" && own_repository(dir)) || (name == META.as_bytes() && dir.join(META).join("workspace").is_file()))
+    {
       return Ok(None);
     }
     has_rules |= name == b".gitignore";
-    skips |= (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, folds);
+    skips |= (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || name == b".git" || passed_over(name, folds);
   }
   if !skips {
     return Ok(Some((listing, has_rules)));
   }
   // At the top, nothing of nv's or Git's own; anywhere, nothing Git passes over.
   let mut kept = Listing::default();
-  let skipped = |name: &[u8]| (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || passed_over(name, folds);
+  let skipped =
+    |name: &[u8]| (rel.is_empty() && SKIPPED.iter().any(|s| name == s.as_bytes())) || name == b".git" || passed_over(name, folds);
   for (name, is_dir) in listing.iter().filter(|(name, _)| !skipped(name)) {
     kept.bytes.extend_from_slice(name);
     kept.ends.push((kept.bytes.len() as u32, is_dir));
@@ -6381,8 +6424,11 @@ pub fn apply_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> R
 }
 
 /// What `apply_changes` would do, as a move (to which the commit the workspace goes to is added).
-pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str) -> Result<Move> {
-  let changes = applied(store, ws, changes)?;
+///
+/// `gone_is_unchanged`: a tracked file removed from disk is not a change in the way, as Git has it
+/// for a merge: there is nothing on disk to lose, and the file is written back.
+pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str, gone_is_unchanged: bool) -> Result<Move> {
+  let changes = applied(store, ws, changes, gone_is_unchanged)?;
   let index = ws.load_index();
   let files = changes
     .into_iter()
@@ -6396,7 +6442,7 @@ pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command
 
 /// `apply_changes`, with the index left for the caller to save.
 fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
-  let changes = &applied(store, ws, changes)?;
+  let changes = &applied(store, ws, changes, false)?;
   let mut index = ws.load_index();
   let mut placed = Placed::default();
   let mut eols = Eols::of_worktree(&ws.root);
@@ -6417,7 +6463,7 @@ fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<I
 
 /// The changes `apply_changes` writes, file by file and what goes first, refused, with nothing
 /// touched, where a file was changed here or something untracked is in the way.
-fn applied(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Vec<Change>> {
+fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchanged: bool) -> Result<Vec<Change>> {
   // A change to a whole directory is, on disk, the files that differ.
   let root = match ws.head {
     Some(head) => root_of(store, &head)?,
@@ -6428,6 +6474,7 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Vec<
   let (found, _) = status(ws, Look::Everywhere)?;
   let in_the_way: Vec<String> = found
     .iter()
+    .filter(|(_, new, old)| !(gone_is_unchanged && new.is_none() && old.is_some()))
     .filter(|(path, _, _)| changes.iter().any(|(p, _)| p == path))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())
     .collect();
