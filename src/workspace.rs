@@ -3903,9 +3903,15 @@ struct Spent {
 /// The commits published here and not pushed, oldest first: since the ref's tip as this workspace
 /// last saw it, or, for one that never saw it, since the commit it was made at.
 pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
-  let until = ws.pushed.or(ws.start);
+  pending_of(store, ws.base, ws.pushed, ws.start)
+}
+
+/// `pending` of a workspace whose last published commit, ref as last seen and commit it was made
+/// at are these: what a workspace had before a command moved them.
+pub fn pending_of(store: &mut Store, base: Option<Id>, pushed: Option<Id>, start: Option<Id>) -> Result<Vec<(Id, Commit)>> {
+  let until = pushed.or(start);
   let mut chain = Vec::new();
-  let mut at = ws.base;
+  let mut at = base;
   while let Some(id) = at.filter(|id| Some(*id) != until) {
     let commit = Commit::load(store, &id)?;
     at = commit.parents.first().copied();
@@ -3923,7 +3929,7 @@ pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
     while let Some(id) = at.filter(|id| theirs.len() <= 100_000 && theirs.insert(*id)) {
       at = Commit::load(store, &id)?.parents.first().copied();
     }
-    theirs.extend(ws.start);
+    theirs.extend(start);
     if let Some(met) = chain.iter().position(|(id, _)| theirs.contains(id)) {
       chain.truncate(met);
     }

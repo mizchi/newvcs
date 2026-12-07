@@ -3028,8 +3028,11 @@ published the loss of the ref's file at the next sync (Y1), or stuck it
 not be finished (Y3). `nv since` listed paths the state never had as files
 (a directory there, a file since: `D`, or `M` where it should be `A`; Y5,
 and beside Git F5). A restore to a mark made before `restore pushed` takes
-the workspace off the commits made since without a word (Y4): not yet
-fixed, see `docs/limitations.md`.
+the workspace off the commits made since without a word (Y4). It needed
+no server to reproduce: a mark made before `nv git reset --hard HEAD~1`
+does the same. The restore now names each commit it leaves and the state
+that goes back to them; history is looked at only when the restore moved
+the published commit, so a restore still costs what differs.
 
 Beside Git:
 

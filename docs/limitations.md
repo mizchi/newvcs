@@ -90,10 +90,10 @@
   it lands or is refused; a sync does not send it, and leaves the workspace unsure. A commit
   a sync made again on top of the ref is not one the push carried, and settles as any.
 - `restore pushed` sets the commits made since the last push aside, and a mark made before it
-  still names a state on top of them: restoring that mark takes the workspace off the commits
-  made after `restore pushed` (they leave `nv pending`) and says nothing of them. They are in
-  the log of operations (`nv log`) and can be restored to by id. Found in the twentieth round;
-  not yet fixed.
+  still names a state on top of them (as does one made before a reset): restoring that mark
+  takes the workspace off the commits made after it was set back. They leave `nv pending`;
+  the restore names each of them and the state that goes back to them, files and all. It is
+  not refused: going back to what one marked is what was asked, and nothing is lost by it.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case both

@@ -2805,3 +2805,24 @@ fn since_lists_only_files_the_mark_had_as_removed() {
   ok(&dir, "echo f > q");
   assert_eq!(ok(&dir, "$NV since . m1"), "A q\nD q/r");
 }
+
+#[test]
+fn a_restore_that_takes_the_workspace_off_its_own_commits_says_which_and_how_back() {
+  // Twentieth round (Y4): a mark made before the workspace was set back (`restore pushed`, or a
+  // reset) still stands on what it was set back from; restoring it took the workspace off the
+  // commits made since, which left `nv pending`, and nothing printed said so.
+  let dir = workspace("restore-off-own-commits");
+  ok(&dir, "echo A > a.txt && $NV commit . 'commit A' >/dev/null && $NV mark . m >/dev/null");
+  ok(&dir, "$NV git reset -q --hard HEAD~1");
+  ok(&dir, "echo B > b.txt && $NV commit . 'commit B' >/dev/null && echo C > c.txt && $NV commit . 'commit C' >/dev/null");
+  let left = id_of(&ok(&dir, "$NV log . | tail -1"));
+  let (code, said) = code_of(&dir, "$NV restore . m");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("commit B") && said.contains("commit C"), "the commits left are named: {said}");
+  assert!(said.contains(&format!("nv restore <dir> {left}")), "and the way back to them: {said}");
+  // The way back is one: the commits are under the workspace again, files and all.
+  ok(&dir, &format!("$NV restore . {left}"));
+  let pending = ok(&dir, "$NV pending .");
+  assert!(pending.contains("commit B") && pending.contains("commit C"), "{pending}");
+  assert_eq!(files(&dir), "./a.txt=a1 ./b.txt=B ./c.txt=C ./d/x.txt=x1");
+}

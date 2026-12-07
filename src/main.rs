@@ -1192,7 +1192,32 @@ fn run(args: &[String]) -> Result<()> {
           }
           done
         }
-        _ => workspace::restore_to(&mut store, &mut ws, target, AUTHOR, look(3))?,
+        _ => {
+          // A state may stand on commits the workspace was set back from (a mark made before
+          // `restore pushed` or a reset): going there takes the workspace off the commits made
+          // since, and that is said, with the way back (twentieth round, Y4).
+          // Only a restore that moves the published commit can do that, and only then is
+          // history looked at: a restore costs what differs, not what was committed.
+          let (was, base, pushed, start) = (ws.head, ws.base, ws.pushed, ws.start);
+          let done = workspace::restore_to(&mut store, &mut ws, target, AUTHOR, look(3))?;
+          let mut left = Vec::new();
+          if ws.base != base {
+            let now: std::collections::HashSet<_> = workspace::pending(&mut store, &ws)?.into_iter().map(|(id, _)| id).collect();
+            left = workspace::pending_of(&mut store, base, pushed, start)?.into_iter().filter(|(id, _)| !now.contains(id)).collect();
+          }
+          if let (false, Some(back)) = (left.is_empty(), done.kept.or(was)) {
+            let mut text = format!("nv: the workspace no longer stands on {} it made:", counted(left.len(), "commit"));
+            for (id, commit) in &left {
+              let first = String::from_utf8_lossy(&commit.rest)
+                .split_once("\n\n")
+                .map_or(String::new(), |(_, m)| m.lines().next().unwrap_or_default().to_string());
+              text.push_str(&format!("\n  nv {}  {first}", &hex(id)[..12]));
+            }
+            text.push_str(&format!("\nthey are not lost: `nv restore <dir> {}` goes back to them, files and all", hex(&back)));
+            eprintln!("{text}");
+          }
+          done
+        }
       };
       // Beside Git, Git goes with nv at once: a commit made with Git before the next command of
       // nv's would otherwise be made on where the workspace was, and undo what it went back over.
