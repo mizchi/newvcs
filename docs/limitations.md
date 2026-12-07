@@ -128,7 +128,11 @@
   `restore` with the line endings it had when it was recorded, but only
   where it differs from the workspace in what it stores: one whose stored
   bytes are the same and whose line endings alone changed is left as it is.
-  A sync or a switch writes it as the rule says.
+  A sync or a switch writes it as the rule says. What a file's line
+  endings were is known from the last time nv read it: one not read since
+  the rules changed (`core.autocrlf` set after it was written, with the
+  file untouched) comes back as the rules are now, as Git's checkout
+  writes it.
 - Beside Git: on a file system that folds case, a rename that changes only
   the case of a name (`git mv a.txt A.txt`) is not published (where case is
   not folded, as on Linux ext4, it is: checked again on this build).

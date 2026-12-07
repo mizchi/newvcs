@@ -201,6 +201,8 @@ pub struct Eols {
   below: Vec<Rule>,
   /// Where a `.gitattributes` that is not on disk is read from instead, for what goes in.
   from_index: Option<FromIndex>,
+  /// Whether each stored content asked about is text with CRLF in it (`stored_crlf`).
+  crlf_stored: HashMap<crate::Id, bool>,
 }
 
 /// A `.gitattributes` gone from the disk is read from the index, as Git reads the attributes of
@@ -269,6 +271,7 @@ impl Eols {
       above: Vec::new(),
       below: Vec::new(),
       from_index: None,
+      crlf_stored: HashMap::new(),
     }
   }
 
@@ -285,7 +288,45 @@ impl Eols {
     let files: Vec<(Vec<u8>, Arc<Vec<u8>>)> = files.into_iter().collect();
     let macros = Macros::of(&[files.iter().find(|(dir, _)| dir.is_empty()).map_or(&[][..], |(_, bytes)| bytes.as_slice())]);
     let dirs = files.into_iter().map(|(dir, bytes)| (dir, rules(&bytes, &macros))).filter(|(_, rules)| !rules.is_empty()).collect();
-    Eols { root: None, dirs, macros: Some(macros), otherwise: How::AsIs, above: Vec::new(), below: Vec::new(), from_index: None }
+    Eols {
+      root: None,
+      dirs,
+      macros: Some(macros),
+      otherwise: How::AsIs,
+      above: Vec::new(),
+      below: Vec::new(),
+      from_index: None,
+      crlf_stored: HashMap::new(),
+    }
+  }
+
+  /// The bytes to store for the file at `path` of a workspace, if they are not the file's own,
+  /// where what is tracked of it now is `known`. As Git: under `text=auto` or `core.autocrlf`, a
+  /// file whose tracked content is text with CRLF in it keeps its CRLF (seventeenth round, A8:
+  /// nv took it out, and called the file changed where Git called it clean).
+  pub fn to_store_at(&mut self, path: &[u8], bytes: &[u8], known: Option<crate::Id>) -> Option<Vec<u8>> {
+    let how = self.how(path);
+    if matches!(how, How::Text { auto: true, .. }) && bytes.find(b"\r\n").is_some() && known.is_some_and(|id| self.stored_crlf(id)) {
+      return None;
+    }
+    to_store(how, bytes)
+  }
+
+  /// Whether the stored content `id` is text with CRLF in it, as Git's `has_crlf_in_index` asks.
+  /// The store is opened only for this, and only where there is one to read.
+  fn stored_crlf(&mut self, id: crate::Id) -> bool {
+    if let Some(known) = self.crlf_stored.get(&id) {
+      return *known;
+    }
+    let Some(from) = &self.from_index else { return false };
+    let has = crate::store::Store::open(&from.store).ok().and_then(|mut store| store.get(&id).ok().flatten()).is_some_and(|bytes| {
+      bytes.contains(&b'\r') && {
+        let s = stats(&bytes);
+        !looks_binary(&s) && s.crlf > 0
+      }
+    });
+    self.crlf_stored.insert(id, has);
+    has
   }
 
   /// No file will be converted, whatever its path.

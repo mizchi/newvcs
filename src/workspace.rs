@@ -1133,6 +1133,7 @@ pub(crate) fn unplace(root: &Path, path: &[u8]) -> bool {
   // Gone already is as good as removed; still there afterwards is not.
   let _ = std::fs::remove_file(&dest);
   let removed = std::fs::symlink_metadata(&dest).is_err();
+  crate::limits::die_at("unplace-file");
   // The directories it leaves empty go too, but not the one the command was run from, nor one
   // above it: someone stands there, and Git leaves it (twelfth round: the caller's next command
   // found its own directory gone).
@@ -2234,7 +2235,7 @@ fn compare_at(
   let mut same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
   if !same && mode != MODE_LINK {
     let how = eols.how(path);
-    let stored = crate::eol::to_store(how, &bytes);
+    let stored = eols.to_store_at(path, &bytes, known.map(|k| k.entry.id));
     if let Some(warning) = crate::eol::round_trip_warning(how, &bytes, stored.as_deref()) {
       found.looked.line_endings.push((path.to_vec(), warning));
     }
@@ -2244,10 +2245,9 @@ fn compare_at(
     }
   }
   if let Some(k) = known.filter(|_| same) {
-    let now = indexed(full, k.entry);
-    if now.mtime != 0 {
-      found.refreshed.push((path.to_vec(), now));
-    }
+    // Read and found the same, whether or not its times can be trusted yet (one of no time is
+    // not put in the index): a note of other bytes it was recorded from is of another moment.
+    found.refreshed.push((path.to_vec(), indexed(full, k.entry)));
     return Ok(());
   }
   found.out.push((path.to_vec(), Some((mode, bytes)), known.map(|k| k.entry)));
@@ -2339,7 +2339,7 @@ impl Walk<'_> {
     let mut has_rules = false;
     for (name, _) in listed.iter() {
       // A directory with a repository of its own in it is that repository's, not this one's.
-      if name == b".git" && !rel.is_empty() {
+      if !rel.is_empty() && git_dir_name(name, self.names.folds) {
         return Ok(());
       }
       // Likewise a directory that is an nv workspace of its own.
@@ -2667,9 +2667,16 @@ impl Listing {
   }
 }
 
+/// Whether `name`, in a directory below the top, says the directory is a repository of its own:
+/// `.git`, and on a file system that folds case any spelling of it, which Git opens as `.git`
+/// there (thirteenth round: a directory holding `.GIT` was passed over by Git and listed by nv).
+fn git_dir_name(name: &[u8], folds: bool) -> bool {
+  name == b".git" || (folds && name.eq_ignore_ascii_case(b".git"))
+}
+
 /// What a directory lists, as the walk of `status` takes it: `None` for a repository or a
 /// workspace of its own (below the top), and nothing of nv's or Git's own at the top.
-fn listed_names(dir: &Path, rel: &[u8]) -> Result<Option<Listed>> {
+fn listed_names(dir: &Path, rel: &[u8], folds: bool) -> Result<Option<Listed>> {
   let listing = match Listing::of(dir) {
     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !rel.is_empty() => {
       eprintln!("nv: {} may not be listed ({e}): what is in it is left out of this look", dir.display());
@@ -2680,7 +2687,7 @@ fn listed_names(dir: &Path, rel: &[u8]) -> Result<Option<Listed>> {
   let mut has_rules = false;
   let mut skips = false;
   for (name, _) in listing.iter() {
-    if !rel.is_empty() && (name == b".git" || (name == META.as_bytes() && dir.join(META).join("workspace").is_file())) {
+    if !rel.is_empty() && (git_dir_name(name, folds) || (name == META.as_bytes() && dir.join(META).join("workspace").is_file())) {
       return Ok(None);
     }
     has_rules |= name == b".gitignore";
@@ -2702,7 +2709,7 @@ impl Untracked<'_> {
   /// A directory that holds something tracked: every entry looked at by name. `within` is the
   /// run of tracked paths below it.
   fn tracked_dir(&mut self, dir: &Path, rel: &mut Vec<u8>, inside_ignored: bool, within: std::ops::Range<usize>) -> Result<()> {
-    let Some((names, has_rules)) = listed_names(dir, rel)? else { return Ok(()) };
+    let Some((names, has_rules)) = listed_names(dir, rel, self.folds)? else { return Ok(()) };
     let own_rules = has_rules && self.ignores.enter(rel);
     let keys = self.keys;
     for (name, is_dir) in names.iter() {
@@ -2754,7 +2761,7 @@ impl Untracked<'_> {
   /// Whether a directory that holds nothing tracked holds a file the rules do not leave out, or a
   /// repository of its own, at any depth: looked into only until one is found.
   fn holds_any(&mut self, dir: &Path, rel: &mut Vec<u8>) -> Result<bool> {
-    let Some((names, has_rules)) = listed_names(dir, rel)? else { return Ok(true) };
+    let Some((names, has_rules)) = listed_names(dir, rel, self.folds)? else { return Ok(true) };
     let own_rules = has_rules && self.ignores.enter(rel);
     let mut found = false;
     for (name, is_dir) in names.iter() {
@@ -3072,6 +3079,10 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
     && let Some(kept_out) = crate::colocated::kept_out(&ws.root)
   {
     out.retain(|(path, new, _)| new.is_some() || !kept_out.contains(path));
+  }
+  if !refreshed.is_empty() {
+    outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
+    refreshed.retain(|(_, now)| now.mtime != 0);
   }
   if !refreshed.is_empty() {
     for (path, now) in refreshed {
@@ -3467,7 +3478,8 @@ fn written_otherwise(
 }
 
 /// What `as_written_note` holds: for a path and the entry recorded there, the bytes it was
-/// recorded from. The latest note of a pair stands.
+/// recorded from. The latest note of a pair stands; one of no bytes (all zeros) says the file was
+/// found since as something else, and is written as the rules say.
 fn as_written(ws: &Workspace) -> std::collections::HashMap<(Vec<u8>, Id), Id> {
   let bytes = std::fs::read(as_written_note(ws)).unwrap_or_default();
   let mut out = std::collections::HashMap::new();
@@ -3476,11 +3488,40 @@ fn as_written(ws: &Workspace) -> std::collections::HashMap<(Vec<u8>, Id), Id> {
     let Some(end) = rest[64..].iter().position(|&b| b == 0) else { break };
     let (id, raw) = (Id::try_from(&rest[..32]).ok(), Id::try_from(&rest[32..64]).ok());
     if let (Some(id), Some(raw)) = (id, raw) {
-      out.insert((rest[64..64 + end].to_vec(), id), raw);
+      let key = (rest[64..64 + end].to_vec(), id);
+      if raw == [0; 32] {
+        out.remove(&key);
+      } else {
+        out.insert(key, raw);
+      }
     }
     rest = &rest[64 + end + 1..];
   }
   out
+}
+
+/// Files found to hold, on disk, other bytes than a note says they were recorded from, for the
+/// same stored content (Git wrote one again as it writes it): the note is of another moment, and
+/// is taken back (seventeenth round, A7: a restore wrote the CRLF of an earlier recording over
+/// the LF the state was marked with). Only a file with a note is read again.
+fn outlived_notes<'a>(ws: &Workspace, found: impl IntoIterator<Item = (&'a [u8], Id)>) {
+  let note = as_written_note(ws);
+  if !note.exists() {
+    return;
+  }
+  let noted = as_written(ws);
+  let mut back: Vec<u8> = Vec::new();
+  for (path, id) in found {
+    let Some(raw) = noted.get(&(path.to_vec(), id)) else { continue };
+    let now = read_regular(&ws.root.join(to_path(path)));
+    if now.is_none_or(|bytes| object_id(Kind::Blob, &bytes) != *raw) {
+      back.extend(id.iter().chain([0u8; 32].iter()).chain(path.iter()).chain([&0u8]));
+    }
+  }
+  if !back.is_empty() {
+    use std::io::Write;
+    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| file.write_all(&back));
+  }
 }
 
 /// Publish: one commit on the last published one, holding everything the
@@ -6067,6 +6108,12 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
     if resuming {
       if on_disk_is(store, ws, &mut eols, path, after)? {
         write = false;
+        // Gone already: killed after the file and before the directories it left empty, which
+        // go now (seventeenth round, C6: an empty directory stayed behind the finished move).
+        if after.is_none() {
+          unplace(&ws.root, path);
+          ways.forget();
+        }
       } else if !on_disk_is(store, ws, &mut eols, path, *was)? {
         write = false;
         kept.push(String::from_utf8_lossy(path).into_owned());
@@ -6486,7 +6533,7 @@ fn recorded_as(full: &Path, path: &[u8], known: Option<Entry>, eols: &mut Eols, 
   if known == Some(as_is) || mode == MODE_LINK {
     return Some(as_is);
   }
-  Some(crate::eol::to_store(eols.how(path), &bytes).map_or(as_is, |stored| Entry { mode, id: object_id(Kind::Blob, &stored) }))
+  Some(eols.to_store_at(path, &bytes, known.map(|k| k.id)).map_or(as_is, |stored| Entry { mode, id: object_id(Kind::Blob, &stored) }))
 }
 
 /// The tracked files that are not, by their size and times, what the index has: one stat each,

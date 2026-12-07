@@ -281,6 +281,50 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
   assert_eq!(ok("$NV git status --porcelain"), "");
 }
 
+/// A move killed after it removed a file and before it removed the directory that file left
+/// empty: the command that finishes it finds the file gone, and the directory goes too
+/// (seventeenth round, C6: an empty `d2/` stayed, which the move it was meant to be leaves no
+/// trace of).
+#[test]
+fn a_move_finished_after_a_kill_leaves_no_empty_directory() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-move-dir");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  ok(
+    "$NV git init -q -b main && echo 1 > a.txt && mkdir d2 && echo 1 > d2/f && $NV git add -A && $NV git commit -qm one \
+      && $NV git switch -qc other && $NV git rm -q d2/f && echo 2 > a.txt && $NV git commit -qam two && $NV git switch -q main",
+  );
+  assert!(dir.join("d2/f").exists());
+  let (code, ..) = sh("NV_DIE_AT=unplace-file $NV git switch -q other");
+  assert_eq!(code, Some(137), "the switch was killed");
+  assert!(!dir.join("d2/f").exists() && dir.join("d2").is_dir(), "killed between the file and its directory");
+  let (code, _, err) = sh("$NV git reset -q");
+  assert_eq!(code, Some(0), "{err}");
+  assert!(!dir.join("d2").exists(), "the directory the move left empty is gone");
+  assert_eq!(ok("$NV git status --porcelain; cat a.txt"), "2\n");
+}
+
 /// One side of a merge moved a file and the other removed it, or moved it elsewhere: Git stops
 /// with a conflict (`rename/delete`, `rename/rename`) whose index entries nv does not keep. nv
 /// refuses the merge as one it does not speak, with the repository as it was (fifteenth round:

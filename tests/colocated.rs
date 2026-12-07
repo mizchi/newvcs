@@ -248,6 +248,61 @@ fn what_git_would_not_commit_nv_does_not_either() {
   let _ = std::fs::remove_file(dir.join("../colocated-rules-global-ignore"));
 }
 
+/// A restore gives back the line endings the file had when the state was recorded, not those of
+/// another moment: a file once recorded with CRLF under `autocrlf=input`, which Git then wrote
+/// again with LF, comes back with LF (seventeenth round, A7: the note of the CRLF bytes, made for
+/// the same stored content, outlived the file it was made of, and the restore wrote CRLF).
+#[test]
+fn a_restore_gives_back_the_line_endings_of_the_state_not_of_another_moment() {
+  let dir = adopted("eol-moment");
+  let bytes = |file: &str| String::from_utf8_lossy(&std::fs::read(dir.join(file)).unwrap()).into_owned();
+  ok(&dir, "git config core.autocrlf input && printf 'x\\r\\ny\\r\\n' > w.txt && $NV commit . crlf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\r\ny\r\n");
+  // Git writes it again, as it stores it: LF.
+  ok(&dir, "rm w.txt && git checkout -- w.txt");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+  ok(&dir, "$NV mark . lf >/dev/null && echo edit > w.txt");
+  ok(&dir, "$NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n", "the bytes of the state marked");
+  // And a state a restore kept, of other lines with CRLF, is given back as it was too, both ways.
+  ok(&dir, "printf 'q\\r\\n' > w.txt && $NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+  let kept = ok(&dir, "$NV log . | grep snapshot | tail -1 | cut -d' ' -f3");
+  ok(&dir, &format!("$NV restore . {kept} >/dev/null"));
+  assert_eq!(bytes("w.txt"), "q\r\n", "what was on disk before the restore");
+  ok(&dir, "$NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+}
+
+/// A file whose stored content has CRLF, under `core.autocrlf`: Git leaves CRLF in it as it is,
+/// since what it has of the file has CRLF already, and so does nv (seventeenth round, A8: nv took
+/// the CRLF out of what it recorded, and called the file changed once Git had put it back).
+/// Compared with Git itself, on the same files.
+#[test]
+fn a_file_stored_with_crlf_is_as_git_says_under_autocrlf() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-crlf-blob");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(
+    &dir,
+    "git init -q -b main . && printf 'a\\r\\nb\\r\\n' > w.txt && printf 'lf\\n' > l.txt && git add -A && git commit -q -m crlf-blob \
+      && git config core.autocrlf true && $NV adopt . >/dev/null",
+  );
+  let both = |dir: &Path| (ok(dir, "git status --porcelain"), ok(dir, "$NV status . 2>/dev/null"));
+  assert_eq!(both(&dir), (String::new(), String::new()));
+  // Edited and recorded: what nv recorded is what Git would store, CRLF and all.
+  ok(&dir, "printf 'edit\\r\\n' >> w.txt && $NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "git add -n w.txt >/dev/null; git hash-object w.txt"), ok(&dir, "$NV git hash-object w.txt"));
+  assert_eq!(ok(&dir, "$NV git diff | grep -c '^+' || true"), "2", "one line added, none changed: {}", ok(&dir, "$NV git diff"));
+  // Put back by Git: unchanged, to both.
+  ok(&dir, "git reset -q --hard");
+  assert_eq!(both(&dir), (String::new(), String::new()));
+  // Published, the CRLF is in Git's commit as Git would have made it.
+  ok(&dir, "printf 'more\\r\\n' >> w.txt && $NV commit . more >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:w.txt | od -c | grep -c '\\r' || true"), "1");
+  assert_eq!(both(&dir), (String::new(), String::new()));
+}
+
 /// Line endings Git is asked for outside the tree: by its own attributes file beside the
 /// repository, which is read before the tree's, and by the user's, read after. Git wrote the
 /// files by those rules and stores them by those rules; nv read the tree's files only, and
@@ -1199,6 +1254,24 @@ fn a_lock_on_git_s_index_left_by_a_killed_commit_is_taken_away_by_the_next() {
   let out = sh(&dir, "$NV commit . c3");
   assert!(!out.status.success() && text(&out).contains("index.lock"), "{}", text(&out));
   assert!(dir.join(".git/index.lock").exists());
+}
+
+/// What a commit killed after it copied Git's index leaves (the copy, and the lock on Git's index
+/// it took) is gone after the next nv command that builds on where the workspace stands, not kept
+/// until the next commit (seventeenth round, C6: `git add` was refused meanwhile, and the copy
+/// stayed in `.nv`).
+#[test]
+fn what_a_killed_commit_left_goes_with_the_next_command() {
+  let dir = adopted("copy-left");
+  let out = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publishing-copied $NV commit . c1");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert_eq!(ok(&dir, "ls .nv | grep -c git-index-publishing || true"), "1", "the kill left the copy");
+  assert!(dir.join(".git/index.lock").exists(), "the kill left the lock");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "ls .nv | grep -c git-index- || true"), "0");
+  assert!(!dir.join(".git/index.lock").exists());
+  ok(&dir, "git add a.txt && git commit -q -m by-git");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
 
 /// A path a commit held back (its removal staged by the user with `git rm --cached`, its file

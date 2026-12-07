@@ -2621,6 +2621,27 @@ fn on_a_file_system_that_folds_case_a_path_keeps_one_spelling_however_it_is_repo
   assert_eq!(ok(&dir, "$NV git status --porcelain; $NV status . 2>/dev/null"), "");
 }
 
+/// On a file system that folds case, a directory holding `.GIT` is a repository of its own to
+/// Git, which opens `.git` there and finds it: passed over by `git add .` and by `git status`.
+/// nv listed it and refused to add it (thirteenth round). Real Git, in a twin directory, is the
+/// oracle; only where the file system folds case.
+#[test]
+fn on_a_file_system_that_folds_case_a_directory_holding_dot_git_in_capitals_is_passed_over() {
+  let top = fresh("fold-dot-git");
+  if ok(&top, "touch probe && test -e PROBE && echo yes || echo no") != "yes" {
+    return;
+  }
+  let make = "echo a > a.txt && mkdir -p sub/deeper && echo x > sub/f && echo y > sub/deeper/g && printf 'gitdir: nowhere\n' > sub/.GIT";
+  ok(
+    &top,
+    &format!("mkdir by-git by-nv && cd by-git && git init -q -b main . && {make} && cd ../by-nv && $NV git init -q -b main . && {make}"),
+  );
+  let said = |git: &str, dir: &str| {
+    ok(&top.join(dir), &format!("{git} status --porcelain; {git} add . 2>&1; echo \"add: $?\"; {git} status --porcelain"))
+  };
+  assert_eq!(said("$NV git", "by-nv"), said("git", "by-git"));
+}
+
 /// A hook given a path that is not there, below a file, through a link or past a link that
 /// leads nowhere records nothing it was not told of and takes nothing out of the state (fifteenth
 /// round, once and not made again); in a workspace with no commit, the first state it makes

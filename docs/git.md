@@ -356,7 +356,9 @@ all of Git has it by keeping Git in the directory.
   is from one (Git 2.56 does not, and prints the ids a character
   shorter), and `config --get --unset` says "only one action at a time"
   (2.56: "options '--get' and '--unset' cannot be used together"). The
-  cases avoid these lines, so that they pass under both.
+  cases avoid these lines, or read the ids of such a `blame` with seven
+  digits (case 113, which macOS CI's Git 2.56 failed until it did), so
+  that they pass under both.
 
 ## Sharing a directory with Git
 

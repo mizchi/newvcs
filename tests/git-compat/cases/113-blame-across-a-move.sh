@@ -5,6 +5,10 @@
 git init -q -b main repo && cd repo
 t=1700000100
 tick() { t=$((t + 60)); export GIT_COMMITTER_DATE="$t -0500" GIT_AUTHOR_DATE="$t +0900"; }
+# Where no line shown is a root commit's, Git from 2.56 keeps no column for its mark (`^`), and
+# Git before it (and nv, which prints 2.43's) does: those outputs are read with seven digits,
+# which both print (docs/git.md). Where one is shown, both keep the column.
+unmarked() { sed -E 's/^([0-9a-f]{7})[0-9a-f]? /\1 /'; }
 printf 'a\nb\nc\nd\ne\nf\n' > old.txt && printf 'x\ny\n' > keep.txt && printf '1\n2\n3\n4\n' > other.txt
 tick; git add -A && git commit -q -m base
 export GIT_AUTHOR_NAME="Bo"
@@ -27,7 +31,7 @@ cd d && echo '== from the directory'; git blame n.txt; cd ..
 # as wide as the names of the lines shown.
 echo '== -L 2,3 d/n.txt'; git blame -L 2,3 d/n.txt
 echo '== -L 7,8 d/n.txt'; git blame -L 7,8 d/n.txt
-echo '== -L 1,1 d/n.txt'; git blame -L 1,1 d/n.txt
+echo '== -L 1,1 d/n.txt'; git blame -L 1,1 d/n.txt | unmarked
 # A merge that moves the file itself (stopped by a clash elsewhere, and finished by hand): the
 # first parent has the file under its old name with the very lines of the merge, the second
 # under the new name with other lines. The whole file is the first parent's.
@@ -47,8 +51,8 @@ echo '== blame kept.txt'; git blame kept.txt
 # Too little kept: not the same file, so its lines are the commit's.
 git rm -q other.txt && printf '1\nchanged\nall\nof\nit\n' > fresh.txt && git add fresh.txt
 tick; git commit -qm 'not a move'
-echo '== blame fresh.txt'; git blame fresh.txt
+echo '== blame fresh.txt'; git blame fresh.txt | unmarked
 # A copy is not a move: the file it was copied from is still there.
 cp kept.txt copy.txt && git add copy.txt
 tick; git commit -qm 'a copy'
-echo '== blame copy.txt'; git blame copy.txt
+echo '== blame copy.txt'; git blame copy.txt | unmarked

@@ -2701,3 +2701,32 @@ with a test that failed first:
 Changes in another order were not made a refusal: nv itself writes a
 link's commit out of the order of paths, and refs hold such commits
 (["Not done"](limitations.md)).
+
+### What the seventeenth round left, taken up from the issues
+
+Each with a test that failed first (mizchi/newvcs#59, #62 and #64):
+
+- **A killed commit beside Git left its copy of Git's index, and Git's
+  index lock, until the next commit** (C6): `git add` was refused
+  meanwhile. Every nv command that builds on where the workspace stands
+  now takes them away once no step of a publishing is alive.
+- **A move killed between a file and the directory it left empty** left
+  that directory when it was finished: the command that finishes it found
+  the file gone, and did nothing for that path (C6).
+- **`restore` wrote the line endings of another moment** (A7): the note
+  of the bytes a file was recorded from is kept by stored content, so a
+  CRLF recorded once outlived the LF Git wrote in its place, and the
+  restore of a state marked with LF wrote CRLF. A look that reads a file
+  and finds other bytes than its note takes the note back, whether or not
+  the file's times can be trusted yet.
+- **A file stored with CRLF was changed to nv where Git called it clean**
+  (A8): under `core.autocrlf` or `text=auto`, Git leaves CRLF in a file
+  whose tracked content has CRLF (`has_crlf_in_index`), and nv took it
+  out. nv now asks the same of what it tracks of the file.
+- **On a file system that folds case, a directory holding `.GIT`** is a
+  repository of its own, as Git opens it there; checked against Git by a
+  test that runs only on macOS.
+
+macOS CI had failed since case 113 was written: its Git, 2.56, keeps no
+column for a root commit's `^` in a `blame` where no line shown has one.
+The case now reads those outputs with seven digits.

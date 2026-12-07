@@ -9,11 +9,7 @@
   similarity index of a rename, `./` in a status path, a link that loops, `add` of an ignored
   directory that became a file, empty directories removed, an empty `.git` directory, a merge
   on an unborn branch (G6).
-- [ ] `nv restore` writes line endings as the attributes are now, not as they were when the state
-  was recorded (A7); a file stored with CRLF that Git calls clean is `M` to `nv status` (A8); a
-  conflict from `git stash pop` is called "staged in part" (A9).
-- [ ] A finished restore can leave an empty directory; a `git-index-publishing.<pid>` of a killed
-  publishing stays until the next one (C6).
+- [ ] A conflict from `git stash pop` is called "staged in part" (A9).
 - [ ] A watcher that stopped is not said by `nv status` (DA2); a workspace following `main` says
   "no branch", and `nv git log main` is ambiguous there (DA3); `rev-parse` of two revisions is
   refused, and a fresh fork inherits the note that a watcher ran (DA5).
@@ -51,11 +47,10 @@ binary; each item gets a failing test or Git case before its fix.
   where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
   `fsck` are ahead of Git.
 
-- [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): a
-  directory holding a file `.GIT` is passed over by `git add .` and not listed by `status`, as a
-  repository of its own; nv lists it and refuses to add it ("invalid path"). And `git add
-  .GITMODULES` of a link `.gitmodules` exits 0 there. Not looked into further: no such file
-  system was at hand.
+- [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): `git add
+  .GITMODULES` of a link `.gitmodules` exits 0 there, where nv refuses it. Not looked into
+  further: no such file system was at hand. (A directory holding `.GIT` is now passed over as a
+  repository of its own where names fold, checked against Git by a test that runs on macOS.)
 
 ### Merge drivers
 
@@ -134,19 +129,6 @@ pushed`, and the next commit undid others' values) needs what the fifteenth roun
 setting aside killed half-way left the ref's files on the workspace's own commit, and a restore
 killed half-way was recorded as it stood (`docs/review-history.md`, "The fifteenth round"). `formal/loss` finds
 both, and nothing else, within its bounds.
-
-## Wrong history (a file system that folds case: none was at hand on Linux, where the rest was fixed)
-
-- [ ] (In part looked at again for mizchi/newvcs#9, on macOS in CI: a directory renamed only in
-  case is kept under one path by `nv commit` and `nv git`. The other ways in listed here, `nv
-  record` and the hook with another spelling, were not tried there.)
-  **A directory renamed only in case is recorded beside the old spelling** on a file system
-  that folds case: `mkdir d; echo 1 > d/f; nv commit . c1; mv d D; echo 3 > D/n; nv commit . c2`
-  publishes `D/n` and `d/f`, which `nv checkout` then refuses. Same through `nv record . D/n`
-  and the claude hook with `…/Src/n` for `src`. A tracked file `a` replaced by a directory
-  reported as `A/x` keeps both. A new file `a` reported as `A` is published as `A` (Git records
-  `a`). With a watcher the spelling depends on the order of events. Take each component's
-  spelling from the index or the disk, as Git with `core.ignorecase` does.
 
 ## Differs from Git (output, exit codes)
 

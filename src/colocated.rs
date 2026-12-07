@@ -260,6 +260,19 @@ fn let_go_of_index(root: &Path) {
   }
 }
 
+/// The copies of Git's index that publishings and looks killed part-way left in `.nv`. Called with
+/// the workspace held and no step of a publishing alive: every publishing's copy is nobody's, and
+/// a look's is once its process is gone, as another may be reading its own.
+fn clear_index_copies(nv_dir: &Path) {
+  for left in std::fs::read_dir(nv_dir).into_iter().flatten().flatten() {
+    let name = left.file_name().to_string_lossy().into_owned();
+    let looker_gone = name.strip_prefix("git-index-looking.").and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone);
+    if name.starts_with("git-index-publishing") || looker_gone {
+      let _ = std::fs::remove_file(left.path());
+    }
+  }
+}
+
 /// Whether the process of this id has ended.
 fn gone(pid: i32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
@@ -637,6 +650,12 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
   if shared(&ws.root) {
     wait_for_step(&ws.root)?;
     keep_from_cleaning(&ws.root);
+    // What a publishing killed part-way left (seventeenth round, C6: kept until the next one, Git's
+    // index lock refused the user's `git add` meanwhile): no step is alive, and the workspace is
+    // this command's.
+    let_go_of_index(&ws.root);
+    clear_index_held(&ws.root);
+    clear_index_copies(&ws.root.join(".nv"));
   }
   repair(&ws.root)?;
   let Some(state) = drift(ws) else { return Ok(None) };
@@ -826,14 +845,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // Under a name of this command's own: a Git that an earlier, killed publishing started may still
   // be writing the index that one built.
   let nv_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?.join(".nv");
-  for left in std::fs::read_dir(&nv_dir).into_iter().flatten().flatten() {
-    let name = left.file_name().to_string_lossy().into_owned();
-    // And a copy a look was killed with: only once its process is gone, as another may be reading its own.
-    let looker_gone = name.strip_prefix("git-index-looking.").and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone);
-    if name.starts_with("git-index-publishing") || looker_gone {
-      let _ = std::fs::remove_file(left.path());
-    }
-  }
+  clear_index_copies(&nv_dir);
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
   let mut index_held = hold_index(&dir)?;
@@ -857,6 +869,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     }
     Err(e) => return Err(fail("write", e)),
   }
+  crate::limits::die_at("publishing-copied");
   let with_own = |args: &[&str], paths: &[u8]| -> Result<std::process::Output> {
     let mut child = git(&dir)
       .env("GIT_INDEX_FILE", &own)
