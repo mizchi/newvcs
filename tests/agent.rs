@@ -2774,3 +2774,21 @@ fn a_run_killed_while_it_says_what_passed_is_run_again_or_said_whole() {
   let line = pending.lines().find(|line| line.contains("  c  ")).unwrap_or_default().to_string();
   assert!(line.contains("(passed unit)"), "{pending}");
 }
+
+/// Round 20: a restore cut short after it made a directory where a file or a link had been, for
+/// the files of the state under it: the restore that finishes it refused the directory as
+/// something nv does not track, and nothing could be recorded until it was moved away by hand.
+#[test]
+fn a_restore_cut_short_finishes_over_a_directory_it_made_where_a_file_was() {
+  for (name, swap) in [("file", "rm -r d && echo file > d"), ("link", "rm -r d && ln -s nowhere d")] {
+    let dir = workspace(&format!("restore-cut-short-made-dir-{name}"));
+    ok(&dir, &format!("mkdir -p d/sub && echo 1 > d/sub/y && $NV mark . A && {swap} && $NV commit . swapped"));
+    let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+    assert!(dir.join(".nv/restoring").exists(), "{name}: the restore was cut short");
+    let (code, said) = code_of(&dir, "$NV restore . A");
+    assert_eq!(code, 0, "{name}: {said}");
+    assert_eq!(ok(&dir, "cat d/x.txt d/sub/y"), "x1\n1", "{name}");
+    assert!(!dir.join(".nv/restoring").exists(), "{name}");
+    ok(&dir, "$NV snapshot . >/dev/null");
+  }
+}

@@ -2466,7 +2466,8 @@ fn arrive_from(
         Some(Outcome::Pending(wanted)) => (wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id)),
         None => (new.map_or(0, |e| e.mode), new.map(|e| e.id)),
       };
-      let on_disk = at(store, head_root, path)?;
+      // A directory where the workspace stood is no file that was there (round 20).
+      let on_disk = at(store, head_root, path)?.filter(|e| !e.is_dir());
       let was = (on_disk.map_or(0, |e| e.mode), on_disk.map(|e| e.id));
       let Ok(disk) = workspace::content_at(&ws.root, path) else { continue };
       // Only a file of text is worked out again: one removed, made a directory or a link since
@@ -2522,13 +2523,21 @@ fn arrive_from(
   let mut index = ws.load_index();
   let mut placed = workspace::Placed::default();
   let mut pending: Vec<Change> = Vec::new();
+  let mut removing = true;
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;
     }
     // The merged commit's, where the two commits were merged in this file.
     let new = merged_published.get(&path).map_or(new, |merged| Some(*merged));
-    let on_disk = at(store, head_root, &path)?;
+    if removing && new.is_some() {
+      removing = false;
+      crate::limits::die_at("arrive-removed");
+    }
+    // A directory where the workspace stood is no file that was there: what a directory made a
+    // file finds on disk, the directory's files removed before a kill, is what was (round 20: it
+    // was taken for the writer's removal of the file arriving, and published as one).
+    let on_disk = at(store, head_root, &path)?.filter(|e| !e.is_dir());
     // Finishing an arrival a kill cut short: a file that is now neither what the workspace had nor
     // what the arrival brings was written after the kill, on top of either. It is the writer's,
     // and is merged with what arrives, never written over.
@@ -2974,6 +2983,20 @@ compared
 #[cfg(test)]
 mod tests {
   use super::proxy_for;
+
+  /// The server reads what a client compressed with the client's own decoder, at the same
+  /// version (`server/unpacker`): a decoder written apart took frames this client refused, and a
+  /// ref was dead for every client after one of them (round 20).
+  #[test]
+  fn the_server_reads_frames_with_the_decoder_the_client_links() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let version = |lock: &str| {
+      let text = std::fs::read_to_string(root.join(lock)).unwrap();
+      let at = text.find("name = \"zstd-sys\"").unwrap_or_else(|| panic!("{lock} names no zstd-sys"));
+      text[at..].lines().nth(1).unwrap().to_string()
+    };
+    assert_eq!(version("Cargo.lock"), version("server/unpacker/Cargo.lock"));
+  }
 
   #[test]
   fn a_request_goes_through_the_proxy_the_environment_names_for_it() {

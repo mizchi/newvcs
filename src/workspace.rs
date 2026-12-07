@@ -2034,6 +2034,9 @@ pub(crate) fn content_at(root: &Path, path: &[u8]) -> std::result::Result<Option
   let full = root.join(to_path(path));
   match std::fs::symlink_metadata(&full) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    // One of its directories is a file: nothing is there (round 20: under a directory a sync made
+    // a file before a kill, every path was unreadable, and the sync could never be finished).
+    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
     Err(_) => Err(Unknown::Unreadable),
     Ok(meta) if meta.is_dir() => Ok(None),
     Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => read_content(&full, &meta).map(Some).map_err(|_| Unknown::Unreadable),
@@ -4433,6 +4436,12 @@ fn restore_noted(
       }
       continue;
     }
+    // A directory where a file goes away: nothing of the file to remove. Finishing a restore cut
+    // short, it is one the restore made for the files under it (round 20: refused as something nv
+    // does not track, the restore could never be finished).
+    if meta.is_dir() {
+      continue;
+    }
     // A pipe, a socket, a device: nothing nv tracks, so nothing it may remove.
     if !meta.is_file() && !meta.file_type().is_symlink() {
       blocking.push(String::from_utf8_lossy(path).into_owned());
@@ -4584,7 +4593,13 @@ fn restore_noted(
         // could not be removed, the next look finds it as a file that is new.
         index.remove(&path);
         ways.forget();
-        if unplace(&ws.root, &path) {
+        // A restore cut short may have made a directory where the file was, for files of the
+        // state under it: the file is gone already, and the directory is the restore's own.
+        let under: Vec<u8> = [path.as_slice(), b"/"].concat();
+        let made_way = written.iter().any(|w| w.starts_with(&under))
+          && link_on_the_way(&ws.root, &path).is_none()
+          && std::fs::symlink_metadata(ws.root.join(to_path(&path))).is_ok_and(|meta| meta.is_dir());
+        if made_way || unplace(&ws.root, &path) {
           done.removed += 1;
         } else {
           stuck.push(String::from_utf8_lossy(&path).into_owned());

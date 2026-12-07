@@ -6116,3 +6116,30 @@ fn commands_of_an_nv_toml_that_arrived_run_only_once_trusted() {
   // A workspace's own nv.toml, written there, needs no trust.
   assert_eq!(run("($NV checkpoint a >/dev/null 2>&1 || true) && ls ran-x-a"), "ran-x-a\n");
 }
+
+/// Round 20: a sync that makes a directory a file, killed after the directory's files were
+/// removed and before the file was written, was finished with nothing written, and the file
+/// another writer pushed became this workspace's removal, published by its next push. Killed
+/// after the file was written, every path under it was unreadable, and the sync was never
+/// finished.
+#[test]
+fn a_sync_killed_while_a_directory_becomes_a_file_is_finished_by_the_next() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-removed", "arrive-written"] {
+    let (_root, run) = two_writers(&format!("dir-made-file-{point}"));
+    assert_eq!(run("w1", "mkdir d && echo x > d/x && echo y > d/y && $NV git add d && $NV git commit -qm d && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(run("w1", "rm -r d && echo file > d && $NV commit . 'd a file' >/dev/null && $NV push . >/dev/null").0, 0);
+    run("w2", &format!("NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; true"));
+    let (code, said) = run("w2", "$NV sync . 2>&1");
+    assert_eq!(code, 0, "{point}: {said}");
+    assert_eq!(run("w2", "cat d").1.trim(), "file", "{point}");
+    let (_, status) = run("w2", "$NV status . 2>&1");
+    assert!(!status.contains("D d") && !status.contains("not yet published"), "{point}: {status}");
+    assert_eq!(run("w2", "echo more >> a.txt && $NV commit . more >/dev/null && $NV push . >/dev/null").0, 0, "{point}");
+    assert_eq!(run("w1", "$NV sync . >/dev/null && cat d").1.trim(), "file", "{point}: the file stays on the ref");
+  }
+}

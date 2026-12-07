@@ -403,10 +403,19 @@ a content sent compressed is 16 MB at most. A frame of 2 KB that unpacks
 to 64 MB is refused after the megabyte it was said to be, not after 64.
 The client holds a server's answer to the same: `tests/lying_server.rs`
 has a server say a byte more, a byte less, eight megabytes of nothing
-and no frame at all, and nothing is written. The decoder is `ruzstd`
-0.8.3 compiled to WebAssembly (`server/unpacker`, 64 KB as
-`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`): 261 MB
-a second in node, checked against Node's own zstd at three levels.
+and no frame at all, and nothing is written. The decoder is the client's
+own: libzstd, at the version the client links (1.5.7, held to it by a
+test), compiled to WebAssembly (`server/unpacker`, 131 KB as
+`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`),
+checked against Node's own zstd at three levels. Until round 20 it was
+`ruzstd` 0.8.3, a decoder written apart, and it took frames libzstd
+refuses: a block of literals that regenerates more than a block may hold,
+a block larger than the frame's window or its content. One such push and
+no client could sync or clone the ref. The server now takes only what the
+client reads; `server/unpacker` checks that on thousands of frames made
+by hand, with libzstd as the oracle. It is faster too: 10 MB of text at
+level 3 unpacks at 350 MB a second in node 22, where `ruzstd` made 130
+(4-core Linux VM).
 
 Large is now what is large as it is sent. A snapshot of 1.7 MB is a frame
 of some tens of kilobytes and goes with the push; before, each version of

@@ -8,8 +8,6 @@
 //! large its content is and how much memory reading it takes, and both are held to what the
 //! host allows before a byte is written.
 
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use ruzstd::io::Read;
 
 static mut ANSWER: Vec<u8> = Vec::new();
 
@@ -91,30 +89,20 @@ fn header(packed: &[u8]) -> Option<(u64, Option<u64>)> {
 }
 
 fn content(packed: &[u8], raw: usize) -> Option<Vec<u8>> {
-  // Before the decoder is given the frame: it makes room for the window as soon as it reads it.
+  // Before the decoder is given the frame: what it says of itself is held to what was said.
   let (window, size) = header(packed)?;
   if window > WINDOW || size.is_some_and(|size| size != raw as u64) {
     return None;
   }
-  let mut source = packed;
-  let mut decoder = FrameDecoder::new();
-  decoder.reset(&mut source).ok()?;
-  let mut out = vec![0u8; raw];
-  let mut filled = 0;
-  loop {
-    if !decoder.is_finished() {
-      decoder.decode_blocks(&mut source, BlockDecodingStrategy::UptoBytes(1 << 16)).ok()?;
-    }
-    filled += decoder.read(&mut out[filled..]).ok()?;
-    // More in the frame than it was said to hold.
-    if filled == raw && decoder.can_collect() > 0 {
-      return None;
-    }
-    if decoder.is_finished() && decoder.can_collect() == 0 {
-      break;
-    }
+  // One frame and nothing after it (libzstd reads frames one after another).
+  if zstd_safe::find_frame_compressed_size(packed).ok()? != packed.len() {
+    return None;
   }
-  (filled == raw && source.is_empty()).then_some(out)
+  // Room for exactly what was said: a frame that holds more fails, one that holds less is short.
+  let mut reader = zstd_safe::DCtx::try_create()?;
+  let mut out = vec![0u8; raw];
+  let read = reader.decompress(&mut out[..], packed).ok()?;
+  (read == raw).then_some(out)
 }
 
 #[cfg(test)]
@@ -179,5 +167,133 @@ mod tests {
     assert_eq!(content(&packed, bytes.len() + 1), None);
     // A window of 128 MB is memory asked for before anything is given: refused unread.
     assert_eq!(content(&stream(27), bytes.len()), None);
+  }
+
+  /// A frame as `tools`' crafted ones: blocks put together by hand, as no encoder would.
+  fn block(kind: u32, size: u32, last: bool, payload: &[u8]) -> Vec<u8> {
+    let head = u32::from(last) | (kind << 1) | (size << 3);
+    [&head.to_le_bytes()[..3], payload].concat()
+  }
+
+  fn frame(blocks: &[Vec<u8>], size: Option<u64>, window_log: Option<u8>) -> Vec<u8> {
+    let single = window_log.is_none();
+    let flag: u8 = match size {
+      None => 0,
+      Some(n) if single && n < 256 => 0,
+      Some(n) if (256..65_536 + 256).contains(&n) => 1,
+      Some(n) if n < 1 << 32 => 2,
+      Some(_) => 3,
+    };
+    let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, (flag << 6) | if single { 0x20 } else { 0 }];
+    if let Some(log) = window_log {
+      out.push((log - 10) << 3);
+    }
+    match (size, flag) {
+      (Some(n), 0) if single => out.push(n as u8),
+      (Some(n), 1) => out.extend_from_slice(&((n - 256) as u16).to_le_bytes()),
+      (Some(n), 2) => out.extend_from_slice(&(n as u32).to_le_bytes()),
+      (Some(n), 3) => out.extend_from_slice(&n.to_le_bytes()),
+      _ => {}
+    }
+    out.extend(blocks.iter().flatten());
+    out
+  }
+
+  /// What the client's decoder makes of a frame, when it is one frame and holds `raw` bytes.
+  fn as_the_client_reads(packed: &[u8], raw: usize) -> Option<Vec<u8>> {
+    let one = zstd::zstd_safe::find_frame_compressed_size(packed).ok()? == packed.len();
+    let mut out = vec![0u8; raw];
+    let mut reader = zstd::bulk::Decompressor::new().ok()?;
+    let n = reader.decompress_to_buffer(packed, &mut out[..]).ok()?;
+    (one && n == raw).then_some(out)
+  }
+
+  /// Round 20: frames a decoder written apart from the client's took, and the client refused: a
+  /// block of literals that regenerates more than a block may hold, a block larger than the
+  /// frame's window, a block larger than the frame's content. Taken, the ref could not be synced
+  /// or cloned by anyone after them.
+  #[test]
+  fn a_frame_the_client_would_refuse_is_not_taken() {
+    let n = 200_000u32;
+    let literals = [(((n & 0xf) << 4) | 0b1101) as u8, ((n >> 4) & 0xff) as u8, (n >> 12) as u8, 0x51, 0];
+    let big = frame(&[block(2, literals.len() as u32, true, &literals)], Some(u64::from(n)), None);
+    let n = 3_000u32;
+    let literals = [(((n & 0xf) << 4) | 0b0101) as u8, (n >> 4) as u8, 0x5a, 0];
+    let window = frame(&[block(2, literals.len() as u32, true, &literals)], Some(u64::from(n)), Some(10));
+    let text = b"hello world, this is it";
+    let small = frame(&[block(2, text.len() as u32 + 2, true, &[&[(text.len() as u8) << 3], &text[..], &[0]].concat())], Some(text.len() as u64), None);
+    for (packed, raw) in [(big, 200_000), (window, 3_000), (small, text.len())] {
+      assert!(as_the_client_reads(&packed, raw).is_none());
+      assert!(content(&packed, raw).is_none());
+    }
+  }
+
+  /// Random frames of raw, RLE and literal-only blocks, made by hand: whatever is taken is what
+  /// the client reads, and as the same bytes.
+  #[test]
+  fn what_is_taken_is_what_the_client_reads() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |below: u64| {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed % below
+    };
+    let sizes = [0u32, 1, 5, 31, 32, 100, 1023, 1024, 1025, 3000, 4096, 70_000, 131_072, 131_073, 140_000];
+    let literals_head = |kind: u8, n: u32, short: bool| -> Vec<u8> {
+      if n < 32 && short {
+        vec![((n as u8) << 3) | kind]
+      } else if n < 4096 {
+        vec![(((n & 0xf) << 4) as u8) | 0b0100 | kind, (n >> 4) as u8]
+      } else {
+        vec![(((n & 0xf) << 4) as u8) | 0b1100 | kind, ((n >> 4) & 0xff) as u8, (n >> 12) as u8]
+      }
+    };
+    let (mut taken, mut refused) = (0, 0);
+    for _ in 0..3_000 {
+      let count = 1 + next(3);
+      let (mut blocks, mut bytes) = (Vec::new(), Vec::new());
+      for k in 0..count {
+        let last = k == count - 1;
+        let n = sizes[next(sizes.len() as u64) as usize];
+        let byte = next(256) as u8;
+        match next(4) {
+          0 => {
+            let data: Vec<u8> = (0..n).map(|i| (i as u8).wrapping_mul(byte)).collect();
+            blocks.push(block(0, n, last, &data));
+            bytes.extend(data);
+          }
+          1 => {
+            blocks.push(block(1, n, last, &[byte]));
+            bytes.extend(std::iter::repeat_n(byte, n as usize));
+          }
+          2 => {
+            let body = [literals_head(1, n, next(2) == 0), vec![byte, 0]].concat();
+            blocks.push(block(2, body.len() as u32, last, &body));
+            bytes.extend(std::iter::repeat_n(byte, n as usize));
+          }
+          _ => {
+            let n = n.min(5_000);
+            let data: Vec<u8> = (0..n).map(|i| (i as u8) ^ byte).collect();
+            let body = [literals_head(0, n, next(2) == 0), data.clone(), vec![0]].concat();
+            blocks.push(block(2, body.len() as u32, last, &body));
+            bytes.extend(data);
+          }
+        }
+      }
+      let window_log = (next(5) < 2).then(|| [10u8, 11, 12, 14, 17, 20, 24][next(7) as usize]);
+      let size = (window_log.is_none() || next(10) < 7).then_some(bytes.len() as u64);
+      let packed = frame(&blocks, size, window_log);
+      let ours = content(&packed, bytes.len());
+      let theirs = as_the_client_reads(&packed, bytes.len());
+      assert!(ours == theirs, "taken {}, read {}: a frame of {} blocks, window {window_log:?}, size said {size:?}", ours.is_some(), theirs.is_some(), count);
+      if let Some(read) = ours {
+        assert_eq!(read, bytes);
+        taken += 1;
+      } else {
+        refused += 1;
+      }
+    }
+    assert!(taken > 300 && refused > 300, "{taken} taken, {refused} refused");
   }
 }
