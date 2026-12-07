@@ -2793,3 +2793,95 @@ Then the cost the round left (mizchi/newvcs#63):
   `nv git rev-parse` takes several revisions, each on a line of its own
   (`a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork`, case
   116).
+- **A workspace pointed at a ref was on no branch** (DA3,
+  mizchi/newvcs#61): the way the server names for history imported from
+  Git (`nv import`, `nv checkout`, `nv remote`, `nv sync`) left the
+  workspace saying "Not currently on any branch" where a clone of the same
+  ref is on it. `nv remote` now puts a workspace on no branch on the ref's
+  branch when that branch is where the workspace stands, or is not there
+  yet; elsewhere it would move a branch, and the workspace stays where it
+  is (`a_workspace_pointed_at_a_ref_is_on_its_branch_where_it_stands_there`).
+  The "ambiguous `main`" seen with it was not made again.
+- **Lines placed where Git places them** (mizchi/newvcs#60): `show`,
+  `diff`, `log -p` and `blame` choose among equally short diffs as Git
+  does, with gitoxide's diff and Git's indentation heuristic given the
+  whole of both files, and `blame` leaves out the common tail as Git does
+  for a diff with no context (case 117). Against this repository's history
+  and 200 random ones, every patch and every blame is Git's bytes
+  ([performance](performance.md)). `blame -L /re/` and `-L :<name>` are
+  still refused.
+
+## The eighteenth round
+
+Four reviewers, each with a random tester and an oracle of their own,
+given the binary and the documentation. Each finding below has a test
+that failed first.
+
+- **A clone killed while it wrote its files could not be finished**
+  (S1): the next `sync` asked the server where the workspace stood on
+  the ref before finishing the arrival, and a workspace that had never
+  stood anywhere was refused. Asked now only of a workspace that stood
+  somewhere (`a_clone_killed_while_it_writes_is_finished_by_a_sync`,
+  killed at each of the three points of an arrival).
+- **A fork could not find a Git id another workspace had just written**
+  (S2): forks share the store's logs and keep their own table of Git
+  ids, and the table was read once. A lookup that misses now takes in
+  what was appended since, and a checkpoint of the table counts what it
+  holds, not what the log held when it was read.
+- **A Git id written after a torn end of the map was never found again**
+  (S3): an append now cuts the map back to its last whole record first.
+- **A commit with no message, after a settling had been committed under
+  a message of its own, said it completed the commit the sync held out**
+  (S4), and changed nothing. It now says there is nothing to commit
+  (`a_settling_committed_apart_is_not_completed_again`).
+- **An `nv.toml` pushed by one writer ran its commands in every other
+  writer's workspace** (V1): on their next commit, and with `auto = true`
+  on a sync alone. What a `sync` or a `clone` writes is held until the
+  writer reads it and says `nv trust <dir>`
+  (`commands_of_an_nv_toml_that_arrived_run_only_once_trusted`); see
+  [Writers](agents.md).
+- **The server refused a rename only in case towards capitals, and
+  forgot a directory's spelling when it became a file** (V2, V3): it took
+  a commit's changes in the order of their paths, so that `README` was
+  set before `readme` was removed, and the removal of `d/y` after `d` was
+  set took the spelling `d` with it. Removals are now taken first
+  (`the_server_takes_a_commits_removals_before_its_spellings`). A ref
+  that took a directory made a file before this may lack that spelling
+  (`limitations.md`).
+
+Beside Git, with each a test that failed first:
+
+- **The step that makes nv's commit beside Git, killed while Git ran a
+  hook,** left Git's index lock, and the index before the commit Git went
+  on to make, while `nv commit` said the commit was made: the user's next
+  commit took nv's back. Stopped by a signal Git heeds too, it said Git did
+  not make the commit and gave no reason. The command that started the
+  step lets go of the lock once the step has ended, brings the index up,
+  and says what stopped it
+  (`a_commit_whose_step_was_killed_leaves_git_s_index_at_the_commit_and_unlocked`).
+- **The Git that a killed step started went on without it** and made the
+  commit after the next nv command had looked, which took the step's end
+  for the end of the publishing: the commit was then taken in as one Git
+  made on its own, and Git's index was never brought up to it. The step
+  notes its Git, and every command waits for that Git while it lives and
+  holds the index nv built for it
+  (`the_git_a_killed_step_started_is_waited_for`; 100 rounds of the
+  reviewer's kill loop at random moments, and a sweep of 29 moments, found
+  nothing more).
+- **A file the user staged under a directory that is a file now** (its
+  only copy in Git's index), or a conflict Git has not settled there, was
+  dropped from Git's index by committing the file, as `git add` of it
+  would. nv refuses and names it
+  (`a_file_staged_under_a_directory_made_a_file_is_not_dropped`).
+- **A file made a directory could not be published beside the user's
+  staging:** nv named the file to `git commit --only`, and Git took the
+  directory for a repository with no commit. The files under it are named
+  instead (`a_file_made_a_directory_is_published_beside_the_user_s_staging`).
+- **A series of cherry-picks, stopped, settled and committed,** is still
+  under way in Git with no `CHERRY_PICK_HEAD`, and nv published inside it.
+  It is refused as the rest are
+  (`a_cherry_pick_of_several_still_under_way_is_left_to_git`).
+
+Not made again: a commit of an empty tree, and a `git fsck` that found a
+commit missing, each seen once by the reviewer's kill loop; and a file
+added with `git add -N` refused as staged in part beside other staging.

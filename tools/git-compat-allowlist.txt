@@ -115,3 +115,4 @@
 114-an-option-without-its-value.sh
 115-a-directory-that-became-a-link.sh
 116-the-seventeenth-rounds-smaller-differences.sh
+117-where-a-diff-could-put-its-lines.sh

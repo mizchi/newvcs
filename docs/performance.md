@@ -532,3 +532,27 @@ before the syncs, which add about 15 ms on this VM (see
 [Safety](safety.md)), and has not been measured again. A `syncfs` of the whole file system in
 place of a sync for each file would cost what other processes have left
 unwritten, not what the restore wrote, and is not used.
+
+## Diffs as Git chooses them
+
+`nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for
+files under 2,000 changed lines and gitoxide's (`imara-diff`, already built
+for `gix-merge`: no crate added) above, each given only what lay between
+what both files start and end with. They now take gitoxide's Myers diff and
+Git's indentation heuristic for every file, given the whole of both, and
+`blame` leaves out the common tail as Git does for a diff without context
+(mizchi/newvcs#60). Measured on this repository's 336 commits (447 files)
+on a 4-core Linux VM busy with other work, release builds, medians of 11,
+before and after against the same files:
+
+| | before | after | Git 2.43 |
+| --- | --- | --- | --- |
+| `blame src/gitcli.rs` (6,772 lines, 83 commits) | 70 ms | 71 ms | 75–97 ms |
+| `log -p`, whole history | 590 ms | 527 ms | 911 ms |
+| commits whose `show` is not Git's bytes | 91 of 336 | 0 | |
+| files whose `blame` is not Git's bytes | 27 of 447 (302 lines) | 0 | |
+
+The first version of the change made `blame` a third to a half slower
+(99–103 ms to 129–151 ms in the same runs): it split each version into lines four times, and splitting was
+44% of the instructions (callgrind). Splitting once with `memchr` and
+handing the lines to the diff that leaves out the tail put it back.

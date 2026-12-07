@@ -129,10 +129,75 @@ impl Run {
   }
 }
 
-/// The conditions of the workspace at `root`, or `None` where it declares none.
+/// The conditions of the workspace at `root`, or `None` where it declares none. An `nv.toml`
+/// that came from a server with commands in it, and that the writer has not said they trust
+/// (`nv trust`), is an error: what another writer pushed does not run in this one's workspace
+/// unread (round 18).
 pub fn load(root: &Path) -> Result<Option<Config>> {
   let Ok(text) = std::fs::read_to_string(root.join(FILE)) else { return Ok(None) };
-  parse(&text).map(Some)
+  trusted(root, parse(&text)?).map(Some)
+}
+
+/// The note that `nv.toml` came from a server, and says where from: while it is there, nothing
+/// of what the file declares runs.
+fn arrived_note(root: &Path) -> PathBuf {
+  root.join(workspace::META).join("config-arrived")
+}
+
+/// Whether a config runs anything: conditions, or a command that writes a message.
+fn runs_commands(config: &Config) -> bool {
+  !config.checks.is_empty() || config.message.is_some() || config.body.is_some()
+}
+
+fn trusted(root: &Path, config: Config) -> Result<Config> {
+  if !runs_commands(&config) {
+    return Ok(config);
+  }
+  match std::fs::read_to_string(arrived_note(root)) {
+    Ok(from) => Err(format!(
+      "{FILE} came from {} with commands in it, and nothing of it runs until it is read: read it, then `nv trust {}`",
+      from.trim(),
+      root.display()
+    )),
+    Err(_) => Ok(config),
+  }
+}
+
+/// Before an arrival from `url` writes `nv.toml`: the file is held until the writer trusts it.
+/// Noted before the file is written, so that a kill in between errs towards holding it.
+pub fn hold_arriving(root: &Path, url: &str) -> Result<()> {
+  crate::write_whole(&arrived_note(root), format!("{url}\n"))
+}
+
+/// After an arrival wrote `nv.toml`: held only if it runs something. What it says to the writer,
+/// if anything.
+pub fn arrived(root: &Path) -> Option<String> {
+  let from = std::fs::read_to_string(arrived_note(root)).ok()?;
+  let runs = std::fs::read_to_string(root.join(FILE)).is_ok_and(|text| parse(&text).map_or(true, |c| runs_commands(&c)));
+  if !runs {
+    let _ = std::fs::remove_file(arrived_note(root));
+    return None;
+  }
+  Some(format!(
+    "{FILE} came from {} with commands in it: nothing of it runs until you have read it and said `nv trust {}`",
+    from.trim(),
+    root.display()
+  ))
+}
+
+/// The writer has read `nv.toml` and lets it run: the commands it declares, one per line.
+pub fn trust(root: &Path) -> Result<Vec<String>> {
+  let text = std::fs::read_to_string(root.join(FILE)).unwrap_or_default();
+  let config = parse(&text)?;
+  match std::fs::remove_file(arrived_note(root)) {
+    Ok(()) => {}
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => return Err(format!("cannot remove {}: {e}", arrived_note(root).display())),
+  }
+  let mut commands: Vec<String> = config.checks.iter().map(|c| format!("checks.{}: {}", c.name, c.run)).collect();
+  commands.extend(config.message.iter().map(|h| format!("message: {}", h.run)));
+  commands.extend(config.body.iter().map(|h| format!("body: {}", h.run)));
+  Ok(commands)
 }
 
 /// The conditions a recorded state declares: its own `nv.toml`, as the store has it; where it has
@@ -143,7 +208,7 @@ fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
   let Some(tree) = root_of(store, state)? else { return unrecorded() };
   let Some(entry) = crate::manifest::lookup(store, tree, FILE.as_bytes())?.filter(|e| !e.is_dir()) else { return unrecorded() };
   let bytes = store.get(&entry.id)?.ok_or_else(|| format!("{FILE} of the state is not in the store"))?;
-  parse(&String::from_utf8_lossy(&bytes))
+  trusted(root, parse(&String::from_utf8_lossy(&bytes))?)
 }
 
 fn parse(text: &str) -> Result<Config> {

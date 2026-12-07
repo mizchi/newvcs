@@ -1812,9 +1812,14 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
       // short learnt it before it noted itself (and was killed before it saved it): not known, the
       // workspace's own commits are taken for the common point, and lost (found by the oracle of
       // formal/stop, an arrival killed after its note).
+      // A workspace with no commit of its own (a clone) has no place on the ref to ask for, as a
+      // sync does not ask for one: asked, the server said the ref does not reach it, and a clone
+      // killed while it wrote its files could neither be finished nor go on (round 18).
       let (_, name) = remote_of(ws)?;
       let name = name.to_string();
-      find_place(store, ws, url, &name)?;
+      if ws.base.is_some() || ws.pushed.is_some() {
+        find_place(store, ws, url, &name)?;
+      }
       // How many commits it brings: those of the ref's one line between where the workspace
       // stands on it and the tip the arrival was for.
       let (stood, mut at, mut commits) = (ws.pushed, Some(id), 0);
@@ -2496,6 +2501,17 @@ fn arrive_from(
     standing.keep(ws)?;
     let _ = std::fs::remove_file(arrived_files(ws));
   }
+  // An `nv.toml` written by the arrival is another writer's, and runs nothing here until this
+  // one has read it (round 18): held before it is written.
+  let config = crate::checks::FILE.as_bytes();
+  if in_view(&ws.prefixes, config, false)
+    && let Some((_, new)) = paths.iter().find(|(path, _)| path == config)
+  {
+    let new = merged_published.get(config).map_or(*new, |merged| Some(*merged));
+    if outcome.contains_key(config) || new != at(store, head_root, config)? {
+      crate::checks::hold_arriving(&ws.root, url)?;
+    }
+  }
   let boot = crate::boot_id().map_or(String::new(), |boot| format!(" {boot}"));
   crate::write_durable(&arriving(ws), format!("{} {seq}{boot}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
@@ -2932,6 +2948,9 @@ compared
   ws.sync_log()?;
   workspace::take_branch_along(store, ws, based)?;
   crate::limits::die_at("arrive-head");
+  if let Some(said) = crate::checks::arrived(&ws.root) {
+    eprintln!("{said}");
+  }
   let _ = arrival_done(ws);
   done.own_landed = own_landed.map_or(0, |(_, _, count)| count);
   // A push that was not heard back from, found on the ref: the workspace knows now.

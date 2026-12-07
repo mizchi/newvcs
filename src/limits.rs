@@ -128,6 +128,16 @@ pub fn lock_within(file: &std::fs::File, what: &str, limit: Option<Duration>, ho
 /// process group) is stopped and an error says so. The child is put in a process group of its
 /// own for that, so it must not need the terminal's.
 pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &str) -> Result<std::process::ExitStatus> {
+  run_noting(command, limit, what, |_| {})
+}
+
+/// `run`, telling `started` the child's process id once it is started.
+pub fn run_noting(
+  command: &mut std::process::Command,
+  limit: Option<Duration>,
+  what: &str,
+  started: impl FnOnce(u32),
+) -> Result<std::process::ExitStatus> {
   use std::os::unix::process::CommandExt;
   command.process_group(0);
   // What the child starts in a session of its own is out of its process group: it comes back to
@@ -150,6 +160,7 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
     running.push((child.id() as i32, before.clone()));
     child
   };
+  started(child.id());
   // A test's hold comes once the child is known: a stop meanwhile stops it (mizchi/newvcs#8: held
   // before, the stop waited for the list, and the child ran to its end).
   pause_at("child-started");
@@ -393,4 +404,17 @@ pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
     std::thread::sleep(Duration::from_secs(2));
   }
+}
+
+/// Wait while `busy` says so, for a process that is not this one's child and so cannot be waited
+/// for, looking every 10 ms: as long as `limit`, and then an error that says what was waited for.
+pub fn wait_while(what: &str, limit: Option<Duration>, mut busy: impl FnMut() -> bool) -> Result<()> {
+  let start = std::time::Instant::now();
+  while busy() {
+    if let Some(limit) = limit.filter(|limit| start.elapsed() > *limit) {
+      return Err(format!("gave up waiting for {what} after {} s", limit.as_secs()));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  Ok(())
 }

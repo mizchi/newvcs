@@ -29,8 +29,15 @@
 - The server checks a push against the spellings of the ref's paths it
   has kept since those checks were added: a ref older than them was not
   gone over. It knows the entries of a directory set whole one level
-  down, not all the way. A server that sends one byte a second is cut
+  down, not all the way. A ref that took a commit making a directory a
+  file before round 18 may have lost that name's spelling, and takes a
+  file spelt otherwise beside it. A server that sends one byte a second is cut
   off only by the command's own limit (30 minutes).
+
+- The commands of an `nv.toml` that arrives by a `sync` or a `clone` are
+  held until `nv trust`; one that comes in through Git (`nv git clone`, a
+  `git pull` beside Git) is not held, and runs as a `Makefile` would, for
+  whoever works in the directory. Git runs nothing a repository brings.
 
 - Publishing a commit beside Git is two to four times slower than
   `git commit` (on a generated tree of 17,000 files, after Git's index

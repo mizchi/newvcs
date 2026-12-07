@@ -1375,3 +1375,102 @@ fn asking_git_about_a_filtered_file_leaves_its_index_as_it_was() {
   assert!(!sh(&dir, "$NV commit . c2").status.success());
   assert_eq!(ok(&dir, "cmp .git/index ../filtered-i1 && echo same"), "same", "a refused commit wrote Git's index");
 }
+
+/// Round 18: the step that makes nv's commit beside Git killed while Git ran a hook. Git went on
+/// and made the commit; the command that started the step said it was made, and left Git's index
+/// as it was before it, under Git's index lock, so that the user's next commit took nv's back.
+/// Stopped by a signal Git heeds as well, it said Git did not make the commit, and gave no reason.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_commit_whose_step_was_killed_leaves_git_s_index_at_the_commit_and_unlocked() {
+  for signal in ["KILL", "TERM"] {
+    let dir = adopted(&format!("step-killed-{signal}"));
+    // The hook stops the step (its parent's parent), then lets Git make the commit.
+    ok(
+      &dir,
+      &format!(
+        "printf '#!/bin/sh\\nkill -{signal} $(cut -d\" \" -f4 /proc/$PPID/stat)\\nsleep 0.3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit"
+      ),
+    );
+    let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+    assert!(!dir.join(".git/index.lock").exists(), "{signal}: the lock is let go of: {}", text(&out));
+    match ok(&dir, "git log -1 --format=%s").as_str() {
+      "agent" => {
+        assert!(out.status.success(), "{signal}: {}", text(&out));
+        assert_eq!(ok(&dir, "git status --porcelain"), "", "{signal}: Git's index is at the commit");
+      }
+      _ => {
+        assert!(!out.status.success());
+        assert!(text(&out).contains("stopped"), "{signal}: the reason is said: {}", text(&out));
+        assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt", "{signal}");
+      }
+    }
+    ok(&dir, "rm .git/hooks/pre-commit && echo other > o && git add o && git commit -qm developer");
+    assert!(ok(&dir, "git show HEAD:a.txt").contains("agent") || !ok(&dir, "git log --format=%s").contains("agent"));
+  }
+}
+
+/// Round 18: a tracked file that became a directory, with something of the user's staged: nv
+/// named the file to `git commit --only`, and Git, finding a directory there, refused it as a
+/// repository with no commit. Git itself publishes it from the files under it.
+#[test]
+fn a_file_made_a_directory_is_published_beside_the_user_s_staging() {
+  let dir = adopted("file-to-dir-staged");
+  ok(&dir, "echo p > p && echo b > b && git add p b && git commit -qm files && echo more >> b && git add b");
+  ok(&dir, "rm p && mkdir p && echo q > p/q && $NV commit . agent >/dev/null");
+  // `b`, staged whole and as it is on disk, goes with the rest, as before.
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\tb\nD\tp\nA\tp/q");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 18: a file the user staged under a directory that is a file now, its only copy in Git's
+/// index: committing the file would take it out of the index, as `git add` would. nv refuses and
+/// names it, and so for a conflict Git has not settled there.
+#[test]
+fn a_file_staged_under_a_directory_made_a_file_is_not_dropped() {
+  let dir = adopted("dir-to-file-staged");
+  ok(&dir, "mkdir p && echo only > p/q && git add p/q && rm -r p && echo agent > p");
+  let out = sh(&dir, "$NV commit . agent");
+  assert!(!out.status.success() && text(&out).contains("p/q"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git ls-files -s p/q | cut -c1-6"), "100644");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "base");
+}
+
+/// Round 18: a cherry-pick of several commits that stopped, settled and committed by the user,
+/// is still under way in Git (`.git/sequencer`) with no `CHERRY_PICK_HEAD`: nv published there,
+/// and its commit landed inside the user's series.
+#[test]
+fn a_cherry_pick_of_several_still_under_way_is_left_to_git() {
+  let dir = adopted("sequencer");
+  ok(&dir, "git switch -q -c side && echo s1 > a.txt && git commit -qam s1 && echo s2 > d/x.txt && git commit -qam s2");
+  ok(&dir, "git switch -q main && echo m1 > a.txt && git commit -qam m1 && $NV status . >/dev/null");
+  let _ = sh(&dir, "git cherry-pick side~1 side");
+  ok(&dir, "echo settled > a.txt && git add a.txt && GIT_EDITOR=true git commit -q");
+  assert!(dir.join(".git/sequencer").exists());
+  let out = sh(&dir, "echo agent > n && $NV commit . agent");
+  assert!(!out.status.success() && text(&out).contains("cherry-pick"), "{}", text(&out));
+  ok(&dir, "GIT_EDITOR=true git cherry-pick --continue");
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "s2\ns1\nm1");
+}
+
+/// Round 18: a commit beside Git killed with its step while Git ran a hook. Git went on and made
+/// the commit after the next nv command had looked: that command took the step's end for the end
+/// of the publishing, and the commit was taken in later as one Git made on its own, with Git's
+/// index left before it. The Git a step started is waited for while it lives.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_git_a_killed_step_started_is_waited_for() {
+  let dir = adopted("step-git-orphaned");
+  // Once: the hook kills the step and the command that started it, and Git goes on.
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\nrm -f \"$0\"\\nstep=$(cut -d\" \" -f4 /proc/$PPID/stat)\\ncommand=$(cut -d\" \" -f4 /proc/$step/stat)\\nkill -KILL $command $step\\nsleep 0.5\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  let out = sh(&dir, "echo agent >> a.txt && echo new > n && $NV commit . agent");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "$NV since . base >/dev/null || true");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "the commit came, and was waited for");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "Git's index is at the commit");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "$NV commit . more 2>&1 || true"), ok(&dir, "echo nothing to commit"));
+}

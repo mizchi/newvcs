@@ -5959,3 +5959,131 @@ fn undoing_a_sync_that_brought_nothing_takes_back_nothing() {
   assert_eq!(ann.read("from-bob.txt").as_deref(), Some("b\n"), "what the sync before brought is kept");
   assert_eq!(ann.read("one.txt").as_deref(), Some("one\nedited\n"), "and the edit made since");
 }
+
+/// DA3 (round 17): a workspace made by `nv checkout` and then pointed at a ref with `nv remote`
+/// said "no branch", where a clone of the same ref is on it. Put on the ref's branch when that
+/// branch is where the workspace stands, or is not there yet; left where it is otherwise.
+#[test]
+fn a_workspace_pointed_at_a_ref_is_on_its_branch_where_it_stands_there() {
+  let Some((root, url)) = shared_file("pointed-on-branch") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let mut bob = Peer::new(&root, "bob", &[], &url);
+  bob.write("start", "s\n");
+  bob.commit("start");
+  bob.push().unwrap();
+  let run = |script: &str| sh(&root, &format!("NV={nv}; {script}"));
+  // The way the server's own refusal names for history imported from Git.
+  let first = run("git -C repo rev-parse HEAD");
+  run("$NV import repo st >/dev/null && $NV checkout st main d >/dev/null");
+  assert_eq!(run("cd d && $NV git branch"), "* (no branch)\n");
+  run(&format!("$NV remote d {url} main >/dev/null && $NV sync d >/dev/null"));
+  assert_eq!(
+    run("cd d && $NV git branch && $NV git status | head -1 && $NV git log --format=%s main"),
+    "* main\nOn branch main\nstart\nfirst\n"
+  );
+  // On another commit than the store's `main`: not put on it, which would move the branch.
+  run(&format!("$NV checkout st {} e >/dev/null && $NV remote e {url} main >/dev/null", first.trim()));
+  assert_eq!(run("cd e && $NV git branch | head -1"), "* (no branch)\n");
+}
+
+/// Round 18: a clone killed while it wrote its files left a workspace whose status said `nv sync`
+/// finishes it, and whose sync asked the server where a workspace with no commit stands, was told
+/// the ref does not reach it, and could neither finish the clone nor commit nor push.
+#[test]
+fn a_clone_killed_while_it_writes_is_finished_by_a_sync() {
+  let Some((root, url)) = shared_file("clone-killed") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| sh(&root, &format!("NV={nv}; URL={url}; {script}"));
+  run(
+    "$NV git init -q -b main a && mkdir a/d && for i in 1 2 3 4 5; do echo $i > a/d/f$i; done && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
+  );
+  for point in ["arrive-noted", "arrive-written", "arrive-head"] {
+    let dir = format!("c-{point}");
+    run(&format!("NV_DIE_AT={point} $NV clone $URL main {dir} >/dev/null 2>&1 || true"));
+    run(&format!("$NV sync {dir} >/dev/null"));
+    assert_eq!(run(&format!("$NV status {dir} 2>&1 | grep -v '^looked at' || true")), "", "{point}");
+    assert_eq!(run(&format!("cat {dir}/d/f3")), "3\n", "{point}");
+    run(&format!("echo {point} > {dir}/{point} && $NV commit {dir} {point} >/dev/null && $NV push {dir} >/dev/null"));
+  }
+  assert_eq!(run("$NV sync a >/dev/null && ls a | tr '\\n' ' '"), "arrive-head arrive-noted arrive-written d ");
+}
+
+/// Round 18: files a sync held out of a commit, settled and committed under a message of their own,
+/// left the note of the settling behind: a commit given no message then said it completed the
+/// commit they were held out of, under its message, and changed nothing.
+#[test]
+fn a_settling_committed_apart_is_not_completed_again() {
+  let Some((root, url)) = shared_file("settled-apart") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| sh(&root, &format!("NV={nv}; URL={url}; {script}"));
+  run(
+    "$NV git init -q -b main a && printf 'l1\\nl2\\nl3\\n' > a/f && echo g > a/g && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
+  );
+  run("$NV clone $URL main b >/dev/null && sed -i 's/l2/A2/' a/f && $NV commit a 'a edits' >/dev/null && $NV push a >/dev/null");
+  run("sed -i 's/l2/B2/' b/f && echo h >> b/g && $NV commit b 'b edits' >/dev/null && ($NV sync b >/dev/null 2>&1 || true)");
+  run("printf 'l1\\nA2\\nB2\\nl3\\n' > b/f && $NV commit b 'settled with a message' >/dev/null");
+  let said = run("$NV commit b");
+  assert!(said.starts_with("nothing to commit: what the sync held out of b edits was committed apart, as "), "{said}");
+  run("$NV push b >/dev/null");
+  assert_eq!(run("cd b && $NV git log --format=%s"), "settled with a message\nb edits\na edits\ninit\n");
+}
+
+/// Round 18: the server checked a commit's changes in the order they come, which is the order of
+/// their paths. A rename only in case towards capitals sets `README` before it removes `readme`,
+/// and was refused for a `readme` the same commit removes; and a directory made a file (`a` set,
+/// `a/y` removed) lost the spelling `a`, so that `A` landed beside it.
+#[test]
+fn the_server_takes_a_commits_removals_before_its_spellings() {
+  let Some((root, url)) = shared_file("fold-order") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| sh(&root, &format!("NV={nv}; URL={url}; {script}"));
+  run(
+    "$NV git init -q -b main a && echo r > a/readme && mkdir -p a/lib a/d && echo l > a/lib/x && echo y > a/d/y && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
+  );
+  run("$NV clone $URL main b >/dev/null");
+  run("mv a/readme a/README && mv a/lib a/Lib && $NV commit a 'in capitals' >/dev/null && $NV push a >/dev/null");
+  run("rm -r a/d && echo file > a/d && $NV commit a 'a file' >/dev/null && $NV push a >/dev/null");
+  // Another writer, who has not seen either, names the file with a capital: refused, and kept.
+  run("$NV sync b >/dev/null && echo other > b/D && $NV commit b 'other D' >/dev/null");
+  let refused = sh(&root, &format!("{nv} push b 2>&1 || echo refused"));
+  assert!(refused.contains("macOS and Windows take for") && refused.ends_with("refused\n"), "{refused}");
+  run(&format!("rm -rf c && {nv} clone $URL main c >/dev/null"));
+  assert_eq!(run("ls c | tr '\\n' ' '"), "Lib README d ");
+}
+
+/// Round 18: an `nv.toml` pushed by one writer ran its commands in every other writer's
+/// workspace: on their next commit (`[message]`, the conditions), and with `auto = true` on a sync
+/// alone. What arrives from a server is held until the writer has read it and said so.
+#[test]
+fn commands_of_an_nv_toml_that_arrived_run_only_once_trusted() {
+  let Some((root, url)) = shared_file("toml-arrived") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| sh(&root, &format!("NV={nv}; URL={url}; {script}"));
+  run(
+    "$NV git init -q -b main a && echo a > a/f && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
+  );
+  run("$NV clone $URL main b >/dev/null && echo b > b/g && $NV commit b 'b works' >/dev/null");
+  run(
+    "printf 'auto = true\\n[checks.x]\\nrun = \"touch ../ran-x-$(basename $PWD)\"\\n[message]\\nrun = \"touch ../ran-message-$(basename $PWD); echo said\"\\n' > a/nv.toml && $NV commit a conditions >/dev/null && $NV push a >/dev/null",
+  );
+  // Arrived by a sync: nothing of it runs, and what would have run it says why.
+  let synced = run("$NV sync b 2>&1");
+  assert!(synced.contains("nv trust"), "{synced}");
+  run("echo more >> b/g");
+  let refused = run("$NV commit b 2>&1 || echo refused");
+  assert!(refused.contains("came from") && refused.contains("nv trust b") && refused.ends_with("refused\n"), "{refused}");
+  assert_eq!(run("$NV checkpoint b 2>&1 >/dev/null | grep -c 'nv trust' || true"), "1\n");
+  // Arrived by a clone, the same.
+  let cloned = run("$NV clone $URL main c 2>&1");
+  assert!(cloned.contains("nv trust"), "{cloned}");
+  run("echo c > c/h");
+  assert!(run("$NV commit c 2>&1 || echo refused").ends_with("refused\n"));
+  // Only where it was written, in `a`.
+  assert_eq!(run("ls ran-*-[bc] 2>/dev/null || true"), "");
+  // Read and trusted, it runs.
+  let trusted = run("$NV trust b");
+  assert!(trusted.contains("touch ../ran-x") && trusted.contains("touch ../ran-message"), "{trusted}");
+  assert_eq!(run("$NV commit b >/dev/null && ls ran-message-b"), "ran-message-b\n");
+  // A workspace's own nv.toml, written there, needs no trust.
+  assert_eq!(run("($NV checkpoint a >/dev/null 2>&1 || true) && ls ran-x-a"), "ran-x-a\n");
+}

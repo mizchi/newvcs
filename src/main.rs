@@ -96,6 +96,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
         hook behind its tool calls speaks to it there
   nv inbox <dir>
         The lines told here and not yet read, which are read now
+  nv trust <dir>
+        Let the commands of an nv.toml that came from a server run here,
+        once you have read it: until then nothing of it runs
   nv pending <dir> [--wait]
         The commits made here and not pushed, oldest first: each with its
         number, its Git id and nv's, message, the conditions its files
@@ -692,7 +695,12 @@ fn run(args: &[String]) -> Result<()> {
           }
           _ => (String::new(), None),
         };
+        let on = ws.base;
         if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None, GATED.get().is_some())? {
+          if Some(id) == on {
+            println!("nothing to commit: what the sync held out of {what} was committed apart, as {}", &hex(&id)[..12]);
+            return Ok(());
+          }
           // Everything on disk is in it: what `nv git add` had set apart is spent (second pass).
           if besides.is_empty() {
             let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
@@ -1010,6 +1018,16 @@ fn run(args: &[String]) -> Result<()> {
       let root = workspace::top_of(Path::new(arg(1)?)).ok_or("not in a workspace")?;
       newvcs::checks::tell(&root, arg(2)?)?;
     }
+    "trust" => {
+      let root = workspace::top_of(Path::new(arg(1)?)).ok_or("not in a workspace")?;
+      let commands = newvcs::checks::trust(&root)?;
+      if commands.is_empty() {
+        println!("{} runs nothing here", newvcs::checks::FILE);
+      }
+      for command in commands {
+        println!("trusted: {command}");
+      }
+    }
     "inbox" => {
       let root = workspace::top_of(Path::new(arg(1)?)).ok_or("not in a workspace")?;
       let told = newvcs::checks::take_told(&root);
@@ -1227,7 +1245,17 @@ fn run(args: &[String]) -> Result<()> {
       let (url, name) = server_ref(arg(2)?, arg(3)?)?;
       // Said, so that a typo in the address or the name is seen before the first push (dogfooding).
       let said = format!("`{}` follows `{name}` on {url}: `nv sync` catches up with it, `nv push` publishes to it", arg(1)?);
-      Workspace::open(Path::new(arg(1)?))?.set_remote(url, name)?;
+      let mut ws = Workspace::open(Path::new(arg(1)?))?;
+      ws.set_remote(url, name)?;
+      // On no branch, and standing where the ref's branch is (or with no such branch yet): on it
+      // from now on, as a clone of the ref is (DA3). Elsewhere, putting it there would move a branch.
+      let head_file = ws.root.join(".nv").join("git-head");
+      if !newvcs::colocated::shared(&ws.root) && !std::fs::read_to_string(&head_file).is_ok_and(|text| text.starts_with("ref: ")) {
+        let tip = Store::open(&ws.store)?.read_ref(&format!("heads/{name}"));
+        if tip.is_none() || tip == ws.head {
+          newvcs::write_whole(&head_file, format!("ref: {name}\n"))?;
+        }
+      }
       println!("{said}");
     }
     "key" => {
@@ -1827,6 +1855,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("note", 2, 2, &[]),
   ("tell", 2, 2, &[]),
   ("inbox", 1, 1, &[]),
+  ("trust", 1, 1, &[]),
   ("publish", 1, 2, &["--message"]),
   ("pending", 1, 1, &["--wait"]),
   ("rebuild", 3, usize::MAX, &[]),

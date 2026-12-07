@@ -4039,8 +4039,8 @@ fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
 /// first parent first; a parent with the very same file takes them all. A parent without the file
 /// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
 /// does for a whole file, and a line from another name is shown with that name. What no parent
-/// has is the commit's. The diff is nv's (`textdiff`), not Git's engine: where several shortest
-/// diffs exist and Git's heuristics choose, a line can be put on another commit.
+/// has is the commit's. The diff is Git's choice among equally short ones, without the common
+/// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
 fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut ranges = Vec::new();
   let mut it = args.iter();
@@ -4165,7 +4165,7 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
       }
       let their_bytes = read(&mut repo.store, their_blob)?;
       let their_lines = textdiff::lines(&their_bytes);
-      let (removed, added) = textdiff::changed(&their_lines, &mine);
+      let (removed, added) = textdiff::changed_without_context(&their_bytes, &their_lines, &mine_bytes, &mine);
       // Which line of the parent's each unchanged line of this commit's is.
       let mut kept = vec![None; mine.len()];
       let (mut i, mut j) = (0, 0);

@@ -253,6 +253,17 @@ A key `nv.toml` does not have (`afetr`, `[commit] eahc`), an empty
 `run`, `auto = "yes"` or a timeout that is not a whole number of seconds
 is refused, naming it, by every command that reads the file.
 
+An `nv.toml` written by a `sync` or a `clone`, with commands in it, is
+another writer's, and nothing of it runs here until this one has read it
+and said so with `nv trust <dir>`, which prints the commands it now lets
+run. Until then the arrival says so on stderr; `nv commit`, `nv
+checkpoint` and the like refuse, naming `nv trust`; and what runs behind
+the writer (`auto`, `[commit] each`) does not start. A file the writer
+edits itself needs nothing. The commands of an `nv.toml` that came in
+through Git (`nv git clone`, a `git pull` beside Git) are not held: Git
+itself would run none of them, and nv runs them as a `Makefile` would be
+run, by whoever works in the directory (`limitations.md`).
+
 `nv commit <dir>` with no message then publishes that state under the
 drafted message. A message given is used instead. Either way, where
 conditions are declared, the state must pass them first: a state they

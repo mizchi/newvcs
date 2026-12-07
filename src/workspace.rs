@@ -5235,13 +5235,21 @@ pub fn complete_settling(
   reword: Option<(&str, &str)>,
   checked: bool,
 ) -> Result<Option<(Id, Vec<String>)>> {
-  let Some((_, paths)) = incomplete(store, ws)? else { return Ok(None) };
+  let Some((short, paths)) = incomplete(store, ws)? else { return Ok(None) };
   snapshot(store, ws, author, look)?;
   let state = ws.head.ok_or("nothing to commit")?;
   let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   let (from, to) = (tree(store, ws.base)?, tree(store, Some(state))?);
   let whole = whole_since(store, Some(state), ws.base)?;
   let changes = crate::manifest::diff_keeping(store, from, to, &whole)?;
+  // Committed apart already: `nv commit <dir> <message>` made the settling a commit of its own on
+  // the one it was held out of, and nothing is left to complete. The commit the workspace is on is
+  // what is returned (round 18: a commit given no message after it said it completed the one held
+  // out of, and changed nothing).
+  if let Some(base) = ws.base.filter(|base| changes.is_empty() && *base != short) {
+    set_incomplete(ws, None, &[])?;
+    return Ok(Some((base, Vec::new())));
+  }
   let other: Vec<String> =
     changes.iter().filter(|(path, _)| !paths.contains(path)).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
   if !other.is_empty() {

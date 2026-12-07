@@ -6,8 +6,6 @@
   tester (G6, seeds 76 and 142). Not made again: `mv`, `rm`, `rm --cached`, a merge and a
   fast-forward, `checkout -- .`, `restore`, `switch` and `reset --hard` leave the same
   directories as Git (mizchi/newvcs#58). The tester's scripts are gone.
-- [ ] A workspace following a server's `main` says "no branch", and `nv git log main` is
-  ambiguous there (DA3, mizchi/newvcs#61). Not looked into yet: it needs a server to clone from.
 - [ ] `nv verify` once said "a parent without a git id" on a fork with hard-linked logs, not
   reproduced (Y3).
 
@@ -17,10 +15,8 @@ Three agents did real work on this repository with nv as their only version cont
 workspaces of a local server's ref, one beside Git); what they found and what was fixed is in
 `docs/review-history.md` under "Dogfooding". Not fixed yet:
 
-- [ ] `nv git blame` takes `-L` only once and only as numbers (not `/re/` or `:<funcname>`);
-  where several shortest diffs exist it can put a line on another commit than Git does (12 to 35
-  lines of 3,000 to 7,000 in this repository's largest files, `docs/git.md`), as `show` and
-  `diff` can show other lines.
+- [ ] `nv git blame` takes `-L` only once and only as numbers (not `/re/` or `:<funcname>`, which
+  need Git's regular expressions and its function-name rules; refused with 125).
 
 ## From the thirteenth round
 

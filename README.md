@@ -86,6 +86,7 @@ nv note <dir> <line>                       say what was just done: the next pass
 nv rebuild <dir> <commit> <message>…       make the commits not pushed again, as fewer
 nv publish <dir> [--message <line>]        one commit at each note, pushed, catching up where the ref moved
 nv tell <dir> <line>, nv inbox <dir>       leave a line for a workspace's writer; read the lines left
+nv trust <dir>                             let the commands of an nv.toml that came from a server run here
 
 nv remote <dir> <url-of-repository> <ref>  point the workspace at a server: http://host/<owner>/<repo>
 nv clone <url-of-repository> <ref> [<dir>] a new workspace of a ref, taken from the server

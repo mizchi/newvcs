@@ -342,21 +342,22 @@ all of Git has it by keeping Git in the directory.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
-- Patches come from a plain shortest-edit diff. Where Git's heuristics pick
-  among equally short ones, the lines shown can differ, and so can the
-  commit `blame` puts a line on, which follows from the same diff. On this
-  repository's 327 commits: `log -p -- <file>` and `blame` gave Git's bytes
-  for `src/watch.rs` and `docs/review-history.md`; `blame` put 12 to 35
-  lines of 3,000 to 7,000 elsewhere in `src/main.rs`, `src/remote.rs`,
-  `src/gitcli.rs` and `tests/remote.rs`, lines a block moved past (a `}`, an
-  empty line). `log -- src/watch.rs` took 18 ms where Git took 22 to 29,
-  `blame` of it 22 ms against 36, `blame src/gitcli.rs` 81 ms against 215
-  (the `fast` build, a 4-core Linux VM). Following a file across a move
-  did not change that: `blame src/gitcli.rs`, which no commit moved, took
-  85 ms of CPU before and 81 after (median of 40, release builds, the
-  same VM busy with other builds), and a move costs the diff of the
-  commit that made it, as in Git. 240 random histories of edits, moves
-  with and without an edit, removals and additions gave Git's bytes.
+- Which lines a patch shows, and so which commit `blame` puts a line on, is
+  Git's choice among equally short diffs (mizchi/newvcs#60): gitoxide's
+  Myers diff and Git's indentation heuristic, given the whole of both files,
+  and for `blame`, which writes no context, without the tail both files end
+  with in blocks of 1,024 bytes, as Git leaves it out. Before, nv placed a
+  run of lines by its own shortest diff and slid it down as far as it went:
+  `show` of 91 of this repository's 336 commits differed from Git's, and
+  `blame` put 302 lines of 27 of its 447 files on another commit. Now all
+  336 and all 447 give Git's bytes, as do 6,000 commits of 200 random
+  histories of indented lines, blank lines and copied blocks (a 4-core
+  Linux VM, busy). The time did not move the wrong way: `blame
+  src/gitcli.rs` took 70 ms before and 71 after where Git took 75 to 97,
+  and `log -p` of the whole history 590 ms before and 527 after, where Git
+  took 911 (medians of 11, release builds). Splitting each version into
+  lines had been half of `blame`'s time; it is `memchr` now. Following a
+  file across a move costs the diff of the commit that made it, as in Git.
 - Where Git's words or columns changed between versions, nv's are Git
   2.43's: `blame` keeps a column for a boundary's `^` when no line shown
   is from one (Git 2.56 does not, and prints the ids a character
@@ -466,8 +467,10 @@ There Git is Git:
   Git it had started went on staging after it; nothing could then tell
   that staging from the user's.)
 - **nv keeps out of what Git is in the middle of.** During a merge, a
-  rebase, a cherry-pick or a revert that stopped, `nv commit` refuses
-  before touching anything, and says to conclude or abort it with Git. A
+  rebase, a cherry-pick or a revert that stopped (or a series of them,
+  stopped and settled, that Git has not been told to `--continue`), `nv
+  commit` refuses before touching anything, and says to conclude or abort
+  it with Git. A
   commit made around a stopped merge would lose what the index says is
   settled; a reviewer showed the merge then concluding without the other
   side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
