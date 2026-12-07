@@ -448,6 +448,23 @@ What the fifteenth round's server reviewer asked to have written down:
   as file systems compare them. A backslash, a `:` stream, and NTFS's
   reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
   Windows, and Git takes them.
+- **The files Git reads from a tree** (round 20). Where Git reads
+  `.gitmodules` or `.gitattributes`, under any name a file system takes
+  for one, there is a file: no directory, no other repository's commit,
+  no link at `.gitmodules`, and neither as a directory on the way to a
+  path. And the file is held to what Git's `fsck` holds it to, as a Git
+  remote that checks what it is pushed (GitHub does) would hold the
+  exported history: of `.gitmodules`, each submodule's name has no `..`
+  between slashes, its `url` and `path` are not options and its `url`
+  writes no newline where Git asks for credentials, and its `update` is
+  not a command; of `.gitattributes`, no line is 2,048 bytes or longer
+  and the file is 100 MB at most. `server/src/fsck.ts` on this side and
+  `src/fsck.rs` on the client's agree on 2,712 files made from pieces,
+  and both agree with Git 2.43's own `fsck` on each
+  (`tests/dotfile-cases.txt`). A client holds what a server hands it to
+  the same, before it writes. A directory handed over whole is checked
+  for the names, not for the contents of the files below it (see
+  `limitations.md`).
 - **A file where a directory is to be.** A change at `x/y` where the ref
   has a file `x` replaces the file: `x` is gone from the tree that
   follows, as when Git writes a directory where a file was.

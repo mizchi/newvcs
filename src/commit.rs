@@ -192,8 +192,13 @@ impl Commit {
       if entry.is_some_and(|entry| !crate::manifest::gitlink_ok(entry.mode, &entry.id)) {
         return Err(format!("a commit names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&path)));
       }
-      if entry.is_some_and(|entry| crate::manifest::modules_link(path.rsplit(|&b| b == b'/').next().unwrap_or(&path), entry.mode)) {
-        return Err(format!("a commit sets what no tree may have: {}", crate::manifest::modules_link_said(&path)));
+      // Nor anything but a file where Git reads `.gitmodules` or `.gitattributes`, there or on
+      // the way to the path (round 20: a directory there was taken, and Git's fsck refused it).
+      if let Some(entry) = entry
+        && let Some(said) = crate::fsck::entry_said(&path, path.rsplit(|&b| b == b'/').next().unwrap_or(&path), entry.mode)
+          .or_else(|| crate::fsck::path_said(&path))
+      {
+        return Err(format!("a commit sets what no tree may have: {said}"));
       }
       changes.push((path, entry));
     }

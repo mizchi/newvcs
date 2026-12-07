@@ -69,6 +69,7 @@ struct Macros {
 impl Macros {
   fn of(files: &[&[u8]]) -> Macros {
     let mut names = vec!["binary".to_string()];
+    let files: Vec<_> = files.iter().map(|file| crate::union::as_git_reads(file)).collect();
     let lines: Vec<_> = files.iter().flat_map(|file| gix_attributes::parse(file).flatten()).collect();
     for (kind, _, _) in &lines {
       if let gix_attributes::parse::Kind::Macro(name) = kind
@@ -128,7 +129,7 @@ struct Rule {
 /// The rules of one attributes file that say something about line endings.
 fn rules(bytes: &[u8], macros: &Macros) -> Vec<Rule> {
   let mut out = Vec::new();
-  for (kind, assignments, _) in gix_attributes::parse(bytes).flatten() {
+  for (kind, assignments, _) in gix_attributes::parse(&crate::union::as_git_reads(bytes)).flatten() {
     let gix_attributes::parse::Kind::Pattern(pattern) = kind else { continue };
     let said = macros.said_by(assignments);
     if !said.is_empty() {

@@ -89,6 +89,7 @@ import { type Attested, type Landed, type May, Repo, type Placed, type Stated, t
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { contentSaid, dotfile } from "./fsck.ts";
 
 
 export { Repo };
@@ -580,6 +581,27 @@ export default {
               const here = sent.get(hex(id));
               const target = here ? sentOf(here) : stored.get(hex(id));
               if (target && !linkOk(target)) return json({ error: "a link leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
+            }
+          }
+          // A file Git reads, `.gitmodules` or `.gitattributes`, is held to what Git's fsck holds it
+          // to (round 20: a submodule's `url` that is an option was taken, and so was an attributes
+          // line Git ignores): the history is exported to Git, and a remote that checks refuses it.
+          const gitReads = commits.flatMap((bytes) =>
+            decode(bytes).changes.flatMap((c) => {
+              const path = new TextDecoder().decode(c.path);
+              const kind = c.entry && (c.entry.mode & 0o170000) === 0o100000 ? dotfile(path.split("/").pop()!) : null;
+              return kind && c.entry ? [{ path, kind, id: c.entry.id }] : [];
+            }),
+          );
+          if (gitReads.length > 0) {
+            const sent = new Map(contents.map((c) => [hex(c.id), c]));
+            const elsewhere = gitReads.filter((r) => !sent.has(hex(r.id))).map((r) => r.id);
+            const stored = elsewhere.length > 0 ? await read(env, await repo.where(elsewhere)) : new Map<string, Uint8Array>();
+            for (const r of gitReads) {
+              const here = sent.get(hex(r.id));
+              const bytes = here ? sentOf(here) : stored.get(hex(r.id));
+              const said = bytes ? contentSaid(r.path, r.kind, bytes) : null;
+              if (said) return json({ error: `${said}; a Git remote that checks what it is pushed refuses it` }, 400);
             }
           }
           // Their links all sound, the directories walked need not be again.

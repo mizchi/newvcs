@@ -16,6 +16,7 @@ pub mod colocated;
 pub mod commit;
 pub mod drivers;
 pub mod eol;
+pub mod fsck;
 pub mod git;
 pub mod gitcli;
 pub mod ignore;

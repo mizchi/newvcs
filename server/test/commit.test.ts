@@ -153,5 +153,6 @@ test("a link at .gitmodules is no entry of a commit or a tree", () => {
   assert.throws(() => decode(encode(commit("sub/.gitmodules", 0o120000))), /gitmodules/);
   assert.throws(() => decode(encode(commit(".gitmodules", 0o120000))), /gitmodules/);
   assert.doesNotThrow(() => decode(encode(commit(".gitmodules", 0o100644))));
-  assert.doesNotThrow(() => decode(encode(commit(".gitmodules/x", 0o120000))));
+  // Nor something below it: `.gitmodules` would be a directory (round 20).
+  assert.throws(() => decode(encode(commit(".gitmodules/x", 0o120000))), /gitmodules/);
 });

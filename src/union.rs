@@ -124,11 +124,30 @@ fn fill(
   said.iter().rev().find_map(|(n, s)| fill(n, s, macros, filled, depth + 1, want))
 }
 
+/// An attributes file as Git reads one from disk (`attr.c`, Git 2.43): a line of 2,048 bytes or
+/// more, its line ending not counted, is ignored, and so is a file of 100 MB or more.
+pub fn as_git_reads(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+  const LINE: usize = 2_048;
+  if bytes.len() >= 100 << 20 {
+    return std::borrow::Cow::Borrowed(&[]);
+  }
+  let long = |line: &[u8]| line.strip_suffix(b"\r").unwrap_or(line).len() >= LINE;
+  if !bytes.split(|&b| b == b'\n').any(long) {
+    return std::borrow::Cow::Borrowed(bytes);
+  }
+  let mut out = Vec::with_capacity(bytes.len());
+  for line in bytes.split(|&b| b == b'\n').filter(|line| !long(line)) {
+    out.extend_from_slice(line);
+    out.push(b'\n');
+  }
+  std::borrow::Cow::Owned(out)
+}
+
 /// The macros the top `.gitattributes` defines (`[attr]<name> <attributes>`): Git takes them from
 /// there and from no other file of the tree.
 fn macros_of(top: &[u8]) -> Vec<(String, Vec<(String, State)>)> {
   let mut out = Vec::new();
-  for (kind, assignments, _) in gix_attributes::parse(top).flatten() {
+  for (kind, assignments, _) in gix_attributes::parse(&as_git_reads(top)).flatten() {
     let gix_attributes::parse::Kind::Macro(name) = kind else { continue };
     let said = assignments.flatten().map(|a| (a.name.as_str().to_string(), State::of(&a.state))).collect();
     out.push((name.as_str().to_string(), said));
@@ -193,7 +212,8 @@ fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyon
   // What a file's lines that match the path say of `want`, the path being `relative` to where
   // the file is.
   let mut said_in = |bytes: &[u8], relative: &[u8]| {
-    let lines: Vec<_> = gix_attributes::parse(bytes).flatten().collect();
+    let bytes = as_git_reads(bytes);
+    let lines: Vec<_> = gix_attributes::parse(&bytes).flatten().collect();
     for (kind, assignments, _) in lines.into_iter().rev() {
       let gix_attributes::parse::Kind::Pattern(pattern) = kind else { continue };
       let base = relative.rfind_byte(b'/').map(|at| at + 1);
@@ -245,6 +265,29 @@ pub fn attribute_dirs(path: &[u8]) -> Vec<&[u8]> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Git ignores a line of 2,048 bytes or more, and a file of 100 MB or more (`attr.c`, Git
+  /// 2.43: "ignoring overly long attributes line"). Round 20:
+  /// the server merged by union on a line Git ignores, where Git would have left a conflict.
+  #[test]
+  fn a_line_git_ignores_says_nothing() {
+    let long = [&b"*.log"[..], &vec![b' '; 2_100], b"merge=union\n"].concat();
+    assert!(!is_union(|dir: &[u8]| dir.is_empty().then(|| long.clone()), b"f.log"));
+    // Just short of it is read: 2,047 bytes before the newline.
+    let short = [&b"*.log"[..], &vec![b' '; 2_047 - 5 - 11], b"merge=union\n"].concat();
+    assert!(is_union(|dir: &[u8]| dir.is_empty().then(|| short.clone()), b"f.log"));
+    let exact = [&b"*.log"[..], &vec![b' '; 2_048 - 5 - 11], b"merge=union\n"].concat();
+    assert!(!is_union(|dir: &[u8]| dir.is_empty().then(|| exact.clone()), b"f.log"));
+    // The lines around a long one are read. As Git reads the file on disk: a line's CRLF is not
+    // counted, and a NUL ends nothing (a blob Git reads otherwise, and `fsck` refuses one with
+    // such a line: so does the server, `fsck::gitattributes_said`).
+    let around = [&long[..], b"*.txt merge=union\n"].concat();
+    assert!(is_union(|dir: &[u8]| dir.is_empty().then(|| around.clone()), b"f.txt"));
+    let crlf = [&b"*.log"[..], &vec![b' '; 2_047 - 5 - 11], b"merge=union\r\n"].concat();
+    assert!(is_union(|dir: &[u8]| dir.is_empty().then(|| crlf.clone()), b"f.log"));
+    let nul = b"a\0\n*.txt merge=union\n".to_vec();
+    assert!(is_union(|dir: &[u8]| dir.is_empty().then(|| nul.clone()), b"f.txt"));
+  }
 
   #[test]
   fn the_nearest_rule_that_speaks_of_merge_decides() {

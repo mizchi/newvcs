@@ -2225,18 +2225,28 @@ fn arrive_from(
   // a 5,000-byte target left the workspace half way) is refused before anything is written.
   // A directory set whole is opened for its links too (second pass: a link inside one got by).
   let dirs: Vec<Change> = theirs.iter().filter(|(_, e)| e.is_some_and(|e| e.is_dir())).cloned().collect();
-  let mut links: Vec<Change> = theirs.iter().filter(|(_, e)| e.is_some_and(|e| e.mode == 0o120000)).cloned().collect();
+  // And a file Git reads, `.gitmodules` or `.gitattributes`, is held to what Git's fsck holds it
+  // to (round 20: a `url` that is an option was taken, and handed to whoever exported the ref).
+  let read_by_git = |path: &[u8], e: &Entry| {
+    e.mode == 0o120000
+      || (e.mode & 0o170000 == 0o100000 && crate::fsck::dotfile(path.rsplit(|&b| b == b'/').next().unwrap_or(path)).is_some())
+  };
+  let mut links: Vec<Change> = theirs.iter().filter(|(path, e)| e.is_some_and(|e| read_by_git(path, &e))).cloned().collect();
   if !dirs.is_empty() {
-    links.extend(crate::manifest::expand(store, from, &dirs)?.into_iter().filter(|(_, e)| e.is_some_and(|e| e.mode == 0o120000)));
+    links.extend(crate::manifest::expand(store, from, &dirs)?.into_iter().filter(|(path, e)| e.is_some_and(|e| read_by_git(path, &e))));
   }
   for (path, entry) in &links {
     let Some(link) = *entry else { continue };
     if !in_view(&ws.prefixes, path, false) {
       continue;
     }
-    if let Some(target) = store.get(&link.id)?
-      && !crate::manifest::link_ok(&target)
-    {
+    let Some(bytes) = store.get(&link.id)? else { continue };
+    if link.mode != 0o120000 {
+      let kind = crate::fsck::dotfile(path.rsplit(|&b| b == b'/').next().unwrap_or(path));
+      if let Some(said) = kind.and_then(|kind| crate::fsck::content_said(path, kind, &bytes)) {
+        return Err(format!("the ref has what Git does not take: {said}. Nothing was touched."));
+      }
+    } else if !crate::manifest::link_ok(&bytes) {
       return Err(format!(
         "the ref has `{}` as a link to somewhere no file system can make a link lead (nothing, a NUL, or more than 1,024 bytes). Nothing was touched.",
         String::from_utf8_lossy(path)

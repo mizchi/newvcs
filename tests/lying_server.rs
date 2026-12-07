@@ -580,3 +580,47 @@ fn contents_handed_over_with_commits_are_only_what_the_commits_name() {
   assert!(said.contains("/fetch/objects"), "the file is asked for: {said}");
   assert!(store_bytes("st-b") < before + 100_000, "neither the lie nor the junk is kept: {said}");
 }
+
+/// Round 20: a server took a `.gitmodules` whose submodule `url` is an option (the way
+/// submodules were once made to run commands), and every client wrote it, and exported it to
+/// Git. A client holds what a server hands it to what Git's fsck holds it to, before it writes.
+#[test]
+fn a_gitmodules_git_refuses_is_refused_at_a_sync_and_nothing_is_written() {
+  let Some((dir, real)) = setup("modules") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let base = real.split("/t/").next().unwrap().to_string();
+  let through = lying(base, lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  workspace(&dir, "b", &url);
+  let (at, seq) = tip(&real);
+  let content = b"[submodule \"x\"]\n\tpath = x\n\turl = --upload-pack=touch${IFS}pwned\n".to_vec();
+  let parent: Id = newvcs::unhex(&at).unwrap().try_into().unwrap();
+  let commit = Commit {
+    parents: vec![parent],
+    rest: b"author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nmodules\n".to_vec(),
+    changes: vec![(b".gitmodules".to_vec(), Some(Entry { mode: 0o100644, id: object_id(Kind::Blob, &content) }))],
+  };
+  let bytes = commit.encode();
+  let id = hex(&object_id(Kind::Commit, &bytes));
+  let answer = framed(&[b"{}".to_vec(), object_id(Kind::Blob, &content).to_vec(), content]);
+  *lie.lock().unwrap() = Box::new(move |method, path, _, _| {
+    if method == "GET" && path.contains("/since/") {
+      let step = serde_json::json!({ "seq": seq + 1, "id": id, "bytes": hex(&bytes) });
+      return Some((200, serde_json::to_vec(&serde_json::json!({ "tip": id, "seq": seq + 1, "since": [step] })).unwrap()));
+    }
+    if method == "GET" && path.ends_with("/refs/main") {
+      return Some((200, serde_json::to_vec(&serde_json::json!({ "tip": id, "seq": seq + 1 })).unwrap()));
+    }
+    if method == "POST" && path.contains("/fetch/objects") {
+      return Some((200, answer.clone()));
+    }
+    None
+  });
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("fsck") && said.contains(".gitmodules"), "{said}");
+  assert!(!dir.join("b/.gitmodules").exists());
+  ok(&dir, "echo more >> b/README && $NV commit b more >/dev/null");
+}

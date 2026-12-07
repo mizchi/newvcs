@@ -207,10 +207,13 @@ fn reserved_folded(name: &[u8]) -> bool {
 /// what it is pushed takes none. Neither does nv, where a commit or a tree is decoded
 /// (`modulesLink` on the server).
 pub fn modules_link(name: &[u8], mode: u32) -> bool {
+  mode == MODE_LINK && crate::fsck::dotfile(name) == Some(crate::fsck::Dotfile::Modules)
+}
+
+/// A name as a file system may take it: past a `\\`, before a `:`, without what HFS+ ignores,
+/// folded as Unicode folds case, and without the dots and spaces NTFS drops from the end.
+pub(crate) fn dot_folded(name: &[u8]) -> String {
   use unicode_normalization::UnicodeNormalization;
-  if mode != MODE_LINK {
-    return false;
-  }
   let part = name.rsplit(|&b| b == b'\\').next().unwrap_or(name);
   let stem = part.split(|&b| b == b':').next().unwrap_or(part);
   let folded: String = String::from_utf8_lossy(stem)
@@ -222,17 +225,22 @@ pub fn modules_link(name: &[u8], mode: u32) -> bool {
     .to_lowercase()
     .to_uppercase()
     .to_lowercase();
-  let trimmed = folded.trim_end_matches(['.', ' ']).as_bytes();
-  // NTFS's short names of it: `GITMOD~1` to `~4`, and where those are taken, what is left of
-  // `gi7eba` (Git's `is_ntfs_dot_generic`), a `~` and digits, eight characters in all.
+  folded.trim_end_matches(['.', ' ']).to_string()
+}
+
+/// Whether a name `dot_folded` is `.<long>`, or one of NTFS's short names of it: the first six
+/// of `long` and `~1` to `~4`, and where those are taken, what is left of `short` (Git's
+/// `is_ntfs_dot_generic`), a `~` and digits, eight characters in all.
+pub(crate) fn is_dot(trimmed: &[u8], long: &[u8], short: &[u8]) -> bool {
   let fallback = || {
     let Some(tilde) = trimmed.iter().position(|&b| b == b'~') else { return false };
     trimmed.len() == 8
-      && b"gi7eba".starts_with(&trimmed[..tilde])
+      && short.starts_with(&trimmed[..tilde])
       && trimmed[tilde + 1] != b'0'
       && trimmed[tilde + 1..].iter().all(u8::is_ascii_digit)
   };
-  trimmed == b".gitmodules" || matches!(trimmed, [b'g', b'i', b't', b'm', b'o', b'd', b'~', b'1'..=b'4']) || fallback()
+  let numbered = trimmed.len() == 8 && trimmed[..6] == long[..6] && trimmed[6] == b'~' && (b'1'..=b'4').contains(&trimmed[7]);
+  trimmed.strip_prefix(b".") == Some(long) || numbered || fallback()
 }
 
 /// Why a path could not be in a commit that is read again, if it could not: what `Commit::decode`
@@ -246,7 +254,8 @@ pub fn unrecordable(path: &[u8], mode: Option<u32>) -> Option<String> {
     ));
   }
   let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
-  mode.is_some_and(|mode| modules_link(name, mode)).then(|| modules_link_said(path))
+  let mode = mode?;
+  crate::fsck::entry_said(path, name, mode).or_else(|| crate::fsck::path_said(path))
 }
 
 /// What is said of an entry `modules_link` refuses.
@@ -306,8 +315,8 @@ pub fn decode(mut bytes: &[u8]) -> Result<Dir> {
     if !gitlink_ok(mode, &id) {
       return Err(format!("a tree names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&name)));
     }
-    if modules_link(&name, mode) {
-      return Err(format!("a tree has an entry no tree may have: {}", modules_link_said(&name)));
+    if let Some(said) = crate::fsck::entry_said(&name, &name, mode) {
+      return Err(format!("a tree has an entry no tree may have: {said}"));
     }
     // In order and once each, as every tree is written.
     if last.as_ref().is_some_and(|last| *last >= name) {
@@ -640,7 +649,8 @@ mod tests {
     assert!(crate::commit::Commit::decode(&commit(b"sub/.gitmodules", MODE_LINK)).is_err_and(|e| e.contains(".gitmodules")));
     assert!(crate::commit::Commit::decode(&commit(b".gitmodules", MODE_LINK)).is_err());
     assert!(crate::commit::Commit::decode(&commit(b".gitmodules", 0o100644)).is_ok());
-    assert!(crate::commit::Commit::decode(&commit(b".gitmodules/x", MODE_LINK)).is_ok());
+    // Nor something below it: `.gitmodules` would be a directory, which Git's fsck refuses (round 20).
+    assert!(crate::commit::Commit::decode(&commit(b".gitmodules/x", MODE_LINK)).is_err());
   }
 
   /// Twelfth round: names Windows takes for `.git`, `.nv` or a parent directory were taken, and

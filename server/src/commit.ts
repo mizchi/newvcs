@@ -3,6 +3,7 @@
 // and the id are those of `src/commit.rs` and `src/store.rs`; a test on each
 // side pins the same id for the same commit.
 
+import { entrySaid, pathSaid } from "./fsck.ts";
 import { blake3 } from "@noble/hashes/blake3.js";
 
 export type Change = { path: Uint8Array; entry: { mode: number; id: Uint8Array } | null };
@@ -70,7 +71,13 @@ export function decode(bytes: Uint8Array): Commit {
     if (!pathOk(path)) throw new Error("a commit names a path no tree may have");
     if (entry && !MODES.includes(entry.mode)) throw new Error("a commit gives a path a mode no file has");
     if (entry && !gitlinkOk(entry.mode, entry.id)) throw new Error("a commit names another repository's commit by more than its Git id");
-    if (entry && modulesLink(utf8.decode(path).split("/").pop()!, entry.mode)) throw new Error("a commit sets a link where Git looks for .gitmodules, which no tree may have");
+    // Nothing but a file where Git reads `.gitmodules` or `.gitattributes`, there or on the way
+    // (round 20: a directory there was taken, and Git's fsck refused the history).
+    if (entry) {
+      const text = utf8.decode(path);
+      const said = entrySaid(text, text.split("/").pop()!, entry.mode) ?? pathSaid(text);
+      if (said) throw new Error(`a commit sets what no tree may have: ${said}`);
+    }
     changes.push({ path, entry });
   }
   if (at !== bytes.length) throw new Error("bytes after the end of a commit object");
@@ -216,12 +223,20 @@ function partOk(part: string): boolean {
 /// of `gi7eba`, a `~` and digits, eight characters in all). Git reads that file from wherever a
 /// link leads, so it adds no such link and checks none out; a ref here is exported to Git.
 export function modulesLink(name: string, mode: number): boolean {
-  if (mode !== MODE_LINK) return false;
+  return mode === MODE_LINK && dotName(name, "gitmodules", "gi7eba");
+}
+
+/// Whether a name is, to a file system, `.<long>` (`manifest::is_dot` on the other side): in any
+/// case, with the characters HFS+ ignores, with what NTFS drops from the end or after a `:`, or as
+/// one of NTFS's short names, the first six of `long` and `~1` to `~4`, and where those are taken,
+/// what is left of `short`, a `~` and digits, eight characters in all.
+export function dotName(name: string, long: string, short: string): boolean {
   const stem = name.split("\\").pop()!.split(":")[0]!;
   const folded = stem.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
   const tilde = folded.indexOf("~");
-  const fallback = tilde >= 0 && folded.length === 8 && "gi7eba".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
-  return folded === ".gitmodules" || /^gitmod~[1-4]$/.test(folded) || fallback;
+  const fallback = tilde >= 0 && folded.length === 8 && short.startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
+  const numbered = folded.length === 8 && folded.slice(0, 6) === long.slice(0, 6) && /^~[1-4]$/.test(folded.slice(6));
+  return folded === `.${long}` || numbered || fallback;
 }
 
 /// Whether a name may be an entry of a tree, and is text.

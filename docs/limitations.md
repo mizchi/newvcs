@@ -194,6 +194,20 @@
   link at any name Windows takes for `.gitmodules`; a regular file named
   `.gitmodules` is taken. A checkout of such a tree on Windows is not
   tested (sixteenth round).
+- The contents of `.gitmodules` and `.gitattributes` are held to Git's
+  `fsck` where a commit sets them, on the server and on the client. A
+  directory linked from another repository and set whole is checked for
+  the names of what is below it, not for the contents of such files
+  below it: the server would have to read each one at the push, and it
+  reads only what a link below leads to (round 20).
+- An attributes file is read as Git reads one from disk: a line of 2,048
+  bytes or more, its line ending not counted, says nothing. Git reads one
+  from a blob otherwise (it stops at a NUL, counts a CR, and does not
+  skip a byte-order mark); where nv reads attributes from the tree
+  rather than the disk, it reads them as from disk too. Of long lines,
+  where the two ways differ only by a CR, the server refuses the file as
+  `fsck` does; a NUL or a byte-order mark in an attributes file is still
+  read the disk's way (round 20).
 - The server takes a path of up to 1,024 bytes, counted from the top of
   the tree. A client counts from the top of the disk, as macOS does, and
   refuses a sync or a clone that would write a longer one: a workspace
