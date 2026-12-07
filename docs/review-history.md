@@ -2954,3 +2954,41 @@ failed first.
   (it would have been refused then); its edit is kept as a state, as any
   edit after the cut
   (`a_restore_cut_short_finishes_over_a_file_it_wrote_back_and_that_was_edited`).
+
+The reviewer of nv beside Git wrote a random tester with real Git in a
+twin directory for an oracle: 183 seeds, 42,850 steps, 1,918 kills and
+3,929 published commits checked against the twin. Everything it found came
+with something of the developer's staged:
+
+- **Git's index lock was let go of between Git's branch moving and Git's
+  index being brought up to nv's commit,** for 5 to 15 ms. A `git commit`
+  there committed the index from before, undoing the agent's commit (30
+  of 30 tries); a `git merge` there left the index stale for good; a
+  `git reset --soft` lost the developer's staging; a kill there left the
+  undo for the developer's next commit. The step now brings the index up
+  on a copy and puts it in place while it still holds the lock
+  (`git_s_index_stays_locked_until_it_is_brought_up_to_nv_s_commit`; the
+  reviewer's four scripts: 0 of 30, 0 of 20, as Git alone in 10 of 10, 0
+  of 10).
+- **A file, a directory and a link swapped for one another** (a file made
+  a directory deeper down, or an empty one; a directory moved and a link
+  put in its place) could not be published: `git commit --only` cannot be
+  given the paths of either side. Such a commit is made in an index of
+  its own built from Git's commit, as for a dropped file
+  (`files_directories_and_links_swapped_are_published_beside_the_user_s_staging`).
+  On the way, a file under a directory made a link was found through the
+  link; nothing beside Git now looks beyond one.
+- **The removal of a file made an empty directory** was never published,
+  while `nv status` named it and `nv commit` found nothing to commit
+  (`the_removal_of_a_file_made_an_empty_directory_is_published`).
+- **A directory made a file, staged whole,** was refused as a file staged
+  under it: the staged removal was taken for a copy
+  (`a_directory_made_a_file_and_staged_whole_is_published`). **A file
+  marked with `git add -N` under a file made a directory** was called
+  staged in part, as `git status` given the directory named the files in
+  it (`a_file_marked_to_be_added_under_a_file_made_a_directory_is_published`).
+- **`git mv x x.log`, where the rules leave `*.log` out,** was published
+  as the removal of `x` alone, its content left staged under the new name,
+  which nv has no record of. The new name of a rename Git pairs with a
+  removal nv publishes goes with it
+  (`a_rename_to_a_name_the_rules_leave_out_is_published_whole`).

@@ -462,3 +462,9 @@
   changed in between, it neither records nor writes back: the change stays
   on disk, uncommitted, though the restore says it went to the state
   (nineteenth round).
+
+- Beside Git, a file the rules leave out that the user added with
+  `git add -f`, or renamed to with `git mv` where Git does not pair the
+  new name with the old (the content changed too much), is the user's
+  staging and stays staged when nv publishes beside it: nv has no record
+  of it. `git commit` would commit it.

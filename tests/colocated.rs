@@ -1477,3 +1477,95 @@ fn the_git_a_killed_step_started_is_waited_for() {
   assert!(!dir.join(".git/index.lock").exists());
   assert_eq!(ok(&dir, "$NV commit . more 2>&1 || true"), ok(&dir, "echo nothing to commit"));
 }
+
+/// Round 19: with something of the user's staged, the step let go of Git's index lock once Git had
+/// moved the branch, and only then took it again to bring the index up to the commit. A
+/// `git commit` in between committed the index from before nv's commit, undoing it. The lock is
+/// held until the index is the commit's.
+#[test]
+fn git_s_index_stays_locked_until_it_is_brought_up_to_nv_s_commit() {
+  let dir = adopted("index-up-locked");
+  ok(&dir, "echo s > s && git add s && echo agent >> a.txt && echo n > n");
+  let out = ok(
+    &dir,
+    "h0=$(git rev-parse HEAD)
+     NV_PAUSE_AT=publish-step-index-up $NV commit . agent >/dev/null 2>&1 & nv=$!
+     i=0; while [ \"$(git rev-parse HEAD)\" = \"$h0\" ] && [ $i -lt 1000 ]; do i=$((i+1)); sleep 0.01; done
+     git commit -q --allow-empty -m developer 2>/dev/null; echo \"developer $?\"
+     wait $nv; echo \"nv $?\"",
+  );
+  assert_eq!(out, "developer 128\nnv 0", "Git's commit was refused while the index was not yet the commit's");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\nbase");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  assert!(!dir.join(".git/index.lock").exists());
+  ok(&dir, "git commit -q --allow-empty -m developer");
+  assert!(ok(&dir, "git show HEAD:a.txt").contains("agent"), "the developer's commit stands on nv's");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "");
+}
+
+/// Round 19: a directory the user removed with Git and made a file, staged whole: nothing staged
+/// is under the file, and the commit is made, as `git commit` makes it.
+#[test]
+fn a_directory_made_a_file_and_staged_whole_is_published() {
+  let dir = adopted("dir-made-file-staged");
+  ok(&dir, "git rm -q -r d && echo file > d && git add d && echo more >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\td\nD\td/x.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file made a directory, and a file under it the user marked with `git add -N`: it
+/// is not staged in part, and the commit is made.
+#[test]
+fn a_file_marked_to_be_added_under_a_file_made_a_directory_is_published() {
+  let dir = adopted("ita-under-file-made-dir");
+  ok(&dir, "echo p > p && git add p && git commit -qm p && rm p && mkdir p && echo z > p/z && git add -N p/z");
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "D\tp\nA\tp/z");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file, a directory and a link swapped for one another, with something of the user's
+/// staged: each was an error from Git, and nothing was published.
+#[test]
+fn files_directories_and_links_swapped_are_published_beside_the_user_s_staging() {
+  for (name, swap, published) in [
+    ("nested", "rm p && mkdir -p p/e && echo z > p/e/z", "M\ta.txt\nM\tb\nD\tp\nA\tp/e/z"),
+    ("empty", "rm p && mkdir -p p/e", "M\ta.txt\nM\tb\nD\tp"),
+    ("link", "mv d dd && ln -s dd d", "M\ta.txt\nM\tb\nA\td\nD\td/x.txt\nA\tdd/x.txt"),
+  ] {
+    let dir = adopted(&format!("swap-{name}"));
+    ok(&dir, "echo p > p && echo b > b && git add p b && git commit -qm files && echo more >> b && git add b");
+    ok(&dir, &format!("{swap} && echo agent >> a.txt && $NV commit . agent >/dev/null"));
+    // `b`, staged whole and as it is on disk, goes with the rest (round 18).
+    assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), published, "{name}");
+    assert_eq!(ok(&dir, "git status --porcelain --untracked-files=no"), "", "{name}");
+  }
+  // The link swap staged by the user as well.
+  let dir = adopted("swap-link-staged");
+  ok(&dir, "mv d dd && ln -s dd d && git add -A && echo agent >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), "M\ta.txt\nA\td\nD\td/x.txt\nA\tdd/x.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file the user removed with Git, an empty directory in its place: its removal was
+/// never published, and `nv status` named it while `nv commit` found nothing to commit.
+#[test]
+fn the_removal_of_a_file_made_an_empty_directory_is_published() {
+  let dir = adopted("file-made-empty-dir");
+  ok(&dir, "echo e > e && git add e && git commit -qm e && rm e && mkdir e && git add -A && echo agent >> a.txt");
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nD\te");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  assert_eq!(ok(&dir, "$NV commit . again 2>&1"), "nothing to commit");
+}
+
+/// Round 19: a rename the user made with `git mv` to a name Git's rules leave out was published
+/// as the removal of the old name alone, the content left staged under the new one.
+#[test]
+fn a_rename_to_a_name_the_rules_leave_out_is_published_whole() {
+  let dir = adopted("mv-to-ignored");
+  ok(&dir, "echo '*.log' > .gitignore && echo content > x && git add .gitignore x && git commit -qm x");
+  ok(&dir, "git mv x x.log && echo agent >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), "M\ta.txt\nD\tx\nA\tx.log");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
