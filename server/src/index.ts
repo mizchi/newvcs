@@ -81,7 +81,7 @@
 // knowing an id is not having the content.
 
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } from "./commit.ts";
-import { BodyRefused, type Bounds, guarded, readBody, saidLength } from "./body.ts";
+import { BodyRefused, type Bounds, guarded, readBody, saidLength, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
@@ -451,7 +451,9 @@ export default {
       under.some((u) => !/^(?:[0-9a-f]{2})+$/.test(u) || u.length > 2 * MAX_PATH)
     )
       return json({ error: `\`under\` is a path in lowercase hex, at most ${MAX_PATH} bytes, named at most ${UNDER_MAX} times` }, 400);
-    const body = () => readBody(request, BODY);
+    // Whether the key still may, asked again once a body has come (see `readBody`).
+    let still: (() => Promise<boolean>) | undefined;
+    const body = () => readBody(request, BODY, still);
     const bodyText = async () => new TextDecoder().decode(await body());
     // An answer that carries commits; with `inline`, frames: the answer, and then the contents its
     // commits name that fit, less those the asker sent, as a fetch with `z` hands them over (one
@@ -495,6 +497,7 @@ export default {
         if (!enough(may, writes ? "write" : "read")) {
           return json({ error: may ? `this key may read ${name} and not write to it` : `this key opens nothing in ${name}` }, 403);
         }
+        still = async () => enough(await repo.may(who.hash), writes ? "write" : "read");
       }
       // An object is read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth
       // round), and a POST is not an unknown operation.
@@ -826,6 +829,7 @@ export default {
           } finally {
             await env.OBJECTS.delete(arriving);
           }
+          if (still && !(await still())) throw takenBack();
           await repo.place([{ id, pack: null, at: 0, length }]);
           return new Response(null, { status: 204 });
         }

@@ -10,10 +10,11 @@
 
 export type Bounds = { max: number; idleMs: number; baseMs: number; bytesPerSecond: number };
 
-/// Why a body was not taken, and the status that says so: 413 for too large, 408 for too slow.
+/// Why a body was not taken, and the status that says so: 413 for too large, 408 for too slow,
+/// 403 for a key taken back while it came.
 export class BodyRefused extends Error {
-  readonly status: 408 | 413;
-  constructor(status: 408 | 413, message: string) {
+  readonly status: 403 | 408 | 413;
+  constructor(status: 403 | 408 | 413, message: string) {
     super(message);
     this.status = status;
   }
@@ -22,8 +23,8 @@ export class BodyRefused extends Error {
 const count = (n: number) => n.toLocaleString("en-US");
 const tooLarge = (bounds: Bounds) => new BodyRefused(413, `a body of this request is ${count(bounds.max)} bytes at most`);
 
-/// How long a body that said `said` bytes (or nothing) may take to come whole.
-const allowed = (bounds: Bounds, said: number | null) => bounds.baseMs + ((said ?? bounds.max) / bounds.bytesPerSecond) * 1000;
+/// How long a body of `bytes` may take to come whole.
+const allowed = (bounds: Bounds, bytes: number) => bounds.baseMs + (bytes / bounds.bytesPerSecond) * 1000;
 
 /// The length a request says its body is, refused where it is past the bound.
 function declared(request: Request, bounds: Bounds): number | null {
@@ -36,16 +37,24 @@ function declared(request: Request, bounds: Bounds): number | null {
 }
 
 /// A clock for one body: it rejects with a 408 when the body has been quiet too long (where `idle`
-/// is watched), or has taken too long in all. `heard` is called as each part comes.
+/// is watched), or has taken too long in all. `heard` is called as each part comes, with how many
+/// bytes have come. A body that did not say its length is given the time of what has come so far
+/// (twentieth round: it was given the time of the most it might be, 158 s for a byte now and then).
 function clock(bounds: Bounds, said: number | null, idle = true) {
   let reject: (error: BodyRefused) => void = () => {};
   const stopped = new Promise<never>((_, no) => (reject = no));
   // Nobody may be waiting on it when it fires: that is not an error of its own.
   stopped.catch(() => {});
-  const whole = setTimeout(() => reject(new BodyRefused(408, "the body of this request did not come whole in the time it is given")), allowed(bounds, said));
+  const started = Date.now();
+  const late = () => reject(new BodyRefused(408, "the body of this request did not come whole in the time it is given"));
+  let whole = setTimeout(late, allowed(bounds, said ?? 0));
   let quiet: ReturnType<typeof setTimeout> | undefined;
-  const heard = () => {
+  const heard = (come = 0) => {
     clearTimeout(quiet);
+    if (said === null && come > 0) {
+      clearTimeout(whole);
+      whole = setTimeout(late, Math.max(0, started + allowed(bounds, come) - Date.now()));
+    }
     if (!idle) return;
     quiet = setTimeout(() => reject(new BodyRefused(408, `the body of this request stopped coming for ${bounds.idleMs / 1000} s`)), bounds.idleMs);
   };
@@ -58,7 +67,19 @@ function clock(bounds: Bounds, said: number | null, idle = true) {
 }
 
 /// The whole body, within `bounds`; a `BodyRefused` where it is not.
-export async function readBody(request: Request, bounds: Bounds): Promise<Uint8Array> {
+/// `still`, where it is given, is asked once the body has come whether the key that sent it may
+/// still do what it asked: a key taken back while the body came is refused then, before anything
+/// is made of the body (twentieth round: a push begun before its key was taken back landed after).
+export async function readBody(request: Request, bounds: Bounds, still?: () => Promise<boolean>): Promise<Uint8Array> {
+  const bytes = await readWhole(request, bounds);
+  if (still && !(await still())) throw takenBack();
+  return bytes;
+}
+
+/// What a request whose key was taken back while its body came is told.
+export const takenBack = () => new BodyRefused(403, "the key this request bears was taken back while its body came");
+
+async function readWhole(request: Request, bounds: Bounds): Promise<Uint8Array> {
   const said = declared(request, bounds);
   if (!request.body) return new Uint8Array();
   // A body that said how long it is, within the bound, is read whole by the runtime: what bounds
@@ -82,8 +103,8 @@ export async function readBody(request: Request, bounds: Bounds): Promise<Uint8A
     for (;;) {
       const { done, value } = await Promise.race([reader.read(), time.stopped]);
       if (done) break;
-      time.heard();
       length += value.length;
+      time.heard(length);
       if (length > bounds.max) throw tooLarge(bounds);
       parts.push(value);
     }
@@ -122,8 +143,8 @@ export function guarded(stream: ReadableStream<Uint8Array>, bounds: Bounds, said
           controller.close();
           return;
         }
-        time.heard();
         length += value.length;
+        time.heard(length);
         if (length > bounds.max) throw tooLarge(bounds);
         controller.enqueue(value);
       } catch (error) {

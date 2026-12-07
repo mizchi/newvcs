@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { conflicts, decode, encode, folded, headerAsGitTakes, hex, idOf, modulesLink, nameOk, pathOk, pathsConflict, restOk, type Commit } from "../src/commit.ts";
+import { conflicts, decode, encode, folded, refBeside, headerAsGitTakes, hex, idOf, modulesLink, nameOk, pathOk, pathsConflict, restOk, type Commit } from "../src/commit.ts";
 import { decodeTree } from "../src/tree.ts";
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -155,4 +155,19 @@ test("a link at .gitmodules is no entry of a commit or a tree", () => {
   assert.doesNotThrow(() => decode(encode(commit(".gitmodules", 0o100644))));
   // Nor something below it: `.gitmodules` would be a directory (round 20).
   assert.throws(() => decode(encode(commit(".gitmodules/x", 0o120000))), /gitmodules/);
+});
+
+test("a ref is taken beside another only where a file system folding case could hold both", () => {
+  // The twelfth round's: a name that is a directory of the other's, and one differing in case.
+  assert.match(refBeside("feat", "feat/x")!, /directory/);
+  assert.match(refBeside("Main", "main")!, /case/);
+  // The twentieth round's: the two together. `A/b` needs a directory `A` where the file `a` is,
+  // and `FEAT/y` is written into `feat/` and listed back as `feat/y`.
+  assert.match(refBeside("A/b", "a")!, /directory/);
+  assert.match(refBeside("a", "A/b")!, /directory/);
+  assert.match(refBeside("FEAT/y", "feat/x")!, /spelled/);
+  assert.match(refBeside("x/Feat/y", "x/feat/z/w")!, /spelled/);
+  for (const [one, other] of [["main", "dev"], ["feat/x", "feat/y"], ["a/b", "ab"], ["Feat/x", "Feature/x"], ["a/B", "a/c/d"]]) {
+    assert.equal(refBeside(one!, other!), null, `${one} beside ${other}`);
+  }
 });

@@ -253,6 +253,29 @@ export function nameOk(name: Uint8Array): boolean {
 /// The longest path a tree may have (`manifest::MAX_PATH`): what macOS takes in one path.
 export const MAX_PATH = 1024;
 
+/// What is wrong with starting the ref `ref` where the ref `other` is, as Git's loose refs on a
+/// file system that folds case would hold them: a name that is also a directory of the other's,
+/// a name the other is in another case, or a directory both have spelled two ways (twentieth
+/// round: `A/b` was taken beside `a`, and `FEAT/y` beside `feat/x`).
+export function refBeside(ref: string, other: string): string | null {
+  const [mine, theirs] = [ref.split("/"), other.split("/")];
+  const [a, b] = [mine.map(folded), theirs.map(folded)];
+  const shared = Math.min(a.length, b.length);
+  const same = (n: number) => a.slice(0, n).every((part, i) => part === b[i]);
+  if (a.length !== b.length && same(shared)) {
+    return `the ref \`${other}\` is here, and Git cannot hold \`${ref}\` beside it: one name is a directory of the other's`;
+  }
+  if (a.length === b.length && same(shared)) {
+    return `the ref \`${other}\` is here, and \`${ref}\` differs from it only in case: a file system that folds case holds one of them`;
+  }
+  for (let i = 0; i < shared - 1 && a[i] === b[i]; i++) {
+    if (mine[i] !== theirs[i]) {
+      return `the ref \`${other}\` is here, and \`${ref}\` has its directory \`${theirs.slice(0, i + 1).join("/")}\` spelled \`${mine.slice(0, i + 1).join("/")}\`: a file system that folds case holds one directory`;
+    }
+  }
+  return null;
+}
+
 /// A name as a file system that does not tell case or composed characters apart sees it
 /// (`manifest::fold_name` on the other side): composed, and folded as Unicode folds case in full,
 /// as APFS does (`ß` is `ss`, `ſ` is `s`, `ﬁ` is `fi`). Lower, upper, then lower again brings

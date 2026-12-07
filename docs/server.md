@@ -448,6 +448,13 @@ What the fifteenth round's server reviewer asked to have written down:
   as file systems compare them. A backslash, a `:` stream, and NTFS's
   reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
   Windows, and Git takes them.
+- **Names of refs.** A ref is started beside the others only where Git's
+  loose refs could hold both on a file system that folds case: not where
+  one name is a directory of the other's (`feat` and `feat/x`), nor where
+  they differ only in case (`main` and `Main`), nor, as the twentieth
+  round found, where the two hold together (`a` and `A/b`) or spell a
+  directory they share two ways (`feat/x` and `FEAT/y`, which such a file
+  system writes into `feat/` and lists back as `feat/y`).
 - **The files Git reads from a tree** (round 20). Where Git reads
   `.gitmodules` or `.gitattributes`, under any name a file system takes
   for one, there is a file: no directory, no other repository's commit,
@@ -494,7 +501,9 @@ What the fifteenth round's server reviewer asked to have written down:
   before a byte of the body is read, and a body that runs past it, said
   or not, is refused when it does. A body that has not come whole within
   30 s and a second for each 256 KiB it said it would be is given up on
-  (408); one that said no length, and a content streamed into the bucket,
+  (408), and one that said no length is given a second for each 256 KiB
+  that has come (twentieth round: it was given the time of the most it
+  might be, 158 s for a byte every 5 s); one that said no length, and a content streamed into the bucket,
   also when nothing of it comes for 20 s. What a push unpacks in all is at most
   16 MB more than 32 times its body, or it is refused (413) before the
   frame that would take it past is read: a few kilobytes no longer make
@@ -509,4 +518,7 @@ What the fifteenth round's server reviewer asked to have written down:
   thousand paths 504–537 ms before and 491–565 after.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
-  where no key has that label.
+  where no key has that label. A request it began whose body was still
+  coming is asked about its key again once the body has come, and refused
+  (403) before anything is made of it (twentieth round: a push begun
+  before the key was taken back landed after).

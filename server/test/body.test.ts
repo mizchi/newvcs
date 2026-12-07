@@ -71,6 +71,33 @@ test("a body that keeps coming too slowly is given up on as a whole", async () =
   assert.ok(Date.now() - started < 300, `${Date.now() - started} ms`);
 });
 
+test("a body that does not say its length is given time for what has come, not for the most it may be", async () => {
+  // Twentieth round: a chunked push sending a byte every 5 s was given 158 s, the time of 32 MiB.
+  const roomy: Bounds = { max: 1 << 20, idleMs: 50, baseMs: 100, bytesPerSecond: 1 << 20 };
+  const parts = Array.from({ length: 60 }, () => new Uint8Array(1));
+  const started = Date.now();
+  const why = await refusal(readBody(request(trickle(parts, 30)), roomy));
+  assert.equal(why.status, 408);
+  assert.ok(Date.now() - started < 400, `${Date.now() - started} ms`);
+  const passed = await refusal(new Response(guarded(trickle(parts, 30), roomy)).arrayBuffer());
+  assert.equal(passed.status, 408);
+  // One that comes fast is taken, however long it is.
+  const big = Array.from({ length: 8 }, () => new Uint8Array(100_000));
+  assert.equal((await readBody(request(trickle(big, 1)), roomy)).length, 800_000);
+});
+
+test("a body whose key was taken back while it came is refused once it has come", async () => {
+  // Twentieth round: a push begun with a key, the key taken back, the rest of the body sent, and
+  // the push landed after the taking back was confirmed.
+  let may = true;
+  const parts = [new Uint8Array(10), new Uint8Array(10)];
+  const coming = readBody(request(trickle(parts, 30)), quick, async () => may);
+  may = false;
+  const why = await refusal(coming);
+  assert.equal(why.status, 403);
+  assert.deepEqual(await readBody(request(new Uint8Array(3), 3), quick, async () => true), new Uint8Array(3));
+});
+
 test("a stream passed on is cut by the same bounds", async () => {
   const drain = async (stream: ReadableStream<Uint8Array>) => {
     let n = 0;

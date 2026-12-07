@@ -118,3 +118,17 @@ tag -a -m x -d side
 merge --abort side
 config get --all user.name
 config set --append user.name someone
+# The twentieth round: a path that ends in a slash names a directory only, and Git matches no file
+# with it; nv took it for the file, and `rm -f a.txt/` threw an edit away.
+rm -f a.txt/
+rm --cached a.txt/
+checkout -- a.txt/
+restore a.txt/
+add a.txt/
+reset -- a.txt/
+blame a.txt/
+diff a.txt/
+diff --cached -- a.txt/
+log -- a.txt/
+ls-tree HEAD a.txt/
+show HEAD -- a.txt/

@@ -259,6 +259,19 @@
 - In nv's own Git commands: `reset --hard` refuses where an untracked
   file stands in the place of a tracked directory, or an untracked
   directory in the place of a tracked file (Git removes them).
+- A refused `nv git` command can leave behind what nv keeps for itself:
+  a cache of the index (`.nv/index.root`, `.nv/index.log`), contents a
+  merge stored before it found the conflict it does not keep, the lock
+  file. The files, the index Git would see, the refs and the log are as
+  they were (twentieth round).
+- `nv git merge` merges a file by Myers' diff, as `git merge-file` does;
+  `git merge` takes the histogram diff, and between one random merge of
+  short files in twenty and one in a hundred comes out otherwise
+  (docs/git.md).
+- `nv git reset --hard` and `switch` cost 10 to 15 ms more than Git's on
+  a tree of 4,000 files on a loaded 4-core VM (1.8 to 2.1 times Git's, a
+  cost per command rather than per file: at 20,000 files they are even
+  with Git or ahead). Measured by the twentieth round's reviewer.
 - Beside Git, restoring a state after `git reset --hard` to an older
   commit brings back, as changes on the commit Git is on, files the
   commits reset away had, as `git checkout <state> -- .` does there; if

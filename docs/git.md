@@ -223,7 +223,12 @@ Where it is not Git even inside those commands:
   Git's. An untracked file in the way of `switch` or `merge` is said in the
   words Git uses for an edit ("Your local changes ... would be
   overwritten"), and `branch -d` of a branch not merged says it in a later
-  Git's words than 2.43's.
+  Git's words than 2.43's. A revision that is nothing is "ambiguous
+  argument" in places where Git says "invalid object name" or "Not a valid
+  object name", with the same exit code.
+- `reset --hard`, `restore .`, `checkout -- .` and `switch` refuse, naming
+  it, an untracked file where they would write a tracked one, and change
+  nothing; Git writes over it. nv removes only what it can give back.
 - `restore --staged .` or `rm -r --cached .`, run in a directory that took
   the place of a tracked file, takes `.` for that file and exits 0, where
   Git finds nothing under the directory and fails. `add` of a path under a
@@ -358,6 +363,15 @@ all of Git has it by keeping Git in the directory.
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
   would keep its CRLF.
+- `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
+  where `git merge` (its `ort` strategy) finds each side's lines by the
+  histogram diff. Where the two diffs part, so do the merges: on 200
+  random three-way merges of short files made of five kinds of line,
+  `git merge-tree` 2.43 and `nv git merge` made other bytes, or one was
+  clean where the other was not, in 10 (the twentieth round found 8 in
+  700 between `merge-tree` and `merge-file`). The histogram diff of
+  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. A
+  merge made otherwise is a commit with another id.
 - A file that was added and then became ignored is not looked at again.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only

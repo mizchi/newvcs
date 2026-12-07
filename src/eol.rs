@@ -214,9 +214,18 @@ struct FromIndex {
   root: PathBuf,
   store: PathBuf,
   opened: Option<(crate::index::Index, crate::gitcli::Staged)>,
+  /// What `nv git` staged, alone: read when a file with CRLF in it is first stored by `text=auto`.
+  staged: Option<crate::gitcli::Staged>,
 }
 
 impl FromIndex {
+  /// What Git's index has at `path`, where `nv git` staged something there: `Some(None)` where it
+  /// staged a removal.
+  fn staged_at(&mut self, path: &[u8]) -> Option<Option<crate::Id>> {
+    let staged = self.staged.get_or_insert_with(|| crate::gitcli::staged_of(&self.root));
+    staged.get(path).map(|entry| entry.map(|entry| entry.id))
+  }
+
   fn read(&mut self, dir: &[u8]) -> Option<Vec<u8>> {
     let (index, staged) =
       self.opened.get_or_insert_with(|| (crate::index::Index::open(&self.root.join(".nv")), crate::gitcli::staged_of(&self.root)));
@@ -280,7 +289,7 @@ impl Eols {
   /// the disk is read from the index (`FromIndex`).
   pub fn of_workspace(root: &Path, store: &Path) -> Self {
     let mut eols = Eols::of_worktree(root);
-    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None });
+    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None });
     eols
   }
 
@@ -307,8 +316,16 @@ impl Eols {
   /// nv took it out, and called the file changed where Git called it clean).
   pub fn to_store_at(&mut self, path: &[u8], bytes: &[u8], known: Option<crate::Id>) -> Option<Vec<u8>> {
     let how = self.how(path);
-    if matches!(how, How::Text { auto: true, .. }) && bytes.find(b"\r\n").is_some() && known.is_some_and(|id| self.stored_crlf(id)) {
-      return None;
+    if matches!(how, How::Text { auto: true, .. }) && bytes.find(b"\r\n").is_some() {
+      // Git's index is the workspace's with what `nv git` staged over it (twentieth round: a file
+      // staged with CRLF and not yet committed was taken to have none).
+      let known = match self.from_index.as_mut().and_then(|from| from.staged_at(path)) {
+        Some(staged) => staged,
+        None => known,
+      };
+      if known.is_some_and(|id| self.stored_crlf(id)) {
+        return None;
+      }
     }
     to_store(how, bytes)
   }
