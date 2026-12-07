@@ -3685,30 +3685,45 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       let id = repo.resolve_any(spec)?;
       println!("{}", &repo.git_oid(&id)?[..abbrev()]);
     }
-    [spec] if is_empty_tree(spec) => println!("{EMPTY_TREE}"),
-    [spec] if !spec.starts_with('-') => match spec.strip_suffix("^{tree}") {
-      Some(commit) => {
-        // A name that is nothing is said again on the output, as for any other.
-        let id = repo.resolve(commit).inspect_err(|refusal| {
-          if refusal.code == 128 {
-            println!("{spec}");
-          }
-        })?;
-        let root = root_of(&mut repo.store, &id)?;
-        println!("{}", repo.tree_oid(root)?);
+    // Each revision on a line of its own, in the order given (dogfooding: more than one was
+    // refused); one that is nothing stops the rest.
+    specs if !specs.is_empty() && specs.iter().all(|spec| !spec.starts_with('-')) => {
+      for spec in specs {
+        rev_parse_one(&mut repo, spec)?;
       }
-      None => {
-        let id = repo.resolve_any(spec).inspect_err(|refusal| {
-          if refusal.code == 128 {
-            println!("{spec}");
-          }
-        })?;
-        println!("{}", repo.object_oid(&id)?);
-      }
-    },
+    }
     other => return unsupported(format_args!("rev-parse {}", other.join(" "))),
   }
   Ok(0)
+}
+
+/// What `rev-parse` prints for one revision.
+fn rev_parse_one(repo: &mut Repo, spec: &str) -> Res<()> {
+  if is_empty_tree(spec) {
+    println!("{EMPTY_TREE}");
+    return Ok(());
+  }
+  match spec.strip_suffix("^{tree}") {
+    Some(commit) => {
+      // A name that is nothing is said again on the output, as for any other.
+      let id = repo.resolve(commit).inspect_err(|refusal| {
+        if refusal.code == 128 {
+          println!("{spec}");
+        }
+      })?;
+      let root = root_of(&mut repo.store, &id)?;
+      println!("{}", repo.tree_oid(root)?);
+    }
+    None => {
+      let id = repo.resolve_any(spec).inspect_err(|refusal| {
+        if refusal.code == 128 {
+          println!("{spec}");
+        }
+      })?;
+      println!("{}", repo.object_oid(&id)?);
+    }
+  }
+  Ok(())
 }
 
 /// One commit as `log` and `show` print it: in the given format, or Git's default.

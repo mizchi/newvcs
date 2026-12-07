@@ -596,6 +596,11 @@ fn run(args: &[String]) -> Result<()> {
       }
       // Other things a reader would want to know are said, not listed: looking changes nothing,
       // so none of them is acted on here.
+      // A watcher meant to run and not running, or watching where the workspace was: writes go
+      // unreported, and a command given `--recorded` looks at every file (seventeenth round).
+      if newvcs::watch::unwatched(&ws.root) {
+        eprintln!("nv: {}", newvcs::watch::status(&ws.root));
+      }
       if matches!(newvcs::colocated::drift(&ws), Some(newvcs::colocated::Drift::GitMoved(_) | newvcs::colocated::Drift::BothMoved(_))) {
         eprintln!(
           "nv: Git has moved since nv last looked, so this is against the commit nv knows. `nv reconcile <dir>` takes Git's move in; so does anything that records or publishes."

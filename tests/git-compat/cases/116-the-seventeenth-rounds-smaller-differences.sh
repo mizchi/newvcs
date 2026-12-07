@@ -69,3 +69,9 @@ mkdir gf && echo 'gitdir: ../sub/.git' > gf/.git && echo g > gf/g
 mkdir bad && echo 'nothing' > bad/.git && echo b > bad/b
 echo '== .git that is no repository'; git status --porcelain
 git add nest bad u4; echo "exit $?"; git status --porcelain
+# Several revisions at once (dogfooding, DA5): each on a line of its own, in order, and one that
+# is nothing stops the rest after it is said.
+cd .. && git init -q -b main revs && cd revs
+echo a > a && git add a && git commit -q -m one && echo b > b && git add b && git commit -q -m two
+echo '== rev-parse of several'; git rev-parse HEAD main HEAD~1 'HEAD^{tree}'; echo "exit $?"
+git rev-parse HEAD nosuch main; echo "exit $?"

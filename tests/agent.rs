@@ -339,6 +339,30 @@ fn on_linux_a_watcher_answers_while_writes_go_on() {
   assert!(said.contains("M a.txt") && !said.contains("has not caught up"), "{said}");
 }
 
+/// Seventeenth round's dogfooding (DA2, DA5): a watcher that stopped went unsaid by `nv status`,
+/// so commands given `--recorded` walked and nobody knew why; and a fork said the watcher of the
+/// workspace it was forked from was its own, not running.
+#[test]
+fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
+  let dir = fresh("watch-said");
+  ok(&dir, "mkdir main && cd main && $NV git init -q -b main . && echo a > a.txt && $NV git add -A && $NV git commit -q -m base");
+  let main = dir.join("main");
+  ok(&main, "$NV watch . --start");
+  ok(&dir, "$NV fork main copy >/dev/null");
+  let copy = dir.join("copy");
+  assert!(ok(&copy, "$NV watch . --status").contains("not watched"));
+  let said = text(&sh_with(&copy, "echo c >> a.txt && $NV status .", ""));
+  assert!(!said.contains("watcher"), "{said}");
+  // Killed: status says so, and what it means.
+  ok(&main, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && echo x > x.txt");
+  let said = text(&sh_with(&main, "$NV status .", ""));
+  assert!(said.contains("the watcher is not running"), "{said}");
+  // Stopped on purpose, nothing is said.
+  ok(&main, "$NV watch . --stop");
+  let said = text(&sh_with(&main, "$NV status .", ""));
+  assert!(!said.contains("watcher"), "{said}");
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");

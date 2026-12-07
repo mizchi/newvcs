@@ -56,6 +56,15 @@ pub fn expected(root: &Path) -> bool {
   root.join(".nv").join("watch.expected").exists()
 }
 
+/// Whether a watcher is meant to be running and writes are going unreported all the same: none
+/// is running, or the one running watches where the workspace used to be.
+pub fn unwatched(root: &Path) -> bool {
+  if alive(root) { elsewhere(root) } else { expected(root) }
+}
+
+/// The notes of a watcher in a workspace's own directory, which say nothing of a copy of it.
+pub const NOTES: &[&str] = &["watch.expected", "watch.pid", "watch.root", "watch.log"];
+
 /// One line on how the workspace is watched.
 pub fn status(root: &Path) -> String {
   let pid = std::fs::read_to_string(root.join(".nv").join("watch.pid")).unwrap_or_default();

@@ -2785,3 +2785,11 @@ Then the cost the round left (mizchi/newvcs#63):
   and written in [Git](git.md): a staged file under a directory that
   became a link to itself is gone to nv, where Git cannot look through the
   loop and keeps it staged.
+- **What a workspace did not say** (DA2, DA5, mizchi/newvcs#61): `nv
+  status` now says when a watcher meant to run is not running, or watches
+  where the workspace used to be, so that a command given `--recorded`
+  looking at every file is no surprise; a fork no longer takes the
+  watcher's notes of the workspace it was forked from for its own; and
+  `nv git rev-parse` takes several revisions, each on a line of its own
+  (`a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork`, case
+  116).

@@ -6,9 +6,8 @@
   tester (G6, seeds 76 and 142). Not made again: `mv`, `rm`, `rm --cached`, a merge and a
   fast-forward, `checkout -- .`, `restore`, `switch` and `reset --hard` leave the same
   directories as Git (mizchi/newvcs#58). The tester's scripts are gone.
-- [ ] A watcher that stopped is not said by `nv status` (DA2); a workspace following `main` says
-  "no branch", and `nv git log main` is ambiguous there (DA3); `rev-parse` of two revisions is
-  refused, and a fresh fork inherits the note that a watcher ran (DA5).
+- [ ] A workspace following a server's `main` says "no branch", and `nv git log main` is
+  ambiguous there (DA3, mizchi/newvcs#61). Not looked into yet: it needs a server to clone from.
 - [ ] `nv verify` once said "a parent without a git id" on a fork with hard-linked logs, not
   reproduced (Y3).
 

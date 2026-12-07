@@ -6694,6 +6694,11 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
     moved.extend(found.into_iter().map(|(path, _, _)| path));
     moved
   };
+  // The watcher of the workspace forked from is not the fork's, nor is one meant to run there
+  // (seventeenth round: a fresh fork said its watcher was not running).
+  for note in crate::watch::NOTES {
+    let _ = std::fs::remove_file(to.join(META).join(note));
+  }
   // What differed from the index, or changed after the look, is not taken on its word in the copy.
   if !differing.is_empty() {
     let mut index = Index::open(&to.join(META));
