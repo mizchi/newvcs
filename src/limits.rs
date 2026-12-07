@@ -156,20 +156,49 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
   let group = child.id() as i32;
   let done = (|| {
     let Some(limit) = limit else { return child.wait().map_err(|e| e.to_string()) };
-    let started = Instant::now();
+    // The end is waited for, not looked for every few milliseconds (mizchi/newvcs#56: a Git
+    // commit was found ended 2.5 ms late on average). A watchdog stops the child's group once the
+    // time is up; the child's end is waited for without taking it in (`WNOWAIT`), so that until
+    // the watchdog has been told, the group it may signal is still this child's and nobody else's.
+    let gate = std::sync::Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+    let watchdog = {
+      let gate = gate.clone();
+      std::thread::spawn(move || {
+        let (lock, told) = &*gate;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut held, _) = told.wait_timeout_while(held, limit, |(ended, _)| !*ended).unwrap_or_else(|e| e.into_inner());
+        if !held.0 {
+          // SAFETY: a signal to the process group the child leads, made for it above; the child
+          // has not been taken in, so the group is not another's.
+          unsafe { libc::kill(-group, libc::SIGKILL) };
+          held.1 = true;
+        }
+      })
+    };
     loop {
-      if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-        return Ok(status);
+      // SAFETY: a wait for the child started above, into a zeroed record on this stack.
+      let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+      if unsafe { libc::waitid(libc::P_PID, group as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0
+        || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+      {
+        break;
       }
-      if started.elapsed() >= limit {
-        // SAFETY: a signal to the process group the child leads, made for it above.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = child.wait();
-        stop_new_children(&before);
-        return Err(format!("{what} did not finish in {} s and was stopped, with what it had started", limit.as_secs()));
-      }
-      std::thread::sleep(Duration::from_millis(5));
     }
+    let stopped = {
+      let (lock, told) = &*gate;
+      let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+      held.0 = true;
+      told.notify_all();
+      held.1
+    };
+    // Told once the end has come, it signals nothing after it.
+    let _ = watchdog.join();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if stopped {
+      stop_new_children(&before);
+      return Err(format!("{what} did not finish in {} s and was stopped, with what it had started", limit.as_secs()));
+    }
+    Ok(status)
   })();
   RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _)| *g != group);
   // Stopped meanwhile: nothing goes on from what the child left (a driver killed with the command

@@ -201,6 +201,38 @@ fn a_commit_of_edits_removals_new_files_and_a_hooks_additions_is_whole() {
   ok(&dir, "git fsck --strict");
 }
 
+/// mizchi/newvcs#56: with nothing of the user's staged, a commit beside Git asks Git to make it
+/// and to say what it made, and nothing more. What Git's index has, and whether anything in it
+/// is staged, is read from the index as Git reads it; the commit and its files are read from
+/// where Git wrote them. Where the user has staged something, or set a file aside, it is seen.
+#[test]
+fn a_commit_with_nothing_staged_asks_git_only_to_make_it() {
+  let dir = adopted("few-gits");
+  let gits =
+    |dir: &Path| ok(dir, "grep -o 'built-in: git [a-z-]*' ../colocated-few-gits.trace | sed 's/built-in: git //' | sort -u | tr '\\n' ' '");
+  ok(&dir, "echo four >> a.txt && echo y >> d/x.txt && $NV record . a.txt d/x.txt");
+  ok(&dir, "rm -f ../colocated-few-gits.trace; GIT_TRACE=$PWD/../colocated-few-gits.trace $NV commit . edits --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\td/x.txt");
+  let ran = gits(&dir);
+  assert!(!ran.contains("diff ") && !ran.contains("ls-files") && !ran.contains("cat-file"), "{ran}");
+  assert_eq!(heads(&dir).0, heads(&dir).1);
+  // A file Git was told of without its content (`add -N`) is in the index and is not staged.
+  ok(&dir, "echo later > later.txt && git add -N later.txt && echo five >> a.txt && $NV record . a.txt");
+  ok(&dir, "$NV commit . 'beside an intent' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\n A later.txt");
+  ok(&dir, "git rm -q --cached later.txt && rm later.txt");
+  // Staged, though the index's record of its trees is whole (`reset --soft`): seen as staged,
+  // and the commit names its paths (nv takes in what the reset left as its own).
+  ok(&dir, "git reset -q --soft HEAD~1 && echo six >> d/x.txt && $NV record . d/x.txt");
+  ok(&dir, "$NV commit . 'beside what is staged' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\td/x.txt");
+  // Set aside by the user: refused, as before.
+  ok(&dir, "git update-index --skip-worktree d/x.txt && echo seven >> d/x.txt && $NV record . d/x.txt");
+  let out = sh(&dir, "$NV commit . 'with a skipped file' --recorded");
+  assert!(!out.status.success() && text(&out).contains("skip-worktree"), "{}", text(&out));
+  ok(&dir, "git fsck --strict");
+}
+
 /// Git stopped after its branch moved and before it wrote the index the commit was made from (a
 /// hook past the time limit): Git's index is brought up to the commit, so that the user's next
 /// `git commit` does not take it back (seventeenth round: since the paths went in by `commit

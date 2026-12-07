@@ -762,7 +762,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     ));
   }
   locked(&ws.root)?;
-  let (staged_said, staged_list) = staged_in_git(&ws.root)?;
+  let (staged_said, staged_list) = match gits_index(&ws.root) {
+    Some(index) if nothing_staged_by_index(store, &ws.root, &index) => (true, Vec::new()),
+    _ => staged_in_git(&ws.root)?,
+  };
   let staged_paths: std::collections::HashSet<Vec<u8>> = staged_list.iter().map(|(_, path)| path.clone()).collect();
   noted_as_tracked(ws, look, &staged_list)?;
   // A file the user took out of Git (`git rm --cached`) and that Git's rules now leave out: its
@@ -932,8 +935,30 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // And of those, the ones Git is told to leave as they are (`skip-worktree`, `assume-unchanged`):
   // Git would not commit an edit of one, and nv does not leave it out unsaid.
   let mut let_be = Vec::new();
-  // `ls-files` reads no list of paths from a file: they are given as arguments, some at a time.
+  // Read from Git's index where nv can read it as Git does; else asked of `ls-files`, which reads
+  // no list of paths from a file: they are given as arguments, some at a time.
+  let gits = gits_index(&dir);
   for some in changed.chunks(256) {
+    if let Some(index) = &gits {
+      for (path, entry) in some {
+        let name = git_name(&dir, path);
+        let Some(found) = index.entry_by_path(bstr::ByteSlice::as_bstr(name.as_slice())) else { continue };
+        let how = if found.flags.contains(gix_index::entry::Flags::SKIP_WORKTREE) {
+          Some("skip-worktree")
+        } else if found.flags.contains(gix_index::entry::Flags::ASSUME_VALID) {
+          Some("assume-unchanged")
+        } else {
+          None
+        };
+        if let Some(how) = how
+          && entry.is_some()
+        {
+          let_be.push(format!("{} ({how})", String::from_utf8_lossy(&name)));
+        }
+        in_index.insert(name);
+      }
+      continue;
+    }
     let names: Vec<std::ffi::OsString> =
       some.iter().map(|(path, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(&dir, path))).collect();
     let known = looking(git(&dir))
@@ -1177,6 +1202,28 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     ws.record_all(&held_back.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
   }
   Ok(Some(oid))
+}
+
+/// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part
+/// kept in a file of its own (`link`) and no directory standing for its files (a sparse index).
+/// `None` leaves the question to Git (mizchi/newvcs#56: each question was a Git started, and the
+/// two were a fifth of a commit beside Git). Its checksum is not computed: a damaged index is
+/// Git's to refuse, when it is asked to make the commit.
+fn gits_index(root: &Path) -> Option<gix_index::File> {
+  let index = gix_index::File::at(root.join(".git").join("index"), gix_index::hash::Kind::Sha1, true, Default::default()).ok()?;
+  (index.link().is_none() && !index.is_sparse()).then_some(index)
+}
+
+/// Whether Git's index holds Git's commit and nothing else, as the index's record of its own
+/// trees says where that record is whole: the tree it would commit is the tree of HEAD. A file
+/// Git was told of without its content (`add -N`) is in neither, as `git diff --cached` does not
+/// show it either; a record made stale by any change to the index is not whole.
+fn nothing_staged_by_index(store: &mut Store, root: &Path, index: &gix_index::State) -> bool {
+  let Some(tree) = index.tree().filter(|tree| tree.num_entries.is_some()) else { return false };
+  let (_, Some(head)) = git_head(root) else { return false };
+  let Some(head) = unhex(&head).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|b| store.of_git(&b)) else { return false };
+  let Ok(Some(dir)) = root_of(store, &head) else { return false };
+  store.git_of(&dir).is_some_and(|oid| tree.id.as_slice() == oid.as_slice())
 }
 
 /// A path staged in Git's index: its status letter, then the path.

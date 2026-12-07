@@ -419,6 +419,39 @@ of 15 runs in each of four rounds: following one raw `git commit`
 (`nv reconcile`) 12.3 ms before and 12.2 after, and `nv commit --recorded`
 of one path 60 ms before and 58 after. Neither moved.
 
+Then what was left of the gap (mizchi/newvcs#56). Of 47 ms, Git's commit
+was 20–25; two Git commands before it asked what Git's index has (`diff
+--cached`, whether anything is staged; `ls-files`, whether each path is
+known and set aside), 4–5 ms each; reading the commit back started `log`
+and `cat-file` (5–6 ms); and the commit's step found Git's commit ended
+2.5 ms late on average, looking for its end every 5 ms. Git's index is now
+read by nv with gitoxide's `gix-index`, at the boundary with Git, where
+AGENTS.md allows it (no crate added: `gix-merge` built it already; the
+stripped binary 7.03 MB before, 7.21 MB after), 1.3–1.7 ms a read: nothing is staged where the index's record of its own
+trees is whole and is the tree of HEAD, which is what `git diff --cached`
+would find (a file added with `add -N` is in neither); where that record is
+not whole (anything staged since, a split or sparse index), Git is asked as
+before. A loose object is read from its file, inflated and hashed to its
+id; `cat-file` is started at the first one that is not. And the end of a
+process nv started is waited for, with a thread to stop it at its time
+limit. Same tree and VM, old and new binary in one `hyperfine` run, 30 runs
+each, medians; oxc as a Git repository of its 17,640 files (one commit),
+three files edited and reported:
+
+| | before | after | Git (`commit -qam`) |
+| --- | ---: | ---: | ---: |
+| `nv commit --recorded`, generated tree | 55.2–55.5 ms | 46.3–46.4 ms | 26.2–27.6 ms |
+| `nv commit --tracked`, generated tree | 63.2 ms | 51.4 ms | 25.3 ms |
+| `nv commit --recorded`, oxc | 53.6 ms | 43.2 ms | 28.9 ms |
+| following one raw `git commit` (`nv reconcile`), oxc | 10.8 ms | 7.0 ms | |
+
+The Git commands left are the commit and the `log` that reads it back. Not
+taken: building the commit's changes from Git's trees without `log`, as the
+order of a commit's changes is part of its nv id and has to be the one an
+import gives; and starting nv again for the commit's step, which is what
+lets a commit made by a killed command be taken in whole (see
+[Safety](safety.md)).
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note

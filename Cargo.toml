@@ -22,6 +22,9 @@ gix-glob = "0.30"
 gix-attributes = "0.38"
 # Git's three-way text merge, conflict markers included.
 gix-merge = { version = "0.24", default-features = false, features = ["sha1"] }
+# Git's index, read beside a Git repository (`colocated`) where Git would otherwise be started
+# to say what it has: already built for gix-merge.
+gix-index = { version = "0.59", features = ["sha1"] }
 imara-diff = { package = "gix-imara-diff", version = "0.3.4" }
 bstr = "1"
 # The operating system's file events, for `nv watch`.

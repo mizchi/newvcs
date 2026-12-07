@@ -2751,3 +2751,8 @@ Then the cost the round left (mizchi/newvcs#63):
   allocated, which had made fewer instructions slower. Numbers in
   [Performance](performance.md); outputs compared byte for byte with the
   binary before.
+- **A commit beside Git started four Git commands besides the commit**
+  (mizchi/newvcs#56): what Git's index has is now read from the index,
+  where nv can read it as Git does, and the commit Git made from the files
+  Git wrote; and a process nv waits for is no longer looked at every 5 ms.
+  55 ms became 46 against Git's 26–28. `a_commit_with_nothing_staged_asks_git_only_to_make_it`.
