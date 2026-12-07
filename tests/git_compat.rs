@@ -471,6 +471,79 @@ fn a_commit_killed_before_its_index_leaves_the_files_the_commits() {
   assert_eq!((code, said.as_str()), (Some(0), "1\n2\n1\n2\n1\n2\n1\n2\n"));
 }
 
+/// A commit killed once it is the head and before what it staged was let go of: what it staged is
+/// what it committed, and no staging of the next branch switched to (eighteenth round: a `switch`
+/// carried it over as staged, and the next commit put the other branch's edits on this one).
+#[test]
+fn what_a_killed_commit_staged_is_not_carried_to_another_branch() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-staged");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo 1 > a && echo 1 > b && $NV git add -A && $NV git commit -qm one \
+     && $NV git switch -q -c topic && echo 2 >> a && $NV git commit -qam two",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("echo 2 >> b && NV_DIE_AT=commit-head-saved $NV git commit -qam three");
+  assert_eq!(code, Some(137), "the commit was killed: {said}");
+  let (code, said) =
+    sh("$NV git status --porcelain && $NV git switch -q main && $NV git status --porcelain && cat a b && $NV git diff --cached");
+  assert_eq!((code, said.as_str()), (Some(0), "1\n1\n"), "nothing staged on main, nor on topic");
+  let (code, said) = sh("$NV git switch -q topic && $NV git status --porcelain && $NV git log --format=%s && cat b");
+  assert_eq!((code, said.as_str()), (Some(0), "three\ntwo\none\n1\n2\n"));
+}
+
+/// `restore` of several files, one of which has to go under a directory where a file nobody
+/// tracks stands: nothing is written, and the file in the way is named. Git removes that file
+/// to make the directory; nv refuses, as for any other file it cannot give back (eighteenth
+/// round: the first file was written, the second failed with the system's error, and the third
+/// was left as it was).
+#[test]
+fn a_restore_with_an_untracked_file_where_a_directory_goes_writes_nothing() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("restore-under-untracked");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo a > a && echo 0 > 0 && echo zz > zz && $NV git add . && $NV git commit -qm one \
+     && rm a && mkdir a && echo z > a/z && $NV git add -A && rm -r a && echo precious > a && echo mod0 > 0 && echo modzz > zz",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git restore 0 a/z zz");
+  assert_eq!(code, Some(1), "{said}");
+  assert!(said.contains("not tracked") && said.contains('a'), "{said}");
+  assert_eq!(sh("cat 0 zz a").1, "mod0\nmodzz\nprecious\n", "nothing written");
+}
+
 /// A directory that may not be listed holds a file staged with an edit: the staged edit stands,
 /// and is committed, as Git commits it; nothing in the directory is taken for gone (seventeenth
 /// round: `add -A` staged its removal, and the commit removed it). Run as a user the mode binds.

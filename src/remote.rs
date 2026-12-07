@@ -540,7 +540,11 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
       // a push is not heard back from, one named must be at or below the last that push carried
       // (eighth pass: with the log agreeing, the workspace's newest commit, never sent, was taken).
       if let Some((_, last)) = workspace::unheard_push(ws) {
-        let own: std::collections::HashSet<String> = ws.operations().into_iter().map(|(_, _, id)| id).collect();
+        // Made here: not what a sync brought, which is somebody else's commit the workspace now
+        // stands on (nineteenth round: a sync that dropped two commits undoing each other left the
+        // workspace on the ref's tip, and every push after was refused).
+        let own: std::collections::HashSet<String> =
+          ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
         if own.contains(&hex(&id)) {
           let mut at = Some(last);
           let mut sent = false;

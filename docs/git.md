@@ -219,8 +219,23 @@ Where it is not Git even inside those commands:
   an addition.
 - On a file system that does not tell `File.txt` from `file.txt`, renaming
   one to the other shows as a removal and a new file.
-- `show --stat` of a merge prints no statistics, and the words of some
-  errors (`mv`, `rm`, `switch` during a merge) are not Git's.
+- The words of some errors (`mv`, `rm`, `switch` during a merge) are not
+  Git's. An untracked file in the way of `switch` or `merge` is said in the
+  words Git uses for an edit ("Your local changes ... would be
+  overwritten"), and `branch -d` of a branch not merged says it in a later
+  Git's words than 2.43's.
+- `restore --staged .` or `rm -r --cached .`, run in a directory that took
+  the place of a tracked file, takes `.` for that file and exits 0, where
+  Git finds nothing under the directory and fails. `add` of a path under a
+  directory the rules leave out, where that directory was a tracked file,
+  is refused with Git's advice about ignored paths; Git adds nothing and
+  exits 0. An `add` pattern that matches such a directory exits 0 where Git
+  gives the advice and exits 1. `merge --abort` refuses over an untracked
+  file at a path the merge removed in some cases where Git aborts.
+- `switch` to the branch one is on lists `D` for a file staged as new and
+  gone from disk, which Git does not list; `reset` lists a path under what
+  is a file now as `D` where Git says `M`; `log -- .`, run in a directory
+  that was a file, lists the commit that changed the file.
 - A directory with a Git repository of its own inside is left alone: Git
   would record it as a submodule. A `.git` that Git could not open as a
   repository (an empty directory, a file that names nothing) does not make
@@ -229,9 +244,14 @@ Where it is not Git even inside those commands:
   nv (`AD`), as any file beyond a link is. Git cannot look through the
   loop, says so, and keeps the file staged (`A `), and `commit -a` commits
   it.
-- A tag of a tag, `show` of a merge that settled a conflict (Git shows
-  both sides), and a merge where one side renamed a file the other edited
-  are refused or stop, where Git goes on. A branch does not remember which
+- A tag of a tag, the lines of `show` of a merge whose files differ from
+  each of its parents (Git's combined diff: their names, with
+  `--name-only`, `--name-status` or `--stat`, are shown as Git shows
+  them), and a merge where one side renamed a file the other edited are
+  refused or stop, where Git goes on. So is the tree of a commit of no
+  files named through the commit (`HEAD^{tree}`, `HEAD:`): nv stores no
+  object for it and a command that only looks writes none. The empty tree
+  by its id, `4b825dc6...`, is known. A branch does not remember which
   branch of `origin` it follows: the lines Git prints about being ahead or
   behind are not printed.
 - Short ids are as long as Git makes them from the number of objects

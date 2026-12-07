@@ -456,3 +456,9 @@
 - A tree whose entries are not in Git's order, or whose directory modes are
   written with a leading zero, would not round-trip. File modes Git no
   longer writes do. None of the former turned up in 271,812 commits.
+- A restore cut short and finished later writes again what it was writing
+  and keeps, as a state it names, each of those files the writer changed in
+  between. A file the restore did not have to change, and that the writer
+  changed in between, it neither records nor writes back: the change stays
+  on disk, uncommitted, though the restore says it went to the state
+  (nineteenth round).

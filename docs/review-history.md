@@ -2886,3 +2886,71 @@ Beside Git, with each a test that failed first:
 Not made again: a commit of an empty tree, and a `git fsck` that found a
 commit missing, each seen once by the reviewer's kill loop; and a file
 added with `git add -N` refused as staged in part beside other staging.
+
+In `nv git`, with no Git beside it, the reviewer ran Git in a twin
+directory as the oracle (about 470 seeds, 38,308 commands compared in the
+last batch alone) and killed `switch`, `reset --hard`, `commit -a` and
+`merge` at random (about 1,400 kills). Each finding is a line of a case or
+a test that failed first:
+
+- **A commit killed once it was the head, before it let go of what it
+  had staged,** left that staging noted; a `switch` carried it to the
+  other branch as staged, and the next commit there put this branch's
+  edits on it. What is staged as the head has it is no staging
+  (`what_a_killed_commit_staged_is_not_carried_to_another_branch`).
+- **`merge --abort` wrote the commit's file over an untracked one** the
+  merge had removed, where Git refuses and keeps it (case 118).
+- **`mv` of a directory onto the name of one removed from disk dropped a
+  file staged under that name**; Git keeps it (case 118).
+- **`restore` of several files stopped half-way at the system's error**
+  where one had to go under a file nobody tracks. Nothing is written now
+  and the file is named
+  (`a_restore_with_an_untracked_file_where_a_directory_goes_writes_nothing`;
+  Git removes the file).
+- **`show` of a merge settled by hand showed nothing.** Its files are
+  named as Git names them, and the combined diff, which nv does not
+  write, is refused (case 119).
+- **On a branch with no commit,** `reset HEAD` and `reset --soft HEAD` were
+  taken, `rev-parse --abbrev-ref HEAD` printed nothing, and `merge --no-ff`
+  said there was nothing to merge; **`merge --ff-only` with something
+  staged** was refused for the staging, not for the fast-forward. As Git
+  now (case 119).
+- **The tree of a commit of no files named through the commit** was
+  refused in Git's words, as if unknown. It is refused as not supported
+  (`docs/git.md`).
+
+Left as differences (`docs/git.md`): a pathspec `.` in a directory that
+was a tracked file, `add` under an ignored directory that was a tracked
+file, `merge --abort` refusing in some cases where Git aborts, three lines
+of output and two wordings. Speed, measured by the reviewer on a loaded
+machine: `diff` of a clean tree 1.35 to 1.7 times Git's, `ls-tree -r`
+1.2 to 1.7 times; `status` and `commit -a` ahead of Git's.
+
+## The nineteenth round
+
+Three reviewers on the build with the eighteenth round's fixes. The one
+given the server's address alone sent about 300 hostile requests and 120
+clones and found nothing. The local server stopped twenty minutes into the
+sync reviewer's work, which then went on without one: forks of one store,
+killed local commands, `nv verify`. Each finding below has a test that
+failed first.
+
+- **A push lost before the server saw it, a commit that undid it, and a
+  sync that dropped the two as undoing each other** left a workspace that
+  could never push again: the ref's tip, which the sync had brought, was
+  taken for a commit of the workspace's own that the push not heard back
+  from did not carry. Only commits made here are its own
+  (`a_push_lost_and_undone_does_not_stop_every_push_after`, against the
+  server).
+- **`nv git add` and `nv git commit` went ahead while a restore was cut
+  short,** where `nv commit` refused, and published a tree half the state
+  gone to and half the one before. They refuse now, and a command that
+  only looks says what it shows
+  (`nv_git_commits_nothing_while_a_restore_is_cut_short`).
+- **A restore cut short could not be finished over a file it had written
+  back and the writer had edited since:** it took the file for one nv does
+  not track, and the only way on was to move the file away. A file the
+  state gone from has nothing of was not there when the restore began
+  (it would have been refused then); its edit is kept as a state, as any
+  edit after the cut
+  (`a_restore_cut_short_finishes_over_a_file_it_wrote_back_and_that_was_edited`).

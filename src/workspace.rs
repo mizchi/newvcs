@@ -495,6 +495,13 @@ impl Workspace {
     }
   }
 
+  /// Whether a commit was killed once it was the head and before its index was written: what
+  /// was staged for it may still be noted as staged, and is what the head has now.
+  pub fn index_ahead(&self) -> bool {
+    std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD))
+      .is_ok_and(|text| self.head.is_some_and(|head| text.lines().next().and_then(unhex).is_some_and(|id| id == head)))
+  }
+
   pub fn load_index(&self) -> Index {
     if self.fell_back {
       return Index::empty(&self.root.join(META));
@@ -3320,7 +3327,7 @@ pub fn cut_short(ws: &Workspace) -> Option<CutShort> {
   Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside") })
 }
 
-fn cut_short_said(cut: &CutShort) -> String {
+pub fn cut_short_said(cut: &CutShort) -> String {
   if cut.aside {
     "a `nv restore <dir> pushed` was cut short while it was writing files here: `nv restore <dir> pushed` finishes it, and nothing is recorded until then".to_string()
   } else {
@@ -4443,7 +4450,11 @@ fn restore_noted(
       && entry.is_some_and(|entry| {
         read_content(&full, &meta).is_ok_and(|(mode, bytes)| mode == entry.mode && object_id(Kind::Blob, &bytes) == entry.id)
       });
-    if (entry.is_some() && !known && !same) || unreadable {
+    // Finishing one cut short, a file the state gone from has nothing of was not there when the
+    // restore began (it was refused then, before its note): it is one the restore wrote, edited
+    // since or not, and an edit is recorded below, as kept (nineteenth round: it was refused as
+    // a file nv does not track, and there was no way on but to move the writer's file away).
+    if (entry.is_some() && !known && !same && !resuming) || unreadable {
       blocking.push(String::from_utf8_lossy(path).into_owned());
     }
   }

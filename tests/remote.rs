@@ -5211,6 +5211,34 @@ fn a_push_not_heard_back_from_is_heard_by_sending_it_again() {
   assert!(!root.join("w1/a.txt").exists());
 }
 
+/// Nineteenth round: a push lost before the server saw it, a commit that undid it, and a sync that
+/// found the two undid each other and dropped them. The workspace then stood on the ref's tip,
+/// which the sync had brought, and every push after was refused: the tip was taken for a commit
+/// of the workspace's own that the push not heard back from did not carry. It is somebody
+/// else's, and the push goes ahead.
+#[test]
+fn a_push_lost_and_undone_does_not_stop_every_push_after() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("lost-then-undone");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "echo extra >> a.txt && $NV git commit -qam add && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
+  run("w1", "sed -i '/^extra$/d' a.txt && $NV git commit -qam undo");
+  assert_eq!(
+    run("w2", "$NV git pull --rebase -q && echo w2 > w2.txt && $NV git add w2.txt && $NV git commit -qm w2 && $NV git push -q").0,
+    0
+  );
+  let (code, said) = run("w1", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "echo w1 > w1.txt && $NV git add w1.txt && $NV git commit -qm w1 && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("w1/.nv/pushing").exists(), "{said}");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && cat w1.txt").1.trim(), "w1");
+}
+
 /// Found by `tools/crash-states.py` (sync on ext4): the machine went down while a sync was
 /// writing files, and a file it had made new kept its name and not its bytes (ext4 writes a new
 /// file's bytes later than its name). The sync finished after the restart took the empty file

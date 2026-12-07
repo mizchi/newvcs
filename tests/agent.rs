@@ -2547,6 +2547,47 @@ fn a_restore_cut_short_is_said_by_status_and_by_the_hook() {
   assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "a1\nby a tool");
 }
 
+/// What `nv commit` refuses while a restore is cut short, `nv git add` and `nv git commit` refuse
+/// too: the files are half the state gone to, and a commit of them would be neither what was nor
+/// what was meant (nineteenth round: `nv git commit` published 68 files of the mark's and 232 of
+/// the later state's). One that only looks says what it is looking at.
+#[test]
+fn nv_git_commits_nothing_while_a_restore_is_cut_short() {
+  let dir = workspace("restore-cut-short-git-commit");
+  ok(&dir, "$NV mark . A && echo a2 > a.txt && echo b2 > b.txt && $NV commit . later");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "echo edit >> d/x.txt && $NV git add -A");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cut short") && said.contains("nv restore"), "{said}");
+  let (code, said) = code_of(&dir, "$NV git commit -qam during");
+  assert_eq!(code, 128, "{said}");
+  let (code, said) = code_of(&dir, "$NV git status --short");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("cut short"), "{said}");
+  assert_eq!(ok(&dir, "$NV git log --format=%s"), "later\nbase");
+}
+
+/// A restore cut short after it wrote back a file that had been removed, and the file edited
+/// since: the restore that finishes it keeps the edit as a state of its own, as it keeps any file
+/// changed since, and does not take the file for one nv does not track (nineteenth round: it
+/// refused, and the only way on was to move the writer's file out of the workspace).
+#[test]
+fn a_restore_cut_short_finishes_over_a_file_it_wrote_back_and_that_was_edited() {
+  let dir = workspace("restore-cut-short-wrote-back");
+  ok(&dir, "$NV mark . A && rm a.txt b.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "echo writer >> a.txt && $NV restore . A");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt b.txt"), "a1\nb1");
+  assert!(!dir.join(".nv/restoring").exists());
+  // The edit is kept, in the state the finished restore names.
+  let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("names what it kept: {said}")));
+  ok(&dir, &format!("$NV restore . {kept}"));
+  assert_eq!(ok(&dir, "cat a.txt"), "a1\nwriter");
+}
+
 /// A write reported while another command's snapshot was between reading the reports and
 /// forgetting them was forgotten with them: the hook took the lock after it, found no report,
 /// and returned with its file unrecorded, behind a watcher too (sixteenth round). Only what a
