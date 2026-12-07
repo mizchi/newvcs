@@ -778,10 +778,13 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
   let dest = root.join(to_path(&job.path));
   let fail = |what: &str, at: &Path, e: std::io::Error| format!("cannot {what} {}: {e}", at.display());
   // A link standing at the path is removed, never written through: where it leads is not the
-  // workspace's. A directory holding nothing but directories makes way too.
-  match std::fs::symlink_metadata(&dest) {
-    Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&dest).map_err(|e| fail("remove the link at", &dest, e))?,
-    Ok(meta) if meta.is_dir() && job.entry.mode != MODE_GITLINK => remove_empty(&dest).map_err(|e| fail("write", &dest, e))?,
+  // workspace's. A directory holding nothing but directories makes way too. A file is put in
+  // place by a rename, which takes the place of a link and does not follow it: only where the
+  // rename finds a directory is the path looked at (a look before each of 2,000 files).
+  let file = job.entry.mode != MODE_GITLINK && job.entry.mode != MODE_LINK;
+  match if file { None } else { std::fs::symlink_metadata(&dest).ok() } {
+    Some(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&dest).map_err(|e| fail("remove the link at", &dest, e))?,
+    Some(meta) if meta.is_dir() && job.entry.mode != MODE_GITLINK => remove_empty(&dest).map_err(|e| fail("write", &dest, e))?,
     _ => {}
   }
   if job.entry.mode == MODE_GITLINK {
@@ -828,7 +831,14 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
     if job.entry.mode & 0o111 != 0 {
       std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
     }
-    if let Err(e) = std::fs::rename(&temp, &dest) {
+    let put = std::fs::rename(&temp, &dest).or_else(|e| {
+      if !std::fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
+        return Err(e);
+      }
+      remove_empty(&dest)?;
+      std::fs::rename(&temp, &dest)
+    });
+    if let Err(e) = put {
       let _ = std::fs::remove_file(&temp);
       return Err(fail("write", &dest, e));
     }
@@ -880,7 +890,11 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
           }
         }
       });
+      // Emptied as it is made: what is in it is from a process that had this number before, or
+      // what this thread wrote and put in place. Then nothing is there but what this thread
+      // makes, and a name is not asked after before each file (a look for each of 2,000 files).
       let dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      let _ = std::fs::remove_dir_all(&dir);
       let _ = std::fs::create_dir_all(&dir);
       Some(dir)
     } else {
@@ -892,7 +906,7 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
   loop {
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = match &dir {
-      Some(dir) => dir.join(n.to_string()),
+      Some(dir) => return dir.join(n.to_string()),
       None => dest.with_file_name(format!(".nv-{pid}-{n}")),
     };
     if std::fs::symlink_metadata(&name).is_err() {
@@ -1239,10 +1253,12 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
     if !known && all_plain {
       plain.insert(dir);
     }
-    if (known || all_plain || link_on_the_way(root, path).is_none())
-      && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| !meta.is_dir())
+    // What the commit tracks or the changes remove is asked first: only for the rest is the file
+    // looked at (a hard reset looked at each of the 2,000 files it wrote, all of them tracked).
+    if !leaving.contains(&Names::fold(path))
       && !tracked(store, path)?
-      && !leaving.contains(&Names::fold(path))
+      && (known || all_plain || link_on_the_way(root, path).is_none())
+      && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| !meta.is_dir())
     {
       found.insert(String::from_utf8_lossy(path).into_owned());
     }

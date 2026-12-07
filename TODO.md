@@ -36,13 +36,16 @@ binary; each item gets a failing test or Git case before its fix.
 - [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
   then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
   seen on a newer Git too (the CI's): it reads as something Git may stop doing.
-- [ ] Speed, on 5,000 files and 43 commits, after the store kept its zstd contexts (`docs/review-history.md`,
-  "An object is read and written without making a zstd context for it"): `ls-tree -r` is 1.8 to
-  2 times Git's (after a line stopped costing five allocations: what is left is reading the
-  directories, each hashed and each name checked and put in a map), `reset --hard`
-  twice where it writes 2,000 files (after it stopped walking the tree five times; ahead of Git
-  where it writes none), `switch` 1.3 times, `show --stat` 1.4 times; a diff of two revisions and
-  `fsck` are ahead of Git.
+- [ ] `ls-tree <rev>:<path>` of a path the revision does not have: Git says "fatal: Not a valid
+  object name HEAD:nosuch", nv says what `rev-parse` says there ("fatal: path 'nosuch' does not
+  exist in 'HEAD'"). Both exit 128. Found comparing outputs for mizchi/newvcs#57; no case yet.
+- [ ] Speed, on 5,000 files and 43 commits (`docs/performance.md`, "`nv git` against Git on the
+  same commands", tmpfs, 4-core Linux VM): `ls-tree -r` 5.5 ms against Git's 4.3, `switch` that
+  writes 2,000 files 44.6 against 39.2, `reset --hard` 41.6 against 29.5, `show --stat` 3.2
+  against 2.7. What is left of the writes is what Git does not do: each cached copy read and
+  hashed before it is cloned, each file made under another name and renamed, a look after the
+  rename for the index, and the check for untracked files before anything is written; of
+  `ls-tree`, reading each directory, hashing it and checking each name.
 
 - [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): `git add
   .GITMODULES` of a link `.gitmodules` exits 0 there, where nv refuses it. Not looked into
@@ -92,8 +95,8 @@ scripts against the binary; each item gets a failing test or Git case before its
 ### Slower than Git
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
-  Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` twice
-  Git's (20–22 ms against 11 on 20,000 files in 1,400 directories).
+  Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` 10.3 ms
+  against 8.7 on 19,600 files in 1,400 directories (16.0 before mizchi/newvcs#57).
 - [ ] `nv git status` against `git status` on a generated tree of 17,000 files in 850
   directories, 4 cores: 15.6–20.4 ms against Git's 21.5–22.4 (`docs/performance.md`, "Status on
   a generated tree"), 45 million instructions against Git's 37. To be measured again on quiet
@@ -146,8 +149,6 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   of changes an nv id depends on) and nv's own look at what was reported.
 - [ ] `nv git diff --stat` 13.3–13.5 ms against Git's 11.0–13.0 on the generated tree (it was
   19.7 against 14.2 on oxc before): what is left is a stat of every tracked file.
-- [ ] Opening the store still reads `roots.map` after `roots.idx`, up to 1,024 records, and
-  `git.map` likewise; `objects.idx` up to 512 objects.
 
 ## The model (`formal/sync`)
 

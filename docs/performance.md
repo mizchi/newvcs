@@ -452,6 +452,64 @@ import gives; and starting nv again for the commit's step, which is what
 lets a commit made by a killed command be taken in whole (see
 [Safety](safety.md)).
 
+## `nv git` against Git on the same commands
+
+The commands of mizchi/newvcs#57, on 5,000 files in 250 directories and 43
+commits (a branch `other` that changes 2,000 of them), in a Git repository
+and in an nv workspace with no Git beside it, on tmpfs on the 4-core Linux
+VM; the binary before (the state after mizchi/newvcs#56) and after, and
+Git, interleaved, 31 runs each, medians of wall time and of the CPU time
+(user and system) the process used. `ls-tree -r` also on 19,600 files in
+1,400 directories. Before each `switch` and `reset`, the setup's last step
+is a `status`: a command does not trust the times of the files it wrote in
+its last 20 ms (`RACY_NANOS`) and the next look reads them, which Git does
+only for a file written in the tick its index is, so without it a run
+measured how much of the setup's own writing fell in that window.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `ls-tree -r HEAD`, 5,000 files | 6.9 ms (CPU 6.5) | 5.5 ms (5.3) | 4.3 ms (3.7) |
+| `ls-tree -r HEAD`, 19,600 files | 16.0 ms | 10.3 ms | 8.7 ms |
+| `show --stat HEAD` | 3.2 ms (3.0) | 3.2 ms (3.0) | 2.7 ms (2.3) |
+| `switch other`, 2,000 files written | 52.6 ms (57.1) | 44.6 ms (45.1) | 39.2 ms (42.1) |
+| `reset --hard other`, 2,000 files written | 46.8 ms (50.0) | 41.6 ms (46.5) | 29.5 ms (28.0) |
+
+`ls-tree -r` printed each line as the walk reached it from directories it
+had already read: they were kept in the store's cache only to be freed at
+the end, a tenth of the command. And Git's id of each entry is looked up in
+a sorted table of 52-byte pairs: the search starts where the key's first
+eight bytes put it (both ids are hashes, spread evenly), and compares those
+eight bytes as a number before it calls anything to compare the rest. That
+took the lookups from 575 instructions each to 150, and the command from
+79.7 to 76.4 million instructions on 19,600 files; on time it was more
+than that, from touching fewer pages of the table. Output is the same,
+byte for byte, as the binary before and as Git, with and without `-r`,
+`--name-only`, a path and `<rev>:<path>`.
+
+`switch` and `reset --hard` looked at each file they wrote six times; now
+three, and the system calls of a switch that writes 2,000 files went from
+34,422 to 28,423 (Git: 18,095), the stats among them from 18,052 to 12,053. Gone: a look for a free name for the file
+being made, in a directory of the thread's own that is now emptied when it
+is made; the look for an untracked file at a path the commit already
+tracks, which comes after asking the tree; and a look at the path before
+the rename that puts the file there, as a rename takes the place of a link
+without following it, and only a rename that meets a directory has it
+cleared first. What is left per file is what Git does not do: the copy
+kept in the store is read and hashed before it is cloned (a copy cloned
+without being read is checked some other way, AGENTS.md), the file is made
+under another name and renamed into place (killed, a file is what it was or
+what it was to be), it is looked at once more after the rename for the
+index (a rename changes when a file last changed), and the check before any
+file is written that no untracked file stands under a directory to be
+replaced. `show --stat` was not changed: the difference is starting the
+process and opening the store.
+
+Opening the store reads the records appended since each of its sorted
+tables was written: up to 1,024 of `roots.map` and of `git.map`, 512
+objects. A store that recorded that many rewrites the table on closing, so
+the reading is bounded; reading none would mean rewriting a table on every
+append.
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note

@@ -5170,9 +5170,14 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
-/// `(path, entry)` for the tree `dir`, in Git's order; below subdirectories too when `recursive`.
-fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into: &mut Vec<(Vec<u8>, Entry)>) -> Res<()> {
-  let dir = store.dir(dir)?;
+/// What `listing` hands each entry to, with its path.
+type EachEntry<'a> = dyn FnMut(&mut Repo, &[u8], &Entry) -> Res<()> + 'a;
+
+/// Each entry of a directory in Git's order, and with `recursive` each below it, handed to `each`
+/// with its path as it is reached. A directory is read for this and not kept: a listing reads
+/// each once, and keeping them all only to free them at the end was a tenth of `ls-tree -r`.
+fn listing(repo: &mut Repo, dir: &Id, at: &mut Vec<u8>, recursive: bool, each: &mut EachEntry) -> Res<()> {
+  let dir = crate::manifest::load(&mut repo.store, dir)?;
   for (name, entry) in in_git_order(&dir) {
     let len = at.len();
     if len > 0 {
@@ -5180,9 +5185,9 @@ fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into:
     }
     at.extend_from_slice(name);
     if entry.is_dir() && recursive {
-      listing(store, &entry.id, at, recursive, into)?;
+      listing(repo, &entry.id, at, recursive, each)?;
     } else {
-      into.push((at.clone(), entry));
+      each(repo, at, &entry)?;
     }
     at.truncate(len);
   }
@@ -5253,16 +5258,42 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   // Run below the top with no path given, Git lists where it was run, with names from there.
   let here = (only.is_none() && !by_path && !repo.prefix.is_empty()).then(|| repo.prefix.clone());
-  let mut entries = Vec::new();
-  if let Some(root) = top {
-    match &here {
-      Some(dir) => {
-        if let Some(entry) = crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir) {
-          listing(&mut repo.store, &entry.id, &mut Vec::new(), recursive, &mut entries)?;
-        }
-      }
-      None => listing(&mut repo.store, &root, &mut Vec::new(), recursive, &mut entries)?,
+  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
+  let mut lines = Vec::new();
+  let line = |repo: &mut Repo, lines: &mut Vec<u8>, path: &[u8], entry: &Entry| -> Res<()> {
+    if names {
+      lines.extend_from_slice(&quoted(path, false));
+      lines.push(b'\n');
+    } else {
+      entry_line(repo, lines, path, entry)?;
     }
+    if lines.len() >= 64 << 10 {
+      out(lines);
+      lines.clear();
+    }
+    Ok(())
+  };
+  // No path given: each line is written as the walk reaches it.
+  if only.is_none() {
+    if let Some(root) = top {
+      let start = match &here {
+        Some(dir) => crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir).map(|entry| entry.id),
+        None => Some(root),
+      };
+      if let Some(start) = start {
+        listing(&mut repo, &start, &mut Vec::new(), recursive, &mut |repo, path, entry| line(repo, &mut lines, path, entry))?;
+      }
+    }
+    out(&lines);
+    return Ok(0);
+  }
+  let mut entries: Vec<(Vec<u8>, Entry)> = Vec::new();
+  let mut kept = |_: &mut Repo, path: &[u8], entry: &Entry| -> Res<()> {
+    entries.push((path.to_vec(), *entry));
+    Ok(())
+  };
+  if let Some(root) = top {
+    listing(&mut repo, &root, &mut Vec::new(), recursive, &mut kept)?;
   }
   // A path names itself, and with `-r` or a `/` after it what is below it.
   let below = recursive || plain.get(1).is_some_and(|path| path.ends_with('/'));
@@ -5272,7 +5303,10 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   {
     entries.clear();
     if let Some(entry) = crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir) {
-      listing(&mut repo.store, &entry.id, &mut dir.clone(), false, &mut entries)?;
+      listing(&mut repo, &entry.id, &mut dir.clone(), false, &mut |_, path, entry| {
+        entries.push((path.to_vec(), *entry));
+        Ok(())
+      })?;
     }
   }
   // One path, not listed recursively: the entry at that path, wherever in the tree it is.
@@ -5286,21 +5320,10 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => true,
     Some(only) => path == only || (below && path.len() > only.len() && path.starts_with(only) && path[only.len()] == b'/'),
   };
-  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
-  let mut lines = Vec::new();
   for (path, entry) in entries.iter().filter(|(p, _)| wanted(p)) {
     // A path that was asked for by name is told from where the command was run, as Git tells it.
-    let path = if only.is_some() && !by_path { std::borrow::Cow::Owned(repo.shown(path)) } else { std::borrow::Cow::Borrowed(path) };
-    if names {
-      lines.extend_from_slice(&quoted(&path, false));
-      lines.push(b'\n');
-    } else {
-      entry_line(&mut repo, &mut lines, &path, entry)?;
-    }
-    if lines.len() >= 64 << 10 {
-      out(&lines);
-      lines.clear();
-    }
+    let path = if !by_path { repo.shown(path) } else { path.clone() };
+    line(&mut repo, &mut lines, &path, entry)?;
   }
   out(&lines);
   Ok(0)

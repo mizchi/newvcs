@@ -297,10 +297,29 @@ impl GitIds {
 
   fn find(&self, by_git: bool, key: &[u8]) -> Option<&[u8]> {
     let (_, count) = self.sorted.as_ref()?;
-    let (mut lo, mut hi) = (0, *count);
+    let count = *count;
+    // The first eight bytes, as a number, settle nearly every comparison without a call to compare
+    // the rest.
+    let head = u64::from_be_bytes(key[..8].try_into().expect("eight bytes"));
+    let order = |at: usize| {
+      let pair = self.pair(by_git, at);
+      u64::from_be_bytes(pair[..8].try_into().expect("eight bytes")).cmp(&head).then_with(|| pair[8..key.len()].cmp(&key[8..]))
+    };
+    // Both ids are hashes, spread evenly: the key's first bytes say about where it is. The search
+    // starts in a window around there (a key is seldom more than half the square root of the
+    // count away from it), and in the whole table when the window turns out not to hold it.
+    let (mut lo, mut hi) = (0, count);
+    if count > 64 {
+      let guess = ((head as u128 * count as u128) >> 64) as usize;
+      let reach = count.isqrt().max(16);
+      let (from, to) = (guess.saturating_sub(reach), (guess + reach).min(count));
+      if (from == 0 || order(from - 1).is_lt()) && (to == count || order(to).is_gt()) {
+        (lo, hi) = (from, to);
+      }
+    }
     while lo < hi {
       let mid = (lo + hi) / 2;
-      match self.pair(by_git, mid)[..key.len()].cmp(key) {
+      match order(mid) {
         std::cmp::Ordering::Less => lo = mid + 1,
         std::cmp::Ordering::Greater => hi = mid,
         std::cmp::Ordering::Equal => return Some(&self.pair(by_git, mid)[key.len()..]),
@@ -1439,6 +1458,43 @@ mod tests {
     assert_eq!(store.roots.len(), 2010);
     assert_eq!(store.root_known(&id(7)), Some(Some(id(100_007))));
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The sorted table of Git ids is searched from where a key's first bytes say it is. Keys that
+  /// are not spread evenly (here half of them begin with a zero byte, all at one end of the
+  /// table as far as the guess knows) are found all the same, both ways, and ids it does not hold
+  /// are not.
+  #[test]
+  fn every_git_id_in_the_sorted_table_is_found_wherever_it_is() {
+    let mut pairs: Vec<(Id, GitOid)> = (0u32..20_000)
+      .map(|n| {
+        let (mut id, oid) = (*blake3::hash(&n.to_le_bytes()).as_bytes(), *blake3::hash(&(n + (1 << 20)).to_le_bytes()).as_bytes());
+        let mut oid: GitOid = oid[..20].try_into().unwrap();
+        if n % 2 == 0 {
+          (id[0], oid[0]) = (0, 0);
+        }
+        (id, oid)
+      })
+      .collect();
+    let mut table = vec![0u8; 16];
+    pairs.sort_unstable();
+    pairs.iter().for_each(|(id, oid)| table.extend_from_slice(&[&id[..], &oid[..]].concat()));
+    pairs.sort_unstable_by_key(|pair| pair.1);
+    pairs.iter().for_each(|(id, oid)| table.extend_from_slice(&[&oid[..], &id[..]].concat()));
+    let mut map = memmap2::MmapMut::map_anon(table.len()).unwrap();
+    map.copy_from_slice(&table);
+    let ids = GitIds { sorted: Some((map.make_read_only().unwrap(), pairs.len())), ..Default::default() };
+    for (id, oid) in &pairs {
+      assert_eq!(ids.git_of(id), Some(*oid));
+      assert_eq!(ids.of_git(oid), Some(*id));
+    }
+    let (mut absent, mut gone) = ([0u8; 32], [0xffu8; 20]);
+    for n in 0..256u32 {
+      absent[..4].copy_from_slice(&n.to_be_bytes());
+      gone[19] = n as u8;
+      assert_eq!(ids.git_of(&absent), None);
+      assert_eq!(ids.of_git(&gone), None);
+    }
   }
 
   fn temp(name: &str) -> PathBuf {

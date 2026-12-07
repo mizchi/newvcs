@@ -2756,3 +2756,13 @@ Then the cost the round left (mizchi/newvcs#63):
   where nv can read it as Git does, and the commit Git made from the files
   Git wrote; and a process nv waits for is no longer looked at every 5 ms.
   55 ms became 46 against Git's 26–28. `a_commit_with_nothing_staged_asks_git_only_to_make_it`.
+- **`nv git` slower than Git on the commands Git also runs** (mizchi/newvcs#57):
+  `ls-tree -r` kept every directory it read only to free them at the end,
+  and looked up each Git id with a binary search that called `memcmp` at
+  every step; `switch` and `reset --hard` looked at each file they wrote six
+  times. Now three, with what is left being what Git does not do (a cached
+  copy hashed before it is cloned, a temporary name and a rename, a look
+  after it for the index). `ls-tree -r` 6.9 ms became 5.5 against Git's
+  4.3, `switch` 52.6 became 44.6 against 39.2, `reset --hard` 46.8 became
+  41.6 against 29.5. Outputs compared byte for byte with the binary before
+  and with Git. `every_git_id_in_the_sorted_table_is_found_wherever_it_is`.
