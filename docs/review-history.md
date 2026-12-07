@@ -2731,3 +2731,16 @@ Each with a test that failed first (mizchi/newvcs#59, #62 and #64):
 macOS CI had failed since case 113 was written: its Git, 2.56, keeps no
 column for a root commit's `^` in a `blame` where no line shown has one.
 The case now reads those outputs with seven digits.
+
+Then the cost the round left (mizchi/newvcs#63):
+
+- **A workspace that sees part of the tree asked again for each content
+  on every sync** (Y5): the server did not know what was in view, so the
+  view took no contents with the answer to `since` and fetched them in a
+  second request. It now names what it sees (`under`), and the server
+  hands it those contents and no others. The same view, pushing, fetched
+  every content outside it that its history lacked, only to print Git's
+  id of the tip (300 KB of a file it does not see, in the test); it no
+  longer does. `a_view_catches_up_in_one_request_and_is_handed_only_what_it_sees`,
+  and the server refuses an `under` that is not a path in hex, or more
+  of them than a view may name.

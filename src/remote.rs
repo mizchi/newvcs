@@ -896,12 +896,11 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
-  let whole = ws.prefixes.is_empty();
-  let inline = if whole { format!("&inline={INLINE}") } else { String::new() };
+  let inline = inline_asked(&ws.prefixes);
   let (_, answer) =
     send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
-  let (answer, inlined) = with_contents(&answer, whole)?;
+  let (answer, inlined) = with_contents(&answer, !inline.is_empty())?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);
   let heard = || {
@@ -1292,7 +1291,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     *finished = Some(done.after(finished.take()));
   }
   let after = if joining { "-1".to_string() } else { ws.seq.to_string() };
-  let (status, answer, inlined) = since(&url, &name, &after, ws.prefixes.is_empty())?;
+  let (status, answer, inlined) = since(&url, &name, &after, &ws.prefixes)?;
   if joining && status == 404 {
     return Ok(Synced::default());
   }
@@ -1366,7 +1365,7 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
   if !find_place(store, ws, &url, &name)? {
     return Ok(Fetched { was, ..Default::default() });
   }
-  let (status, answer, inlined) = since(&url, &name, &ws.seq.to_string(), ws.prefixes.is_empty())?;
+  let (status, answer, inlined) = since(&url, &name, &ws.seq.to_string(), &ws.prefixes)?;
   if status != 200 {
     return Err(format!("the server refused to say where the ref is ({status})"));
   }
@@ -1434,19 +1433,40 @@ fn handed_over(pairs: &[&[u8]], framed: bool) -> Result<Contents> {
 
 /// How many bytes of contents, as the server keeps them, a workspace takes in the answer to
 /// `since`: over a network the request after it costs a round trip or two, which a megabyte
-/// costs too on a link of ten megabytes a second. A workspace with a view takes none: the server
-/// does not know what is in view.
+/// costs too on a link of ten megabytes a second.
 const INLINE: usize = 1 << 20;
+
+/// How many directories a view may name to the server for what it sees, and how long the list may
+/// be in hex (`UNDER_MAX` and `UNDER_HEX_MAX` in `server/src/index.ts`): a view of more takes no
+/// contents with the answer, and asks for those it wants after it.
+const UNDER_MAX: usize = 64;
+const UNDER_HEX_MAX: usize = 8192;
+
+/// What to add to a request whose answer may carry contents: how many bytes of them, and, for a
+/// workspace that sees part of the tree, what it sees (`under`), so that it is handed nothing else
+/// (seventeenth round, Y5: a view took none, and asked again for each). Empty where a view is too
+/// large to name.
+fn inline_asked(prefixes: &[Vec<u8>]) -> String {
+  if prefixes.len() > UNDER_MAX || prefixes.iter().map(|p| 2 * p.len()).sum::<usize>() > UNDER_HEX_MAX {
+    return String::new();
+  }
+  let mut asked = format!("&inline={INLINE}");
+  for prefix in prefixes {
+    asked.push_str("&under=");
+    asked.push_str(&hex(prefix));
+  }
+  asked
+}
 
 /// Ask where the ref is, and what came after position `after`: the answer, and the contents that
 /// came with it. A server from before `inline` answers with the head alone.
-fn since(url: &str, name: &str, after: &str, whole: bool) -> Result<(u16, serde_json::Value, Contents)> {
-  let inline = if whole { format!("&inline={INLINE}") } else { String::new() };
+fn since(url: &str, name: &str, after: &str, prefixes: &[Vec<u8>]) -> Result<(u16, serde_json::Value, Contents)> {
+  let inline = inline_asked(prefixes);
   let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={after}{inline}")), None)?;
   if status != 200 {
     return Ok((status, serde_json::Value::Null, Vec::new()));
   }
-  let (answer, contents) = with_contents(&answer, whole)?;
+  let (answer, contents) = with_contents(&answer, !inline.is_empty())?;
   Ok((status, answer, contents))
 }
 

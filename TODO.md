@@ -13,9 +13,8 @@
 - [ ] A watcher that stopped is not said by `nv status` (DA2); a workspace following `main` says
   "no branch", and `nv git log main` is ambiguous there (DA3); `rev-parse` of two revisions is
   refused, and a fresh fork inherits the note that a watcher ran (DA5).
-- [ ] A workspace that sees part of the tree asks for contents once more each sync (Y5); `nv
-  verify` once said "a parent without a git id" on a fork with hard-linked logs, not reproduced
-  (Y3).
+- [ ] `nv verify` once said "a parent without a git id" on a fork with hard-linked logs, not
+  reproduced (Y3).
 
 ## From dogfooding
 

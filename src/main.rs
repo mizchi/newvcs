@@ -968,7 +968,10 @@ fn run(args: &[String]) -> Result<()> {
           Err(why) => return Err(why),
         }
       };
-      let _ = remote::fetch_for_export(&mut store, &ws);
+      // As a push does: not by a workspace that sees part of the tree.
+      if ws.prefixes.is_empty() {
+        let _ = remote::fetch_for_export(&mut store, &ws);
+      }
       let git = |store: &mut Store, id: &newvcs::Id| {
         newvcs::git::git_id_of(store, id).map_or_else(|_| hex(id)[..12].to_string(), |oid| hex(&oid)[..7].to_string())
       };
@@ -1345,7 +1348,11 @@ fn run(args: &[String]) -> Result<()> {
       if landed > 0 && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
-        let _ = remote::fetch_for_export(&mut store, &ws);
+        // Not by a workspace that sees part of the tree, which would fetch what is outside its
+        // view to say an id: it says nv's, where the store cannot give Git's.
+        if ws.prefixes.is_empty() {
+          let _ = remote::fetch_for_export(&mut store, &ws);
+        }
         let tip = ws.pushed.map(|id| match newvcs::git::git_id_of(&mut store, &id) {
           Ok(oid) => hex(&oid)[..7].to_string(),
           Err(_) => format!("{} (nv's id)", &hex(&id)[..12]),

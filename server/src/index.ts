@@ -1,6 +1,6 @@
 // Routes to the repository's Durable Object:
 //
-//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1][&inline=B]
+//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1][&inline=B[&under=P...]]
 //                                     body: frames, M commits (one if not said) each on the one
 //                                     before, then, with `stated`, what the pusher says of the
 //                                     paths it changes that merge by union (JSON, `Attested`),
@@ -13,13 +13,16 @@
 //                                        `nv sync` would merge it, and lands; the answer names them.
 //                                        With `inline`, a push that lands is answered as `since` is,
 //                                        less the contents the push sent
-//   GET  /<owner>/<repo>/since/<ref>?after=N[&inline=B]
+//   GET  /<owner>/<repo>/since/<ref>?after=N[&inline=B[&under=P...]]
 //                                     -> { tip, seq, since: the commits after N } | 404. With
 //                                        `inline`, frames: that answer with `z: true`, and then up
 //                                        to B bytes (4 MiB at most) of the contents its commits
 //                                        name, as `fetch/objects?z=1` hands them over: the last
 //                                        version of each path first, then those between;
-//                                        and `direct`: the large ones, each fetched by itself
+//                                        and `direct`: the large ones, each fetched by itself.
+//                                        With `under=<path in hex>`, named once for each directory a
+//                                        client that sees part of the tree sees, only the contents
+//                                        of paths there and below (and so for a push's answer)
 //   POST /<owner>/<repo>/locate/<ref>         body: commit ids, 32 bytes each, newest first
 //                                     -> the first one the ref's history holds, and its position | 404
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
@@ -119,6 +122,11 @@ const INLINE_MAX = 1 << 20;
 /// itself, and one that sent it in a push's body is not taken at its word): it is named to fetch.
 const INLINE_FILE_MAX = 1 << 20;
 
+/// How many directories a client that sees part of the tree may name for what it sees (`under`),
+/// and how long the list may be, in hex. A view of more asks without contents, as before `under`.
+const UNDER_MAX = 64;
+const UNDER_HEX_MAX = 8192;
+
 function frames(bytes: Uint8Array): Uint8Array[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const out: Uint8Array[] = [];
@@ -194,7 +202,15 @@ async function readPacked(env: Env, found: Placed[], z: boolean): Promise<Uint8A
 /// itself is large and not among them, nor is a directory set whole or another repository's commit,
 /// nor what the asker `sent`. The large ones are named (`direct`), so that the asker fetches each
 /// by itself without first asking which they are.
-async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: number, sent: Set<string>): Promise<{ out: Placed[]; direct: string[] }> {
+async function inlined(
+  repo: DurableObjectStub<Repo>,
+  since: Step[],
+  budget: number,
+  sent: Set<string>,
+  under: string[],
+): Promise<{ out: Placed[]; direct: string[] }> {
+  // A client that sees part of the tree is handed what it sees: a path there, or one below it.
+  const seen_by = (path: string) => under.length === 0 || under.some((u) => path === u || path.startsWith(`${u}2f`));
   const last: Uint8Array[] = [];
   const between: Uint8Array[] = [];
   // What the asker sent is not handed back: a push that lands as it was asks the bucket nothing.
@@ -204,8 +220,9 @@ async function inlined(repo: DurableObjectStub<Repo>, since: Step[], budget: num
     for (const change of decode(step.bytes).changes) {
       const entry = change.entry;
       if (!entry || entry.mode === MODE_DIR || entry.mode === MODE_GITLINK || seen.has(hex(entry.id))) continue;
-      seen.add(hex(entry.id));
       const path = hex(change.path);
+      if (!seen_by(path)) continue;
+      seen.add(hex(entry.id));
       (paths.has(path) ? between : last).push(entry.id);
       paths.add(path);
     }
@@ -424,6 +441,15 @@ export default {
     const askedInline = url.searchParams.get("inline");
     if (askedInline !== null && !/^(0|[1-9][0-9]{0,15})$/.test(askedInline)) return json({ error: "`inline` is a number of bytes: a whole number, 0 or more" }, 400);
     const inline = askedInline !== null ? Math.min(Number(askedInline), INLINE_MAX) : null;
+    // And, from a client that sees part of the tree, the directories it sees, each a path in hex:
+    // contents elsewhere are not handed to it.
+    const under = url.searchParams.getAll("under");
+    if (
+      under.length > UNDER_MAX ||
+      under.reduce((n, u) => n + u.length, 0) > UNDER_HEX_MAX ||
+      under.some((u) => !/^(?:[0-9a-f]{2})+$/.test(u) || u.length > 2 * MAX_PATH)
+    )
+      return json({ error: `\`under\` is a path in lowercase hex, at most ${MAX_PATH} bytes, named at most ${UNDER_MAX} times` }, 400);
     const body = () => readBody(request, BODY);
     const bodyText = async () => new TextDecoder().decode(await body());
     // An answer that carries commits; with `inline`, frames: the answer, and then the contents its
@@ -431,7 +457,7 @@ export default {
     // request where a catch-up was two).
     const withContents = async (answer: object, since: Step[], sent: { id: Uint8Array }[]) => {
       if (inline === null) return json(answer);
-      const { out, direct } = await inlined(repo, since, inline, new Set(sent.map((c) => hex(c.id))));
+      const { out, direct } = await inlined(repo, since, inline, new Set(sent.map((c) => hex(c.id))), under);
       const contents = await readPacked(env, out, true);
       const head = direct.length > 0 ? { ...answer, z: true, direct } : { ...answer, z: true };
       return new Response(framed([new TextEncoder().encode(JSON.stringify(head)), ...contents]));

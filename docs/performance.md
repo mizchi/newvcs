@@ -225,8 +225,13 @@ the contents the commits in it name, up to 1 MiB as the server keeps them
 (`inline` in the protocol): the last version of each path first, then the
 versions between, which a workspace beside Git wants for Git's id of each
 commit. A large file (1 MiB and over) is never among them. A workspace with
-a view asks for none, since the server does not know what is in view; it
-asks for what it needs in a second request, as before. The client keeps
+a view names the directories it sees (`under`, up to 64 of them), and is
+handed the contents there and nothing else: a view catches up in one
+request too, and is not sent what is outside it. Before, it asked for
+none and then for each in a second request (seventeenth round: 35 ms of a
+127 ms sync on the local server). A view of more than 64 directories asks
+as before. Nor does a push from a view fetch what is outside it to say Git's
+id of the tip: where the store cannot give it, nv's id is said. The client keeps
 only a content that a commit of the answer names, under the id it hashes
 to (`tests/lying_server.rs`).
 

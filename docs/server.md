@@ -83,8 +83,9 @@ before:
   over a change it had never seen.
 - **A sync that brings small contents is one request, and so is a push
   put on a newer tip.** The answer carries up to 1 MiB of the contents its
-  commits name (`inline`); the client keeps only what a commit of the
-  answer names, under the id it hashes to. Two requests where one would
+  commits name (`inline`), and to a workspace that sees part of the tree
+  only those of paths it sees (`under`); the client keeps only what a
+  commit of the answer names, under the id it hashes to. Two requests where one would
   do cost a round trip and a connection each over a network
   ([Over a network](performance.md#over-a-network)).
 - **A push that is sent again gets the answer it got.** The server keeps,

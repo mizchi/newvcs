@@ -209,7 +209,27 @@ for (const bad of ["abc", "-1", "1e3", "01", "", "0x10"]) assert.equal((await fe
   const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { direct?: string[] };
   assert.ok(answer.length < 65536, `a file of 1 MiB went inline: ${answer.length} bytes`);
   assert.deepEqual(head.direct, [hex(blobIdOf(big))]);
+  // A client that sees part of the tree names what it sees, and is handed nothing else: not a
+  // path that merely begins with the same bytes as a directory it sees.
+  const seen = async (under: string[]) => {
+    const asked = under.map((u) => `&under=${u}`).join("");
+    const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=${from.seq}&inline=9999999999999999${asked}`)).arrayBuffer());
+    const length = new DataView(answer.buffer).getUint32(0, true);
+    return (JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { direct?: string[] }).direct ?? [];
+  };
+  assert.deepEqual(await seen([hex(text("big.bin"))]), [hex(blobIdOf(big))]);
+  assert.deepEqual(await seen([hex(text("bi"))]), [], "a path that begins as a directory does is not in it");
+  assert.deepEqual(await seen([hex(text("elsewhere")), hex(text("big.bin"))]), [hex(blobIdOf(big))]);
+  assert.deepEqual(await seen([hex(text("elsewhere"))]), []);
 }
+for (const bad of ["", "abc", "AB", "zz", "0", "61".repeat(1025)])
+  assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=10&under=${bad}`)).status, 400, `under=${bad.slice(0, 20)}`);
+assert.equal(
+  (await fetch(`${server}/${repo}/since/main?after=0&inline=10${"&under=61".repeat(65)}`)).status,
+  400,
+  "more directories named than a view may name",
+);
+assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=10${"&under=61".repeat(64)}`)).status, 200);
 // ---------------------------------------------------------------- names a file system takes for one
 const twins: [string, string][] = [
   ["README", "readme"],

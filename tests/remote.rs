@@ -5627,6 +5627,39 @@ fn a_sync_that_brings_small_contents_is_one_request() {
   assert!(said.contains("\nsmall\n"), "{said}");
 }
 
+/// A workspace that sees part of the tree catches up in one request as well: the server is told
+/// what is in view, and hands over the contents there and nothing outside it (seventeenth round,
+/// Y5: a view of `v/` asked again for each content, 35 ms of 127 on the local server). A push
+/// put on a newer tip is answered so too.
+#[test]
+fn a_view_catches_up_in_one_request_and_is_handed_only_what_it_sees() {
+  let Some((root, url)) = shared_file("view-inline") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main a >/dev/null && mkdir -p a/v a/o && echo 1 > a/v/x && echo 2 > a/o/y && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null && $NV clone {url} main c >/dev/null && $NV checkout c/.nv/store heads/main view v >/dev/null && $NV remote view {url} main >/dev/null && $NV sync view >/dev/null && echo 3 > a/v/x && head -c 300000 /dev/urandom | base64 > a/o/y && $NV commit a two >/dev/null && $NV push a >/dev/null && NV_TRACE_HTTP=1 $NV sync view && cat view/v/x && test ! -e view/o"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert_eq!(lines.len(), 1, "{said}");
+  assert!(lines[0].contains("GET /") && lines[0].contains("/since/main"), "{said}");
+  // What `o/y` became, some 400 KB, is not handed to a workspace that does not see it.
+  let bytes: usize = lines[0].split(", ").find_map(|p| p.strip_suffix(" bytes")).and_then(|n| n.parse().ok()).unwrap();
+  assert!(bytes < 20_000, "{said}");
+  assert!(said.lines().any(|l| l == "3"), "{said}");
+
+  let (code, said) = script(
+    &root,
+    "echo 4 > a/v/x && $NV commit a three >/dev/null && $NV push a >/dev/null && echo z > view/v/z && $NV commit view four >/dev/null && NV_TRACE_HTTP=1 $NV push view && cat view/v/x",
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("nv: http ")).collect();
+  assert_eq!(lines.len(), 1, "{said}");
+  assert!(lines[0].contains("POST /") && lines[0].contains("/push/main"), "{said}");
+  assert!(said.lines().any(|l| l == "4"), "{said}");
+}
+
 /// A push the server puts on a newer tip is one request too: what the others changed comes in
 /// the answer, and nothing is asked for after it.
 #[test]
