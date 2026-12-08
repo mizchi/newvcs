@@ -2323,3 +2323,35 @@ chmod +x .git/hooks/commit-msg"#,
   let (git, nv) = heads(&dir);
   assert_eq!(git, nv, "{said}");
 }
+
+/// A reviewer of the pull request: a hook took nv's path out of the commit and staged its own, and
+/// the publishing was killed once Git had moved HEAD. The next command told the commit from a
+/// user's by the paths nv gave it, found none of them in it, and left Git's index from before the
+/// commit: the user's next `git commit` would have taken the hook's change back.
+#[test]
+fn a_killed_commit_whose_hook_replaced_every_path_is_still_taken_in() {
+  let dir = adopted("hook-replaces-killed");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+git reset -q HEAD -- a.txt
+echo hook >> d/x.txt && git add d/x.txt
+H
+cat > .git/hooks/post-commit <<'H'
+#!/bin/sh
+step=$(ps -o ppid= -p $PPID | tr -d ' ')
+cmd=$(ps -o ppid= -p $step | tr -d ' ')
+kill -9 $cmd $step
+H
+chmod +x .git/hooks/*"#,
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  assert!(common::killed(&out), "{}", text(&out));
+  ok(&dir, "rm -f .git/hooks/pre-commit .git/hooks/post-commit");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  // The hook's change is in the commit and in Git's index; nv's edit, which the hook took out, is
+  // still on disk and nowhere else.
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt");
+}

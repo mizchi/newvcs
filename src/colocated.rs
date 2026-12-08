@@ -361,6 +361,7 @@ pub fn locked(root: &Path) -> Result<()> {
   wait_for_step(root)?;
   // A lock on Git's index that a publishing of nv's took and was killed holding: no step of one
   // is alive now, and the workspace is this command's, so it is nobody's.
+  repair_under_left_lock(root)?;
   let_go_of_index(root);
   clear_index_held(root);
   let dir = root.join(".git");
@@ -717,6 +718,7 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
     // What a publishing killed part-way left (seventeenth round, C6: kept until the next one, Git's
     // index lock refused the user's `git add` meanwhile): no step is alive, and the workspace is
     // this command's.
+    repair_under_left_lock(&ws.root)?;
     let_go_of_index(&ws.root);
     clear_index_held(&ws.root);
     clear_index_copies(&ws.root.join(".nv"));
@@ -1290,7 +1292,10 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   let before_text = before.clone().unwrap_or_else(|| "-".to_string());
   // What is about to be committed, on what, and whether all of the index is nv's to bring up to
   // the commit: should nobody live to do that, the next command does, from this.
-  let mut note = format!("{before_text} {how} {}\n", hex(message.trim().as_bytes())).into_bytes();
+  // And where HEAD's log stood: Git's index is nv's from here, so the first commit the log has after
+  // this is the step's, whatever a hook made of its paths.
+  let mark = log_mark(&dir);
+  let mut note = format!("{before_text} {how} {} {}:{}\n", hex(message.trim().as_bytes()), mark.len, mark.file.unwrap_or(0)).into_bytes();
   note.extend(
     std::fs::read(meta(&dir, "git-publishing"))
       .ok()
@@ -2061,15 +2066,7 @@ pub fn publish_step(args: &[String]) -> i32 {
 /// started on to where HEAD is now, under the message's subject. A hook's commit, or one of the
 /// developer's that made Git fail, is not that (twenty-second round).
 fn made_before_failing(dir: &Path, before: &str, from: LogMark, after: &str, message: &str) -> Option<String> {
-  use std::io::{Read, Seek};
-  use std::os::unix::fs::MetadataExt;
-  let mut log = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")).ok()?;
-  let meta = log.metadata().ok()?;
-  if from.file.is_some_and(|file| file != meta.ino()) || meta.len() < from.len {
-    return None;
-  }
-  let mut new = Vec::new();
-  log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).ok()?;
+  let new = logged_since(dir, from)?;
   let subject = message.trim().lines().next().unwrap_or_default().trim();
   let old = if before == "-" { "0".repeat(after.len()) } else { before.to_string() };
   let mut entries = new.split(|&b| b == b'\n').filter(|line| !line.is_empty());
@@ -2082,6 +2079,41 @@ fn made_before_failing(dir: &Path, before: &str, from: LogMark, after: &str, mes
   let (Some(was), Some(made)) = (ids.next(), ids.next()) else { return None };
   let said = said.strip_prefix("commit: ").or_else(|| said.strip_prefix("commit (initial): "))?;
   (was == old && made == after && said.trim() == subject).then(|| made.to_string())
+}
+
+/// What HEAD's log has had written since `from`, while it is still the file it was then.
+fn logged_since(dir: &Path, from: LogMark) -> Option<Vec<u8>> {
+  use std::io::{Read, Seek};
+  use std::os::unix::fs::MetadataExt;
+  let mut log = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")).ok()?;
+  let meta = log.metadata().ok()?;
+  if from.file.is_some_and(|file| file != meta.ino()) || meta.len() < from.len {
+    return None;
+  }
+  // Only what was written since: HEAD's log of a long-lived repository is long.
+  let mut new = Vec::new();
+  log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).ok()?;
+  Some(new)
+}
+
+/// The first commit of these lines of HEAD's log: a commit, or the first; never an amend, a merge
+/// or a cherry-pick of a hook's (`commit (amend)`, `commit (merge)`).
+fn first_commit_in(new: &[u8]) -> Option<String> {
+  for line in new.split(|&b| b == b'\n') {
+    let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+    let (ids, said) = (&line[..tab], &line[tab + 1..]);
+    let mut ids = ids.splitn(3, |&b| b == b' ');
+    let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
+    if said.starts_with(b"commit:") || said.starts_with(b"commit (initial):") {
+      return Some(String::from_utf8_lossy(made).into_owned());
+    }
+  }
+  None
+}
+
+/// The first commit HEAD's log has since `from`, if it is still the file it was.
+fn first_commit_since(dir: &Path, from: LogMark) -> Option<String> {
+  first_commit_in(&logged_since(dir, from)?)
 }
 
 /// How long HEAD's log is, and which file it is: the mark from which `made_by_commit` reads.
@@ -2111,30 +2143,12 @@ fn log_mark(dir: &Path) -> LogMark {
 /// it, HEAD reset under it, a Git killed after it moved the branch), or HEAD made on `before` by
 /// a Git that said it committed (a hook that changed the message).
 fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Option<&str>, message: &str) -> Option<String> {
-  if let Ok(mut log) = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")) {
-    use std::io::{Read, Seek};
-    use std::os::unix::fs::MetadataExt;
-    let same = log.metadata().is_ok_and(|meta| from.file.is_none_or(|file| file == meta.ino()) && meta.len() >= from.len);
-    if same {
-      // Only what was written since: HEAD's log of a long-lived repository is long.
-      let mut new = Vec::new();
-      if log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).is_err() {
-        return None;
-      }
-      for line in new.split(|&b| b == b'\n') {
-        let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
-        let (ids, said) = (&line[..tab], &line[tab + 1..]);
-        let mut ids = ids.splitn(3, |&b| b == b' ');
-        let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
-        // nv's commit is a commit, or the first; never an amend, a merge or a cherry-pick of a
-        // hook's (`commit (amend)`, `commit (merge)`).
-        if said.starts_with(b"commit:") || said.starts_with(b"commit (initial):") {
-          return Some(String::from_utf8_lossy(made).into_owned());
-        }
-      }
-      return None;
+  match logged_since(dir, from) {
+    Some(new) => return first_commit_in(&new),
+    None if dir.join(".git").join("logs").join("HEAD").exists() => {
+      crate::limits::trace_step("HEAD's log was written anew under the commit");
     }
-    crate::limits::trace_step("HEAD's log was written anew under the commit");
+    None => {}
   }
   let after = after.filter(|after| *after != before)?;
   let mut log = looking(git(dir));
@@ -2210,6 +2224,31 @@ fn repair(root: &Path) -> Result<()> {
   bring_index_up(root, None, false)
 }
 
+/// A publishing killed holding Git's index lock left it: nobody has written Git's index or made a
+/// commit since the note was written, so the first commit HEAD's log has after the mark the note
+/// keeps is the step's. That one is nv's, known by where it is and not by its message or its
+/// paths, which a hook may have changed whole (a reviewer of the pull request: a hook that took
+/// nv's path out of the commit and put its own in had it taken for the user's, and Git's index was
+/// left from before it). Run before the lock is let go of, as the one who now holds it.
+fn repair_under_left_lock(root: &Path) -> Result<()> {
+  if !std::fs::read(root.join(".git").join("index.lock")).is_ok_and(|said| said == INDEX_HELD) {
+    return Ok(());
+  }
+  let Ok(bytes) = std::fs::read(meta(root, "git-publishing")) else { return Ok(()) };
+  let first = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+  // Where HEAD's log stood when the note was written (a note of an older nv has none).
+  let Some(mark) = String::from_utf8_lossy(first).split(' ').nth(3).and_then(|mark| {
+    let (len, file) = mark.split_once(':')?;
+    Some(LogMark { len: len.parse().ok()?, file: Some(file.parse::<u64>().ok()?).filter(|&file| file != 0) })
+  }) else {
+    return Ok(());
+  };
+  match first_commit_since(root, mark) {
+    Some(made) => bring_index_up(root, Some(&made), true),
+    None => Ok(()),
+  }
+}
+
 /// `repair`; with `ours`, the caller knows that commit to be the one nv's publishing made, wherever
 /// Git is now; with `held`, Git's index lock is the caller's, and the index is brought up on a copy
 /// that takes its place before the lock is let go of.
@@ -2225,6 +2264,7 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
   let first = parts.next().map(|line| String::from_utf8_lossy(line).into_owned()).unwrap_or_default();
   let mut words = first.split(' ');
   let (before, how, said) = (words.next().unwrap_or_default(), words.next().unwrap_or("some"), words.next().unwrap_or_default());
+
   // When all of the index was nv's to commit, all of it is brought up to the commit: a hook may
   // have added paths of its own to what was committed.
   let paths: &[u8] = if how == "all" { b"" } else { parts.next().unwrap_or_default() };
