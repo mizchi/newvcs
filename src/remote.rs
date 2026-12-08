@@ -3000,8 +3000,12 @@ fn arrive_from(
       }
       Some(Outcome::Pending(wanted)) => {
         // The file as this workspace has it (merged with theirs, if theirs changed it): a
-        // difference from the new commit, as it was from the old.
-        if wanted != on_disk {
+        // difference from the new commit, as it was from the old. A directory set whole and not
+        // committed (a link) is on disk as the workspace has it, its files and all: nothing is
+        // written (twenty-sixth round: it was written as one file, its own files were in the way,
+        // and the sync, refused, was cut short for good).
+        let held_whole = wanted.is_some_and(|e| e.is_dir()) && wanted == at(store, head_root, &path)?;
+        if wanted != on_disk && !held_whole {
           match wanted {
             Some(entry) => {
               placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);

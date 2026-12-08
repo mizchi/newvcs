@@ -4181,6 +4181,22 @@ pub fn rebuild(store: &mut Store, ws: &mut Workspace, plan: &[(Id, Vec<u8>)], au
   if crate::colocated::shared(&ws.root) {
     return Err("rebuilding commits is not done beside Git: there, Git's own commands do it".to_string());
   }
+  // What a sync held out of a commit goes back into that commit when it is settled: made again
+  // before then, the commit is another, the note of what it was held out of names none, and a
+  // push would carry it without the files (twenty-sixth round).
+  let unsettled = unsettled(ws);
+  let waiting = if unsettled.is_empty() { settled_uncommitted(store, ws)? } else { Vec::new() };
+  if !unsettled.is_empty() || !waiting.is_empty() {
+    return Err(format!(
+      "{}: {}. Nothing was changed. `nv commit <dir>` with no message puts them back into the commits the sync held them out of; then the commits can be rebuilt",
+      if unsettled.is_empty() {
+        "these were settled and are not yet in the commit the last sync held them out of"
+      } else {
+        "these still hold both versions between markers, from the last sync, and are in none of the commits not pushed"
+      },
+      if unsettled.is_empty() { waiting.join(", ") } else { unsettled.join(", ") }
+    ));
+  }
   // What is not pushed has to have an end: the ref as last seen, or the commit the workspace was
   // made at. Without either it is the whole history, and nothing is made again of that.
   if ws.pushed.or(ws.start).is_none() {

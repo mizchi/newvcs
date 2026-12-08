@@ -466,6 +466,22 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   two.sync().unwrap();
   assert_eq!(two.read("third/all/README.md").as_deref(), Some("readme\n"));
   assert_eq!(two.read("third/all/lib/src/f29.rs").as_deref(), Some("pub fn f29() {}\n"));
+
+  // Twenty-sixth round: a link not committed yet is the writer's change like any other, and a
+  // sync puts it back on top of what arrives. It was written as one file, the directory's own
+  // files were in the way of it, and the workspace was stuck: every command named the sync that
+  // was cut short, and the sync refused again.
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "fourth/lib", &lib_name, "lib/src", AUTHOR).unwrap(), 31);
+  two.write("two.txt", "two\n");
+  two.commit("two: unrelated");
+  two.push().unwrap();
+  remote::sync(&mut one.store, &mut app, AUTHOR).unwrap();
+  assert_eq!(std::fs::read_to_string(root.join("ws-app/two.txt")).unwrap(), "two\n");
+  assert_eq!(std::fs::read_to_string(root.join("ws-app/fourth/lib/f3.rs")).unwrap(), "pub fn f3() {}\n");
+  workspace::commit(&mut one.store, &mut app, AUTHOR, "link it again", Look::Everywhere).unwrap().unwrap();
+  remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
+  two.sync().unwrap();
+  assert_eq!(two.read("fourth/lib/f3.rs").as_deref(), Some("pub fn f3() {}\n"));
 }
 
 /// A server, a repository with `shared.txt` of twenty lines, and peers of it on a new ref.
@@ -542,6 +558,51 @@ fn a_push_of_several_commits_cannot_write_over_what_landed_meanwhile() {
   assert_eq!(cat.read("b.txt").as_deref(), Some("b again\n"));
   ann.sync().unwrap();
   assert_eq!(ann.read("shared.txt").unwrap(), merged);
+}
+
+/// Twenty-sixth round: a rebuild while a sync's file was unsettled forgot which commit the file
+/// was held out of. The commit with no message that settles it was refused, and the push went
+/// ahead and landed the commit without the writer's change to the file.
+#[test]
+fn a_rebuild_waits_until_what_a_sync_held_out_is_settled_and_committed() {
+  let Some((root, url)) = shared_file("rebuild-unsettled") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("a.txt", "one\nann\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&ann, "shared.txt", 2, "ann's two");
+  ann.commit("ann: two");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 2, "bob's two");
+  bob.write("other.txt", "other\n");
+  bob.commit("bob: two, and other");
+  let synced = bob.sync().unwrap();
+  assert_eq!(synced.conflicts, vec!["shared.txt".to_string()]);
+  let chain = workspace::pending(&mut bob.store, &bob.ws).unwrap();
+  let last = chain.last().unwrap().0;
+  // Unsettled, and then settled and not committed: refused both times, and nothing made again.
+  for settled in [false, true] {
+    if settled {
+      let text = bob.read("shared.txt").unwrap();
+      let kept: String = text
+        .lines()
+        .filter(|l| !l.starts_with("<<<<<<<") && !l.starts_with("=======") && !l.starts_with(">>>>>>>"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+      bob.write("shared.txt", &kept);
+    }
+    let refused = workspace::rebuild(
+      &mut bob.store,
+      &mut bob.ws,
+      &[(last, b"author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nbob: again\n".to_vec())],
+      AUTHOR,
+    )
+    .unwrap_err();
+    assert!(refused.contains("shared.txt") && refused.contains("nv commit"), "{refused}");
+    assert_eq!(workspace::pending(&mut bob.store, &bob.ws).unwrap().last().unwrap().0, last);
+  }
+  assert!(bob.push().unwrap_err().contains("shared.txt"));
 }
 
 #[test]

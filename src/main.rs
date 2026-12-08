@@ -1776,8 +1776,9 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if !s.moved_under.is_empty() {
     text.push_str(&format!(
-      "\nyour commit is now on top of commits that change the same files: {}. Its message was written before them: what it says of what was there may not hold (`nv rebuild` writes it again)",
-      s.moved_under.join("; ")
+      "\nyour commit is now on top of commits that change the same files: {}. Its message was written before them: what it says of what was there may not hold (`nv rebuild` writes it again{})",
+      s.moved_under.join("; "),
+      if s.conflicts.is_empty() { "" } else { ", once the files below are settled and committed" }
     ));
   }
   // An edit not committed, put back on top, may have taken the lines both changed with it: such

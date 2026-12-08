@@ -521,11 +521,15 @@ mod tests {
     // nothing else in the commit may say what is below it.
     let removed = |path: &[u8]| (path.to_vec(), None);
     for below in [set(b"d/A", 0o100644), set(b"d/e/f", 0o120000), removed(b"d/x"), set(b"d/e", crate::manifest::MODE_DIR)] {
-      for changes in [vec![set(b"d", crate::manifest::MODE_DIR), below.clone()], vec![below.clone(), set(b"d", crate::manifest::MODE_DIR)]] {
+      for changes in [vec![set(b"d", crate::manifest::MODE_DIR), below.clone()], vec![below.clone(), set(b"d", crate::manifest::MODE_DIR)]]
+      {
         assert!(Commit::decode(&commit(changes)).is_err(), "{:?}", String::from_utf8_lossy(&below.0));
       }
     }
-    assert!(Commit::decode(&commit(vec![set(b"d", crate::manifest::MODE_DIR), set(b"dd/x", 0o100644), set(b"e", crate::manifest::MODE_DIR)])).is_ok());
+    assert!(
+      Commit::decode(&commit(vec![set(b"d", crate::manifest::MODE_DIR), set(b"dd/x", 0o100644), set(b"e", crate::manifest::MODE_DIR)]))
+        .is_ok()
+    );
     // A file put where a directory was, and the other way round, are one change each and fine.
     assert!(Commit::decode(&commit(vec![set(b"a", 0o100644), (b"a/x".to_vec(), None)])).is_ok());
     assert!(Commit::decode(&commit(vec![(b"a".to_vec(), None), set(b"a/x", 0o100644)])).is_ok());
