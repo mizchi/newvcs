@@ -3155,3 +3155,41 @@ of cases run (`tools/git-compat-allowlist.txt`); it is now.
   now holds the lock from its wait, and the step inherits it held. A test
   pauses a step before it runs: before, the second commit was made on the
   first's parent and the first came after it.
+- **What Git 2.56 says otherwise**, which macOS CI's Git had failed since
+  it moved to that version. Of three differences, nv now says what 2.56
+  does. A rename's score counts a last line with no line feed after it
+  (2.43's 61% is 79%); `blame` keeps a column for a boundary's `^` only
+  where a line shown is from one; and a `.gitmodules` whose `url` is a
+  curl URL is refused where `url_normalize` refuses it, or where it makes
+  a line feed once decoded (Git from 2.44 asks that, not
+  `credential_from_url`): `https://u@e.com@f/x`, `https://%00/x`,
+  `https::%0a://e` and `http://e.com/a%0` were taken. The server refuses
+  the same; 14 of the 2,712 cases moved. The case that holds nv to
+  2.56's output runs only on Git 2.56 or later (`# needs Git 2.56`, which
+  the harness now reads), and the fsck test judges by the old rule where
+  the Git here is older than 2.44, so both still pass beside Git 2.43.
+
+The two causes above were then put into the model of committing beside
+Git (`formal/colocated`), as choices whose absence it has to catch: a
+step started and not yet running holds the lock only where it was handed
+over (`step-lock-handed`; left out, an empty tree is committed in 19
+steps), and HEAD's log may be written anew at any moment (`log-anew`;
+left out, Git's index is left behind in 21). Each has a conformance case
+that breaks the build before its fix and holds after. Reading the log as
+the code does, the model found two more, each reproduced against nv
+before it was fixed:
+
+- **A commit of the developer's taken for nv's** (F8). A hook refused
+  nv's commit; `nv commit` let go of Git's index lock and only then read
+  HEAD's log for the commit, and a `git commit` made in between was the
+  first it found: nv brought the index up to it, called it its own and
+  printed its id. A step that ended of itself has said what it made; the
+  log is read only for one that was killed, and before the lock is let go
+  of (`a_commit_the_developer_made_after_the_step_is_not_taken_for_nvs`).
+- **A commit missed once the log was written anew** (F9), where the Git
+  that made it was killed after it moved the branch, or HEAD was reset
+  under it: only a Git that said it committed, on where the publishing
+  began, was believed, and Git's index was left before the commit. The
+  commit is now the nearest with nv's message above where the
+  publishing began, whatever Git said
+  (`a_commit_is_found_when_its_git_was_killed_after_the_log_was_written_anew`).

@@ -4394,11 +4394,14 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let names = blamed.iter().flatten().any(|(_, file, _)| *file != path);
   let longest = blamed.iter().flatten().map(|(_, file, _)| file.len()).max().unwrap_or(0);
   let digits = end.to_string().len();
+  // A column for a boundary's `^` is kept only where a line shown is from one (Git 2.56; Git
+  // 2.43 kept it always).
+  let marked = blamed[first..end].iter().flatten().any(|(_, _, root)| *root);
   let mut written = Vec::new();
   for (n, line) in textdiff::lines(&text).into_iter().enumerate().take(end).skip(first) {
     let Some((id, file, root)) = &blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
     let (oid, name, when) = &said[id];
-    let hash = if *root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + 1].to_string() };
+    let hash = if *root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + usize::from(marked)].to_string() };
     written.extend_from_slice(hash.as_bytes());
     if names {
       written.push(b' ');

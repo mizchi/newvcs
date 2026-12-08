@@ -38,17 +38,6 @@ mkdir y.o && echo x > y.o/x && git add y.o && git commit -q -m one
 echo '*.o' > .gitignore && git add .gitignore && git commit -q -m ig
 rm -r y.o && echo f > y.o
 echo '== add of an ignored file where a directory was'; git add y.o; echo "exit $?"; git status --porcelain; git diff --cached --name-status
-# The score of a rename: a last line with no line feed after it is not a span Git counts.
-cd .. && git init -q -b main sim && cd sim
-printf 'line 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r' > r
-printf 'X\nthe same last line, long enough to matter' > x
-printf 'line 1 of s\nline 2 of s\nline 3 of s\nline 4 of s\nline 5 of s\n' > s
-git add . && git commit -q -m base
-git mv r q && printf 'LINE 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r' > q
-git mv x y && printf 'Y\nthe same last line, long enough to matter' > y
-git mv s t && printf 'LINE 1 of s\nline 2 of s\nline 3 of s\nline 4 of s\nline 5 of s' > t
-git add . && git commit -q -m moved
-echo '== renames'; git diff HEAD~ HEAD | grep -E '^(similarity|rename|deleted|new)'; git show --format= --name-status HEAD
 # A file the index let go of (`rm --cached`) that the rules leave out is not the index's to
 # remove: a hard reset to a commit without it leaves it, as it leaves one the rules take.
 cd .. && git init -q -b main letgo && cd letgo

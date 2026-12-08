@@ -1,5 +1,6 @@
 //! What Git's `fsck` holds the two files it reads from a tree to: `.gitmodules` and
-//! `.gitattributes`, under any name a file system takes for them (Git 2.43, `fsck.c`). A Git
+//! `.gitattributes`, under any name a file system takes for them (Git 2.56, `fsck.c` and
+//! `submodule-config.c`). A Git
 //! remote that checks what it is pushed (GitHub does) refuses a history that breaks one of these,
 //! and a `.gitmodules` that breaks one is how submodules were made to run commands. The server
 //! holds a push to the same (`server/src/fsck.ts`), and a client what it takes from a server:
@@ -142,12 +143,145 @@ fn url_ok(url: &[u8]) -> bool {
     .find_map(|prefix| url.strip_prefix(*prefix))
     .or_else(|| [&b"http://"[..], b"https://", b"ftp://", b"ftps://"].iter().any(|prefix| url.starts_with(prefix)).then_some(url));
   match curl {
-    Some(curl) => credential_ok(curl),
+    #[cfg(test)]
+    Some(curl) if BEFORE_2_44.get() => credential_ok(curl),
+    Some(curl) => url_normalize(c_str(curl)).is_some_and(|normal| !c_str(&url_decode(&normal)).contains(&b'\n')),
     None => true,
   }
 }
 
-/// `credential_from_url_gently`, quietly, and a host that is not empty.
+#[cfg(test)]
+thread_local! {
+  /// Judge a curl URL as Git before 2.44 did, to compare with an older Git's `fsck`.
+  static BEFORE_2_44: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `url_normalize` (Git's urlmatch.c), or `None` where it refuses the URL: a scheme of a
+/// letter and then letters, digits, `+`, `.` and `-`, before `://`; a user and password with
+/// valid `%XX` escapes; a host (none only for `file:`) of letters, digits and `.-_[:]`; a
+/// port of digits from 1 to 65535; a path whose `..` always has a segment to take away, with
+/// valid escapes, as the rest after it has. Escapes are written in capitals, what need not be
+/// escaped is not, and what must be is.
+fn url_normalize(url: &[u8]) -> Option<Vec<u8>> {
+  const RESERVED: &[u8] = b":/?#[]@!$&'()*+,;=";
+  // `append_normalized_escapes`, with nothing extra to escape and the reserved left escaped.
+  fn escapes(out: &mut Vec<u8>, from: &[u8]) -> Option<()> {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut at = 0;
+    while at < from.len() {
+      let (mut ch, mut was) = (from[at], false);
+      at += 1;
+      if ch == b'%' {
+        let (high, low) = (hex(*from.get(at)?)?, hex(*from.get(at + 1)?)?);
+        ch = high << 4 | low;
+        at += 2;
+        was = true;
+      }
+      if ch <= 0x1f || ch >= 0x7f || b" <>\"%{}|\\^`".contains(&ch) || (was && RESERVED.contains(&ch)) {
+        out.extend_from_slice(format!("%{ch:02X}").as_bytes());
+      } else {
+        out.push(ch);
+      }
+    }
+    Some(())
+  }
+  let scheme = url.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+.-".contains(b)).count();
+  if scheme == 0 || !url[0].is_ascii_alphabetic() || url.get(scheme..scheme + 3) != Some(b"://") {
+    return None;
+  }
+  let mut norm: Vec<u8> = url[..scheme + 3].to_ascii_lowercase();
+  let mut url = &url[scheme + 3..];
+  let slash = |u: &[u8]| u.iter().position(|b| b"/?#".contains(b)).unwrap_or(u.len());
+  if let Some(at) = url.iter().position(|&b| b == b'@').filter(|&at| at < slash(url)) {
+    escapes(&mut norm, &url[..at])?;
+    norm.push(b'@');
+    url = &url[at + 1..];
+  }
+  let end = slash(url);
+  let host = !(url.is_empty() || b":/?#".contains(&url[0]));
+  if !host && !norm.starts_with(b"file:") {
+    return None;
+  }
+  // The port starts at the last `:` before the path that no `]` follows.
+  let colon = url[..end].iter().rposition(|&b| b == b':' || b == b']').filter(|&at| url[at] == b':').unwrap_or(end);
+  if !host && colon < end && colon + 1 != end {
+    return None;
+  }
+  if url[..colon].iter().any(|b| !(b.is_ascii_alphanumeric() || b".-_[:]".contains(b))) {
+    return None;
+  }
+  norm.extend(url[..colon].iter().map(u8::to_ascii_lowercase));
+  if colon < end {
+    // Leading zeros go, but for the last of a port of nothing else.
+    let given = &url[colon + 1..end];
+    let zeros = given.iter().take_while(|&&b| b == b'0').count();
+    let port = if zeros == given.len() && zeros > 0 { &given[zeros - 1..] } else { &given[zeros..] };
+    let default = (port == b"80" && norm.starts_with(b"http:")) || (port == b"443" && norm.starts_with(b"https:"));
+    if !(port.is_empty() || default) {
+      let number: u32 = if port.len() <= 5 && port.iter().all(u8::is_ascii_digit) {
+        std::str::from_utf8(port).ok()?.parse().ok()?
+      } else if port.iter().all(u8::is_ascii_digit) {
+        0
+      } else {
+        return None;
+      };
+      if number == 0 || number > 65535 {
+        return None;
+      }
+      norm.push(b':');
+      norm.extend_from_slice(port);
+    }
+  }
+  url = &url[end..];
+  let path_start = norm.len();
+  norm.push(b'/');
+  if url.first() == Some(&b'/') {
+    url = &url[1..];
+  }
+  loop {
+    let seg_start = norm.len();
+    let next = slash(url);
+    let mut skip_slash = false;
+    escapes(&mut norm, &url[..next])?;
+    if &norm[seg_start..] == b"." {
+      if seg_start == path_start + 1 {
+        norm.truncate(norm.len() - 1);
+        skip_slash = true;
+      } else {
+        norm.truncate(norm.len() - 2);
+      }
+    } else if &norm[seg_start..] == b".." {
+      let mut prev = norm.len() - 3;
+      if prev == path_start {
+        return None;
+      }
+      prev -= 1;
+      while norm[prev] != b'/' {
+        prev -= 1;
+      }
+      if prev == path_start {
+        norm.truncate(prev + 1);
+        skip_slash = true;
+      } else {
+        norm.truncate(prev);
+      }
+    }
+    url = &url[next..];
+    if url.first() != Some(&b'/') {
+      break;
+    }
+    url = &url[1..];
+    if !skip_slash {
+      norm.push(b'/');
+    }
+  }
+  escapes(&mut norm, url)?;
+  Some(norm)
+}
+
+/// `credential_from_url_gently`, quietly, and a host that is not empty: how Git before 2.44
+/// judged a curl URL.
+#[cfg(test)]
 fn credential_ok(url: &[u8]) -> bool {
   let Some(proto_end) = url.windows(3).position(|w| w == b"://").filter(|&at| at > 0) else { return false };
   let cp = &url[proto_end + 3..];
@@ -425,9 +559,45 @@ mod tests {
     assert!(crate::manifest::unrecordable(b"a/.gitattributes", Some(0o100644)).is_none());
   }
 
+  #[test]
+  fn a_curl_url_is_what_git_s_url_normalize_takes_with_no_line_feed_in_it() {
+    // Git 2.44 and later (`check_submodule_url` in submodule-config.c), as macOS CI's Git 2.56
+    // judged them; the first five were taken by Git 2.43, which asked `credential_from_url`.
+    for (url, ok) in [
+      (&b"https://%00/x"[..], false),
+      (b"https://u@e.com@f/x", false),
+      (b"https::%0a://e", false),
+      (b"http://e.com/a%0", false),
+      (b"ftp://e.com:0/x", false),
+      (b"https://e.com/x", true),
+      (b"https://@e.com", true),
+      (b"https://E.COM:443/a/./b/../c", true),
+      (b"https://e.com/%00", true),
+      (b"https://e.com/%250a", true),
+      (b"https://e.com/..", false),
+      (b"https://e.com/a/../..", false),
+      (b"https://e.com:65535/", true),
+      (b"https://e.com:65536/", false),
+      (b"https://e.com:/", true),
+      (b"https://[::1]:8/x", true),
+      (b"https://e.com/%0a", false),
+      (b"https://e.com?%0a", false),
+      (b"https://e.com#x%0A", false),
+      (b"https://u%0a@e.com/x", false),
+      (b"https://u:p@/x", false),
+      (b"https://", false),
+      (b"http::https://e.com", true),
+      (b"https://e.com/a b", true),
+      (b"https://e.com/a\nb", false),
+      (b"https://e.com/a\0\nb", true),
+    ] {
+      assert_eq!(url_ok(url), ok, "{}", String::from_utf8_lossy(url));
+    }
+  }
+
   /// The cases both sides are held to: `.gitmodules` and `.gitattributes` put together from
-  /// pieces by a fixed sequence, each judged by Git's own `fsck` (Git 2.43) and by `content_said`,
-  /// which have to agree. Written to `tests/dotfile-cases.txt`, which `server/test/fsck.test.ts`
+  /// pieces by a fixed sequence, each judged by Git's own `fsck` and by `content_said`, which have
+  /// to agree (by Git's rule before 2.44 for a curl URL, where the Git here is older). Written to `tests/dotfile-cases.txt`, which `server/test/fsck.test.ts`
   /// reads: what the server refuses is what a client refuses. `NV_WRITE_CASES=1` writes it anew.
   #[test]
   fn what_is_refused_of_the_files_git_reads_is_what_git_s_fsck_refuses() {
@@ -611,17 +781,26 @@ mod tests {
         .collect();
       cases.iter().map(|case| refused.contains(&crate::hex(&crate::git::git_hash("blob", case)))).collect()
     };
+    // A Git before 2.44 judged a curl URL by another rule: compared with one, nv judges by that
+    // rule. The list holds what nv says by the newest rule, which the server is held to.
+    let version = std::process::Command::new("git").arg("--version").output().unwrap().stdout;
+    let version = String::from_utf8_lossy(&version).split_whitespace().nth(2).unwrap_or_default().to_string();
+    let mut numbers = version.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    let older = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) < (2, 44);
     let mut listed = String::new();
     let mut differ = Vec::new();
     for (kind, name, cases) in [(Dotfile::Modules, ".gitmodules", &modules), (Dotfile::Attributes, ".gitattributes", &attributes)] {
       let git = verdicts(name, cases);
       for (case, git) in cases.iter().zip(git) {
+        BEFORE_2_44.set(older);
         let ours = content_said(name.as_bytes(), kind, case).is_some();
+        BEFORE_2_44.set(false);
+        let newest = content_said(name.as_bytes(), kind, case).is_some();
         if ours != git {
-          differ.push(format!("{name} {:?}: Git {}, here {}", String::from_utf8_lossy(case), git, ours));
+          differ.push(format!("{name} {:?}: Git {version} {}, here {}", String::from_utf8_lossy(case), git, ours));
         }
         let hex: String = case.iter().map(|b| format!("{b:02x}")).collect();
-        listed.push_str(&format!("{} {hex} {}\n", if kind == Dotfile::Modules { "m" } else { "a" }, u8::from(git)));
+        listed.push_str(&format!("{} {hex} {}\n", if kind == Dotfile::Modules { "m" } else { "a" }, u8::from(newest)));
       }
     }
     assert!(

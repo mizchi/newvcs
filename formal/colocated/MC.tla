@@ -16,4 +16,8 @@ NvCommitLoggedOwn == nvOwn = {}
 EndedAfterNvCommit == ~(cmd.pc = "end" /\ cmd.i = 2 /\ nvMade # {})
 FollowTookNoted == ~(cmd.pc = "check" /\ cmd.i = 2 /\ nvOwn # {} /\ point \in nvMade)
 IndexBroughtUpByStep == ~(step.pc = "letgo" /\ ~note.on /\ nvMade # {} /\ step.how = "some")
+StepBegunAlone == ~(step.pc = "begun" /\ cmd.pc = "dead")
+FoundInLogAnew == ~(step.made \in nvMade /\ step.mark.gen # hlog.gen)
+DevLoggedBeforeCommitLooks == ~(cmd.pc = "after" /\ hlog.gen = cmd.mark.gen /\ \E i \in 1..Len(hlog.ent) : i > cmd.mark.len /\ commits[hlog.ent[i]].by = "dev")
+KilledGitFoundAnew == ~(sgit.pc = "dead" /\ sgit.made # NoC /\ step.made = sgit.made /\ step.mark.gen # hlog.gen)
 =============================================================================

@@ -686,6 +686,52 @@ fn a_commit_is_found_when_heads_log_is_rewritten_under_it() {
   assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
 }
 
+/// A step that ended has said whether it made a commit: what HEAD's log says after it let go of
+/// Git's index lock is somebody else's to write (found by the model, `log-held`). A hook refused
+/// nv's commit and left a process that commits as the developer once the lock goes, and holds
+/// the step's output open meanwhile: nv took that commit for its own, and said it published it.
+#[test]
+fn a_commit_the_developer_made_after_the_step_is_not_taken_for_nvs() {
+  let dir = adopted("log-held");
+  ok(
+    &dir,
+    "cat > .git/hooks/pre-commit <<'HOOK'
+#!/bin/sh
+[ -n \"$NV_PUBLISHING\" ] || exit 0
+( unset GIT_INDEX_FILE NV_PUBLISHING
+  while [ -e .git/index.lock ]; do sleep 0.02; done
+  git commit -q --no-verify --allow-empty -m developer; sleep 1 ) &
+echo 'refused by the hook' >&2; exit 1
+HOOK
+chmod +x .git/hooks/pre-commit",
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  let developer = ok(&dir, "git log -1 --format=%s%n%H");
+  assert!(developer.starts_with("developer\n"), "{developer}");
+  let id = developer.lines().nth(1).unwrap();
+  assert!(!out.status.success() && !text(&out).contains(id), "{}", text(&out));
+  assert!(text(&out).contains("refused by the hook"), "{}", text(&out));
+  // The edit is still nv's to publish, on the developer's commit.
+  let said = ok(&dir, "rm .git/hooks/pre-commit && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\ndeveloper", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+}
+
+/// Once HEAD's log has been written anew, a commit is found by nv's message, whether or not the
+/// Git that made it lived to say so (found by the model, `anew-message`): a Git killed after it
+/// moved the branch was taken for no commit, and Git's index was left before it.
+#[test]
+fn a_commit_is_found_when_its_git_was_killed_after_the_log_was_written_anew() {
+  let dir = adopted("anew-message");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -n \"$NV_PUBLISHING\" ] || exit 0\\ngit reflog expire --expire=all --all\\nkill -9 $PPID\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit",
+  );
+  let said = ok(&dir, "echo agent >> a.txt && echo new > new.txt && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "agent", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+}
+
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the
 /// command leaves the step committing. The next command waits for that step before it asks
 /// whether a Git is running: a lock of Git's that is there while the step lives is the step's

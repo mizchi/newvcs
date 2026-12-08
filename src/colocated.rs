@@ -1327,10 +1327,6 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     drop(step_held);
     out
   };
-  // The step has ended, and the Git it started with it (they held its output open): whatever it
-  // held of Git's is nobody's now. Killed, it left Git's index lock, and the commit Git went on to
-  // make was never brought into the index (round 18).
-  let_go_of_index(&dir);
   let said = |out: &std::process::Output| {
     use std::os::unix::process::ExitStatusExt;
     match (said(out), out.status.signal()) {
@@ -1340,11 +1336,18 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   };
   let (branch, after) = git_head(&dir);
   // The commit the step made, as it noted it: not merely where HEAD is now, which a hook may have
-  // moved (twentieth round).
-  // A step killed before it noted the commit, while its Git went on to make it, noted nothing: the
-  // commit is found as the step finds it.
+  // moved (twentieth round). A step that ended of itself looked, and noted a commit if it made
+  // one. A step killed before it noted the commit, while its Git went on to make it, noted
+  // nothing: the commit is found as the step finds it, and before Git's index lock is let go of,
+  // since a `git commit` after that writes HEAD's log too (found by the model: a commit the
+  // developer made then was taken for nv's).
+  let killed = committed.status.code().is_none();
   let made = published_on(&dir, before.as_deref())
-    .or_else(|| made_by_commit(&dir, &before_text, log_from, committed.status.code().unwrap_or(0), after.as_deref(), message));
+    .or_else(|| killed.then(|| made_by_commit(&dir, &before_text, log_from, 0, after.as_deref(), message)).flatten());
+  // The step has ended, and the Git it started with it (they held its output open): whatever it
+  // held of Git's is nobody's now. Killed, it left Git's index lock, and the commit Git went on to
+  // make was never brought into the index (round 18).
+  let_go_of_index(&dir);
   crate::limits::trace_step(&format!("command: step ended {:?}, made {made:?}", committed.status));
   if made.is_none() {
     // No commit came, and the step that could have made one has ended: nothing is half done, and
@@ -1910,9 +1913,10 @@ fn log_mark(dir: &Path) -> LogMark {
 ///
 /// Where Git keeps no log of HEAD, or the log is no longer the file it was (Git expires old
 /// entries by writing it anew, in the background after a commit or a `gc`, and the commit's own
-/// entry may go with them), a commit Git said it made on `before` (`-` for none): HEAD's, or, a
-/// few commits down HEAD's first parents, one whose message begins with `message` (a hook that
-/// committed after it).
+/// entry may go with them), a commit a few down HEAD's first parents and not at or below
+/// `before` (`-` for none): one whose message begins with `message` (a hook that committed after
+/// it, HEAD reset under it, a Git killed after it moved the branch), or HEAD made on `before` by
+/// a Git that said it committed (a hook that changed the message).
 fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Option<&str>, message: &str) -> Option<String> {
   if let Ok(mut log) = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")) {
     use std::io::{Read, Seek};
@@ -1937,15 +1941,20 @@ fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Opt
     }
     crate::limits::trace_step("HEAD's log was written anew under the commit");
   }
-  let after = after.filter(|after| code == 0 && *after != before)?;
-  let out = looking(git(dir)).args(["log", "--first-parent", "-n", "8", "--format=%H%x00%P%x00%B%x1e", after]).output().ok()?;
+  let after = after.filter(|after| *after != before)?;
+  let mut log = looking(git(dir));
+  log.args(["log", "--first-parent", "-n", "8", "--format=%H%x00%P%x00%B%x1e", after]);
+  if before != "-" {
+    log.arg(format!("^{before}"));
+  }
+  let out = log.output().ok()?;
   let text = String::from_utf8_lossy(&out.stdout);
   for (n, record) in text.split('\x1e').map(|r| r.trim_start_matches('\n')).filter(|r| !r.is_empty()).enumerate() {
     let mut fields = record.splitn(3, '\0');
     let (Some(id), Some(parents), Some(said)) = (fields.next(), fields.next(), fields.next()) else { continue };
     let parent = parents.split(' ').next().unwrap_or_default();
     let on_before = parent == before || (before == "-" && parent.is_empty());
-    if on_before && (n == 0 || said.trim().starts_with(message.trim())) {
+    if said.trim().starts_with(message.trim()) || (n == 0 && code == 0 && on_before) {
       return Some(id.to_string());
     }
   }

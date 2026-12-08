@@ -18,10 +18,9 @@ git add u.rs && git commit -q -m u
 git commit -q -am u2
 echo '== show u'; git show --format= HEAD
 # One line added to a long run of equal lines that goes on past 1,024 bytes of a common tail:
-# the diff of `show` puts it at the end of the run, the one of `blame` where its look stops.
+# the diff of `show` puts it at the end of the run (`blame` of it is in case 122).
 { echo a; for i in $(seq 1 1500); do echo x; done; echo end; } > v.txt
 git add v.txt && git commit -q -m v
 { echo a; for i in $(seq 1 1501); do echo x; done; echo end; } > v.txt
 git commit -q -am v2
 echo '== show v'; git show --format= HEAD
-echo '== blame v'; git blame v.txt | cut -c1-8 | uniq -c

@@ -18,7 +18,7 @@ if start < 0:
 data = json.loads(text[start:text.index("\n", start)])
 # idealis lists a state's values in the order of the variables' names.
 names = sorted(["commits", "head", "index", "disk", "lock", "devc", "own", "ownLock", "note", "pubd", "point", "nvOwn",
-                "cmd", "step", "sgit", "ghost", "nvMade", "devN", "kills", "missed"])
+                "hlog", "cmd", "step", "sgit", "ghost", "nvMade", "devN", "kills", "missed"])
 
 
 def val(v):
@@ -62,11 +62,13 @@ def show(name, v, state):
     if name == "cmd":
         return f"{v['i']}:{v['pc']}" + (f" how={v['how']}" if v["how"] else "") + (f" before=#{v['before']}" if v["before"] else "")
     if name == "step":
-        return f"{v['pc']}" + (f" code={v['code']}" if v["code"] else "")
+        return f"{v['pc']}" + (f" code={v['code']}" if v["code"] else "") + (f" made=#{v['made']}" if v.get("made") else "")
     if name == "sgit":
         return f"{v['pc']}" + (f" parent=#{v['parent']} [{tree(v['tree'])}]" if v["parent"] else "") + (f" made=#{v['made']}" if v["made"] else "") + (f" code={v['code']}" if v["code"] else "")
     if name == "head":
         return f"#{v}"
+    if name == "hlog":
+        return f"log {v['gen']}: " + (" ".join(f"#{c}" for c in v["ent"]) or "empty")
     return str(v)
 
 

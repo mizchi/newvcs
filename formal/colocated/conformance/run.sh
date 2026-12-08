@@ -4,7 +4,7 @@
 # left out), run as Git and nv commands; it says whether nv does what the design says there.
 here="$(cd "$(dirname "$0")" && pwd)"
 : "${NV:?NV names the nv binary}"
-cases="${*:-held-up staged-locked repair-held knows-commit follow-line wait-git-alive}"
+cases="${*:-held-up staged-locked repair-held knows-commit follow-line wait-git-alive step-lock-handed log-anew log-held anew-message}"
 broken=0
 for c in $cases; do
   out="$(sh "$here/$c.sh" 2>&1)"; status=$?

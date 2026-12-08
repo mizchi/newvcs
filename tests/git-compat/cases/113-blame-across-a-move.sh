@@ -5,9 +5,9 @@
 git init -q -b main repo && cd repo
 t=1700000100
 tick() { t=$((t + 60)); export GIT_COMMITTER_DATE="$t -0500" GIT_AUTHOR_DATE="$t +0900"; }
-# Where no line shown is a root commit's, Git from 2.56 keeps no column for its mark (`^`), and
-# Git before it (and nv, which prints 2.43's) does: those outputs are read with seven digits,
-# which both print (docs/git.md). Where one is shown, both keep the column.
+# Where no line shown is a root commit's, Git from 2.56 (and nv) keeps no column for its mark
+# (`^`), and Git before it does: those outputs are read with seven digits, which all print
+# (docs/git.md; case 122 holds nv to 2.56's). Where one is shown, all keep the column.
 unmarked() { sed -E 's/^([0-9a-f]{7})[0-9a-f]? /\1 /'; }
 printf 'a\nb\nc\nd\ne\nf\n' > old.txt && printf 'x\ny\n' > keep.txt && printf '1\n2\n3\n4\n' > other.txt
 tick; git add -A && git commit -q -m base

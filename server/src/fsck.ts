@@ -1,5 +1,5 @@
 // What Git's fsck holds the two files it reads from a tree to, `.gitmodules` and
-// `.gitattributes` (Git 2.43): `src/fsck.rs` of nv on the other side, both held to Git's own fsck
+// `.gitattributes` (Git 2.56): `src/fsck.rs` of nv on the other side, both held to Git's own fsck
 // by `tests/dotfile-cases.txt`. A Git remote that checks what it is pushed refuses a history that
 // breaks one of these, and a `.gitmodules` that breaks one is how submodules were made to run
 // commands; the refs here are exported to Git.
@@ -115,39 +115,121 @@ function urlOk(url: Uint8Array): boolean {
     }
     return !(ups > 0 && (next[0] === 0x3a || next[0] === 0x2f));
   }
-  for (const prefix of ["http::", "https::", "ftp::", "ftps::"]) if (startsWith(url, prefix)) return credentialOk(url.subarray(prefix.length));
-  for (const prefix of ["http://", "https://", "ftp://", "ftps://"]) if (startsWith(url, prefix)) return credentialOk(url);
+  for (const prefix of ["http::", "https::", "ftp::", "ftps::"]) if (startsWith(url, prefix)) return curlOk(url.subarray(prefix.length));
+  for (const prefix of ["http://", "https://", "ftp://", "ftps://"]) if (startsWith(url, prefix)) return curlOk(url);
   return true;
 }
 
-/// `credential_from_url_gently`, quietly, and a host that is not empty.
-function credentialOk(url: Uint8Array): boolean {
-  let protoEnd = -1;
-  for (let i = 0; i + 3 <= url.length; i++) {
-    if (url[i] === 0x3a && url[i + 1] === 0x2f && url[i + 2] === 0x2f) {
-      protoEnd = i;
+/// A curl URL as Git from 2.44 takes one: `url_normalize` takes it, and no line feed is in
+/// what it makes once decoded.
+function curlOk(url: Uint8Array): boolean {
+  const normal = urlNormalize(cStr(url));
+  return normal !== null && !cStr(urlDecode(normal)).includes(10);
+}
+
+const alnum = (b: number) => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+const lower = (b: number) => (b >= 0x41 && b <= 0x5a ? b + 0x20 : b);
+const among = (b: number, chars: string) => chars.includes(String.fromCharCode(b));
+
+/// `url_normalize` (Git's urlmatch.c), or null where it refuses the URL; as `url_normalize` in
+/// `src/fsck.rs`, which says what it takes.
+function urlNormalize(url: Uint8Array): Uint8Array | null {
+  const reserved = ":/?#[]@!$&'()*+,;=";
+  const hexOf = (b: number | undefined) => (b === undefined ? -1 : b >= 0x30 && b <= 0x39 ? b - 0x30 : b >= 0x41 && b <= 0x46 ? b - 0x37 : b >= 0x61 && b <= 0x66 ? b - 0x57 : -1);
+  const norm: number[] = [];
+  const escapes = (from: Uint8Array): boolean => {
+    for (let at = 0; at < from.length; ) {
+      let ch = from[at++]!;
+      let was = false;
+      if (ch === 0x25) {
+        const [high, low] = [hexOf(from[at]), hexOf(from[at + 1])];
+        if (high < 0 || low < 0) return false;
+        ch = (high << 4) | low;
+        at += 2;
+        was = true;
+      }
+      if (ch <= 0x1f || ch >= 0x7f || among(ch, ' <>"%{}|\\^`') || (was && among(ch, reserved))) {
+        norm.push(0x25, ...new TextEncoder().encode(ch.toString(16).toUpperCase().padStart(2, "0")));
+      } else norm.push(ch);
+    }
+    return true;
+  };
+  const slash = (u: Uint8Array) => {
+    const at = u.findIndex((b) => b === 0x2f || b === 0x3f || b === 0x23);
+    return at < 0 ? u.length : at;
+  };
+  let scheme = 0;
+  while (scheme < url.length && (alnum(url[scheme]!) || among(url[scheme]!, "+.-"))) scheme++;
+  const isAlpha = (b: number | undefined) => b !== undefined && alnum(b) && !(b >= 0x30 && b <= 0x39);
+  if (scheme === 0 || !isAlpha(url[0]) || url[scheme] !== 0x3a || url[scheme + 1] !== 0x2f || url[scheme + 2] !== 0x2f) return null;
+  for (const b of url.subarray(0, scheme + 3)) norm.push(lower(b));
+  let rest = url.subarray(scheme + 3);
+  const at = rest.indexOf(0x40);
+  if (at >= 0 && at < slash(rest)) {
+    if (!escapes(rest.subarray(0, at))) return null;
+    norm.push(0x40);
+    rest = rest.subarray(at + 1);
+  }
+  const startsWithNorm = (text: string) => [...text].every((c, i) => norm[i] === c.charCodeAt(0));
+  const end = slash(rest);
+  const host = !(rest.length === 0 || among(rest[0]!, ":/?#"));
+  if (!host && !startsWithNorm("file:")) return null;
+  let colon = end;
+  for (let i = end - 1; i >= 0; i--) {
+    if (rest[i] === 0x3a || rest[i] === 0x5d) {
+      if (rest[i] === 0x3a) colon = i;
       break;
     }
   }
-  if (protoEnd <= 0) return false;
-  const cp = url.subarray(protoEnd + 3);
-  const at = cp.indexOf(0x40);
-  const colon = cp.indexOf(0x3a);
-  let slash = cp.findIndex((b) => b === 0x2f || b === 0x3f || b === 0x23);
-  if (slash < 0) slash = cp.length;
-  const parts: Uint8Array[] = [url.subarray(0, protoEnd)];
-  let host: Uint8Array;
-  if (at >= 0 && at < slash) {
-    if (colon >= 0 && colon < at) {
-      parts.push(urlDecode(cp.subarray(0, colon)), urlDecode(cp.subarray(colon + 1, at)));
-    } else parts.push(urlDecode(cp.subarray(0, at)));
-    host = urlDecode(cp.subarray(at + 1, slash));
-  } else host = urlDecode(cp.subarray(0, slash));
-  let path = cp.subarray(slash);
-  while (path[0] === 0x2f) path = path.subarray(1);
-  if (path.length > 0) parts.push(urlDecode(path));
-  parts.push(host);
-  return cStr(host).length > 0 && parts.every((part) => !cStr(part).includes(10));
+  if (!host && colon < end && colon + 1 !== end) return null;
+  for (const b of rest.subarray(0, colon)) if (!(alnum(b) || among(b, ".-_[:]"))) return null;
+  for (const b of rest.subarray(0, colon)) norm.push(lower(b));
+  if (colon < end) {
+    const given = rest.subarray(colon + 1, end);
+    let zeros = 0;
+    while (zeros < given.length && given[zeros] === 0x30) zeros++;
+    const port = zeros === given.length && zeros > 0 ? given.subarray(zeros - 1) : given.subarray(zeros);
+    const text = new TextDecoder("latin1").decode(port);
+    const isDefault = (text === "80" && startsWithNorm("http:")) || (text === "443" && startsWithNorm("https:"));
+    if (!(port.length === 0 || isDefault)) {
+      if (![...port].every((b) => b >= 0x30 && b <= 0x39)) return null;
+      const number = port.length <= 5 ? Number(text) : 0;
+      if (number === 0 || number > 65535) return null;
+      norm.push(0x3a, ...port);
+    }
+  }
+  rest = rest.subarray(end);
+  const pathStart = norm.length;
+  norm.push(0x2f);
+  if (rest[0] === 0x2f) rest = rest.subarray(1);
+  for (;;) {
+    const segStart = norm.length;
+    const next = slash(rest);
+    let skipSlash = false;
+    if (!escapes(rest.subarray(0, next))) return null;
+    const segment = String.fromCharCode(...norm.slice(segStart));
+    if (segment === ".") {
+      if (segStart === pathStart + 1) {
+        norm.length -= 1;
+        skipSlash = true;
+      } else norm.length -= 2;
+    } else if (segment === "..") {
+      let prev = norm.length - 3;
+      if (prev === pathStart) return null;
+      prev--;
+      while (norm[prev] !== 0x2f) prev--;
+      if (prev === pathStart) {
+        norm.length = prev + 1;
+        skipSlash = true;
+      } else norm.length = prev;
+    }
+    rest = rest.subarray(next);
+    if (rest[0] !== 0x2f) break;
+    rest = rest.subarray(1);
+    if (!skipSlash) norm.push(0x2f);
+  }
+  if (!escapes(rest)) return null;
+  return Uint8Array.from(norm);
 }
 
 /// `url_decode_mem`: what is before the first `:` as it is, `%xx` decoded after it, but for

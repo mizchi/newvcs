@@ -467,8 +467,9 @@ What the fifteenth round's server reviewer asked to have written down:
   not a command; of `.gitattributes`, no line is 2,048 bytes or longer
   and the file is 100 MB at most. `server/src/fsck.ts` on this side and
   `src/fsck.rs` on the client's agree on 2,712 files made from pieces,
-  and both agree with Git 2.43's own `fsck` on each
-  (`tests/dotfile-cases.txt`). A client holds what a server hands it to
+  and both agree with Git 2.56's own `fsck` on each
+  (`tests/dotfile-cases.txt`; a Git before 2.44 took 14 of them that
+  `url_normalize` refuses, such as `https://u@e.com@f/x`). A client holds what a server hands it to
   the same, before it writes. A directory handed over whole is checked
   for the names, not for the contents of the files below it (see
   `limitations.md`).

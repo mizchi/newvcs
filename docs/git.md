@@ -403,14 +403,16 @@ all of Git has it by keeping Git in the directory.
   took 911 (medians of 11, release builds). Splitting each version into
   lines had been half of `blame`'s time; it is `memchr` now. Following a
   file across a move costs the diff of the commit that made it, as in Git.
-- Where Git's words or columns changed between versions, nv's are Git
-  2.43's: `blame` keeps a column for a boundary's `^` when no line shown
-  is from one (Git 2.56 does not, and prints the ids a character
-  shorter), and `config --get --unset` says "only one action at a time"
-  (2.56: "options '--get' and '--unset' cannot be used together"). The
-  cases avoid these lines, or read the ids of such a `blame` with seven
-  digits (case 113, which macOS CI's Git 2.56 failed until it did), so
-  that they pass under both.
+- Where Git's output changed between versions, nv's is the newest Git's
+  it has been held to (2.56, macOS CI's): `blame` keeps a column for a
+  boundary's `^` only where a line shown is from one (2.43 kept it
+  always, and printed the other ids a character longer), and a rename's
+  score counts a last line with no line feed after it (2.43 did not: a
+  rename it scored 61% is 79%). Case 122 holds nv to these and runs only
+  on Git 2.56 or later (`# needs Git 2.56`; the harness passes over it
+  elsewhere). One difference is left as 2.43 has it: `config --get
+  --unset` says "only one action at a time" (2.56: "options '--get' and
+  '--unset' cannot be used together"), and the cases avoid that line.
 
 ## Sharing a directory with Git
 

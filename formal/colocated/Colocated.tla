@@ -17,7 +17,10 @@
 (* and `git merge` take `.git/index.lock` and give it back in one step;    *)
 (* `git commit` takes it, reads HEAD, and later moves the branch only if   *)
 (* it is still where it read it (a ref transaction), then gives the lock   *)
-(* back; `git reset --soft` takes no lock on the index at all.             *)
+(* back; `git reset --soft` takes no lock on the index at all. Git may    *)
+(* write HEAD's log anew at any moment (`git reflog expire`, `git gc`, the *)
+(* maintenance Git runs in the background after a commit), and the entries *)
+(* it drops may include the one nv's commit just wrote.                    *)
 (*                                                                         *)
 (* Paths: `a` is what nv publishes (an agent's edit, on disk), `s` is the  *)
 (* developer's to stage, `q` is what a side branch `git merge` brings      *)
@@ -28,7 +31,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS
   Cmds,      \* nv's commands, one after the other: a sequence of "commit" and "look" (a command that
              \* only runs `follow`, as any command of nv's, or the hook after a tool's write, does first)
-  DevActs,   \* the developer's Git commands: a subset of {"add-a", "add-s", "commit", "reset-soft", "merge"}
+  DevActs,   \* the developer's Git commands: a subset of {"add-a", "add-s", "commit", "reset-soft", "merge",
+             \* "expire"} ("expire": HEAD's log written anew without its entries, by Git on its own)
   MaxDev,    \* how many of them the developer runs, at most
   MaxKills,  \* kills of nv's processes (the command, the step, the step's Git), in all
   Refusals,  \* TRUE: a hook of Git's may refuse nv's commit
@@ -44,7 +48,7 @@ CONSTANTS
              \*                  holds the copy nv built for it (round 18)
              \*  "published"     the step notes the commit it made, for whoever lives to take it in
              \*                  (round 16)
-             \* Proposed, not in the code (see README.md):
+             \* Proposed by this model, and in the code since round 20 (see README.md):
              \*  "staged-locked" whether the developer has anything staged is read once the lock is held
              \*  "repair-held"   a command that finds nv's lock left behind with a commit made brings
              \*                  the index up before it lets go of the lock
@@ -54,6 +58,23 @@ CONSTANTS
              \*  "follow-line"   a command that finds a commit a publishing noted on the line Git is on
              \*                  takes it for nv's, whatever it was made on, not only when made on where
              \*                  nv and Git last agreed
+             \* Found by CI on macOS after round 21 (f3c5592, dc03ffa):
+             \*  "step-lock-handed" the command holds the step's lock from its wait for an earlier step,
+             \*                  and the step it starts inherits it held: no step lives without it. Left
+             \*                  out, the step takes the lock only once it runs
+             \*  "log-anew"      the commit is found in HEAD's log only while the log is the file it
+             \*                  was, and no shorter; written anew, it is found down HEAD's first
+             \*                  parents (HEAD, made on where the publishing began, or a commit of nv's
+             \*                  made there). Left out, the log is read past the mark, whatever it is
+             \* Proposed by this model then, and in the code since (see README.md):
+             \*  "log-held"      `commit` asks HEAD's log for the commit only of a step that was killed,
+             \*                  and only while it still holds Git's index lock: a step that ended on its
+             \*                  own noted any commit it made, and once the lock is let go of, a `git
+             \*                  commit` of the developer's may write to the log
+             \*  "anew-message"  with HEAD's log written anew, the commit is the nearest down HEAD's
+             \*                  first parents with nv's message that is not where the publishing began
+             \*                  or below it, whatever Git's exit code (a Git killed after it moved the
+             \*                  branch) and whatever it was made on (a `git reset --soft` under it)
 
 NoC == 0          \* no commit
 P == {"a", "s", "q"}
@@ -77,10 +98,12 @@ VARIABLES
   note,     \* `.nv/git-publishing`: [on, before, how]
   pubd,     \* `.nv/git-published`: [on, before, after]
   point,    \* `.nv/git-synced`: the commit nv and Git last agreed on
+  hlog,     \* HEAD's log: [gen (which file it is), ent (the commits `git commit` wrote to it, in order;
+            \* the entries of resets and merges are left out, as nothing of nv's takes them)]
   nvOwn,    \* the commits nv logged as the workspace's own
   \* nv's processes; what each holds in memory is lost when it is killed.
-  cmd,      \* [i (of Cmds), pc, how, before, after]
-  step,     \* [pc, how, before, code, from]
+  cmd,      \* [i (of Cmds), pc, how, before, after, copied, mark (of HEAD's log), found ("log-held")]
+  step,     \* [pc, how, before, code, from, copied, mark, made]
   sgit,     \* [pc, how, parent, tree, code, made]
   \* What the invariants follow, and nothing reads.
   ghost,    \* Git's index as the developer's commands would have it, with nv's commit made at the
@@ -88,7 +111,7 @@ VARIABLES
   nvMade,   \* the commits the step's Git made
   devN, kills, missed
 
-vars == <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn,
+vars == <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, hlog,
           cmd, step, sgit, ghost, nvMade, devN, kills, missed>>
 
 Tree(c) == commits[c].tree
@@ -102,6 +125,32 @@ Off == [on |-> FALSE, before |-> NoC, how |-> "", after |-> NoC, t |-> T0, paren
 
 \* Whether the developer has anything staged: Git's index is not its commit's.
 HowNow == IF index = Tree(head) THEN "all" ELSE "some"
+
+\* Whether a step holds the step's lock (`publishing.lock`): what the next publishing waits for,
+\* and what `bring_index_up` asks to know whether a step can still make the commit. Started and
+\* not yet running (`publish-step-begun`), a step holds it only if it was handed it held.
+StepHolds == Alive(step) /\ (step.pc # "begun" \/ "step-lock-handed" \in Design)
+
+\* `log_mark`: how long HEAD's log is, and which file it is.
+Mark == [gen |-> hlog.gen, len |-> Len(hlog.ent)]
+NoMark == [gen |-> 0, len |-> 0]
+
+\* `made_by_commit(before, mark, code)`: the commit Git's commit made, if it made one. The first
+\* commit written to HEAD's log since the mark; with "log-anew", only while the log is the file it
+\* was and no shorter. Written anew, a commit Git said (exit 0) it made: HEAD, if made on `before`,
+\* or else the nearest commit with nv's message (in the model, of nv's) down HEAD's first parents
+\* made on `before` (the second parents in the model are the side branch's, where no commit of
+\* nv's is). With "anew-message", the nearest with nv's message not at or below `before`, whatever
+\* the exit code.
+MadeBy(m, code, before) ==
+  IF "log-anew" \notin Design \/ (m.gen = hlog.gen /\ Len(hlog.ent) >= m.len)
+  THEN IF Len(hlog.ent) > m.len THEN hlog.ent[m.len + 1] ELSE NoC
+  ELSE IF head = before THEN NoC
+  ELSE IF code = 0 /\ commits[head].p1 = before THEN head
+  ELSE IF code # 0 /\ "anew-message" \notin Design THEN NoC
+  ELSE LET f == {c \in commits[head].up : commits[c].by = "nv" /\
+                   IF "anew-message" \in Design THEN c \notin commits[before].up ELSE commits[c].p1 = before}
+       IN IF f = {} THEN NoC ELSE CHOOSE c \in f : \A d \in f : d <= c
 
 ---------------------------------------------------------------------------
 
@@ -118,9 +167,11 @@ Init ==
   /\ note = Off
   /\ pubd = Off
   /\ point = 1
+  /\ hlog = [gen |-> 0, ent |-> <<>>]
   /\ nvOwn = {}
-  /\ cmd = [i |-> 0, pc |-> "end", how |-> "", before |-> NoC, after |-> NoC, copied |-> NoC]
-  /\ step = [pc |-> "none", how |-> "", before |-> NoC, code |-> 0, from |-> NoC, copied |-> NoC]
+  /\ cmd = [i |-> 0, pc |-> "end", how |-> "", before |-> NoC, after |-> NoC, copied |-> NoC, mark |-> NoMark, found |-> NoC]
+  /\ step = [pc |-> "none", how |-> "", before |-> NoC, code |-> 0, from |-> NoC, copied |-> NoC, mark |-> NoMark,
+            made |-> NoC]
   /\ sgit = [pc |-> "none", how |-> "", parent |-> NoC, tree |-> T0, code |-> 0, made |-> NoC]
   /\ ghost = T0
   /\ nvMade = {}
@@ -153,7 +204,7 @@ Repair(held) ==
   IF ~note.on THEN UNCHANGED <<index, note, pubd>>
   ELSE IF ~Ours(note)
        \* No commit, or not this publishing's: the note goes, once no step can still make one.
-       THEN /\ note' = IF Alive(step) THEN note ELSE Off
+       THEN /\ note' = IF StepHolds THEN note ELSE Off
             /\ UNCHANGED <<index, pubd>>
        ELSE /\ pubd' = IF "published" \in Design THEN [Off EXCEPT !.on = TRUE, !.before = note.before, !.after = head] ELSE pubd
             /\ IF ~held /\ lock # "free"
@@ -169,9 +220,10 @@ Repair(held) ==
 CmdStart ==
   /\ ~Alive(cmd)
   /\ cmd.i < Len(Cmds)
-  /\ cmd' = [i |-> cmd.i + 1, pc |-> "fwait", how |-> "", before |-> NoC, after |-> NoC, copied |-> NoC]
+  /\ cmd' = [i |-> cmd.i + 1, pc |-> "fwait", how |-> "", before |-> NoC, after |-> NoC, copied |-> NoC, mark |-> NoMark,
+             found |-> NoC]
   /\ disk' = IF Cmds[cmd.i + 1] = "commit" THEN [disk EXCEPT ![Mine] = cmd.i + 1] ELSE disk
-  /\ UNCHANGED <<commits, head, index, lock, devc, own, ownLock, note, pubd, point, nvOwn,
+  /\ UNCHANGED <<commits, head, index, lock, devc, own, ownLock, note, pubd, point, nvOwn, hlog,
                  step, sgit, ghost, nvMade, devN, kills, missed>>
 
 Go(pc) == cmd' = [cmd EXCEPT !.pc = pc]
@@ -188,7 +240,7 @@ CmdStep ==
         \* while that Git holds nv's copy ("wait-git"); then what a publishing killed part-way left:
         \* Git's index lock if nv's, and nv's copies.
         /\ cmd.pc = "fwait"
-        /\ ~Alive(step)
+        /\ ~StepHolds
         /\ "wait-git" \in Design => ~(Alive(sgit) /\ (ownLock \/ "wait-git-alive" \in Design))
         /\ lock' = IF lock = "nv" /\ "repair-held" \notin Design THEN "free" ELSE lock
         /\ own' = Off
@@ -221,9 +273,11 @@ CmdStep ==
                 /\ UNCHANGED missed
         /\ lock' = IF lock = "nv" THEN "free" ELSE lock
         /\ UNCHANGED <<commits, head, index, disk, devc, own, ownLock, note, pubd, point, nvOwn, step, sgit, ghost, nvMade>>
-     \/ \* An earlier publishing still making its commit is waited for; `repair`; nv's copies cleared.
+     \/ \* An earlier publishing still making its commit is waited for (its lock; with
+        \* "step-lock-handed", held from here on and handed to the step this command starts);
+        \* `repair`; nv's copies cleared.
         /\ cmd.pc = "steplock"
-        /\ ~Alive(step)
+        /\ ~StepHolds
         /\ Repair(FALSE)
         /\ own' = Off
         /\ ownLock' = FALSE
@@ -259,10 +313,14 @@ CmdStep ==
            ELSE /\ index' = [index EXCEPT ![Mine] = disk[Mine]] /\ UNCHANGED own
         /\ Go("spawn")
         /\ UNCHANGED <<commits, head, disk, lock, devc, ownLock, note, pubd, point, nvOwn, step, sgit, ghost, nvMade, missed>>
-     \/ \* The step started: the lock is its to let go of now.
+     \/ \* HEAD's log marked, and the step started: the lock is its to let go of now. (The model has one
+        \* step at a time: without "step-lock-handed", a step started and not yet running is waited
+        \* for here, where the code would start a second.)
         /\ cmd.pc = "spawn"
-        /\ step' = [pc |-> "run", how |-> cmd.how, before |-> cmd.before, code |-> 0, from |-> NoC, copied |-> cmd.copied]
-        /\ Go("wait")
+        /\ ~Alive(step)
+        /\ step' = [pc |-> "begun", how |-> cmd.how, before |-> cmd.before, code |-> 0, from |-> NoC, copied |-> cmd.copied,
+                    mark |-> NoMark, made |-> NoC]
+        /\ cmd' = [cmd EXCEPT !.pc = "wait", !.mark = Mark]
         /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, sgit, ghost, nvMade, missed>>
      \/ \* The step has ended, and the Git it started with it (they held its output open).
         /\ cmd.pc = "wait"
@@ -270,16 +328,24 @@ CmdStep ==
         /\ Go("letgo")
         /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, step, sgit, ghost, nvMade, missed>>
      \/ \* Whatever the step held of Git's is nobody's now (`let_go_of_index`); with "repair-held",
-        \* the index is brought up first.
+        \* the index is brought up first. With "log-held", HEAD's log is read first, for a step killed
+        \* while nv held the lock.
         /\ cmd.pc = "letgo"
         /\ Repair("repair-held" \in Design /\ lock = "nv")
         /\ lock' = IF lock = "nv" THEN "free" ELSE lock
-        /\ Go("after")
+        /\ cmd' = [cmd EXCEPT !.pc = "after",
+                              !.found = IF step.pc = "dead" /\ lock = "nv" THEN MadeBy(cmd.mark, 0, cmd.before) ELSE NoC]
         /\ UNCHANGED <<commits, head, disk, devc, own, ownLock, point, nvOwn, step, sgit, ghost, nvMade, missed>>
      \/ \* Where Git is now: no commit came, and nothing is half done; or the commit, after `repair`.
+        \* With "knows-commit", the commit is the one the step noted, or else the one HEAD's log says
+        \* Git made (`made_by_commit`, with the step's exit code: 0 for a step killed), read now or,
+        \* with "log-held", before the lock was let go of.
         /\ cmd.pc = "after"
-        /\ LET after == IF "knows-commit" \in Design
-                        THEN IF pubd.on /\ pubd.before = cmd.before THEN pubd.after ELSE cmd.before
+        /\ LET code == IF step.pc = "dead" THEN 0 ELSE step.code
+               made == IF "log-held" \in Design THEN cmd.found ELSE MadeBy(cmd.mark, code, cmd.before)
+               after == IF "knows-commit" \in Design
+                        THEN IF pubd.on /\ pubd.before = cmd.before THEN pubd.after
+                             ELSE IF made # NoC THEN made ELSE cmd.before
                         ELSE head
            IN IF after = cmd.before
               THEN /\ note' = Off
@@ -302,24 +368,31 @@ CmdStep ==
 (* The step (`publish_step`), in a session of its own.                     *)
 
 SGo(pc) == step' = [step EXCEPT !.pc = pc]
+SGoMade(pc, made) == step' = [step EXCEPT !.pc = pc, !.made = made]
 Note(before, after) == IF "published" \in Design THEN [Off EXCEPT !.on = TRUE, !.before = before, !.after = after] ELSE pubd
 
 StepStep ==
   /\ Alive(step)
-  /\ \/ \* Its Git started, with nv's copy for an index.
+  /\ \/ \* (`publish-step-begun`) The step's lock: handed to it held, or taken now.
+        /\ step.pc = "begun"
+        /\ SGo("run")
+        /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, cmd, sgit, ghost, nvMade>>
+     \/ \* HEAD's log marked, and its Git started, with nv's copy for an index.
         /\ step.pc = "run"
         /\ sgit' = [pc |-> "read", how |-> step.how, parent |-> NoC, tree |-> T0, code |-> 0, made |-> NoC]
-        /\ SGo("waitgit")
+        /\ step' = [step EXCEPT !.pc = "waitgit", !.mark = Mark]
         /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, cmd, ghost, nvMade>>
      \/ /\ step.pc = "waitgit"
         /\ ~Alive(sgit)
         /\ step' = [step EXCEPT !.pc = "after", !.code = IF sgit.pc = "dead" THEN 137 ELSE sgit.code]
         /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, cmd, sgit, ghost, nvMade>>
      \/ \* Where Git is. Moved, the commit is nv's, whoever lives to take it in; where all of the
-        \* index was nv's and its Git wrote the copy, the copy is Git's index.
+        \* index was nv's and its Git wrote the copy, the copy is Git's index. With "knows-commit",
+        \* the commit is the one HEAD's log says its Git made (`made_by_commit`).
         /\ step.pc = "after"
-        /\ LET after == IF "knows-commit" \in Design
-                        THEN IF sgit.made # NoC THEN sgit.made ELSE step.before
+        /\ LET made == MadeBy(step.mark, step.code, step.before)
+               after == IF "knows-commit" \in Design
+                        THEN IF made # NoC THEN made ELSE step.before
                         ELSE head
                written == "written-check" \notin Design \/ (step.code = 0 /\ ~ownLock)
            IN IF after # step.before
@@ -327,8 +400,8 @@ StepStep ==
                    /\ IF step.how = "all" /\ written /\ own.on
                       THEN /\ index' = own.t
                            /\ own' = Off
-                           /\ SGo("rmnote")
-                      ELSE /\ SGo(IF "held-up" \in Design THEN "upread" ELSE "oldletgo")
+                           /\ SGoMade("rmnote", after)
+                      ELSE /\ SGoMade(IF "held-up" \in Design THEN "upread" ELSE "oldletgo", after)
                            /\ UNCHANGED <<index, own>>
               ELSE /\ SGo("letgo")
                    /\ UNCHANGED <<index, own, pubd>>
@@ -342,7 +415,7 @@ StepStep ==
         \* nv's if it was made on where the publishing began.
         /\ step.pc = "upread"
         /\ IF note.on /\ head # note.before
-              /\ (IF "knows-commit" \in Design THEN head = sgit.made ELSE commits[head].p1 = note.before)
+              /\ (IF "knows-commit" \in Design THEN head = step.made ELSE commits[head].p1 = note.before)
            THEN /\ pubd' = Note(note.before, head)
                 /\ step' = [step EXCEPT !.pc = "upwrite", !.from = head]
            ELSE /\ SGo("letgo") /\ UNCHANGED pubd
@@ -377,7 +450,7 @@ StepStep ==
         /\ ownLock' = FALSE
         /\ SGo("end")
         /\ UNCHANGED <<commits, head, index, disk, devc, note, pubd, point, nvOwn, cmd, sgit, ghost, nvMade>>
-  /\ UNCHANGED <<devN, kills, missed>>
+  /\ UNCHANGED <<hlog, devN, kills, missed>>
 
 ---------------------------------------------------------------------------
 (* The step's Git: `git commit` with GIT_INDEX_FILE set to nv's copy.      *)
@@ -398,28 +471,29 @@ GitStep ==
                                    !.tree = IF sgit.how # "some" /\ "own-index" \in Design /\ ~own.on
                                             THEN [p \in P |-> Gone] ELSE [base EXCEPT ![Mine] = disk[Mine]]]
         /\ ownLock' = own.on
-        /\ UNCHANGED <<commits, head, index, own, ghost, nvMade>>
+        /\ UNCHANGED <<commits, head, index, own, ghost, nvMade, hlog>>
      \/ \* A hook refuses: the copy's lock rolled back.
         /\ sgit.pc = "hook"
         /\ Refusals
         /\ sgit' = [sgit EXCEPT !.pc = "end", !.code = 1]
         /\ ownLock' = FALSE
-        /\ UNCHANGED <<commits, head, index, own, ghost, nvMade>>
+        /\ UNCHANGED <<commits, head, index, own, ghost, nvMade, hlog>>
      \/ /\ sgit.pc = "hook"
         /\ GGo("cas")
-        /\ UNCHANGED <<commits, head, index, own, ownLock, ghost, nvMade>>
-     \/ \* The branch moved, only if it is where Git read it.
+        /\ UNCHANGED <<commits, head, index, own, ownLock, ghost, nvMade, hlog>>
+     \/ \* The branch moved, only if it is where Git read it, and the move written to HEAD's log.
         /\ sgit.pc = "cas"
         /\ IF head = sgit.parent
            THEN /\ commits' = Append(commits, Commit(sgit.parent, NoC, sgit.tree, "nv", {step.before, step.copied}))
                 /\ head' = NewId
+                /\ hlog' = [hlog EXCEPT !.ent = Append(@, NewId)]
                 /\ nvMade' = nvMade \cup {NewId}
                 /\ ghost' = [ghost EXCEPT ![Mine] = sgit.tree[Mine]]
                 /\ sgit' = [sgit EXCEPT !.pc = "idx", !.made = NewId]
                 /\ UNCHANGED ownLock
            ELSE /\ sgit' = [sgit EXCEPT !.pc = "end", !.code = 128]
                 /\ ownLock' = FALSE
-                /\ UNCHANGED <<commits, head, ghost, nvMade>>
+                /\ UNCHANGED <<commits, head, ghost, nvMade, hlog>>
         /\ UNCHANGED <<index, own>>
      \/ \* The copy's lock renamed over it: the copy is the commit's.
         /\ sgit.pc = "idx"
@@ -428,13 +502,14 @@ GitStep ==
            ELSE index' = [index EXCEPT ![Mine] = sgit.tree[Mine]] /\ UNCHANGED own
         /\ ownLock' = FALSE
         /\ sgit' = [sgit EXCEPT !.pc = "end", !.code = 0]
-        /\ UNCHANGED <<commits, head, ghost, nvMade>>
+        /\ UNCHANGED <<commits, head, ghost, nvMade, hlog>>
   /\ UNCHANGED <<disk, lock, devc, note, pubd, point, nvOwn, cmd, step, devN, kills, missed>>
 
 ---------------------------------------------------------------------------
 (* Kills. A process killed is gone at once; what it wrote, and the locks   *)
 (* it made as files, stay; a lock the kernel held for it (the step's lock) *)
-(* is let go of.                                                           *)
+(* is let go of once no process holds it: a step handed the lock keeps it  *)
+(* when the command that handed it is killed.                              *)
 
 Kill ==
   /\ kills < MaxKills
@@ -442,7 +517,7 @@ Kill ==
      \/ Alive(step) /\ step' = [step EXCEPT !.pc = "dead"] /\ UNCHANGED <<cmd, sgit>>
      \/ Alive(sgit) /\ sgit' = [sgit EXCEPT !.pc = "dead"] /\ UNCHANGED <<cmd, step>>
   /\ kills' = kills + 1
-  /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, ghost, nvMade, devN, missed>>
+  /\ UNCHANGED <<commits, head, index, disk, lock, devc, own, ownLock, note, pubd, point, nvOwn, hlog, ghost, nvMade, devN, missed>>
 
 ---------------------------------------------------------------------------
 (* The developer's Git commands, at any moment.                            *)
@@ -456,7 +531,7 @@ DevAdd(p) ==
   /\ index[p] # disk[p]
   /\ index' = [index EXCEPT ![p] = disk[p]]
   /\ ghost' = [ghost EXCEPT ![p] = disk[p]]
-  /\ UNCHANGED <<commits, head, disk, lock, devc>>
+  /\ UNCHANGED <<commits, head, disk, lock, devc, hlog>>
 
 \* `git commit`: the lock taken and HEAD read; later (`DevCommitEnd`) the branch moved if it is
 \* still there, the index written, the lock given back. Refused with nothing to commit.
@@ -466,14 +541,15 @@ DevCommitBegin ==
   /\ index # Tree(head)
   /\ lock' = "dev"
   /\ devc' = [Off EXCEPT !.on = TRUE, !.parent = head, !.t = index]
-  /\ UNCHANGED <<commits, head, index, disk, ghost>>
+  /\ UNCHANGED <<commits, head, index, disk, ghost, hlog>>
 
 DevCommitEnd ==
   /\ devc.on
   /\ IF head = devc.parent
      THEN /\ commits' = Append(commits, Commit(devc.parent, NoC, devc.t, "dev", {}))
           /\ head' = NewId
-     ELSE UNCHANGED <<commits, head>>
+          /\ hlog' = [hlog EXCEPT !.ent = Append(@, NewId)]
+     ELSE UNCHANGED <<commits, head, hlog>>
   /\ lock' = "free"
   /\ devc' = Off
   /\ UNCHANGED <<index, disk, ghost, devN>>
@@ -483,7 +559,7 @@ DevResetSoft ==
   /\ Dev("reset-soft")
   /\ commits[head].p1 # NoC
   /\ head' = commits[head].p1
-  /\ UNCHANGED <<commits, index, disk, lock, devc, ghost>>
+  /\ UNCHANGED <<commits, index, disk, lock, devc, ghost, hlog>>
 
 \* `git merge side`: refused unless the index is HEAD's; the merge, its files and index, at once.
 DevMerge ==
@@ -497,15 +573,23 @@ DevMerge ==
         /\ index' = t
         /\ ghost' = [ghost EXCEPT !["q"] = 1]
         /\ disk' = [disk EXCEPT !["q"] = 1]
-  /\ UNCHANGED <<lock, devc>>
+  /\ UNCHANGED <<lock, devc, hlog>>
+
+\* HEAD's log written anew by Git on its own (`git reflog expire`, a `gc`, background maintenance)
+\* without the entries it had: another file under the same name. No lock nv holds keeps it out.
+DevExpire ==
+  /\ Dev("expire")
+  /\ hlog.ent # <<>>
+  /\ hlog' = [gen |-> hlog.gen + 1, ent |-> <<>>]
+  /\ UNCHANGED <<commits, head, index, disk, lock, devc, ghost>>
 
 DevStep ==
-  /\ \/ DevAdd("a") \/ DevAdd("s") \/ DevCommitBegin \/ DevCommitEnd \/ DevResetSoft \/ DevMerge
+  /\ \/ DevAdd("a") \/ DevAdd("s") \/ DevCommitBegin \/ DevCommitEnd \/ DevResetSoft \/ DevMerge \/ DevExpire
   /\ UNCHANGED <<own, ownLock, note, pubd, point, nvOwn, cmd, step, sgit, nvMade, kills, missed>>
 
 Next ==
   \/ CmdStart
-  \/ CmdStep /\ UNCHANGED <<devN, kills>>
+  \/ CmdStep /\ UNCHANGED <<devN, kills, hlog>>
   \/ StepStep
   \/ GitStep
   \/ Kill

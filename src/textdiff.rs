@@ -143,8 +143,8 @@ pub const RENAME: u32 = 30_000;
 /// A content cut into spans as Git cuts it when it looks for renames (a line, or 64 bytes of
 /// one), each as Git's hash of it and its length, in the order of the hashes, the lengths of one
 /// hash added up. Two spans of one hash are one span to Git, and so they are here. What follows
-/// the last line feed, under 64 bytes, is no span: Git 2.43 does not count it, though it counts
-/// in the size (seventeenth round: a rename Git scores 72% was 85% here).
+/// the last line feed, under 64 bytes, is a span as well, as Git 2.56 counts it (2.43 did not:
+/// a rename it scored 72% is 79% to 2.56, which macOS CI runs).
 pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
   let text = !binary(bytes);
   let mut all: Vec<(u32, u32)> = Vec::new();
@@ -163,6 +163,9 @@ pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
     }
     all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
     (first, second, length) = (0, 0, 0);
+  }
+  if length > 0 {
+    all.push((first.wrapping_add(second.wrapping_mul(0x61)) % 107_927, length));
   }
   all.sort_unstable_by_key(|span| span.0);
   all.dedup_by(|later, kept| {
@@ -283,6 +286,20 @@ mod tests {
     // The order of lines is nothing to the score, and the hash of a span is Git's.
     assert_eq!(spans(b"one\ntwo\n"), spans(b"two\none\n"));
     assert_eq!(spans(b"a\n"), vec![(12_426, 2)]);
+  }
+
+  #[test]
+  fn a_last_line_without_a_line_feed_is_a_span_as_git_2_56_counts_it() {
+    // The scores macOS CI's Git 2.56 gave these renames (case 122); 2.43 gave 72% to the first.
+    let percent = |a: &[u8], b: &[u8]| similarity(a, b) * 100 / SAME;
+    assert_eq!(
+      percent(
+        b"line 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r",
+        b"LINE 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r"
+      ),
+      79
+    );
+    assert_eq!(percent(b"X\nthe same last line, long enough to matter", b"Y\nthe same last line, long enough to matter"), 95);
   }
 
   #[test]
