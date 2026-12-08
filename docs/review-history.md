@@ -3718,4 +3718,5 @@ writers at once, 2–3% with 1 or 16. A push of one file ran 27 SQL statements w
 does not have. They are asked once per push now, and a content or a commit is written without
 being looked for first: 19 statements, and 100 pushes a second with 64 writers where it was 94
 (116 at c877c8e). What is left is the checks added since, each found missing by a reviewer
-(`docs/server.md`).
+(`docs/server.md`). A second set of runs, with `hex` built from a table, put the gap at 0%, 6%
+and 8% with 1, 16 and 64 writers (91 pushes a second against 99).

@@ -49,6 +49,14 @@ prepares every statement again and so makes each cost more than a Durable
 Object does, the same pushes went from 1,002 a second (c877c8e) to 623
 (3d1c64e) and 678 (bda1d0b). The rest is those checks, and stays.
 
+A second set, later on the same VM, c877c8e alternated with bcff50a
+(where `hex` builds a string from a table of pairs rather than one per
+byte, which had been a tenth of a push's own time on node), three runs
+each, medians: 29, 83 and 99 pushes a second at c877c8e, 29, 78 and 91
+(0%, −6%, −8%) at bcff50a. The VM gave c877c8e 99 at 64 writers this time
+where the first set had 116: numbers are compared within a set, never
+across.
+
 `cf dev` keeps every request's trace in one SQLite file for every
 repository it has run: after a few weeks of tests, 16 GB of traces, 3.3 GB
 of the bucket's stand-in and 67,482 repositories, the same pushes ran at
