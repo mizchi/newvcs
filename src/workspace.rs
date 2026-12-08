@@ -94,7 +94,15 @@ pub(crate) fn now_nanos() -> u128 {
 /// (a reviewer of the pull request: an edit made while `git add` ran was taken as staged, and lost
 /// at the commit). No look known (`0`): always in doubt.
 pub(crate) fn noted_as_read(path: &Path, entry: Entry, began: u128) -> Indexed {
-  indexed_after(path, entry, began)
+  let mut known = indexed(path, entry);
+  let ctime = u128::from(known.ctime);
+  // Changed once the look began; or, on a file system that keeps whole seconds only, in the second
+  // it began, which is all such a time can say. A file written just before is what was read.
+  let coarse = ctime % 1_000_000_000 == 0;
+  if ctime >= began || (coarse && ctime + 1_000_000_000 >= began) {
+    known.mtime = 0;
+  }
+  known
 }
 
 /// Whether the file at `path` of the workspace at `root` is, by its size and times, as `known`
