@@ -688,6 +688,35 @@ pub fn ident_env(role: &str, key: &str) -> Option<String> {
   std::env::var(format!("GIT_{role}_{key}")).ok()
 }
 
+/// The name Git takes when none is set: the user's entry in the password database, up to its
+/// first comma, `&` standing for the login name with its first letter raised.
+pub fn passwd_name() -> Option<String> {
+  let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found: *mut libc::passwd = std::ptr::null_mut();
+  let mut buf = vec![0 as libc::c_char; 16 * 1024];
+  let failed = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if failed != 0 || found.is_null() {
+    return None;
+  }
+  let text =
+    |field: *const libc::c_char| (!field.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(field) }.to_string_lossy().into_owned());
+  let login = text(entry.pw_name).unwrap_or_default();
+  let gecos = text(entry.pw_gecos).unwrap_or_default();
+  let mut name = String::new();
+  for c in gecos.chars().take_while(|&c| c != ',') {
+    if c == '&' {
+      let mut letters = login.chars();
+      if let Some(first) = letters.next() {
+        name.extend(first.to_uppercase());
+        name.push_str(letters.as_str());
+      }
+    } else {
+      name.push(c);
+    }
+  }
+  Some(name)
+}
+
 /// The file of patterns Git ignores in every repository of this user's.
 pub fn global_excludes(root: &Path) -> Option<std::path::PathBuf> {
   users_file(root, "excludesfile", "ignore")

@@ -722,3 +722,53 @@ fn a_server_too_busy_to_list_its_history_is_not_taken_for_one_that_lied() {
   ok(&dir, &format!("$NV clone {url} main c >/dev/null 2>&1"));
   assert_eq!(ok(&dir, "cat c/k1"), "1");
 }
+
+/// The twenty-seventh round: a sync whose request for a linked directory's trees was cut kept the
+/// commits that named them, and every sync after it, of every workspace on that store, was refused
+/// over a tree "not in the store", said to be a path too long, until the link changed on the ref.
+#[test]
+fn a_sync_whose_trees_did_not_come_asks_for_them_again() {
+  let Some((dir, real)) = setup("trees-cut") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &real);
+  workspace(&dir, "b", &url);
+  ok(
+    &dir,
+    "$NV checkout st-a HEAD l >/dev/null && mkdir -p l/src && echo lib > l/src/g && $NV commit l lib >/dev/null && $NV name st-a /t/lib $(sed -n 's/^head *//p' l/.nv/workspace) && $NV link a vendor /t/lib src && $NV commit a 'link vendor' >/dev/null && $NV push a >/dev/null",
+  );
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/fetch/trees"), 503));
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert!(code != 0 && said.contains("503"), "{said}");
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat b/vendor/g"), "lib");
+}
+
+/// The twenty-seventh round: after a push whose answer was lost, the next push, of a commit that
+/// clashed with the ref, said "pushed 1 commit" of the one the lost push had landed, and named it
+/// among the commits of others the new one was put on.
+#[test]
+fn a_push_after_one_unheard_says_what_it_found_and_what_it_pushed() {
+  let Some((dir, real)) = setup("unheard-clash") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &url);
+  ok(&dir, "for i in 1 2 3 4 5 6; do echo \"line $i\"; done > a/s && $NV commit a s >/dev/null && $NV push a >/dev/null");
+  workspace(&dir, "c", &real);
+  ok(&dir, "echo c1 > c/c && $NV commit c 'c1 by C' >/dev/null && $NV push c >/dev/null");
+  ok(&dir, "echo a1 > a/a && $NV commit a 'a1 by A' >/dev/null");
+  drop_next_push(&lie);
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "the answer was lost: {said}");
+  *lie.lock().unwrap() = honest();
+  ok(&dir, "sed -i.orig 's/line 3/line 3 by C/' c/s && rm c/s.orig && $NV commit c 'c2 by C' >/dev/null && $NV push c >/dev/null");
+  ok(&dir, "sed -i.orig 's/line 3/line 3 by A/' a/s && rm a/s.orig && echo a2 >> a/a && $NV commit a 'a2 by A' >/dev/null");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("1 commit already on the ref") && !said.contains("pushed 1 commit"), "{said}");
+  assert!(said.contains("c2 by C") && !said.contains("a1 by A;") && !said.contains("; a1 by A"), "{said}");
+}

@@ -163,6 +163,11 @@ assert.equal(honest.status, "updated");
 const fetched = await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", body: hex(treeId(ok)) + "\n" });
 assert.equal(fetched.status, 200);
 assert.equal((await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", body: hex(blobIdOf(payload)) + "\n" })).status, 404, "a file is not handed out as a directory");
+// Nor a directory as a file (twenty-seventh round: its bytes came back as a content).
+assert.equal((await fetch(`${server}/${repo}/objects/${hex(treeId(ok))}`)).status, 404, "a directory is not handed out as a file");
+const none = new Uint8Array(await (await fetch(`${server}/${repo}/fetch/contents`, { method: "POST", body: "" })).arrayBuffer());
+const asContent = new Uint8Array(await (await fetch(`${server}/${repo}/fetch/contents`, { method: "POST", body: hex(treeId(ok)) + "\n" })).arrayBuffer());
+assert.deepEqual(asContent, none, "a directory is not handed out among contents");
 
 // ---------------------------------------------------------------- one Git commit, one nv id
 // Another repository's commit is Git's id and twelve zero bytes. Other bytes there would make a

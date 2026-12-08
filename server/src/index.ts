@@ -831,7 +831,10 @@ export default {
           // Each content once, however often it is asked for: an answer is no larger than what the
           // repository holds (twelfth round: one id a thousand times was a thousand copies).
           const ids = [...new Set((await bodyText()).split("\n").filter(Boolean))].map(unhex);
-          const found = await repo.where(ids);
+          // A directory handed over is not a content, whatever it is asked for as (twenty-seventh
+          // round: its bytes came back framed as a file's).
+          const trees = await repo.trees(ids);
+          const found = (await repo.where(ids)).filter((c) => !trees.has(hex(c.id)));
           const frames_ = url.searchParams.get("z") === "1";
           const read = await readPacked(env, found, frames_);
           const direct = found.filter((c) => !c.pack).map((c) => hex(c.id));
@@ -880,7 +883,7 @@ export default {
           return new Response(null, { status: 204 });
         }
         const [placed] = await repo.where([id]);
-        if (!placed) return json({ error: "no such object" }, 404);
+        if (!placed || (await repo.trees([id])).size > 0) return json({ error: "no such object" }, 404);
         if (placed.length === 0) return new Response(new Uint8Array());
         const object = placed.pack
           ? await env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } })

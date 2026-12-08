@@ -6810,3 +6810,126 @@ fn a_file_edited_after_a_killed_sync_that_cannot_be_merged_stands_on_top() {
   let (code, said) = run("w2", "$NV commit . mine && $NV push .");
   assert_eq!(code, 0, "{said}");
 }
+
+#[test]
+fn a_publish_with_work_not_committed_and_nothing_to_push_does_not_say_it_is_done() {
+  // The twenty-seventh round: with no conditions to commit, `nv publish` said "nothing to publish"
+  // and exited 0 while an edit, and then two notes, waited unpublished.
+  let Some((root, url)) = shared_file("publish-uncommitted") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("a.txt", "one\nann\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let dir = ann.dir.to_str().unwrap().to_string();
+  let dir = dir.as_str();
+  ann.write("a.txt", "one\nann, edited\n");
+  for step in ["edited", "noted"] {
+    if step == "noted" {
+      assert!(common::bounded(Command::new(nv).args(["note", dir, "ann: the edit"])).status.success());
+    }
+    let out = common::bounded(Command::new(nv).args(["publish", dir]));
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{step}: {said}");
+    assert!(said.contains("not committed") && said.contains("nv commit"), "{step}: {said}");
+  }
+  // Committed, it is published.
+  assert!(common::bounded(Command::new(nv).args(["commit", dir, "ann: the edit"])).status.success());
+  let out = common::bounded(Command::new(nv).args(["publish", dir]));
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_settling_that_joins_two_commits_says_so() {
+  // The twenty-seventh round: a commit whose own version of the settled file did not merge clean
+  // was made one with the next, and the settling said only that it completed the next.
+  let Some((root, url)) = shared_file("settle-joins") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("a.txt", "one\nann\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&bob, "shared.txt", 1, "b first");
+  bob.commit("B first");
+  replace_line(&bob, "shared.txt", 1, "b second");
+  bob.commit("B second");
+  bob.write("other.txt", "other\n");
+  bob.commit("B third");
+  replace_line(&ann, "shared.txt", 1, "ann's one");
+  ann.commit("A");
+  ann.push().unwrap();
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["shared.txt".to_string()]);
+  replace_line(&bob, "shared.txt", 1, "ann's one, b second");
+  let text = bob.read("shared.txt").unwrap();
+  let kept: String = text
+    .lines()
+    .filter(|l| !l.starts_with("<<<<<<<") && !l.starts_with("=======") && !l.starts_with(">>>>>>>") && !l.starts_with("|||||||"))
+    .map(|l| format!("{l}\n"))
+    .collect();
+  bob.write("shared.txt", &kept);
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let out = common::bounded(Command::new(nv).args(["commit", bob.dir.to_str().unwrap()]));
+  let said = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  let chain = workspace::pending(&mut bob.store, &bob.ws).unwrap();
+  let subjects: Vec<String> =
+    chain.iter().map(|(_, c)| String::from_utf8_lossy(&c.rest).split_once("\n\n").unwrap().1.lines().next().unwrap().to_string()).collect();
+  if subjects.len() < 3 {
+    assert!(said.contains("joined with the commit before it") && said.contains("B first; B second"), "{subjects:?}\n{said}");
+  } else {
+    assert!(!said.contains("joined"), "{subjects:?}\n{said}");
+  }
+}
+
+#[test]
+fn a_sync_refused_over_a_file_the_ref_moved_says_where_it_went() {
+  // The twenty-seventh round's dogfooding: a file renamed on the ref and edited here was refused as
+  // "cannot be merged as text", and "make those paths what the ref has" did not say that the ref
+  // has no file there, so that taking its side drops the edit.
+  let Some((root, url)) = shared_file("moved-edited") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("notes.txt", "one\ntwo\nthree\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  std::fs::remove_file(ann.dir.join("notes.txt")).unwrap();
+  ann.write("docs/notes.txt", "one\ntwo\nthree\n");
+  ann.commit("move notes");
+  ann.push().unwrap();
+  bob.write("notes.txt", "one\ntwo, bob's\nthree\n");
+  let why = bob.sync().unwrap_err();
+  assert!(why.contains("cannot be merged as text: notes.txt"), "{why}");
+  assert!(why.contains("The ref removed notes.txt (moved to docs/notes.txt)"), "{why}");
+  assert!(why.contains("drops the edit"), "{why}");
+}
+
+#[test]
+fn a_fork_pushing_what_its_parent_landed_says_it_was_there_already() {
+  // The twenty-seventh round: a fork of a workspace with a commit not pushed, pushed after the
+  // workspace it came from had pushed that commit and others had pushed since, was told "pushed
+  // 1 commit ... now at" the commit the first push landed, the ref being past it.
+  let Some((root, url)) = shared_file("fork-landed") else { return };
+  let (mut ann, mut cat) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "cat", &[], &url));
+  ann.write("a.txt", "start\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  ann.write("a.txt", "start\nann\n");
+  ann.commit("ann's");
+  let bob_dir = root.join("ws-bob");
+  workspace::fork(&ann.dir, &bob_dir).unwrap();
+  let bob_ws = Workspace::open(&bob_dir).unwrap();
+  let mut bob = Peer { store: Store::open(&bob_ws.store).unwrap(), ws: bob_ws, dir: bob_dir };
+  cat.write("c.txt", "one\n");
+  cat.commit("cat's one");
+  cat.push().unwrap();
+  ann.push().unwrap();
+  cat.write("c.txt", "one\ntwo\n");
+  cat.commit("cat's two");
+  cat.push().unwrap();
+  let done = bob.push().unwrap();
+  assert_eq!((done.updated, done.rebased, done.found), (0, 0, 1));
+  assert_eq!(bob.ws.pushed, cat.ws.pushed, "the ref's tip as the fork knows it");
+  assert_eq!(bob.read("c.txt").as_deref(), Some("one\ntwo\n"));
+}

@@ -231,26 +231,10 @@ fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// writes. On APFS this is one call whatever the size of the tree, and far
 /// cheaper per file than cloning files one at a time: those calls take
 /// turns inside the kernel, about 75 microseconds each.
-fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-  #[cfg(target_os = "macos")]
-  {
-    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("a path with a NUL byte"));
-    // SAFETY: both arguments are NUL-terminated paths that outlive the call.
-    if unsafe { libc::clonefile(c(from)?.as_ptr(), c(to)?.as_ptr(), 0) } == 0 {
-      return Ok(());
-    }
-  }
-  // Elsewhere a copy, keeping the times the files were written: the index that comes with the
-  // tree knows each file by them, and a copy that changed them would have every file read again.
-  // Sharing blocks where the file system can (Btrfs, XFS), as APFS does.
-  let mut cp = std::process::Command::new("cp");
-  if cfg!(target_os = "linux") {
-    cp.args(["-R", "--preserve=mode,timestamps", "--reflink=auto"]);
-  } else {
-    cp.arg("-Rp");
-  }
-  // The copy ends with the command that asked for it: one that went on after a kill wrote into
-  // a directory the next command was removing, or had taken for its own.
+/// A copy ends with the command that asked for it: one that went on after a kill wrote into a
+/// directory the next command was removing, or had taken for its own (twenty-seventh round: the
+/// copy of a workspace with its store inside it was not told, and filled the fork to its end).
+fn ends_with_us(cp: &mut std::process::Command) {
   #[cfg(target_os = "linux")]
   {
     use std::os::unix::process::CommandExt;
@@ -269,6 +253,29 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
       })
     };
   }
+  #[cfg(not(target_os = "linux"))]
+  let _ = cp;
+}
+
+fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+  #[cfg(target_os = "macos")]
+  {
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("a path with a NUL byte"));
+    // SAFETY: both arguments are NUL-terminated paths that outlive the call.
+    if unsafe { libc::clonefile(c(from)?.as_ptr(), c(to)?.as_ptr(), 0) } == 0 {
+      return Ok(());
+    }
+  }
+  // Elsewhere a copy, keeping the times the files were written: the index that comes with the
+  // tree knows each file by them, and a copy that changed them would have every file read again.
+  // Sharing blocks where the file system can (Btrfs, XFS), as APFS does.
+  let mut cp = std::process::Command::new("cp");
+  if cfg!(target_os = "linux") {
+    cp.args(["-R", "--preserve=mode,timestamps", "--reflink=auto"]);
+  } else {
+    cp.arg("-Rp");
+  }
+  ends_with_us(&mut cp);
   let status = cp.arg(from).arg(to).status()?;
   if status.success() { Ok(()) } else { Err(std::io::Error::other("cp failed")) }
 }
@@ -334,6 +341,7 @@ fn clone_around_store(from: &Path, to: &Path) -> std::io::Result<()> {
     for some in names.chunks(256) {
       let mut cp = std::process::Command::new("cp");
       cp.args(["-R", "-P", "--preserve=mode,timestamps", "--reflink=auto", "--"]).args(some).arg(to);
+      ends_with_us(&mut cp);
       if !cp.status()?.success() {
         return Err(std::io::Error::other("cp failed"));
       }
@@ -3412,6 +3420,11 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
   }
   if let Some(cut) = cut_short(ws) {
     return Err(cut_short_said(&cut));
+  }
+  if let Some(command) = taken_half(ws) {
+    return Err(format!(
+      "a `nv {command}` was cut short while it was writing files here: `nv {command}` again (or any `nv link`, `nv unlink` or `nv links <dir> update`) finishes it, and nothing is recorded until then"
+    ));
   }
   if let Some(command) = moved_half(ws) {
     return Err(format!(
@@ -6964,11 +6977,20 @@ pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command
 /// `apply_changes`, with the index left for the caller to save.
 fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
   let changes = &applied(store, ws, changes, false)?;
+  write_changes(store, ws, changes)
+}
+
+/// Write the files of changes found to be writable (`applied`), and the index that knows them.
+fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
   let mut eols = Eols::of_worktree(&ws.root);
   let mut ways = Ways::default();
   for (path, entry) in changes {
+    // What is outside the view is the commit's, not the disk's: nothing there is written.
+    if !in_view(&ws.prefixes, path, false) {
+      continue;
+    }
     match entry {
       Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?),
       None => {
@@ -6977,6 +6999,7 @@ fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<I
         index.remove(path);
       }
     }
+    crate::limits::die_at("take-file");
   }
   placed.into_index(&mut index);
   Ok(index)
@@ -7016,15 +7039,117 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
 /// Take changes that did not come from the files: write them into the
 /// workspace and record them as a snapshot, as if they had been made here.
 /// Refused, with nothing touched, if one of those files was changed here.
-pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>, author: &str) -> Result<Id> {
-  let mut index = apply_into(store, ws, &changes)?;
+pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>, author: &str, command: &str) -> Result<Id> {
+  let written = applied(store, ws, &changes, false)?;
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
+  // The state the files are going to before the first of them is written: killed in between,
+  // they are half the one and half the other, and recorded as they are they would be a change
+  // nobody made (twenty-seventh round: a killed `nv link` left part of the directory, which the
+  // next commit published as ordinary files, the link not written down).
+  let before = ws.head.map_or("-".to_string(), |head| hex(&head));
+  crate::write_durable(&taking(ws), format!("{} {before} {}\n", hex(&id), hex(command.as_bytes())))?;
+  let mut index = write_changes(store, ws, &written)?;
   ws.log("snapshot", &id)?;
   ws.head = Some(id);
   ws.save()?;
   index.save()?;
+  std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
   Ok(id)
+}
+
+/// The note `take_changes` leaves from before it writes the first file until the workspace says
+/// it is at what they make: `<snapshot> <commit it was on, or -> <command>`.
+pub fn taking(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("taking")
+}
+
+/// The command of a `take_changes` cut short, if one was.
+pub fn taken_half(ws: &Workspace) -> Option<String> {
+  let text = std::fs::read_to_string(taking(ws)).ok()?;
+  let command = text.split_whitespace().nth(2).and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+  Some(command.unwrap_or_else(|| "link".to_string()))
+}
+
+/// Finish a `take_changes` cut short, from its note: each file not yet what it was to become is
+/// written, except one that is neither that nor what it was, which someone changed since and
+/// which stays as it is, a change on top. Says whether there was one.
+pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
+  let Ok(text) = std::fs::read_to_string(taking(ws)) else { return Ok(false) };
+  let fields: Vec<&str> = text.split_whitespace().collect();
+  let id = |field: Option<&&str>| field.and_then(|f| unhex(f)).and_then(|b| Id::try_from(b).ok());
+  let not_ours = || format!("{} is not a note nv wrote: look at it, and remove it if it is nothing", taking(ws).display());
+  let Some(target) = id(fields.first()).filter(|target| store.get(target).is_ok_and(|bytes| bytes.is_some())) else {
+    return Err(not_ours());
+  };
+  let was = match fields.get(1) {
+    Some(&"-") => None,
+    field => Some(id(field).ok_or_else(not_ours)?),
+  };
+  if ws.head != Some(target) {
+    if ws.head != was {
+      return Err(format!(
+        "{} says a change was being written onto {}, and the workspace is on {}: look at it, and remove it to go on from the files as they are",
+        taking(ws).display(),
+        was.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string()),
+        ws.head.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string())
+      ));
+    }
+    let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+    let (from, to) = (root(store, was)?, root(store, Some(target))?);
+    let changes: Vec<Change> =
+      crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
+    let mut index = ws.load_index();
+    let mut placed = Placed::default();
+    let mut eols = Eols::of_worktree(&ws.root);
+    let mut ways = Ways::default();
+    let mut kept = Vec::new();
+    for (path, entry) in removals_first(changes) {
+      let after = entry.map(|entry| (entry.mode, entry.id));
+      if on_disk_is(store, ws, &mut eols, &path, after)? {
+        match entry {
+          // Written before the kill: what it is, the next look says.
+          Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+          None => {
+            unplace(&ws.root, &path);
+            ways.forget();
+            index.remove(&path);
+          }
+        }
+        continue;
+      }
+      let before = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.map(|entry| (entry.mode, entry.id)),
+        None => None,
+      };
+      if !on_disk_is(store, ws, &mut eols, &path, before)? {
+        kept.push(String::from_utf8_lossy(&path).into_owned());
+        continue;
+      }
+      match entry {
+        Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, None, &mut ways)?),
+        None => {
+          ways.forget();
+          unplace(&ws.root, &path);
+          index.remove(&path);
+        }
+      }
+    }
+    if !kept.is_empty() {
+      eprintln!(
+        "nv: changed since the `nv {}` was cut short, and left as they are: {}",
+        taken_half(ws).unwrap_or_default(),
+        kept.join(", ")
+      );
+    }
+    ws.log("snapshot", &target)?;
+    ws.head = Some(target);
+    ws.save()?;
+    placed.into_index(&mut index);
+    index.save()?;
+  }
+  std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
+  Ok(true)
 }
 
 /// Put back, from the commit the workspace is on, the files among `paths`
@@ -7172,7 +7297,15 @@ fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
-    return Err(format!("{} already exists", to.display()));
+    // A fork cut short leaves a directory that is not yet a workspace: said what it is.
+    let half = !to.join(META).join("index.root").is_file() && to.is_dir();
+    return Err(match half {
+      true => format!(
+        "{} already exists, and is not a workspace: a fork killed while it copied leaves one. Nothing was touched; remove it if it is that, and fork again",
+        to.display()
+      ),
+      false => format!("{} already exists", to.display()),
+    });
   }
   // A copy inside what it is a copy of would be files of the original, and copied into itself.
   let inside = |dir: &Path| std::fs::canonicalize(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok();

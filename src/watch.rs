@@ -408,8 +408,17 @@ mod tests {
       asking.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     assert_eq!(found.iter().sum::<usize>(), 0, "{found:?}");
-    // And a watcher that lives is found by all of them.
-    let held = watch_lock(&root, false).expect("nobody holds it");
+    // And a watcher that lives is found by all of them. A process another test forks in the
+    // meantime holds the asking locks it was handed until it runs what it was forked for: tried
+    // again for a while, not taken for one that stays.
+    let started = std::time::Instant::now();
+    let held = loop {
+      match watch_lock(&root, false) {
+        Some(held) => break held,
+        None if started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        None => panic!("nobody holds it, and it cannot be had"),
+      }
+    };
     assert!(alive(&root));
     drop(held);
     assert!(!alive(&root));

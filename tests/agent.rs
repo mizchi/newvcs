@@ -366,7 +366,10 @@ fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
   ok(&dir, "mkdir main && cd main && $NV git init -q -b main . && echo a > a.txt && $NV git add -A && $NV git commit -q -m base");
   let main = dir.join("main");
   ok(&main, "$NV watch . --start");
-  ok(&dir, "$NV fork main copy >/dev/null");
+  // Said, where the one forked from is watched: with no watcher, `--recorded` takes only what
+  // was reported (twenty-seventh round: a fork's commit given it missed the fork's edits).
+  let forked = ok(&dir, "$NV fork main copy");
+  assert!(forked.contains("not watched") && forked.contains("nv watch copy --start"), "{forked}");
   let copy = dir.join("copy");
   assert!(ok(&copy, "$NV watch . --status").contains("not watched"));
   let said = text(&sh_with(&copy, "echo c >> a.txt && $NV status .", ""));
@@ -1151,6 +1154,9 @@ fn files_written_outside_a_view_are_pointed_out() {
     let said = text(&sh_with(&dir, command, ""));
     assert!(said.contains("not recorded: README.md, docs/, pkg/ui/") && said.contains("the view is pkg/core"), "`{command}`: {said}");
   }
+  // And `nv git status`, which said the tree was clean (twenty-seventh round).
+  let said = text(&sh_with(&dir, "cd ws && $NV git status --short", ""));
+  assert!(said.contains("not recorded: README.md, docs/, pkg/ui/"), "{said}");
 }
 
 #[test]
@@ -3040,4 +3046,25 @@ fn an_edit_made_while_a_restore_was_cut_short_is_kept() {
     }
   }
   assert!(found, "the edit is in a state the log names:\n{named}");
+}
+
+/// The twenty-seventh round: `nv fork` of a workspace whose store is inside it, killed while it
+/// copied, left its copy going on: files kept coming into the fork after the command was gone.
+#[test]
+fn a_fork_killed_while_it_copies_stops_copying() {
+  let dir = fresh("fork-killed");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && for d in $(seq 0 39); do mkdir d$d && for f in $(seq 0 249); do echo $f > d$d/f$f; done; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  let said = ok(
+    &dir,
+    "($NV fork main copy >/dev/null 2>&1 & echo $! > pid; wait) & n=0; while [ ! -s pid ] || [ $(find copy -type f 2>/dev/null | wc -l) -lt 200 ]; do n=$((n+1)); [ $n -gt 200000 ] && break; done; kill -9 $(cat pid); sleep 0.5; a=$(find copy -type f | wc -l); sleep 1; b=$(find copy -type f | wc -l); echo $a $b",
+  );
+  let counts: Vec<usize> = said.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+  assert!(counts.len() == 2 && counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
+  assert_eq!(counts[0], counts[1], "files kept coming after the kill");
+  // Forking there again says what is there.
+  let again = sh_with(&dir, "$NV fork main copy", "");
+  assert!(!again.status.success() && text(&again).contains("not a workspace"), "{}", text(&again));
 }

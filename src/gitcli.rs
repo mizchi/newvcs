@@ -1228,7 +1228,10 @@ fn identity(repo: &Repo, role: &str) -> Res<String> {
   let var = |name: &str| crate::git::ident_env(role, name);
   // The workspace's own setting, then the user's Git configuration, as Git itself would look.
   let set = |key: &str| crate::git::configured(&repo.ws.root, "user", key, || repo.config(&format!("user.{key}")));
-  let (name, email) = (var("NAME").or_else(|| set("name")), var("EMAIL").or_else(|| set("email")));
+  // As Git: an address from `$EMAIL` where none is set, and a name from the password database
+  // (twenty-seventh round: nv refused to commit).
+  let email = var("EMAIL").or_else(|| set("email")).or_else(|| std::env::var("EMAIL").ok());
+  let name = if email.is_some() { var("NAME").or_else(|| set("name")).or_else(crate::git::passwd_name) } else { None };
   let (Some(name), Some(email)) = (name, email) else {
     return fatal(128, "fatal: unable to auto-detect email address: set user.name and user.email with `git config`");
   };
@@ -2134,10 +2137,37 @@ fn answered(args: &[String]) -> i32 {
     Ok(code) => code,
     Err(fail) => {
       if !fail.message.is_empty() {
-        eprintln!("{}", fail.message);
+        eprintln!("{}", reported(&fail.message));
       }
       fail.code
     }
+  }
+}
+
+/// A message as Git reports one (`vreportf`): a control character but a tab or a newline is a `?`,
+/// so that a name cannot write to the terminal (twenty-seventh round). Hints are Git's advice, and
+/// are left as they are.
+fn reported(message: &str) -> std::borrow::Cow<'_, str> {
+  if !message.chars().any(|c| c.is_ascii_control() && c != '\t' && c != '\n') {
+    return message.into();
+  }
+  let lines = message.split('\n').map(|line| {
+    if line.starts_with("hint:") {
+      line.to_string()
+    } else {
+      line.chars().map(|c| if c.is_ascii_control() && c != '\t' { '?' } else { c }).collect()
+    }
+  });
+  lines.collect::<Vec<_>>().join("\n").into()
+}
+
+/// What the system says of an error, without Rust's "(os error N)" after it: Git's words are the
+/// C library's.
+fn os_words(error: &std::io::Error) -> String {
+  let text = error.to_string();
+  match text.rfind(" (os error ") {
+    Some(at) if text.ends_with(')') => text[..at].to_string(),
+    _ => text,
   }
 }
 
@@ -2179,9 +2209,9 @@ fn cleaned(message: &str) -> String {
 /// Whether Git would take this as the name of a branch or a tag (`git check-ref-format`).
 fn ref_name_ok(name: &str) -> bool {
   let part_ok = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+  // `@` alone is refused as a whole ref's name, `refs/heads/@` is not; nor is `refs/tags/HEAD`,
+  // where a branch of that name is refused (twenty-seventh round).
   !name.is_empty()
-    && name != "@"
-    && name != "HEAD"
     && !name.starts_with('-')
     && !name.ends_with('.')
     && !name.contains("..")
@@ -2195,8 +2225,10 @@ impl Repo {
   /// not a name, or one that is, or is inside, a name there already.
   fn new_ref(&self, kind: &str, name: &str) -> Res<()> {
     let what = if kind == "heads" { "branch" } else { "tag" };
-    if !ref_name_ok(name) {
-      return fatal(128, format!("fatal: '{name}' is not a valid {what} name"));
+    if !ref_name_ok(name) || (kind == "heads" && name == "HEAD") {
+      // Git ends one sentence with a stop and not the other.
+      let stop = if what == "tag" { "." } else { "" };
+      return fatal(128, format!("fatal: '{name}' is not a valid {what} name{stop}"));
     }
     let taken = self.store.refs_under(kind).into_iter().map(|(other, _)| other).find(|other| {
       let inside = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/';
@@ -2263,7 +2295,7 @@ fn init(at: &Path, args: &[&str]) -> Res<i32> {
   let attached = args.iter().find_map(|a| a.strip_prefix("--initial-branch="));
   let configured = crate::git::config_value(at, "init", "defaultbranch");
   let branch = attached.or_else(|| value(args, &["-b", "--initial-branch"])).or(configured.as_deref()).unwrap_or("master");
-  if !ref_name_ok(branch) {
+  if !ref_name_ok(branch) || branch == "HEAD" {
     return fatal(128, format!("fatal: invalid initial branch name: '{branch}'"));
   }
   let root = match positional("init", args)[..] {
@@ -2707,7 +2739,11 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     paths.iter().zip(&given).filter(|(path, arg)| !path.is_empty() && arg.ends_with('/')).map(|(path, _)| path.clone()).collect();
 
   for (path, arg) in paths.iter().zip(&given) {
-    if workspace::link_on_the_way(&repo.ws.root, path).is_some() {
+    // Written as a directory, a link is on the way to what is below it (twenty-seventh round).
+    let a_link = |path: &[u8]| {
+      std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if workspace::link_on_the_way(&repo.ws.root, path).is_some() || (below_only.contains(path) && a_link(path)) {
       return fatal(128, format!("fatal: pathspec '{arg}' is beyond a symbolic link"));
     }
   }
@@ -3341,9 +3377,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       eprintln!("warning: --mixed with paths is deprecated; use 'git reset -- <paths>' instead.");
     }
     unstage(&repo, &paths)?;
-    if !quiet(args) {
-      report_unstaged(&repo)?;
-    }
+    report_unstaged(&repo, quiet(args))?;
     return Ok(0);
   }
   let before = repo.ws.head;
@@ -3459,6 +3493,9 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if let (Some(name), Some(target)) = (repo.branch(), target) {
     repo.store.set_ref(&format!("heads/{name}"), target)?;
   }
+  if quiet(args) && mode == "--mixed" {
+    report_unstaged(&repo, true)?;
+  }
   if !quiet(args) {
     match (mode, target) {
       ("--hard", Some(target)) => {
@@ -3466,7 +3503,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         let subject = message.lines().take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
         println!("HEAD is now at {} {subject}", &repo.git_oid(&target)?[..abbrev()]);
       }
-      ("--mixed", _) => report_unstaged(&repo)?,
+      ("--mixed", _) => report_unstaged(&repo, false)?,
       _ => {}
     }
   }
@@ -3474,8 +3511,18 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
 }
 
 /// After the index is reset, what the working tree still has that it does not.
-fn report_unstaged(repo: &Repo) -> Res<()> {
+///
+/// Asked to be quiet, Git still names what is not merged, its own way (twenty-seventh round).
+fn report_unstaged(repo: &Repo, quiet: bool) -> Res<()> {
   let left: Vec<(Vec<u8>, char)> = repo.states()?.into_iter().filter_map(|(path, state)| Some((path, state.unstaged()?))).collect();
+  if quiet {
+    for (path, what) in &left {
+      if *what == 'U' {
+        out(&[path.as_slice(), b": needs merge\n"].concat());
+      }
+    }
+    return Ok(());
+  }
   if !left.is_empty() {
     println!("Unstaged changes after reset:");
     for (path, what) in left {
@@ -3562,7 +3609,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
           // fatal 128 where Git commits, with a warning).
           Err(_) => return not_utf8(),
         },
-        Err(e) => return fatal(128, format!("fatal: could not read log file '{file}': {e}")),
+        Err(e) => return fatal(128, format!("fatal: could not read log file '{file}': {}", os_words(&e))),
       }
     }
     None => None,
@@ -3601,7 +3648,8 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let unmerged = repo.unmerged();
   if !unmerged.is_empty() {
     for path in &unmerged {
-      out(&[b"U\t".as_slice(), &quoted(path, false), b"\n"].concat());
+      // As it is, not quoted, as Git lists it here (twenty-seventh round).
+      out(&[b"U\t".as_slice(), path, b"\n"].concat());
     }
     return fatal(
       128,
@@ -3919,6 +3967,12 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported("status` of named paths");
   }
   let (mut lines, mut untracked) = status_lines(&mut repo)?;
+  // What a workspace of part of the tree cannot record is said, as `nv status` says it, on the
+  // errors (twenty-seventh round: "working tree clean" beside a new file outside the view).
+  let outside = workspace::outside_view(&repo.ws);
+  if !outside.is_empty() {
+    eprintln!("nv: outside this workspace's view, and so not recorded: {}", outside.join(", "));
+  }
   // To someone in a subdirectory paths are told from there, except in the format meant for programs.
   if !has(args, "--porcelain") {
     for line in &mut lines {
@@ -4091,7 +4145,9 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.extend(untracked.iter().map(|p| format!("\t{}\n", String::from_utf8_lossy(&quoted(p, false)))));
     text.push('\n');
   }
-  if staged.is_empty() {
+  // A merge whose conflicts are settled can be committed whatever the index holds, and Git says
+  // nothing of what there is to commit (twenty-seventh round: nv called the tree clean).
+  if staged.is_empty() && !(merging && unmerged.is_empty()) {
     // A path not merged is a change in the files too: not a clean tree (fifteenth round).
     text.push_str(match (unstaged.is_empty() && unmerged.is_empty(), untracked.is_empty(), unborn) {
       (false, _, _) => "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
@@ -6167,6 +6223,11 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
             false => f,
           }
         })?,
+        // Before the first commit, Git names the branch HEAD is on (twenty-seventh round).
+        None if repo.ws.head.is_none() => {
+          let on = repo.branch().unwrap_or_else(|| "HEAD".to_string());
+          return fatal(128, format!("fatal: not a valid object name: '{on}'"));
+        }
         None => repo.resolve("HEAD")?,
       };
       if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, head)? {
@@ -6622,7 +6683,12 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   // wants a branch, and `checkout` would leave HEAD on none (fourth pass).
   if repo.branch_tip(name).is_none() && repo.store.read_ref(&format!("tags/{name}")).is_some() {
     if command == "switch" {
-      return fatal(128, format!("fatal: a branch is expected, got tag '{name}'"));
+      let hint = if advised(&repo, "suggestDetachingHead") {
+        "\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
+      } else {
+        ""
+      };
+      return fatal(128, format!("fatal: a branch is expected, got tag '{name}'{hint}"));
     }
     return unsupported(format_args!("{command} {name}` (a tag: HEAD on no branch)"));
   }
@@ -6682,6 +6748,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return abort_merge(repo);
   }
   if repo.merging().is_some() {
+    // Settled or not, in Git's words for each (twenty-seventh round).
+    if repo.unmerged().is_empty() {
+      return fatal(128, "fatal: You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before you merge.");
+    }
     return fatal(
       128,
       "error: Merging is not possible because you have unmerged files.\nfatal: Exiting because of an unresolved conflict.",
@@ -6816,6 +6886,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         return fatal(1, format!("error: {refusal}\nAborting"));
       }
     };
+    // Nor does it take away the directory it was run in (twenty-seventh round).
+    if let Some(here) = written_where_run(&repo, &planned) {
+      if !quiet(args) {
+        println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
+      }
+      return fatal(1, format!("error: Refusing to remove the current working directory:\n\t{here}\n\nAborting"));
+    }
     if !brought_as_staged.is_empty() {
       let mut staged = repo.staged();
       staged.retain(|path, _| !brought_as_staged.contains(path));
@@ -7083,9 +7160,25 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     repo.store.flush()?;
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
-    let noted: String = marked.iter().map(|(path, _)| format!("#\t{}\n", String::from_utf8_lossy(path))).collect();
+    // Each name as it is, every line of it commented, as Git comments what it adds
+    // (twenty-seventh round: a name with a newline in it was left half uncommented).
+    let mut noted = Vec::new();
+    for (path, _) in &marked {
+      let mut line = b"\t".to_vec();
+      line.extend_from_slice(path);
+      for part in line.split(|&byte| byte == b'\n') {
+        noted.push(b'#');
+        if !part.is_empty() && part[0] != b'\t' {
+          noted.push(b' ');
+        }
+        noted.extend_from_slice(part);
+        noted.push(b'\n');
+      }
+    }
     let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end_matches(GIT_BLANK)) };
-    planned.meta.push(("git-merge".to_string(), Some(format!("{}\n{said}# Conflicts:\n{noted}", hex(&theirs)).into_bytes())));
+    let mut merging = format!("{}\n{said}# Conflicts:\n", hex(&theirs)).into_bytes();
+    merging.extend_from_slice(&noted);
+    planned.meta.push(("git-merge".to_string(), Some(merging)));
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
     carry(&mut repo, planned)?;
     println!("Automatic merge failed; fix conflicts and then commit the result.");
@@ -7130,6 +7223,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Ok(planned) => planned,
     Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
   };
+  if let Some(here) = written_where_run(&repo, &planned) {
+    return fatal(
+      2,
+      format!("error: Refusing to remove the current working directory:\n\t{here}\n\nAborting\nMerge with strategy ort failed."),
+    );
+  }
   say_merged();
   let rest = format!(
     "author {}\ncommitter {}\n\n{}\n",
@@ -7181,10 +7280,19 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
   // it, and names the first of the last commit's files, else the first of the others (twentieth
   // round: nv put them back and the edits were gone). One the merge left both sides in is the
   // merge's to put back, whatever it holds; one that is gone has nothing to lose.
+  // So is one a file now stands in the place of a directory of: Git cannot tell what it holds
+  // (twenty-seventh round: nv went on and the merge was gone).
+  let unlookable = |path: &[u8]| {
+    std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)))
+      .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+  };
   let edited = |in_head: bool| {
     paths.iter().find(|path| {
       states.get(*path).is_some_and(|state| {
-        !state.unmerged && state.head.is_some() == in_head && state.staged().is_some() && matches!(state.unstaged(), Some('M' | 'T'))
+        !state.unmerged
+          && state.head.is_some() == in_head
+          && state.staged().is_some()
+          && (matches!(state.unstaged(), Some('M' | 'T')) || (state.index.is_some() && unlookable(path)))
       })
     })
   };
@@ -7199,7 +7307,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
   }
   let going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
-  let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &found)?;
+  // Only what the abort puts back is written: a file the merge did not touch is left as it is on
+  // disk, gone or not (twenty-seventh round: a directory of one, made a file, was taken to be in
+  // the way of writing it back).
+  let written: Vec<_> = found.iter().filter(|(path, ..)| paths.binary_search(path).is_ok()).cloned().collect();
+  let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &written)?;
   // A file the index let go of and the commit has, on disk now: Git takes it for the user's, not the
   // merge's, and will not write the commit's over it whatever it holds.
   for path in &paths {

@@ -11,8 +11,6 @@
 //! within it, the way a lock file names versions. Following a repository
 //! is resolving its name again and committing whatever differs.
 
-use std::path::Path;
-
 use crate::commit::root_of;
 use crate::manifest::{Change, Entry, MODE_DIR, diff, lookup};
 use crate::store::{Kind, Store};
@@ -73,8 +71,23 @@ pub struct Link {
   pub git: String,
 }
 
-fn read(root: &Path) -> Vec<Link> {
-  parsed(&std::fs::read_to_string(root.join(FILE)).unwrap_or_default())
+/// The links as the workspace's commit has them. The copy on disk may be outside the view, and
+/// then as old as the view (twenty-seventh round: a workspace of one directory wrote the list
+/// from that copy, and the links of the rest of the tree went from the ref). Written over only
+/// where it is as recorded, it is the same list.
+fn recorded(store: &mut Store, ws: &Workspace) -> Result<Vec<Link>> {
+  let root = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  let Some(root) = root else { return Ok(Vec::new()) };
+  match lookup(store, root, FILE.as_bytes())? {
+    Some(entry) if entry.mode & 0o170000 == 0o100000 => {
+      let bytes = store.get(&entry.id)?.ok_or_else(|| format!("{FILE} is not in the store"))?;
+      Ok(parsed(&String::from_utf8_lossy(&bytes)))
+    }
+    _ => Ok(Vec::new()),
+  }
 }
 
 fn parsed(text: &str) -> Vec<Link> {
@@ -149,6 +162,8 @@ fn changed_here(differing: &[Vec<u8>], path: &str) -> bool {
 /// follows the repository. Only the files that differ are written; nothing
 /// of the directory is stored again. Returns how many paths changed.
 pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: &str, author: &str) -> Result<usize> {
+  // One cut short is finished first: what it wrote is what this one goes on from.
+  workspace::finish_taking(store, ws)?;
   // A place inside the workspace, named from its top: not above it, not from the root of
   // the file system, and not in the directory the workspace keeps its own state in.
   if path.starts_with('/') {
@@ -168,14 +183,14 @@ pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: 
   let paths = diff(store, here, Some(theirs))?.len();
   // One change, whatever the directory holds: this path is that directory.
   let mut changes: Vec<Change> = vec![(path.as_bytes().to_vec(), Some(Entry { mode: MODE_DIR, id: theirs }))];
-  let mut links = read(&ws.root);
+  let mut links = recorded(store, ws)?;
   links.retain(|link| link.path != path);
   let git = store.git_of(&commit).map(|oid| hex(&oid)).unwrap_or_default();
   links.push(Link { path: path.into(), name: name.into(), commit, sub: sub.into(), git });
   links.sort_by(|a, b| a.path.cmp(&b.path));
   let listed = store.put(Kind::Blob, &written(&links), None)?;
   changes.push((FILE.as_bytes().to_vec(), Some(Entry { mode: 0o100644, id: listed })));
-  workspace::take_changes(store, ws, changes, author)?;
+  workspace::take_changes(store, ws, changes, author, &format!("link <dir> {path} {name} {sub}"))?;
   // The proof that nothing was copied: the directory here is the directory there.
   debug_assert_eq!(standing(store, ws, path)?, Some(theirs));
   Ok(paths)
@@ -195,7 +210,7 @@ pub struct Standing {
 pub fn links(store: &mut Store, ws: &Workspace) -> Result<Vec<Standing>> {
   let mut out = Vec::new();
   let differing = differing(ws)?;
-  for link in read(&ws.root) {
+  for link in recorded(store, ws)? {
     let known = store.get(&link.commit)?.is_some();
     let wanted = if known { dir_of(store, &link.commit, &link.sub).ok() } else { None };
     let as_linked = wanted.is_some() && standing(store, ws, &link.path)? == wanted && !changed_here(&differing, &link.path);
@@ -208,21 +223,23 @@ pub fn links(store: &mut Store, ws: &Workspace) -> Result<Vec<Standing>> {
 /// Stop following: the directory stays, as ordinary files of this
 /// repository, and its line leaves the links file.
 pub fn unlink(store: &mut Store, ws: &mut Workspace, path: &str, author: &str) -> Result<()> {
+  workspace::finish_taking(store, ws)?;
   let path = path.trim_matches('/');
-  let mut links = read(&ws.root);
+  let mut links = recorded(store, ws)?;
   let before = links.len();
   links.retain(|link| link.path != path);
   if links.len() == before {
     return Err(format!("`{path}` is not a linked directory: `nv links <dir>` lists them"));
   }
   let entry = if links.is_empty() { None } else { Some(Entry { mode: 0o100644, id: store.put(Kind::Blob, &written(&links), None)? }) };
-  workspace::take_changes(store, ws, vec![(FILE.as_bytes().to_vec(), entry)], author)?;
+  workspace::take_changes(store, ws, vec![(FILE.as_bytes().to_vec(), entry)], author, &format!("unlink <dir> {path}"))?;
   Ok(())
 }
 
 /// Follow every link whose repository has moved on. Refused, with nothing
 /// touched, if one of them was changed here. Returns `(path, paths changed)`.
 pub fn update(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Vec<(String, usize)>> {
+  workspace::finish_taking(store, ws)?;
   // A repository this store does not have cannot be followed from here, and is left alone.
   let behind: Vec<Standing> = links(store, ws)?
     .into_iter()

@@ -313,9 +313,17 @@ pub fn unmergeable(why: &str) -> Option<&str> {
   why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
 }
 
-fn cannot_merge(paths: &[String]) -> String {
+fn cannot_merge(paths: &[String], gone: &[String]) -> String {
+  let gone = if gone.is_empty() {
+    String::new()
+  } else {
+    format!(
+      "\nThe ref removed {}: what it has there is no file, so making a path what the ref has drops the edit made here to it; to keep the edit, make it again where the ref has the file.",
+      gone.join(", ")
+    )
+  };
   format!(
-    "{CANNOT_MERGE}{}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}{gone}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
@@ -475,11 +483,19 @@ fn steps(answer: &serde_json::Value) -> impl Iterator<Item = Id> + '_ {
 }
 
 fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Result<usize> {
-  let mut taken = 0;
   let mut dirs: Vec<Id> = Vec::new();
+  // Every commit is checked, and the directories they set whole are had, before the first of them
+  // is kept: a commit kept without its directories is one the next arrival takes for had, and
+  // nothing asked for them again (twenty-seventh round: one request for them cut, and every sync
+  // of every workspace on the store was refused from then on, over a tree not in the store).
+  let mut taking: Vec<(Id, Vec<u8>)> = Vec::new();
   for step in answer["since"].as_array().into_iter().flatten() {
     let id = id_of(&step["id"])?;
     if store.contains(&id) {
+      // Kept by a build that kept commits before their directories: what it lacks is asked for.
+      if let Ok(commit) = Commit::load(store, &id) {
+        dirs.extend(whole_dirs(&commit.changes).filter(|id| !store.contains(id)));
+      }
       continue;
     }
     let bytes = step["bytes"].as_str().and_then(unhex).filter(|b| object_id(Kind::Commit, b) == id);
@@ -498,13 +514,14 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
         commit.parents.len()
       ));
     }
-    if let Some(parent) = commit.parents.first().filter(|p| !store.contains(p)) {
+    if let Some(parent) = commit.parents.first().filter(|p| !store.contains(p) && !taking.iter().any(|(id, _)| id == *p)) {
       return Err(format!("the ref's history starts from a commit this store does not have ({})", hex(parent)));
     }
     dirs.extend(whole_dirs(&commit.changes).filter(|id| !store.contains(id)));
-    store.put(Kind::Commit, &bytes, None)?;
-    taken += 1;
+    taking.push((id, bytes));
   }
+  dirs.sort();
+  dirs.dedup();
   // A commit that sets a whole directory does not list its files: the directories come
   // by themselves, in one answer. The files are fetched like any others, if they are in view.
   if !dirs.is_empty() {
@@ -525,6 +542,10 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
     for dir in &dirs {
       crate::manifest::folded_twins(store, *dir, b"")?;
     }
+  }
+  let taken = taking.len();
+  for (_, bytes) in taking {
+    store.put(Kind::Commit, &bytes, None)?;
   }
   Ok(taken)
 }
@@ -701,6 +722,9 @@ pub struct Pushed {
   /// Commits the ref took as they were, and commits the server moved onto a newer tip.
   pub updated: usize,
   pub rebased: usize,
+  /// Commits found on the ref already, where an earlier push of the same commits landed: one of
+  /// this workspace's not heard back from, or one of the workspace it was forked from.
+  pub found: usize,
   pub contents_sent: usize,
   /// Of those, the ones sent to the bucket by themselves, outside the push.
   pub large_sent: usize,
@@ -1035,7 +1059,14 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   let heard = || {
     let _ = std::fs::remove_file(&note);
   };
+  // The answer a push of the same commits got before, where one landed them: the ref has gone on
+  // past it when what came since goes further than where they landed. Found, not pushed now; and
+  // the ref is where what came says (twenty-seventh round: a fork pushing what the workspace it
+  // came from had pushed was told "pushed", and "now at" the commit that push landed).
+  let furthest = furthest_step(&answer);
+  let found_again = given_again(&answer);
   match answer["status"].as_str() {
+    _ if found_again => done.found += chain.len(),
     Some("updated") => {
       done.updated += chain.len();
       // A ref that was not there begins where the first commit sent says it does.
@@ -1125,7 +1156,10 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     }
     done.merged_with.reverse();
   }
-  let tip = Some(Tip { id: landed, seq: answer["seq"].as_u64().unwrap_or(0) });
+  let tip = match furthest.filter(|_| found_again) {
+    Some((seq, id)) => Some(Tip { id, seq }),
+    None => Some(Tip { id: landed, seq: answer["seq"].as_u64().unwrap_or(0) }),
+  };
   if let Some(tip) = tip {
     let commits = done.synced.commits;
     let landed_at = tip.seq;
@@ -1209,11 +1243,18 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     Some(how @ ("updated" | "rebased")) if holds_commit(store, ws.base, ws.pushed, last)? => {
       // Said as what this push did: it sent them, and they are on the ref (twenty-third round:
       // "nothing to push", for commits this push had just sent).
+      // Found there, not landed now: said as such (twenty-seventh round: told "pushed", with the
+      // tip the first push left, the ref having gone on since).
+      // Landed now where the first never reached the server: said as pushed.
       if let Ok(answer) = json(&answer) {
-        if how == "updated" {
+        if given_again(&answer) {
+          done.found += count;
+        } else if how == "updated" {
           done.updated += count;
         } else {
           done.rebased += count;
+        }
+        if how == "rebased" {
           done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
         }
       }
@@ -1234,6 +1275,23 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     _ => {}
   }
   Ok(())
+}
+
+/// The furthest step on the ref an answer tells of: its position and commit.
+fn furthest_step(answer: &serde_json::Value) -> Option<(u64, Id)> {
+  answer["since"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|step| Some((step["seq"].as_u64()?, id_of(&step["id"]).ok()?)))
+    .max_by_key(|(seq, _)| *seq)
+}
+
+/// Whether an answer to a push is the one a push of the same commits got before: the ref has gone
+/// on past where they landed. A push that lands now lands on the tip, nothing after it.
+fn given_again(answer: &serde_json::Value) -> bool {
+  matches!(answer["status"].as_str(), Some("updated" | "rebased"))
+    && furthest_step(answer).is_some_and(|(seq, _)| seq > answer["seq"].as_u64().unwrap_or(u64::MAX))
 }
 
 /// Whether `wanted` is on the first-parent line from `from` down to (not into) `until`.
@@ -2416,11 +2474,13 @@ fn arrive_from(
       ));
     }
     if let Some(dir) = entry.filter(|e| e.is_dir()) {
-      crate::manifest::folded_twins_within(store, dir.id, path, room).map_err(|why| {
-        format!(
+      // Only a path too long is said to be one: a tree missing is not (twenty-seventh round).
+      crate::manifest::folded_twins_within(store, dir.id, path, room).map_err(|why| match why.starts_with("a tree has a path longer than") {
+        true => format!(
           "{why}: longer than nv writes here ({room} bytes below the workspace, {} counted from the top of the disk). Nothing was touched.",
           crate::manifest::MAX_PATH
-        )
+        ),
+        false => format!("{why}. Nothing was touched."),
       })?;
     }
   }
@@ -2724,7 +2784,29 @@ fn arrive_from(
       crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
-    return Err(cannot_merge(&clash));
+    // A path the ref took away is no file to make what the ref has: said, with where its content
+    // went, where the ref has it under another name (twenty-seventh round: a file moved on the ref
+    // and edited here was refused as text that does not merge, and the way on dropped the edit).
+    let mut gone = Vec::new();
+    for path in &clash {
+      let bytes = path.as_bytes();
+      if !theirs.iter().any(|(other, entry)| other == bytes && entry.is_none()) {
+        continue;
+      }
+      let was = match at(store, base_root, bytes)? {
+        Some(entry) => Some(entry),
+        None => at(store, merge_base, bytes)?,
+      };
+      let to: Vec<String> = theirs
+        .iter()
+        .filter(|(other, entry)| {
+          other != bytes && was.is_some_and(|was| !was.is_dir()) && entry.is_some_and(|e| Some(e.id) == was.map(|w| w.id))
+        })
+        .map(|(other, _)| name(other))
+        .collect();
+      gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });
+    }
+    return Err(cannot_merge(&clash, &gone));
   }
   done.merged = merged_published.len() + merges;
 
@@ -3229,11 +3311,22 @@ compared
       }
       let paths: std::collections::HashSet<&[u8]> =
         own_changes.iter().map(|p| p.as_slice()).chain(done.conflicts.iter().map(|p| p.as_bytes())).collect();
+      // This workspace's own commits that were already on the ref, under the ids it gave them, are
+      // not others' (twenty-seventh round: a push not heard back from had landed, and its commit
+      // was named among those the next one was put on).
+      let mut own_rests: Vec<Vec<u8>> = vec![mine.rest.clone()];
+      let (mut at_mine, mut walked_mine) = (standing.base, 0);
+      while let Some(id) = at_mine.filter(|id| Some(*id) != common && walked_mine < 10_000) {
+        let c = Commit::load(store, &id)?;
+        own_rests.push(c.rest.clone());
+        at_mine = c.parents.first().copied();
+        walked_mine += 1;
+      }
       let mut at = Some(tip);
       let mut walked = 0;
       while let Some(id) = at.filter(|id| Some(*id) != common) {
         let theirs = Commit::load(store, &id)?;
-        if theirs.rest != mine.rest && theirs.changes.iter().any(|(p, _)| paths.contains(p.as_slice())) {
+        if !own_rests.contains(&theirs.rest) && theirs.changes.iter().any(|(p, _)| paths.contains(p.as_slice())) {
           let said = String::from_utf8_lossy(&theirs.rest).into_owned();
           over.push(said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string());
         }

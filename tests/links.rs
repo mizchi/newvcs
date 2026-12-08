@@ -189,3 +189,41 @@ fn a_link_is_one_change_however_many_files_the_directory_has() {
   assert_eq!(ok(&dir, "git -C app show main:vendor/lib/a.rs | tail -1"), "mine");
   assert_eq!(ok(&dir, "git -C app rev-parse main~1:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
 }
+
+#[test]
+fn a_link_killed_while_it_writes_is_not_committed_half_written() {
+  // The twenty-seventh round: `nv link` killed while it wrote the directory's files left part of
+  // them with nothing noted, and the next commit published that part as ordinary files, with no
+  // link written down.
+  let dir = two_repositories("killed");
+  let _ = sh(&dir, "NV_DIE_AT=take-file $NV link work vendor/lib /mizchi/lib src");
+  assert!(dir.join("work/vendor/lib").exists() && !dir.join("work/nv.links").exists(), "not cut short where it was meant to be");
+  // Nothing records the half-written files, and status says why.
+  let commit = sh(&dir, "$NV commit work 'after the killed link'");
+  assert!(!commit.status.success(), "{}", String::from_utf8_lossy(&commit.stdout));
+  let said = String::from_utf8_lossy(&commit.stderr).into_owned();
+  assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
+  assert!(String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).contains("cut short"));
+  // The next link finishes it, and what is committed is the link.
+  ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{}", ok(&dir, "$NV links work"));
+  ok(&dir, "$NV commit work 'link the library' >/dev/null && $NV export work app refs/heads/main >/dev/null");
+  assert_eq!(ok(&dir, "git -C app rev-parse main:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
+  assert!(ok(&dir, "git -C app show main:nv.links").contains("vendor/lib"));
+}
+
+#[test]
+fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
+  // The twenty-seventh round: a workspace of one directory linked into it, and wrote the list of
+  // links, outside its view, from the copy on its disk: the links of the rest of the tree were
+  // dropped from the ref, their directories left standing.
+  let dir = two_repositories("view");
+  ok(&dir, "mkdir -p work/d work/e && echo d > work/d/f && $NV link work e/v /mizchi/lib src && $NV commit work 'link e/v' >/dev/null");
+  ok(&dir, "$NV checkout store $(sed -n 's/^head *//p' work/.nv/workspace) part d >/dev/null");
+  ok(&dir, "$NV link part d/v /mizchi/lib src");
+  assert!(!dir.join("part/nv.links").exists(), "written outside the view");
+  ok(&dir, "$NV commit part 'link d/v' >/dev/null && $NV export part app refs/heads/part >/dev/null");
+  let listed = ok(&dir, "git -C app show part:nv.links");
+  assert!(listed.contains("e/v\t") && listed.contains("d/v\t"), "{listed}");
+  assert_eq!(ok(&dir, "git -C app rev-parse part:d/v"), ok(&dir, "git -C lib rev-parse main:src"));
+}

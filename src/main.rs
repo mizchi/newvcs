@@ -702,6 +702,7 @@ fn run(args: &[String]) -> Result<()> {
           _ => (String::new(), None),
         };
         let (on, into) = (ws.base, workspace::settles_into(&ws.root));
+        let waiting = workspace::pending(&mut store, &ws)?.len();
         if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None, GATED.get().is_some())? {
           if Some(id) == on && Some(id) != into {
             println!("nothing to commit: what the sync held out of {what} was committed apart, as {}", &hex(&id)[..12]);
@@ -735,8 +736,32 @@ fn run(args: &[String]) -> Result<()> {
               ms(started)
             );
           } else {
+            // A commit whose own version of the files did not merge clean is one with the one after
+            // it, under the lines of both: said, where it was promised its own (twenty-seventh round).
+            let left = workspace::pending(&mut store, &ws)?;
+            let joined = waiting.saturating_sub(left.len());
+            let how = if joined > 0 {
+              let subject = left
+                .iter()
+                .find(|(_, c)| {
+                  String::from_utf8_lossy(&c.rest)
+                    .split_once("\n\n")
+                    .is_some_and(|(_, m)| m.lines().next().unwrap_or_default().contains("; "))
+                })
+                .map(|(_, c)| {
+                  let said = String::from_utf8_lossy(&c.rest).into_owned();
+                  said.split_once("\n\n").map_or("", |(_, m)| m).lines().next().unwrap_or_default().to_string()
+                })
+                .unwrap_or_default();
+              format!(
+                ", joined with {} before it, whose own version of the files did not merge clean (\"{subject}\")",
+                if joined == 1 { "the commit".to_string() } else { format!("the {joined} commits") }
+              )
+            } else {
+              String::new()
+            };
             println!(
-              "{} in {:.0} ms: the settling completes {what}, under its message, and what came after it is on top",
+              "{} in {:.0} ms: the settling completes {what}, under its message{how}, and what came after it is on top",
               hex(&id),
               ms(started)
             );
@@ -908,6 +933,16 @@ fn run(args: &[String]) -> Result<()> {
       }
       let chain = workspace::pending(&mut store, &ws)?;
       if chain.is_empty() {
+        // Work that is not committed is not published, and a publish that leaves it does not say
+        // it is done (twenty-seventh round: exit 0 with an edit and two notes waiting).
+        let (found, _) = workspace::status(&ws, workspace::Look::Everywhere)?;
+        let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
+        if !found.is_empty() || root(ws.head)? != root(ws.base)? {
+          eprintln!(
+            "nv: nothing to publish: every commit made here is pushed, and changes here are not committed. A publish makes commits of what the conditions committed (`[commit] each` in nv.toml); without them `nv commit <dir> <message>` commits these, and `nv publish` or `nv push` sends them"
+          );
+          exit(1);
+        }
         println!("nothing to publish: every commit made here is pushed");
         return Ok(());
       }
@@ -1129,7 +1164,7 @@ fn run(args: &[String]) -> Result<()> {
         let into = match into {
           Some(first) if !held.is_empty() => {
             format!(
-              "each commit above that changed them gets its own version of them, with what the settling brought in, and {first} the settled one"
+              "each commit above that changed them gets its own version of them, with what the settling brought in, and {first} the settled one (one whose own version does not merge clean is one commit with the next, under the lines of both)"
             )
           }
           Some(first) => format!("they go into {first}, which they complete"),
@@ -1458,7 +1493,7 @@ fn run(args: &[String]) -> Result<()> {
       }
       let landed = done.updated + done.rebased;
       let quiet = args.iter().any(|a| a == "--quiet") && done.synced.conflicts.is_empty();
-      if landed > 0 && !quiet {
+      if (landed > 0 || done.found > 0) && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
         // Not by a workspace that sees part of the tree, which would fetch what is outside its
@@ -1466,12 +1501,14 @@ fn run(args: &[String]) -> Result<()> {
         if ws.prefixes.is_empty() {
           let _ = remote::fetch_for_export(&mut store, &ws);
         }
+        // Said why, where it is the view's (twenty-seventh round: taken for a fault).
+        let why = if ws.prefixes.is_empty() { "" } else { ": Git's needs files outside this view" };
         let tip = ws.pushed.map(|id| match newvcs::git::git_id_of(&mut store, &id) {
           Ok(oid) => hex(&oid)[..7].to_string(),
-          Err(_) => format!("{} (nv's id)", &hex(&id)[..12]),
+          Err(_) => format!("{} (nv's id{why})", &hex(&id)[..12]),
         });
         // Where the server put them on a newer tip, they have ids of its making: named.
-        let yours = if done.rebased > 0 {
+        let yours = if !done.landed.is_empty() && (done.rebased > 0 || done.found > 0) {
           let ids: Vec<String> = done
             .landed
             .iter()
@@ -1484,11 +1521,26 @@ fn run(args: &[String]) -> Result<()> {
         } else {
           String::new()
         };
+        let plural = |n: usize| if n == 1 { "commit" } else { "commits" };
+        // Found there, landed by an earlier push of the same commits: not pushed now (twenty-
+        // seventh round: a fork, and a push sent again after one not heard back from, said so).
+        let found = match done.found {
+          0 => String::new(),
+          n => format!(
+            "{n} {} already on the ref, landed by an earlier push of the same {} (one not heard back from, or the workspace this was forked from){}",
+            plural(n),
+            plural(n),
+            if landed > 0 { String::new() } else { yours.clone() }
+          ),
+        };
+        let pushed = match landed {
+          0 => String::new(),
+          _ => format!("pushed {landed} {}: {} as they were, {} put on a newer tip{yours}", plural(landed), done.updated, done.rebased),
+        };
+        let said: Vec<String> = [pushed, found].into_iter().filter(|part| !part.is_empty()).collect();
         println!(
-          "pushed {landed} {}: {} as they were, {} put on a newer tip{yours}; `{}` on {} is now at {}",
-          if landed == 1 { "commit" } else { "commits" },
-          done.updated,
-          done.rebased,
+          "{}; `{}` on {} is now at {}",
+          said.join("; "),
           ws.remote_ref.as_deref().unwrap_or("?"),
           ws.remote.as_deref().unwrap_or("?"),
           tip.unwrap_or_default()
@@ -1627,8 +1679,18 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "fork" => {
+      let watched = newvcs::watch::expected(Path::new(arg(1)?));
       workspace::fork(Path::new(arg(1)?), Path::new(arg(2)?))?;
       println!("forked in {:.0} ms", ms(started));
+      // The watcher is the workspace's, not the fork's: said, since with none a command given
+      // `--recorded` takes only what was reported (twenty-seventh round).
+      if watched {
+        println!(
+          "{} is watched and the fork is not watched: `nv watch {} --start` has it watched, or a command given `--recorded` there takes only the writes reported to it",
+          arg(1)?,
+          arg(2)?
+        );
+      }
     }
     "export" => {
       let (ws, mut store) = opened(arg(1)?)?;
@@ -1808,7 +1870,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       if newvcs::checks::load(root).ok().flatten().is_some_and(|c| c.commit_each) && s.folded > 1 {
         "Edit them: once the conditions pass on them, they complete the commit of yours put on the tip, under its message. Then `nv push`."
       } else if newvcs::checks::load(root).ok().flatten().is_some_and(|c| c.commit_each) {
-        "Edit them: once the conditions pass on them, each commit of yours that changed them gets its own version of them, with what the settling brought in, and the last of them the settled one (where you have none, they are a commit of their own; `nv pending` lists what each is held out of). Then `nv push`."
+        "Edit them: once the conditions pass on them, each commit of yours that changed them gets its own version of them, with what the settling brought in, and the last of them the settled one (one whose own version does not merge clean is one commit with the next, under the lines of both; where you have none, they are a commit of their own; `nv pending` lists what each is held out of). Then `nv push`."
       } else if AS_GIT.load(std::sync::atomic::Ordering::Relaxed) && newvcs::workspace::settles_into(root).is_some() {
         if s.folded > 1 {
           "Edit them and `git add` them, then `git rebase --continue`: they complete the commit of yours put on the tip, under its message, or under a new one given with `git commit -m <message>` instead. Then `git push`."
@@ -1835,7 +1897,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
         if newvcs::workspace::settles_into(root).is_some() && s.folded > 1 {
           "Edit them, then `nv commit <dir>` with no message: they complete the commit of yours put on the tip, under its message. Then `nv push`."
         } else if newvcs::workspace::settles_into(root).is_some() {
-          "Edit them, then `nv commit <dir>` with no message: each commit of yours that changed them gets its own version of them, with what the settling brought in, and the last of them the settled one, each under its message (`nv pending` lists what each is held out of). Then `nv push`."
+          "Edit them, then `nv commit <dir>` with no message: each commit of yours that changed them gets its own version of them, with what the settling brought in, and the last of them the settled one, each under its message (one whose own version does not merge clean is one commit with the next, under the lines of both; `nv pending` lists what each is held out of). Then `nv push`."
         } else {
           "Edit them, then `nv commit <dir> <message>` and `nv push`."
         }

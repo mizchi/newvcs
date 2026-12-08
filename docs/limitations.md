@@ -199,9 +199,12 @@
   stream (`a.txt:s`), a device name (`nul`, `aux.c`, `lpt1.txt`), a name
   that ends in a dot or is only dots and spaces. What is refused is a
   name Windows takes for `.git` or `.nv`, a name Windows takes for `..`
-  (`.. `, or `..` as a part between backslashes: `..\x`, `x\..`), and a
-  link at any name Windows takes for `.gitmodules`; a regular file named
-  `.gitmodules` is taken. A checkout of such a tree on Windows is not
+  (`.. `, or `..` as a part between backslashes: `..\x`, `x\..`), a name
+  with an empty part between backslashes, which Windows takes for the
+  root of the drive or another name (`\x`, `b\`, `a\\b`: Git on Linux
+  takes them, and nv refuses them with Git's "invalid path", the
+  twenty-seventh round), and a link at any name Windows takes for
+  `.gitmodules`; a regular file named `.gitmodules` is taken. A checkout of such a tree on Windows is not
   tested (sixteenth round).
 - The contents of `.gitmodules` and `.gitattributes` are held to Git's
   `fsck` where a commit sets them, on the server and on the client. A
@@ -276,7 +279,11 @@
 - `nv git merge` merges a file by Myers' diff, as `git merge-file` does;
   `git merge` takes the histogram diff, and between one random merge of
   short files in twenty and one in a hundred comes out otherwise
-  (docs/git.md).
+  (docs/git.md). The diff is not all of it: `git merge -Xdiff-algorithm=myers`
+  can part from `git merge-file` on the same three files too, so that
+  nv's conflict is `merge-file`'s and not `git merge`'s with either diff
+  (twenty-seventh round, a base and a side without a newline at the
+  end).
 - `nv git reset --hard` and `switch` cost 10 to 15 ms more than Git's on
   a tree of 4,000 files on a loaded 4-core VM (1.8 to 2.1 times Git's, a
   cost per command rather than per file: at 20,000 files they are even
@@ -591,11 +598,27 @@
     takes ignored files as expendable: `switch`, `merge` and
     `reset --hard` to a commit that tracks a file where an ignored one
     stands are refused, and the file is named.
-  - `nv git branch @`, `nv git tag @` and `nv git tag HEAD` are refused
-    as invalid names; Git 2.43 makes them.
   - `nv git merge` fast-forwards where Git refuses because an untracked
     file stands where a directory the merge empties was. The file is
     kept as it was; only the exit code and HEAD differ from Git's.
   - After a push that landed and whose answer was lost, a later request
     that fails is reported as a failure of the network, not as a push
     that landed: the next sync or push finds it landed.
+
+- What the twenty-seventh round left as it is:
+  - A push holds its repository while each path it changes is indexed
+    and spelled, about 0.17 ms a path on `cf dev` (a 4-core Linux VM): one
+    commit of 100,000 new paths (4.7 MiB) held reads of the same
+    repository, and on `cf dev` of every other, for 15 s; 680,000 paths,
+    as many as a 32 MiB body holds, for 118 s; a chain of 100,000 commits
+    of one path each, 29 s. The work is linear in the paths of the push,
+    as it is meant to be; what it costs a path is a few statements each,
+    which could be made one statement for the whole push. A key that
+    may write can do it, and again.
+  - nv refuses a name with a backslash at its start or end, or two
+    together (`\x`, `b\`), which Git on Linux takes: on Windows it is
+    the root of the drive or another name.
+  - A fork of a watched workspace is not watched: the watcher is the
+    workspace's. A command given `--recorded` in the fork takes only the
+    writes reported to it until `nv watch <fork> --start`; `nv fork` says
+    so.

@@ -406,8 +406,11 @@ all of Git has it by keeping Git in the directory.
   `git merge-tree` 2.43 and `nv git merge` made other bytes, or one was
   clean where the other was not, in 10 (the twentieth round found 8 in
   700 between `merge-tree` and `merge-file`). The histogram diff of
-  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. A
-  merge made otherwise is a commit with another id.
+  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. Nor
+  is the diff the whole of the difference: `git merge` told to take Myers'
+  diff can still make another conflict than `git merge-file` makes of the
+  same three files (twenty-seventh round). A merge made otherwise is a
+  commit with another id.
 - A file that was added and then became ignored is not looked at again
   while it stays as it was added; changed, it is read by its rules, as
   Git reads it.

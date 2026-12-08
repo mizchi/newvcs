@@ -3804,3 +3804,88 @@ commands on both sides; case 127):
   for local changes can remove an untracked file in Git, and leaves everything in nv; Git's `diff
   --cached` prints disk bytes under a staged blob's id once the attributes changed.
 - What held: 1,474 refusals (exit 125), none of which changed the repository; no time-out.
+
+## The twenty-seventh round
+
+Four reviewers who had not written the code were given the binary, the documentation and a use
+case each, and a server on workerd (`cf dev`, a 4-core Linux VM). One had the server's address
+and nothing else; one wrote a random tester of many writers; one ran `nv git` against real Git
+in a twin directory; one used nv for a task of its own and said where it got in the way. What
+they found, each reproduced and fixed with a test that failed first, or written down where it
+is not fixed.
+
+The server:
+
+- **A tree's id was answered as a content.** `GET objects/<id>` and `fetch/contents` gave a
+  directory's object to whoever named it, as if it were a file's. Both now answer a tree's id as
+  a content they do not have (`server/test/hostile.ts`).
+- Written down (`docs/limitations.md`): a push holds its repository about 0.17 ms for each path
+  it changes, so a push of 100,000 new paths held reads for 15 s on `cf dev`.
+
+Many writers (seeds 2 to 28, 500 steps each, 20 or more writers, 56,764 commands, 806 killed,
+6,067 pushes that landed, 5,543 commands under a proxy that refused, cut or delayed):
+
+- **A cut request for a linked directory's trees left the store stuck.** The commits that named
+  the directories were kept before the directories came, and nothing asked for them again:
+  every sync and push of every workspace on that store was refused over a tree "not in the
+  store", said to be a path too long. The directories are now fetched and checked before the
+  first commit that names them is kept, a commit kept without them by an older build has them
+  asked for again, and only a path too long is said to be one
+  (`a_sync_whose_trees_did_not_come_asks_for_them_again`).
+- **A killed `nv link` or `nv links --update` left half a directory and no note**, and the
+  advised commit published the half as ordinary files, the link not written down. What a link
+  changes is now noted, under the snapshot it makes, before the first file is written; nothing
+  is recorded until it is finished, and the next `nv link`, `nv unlink` or `nv links update`
+  finishes it, leaving a file changed since as it is
+  (`a_link_killed_while_it_writes_is_not_committed_half_written`).
+- **A link made in a workspace of one directory wrote `nv.links` from the copy on its disk**,
+  outside its view and as old as the view, and the links of the rest of the tree left the ref.
+  Links are read from the workspace's commit, and nothing a change makes outside the view is
+  written to the disk (`a_link_made_in_a_view_keeps_the_links_it_cannot_see`).
+- **A push of commits an earlier push had landed was told "pushed", and "now at" where that
+  push left the ref.** A fork of a workspace with a commit not pushed, and a push after one not
+  heard back from, both sent commits the server had already landed and got the answer that push
+  got. The client knows the answer for one given again when what came since goes past where the
+  commits landed: it says the commits were already on the ref, and the tip is the ref's
+  (`a_fork_pushing_what_its_parent_landed_says_it_was_there_already`,
+  `a_push_after_one_unheard_says_what_it_found_and_what_it_pushed`). The workspace's own commit
+  that had landed is no longer named among the commits of others the new one was put on.
+- **A killed `nv fork` of a workspace with its store inside kept copying**: the copy of that
+  layout was not told when the command died, and filled the fork to its end. It is now, as the
+  other copy was; and forking again onto a fork cut short says the directory is not a workspace
+  (`a_fork_killed_while_it_copies_stops_copying`).
+- A fork of a watched workspace is not watched, as the seventeenth round decided, and a command
+  given `--recorded` there took only what was reported. `nv fork` now says so, and how to start
+  one.
+- What held: no landed token lost; nothing uncommitted and no marker on the ref; no message
+  twice; no landed removal undone; a refused push never moved the ref; bursts of 16 to 22
+  writers pushing at once to disjoint paths all landed with one request each.
+
+`nv git` against real Git in a twin directory (case 128):
+
+- A merge run in a directory the merged branch makes a file removed the directory the command
+  stood in; it is refused, as Git refuses it.
+- The conflict list in a merge's message, a name with a newline in it, `$EMAIL` and the
+  password database's name as Git's identity, `merge --abort` over a directory made a file (in
+  both directions), the long status of a merge settled back to HEAD, seven messages, `@` and
+  `HEAD` as names: each made Git's.
+- Written down: a name with a backslash at its start or end, or two together, is refused
+  (`docs/limitations.md`); a merge of a file is Git's `ort` in more than its diff
+  (`docs/git.md`).
+
+Using it for a task of its own:
+
+- `nv publish` with work not committed and nothing to push said it was done; it now says what
+  is not committed and how to commit it.
+- A settling that made a commit one with the next said only that it completed the next; it now
+  names both.
+- A push from a view named nv's id for the tip without saying why; `nv git status` in a view did
+  not say files were written outside it.
+- A sync refused over a file the ref removed or moved said "make those paths what the ref has",
+  which drops the edit; it now says the ref removed the path, where the content went, and that
+  taking the ref's side drops the edit (`a_sync_refused_over_a_file_the_ref_moved_says_where_it_went`).
+
+The round also found two things in the suite itself: `merge --abort` took a path the merge
+staged as removed, under a directory made a file, for an edit (case 30, fixed), and the test of
+the watcher's lock failed when a process another test forked held the asking lock for a moment
+(now tried again for a while).
