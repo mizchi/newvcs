@@ -3999,3 +3999,41 @@ Also from the twin directory (case 131):
 - Written down (`docs/limitations.md`): a directory named `.gitattributes` or `.gitmodules` is
   refused by `add`, as Git's `fsck --strict` refuses the tree Git would make; a merge does not
   write over an ignored file to make way (already there).
+
+The writers' and beside-Git reviewers (random testers with an oracle of their own, and real Git in
+a twin directory):
+
+- A publish whose push never reached the server, followed by a checkpoint, left a commit under
+  the runner's provisional message: `nv publish` named `nv push`, which refused the provisional
+  commit and named `nv rebuild`, which named `nv sync` or `nv push`, and nothing ever sent the push
+  again. Publish and push now send the push not heard back from by itself, as it was sent, before
+  they make or refuse anything else
+  (`a_push_that_never_reached_the_server_is_sent_again_past_a_later_checkpoint`).
+- A commit not pushed in two workspaces (a fork, or a copy), settled and pushed by one of them,
+  came back from the other's settling with its own version of the file equal to what the ref had:
+  an empty commit, pushed a second time under the same message. A commit before the one a
+  settling completes that holds nothing after it goes, as Git's rebase drops it
+  (`a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again`).
+- Beside Git, a file the rules leave out that Git tracks (`git add -f`), removed and written
+  again between two snapshots, was in no state: the walk took it for an ignored file nv did not
+  know (`a_tracked_file_the_rules_leave_out_written_again_is_in_the_state`).
+- Beside Git, a new file a snapshot recorded and the rules left out before a commit took it was
+  said by `nv status` to wait for `nv commit`, which said there was nothing to commit. Where the
+  rules may have changed (rules outside the tree, a `.gitignore` among what was found, or a
+  restore that moved the state), each path added since the last commit is held to the rules once,
+  and one Git's index does not have leaves the state, the file left where it is
+  (`a_new_file_the_rules_leave_out_before_it_is_committed_is_not_waiting_to_be`). Held to the
+  rules on every snapshot it cost `snapshot --recorded` 230 ms with 3,000 paths added since the
+  last commit (2.5 ms before); gated so, the numbers are as before.
+- From the review of the pull request: an `index-ahead` note written over by a second killed
+  snapshot keeps the first one's entries; a file changed after the look began is noted in doubt;
+  a file left with both versions behind a link is not read through it.
+- Not reproduced on this build: `nv commit` printing the id of a developer's commit made at the
+  same moment (900 tries, none), and Git's index lock left by a killed `nv commit` (12 kills,
+  none). A `merge=union` path that both sides left a line of untouched in can have it twice:
+  that is Git's union rule, and Git does it too.
+- `a_command_killed_at_any_moment_leaves_a_workspace_that_works` fails now and then when the whole
+  of `tests/agent.rs` runs (twice in four runs with the binary from before these changes, once
+  in three after): `status --unrecorded` lists the two files the loop wrote, after the snapshot
+  and commit that should have taken them. Alone it passed nineteen times. Not found yet; written
+  down in `docs/limitations.md`.

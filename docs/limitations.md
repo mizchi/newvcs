@@ -686,3 +686,14 @@
   - What is said on the errors is not compared by `tools/git-compat.sh`
     unless a case sends it to the output: wording may still differ where
     no case looked.
+  - Two hundred snapshots killed in their first milliseconds, then a
+    snapshot and a commit, now and then leave `status --unrecorded`
+    listing the files the loop wrote (`tests/agent.rs`,
+    `a_command_killed_at_any_moment_leaves_a_workspace_that_works`):
+    seen only while the whole file of tests runs, with the build before
+    the twenty-eighth round's changes as with the one after. The files
+    are on disk as written, and the next snapshot sees them; why the
+    commit did not take them is not found yet.
+  - A `merge=union` path where both sides added lines next to one
+    neither touched can have that line twice, as Git's union merge has
+    it.
