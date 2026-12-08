@@ -291,6 +291,12 @@ fn stop_with_this_process() {
       // A command whose step is making a commit hands the signal on, and ends once the step has
       // (twenty-fourth round: an interrupted `nv commit` went on, or ended, and the commit was made
       // all the same, where an interrupted `git commit` makes none).
+      // A step about to be started is waited for: started, it has the signal; failed to start, there
+      // is none (a reviewer of the pull request: a signal between the two let go of Git's index lock
+      // while the step went on to commit under it).
+      while HANDED_TO.load(std::sync::atomic::Ordering::SeqCst) == STARTING {
+        std::thread::sleep(Duration::from_millis(5));
+      }
       let step = HANDED_TO.load(std::sync::atomic::Ordering::SeqCst);
       if step > 0 {
         // SAFETY: a signal to the step this process started and has not yet reaped.
@@ -342,12 +348,39 @@ pub fn release_on_stop(lock: Option<(std::path::PathBuf, &'static [u8])>) {
   *RELEASE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner()) = lock;
 }
 
+/// Take a lock with `take`, and have a signal let go of it, as one: a signal that comes while it is
+/// taken waits for it to be noted, and one that came before has it not taken (a reviewer of the
+/// pull request: between the two, a signal left Git's index locked for every Git after it).
+pub fn take_released_on_stop(
+  take: impl FnOnce() -> std::io::Result<()>,
+  lock: std::path::PathBuf,
+  said: &'static [u8],
+) -> std::io::Result<()> {
+  stop_with_this_process();
+  let mut noted = RELEASE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner());
+  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped by a signal"));
+  }
+  take()?;
+  *noted = Some((lock, said));
+  Ok(())
+}
+
 /// A signal to this process is handed on to the children `run` started, as SIGINT to their
 /// groups, and this process goes on: for the step that makes a commit beside Git.
 static GENTLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The step a command is waiting for, which a signal to the command is handed to.
 static HANDED_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// What `HANDED_TO` says while the step is being started.
+const STARTING: i32 = -1;
+
+/// A step is about to be started: a signal from here on waits for `hand_signals_to`, or for
+/// `let_step_go` should it not start.
+pub fn starting_step() {
+  stop_with_this_process();
+  HANDED_TO.store(STARTING, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// This process is a step that a signal interrupts the children of, and does not end.
 pub fn interrupt_children_on_signals() {

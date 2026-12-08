@@ -292,10 +292,13 @@ struct IndexHeld {
 
 impl Drop for IndexHeld {
   fn drop(&mut self) {
+    // Handed to a step, the lock is the step's to let go of; either way a signal to this process no
+    // longer lets go of it (a reviewer of the pull request: still noted, a signal after the step had
+    // ended removed a lock a later Git had taken under the same words).
     if !self.handed {
       let_go_of_index(&self.root);
-      crate::limits::release_on_stop(None);
     }
+    crate::limits::release_on_stop(None);
   }
 }
 
@@ -303,18 +306,19 @@ impl Drop for IndexHeld {
 /// one can do: a kill at any moment leaves no lock, or one that says it is nv's.
 fn hold_index(root: &Path) -> Result<IndexHeld> {
   let dir = root.join(".git");
-  // A signal from the moment the lock is there lets go of it: the handling is in place before.
+  // A signal from the moment the lock is there lets go of it: the lock is linked into place and
+  // noted as one.
   crate::limits::release_on_stop(None);
   let mine = dir.join(format!("nv-index-held.{}", std::process::id()));
   std::fs::write(&mine, INDEX_HELD).map_err(|e| format!("cannot take Git's index lock: {e}"))?;
-  let linked = std::fs::hard_link(&mine, dir.join("index.lock"));
+  let linked =
+    crate::limits::take_released_on_stop(|| std::fs::hard_link(&mine, dir.join("index.lock")), dir.join("index.lock"), INDEX_HELD);
   let _ = std::fs::remove_file(&mine);
   linked.map_err(|e| match e.kind() {
     std::io::ErrorKind::AlreadyExists => "Git's lock `.git/index.lock` is there: another Git is running, or one was stopped and left it behind. Nothing was touched.\nOnce no Git is running here, remove it and try again."
       .to_string(),
     _ => format!("cannot take Git's index lock: {e}"),
   })?;
-  crate::limits::release_on_stop(Some((dir.join("index.lock"), INDEX_HELD)));
   Ok(IndexHeld { root: root.to_path_buf(), handed: false })
 }
 
@@ -1391,7 +1395,12 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         Ok(())
       })
     };
-    let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
+    crate::limits::starting_step();
+    let mut child = step.spawn().map_err(|e| {
+      crate::limits::let_step_go();
+      format!("cannot start the commit: {e}")
+    })?;
+    crate::limits::pause_at("step-spawned");
     // Interrupted (a Ctrl-C, `timeout`), this command interrupts Git through the step, as Git is
     // interrupted at a terminal, and the step takes in whatever Git did before it ended.
     crate::limits::hand_signals_to(child.id());

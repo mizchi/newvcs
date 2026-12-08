@@ -2386,3 +2386,21 @@ chmod +x .git/hooks/reference-transaction"#,
   assert!(said.contains("nv-kept-"), "{said}");
   assert_eq!(ok(&dir, &format!("git rev-parse refs/heads/nv-kept-{}", &m[..8])), mg, "{said}");
 }
+
+/// A reviewer of the pull request: a signal between the start of the committing step and the
+/// moment the command hands signals to it let go of Git's index lock at once, while the step went
+/// on to commit under it; a `git add` meanwhile would have been lost when the index was brought up.
+#[test]
+fn a_signal_as_the_step_starts_leaves_git_s_index_locked_until_the_step_is_done() {
+  let dir = adopted("signal-step-start");
+  let lock = ok(
+    &dir,
+    "echo agent >> a.txt && (NV_PAUSE_AT=step-spawned $NV commit . agent >/dev/null 2>&1 & nv=$!; sleep 0.7; kill -TERM $nv; \
+     sleep 0.5; if [ -e .git/index.lock ]; then echo held; else echo let-go; fi; wait $nv; true)",
+  );
+  assert_eq!(lock, "held", "Git's index lock was let go of while the step was starting");
+  assert!(!dir.join(".git/index.lock").exists());
+  ok(&dir, "$NV reconcile . >/dev/null");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+}
