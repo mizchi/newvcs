@@ -158,3 +158,51 @@ test("a push that begins with commits the ref has lands the rest on them", () =>
   if (again.status === "updated") assert.equal(again.commit, hex(idOf(shared)));
   assert.equal(r.head("main")!.seq, 4, "nothing more went on the ref");
 });
+
+/// How many statements `run` makes the repository's SQLite run, by statement.
+function counted<T>(r: object, run: () => T): { out: T; total: number; by: Map<string, number> } {
+  const sql = ((r as { inner: { ctx: { storage: { sql: { exec: (...a: unknown[]) => unknown } } } } }).inner.ctx.storage.sql);
+  const exec = sql.exec;
+  const by = new Map<string, number>();
+  sql.exec = (...args: unknown[]) => {
+    const key = String(args[0]).replace(/\s+/g, " ");
+    by.set(key, (by.get(key) ?? 0) + 1);
+    return exec.apply(sql, args);
+  };
+  try {
+    return { out: run(), by, total: [...by.values()].reduce((a, b) => a + b, 0) };
+  } finally {
+    sql.exec = exec;
+  }
+}
+
+test("a push of one file to a ref with nothing set whole asks only what it needs", () => {
+  const r = repo();
+  const content = (n: number) => {
+    const id = new Uint8Array(32).fill(n);
+    return { id, placed: { id, pack: new Uint8Array(32).fill(200), at: n * 10, length: 10 } };
+  };
+  let previous: Uint8Array | null = null;
+  let after: number | null = null;
+  const pushOne = (n: number, parent: Uint8Array | null) => {
+    const { id, placed } = content(n);
+    const bytes = encode({ parents: parent ? [parent] : [], rest: said(`file ${n}`), changes: [{ path: text(`w/f${n}`), entry: { mode: 0o100644, id } }] });
+    return { bytes, result: r.push("main", [bytes], after, [placed]) };
+  };
+  for (let n = 1; n <= 5; n++) {
+    const { bytes, result } = pushOne(n, previous);
+    assert.equal(result.status, "updated");
+    previous = idOf(bytes);
+    after = (result as { seq: number }).seq;
+  }
+  // On the tip, and on a tip that moved since (as every writer but one is, when many push).
+  const onTip = counted(r, () => pushOne(6, previous));
+  assert.equal(onTip.out.result.status, "updated");
+  const behind = counted(r, () => pushOne(7, previous));
+  assert.equal(behind.out.result.status, "rebased");
+  const say = (c: { total: number; by: Map<string, number> }) => [...c.by].map(([k, n]) => `${n} ${k.slice(0, 100)}`).join("\n");
+  // Measured before: 32 and 35. Each statement a push runs is time the repository's one thread
+  // spends while every other writer waits (64 writers on node: 1,002 pushes/s at c877c8e, 623 now).
+  assert.ok(onTip.total <= 22, `${onTip.total} statements:\n${say(onTip)}`);
+  assert.ok(behind.total <= 25, `${behind.total} statements:\n${say(behind)}`);
+});

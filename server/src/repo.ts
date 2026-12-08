@@ -219,8 +219,8 @@ export class Repo extends DurableObject<Env> {
   /// Keep a commit, once: as much of it as a row holds, and the rest in parts.
   private putCommit(id: Uint8Array, bytes: Uint8Array): void {
     const sql = this.ctx.storage.sql;
-    if (sql.exec("SELECT 1 FROM commits WHERE id = ?", id).toArray().length > 0) return;
-    sql.exec("INSERT INTO commits (id, bytes) VALUES (?, ?)", id, bytes.slice(0, ROW_MAX));
+    // Kept already, it is kept whole: one statement asks and writes.
+    if (sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", id, bytes.slice(0, ROW_MAX)).rowsWritten === 0) return;
     for (let n = 1; n * ROW_MAX < bytes.length; n++) {
       sql.exec("INSERT OR REPLACE INTO commit_parts (id, n, bytes) VALUES (?, ?, ?)", id, n, bytes.slice(n * ROW_MAX, (n + 1) * ROW_MAX));
     }
@@ -422,6 +422,18 @@ export class Repo extends DurableObject<Env> {
     // Every change to every path from here on is in `path_index`: what a merge on the server
     // reads a path's entry at a push's base from. A ref older than the index is not merged on.
     sql.exec("INSERT OR IGNORE INTO indexed (ref, since) VALUES (?, ?)", ref, seq);
+    // What the ref has below links and set whole, asked once: a ref with neither is not asked
+    // again for each path (a push of one file ran 27 statements, where one before these tables
+    // ran 15, each while every other writer of the repository waits).
+    const [has] = sql
+      .exec<{ unspelled: number; dirs: number }>(
+        "SELECT EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs",
+        ref,
+      )
+      .toArray();
+    const linked = { unspelled: has?.unspelled === 1 };
+    let dirsHeld = has?.dirs === 1;
+    let setDir = false;
     const ids: Uint8Array[] = [];
     let previous = onto;
     commits.forEach((commit, i) => {
@@ -437,23 +449,28 @@ export class Repo extends DurableObject<Env> {
       // order of their paths, `README` set before `readme` removed was refused for a spelling the
       // commit removes, and `a/y` removed after `a` set took the spelling `a` with the directory
       // it emptied, letting `A` in beside it (round 18).
-      for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null, spelled);
-      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry, spelled);
+      for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null, spelled, linked);
+      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry, spelled, linked);
       for (const c of landed.changes) {
         const path = decoder.decode(c.path);
         sql.exec("INSERT INTO changed (ref, path, seq) VALUES (?, ?, ?) ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq", ref, path, seq);
         sql.exec("INSERT OR REPLACE INTO path_index (ref, path, seq, mode, id) VALUES (?, ?, ?, ?, ?)", ref, path, seq, c.entry?.mode ?? null, c.entry?.id ?? null);
         // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
-        sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
-        if (c.entry?.mode === MODE_DIR) sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
+        if (dirsHeld) sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+        if (c.entry?.mode === MODE_DIR) {
+          sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
+          dirsHeld = true;
+          setDir = true;
+        }
       }
       ids.push(id);
       previous = id;
     });
     // All a ref holds set whole is bounded as one directory is: pushes one after another, each
     // setting a large directory under one more name, grew it without end (seventh pass: 2^22 files
-    // more for each push of 160 bytes). Over it, nothing of the push is taken.
-    const held = sql.exec<{ files: number | null }>("SELECT SUM(files) AS files FROM ref_dirs WHERE ref = ?", ref).toArray()[0]?.files ?? 0;
+    // more for each push of 160 bytes). Over it, nothing of the push is taken. Only a push that
+    // sets a directory makes it more.
+    const held = setDir ? (sql.exec<{ files: number | null }>("SELECT SUM(files) AS files FROM ref_dirs WHERE ref = ?", ref).toArray()[0]?.files ?? 0) : 0;
     if (held > MAX_FILES) throw new Error(`the directories set whole on this ref would hold more than ${MAX_FILES} files`);
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
@@ -618,13 +635,14 @@ export class Repo extends DurableObject<Env> {
   /// system that folds case would take for a path the ref has under another spelling: on macOS
   /// one would be written on, or through, the other, and no one could sync the ref there. The
   /// directories on the way count, and so do the entries of a directory set whole.
-  private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean): void {
+  private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean, linked: { unspelled: boolean }): void {
     const sql = this.ctx.storage.sql as unknown as Sql;
     spellChange(sql, ref, path, entry, held, (tree) =>
       sql
         .exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", tree)
         .toArray()
         .map((row) => ({ name: row.name, child: new Uint8Array(row.child), dir: row.dir === 1 })),
+      linked,
     );
   }
 
@@ -689,8 +707,7 @@ export class Repo extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     for (const c of contents) {
       // How it is kept goes with where it is kept: of a content placed already, neither changes.
-      if (sql.exec("SELECT 1 FROM placed WHERE id = ?", c.id).toArray().length > 0) continue;
-      sql.exec("INSERT INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length);
+      if (sql.exec("INSERT OR IGNORE INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length).rowsWritten === 0) continue;
       if (c.raw !== undefined) sql.exec("INSERT INTO framed (id, raw) VALUES (?, ?)", c.id, c.raw);
     }
   }

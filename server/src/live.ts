@@ -31,10 +31,23 @@ export type Entries = (tree: Uint8Array) => { name: string; child: Uint8Array; d
 /// to a path nobody had touched, beside an edit of \`d/a\` that macOS takes it to remove; and
 /// removals of paths that never were took no more than their names to send, and held the
 /// repository while each was looked for).
-export function spellChange(sql: Sql, ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean, entries: Entries): void {
+///
+/// `linked.unspelled` says whether the ref may have directories in `live_unspelled`: a ref none
+/// of whose changes set a directory has none, and is not asked about them for every directory
+/// of every change (a push of one file ran 27 statements, where one before these tables ran 15).
+/// It turns true here once a directory is set.
+export function spellChange(
+  sql: Sql,
+  ref: string,
+  path: string,
+  entry: { mode: number; id: Uint8Array } | null,
+  held: boolean,
+  entries: Entries,
+  linked: { unspelled: boolean } = { unspelled: true },
+): void {
   const parts = path.split("/");
   // Top down: each directory on the way that a link holds, and whose entries are not spelled.
-  for (let n = 1; n < parts.length; n++) {
+  for (let n = 1; linked.unspelled && n < parts.length; n++) {
     const dir = parts.slice(0, n).join("/");
     const [unspelled] = sql.exec<{ tree: Uint8Array }>("SELECT tree FROM live_unspelled WHERE ref = ? AND path = ?", ref, dir).toArray();
     if (unspelled) spellWhole(sql, ref, dir, new Uint8Array(unspelled.tree), entries);
@@ -43,11 +56,14 @@ export function spellChange(sql: Sql, ref: string, path: string, entry: { mode: 
     const [other] = sql.exec<{ path: string }>("SELECT path FROM live WHERE ref = ? AND folded = ? LIMIT 1", ref, folded(path)).toArray();
     throw new Error(other ? `the ref has \`${other.path}\`, which macOS and Windows take for \`${path}\`` : `the commit removes \`${path}\`, which the ref does not have`);
   }
-  unspell(sql, ref, path, !entry);
+  unspell(sql, ref, path, !entry, linked.unspelled);
   if (!entry) return;
   const names = parts.map((_, n) => parts.slice(0, n + 1).join("/"));
   spellNames(sql, ref, names);
-  if (entry.mode === 0o40000) spellWhole(sql, ref, path, entry.id, entries);
+  if (entry.mode === 0o40000) {
+    linked.unspelled = true;
+    spellWhole(sql, ref, path, entry.id, entries);
+  }
 }
 
 /// The entries of the directory `dir` set whole to `tree`: spelled, and those that are
@@ -111,10 +127,13 @@ export function refoldLive(sql: Sql): number {
 /// What was at `path` on `ref`, and below it, is gone: replaced, or (`removed`) removed, and then
 /// a directory left with nothing in it is gone as well. Two statements, each on the index by path:
 /// joined by `OR`, the delete read the whole table, once for every path of a push, and a push of
-/// many paths took the square of their number (twelfth round).
-export function unspell(sql: Sql, ref: string, path: string, removed: boolean): void {
-  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path = ?", ref, path);
-  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
+/// many paths took the square of their number (twelfth round). `unspelled` false: the ref has
+/// nothing in `live_unspelled` to remove.
+export function unspell(sql: Sql, ref: string, path: string, removed: boolean, unspelled = true): void {
+  if (unspelled) {
+    sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path = ?", ref, path);
+    sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
+  }
   sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, path);
   sql.exec("DELETE FROM live WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
   if (!removed) return;

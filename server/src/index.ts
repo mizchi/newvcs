@@ -418,7 +418,15 @@ async function asker(request: Request, env: Env): Promise<{ admin: boolean; hash
   if (!said) return new Response(JSON.stringify({ error: "a request bears a key: `Authorization: Bearer <key>`" }), { status: 401, headers: { "content-type": "application/json", "www-authenticate": "Bearer" } });
   // Hashes are compared, so how long the comparison takes says nothing of the key.
   const hash = await keyHash(said[1]!);
-  return { admin: hash === (await keyHash(admin)), hash };
+  return { admin: hash === (await adminHash(admin)), hash };
+}
+
+/// The server's own key's hash, worked out once for as long as the isolate lives and the key is
+/// the same: it was hashed again for every request.
+let adminHashed: { key: string; hash: Promise<string> } | null = null;
+function adminHash(admin: string): Promise<string> {
+  if (adminHashed?.key !== admin) adminHashed = { key: admin, hash: keyHash(admin) };
+  return adminHashed.hash;
 }
 
 /// Whether a key that may do `has` may do `needs`.
