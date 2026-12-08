@@ -5,8 +5,9 @@ The ref everyone pushes to: how pushes land, who may read and write, and where c
 ## Pushing at once
 
 `server/test/e2e.ts`, against the Durable Object under `cf dev` on the same
-laptop. Every writer commits on top of its own last accepted commit and never
-fetches, as an agent in its own workspace would.
+laptop, at c877c8e (November 2026): older than every server change since,
+and not measured again on that laptop. Every writer commits on top of its own
+last accepted commit and never fetches, as an agent in its own workspace would.
 
 | Writers | Pushes | Accepted without a retry | Kept aside as conflicts | Pushes/s | p50 | p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -21,6 +22,39 @@ that check existed the test named contents it never sent, and the same
 table read 723 to 774 pushes a second: those were pushes no workspace
 could have checked out.
 
+The same pushes (the script as it was at c877c8e, so that both send the
+same thing) against the server then and now, on a 4-core Linux VM, each
+under `cf dev` on state of its own, three runs each, alternated, medians.
+The VM is about six times slower than the laptop:
+
+| Writers, disjoint paths | c877c8e | 3d1c64e | bda1d0b |
+| --- | ---: | ---: | ---: |
+| 1 | 33 pushes/s | 30 | 32 (−3%) |
+| 16 | 89 | 79 | 87 (−2%) |
+| 64 | 116 | 94 | 100 (−14%) |
+
+With 64 writers the repository's one thread is never idle, and what it
+does for each push is the number: 8.6 ms then, 10 ms now. In between came
+what reviewers broke the server without: the spellings of every path a ref
+holds and the refusal of a removal of one it does not (`live`), the index
+of every change a merge on the server reads (`path_index`), the answer a
+push sent twice gets again (`landed`), a fork's push of commits the ref
+has, the bound on what a ref sets whole, and the check of every content a
+commit names. At 3d1c64e a push of one file ran 27 SQL statements, where
+one at c877c8e ran 15; asking once per push what a ref holds below links
+and set whole, rather than for each directory of each change, and writing
+a content or a commit without looking first, brought it to 19 (23 behind
+the tip, held by `server/test/repo.test.ts`). On node's SQLite, which
+prepares every statement again and so makes each cost more than a Durable
+Object does, the same pushes went from 1,002 a second (c877c8e) to 623
+(3d1c64e) and 678 (bda1d0b). The rest is those checks, and stays.
+
+`cf dev` keeps every request's trace in one SQLite file for every
+repository it has run: after a few weeks of tests, 16 GB of traces, 3.3 GB
+of the bucket's stand-in and 67,482 repositories, the same pushes ran at
+19, 41 and 64 pushes a second. A repository holding 74 MB pushed as fast
+as a new one: that was the dev server's own files, not a repository's.
+
 A refused push is its writer's to merge and send again. The server keeps
 it aside for whoever wants to see what was refused (`divergent/<ref>`),
 and a ref keeps the newest 64 of them: the older ones leave, with those
@@ -29,12 +63,19 @@ of their commits that no push still kept holds and no ref took. Before
 of the table is 150 rows for 1,600 pushes. The contents that came with a
 refused push stay: see ["Not done"](limitations.md).
 
-How the cost of one push grows (`server/test/bench.ts`, medians):
+How the cost of one push grows (`server/test/bench.ts`, medians), on the
+laptop before c877c8e, and on the 4-core Linux VM at bda1d0b, each under
+`cf dev`:
 
 | | 1 | 10 | 100 | 1,000 | 10,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Commits the writer's base is behind the tip | 5.6 ms | 5.3 ms | 4.6 ms | 4.1 ms | 3.9 ms |
-| Paths changed by the commit, a content each | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
+| Commits the writer's base is behind the tip (laptop) | 5.6 ms | 5.3 ms | 4.6 ms | 4.1 ms | 3.9 ms |
+| Paths changed by the commit, a content each (laptop) | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
+| Commits the writer's base is behind the tip (VM) | 33.5 ms | 35.0 ms | 31.2 ms | 33.8 ms | 28.1 ms |
+| Paths changed by the commit, a content each (VM) | 26.1 ms | 33.6 ms | 113 ms | 427 ms | 2,090 ms |
+
+On the VM, 64 writers pushed 107 times a second to one repository, 109 to
+eight of eight writers each, and 112 to 64 of one each.
 
 Since the server merges `merge=union` paths, it also keeps every change to
 every path (`path_index`, a row beside the one it had), to check what a push

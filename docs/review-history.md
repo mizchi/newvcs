@@ -3418,7 +3418,8 @@ The server, found by the reviewer who had its address, and fixed after
 the local server had stopped. Each has a test that runs the repository's
 Durable Object on node's SQLite (`server/test/repo.test.ts`), with a
 row held to 2 MB and an answer to the Worker to 32 MiB, as a Durable
-Object holds them. None was run against a live server.
+Object holds them. None was run against a live server then; the first was
+in the twenty-fifth round, against workerd (below there).
 
 - **A commit larger than 2 MB was refused by SQLite**, in SQLite's
   words (`SQLITE_TOOBIG`). A commit is now kept as rows of 1 MiB at most,
@@ -3706,4 +3707,15 @@ client's `tests/remote.rs` (149 tests), `tests/lying_server.rs` (13) and `tests/
 (92), and the server's own `test/e2e.ts` and `test/hostile.ts`, all passing. The reviewers'
 reproductions behave there as on node: the stale removal of `D` and the names that fold to
 `..` are refused with 400, and the push of 200,000 removals is refused in 2.5 s, during which
-a read of the same repository waited 1.5 s (1.4 s on node). Nothing was deployed.
+a read of the same repository waited 1.5 s (1.4 s on node). A commit of 26,000 files with long
+paths (3.6 MB, kept as a row of 1 MiB and three parts: the twenty-third round's fix) was pushed
+in 9.4 s and synced into a second workspace in 9.8 s, file for file the same. Nothing was
+deployed.
+
+Measured there against the server as it was at c877c8e, a push had become slower: 14% with 64
+writers at once, 2–3% with 1 or 16. A push of one file ran 27 SQL statements where one had run
+15, most of them asking for each directory of each change about links that a ref without any
+does not have. They are asked once per push now, and a content or a commit is written without
+being looked for first: 19 statements, and 100 pushes a second with 64 writers where it was 94
+(116 at c877c8e). What is left is the checks added since, each found missing by a reviewer
+(`docs/server.md`).
