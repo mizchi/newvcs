@@ -660,3 +660,29 @@ fn what_nv_git_discards_is_recorded_first() {
     ok("$NV git reset -q --hard");
   }
 }
+
+/// A message that is not UTF-8, from a file or from stdin, is refused as not spoken (exit 125),
+/// with nothing committed: nv stores a message as text (twenty-third round: it was taken in
+/// with its bytes replaced).
+#[test]
+fn a_message_that_is_not_utf8_is_refused_whole() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("latin1-message");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+  assert!(git(&["add", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+  std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+  std::fs::write(dir.join("msg"), b"caf\xe9\n").unwrap();
+  let out = git(&["commit", "-q", "-a", "-F", "msg"]);
+  assert_eq!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stderr));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+  assert_eq!(String::from_utf8_lossy(&git(&["log", "--format=%s"]).stdout), "one\n");
+}

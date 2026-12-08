@@ -90,6 +90,11 @@ fn write_point(root: &Path, point: &Point) -> Result<()> {
   crate::write_whole(&meta(root, "git-synced"), text)
 }
 
+/// Where Git is, where Git shares the directory: its branch and commit, read from its files.
+pub(crate) fn where_git_is(root: &Path) -> Option<(Option<String>, Option<String>)> {
+  shared(root).then(|| git_head(root))
+}
+
 /// Git's branch and commit, read from its files: no process is started.
 /// The branch is `None` when Git is on no branch.
 fn git_head(root: &Path) -> (Option<String>, Option<String>) {
@@ -1155,10 +1160,9 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       .stderr(std::process::Stdio::null())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
-    let listing: Vec<u8> = unknown.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    feed(&mut child, &listing)?;
+    feed(&mut child, &to_check(unknown.iter()))?;
     let out = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
-    left_out.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
+    left_out.extend(checked(&out.stdout).map(<[u8]>::to_vec));
   }
   let changed: Vec<&(Vec<u8>, Option<crate::manifest::Entry>)> =
     changed.iter().filter(|(path, _)| !left_out.contains(&git_name(&dir, path))).collect();
@@ -1690,7 +1694,6 @@ fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> 
   if on_disk.is_empty() {
     return Ok(Vec::new());
   }
-  // (`check-ignore` takes no pathspec magic: the paths are its own, read as they are.)
   let mut child = looking(git(root))
     .args(["check-ignore", "-z", "--stdin"])
     .stdin(std::process::Stdio::piped())
@@ -1698,11 +1701,34 @@ fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> 
     .stderr(std::process::Stdio::null())
     .spawn()
     .map_err(|e| format!("cannot run git: {e}"))?;
-  let listing: Vec<u8> = on_disk.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-  feed(&mut child, &listing)?;
+  feed(&mut child, &to_check(on_disk.iter()))?;
   let ignored = answered(child.wait_with_output().map_err(|e| e.to_string())?)?;
-  let ignored: std::collections::HashSet<&[u8]> = ignored.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).collect();
+  let ignored: std::collections::HashSet<&[u8]> = checked(&ignored.stdout).collect();
   Ok(on_disk.into_iter().filter(|path| ignored.contains(path.as_slice())).collect())
+}
+
+/// Paths for `git check-ignore --stdin`, each ended by a NUL. It reads a path that begins with `:`
+/// as pathspec magic, and refuses the magic it does not take (`:!notes` stopped every commit) or
+/// takes a name for magic (`:(top)secret` for `secret`), and takes no `:(literal)`: such a path is
+/// given as `./` and the path, which is the file of that name and nothing else (twenty-third round).
+fn to_check<'a>(paths: impl Iterator<Item = &'a Vec<u8>>) -> Vec<u8> {
+  let mut out = Vec::new();
+  for path in paths {
+    if path.starts_with(b":") {
+      out.extend_from_slice(b"./");
+    }
+    out.extend_from_slice(path);
+    out.push(0);
+  }
+  out
+}
+
+/// The paths `git check-ignore -z` named, as they were before `to_check`.
+fn checked(said: &[u8]) -> impl Iterator<Item = &[u8]> {
+  said.split(|&b| b == 0).filter(|path| !path.is_empty()).map(|path| match path.strip_prefix(b"./") {
+    Some(rest) if rest.starts_with(b":") => rest,
+    _ => path,
+  })
 }
 
 /// What `git check-ignore` said, which exits 0 where it names some, and 1 where it names none:
@@ -2071,8 +2097,23 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     let given = unhex(said).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let by_message =
       said.is_empty() || given.is_some_and(|given| String::from_utf8_lossy(&message.stdout).trim().starts_with(given.as_str()));
-    if !by_message || (String::from_utf8_lossy(&parent.stdout).trim() != before && !(before == "-" && !parent.status.success())) {
-      crate::limits::trace_step(&format!("index up: not ours (by message {by_message})"));
+    // And by what it changed: a commit of the user's on the same commit, under the same subject,
+    // that changed none of the paths nv was committing is the user's (twenty-third round: taken
+    // for nv's, a restore to a state from before it removed the user's committed file).
+    let noted: Vec<&[u8]> =
+      bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default().split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+    let by_paths = noted.is_empty() || {
+      let changed = looking(git(root))
+        .args(["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+      changed.stdout.split(|&b| b == 0).any(|path| noted.contains(&path))
+    };
+    if !by_message
+      || !by_paths
+      || (String::from_utf8_lossy(&parent.stdout).trim() != before && !(before == "-" && !parent.status.success()))
+    {
+      crate::limits::trace_step(&format!("index up: not ours (by message {by_message}, by paths {by_paths})"));
       if idle {
         let _ = std::fs::remove_file(&note);
       }

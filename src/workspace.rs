@@ -88,20 +88,42 @@ fn now_nanos() -> u128 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
+/// `indexed`, for a command of Git's that read the file and staged it as `entry`: noted then, and
+/// believed at the commit only where the file is still as noted (`still_as`).
+pub(crate) fn noted_as_read(path: &Path, entry: Entry) -> Indexed {
+  indexed(path, entry)
+}
+
+/// Whether the file at `path` of the workspace at `root` is, by its size and times, as `known`
+/// notes it.
+pub(crate) fn still_as(root: &Path, path: &Path, known: &Indexed) -> bool {
+  std::fs::symlink_metadata(path).is_ok_and(|meta| unchanged(known, &meta, Ctimes::Noted, modes_trusted(root)))
+}
+
 /// The index entry for a file as it is on disk now, known to have this entry.
 fn indexed(path: &Path, entry: Entry) -> Indexed {
   match std::fs::symlink_metadata(path) {
-    Ok(meta) => {
-      let mtime = mtime_of(&meta);
-      Indexed {
-        entry,
-        size: meta.len(),
-        mtime: if now_nanos().saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime },
-        ctime: ctime_of(&meta),
-      }
-    }
+    Ok(meta) => indexed_as(&meta, entry),
     Err(_) => Indexed { entry, size: 0, mtime: 0, ctime: 0 },
   }
+}
+
+/// `indexed`, from what the file system said of the file at some moment.
+fn indexed_as(meta: &std::fs::Metadata, entry: Entry) -> Indexed {
+  let mtime = mtime_of(meta);
+  Indexed { entry, size: meta.len(), mtime: if now_nanos().saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime }, ctime: ctime_of(meta) }
+}
+
+/// `indexed`, for a file read at or after `began` (nanoseconds since 1970): one the file system says
+/// changed since then may have changed after it was read, so its time is not believed and the next
+/// look reads it again (twenty-third round: a file saved while a snapshot looked was noted with the
+/// time of the save and the bytes from before it, and taken as unchanged from then on).
+fn indexed_after(path: &Path, entry: Entry, began: u128) -> Indexed {
+  let mut known = indexed(path, entry);
+  if u128::from(known.ctime) + RACY_NANOS >= began {
+    known.mtime = 0;
+  }
+  known
 }
 
 /// A name with its characters composed (NFC): how Git spells a name on a
@@ -2320,7 +2342,8 @@ fn compare_at(
   if let Some(k) = known.filter(|_| same) {
     // Read and found the same, whether or not its times can be trusted yet (one of no time is
     // not put in the index): a note of other bytes it was recorded from is of another moment.
-    found.refreshed.push((path.to_vec(), indexed(full, k.entry)));
+    // Its size and times as they were before it was read: a write since is a change to the next look.
+    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry)));
     return Ok(());
   }
   found.out.push((path.to_vec(), Some((mode, bytes)), known.map(|k| k.entry)));
@@ -3490,6 +3513,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
   // What was reported up to here is what this look takes in; what is reported after it stays.
   let seen = reported_so_far(ws)?;
+  let began = now_nanos();
   let (found, looked) = status(ws, look)?;
   crate::limits::pause_at("snapshot-looked");
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
@@ -3527,7 +3551,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
       None => None,
     };
     match entry {
-      Some(e) => index.insert(path.clone(), indexed(&ws.root.join(to_path(&path)), e)),
+      Some(e) => index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), e, began)),
       None => index.remove(&path),
     }
     changes.push((path, entry));
@@ -4457,6 +4481,10 @@ fn restore_noted(
     let differing: Vec<Vec<u8>> = crate::manifest::diff(store, from, to)?.into_iter().map(|(path, _)| path).collect();
     ws.note(&differing)?;
   }
+  // Where Git is when the files are looked at: a move of Git's after that, and before the first
+  // file is written, would have the state's files put over Git's (twenty-third round: a branch
+  // switched while a restore ran was undone by it, and the undoing published by the next commit).
+  let git_was = crate::colocated::where_git_is(&ws.root);
   let looked = if resuming { Looked::default() } else { snapshot_looking(store, ws, author, look)?.1 };
   let went_from = if resuming {
     std::fs::read_to_string(&note_file)
@@ -4616,6 +4644,11 @@ fn restore_noted(
   // state the undo goes from, in the note: resumed, it writes all of what differs from there
   // again, and puts it in the index, wherever the kill came (the workspace may already say it is
   // at the state gone back to, with the index not yet).
+  if !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
+    return Err(
+      "Git moved (a commit, a reset, a switch of branch) while this restore looked at the files. Nothing was written; what was on disk is recorded. Restore again: it starts from where Git is now.".to_string()
+    );
+  }
   if !resuming {
     // What was on disk, recorded, and the note, both on the disk before the first file is written
     // over: a machine that goes down otherwise keeps the files written and loses what they were,
@@ -4714,7 +4747,21 @@ fn restore_noted(
   // What goes, goes first: after that no directory is taken away under the files written.
   let mut ways = Ways::default();
   let written: Vec<Vec<u8>> = changes.iter().map(|(path, _)| path.clone()).collect();
+  // Each file is looked at once more just before it is written over or removed: one saved since the
+  // files were recorded is kept, on top of what was kept, before it goes (twenty-third round: an
+  // edit made while a restore ran was written over, and was in no state).
   for (path, entry) in removals_first(changes) {
+    if !resuming && let Some(saved) = saved_since_looked(store, ws, &index, &path, &mut eols)? {
+      // Named before it is written over: a kill after leaves it kept, and said.
+      let on = done.kept.or(went_from).or(ws.head);
+      let rest = rest_of(author, "what was on disk, saved while a restore was writing, before the restore wrote over it");
+      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.clone(), Some(saved))] }.store(store)?;
+      root_of(store, &id)?;
+      store.durable()?;
+      ws.log("snapshot", &id)?;
+      ws.sync_log()?;
+      done.kept = Some(id);
+    }
     match entry {
       Some(entry) => {
         // As the file was when it was recorded, where the rules of line endings would write it otherwise.
@@ -6015,6 +6062,7 @@ pub fn commit_selected(
   select: &dyn Fn(&Difference) -> bool,
   allow_empty: bool,
 ) -> Result<Option<Id>> {
+  let began = now_nanos();
   let (found, _) = status(ws, Look::Everywhere)?;
   let chosen: Vec<Difference> = found.into_iter().filter(|d| select(d)).collect();
   if chosen.is_empty() && !allow_empty {
@@ -6026,7 +6074,7 @@ pub fn commit_selected(
     match new {
       Some((mode, bytes)) => {
         let entry = Entry { mode, id: store.put(Kind::Blob, &bytes, old.map(|o| o.id))? };
-        index.insert(path.clone(), indexed(&ws.root.join(to_path(&path)), entry));
+        index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), entry, began));
         changes.push((path, Some(entry)));
       }
       None => {
@@ -6048,7 +6096,7 @@ pub fn commit_selected(
 /// are, so a file that differs from what was committed shows as a
 /// difference afterwards. This is what committing from an index is.
 pub fn commit_entries(store: &mut Store, ws: &mut Workspace, rest: Vec<u8>, changes: Vec<Change>, merged: Option<Id>) -> Result<Id> {
-  commit_entries_as(store, ws, rest, changes, merged, None)
+  commit_entries_as(store, ws, rest, changes, merged, None, &|_, _| None)
 }
 
 /// As `commit_entries`; with `replacing`, the commit made takes the place of the workspace's
@@ -6062,13 +6110,17 @@ pub fn commit_entries_as(
   changes: Vec<Change>,
   merged: Option<Id>,
   replacing: Option<&Commit>,
+  read_as: &dyn Fn(&[u8], Entry) -> Option<Indexed>,
 ) -> Result<Id> {
   let mut index = ws.load_index();
   let index_changes: Vec<(Vec<u8>, Option<Entry>)> = changes.iter().map(|(path, entry)| (path.clone(), *entry)).collect();
   for (path, entry) in &changes {
     match entry {
-      // Known to be this entry in the commit; whether the file is, the next look will say.
-      Some(entry) => index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
+      // Known to be this entry in the commit; whether the file is, the next look will say, unless
+      // what staged it read the file as this entry and the file is still as it was then
+      // (twenty-third round: every file committed was read again by the next look, and by rules
+      // that came after it was added).
+      Some(entry) => index.insert(path.clone(), read_as(path, *entry).unwrap_or(Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 })),
       None => index.remove(path),
     }
   }
@@ -6095,6 +6147,33 @@ pub fn commit_entries_as(
   index.save()?;
   let _ = std::fs::remove_file(&ahead);
   Ok(id)
+}
+
+/// The file at `path` as it is now, stored, where it is not what the index said of it when the
+/// files were recorded: saved since by someone else. A file the index did not have and that is
+/// there now was made since. `None` where it is as recorded, or gone.
+fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[u8], eols: &mut Eols) -> Result<Option<Entry>> {
+  if link_on_the_way(&ws.root, path).is_some() {
+    return Ok(None);
+  }
+  let full = ws.root.join(to_path(path));
+  let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(None) };
+  if !meta.is_file() && !meta.file_type().is_symlink() {
+    return Ok(None);
+  }
+  let known = index.get(path);
+  let modes = modes_trusted(&ws.root);
+  if known.is_some_and(|k| unchanged(&k, &meta, Ctimes::Noted, modes)) {
+    return Ok(None);
+  }
+  let Some(found) = recorded_as(&full, path, known.map(|k| k.entry), eols, modes) else { return Ok(None) };
+  if known.is_some_and(|k| k.entry == found) {
+    return Ok(None);
+  }
+  // As it is on disk, so that going back to it writes what was there.
+  let Ok((mode, bytes)) = read_content(&full, &meta) else { return Ok(None) };
+  let id = store.put(Kind::Blob, &bytes, known.map(|k| k.entry.id))?;
+  Ok(Some(Entry { mode, id }))
 }
 
 /// Where a commit notes the entries the index is to have once the head is the commit.

@@ -2893,3 +2893,47 @@ fn a_restore_finished_does_not_read_beyond_a_link() {
     assert_ne!(String::from_utf8_lossy(&back.stdout), "outside\n", "the state {id} holds what was beyond the link");
   }
 }
+
+/// A command that only looks leaves a torn end of the store as it found it: only a command that
+/// appends may cut one (twenty-third round: `status` and `since` cut it as they wrote a tree).
+#[test]
+fn a_look_leaves_a_torn_end_of_the_store_as_it_was() {
+  let dir = workspace("look-torn");
+  ok(&dir, "$NV mark . m >/dev/null && mkdir -p e/f && echo new > e/f/g && $NV snapshot . >/dev/null");
+  let seg = dir.join(".nv/store/objects.seg");
+  let mut torn = std::fs::read(&seg).unwrap();
+  torn.extend_from_slice(b"TORN");
+  std::fs::write(&seg, &torn).unwrap();
+  for look in ["$NV status .", "$NV since . m", "$NV pending .", "$NV log ."] {
+    let _ = sh_with(&dir, &format!("{look} >/dev/null 2>&1"), "");
+    assert!(std::fs::read(&seg).unwrap() == torn, "`{look}` changed the store's segment");
+  }
+  // What it said is still what it says, and a command that records cuts the end.
+  assert!(ok(&dir, "$NV since . m").contains("e/f/g"));
+  ok(&dir, "echo more > a.txt && $NV snapshot . >/dev/null && $NV verify .nv/store");
+}
+
+/// A file saved while a snapshot looked (after it read the file, before it noted its times) was
+/// noted with the save's times and the bytes from before: taken as unchanged from then on, the
+/// edit was in no state and in no commit (twenty-third round).
+#[test]
+fn a_file_saved_while_a_snapshot_looks_is_seen_by_the_next() {
+  let dir = workspace("saved-while-looking");
+  ok(&dir, "echo first > a.txt && (NV_PAUSE_AT=snapshot-looked $NV snapshot . >/dev/null 2>&1 & sleep 1; echo second > a.txt; wait)");
+  ok(&dir, "$NV snapshot . >/dev/null 2>&1; true");
+  ok(&dir, "$NV commit . saved >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "second");
+}
+
+/// A link to a directory of the tree, there when the watcher started, was followed: the watcher
+/// watched the directory under the link's name too, and when the link went it stopped watching
+/// the directory. A file written there afterwards was reported by nobody, and `commit --recorded`
+/// left it out (twenty-third round). Links are watched as links.
+#[test]
+fn a_link_removed_does_not_blind_the_watcher_to_its_directory() {
+  let dir = workspace("watch-link-gone");
+  ok(&dir, "ln -s d l && $NV git add -A && $NV git commit -q -m link && $NV watch . --start >/dev/null");
+  ok(&dir, "sleep 0.3; rm l; sleep 0.3; echo new > d/new; sleep 0.3; $NV commit . w --recorded >/dev/null");
+  let _ = sh_with(&dir, "$NV watch . --stop", "");
+  assert_eq!(ok(&dir, "$NV git show --name-only --format= HEAD"), "d/new\nl");
+}

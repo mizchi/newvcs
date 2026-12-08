@@ -597,6 +597,45 @@ impl Repo {
     noted
   }
 
+  /// What `add` read each file it staged as, with its size and times then: believed at the commit
+  /// for a file still as it was (`workspace::still_as`), so that the file is not read again.
+  fn read_as(&self) -> std::collections::BTreeMap<Vec<u8>, crate::index::Indexed> {
+    let text = std::fs::read_to_string(self.meta("git-read-as")).unwrap_or_default();
+    let mut noted = std::collections::BTreeMap::new();
+    for line in text.lines() {
+      let mut fields = line.split(' ');
+      let mut next = || fields.next().unwrap_or_default();
+      let (path, size, mtime, ctime, mode, id) = (next(), next(), next(), next(), next(), next());
+      let (Some(path), Ok(size), Ok(mtime), Ok(ctime), Ok(mode), Some(id)) = (
+        unhex(path),
+        size.parse(),
+        mtime.parse(),
+        ctime.parse(),
+        u32::from_str_radix(mode, 8),
+        unhex(id).and_then(|id| Id::try_from(id).ok()),
+      ) else {
+        continue;
+      };
+      noted.insert(path, crate::index::Indexed { entry: Entry { mode, id }, size, mtime, ctime });
+    }
+    noted
+  }
+
+  fn set_read_as(&self, noted: &std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>) -> Res<()> {
+    let text: String = noted
+      .iter()
+      .map(|(path, k)| format!("{} {} {} {} {:o} {}\n", hex(path), k.size, k.mtime, k.ctime, k.entry.mode, hex(&k.entry.id)))
+      .collect();
+    crate::write_whole(&self.meta("git-read-as"), text)?;
+    Ok(())
+  }
+
+  /// Whether files are noted unmerged: during a merge, and after `checkout -b` left one behind
+  /// with its files unmerged (twenty-third round: they could then never be added).
+  fn notes_unmerged(&self) -> bool {
+    self.merging().is_some() || self.meta("git-unmerged").exists()
+  }
+
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
   fn merging(&self) -> Option<(Id, String)> {
     let text = std::fs::read_to_string(self.meta("git-merge")).ok()?;
@@ -2474,11 +2513,16 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
   );
   let mut staged = repo.staged();
   let mut unmerged = repo.unmerged();
+  let mut read_as = repo.read_as();
   for (path, state) in states.iter().filter(|(path, state)| pick(path, state) && (state.unmerged || !state.disk_is_index)) {
     // Adding an unmerged file says the file is now as it should be.
     unmerged.remove(path);
     let entry = match &state.disk {
-      Some((mode, bytes)) => Some(Entry { mode: *mode, id: repo.store.put(Kind::Blob, bytes, state.index.or(state.head).map(|e| e.id))? }),
+      Some((mode, bytes)) => {
+        let entry = Entry { mode: *mode, id: repo.store.put(Kind::Blob, bytes, state.index.or(state.head).map(|e| e.id))? };
+        read_as.insert(path.clone(), workspace::noted_as_read(&repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), entry));
+        Some(entry)
+      }
       None if state.disk_is_index => state.index,
       // Known only as staged (a removal, say), and there on disk: what the look over the files did
       // not list is as the last commit has it.
@@ -2504,9 +2548,11 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
     }
   }
   repo.store.flush()?;
-  if repo.merging().is_some() || workspace::stopped_at(&repo.ws.root).is_some() {
+  if repo.notes_unmerged() || workspace::stopped_at(&repo.ws.root).is_some() {
     repo.set_unmerged(&unmerged)?;
   }
+  read_as.retain(|path, _| staged.contains_key(path));
+  repo.set_read_as(&read_as)?;
   repo.set_staged(&staged)
 }
 
@@ -2832,7 +2878,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     return fatal(128, format!("fatal: git rm: '{}': Is a directory", String::from_utf8_lossy(first)));
   }
-  if repo.merging().is_some() {
+  if repo.notes_unmerged() {
     let mut unmerged = repo.unmerged();
     unmerged.retain(|path| !doomed.contains(path));
     repo.set_unmerged(&unmerged)?;
@@ -3013,7 +3059,7 @@ fn unstage(repo: &Repo, paths: &[Vec<u8>]) -> Res<()> {
     }
   }
   repo.set_staged(&staged)?;
-  if repo.merging().is_some() {
+  if repo.notes_unmerged() {
     let mut unmerged = repo.unmerged();
     unmerged.retain(|path| !under(paths, path));
     repo.set_unmerged(&unmerged)?;
@@ -3071,8 +3117,11 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
     .filter(|(path, state)| under(paths, path) && !state.disk_is_index)
     .filter_map(|(path, state)| Some((path.clone(), state.index?)))
     .collect();
-  // A file on its way back that is still unmerged is the merge's to settle, as Git has it.
-  if let Some(path) = wanted.iter().map(|(path, _)| path).find(|path| repo.unmerged().contains(*path)) {
+  // A file named that is still unmerged is the merge's to settle, as Git has it, whether or not
+  // it differs from what it would be put back to (twenty-third round: a binary file left as ours
+  // was passed over, exit 0).
+  let unmerged = repo.unmerged();
+  if let Some(path) = unmerged.iter().find(|path| under(paths, path)) {
     return fatal(1, format!("error: path '{}' is unmerged", String::from_utf8_lossy(&repo.shown(path))));
   }
   let changes: Vec<Change> = wanted.iter().map(|(path, entry)| (path.clone(), Some(*entry))).collect();
@@ -3363,19 +3412,28 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if from_file.is_some() && !messages.is_empty() {
     return fatal(128, "fatal: options '-m' and '-F' cannot be used together");
   }
+  let not_utf8 = || unsupported("commit` with a message that is not UTF-8");
   let file_message = match from_file {
     Some("-") => {
-      let mut text = String::new();
-      std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+      let mut bytes = Vec::new();
+      std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
         .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
-      Some(text)
+      match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => return not_utf8(),
+      }
     }
     Some(file) => {
       let path = Path::new(file);
       let path =
         if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
-      match std::fs::read_to_string(&path) {
-        Ok(text) => Some(text),
+      match std::fs::read(&path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+          Ok(text) => Some(text),
+          // As a message given in the command line that is not UTF-8 (twenty-third round: a
+          // fatal 128 where Git commits, with a warning).
+          Err(_) => return not_utf8(),
+        },
         Err(e) => return fatal(128, format!("fatal: could not read log file '{file}': {e}")),
       }
     }
@@ -3566,8 +3624,25 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let rest = format!("author {author}\ncommitter {}\n\n{message}\n", identity(&repo, "COMMITTER")?).into_bytes();
   // An amend is one commit in place of the one before, made and named in one step.
-  let id =
-    workspace::commit_entries_as(&mut repo.store, &mut repo.ws, rest, changes, merging.map(|(theirs, _)| theirs), previous.as_ref())?;
+  let id = {
+    let read_as = repo.read_as();
+    let root = repo.ws.root.clone();
+    let believed = |path: &[u8], entry: Entry| {
+      read_as
+        .get(path)
+        .filter(|k| k.entry == entry && workspace::still_as(&root, &root.join(std::ffi::OsStr::from_bytes(path)), k))
+        .copied()
+    };
+    workspace::commit_entries_as(
+      &mut repo.store,
+      &mut repo.ws,
+      rest,
+      changes,
+      merging.map(|(theirs, _)| theirs),
+      previous.as_ref(),
+      &believed,
+    )?
+  };
   repo.end_merge();
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
@@ -5844,6 +5919,26 @@ fn apart(store: &mut Store, ours: Id, theirs: Id) -> crate::Result<(usize, usize
   Ok((mine.difference(&upstream).count(), upstream.difference(&mine).count()))
 }
 
+/// Of the commits both sides have (each side's `ancestors`, itself included), the ones no other of
+/// them descends from, sorted: Git's merge bases.
+fn best_common(store: &mut Store, ours: &std::collections::HashSet<Id>, theirs: &std::collections::HashSet<Id>) -> crate::Result<Vec<Id>> {
+  let common: std::collections::HashSet<Id> = ours.intersection(theirs).copied().collect();
+  // Everything below a common commit is not best: walked once from all their parents.
+  let mut below = std::collections::HashSet::new();
+  let mut todo = Vec::new();
+  for id in &common {
+    todo.extend(Commit::parents_of(store, id)?);
+  }
+  while let Some(id) = todo.pop() {
+    if below.insert(id) {
+      todo.extend(Commit::parents_of(store, &id)?);
+    }
+  }
+  let mut best: Vec<Id> = common.into_iter().filter(|id| !below.contains(id)).collect();
+  best.sort_unstable();
+  Ok(best)
+}
+
 fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashSet<Id>> {
   let mut seen = std::collections::HashSet::from([id]);
   let mut todo = vec![id];
@@ -6247,6 +6342,15 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   // merge is left behind, what was added staying added.
   let here = command == "checkout" && value(args, &[create_flag]).is_some() && plain.is_empty();
   if repo.merging().is_some() && !here {
+    // `checkout` asks first whether the index is merged, as Git does; `switch` whether a merge is
+    // under way (twenty-third round: exit 128 where Git says which file needs merging, exit 1).
+    let unmerged = if command == "checkout" { repo.unmerged() } else { Default::default() };
+    if !unmerged.is_empty() {
+      for path in &unmerged {
+        out(&[path.as_slice(), b": needs merge\n"].concat());
+      }
+      return fatal(1, "error: you need to resolve your current index first");
+    }
     return fatal(128, "fatal: cannot switch branch while merging\nConsider \"git merge --quit\" or \"git worktree add\".");
   }
   if repo.merging().is_some() && here {
@@ -6437,21 +6541,25 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   let ahead = ancestors(&mut repo.store, theirs)?;
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
-  // The newest commit both have: of theirs, the first found walking back that ours has too.
-  let mut base = None;
-  let mut todo = std::collections::VecDeque::from([theirs]);
-  let mut seen = std::collections::HashSet::new();
-  while let Some(at) = todo.pop_front() {
-    if behind.contains(&at) {
-      base = Some(at);
-      break;
-    }
-    for parent in Commit::parents_of(&mut repo.store, &at)? {
-      if seen.insert(parent) {
-        todo.push_back(parent);
+  // The base is the best common ancestor: one both have that no other they both have comes after
+  // (twenty-third round: the first met walking back from theirs was taken, the root where the
+  // best was behind a merge's second parent, and main's revert of a line lost in a clean merge).
+  // Where there are several and their trees differ, Git merges them into one first; that is
+  // not done here.
+  let bases = best_common(&mut repo.store, &behind, &ahead)?;
+  let base = match bases.as_slice() {
+    [] => None,
+    [one] => Some(*one),
+    [first, rest @ ..] => {
+      let tree = root_of(&mut repo.store, first)?;
+      for other in rest {
+        if root_of(&mut repo.store, other)? != tree {
+          return unsupported("merge` of histories with more than one merge base (a criss-cross merge)");
+        }
       }
+      Some(*first)
     }
-  }
+  };
   // A history with nothing in common is refused for that before anything else is looked at, as
   // Git refuses it: before what is staged, and with nothing written (fifteenth round: refused for
   // a staged file, and the one staged as new and then removed written back).

@@ -386,6 +386,15 @@ impl Index {
       return Ok(());
     }
     let fail = |e: std::io::Error| format!("cannot write the workspace index: {e}");
+    // A log begun where there was no index says which boot it is of before it says anything: else
+    // the next open takes it for another boot's, and every entry in it is looked at again
+    // (twenty-third round: a workspace's first commit was read again whole by the next look).
+    if let Some(now) = crate::boot_id()
+      && !self.dir.join(BOOT).exists()
+    {
+      std::fs::create_dir_all(&self.dir).map_err(fail)?;
+      crate::write_whole(&self.dir.join(BOOT), format!("{now}\n"))?;
+    }
     let mut log = std::fs::File::options().append(true).create(true).open(self.dir.join("index.log")).map_err(fail)?;
     log.write_all(&self.pending).map_err(fail)?;
     self.pending.clear();
@@ -435,6 +444,19 @@ mod tests {
     assert_eq!(index.get(b"b"), Some(file(2)));
     assert_eq!(index.get(b"a").unwrap().mtime, 0);
     assert_eq!(index.get(b"a").unwrap().entry, file(1).entry);
+  }
+
+  /// Twenty-third round: a log begun where there was no index said no boot, and the next open
+  /// took every entry in it for another boot's, to be looked at again.
+  #[test]
+  fn a_log_begun_without_an_index_is_of_this_boot() {
+    let Some(_) = crate::boot_id() else { return };
+    let d = dir("first-log");
+    let mut index = Index::open(&d);
+    index.insert(b"a".to_vec(), file(1));
+    index.save().unwrap();
+    assert!(!d.join("index").exists(), "written as a log");
+    assert_eq!(Index::open(&d).get(b"a"), Some(file(1)));
   }
 
   /// What is below a directory is found by a search, base and log together, and is what a pass

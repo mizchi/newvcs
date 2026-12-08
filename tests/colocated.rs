@@ -1970,3 +1970,80 @@ fn a_linked_exclude_file_is_never_replaced_or_written_through() {
   assert!(std::fs::symlink_metadata(repo.join(".git/info/exclude")).unwrap().file_type().is_symlink());
   assert_eq!(std::fs::read_to_string(dir.join("shared-exclude")).unwrap(), "secret.env\n.nv/\n");
 }
+
+/// Twenty-third round: a file saved while `nv restore` runs (after it looked at the files, before
+/// it wrote them) was written over and kept nowhere. What is there when the restore comes to write
+/// over it is recorded first, as a state of its own.
+#[test]
+fn a_file_saved_while_a_restore_writes_is_kept_before_it_is_written_over() {
+  let dir = adopted("restore-saved-meanwhile");
+  ok(&dir, "$NV mark . m >/dev/null && echo agent > a.txt");
+  ok(&dir, "(NV_PAUSE_AT=snapshot-looked $NV restore . m >/dev/null 2>&1 & sleep 1; echo DEVELOPER-EDIT > a.txt; wait)");
+  assert_eq!(ok(&dir, "cat a.txt"), "one\ntwo\nthree");
+  let ids = ok(&dir, "$NV log . | grep -oE '[0-9a-f]{64}' | sort -u");
+  let kept = ids.lines().any(|id| {
+    let co = dir.join(format!("../restore-saved-co-{}", &id[..8]));
+    let _ = std::fs::remove_dir_all(&co);
+    let found = sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", co.display())).status.success()
+      && std::fs::read_to_string(co.join("a.txt")).is_ok_and(|text| text.contains("DEVELOPER-EDIT"));
+    let _ = std::fs::remove_dir_all(&co);
+    found
+  });
+  assert!(kept, "the edit made during the restore is in no state:\n{}", ok(&dir, "$NV log ."));
+}
+
+/// Twenty-third round: Git switched branch while `nv restore` looked at the files; the restore
+/// then wrote the state's files over the other branch's checkout. It refuses, having written
+/// nothing.
+#[test]
+fn a_restore_refuses_once_git_moved_while_it_looked() {
+  let dir = adopted("restore-git-moved");
+  ok(
+    &dir,
+    "git checkout -q -b feature && echo feature > a.txt && git commit -qam feature && git checkout -q main && $NV reconcile . >/dev/null",
+  );
+  ok(&dir, "$NV mark . m >/dev/null && echo agent > d/x.txt");
+  let out =
+    sh(&dir, "NV_PAUSE_AT=snapshot-looked $NV restore . m 2>&1 & nv=$!; sleep 1; git stash -q && git checkout -q feature; wait $nv");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("Git moved"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git branch --show-current"), "feature");
+  assert_eq!(ok(&dir, "cat a.txt"), "feature");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Twenty-third round: a file whose name reads as pathspec magic (`:!notes`) stopped every
+/// `nv commit`, and one Git's rules read as magic (`:(top)secret` for `secret`) was left out
+/// silently. Each is the file of that name, as `git add -A` takes it.
+#[test]
+fn a_file_named_like_pathspec_magic_is_a_file() {
+  let dir = adopted("magic-names");
+  ok(&dir, "printf 'secret\\n' > .gitignore && git add .gitignore && git commit -qm ignore && $NV reconcile . >/dev/null");
+  ok(&dir, "echo agent >> a.txt && echo x > ':!notes' && echo data > ':(top)secret' && echo s > secret");
+  ok(&dir, "$NV commit . 'agent work' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), ":!notes\n:(top)secret\na.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Twenty-third round: `nv commit . update` killed, with its step, while Git's pre-commit hook
+/// ran; the developer then committed a file of their own under the same subject. nv took that
+/// commit for its own, and a restore to a state from before it removed the developer's file. A
+/// commit that changed none of the paths nv was committing is not nv's.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_users_commit_under_nvs_subject_is_not_taken_for_nvs() {
+  let dir = adopted("same-subject");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "echo agent >> a.txt && $NV mark . before >/dev/null");
+  ok(
+    &dir,
+    "setsid $NV commit . update >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 -$pid; wait $pid 2>/dev/null; \
+     pkill -9 -f 'sleep 1$'; while pgrep -f \"publish-step $(pwd -P)\" >/dev/null; do sleep 0.1; done; rm -f .git/hooks/pre-commit",
+  );
+  // The hook killed, Git made no commit: the developer's is the next.
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base");
+  ok(&dir, "echo dev > devfile && git add devfile && git commit -qm update");
+  let _ = sh(&dir, "$NV restore . before");
+  assert_eq!(ok(&dir, "cat devfile"), "dev", "the developer's committed file was removed");
+  assert_eq!(ok(&dir, "git status --porcelain -- devfile"), "");
+}

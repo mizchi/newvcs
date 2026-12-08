@@ -2197,6 +2197,7 @@ fn main() -> ExitCode {
   // command): what it says is kept, and written when the workspace is let go of.
   if matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
     newvcs::output::keep();
+    newvcs::store::only_looking();
   }
   let done = run(&args);
   // (For a test to have the command's time run out here, with what it found not yet written.)

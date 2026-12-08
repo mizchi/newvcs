@@ -319,7 +319,9 @@
   `since --recorded` starts a watcher that should be running. None of it
   is a state, a change or a ref; all of it is a cache or a note, and a
   store copied before and after holds the same states, though not the
-  same bytes.
+  same bytes. Where the store ends in a torn record (what a killed
+  process left), a command that only looks writes nothing to it and
+  leaves the end for a command that records to cut.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
@@ -515,3 +517,24 @@
   new name with the old (the content changed too much), is the user's
   staging and stays staged when nv publishes beside it: nv has no record
   of it. `git commit` would commit it.
+
+- Found in the twenty-third round and not yet looked into, because the
+  local server they need stopped during the round. On the server: a
+  commit too large for the repository's storage is refused only once it
+  fails there (a push that landed was also answered 400), and `since`
+  answers in one piece however large the history; a `merge=union` path of
+  131,000 lines took 10 s, and the repository waited on it; a grant by a
+  key's hash took any hash; a link whose content id is a directory's was
+  reported as not refused (the code refuses it where a push lands, so this
+  needs the reproduction). With many writers: a pushed commit reopened
+  and published again with what was not committed; one writer's two names
+  differing only in case, sent as raw JSON; a 503 on `log` misread; a fork
+  pushing a commit it shares with its parent refused; settling a sync
+  moving a hunk from one commit to another; a remote pointed elsewhere
+  confusing `pending`; a push found landed on retry saying nothing was
+  pushed.
+
+- A file whose bytes on disk are LF under `eol=crlf`, committed so and
+  never recorded by nv, comes back CRLF from `nv restore`: nv keeps the
+  bytes as they were on disk only for files it recorded, and Git's
+  checkout writes CRLF there too.

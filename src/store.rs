@@ -447,6 +447,14 @@ fn names_something(id: &[u8]) -> bool {
   id.iter().any(|&b| b != 0)
 }
 
+static ONLY_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process only looks: what it writes to a store is what can be worked out again, and is not
+/// written where writing it would cut a torn end away.
+pub fn only_looking() {
+  ONLY_LOOKING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A map of fixed records, cut back to its last whole one: what a crash left of the next.
 fn cut_to_whole(log: &File, record: usize) -> std::io::Result<()> {
   let len = log.metadata()?.len();
@@ -791,6 +799,16 @@ impl Store {
     crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
     let result = (|| {
       self.catch_up()?;
+      // A command that only looks writes what it worked out (a tree, a Git id) only where that
+      // cuts nothing: a torn end is left as it was found, for a command that appends to cut, and
+      // what was worked out stays with this process and is worked out again by the next
+      // (twenty-third round).
+      if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
+        let torn = |log: &File, record: usize| log.metadata().is_ok_and(|m| m.len() % record as u64 != 0);
+        if self.unread > 0 || torn(&self.git_log, GIT_RECORD) || torn(&self.roots_log, ROOT_RECORD) {
+          return Ok(());
+        }
+      }
       if !self.pending.is_empty() {
         // New records go after the last whole one, so what follows it has to go first.
         // Nobody else is writing: what is there is what a killed process left.
@@ -830,6 +848,13 @@ impl Store {
   /// appended (a watcher's snapshot is this command's to keep once it writes over the files).
   pub fn durable(&mut self) -> Result<()> {
     self.flush()?;
+    // What a look withheld is never made to look durable: something is about to name it.
+    if !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty()) {
+      return Err(format!(
+        "the store {} ends in a torn record, which a command that only looks leaves as it is: a command that records cuts it",
+        self.dir.display()
+      ));
+    }
     self.sync_files()
   }
 

@@ -3327,3 +3327,87 @@ Many writers:
   otherwise.
 
 Case 123 holds `nv git` to Git for all of the above.
+
+## The twenty-third round
+
+Four reviewers who had not written the code were given the binary, as in
+the twenty-second round: one with the server's address and nothing else,
+one beside Git, one comparing `nv git` with real Git in a twin directory,
+and one running many writers against a server. The findings beside Git
+and against Git were reproduced before they were fixed, and each has a
+test that failed first. The server's and the many writers' were not: the
+local server these need stopped during the round and was not started
+again, so they are listed under [Not done](limitations.md) as found.
+
+Beside Git:
+
+- **An edit saved while a snapshot looked was lost for good.** A snapshot
+  read a file, and only then asked the file system for its size and
+  times. A save in between was noted with the save's times and the bytes
+  from before it. From then on the file was taken as unchanged, and the
+  edit was in no state and no commit. The reviewer found it as a restore
+  that wrote over a file saved while it ran, and kept nothing of it.
+  A file the file system says changed after the look began is now noted
+  without a time it can be believed by. The next look reads it again.
+  A file read and found the same is noted with the times from before
+  the read.
+- **A restore wrote over a file saved after it looked.** Each file is
+  now looked at once more just before it is written over. One saved since
+  the look is recorded first, as a state of its own, and the restore says
+  which state it kept.
+- **A restore went on after Git moved.** A branch switched while the
+  restore looked had the state's files written over the other branch's
+  checkout. The restore now refuses, having written nothing; what was on
+  disk is recorded.
+- **A commit of the developer's under nv's subject was taken for nv's.**
+  `nv commit` was killed during Git's hook; the developer then committed a
+  file of their own with the same message. A restore to a state from
+  before it removed the developer's committed file. A commit is now nv's
+  only if it also changed a path nv was committing.
+- **`commit --recorded` left a new file out, exit 0.** The watcher
+  followed links. A link to a directory of the tree, there when it
+  started, had the directory watched under the link's name too. When the
+  link went, the directory's watch went with it, and nothing written there
+  was reported again. Links are now watched as links. The reviewer's
+  random tester hit it about one run in three over 81 steps; the replay
+  now passes every time.
+- **Commands that only look cut a torn end of the store.** `status` and
+  `since` wrote the trees they worked out, and an append cuts what a
+  killed process left at the end. A command that only looks now leaves a
+  torn end as it found it and keeps what it worked out to itself.
+- **A file named like pathspec magic stopped every commit.** `:!notes`
+  made `git check-ignore` fail. `:(top)secret` was read as `secret`, and
+  left out without a word. Such names are now handed to Git as the files
+  they are.
+- A restore that exited 2 half done no longer does so on this build. It
+  finishes, and keeps what the developer changed meanwhile as a state.
+
+`nv git` against Git (2.43 here):
+
+- **A merge took the first common ancestor it found** for its base, where
+  Git takes the best one. A true merge was made as if from further back,
+  and a merge Git makes clean conflicted. The base is now the common
+  ancestor no other common ancestor descends from. Several of those with
+  different trees (a criss-cross) are refused (exit 125), not merged from
+  one of them.
+- **`checkout -b` during a merge** left the unmerged files noted where
+  later commands no longer looked, so `add` and `rm` did not settle them.
+- **`restore` and `checkout --` of a file left unmerged** wrote over it.
+  Git refuses (`error: path '…' is unmerged`), and so does nv.
+- **A file of an old time, then said to be `text`, was committed
+  converted.** The index's first save went to its log without noting the
+  boot it was of. The next command took the whole index for another
+  boot's, and read every file again, which Git does not. The boot is now
+  noted with the first save. `nv git commit` also keeps the times of the
+  files `add` read, where the files are still as they were.
+- **A message that is not UTF-8** (`commit -F` of a Latin-1 file) was
+  taken in with its bytes replaced. It is now refused (exit 125).
+- **`checkout <branch>` with a file unmerged** said a merge was under way
+  (exit 128). Git says which file needs merging (exit 1), and so does nv.
+  `switch` still says a merge is under way, as Git does.
+- Left as they are: the wording of `rm --cached` of an unmerged file
+  (Git says it once for each stage), `reset -q` with unmerged files, the
+  quoting of unmerged names, and other wording. Also `reset --hard` and
+  `switch` of 300 changed files in 20,000, about three times Git's time.
+
+Case 124 holds `nv git` to Git for the above.
