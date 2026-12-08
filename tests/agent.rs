@@ -3022,6 +3022,23 @@ fn a_snapshot_killed_before_its_index_leaves_no_file_believed_in() {
   assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
 }
 
+/// A reviewer of the pull request: two snapshots killed one after the other before their index was
+/// written. The second noted only its own entries for the index to take, and the first's new file,
+/// which no look had saved to the index, was forgotten: removed, its going was never seen, and the
+/// commit after published it.
+#[test]
+fn two_snapshots_killed_before_their_index_forget_no_file() {
+  let dir = workspace("snapshots-killed-twice");
+  for name in ["xxxx", "yyyy"] {
+    let (code, said) =
+      code_of(&dir, &format!("echo {name} > {name} && $NV record . {name} && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded"));
+    assert_ne!(code, 0, "{said}");
+  }
+  ok(&dir, "rm xxxx && $NV commit . two >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt\nyyyy");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
 /// Twenty-fourth round: a restore cut short before it wrote anything, a file the state has as it
 /// is edited meanwhile, and the restore finished: the edit was neither restored nor in any state,
 /// though the restore said what was on disk was kept. Finishing records it, as beginning would.

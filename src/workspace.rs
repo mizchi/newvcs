@@ -3601,7 +3601,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     }
     changes.push((path, entry));
   }
-  let entries = index_ahead_entries(&changes);
+  let entries = carried_ahead(ws, &changes) + &index_ahead_entries(&changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // Named only once the bytes it names are in the store.
@@ -6361,7 +6361,7 @@ pub fn commit_entries_as(
   // back as that commit's (seventeenth round). What the index is to say is noted first, and taken
   // as said by whoever opens the index while the head is this commit (`load_index`).
   let ahead = ws.root.join(META).join(INDEX_AHEAD);
-  crate::write_whole(&ahead, index_ahead_note(&id, &index_changes))?;
+  crate::write_whole(&ahead, format!("{}\n{}{}", hex(&id), carried_ahead(ws, &index_changes), index_ahead_entries(&index_changes)))?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   crate::limits::die_at("commit-head-saved");
@@ -6400,9 +6400,25 @@ fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[
 /// Where a commit notes the entries the index is to have once the head is the commit.
 const INDEX_AHEAD: &str = "index-ahead";
 
-/// The commit, then each path with the entry it is to have (`-` for none), all in hex.
-fn index_ahead_note(id: &Id, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
-  format!("{}\n{}", hex(id), index_ahead_entries(changes))
+/// The lines a new `index-ahead` note keeps of the one there, while that one is still the head's
+/// and so taken as said by the index (`load_index`): its entries no look has saved to the index
+/// yet, but those of the paths that change now (a reviewer of the pull request: a second snapshot
+/// killed as the first was noted only its own, and the first's new file was forgotten).
+fn carried_ahead(ws: &Workspace, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
+  let Ok(text) = std::fs::read_to_string(ws.root.join(META).join(INDEX_AHEAD)) else { return String::new() };
+  let mut lines = text.lines();
+  if !ws.head.is_some_and(|head| lines.next().and_then(unhex).is_some_and(|id| id == head)) {
+    return String::new();
+  }
+  let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+  let mut kept = String::new();
+  for line in lines {
+    if line.split(' ').next().and_then(unhex).is_some_and(|path| !changing.contains(path.as_slice())) {
+      kept.push_str(line);
+      kept.push('\n');
+    }
+  }
+  kept
 }
 
 /// The lines of an `index-ahead` note after the commit's.
