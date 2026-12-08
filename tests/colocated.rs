@@ -2100,8 +2100,13 @@ fn an_interrupted_commit_makes_no_commit() {
   ok(&dir, "printf '#!/bin/sh\\nsleep 3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
   let out = sh(&dir, "echo agent >> a.txt; $NV commit . agent & pid=$!; sleep 0.7; kill -INT $pid; wait $pid; echo \"exit $?\"");
   assert!(text(&out).contains("exit 130"), "{}", text(&out));
-  // Whatever of it outlives the command has ended well before the hook would have.
-  ok(&dir, "for i in $(seq 1 50); do pgrep -f \"publish-step $(pwd -P)\" >/dev/null || break; sleep 0.1; done");
+  // Whatever of it outlives the command has ended well before the hook would have: a step still
+  // there is a failure, not a wait that ran out (a build of the twenty-fourth round left one
+  // asleep for hours, waiting to be stopped by a signal it had handed to Git, and this passed).
+  ok(
+    &dir,
+    "for i in $(seq 1 50); do pgrep -f \"publish-step $(pwd -P) \" >/dev/null || exit 0; sleep 0.1; done; echo 'the step outlived the command' >&2; exit 1",
+  );
   ok(&dir, "sleep 3");
   assert_eq!(ok(&dir, "git log --format=%s -1"), "base", "the interrupted commit was made");
   assert!(!dir.join(".git/index.lock").exists());
