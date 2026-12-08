@@ -324,7 +324,8 @@ all of Git has it by keeping Git in the directory.
   <command>`) or Git's defines it, never the
   repository's files; a name nobody defined is the text merge. Git's
   configuration is read where Git reads it and in its order: the
-  environment (`GIT_CONFIG_COUNT` with its keys and values), the
+  environment (`GIT_CONFIG_COUNT` with its keys and values, then
+  `GIT_CONFIG_PARAMETERS`, which is how `git -c` hands configuration on), the
   repository's `.git/config` beside Git or what `nv git config` set where
   there is none, then the user's files, then the system's
   (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
@@ -365,8 +366,14 @@ all of Git has it by keeping Git in the directory.
   (top-level statements, sections, list items), and merges as text, with
   markers, whatever it cannot decide. It assumes what it merged is tested
   afterwards, as the conditions behind writes test what a sync made.
-  Line endings are read as Git does with `core.autocrlf` unset on a
-  system whose line ending is LF. A `.gitattributes` gone from the disk
+  Line endings are read as Git reads them on a system whose line ending
+  is LF, with `core.autocrlf` and `core.eol` read where the workspace is
+  Git's (beside Git, or made by `nv git`): `core.autocrlf` true writes
+  CRLF for a file no rule names and for one `text` or `text=auto` calls
+  text and gives no `eol`, `input` writes LF, and where it is neither
+  `core.eol=crlf` writes CRLF for those the rules call text (the
+  twenty-eighth round found `text=auto` files written with LF under
+  `core.autocrlf` true). A `.gitattributes` gone from the disk
   and still in the index (the last commit's, with what `nv git` staged
   over it) is read from the index for what goes in, as Git reads it, and
   `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
@@ -605,4 +612,4 @@ are not the commit's is taken for the commit's only once Git has said so
 same. A Git command nv starts that writes Git's index (`git add`, `git
 reset`) runs a `post-index-change` hook with `GIT_NO_LAZY_FETCH=1` in its
 environment; the commit's own hooks run without it. Of Git's configuration the system's file, `include.path`, every
-kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.
+kind of `includeIf` Git 2.43 has, `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` are read.

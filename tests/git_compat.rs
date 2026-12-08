@@ -773,3 +773,121 @@ fn a_message_that_is_not_utf8_is_refused_whole() {
   assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
   assert_eq!(String::from_utf8_lossy(&git(&["log", "--format=%s"]).stdout), "one\n");
 }
+
+/// Configuration that changes what Git commits, or whether it commits, and that nv does not speak
+/// is refused where it bears on the command, exit 125 and nothing changed: nv signs nothing, writes
+/// no other encoding, lists no merged commits in a message, marks no base between the markers,
+/// checks out no link as a file, keeps no message verbatim and rebases on no pull (twenty-eighth
+/// round: each was passed over, and the commit was not Git's). Where it does not bear, the
+/// command goes ahead: a merge that only moves forward makes no commit to sign.
+#[test]
+fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unspoken-configuration");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str, config: &[(&str, &str)]| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+      ("GIT_CONFIG_GLOBAL", "/dev/null"),
+      ("GIT_CONFIG_NOSYSTEM", "1"),
+    ] {
+      command.env(key, value);
+    }
+    command.env("GIT_CONFIG_COUNT", config.len().to_string());
+    for (n, (key, value)) in config.iter().enumerate() {
+      command.env(format!("GIT_CONFIG_KEY_{n}"), key).env(format!("GIT_CONFIG_VALUE_{n}"), value);
+    }
+    common::bounded(&mut command)
+  };
+  let setup = "git init -q -b main o && cd o && echo 1 > f && git add f && git commit -q -m one && cd .. \
+    && $NV git clone -q o w && cd w && git -C ../o commit -q --allow-empty -m upstream \
+    && $NV git switch -q -c side && echo 2 > g && $NV git add g && $NV git commit -q -m two \
+    && $NV git switch -q -c ahead && echo 3 > h && $NV git add h && $NV git commit -q -m three \
+    && $NV git switch -q main && echo 4 > i && $NV git add i && $NV git commit -q -m four && ln -s f lnk && echo 5 >> f";
+  let made = sh(setup, &[]);
+  assert!(made.status.success(), "{made:?}");
+  let state = || {
+    let out =
+      sh("cd w && $NV git status --porcelain && $NV git log --all --format='%H %s' && $NV git tag && $NV git rev-parse origin/main", &[]);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  let before = state();
+  for (config, command) in [
+    (("commit.gpgSign", "true"), "commit -q -a -m x"),
+    (("commit.gpgSign", "true"), "merge -q --no-edit side"),
+    (("i18n.commitEncoding", "ISO-8859-1"), "commit -q -a -m x"),
+    (("i18n.commitEncoding", "ISO-8859-1"), "merge -q --no-edit side"),
+    (("tag.gpgSign", "yes"), "tag v1"),
+    (("tag.gpgSign", "1"), "tag -a -m x v1"),
+    (("merge.log", "true"), "merge -q --no-edit side"),
+    (("merge.summary", "3"), "merge -q --no-edit side"),
+    (("merge.conflictStyle", "diff3"), "merge -q --no-edit side"),
+    (("merge.verifySignatures", "true"), "merge -q --no-edit side"),
+    (("core.symlinks", "false"), "status"),
+    (("core.symlinks", "false"), "switch -q side"),
+    (("commit.cleanup", "verbatim"), "commit -q -a -m x"),
+    (("pull.rebase", "true"), "pull -q"),
+    (("branch.main.rebase", "merges"), "pull -q"),
+  ] {
+    let out = sh(&format!("cd w && $NV git {command}"), &[config]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{config:?} {command}: {said}");
+    assert!(said.contains("not supported") && said.contains(config.0), "{config:?} {command}: {said}");
+    assert_eq!(state(), before, "{config:?} {command} changed something");
+  }
+  // Where nothing it says bears on the command, the command goes ahead.
+  let signed = [("commit.gpgSign", "true")];
+  let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
+  assert_eq!(String::from_utf8_lossy(&forward.stdout), "three\n", "{forward:?}");
+  let listed = sh("cd w && $NV git tag -l && $NV git status --porcelain", &[("tag.gpgSign", "true"), ("core.symlinks", "true")]);
+  assert!(listed.status.success(), "{listed:?}");
+}
+
+/// What `add` read a file as vouches for it at the commit only in the boot of the machine it was
+/// noted in, as the index's own times do: before a crash, what the file system said of a file may
+/// have been on the disk without its bytes (twenty-eighth round: the note kept no boot, and the
+/// commit's index took its times on trust).
+#[test]
+fn what_add_read_a_file_as_is_not_believed_in_another_boot() {
+  if !std::path::Path::new("/proc/sys/kernel/random/boot_id").exists() {
+    return;
+  }
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("read-as-boot");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  let mtime = |path: &[u8]| newvcs::index::Index::open(&dir.join(".nv")).get(path).expect("in the index").mtime;
+  // Times old enough to be believed, and a note of this boot: the commit takes them.
+  sh("$NV git init -q -b main && echo a > a.txt && touch -d @1600000000 a.txt && $NV git add a.txt");
+  let note = std::fs::read_to_string(dir.join(".nv/git-read-as")).unwrap();
+  assert!(note.starts_with("boot "), "{note}");
+  sh("$NV git commit -q -m one");
+  assert_ne!(mtime(b"a.txt"), 0, "a file read in this boot is vouched for");
+  // The same, noted in another boot: looked at again.
+  sh("echo b > b.txt && touch -d @1600000000 b.txt && $NV git add b.txt");
+  let note = std::fs::read_to_string(dir.join(".nv/git-read-as")).unwrap();
+  let (_, rest) = note.split_once('\n').unwrap();
+  std::fs::write(dir.join(".nv/git-read-as"), format!("boot another-boot\n{rest}")).unwrap();
+  sh("$NV git commit -q -m two");
+  assert_eq!(mtime(b"b.txt"), 0, "a file read in another boot is not vouched for");
+  assert_eq!(sh("$NV git status --porcelain && $NV git log --format=%s"), "two\none\n");
+}

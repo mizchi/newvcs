@@ -128,3 +128,5 @@
 127-what-the-twenty-sixth-round-found-in-git.sh
 128-what-the-twenty-seventh-round-found-in-git.sh
 129-what-git-2-56-says-of-a-refs-name.sh
+130-configuration-that-changes-what-git-commits.sh
+131-what-the-twenty-eighth-round-found-in-git.sh

@@ -188,6 +188,12 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
 /// Whether Git is in the middle of something it has to finish itself.
 fn busy(root: &Path) -> Option<&'static str> {
   let dir = root.join(".git");
+  // `git am` that stopped keeps its state where a rebase that applies patches does, and says so
+  // with a file `applying` there, as Git's own `wt-status` tells them apart (twenty-eighth round:
+  // a stopped `am` was said to be a rebase).
+  if dir.join("rebase-apply").join("applying").exists() {
+    return Some("an am session");
+  }
   [
     ("MERGE_HEAD", "a merge"),
     ("rebase-merge", "a rebase"),
