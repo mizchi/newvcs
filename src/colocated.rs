@@ -931,7 +931,10 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // a commit has come of this, and then only to be brought up to it. A process killed at any point,
   // and the Git it started going on without it, leave the user's staging exactly the user's.
   // A commit an earlier publishing started, and did not live to see made, is waited for: one at a time.
-  drop(step_lock(&dir, true));
+  // The lock is kept from here and handed to the step: a command killed after the step started
+  // and before it took the lock itself left a step alive with the lock nobody's, and the next
+  // command went on as if none were (seen on macOS in CI: Git's index left at an older commit's).
+  let step_held = step_lock(&dir, true).map(StepHeld::new);
   repair(&dir)?;
   let index = dir.join(".git").join("index");
   // By its whole path: Git is started inside the directory, and would read a relative one from there.
@@ -1289,8 +1292,21 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       .stdin(std::process::Stdio::piped())
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped());
-    // SAFETY: `setsid` is safe to call between fork and exec.
-    unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let lock_fd = step_held.as_ref().map(StepHeld::fd);
+    match lock_fd {
+      Some(fd) => step.env(STEP_LOCK_FD, fd.to_string()),
+      None => step.env_remove(STEP_LOCK_FD),
+    };
+    // SAFETY: `setsid` and `fcntl` are safe to call between fork and exec; the flag is the
+    // child's descriptor's, not this process's.
+    unsafe {
+      step.pre_exec(move || {
+        if libc::setsid() == -1 || lock_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) == -1) {
+          return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+      })
+    };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
     // Git's index lock is the step's to let go of now, however this command ends.
     index_held.handed = true;
@@ -1306,7 +1322,9 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       })
       .collect();
     feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })))?;
-    child.wait_with_output().map_err(|e| e.to_string())?
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    drop(step_held);
+    out
   };
   // The step has ended, and the Git it started with it (they held its output open): whatever it
   // held of Git's is nobody's now. Killed, it left Git's index lock, and the commit Git went on to
@@ -1722,6 +1740,56 @@ fn feed(child: &mut std::process::Child, bytes: &[u8]) -> Result<()> {
   }
 }
 
+/// Where the command tells the step it starts which descriptor is the step's lock, held.
+const STEP_LOCK_FD: &str = "NV_STEP_LOCK_FD";
+
+/// Whether this process holds the step's lock, between a publishing's wait and the end of its step.
+static HOLDS_STEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The step's lock, held by a publishing from its wait for an earlier step until its own step
+/// has ended, and inherited by that step: there is no moment at which a step lives and the lock
+/// is nobody's.
+struct StepHeld(std::fs::File);
+
+impl StepHeld {
+  fn new(file: std::fs::File) -> StepHeld {
+    HOLDS_STEP.store(true, std::sync::atomic::Ordering::SeqCst);
+    StepHeld(file)
+  }
+
+  fn fd(&self) -> i32 {
+    use std::os::fd::AsRawFd;
+    self.0.as_raw_fd()
+  }
+}
+
+impl Drop for StepHeld {
+  fn drop(&mut self) {
+    HOLDS_STEP.store(false, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
+/// The step's lock as the command that started this step handed it over, if it did: the
+/// descriptor it named, if that is this workspace's lock file. Not handed on to what the step
+/// starts (Git, and its hooks): a hook's process left running would hold it.
+fn handed_step_lock(root: &Path) -> Option<std::fs::File> {
+  use std::os::fd::FromRawFd;
+  use std::os::unix::fs::MetadataExt;
+  let fd: i32 = std::env::var(STEP_LOCK_FD).ok()?.parse().ok()?;
+  let file = meta(root, "publishing.lock");
+  let wanted = std::fs::metadata(file).ok()?;
+  // SAFETY: fstat only reads what it is given; a descriptor that is not open is an error.
+  let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+  if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_dev as u64 != wanted.dev() || stat.st_ino as u64 != wanted.ino() {
+    return None;
+  }
+  // SAFETY: the descriptor is open, and is this process's from here: nothing else uses it.
+  unsafe {
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    Some(std::fs::File::from_raw_fd(fd))
+  }
+}
+
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
   use std::os::fd::AsRawFd;
   let file = std::fs::File::options().create(true).append(true).open(meta(root, "publishing.lock")).ok()?;
@@ -1739,12 +1807,14 @@ fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
 pub fn publish_step(args: &[String]) -> i32 {
   let [dir, own, how, before, message] = args else { return 2 };
   let (dir, own) = (Path::new(dir), Path::new(own));
-  // Held for as long as this step lives: the next publishing waits for it.
-  let _held = step_lock(dir, true);
+  crate::limits::pause_at("publish-step-begun");
+  // Held for as long as this step lives: the next publishing waits for it. The command that
+  // started it hands it over held; started otherwise, it is taken here.
+  let _held = handed_step_lock(dir).or_else(|| step_lock(dir, true));
   let mut commit = git(dir);
   // A hook of this commit that runs nv on this workspace is told so, instead of waiting for ever
   // for the lock this publishing holds.
-  commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).args(["commit", "-q", "-m", message]);
+  commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).env_remove(STEP_LOCK_FD).args(["commit", "-q", "-m", message]);
   // The hooks run in the environment the user gave, not in the one nv gives the Git it runs to
   // look (`git`): a partial clone's hook may fetch what it lacks.
   match std::env::var_os("GIT_NO_LAZY_FETCH") {
@@ -1910,8 +1980,9 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     Some(made) => Some(made.to_string()),
     None => git_head(root).1,
   };
-  // Whether a committing step is still alive: only one of those can still make the commit.
-  let idle = step_lock(root, false).is_some();
+  // Whether a committing step is still alive: only one of those can still make the commit. A
+  // publishing that holds the lock itself has no step alive.
+  let idle = HOLDS_STEP.load(std::sync::atomic::Ordering::SeqCst) || step_lock(root, false).is_some();
   // Git's HEAD has not moved: no commit was made. While a step lives the note stays, for the
   // commit that may still come; with none alive there is nothing left to come.
   if now.as_deref().unwrap_or("-") == before {

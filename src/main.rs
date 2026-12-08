@@ -1202,8 +1202,11 @@ fn run(args: &[String]) -> Result<()> {
           let done = workspace::restore_to(&mut store, &mut ws, target, AUTHOR, look(3))?;
           let mut left = Vec::new();
           if ws.base != base {
-            let now: std::collections::HashSet<_> = workspace::pending(&mut store, &ws)?.into_iter().map(|(id, _)| id).collect();
-            left = workspace::pending_of(&mut store, base, pushed, start)?.into_iter().filter(|(id, _)| !now.contains(id)).collect();
+            let now = workspace::pending(&mut store, &ws)?;
+            left = workspace::pending_of(&mut store, base, pushed, start)?
+              .into_iter()
+              .filter(|(id, commit)| !now.iter().any(|(other, again)| other == id || workspace::made_again_as(commit, again)))
+              .collect();
           }
           if let (false, Some(back)) = (left.is_empty(), done.kept.or(was)) {
             let mut text = format!("nv: the workspace no longer stands on {} it made:", counted(left.len(), "commit"));

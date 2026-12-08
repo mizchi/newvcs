@@ -3121,3 +3121,28 @@ case 121 or a test:
 
 Case 120, written for the twentieth round, had not been put in the list
 of cases run (`tools/git-compat-allowlist.txt`); it is now.
+
+### Found running the suites against a server, and on macOS in CI
+
+- **The restore that names the commits it leaves (Y4) named the
+  workspace's own commit after an undo of a sync was itself undone**
+  (`restore . before-undo`). The sync had made the commit again on the
+  ref's tip, with what it said; the restore took the new one for another
+  commit and said the old one was left. A commit made again as the sync
+  makes it (the same author, time and message, or folded into one whose
+  subject lists its subject) is not taken for one left behind. Only the
+  suite against a server reaches this; it had not been run since Y4.
+- **Git's index left at an older commit's, beside Git, after many killed
+  publishings.** Seen in CI on macOS, now and then since the eighteenth
+  round: once a file short of the commit, once 33 files and a line short,
+  and the next publishing refused the file staged in part. The step that
+  makes Git's commit took the lock that the next publishing waits on only
+  once it ran; a command killed after starting it and before that left a
+  step alive and the lock nobody's. The next command took no step to be
+  alive: it removed the index the step was to commit, let go of Git's
+  index lock, and went on, and the step came after it. The command now
+  holds the lock from its wait for an earlier step, and the step inherits
+  it held, so there is no moment at which a step is alive and the lock
+  is free. A test pauses a step before it runs, kills the command, and
+  publishes again: before, the second commit was made on the first's
+  parent and the first came after it.

@@ -4014,6 +4014,24 @@ pub fn pending_of(store: &mut Store, base: Option<Id>, pushed: Option<Id>, start
   Ok(chain)
 }
 
+/// Whether `again` is `commit` made again on another base, as a sync makes the workspace's
+/// commits on the ref's tip: one by one with what each said (author, time and message), or
+/// folded into one whose subject lists each subject, joined by `; `.
+pub fn made_again_as(commit: &Commit, again: &Commit) -> bool {
+  if commit.rest == again.rest {
+    return true;
+  }
+  let subject_of = |rest: &[u8]| {
+    let said = String::from_utf8_lossy(rest).into_owned();
+    said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().trim().to_string()
+  };
+  // Made again alone, it says what it said, time included: a subject that is merely the same
+  // (agents repeat theirs) is not taken for it unless the other is a fold of several.
+  let (subject, folded) = (subject_of(&commit.rest), subject_of(&again.rest));
+  let parts: Vec<&str> = folded.split("; ").collect();
+  !subject.is_empty() && parts.len() > 1 && parts.contains(&subject.as_str())
+}
+
 /// Make the commits not pushed again, as fewer: one new commit for each `(to, rest)`, of all that
 /// the commits up to and including `to` changed since the one before. Where each `to` is a
 /// checkpoint, each new commit is a state the conditions passed on. Commits after the last `to`

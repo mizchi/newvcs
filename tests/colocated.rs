@@ -644,6 +644,25 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
   );
 }
 
+/// Seen twice on macOS in CI, in the test above: Git's index left at an older commit's, once a
+/// file short, once 33 files and a line short. The step was started and had not yet taken the
+/// lock the next publishing waits on when the command was killed: the next command took no step
+/// to be alive, removed the index the step was to commit, let go of Git's index lock, and went
+/// on, with the step coming after it. The lock is the command's before the step starts, and the
+/// step's from the moment it does.
+#[test]
+fn a_step_started_and_not_yet_running_is_waited_for() {
+  let dir = adopted("step-not-yet-running");
+  ok(
+    &dir,
+    "echo first >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . first >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 $pid; wait $pid 2>/dev/null; true",
+  );
+  let said = ok(&dir, "echo second > new.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
+}
+
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the
 /// command leaves the step committing. The next command waits for that step before it asks
 /// whether a Git is running: a lock of Git's that is there while the step lives is the step's
