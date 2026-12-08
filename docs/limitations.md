@@ -518,13 +518,16 @@
   staging and stays staged when nv publishes beside it: nv has no record
   of it. `git commit` would commit it.
 
+- `since` answers with at most 16 MiB of commits (one commit larger than
+  that comes alone). A workspace further behind than that is brought as
+  far as the answer goes, to a commit the ref was at, and the next sync
+  goes on from there: catching up on more than 16 MiB of commits takes
+  more than one `nv sync`, and each says where it went. The answer to a
+  push from that far behind carries every commit it missed in one answer.
+
 - Found in the twenty-third round and not yet looked into, because the
   local server they need stopped during the round. On the server: a
-  commit too large for the repository's storage is refused only once it
-  fails there (a push that landed was also answered 400), and `since`
-  answers in one piece however large the history; a `merge=union` path of
-  131,000 lines took 10 s, and the repository waited on it; a grant by a
-  key's hash took any hash; a link whose content id is a directory's was
+  grant by a key's hash took any hash (the server's own key only); a link whose content id is a directory's was
   reported as not refused (the code refuses it where a push lands, so this
   needs the reproduction). With many writers: a pushed commit reopened
   and published again with what was not committed; one writer's two names

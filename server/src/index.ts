@@ -14,7 +14,9 @@
 //                                        With `inline`, a push that lands is answered as `since` is,
 //                                        less the contents the push sent
 //   GET  /<owner>/<repo>/since/<ref>?after=N[&inline=B[&under=P...]]
-//                                     -> { tip, seq, since: the commits after N } | 404. With
+//                                     -> { tip, seq, since: the commits after N } | 404: 16 MiB
+//                                        of them at most, and then tip and seq are where the ref
+//                                        was at the last of them (`asFarAsHanded`). With
 //                                        `inline`, frames: that answer with `z: true`, and then up
 //                                        to B bytes (4 MiB at most) of the contents its commits
 //                                        name, as `fetch/objects?z=1` hands them over: the last
@@ -81,9 +83,10 @@
 // knowing an id is not having the content.
 
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } from "./commit.ts";
+import { allSteps, asFarAsHanded } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
-import { merging } from "./merger.ts";
+import { MERGE_PUSH_LINES, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { type Attested, enough, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
@@ -343,6 +346,9 @@ async function mergeOnServer(
     if (plan.paths.reduce((n, p) => n + p.chain.length * largest(p), 0) > MERGE_PUSH_LIMIT) return null;
     const bytes = await read(env, plan.contents);
     const of = (id: string) => bytes.get(id)!;
+    // And by its lines, which is what a merge costs: a megabyte of short lines held the
+    // repository for seconds (twenty-third round).
+    if (mergeLines(plan.paths, of) > MERGE_PUSH_LINES) return null;
     const rules = new Map(plan.attributes.map((a) => [a.dir, of(a.id)]));
     // The ref's rules, as the pusher started from them, say union for every one of them; and
     // they are text.
@@ -640,10 +646,15 @@ export default {
           const result = await repo.push(arg, commits, after, placed, bearer);
           if (result.status === "conflict" && attested) {
             const merged = await mergeOnServer(env, repo, arg, commits, attested, after, bearer);
-            if (merged) return withContents({ ...merged, since: steps(merged.since) }, merged.since, contents);
+            if (merged) {
+              // All it missed, however many answers from the repository that takes.
+              const since = await allSteps(repo, arg, after ?? 0, merged.since, merged.seq);
+              return withContents({ ...merged, since: steps(since) }, since, contents);
+            }
           }
           if (result.status === "conflict" || result.status === "unknown-base") return json(result, 409);
-          return withContents({ ...result, since: steps(result.since) }, result.since, contents);
+          const since = await allSteps(repo, arg, after ?? 0, result.since, result.seq);
+          return withContents({ ...result, since: steps(since) }, since, contents);
         }
         if (what === "locate") {
           const ids = await body();
@@ -874,7 +885,8 @@ export default {
       if (what === "since") {
         const result = await repo.since(arg, after ?? 0);
         if (!result) return json({ error: "no such ref" }, 404);
-        return withContents({ ...result, since: steps(result.since) }, result.since, []);
+        const answer = asFarAsHanded(result);
+        return withContents({ ...answer, since: steps(answer.since) }, answer.since, []);
       }
       if (what === "refs") {
         const head = await repo.head(arg);

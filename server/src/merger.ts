@@ -21,6 +21,24 @@ export type Merger = {
 
 const encoder = new TextEncoder();
 
+/// The most lines the server merges by union for one push: each path's largest side, once for
+/// each commit of the chain that changes it. A merge costs more than its lines (twenty-third
+/// round: four files of 131,000 lines, changed every second and third line, took 10 s, and the
+/// repository waited); 32,768 of them took 116 ms in node 22's WebAssembly on a 4-core Linux VM.
+/// More is the writer's to merge, by a sync, as a file too large is.
+export const MERGE_PUSH_LINES = 32_768;
+
+/// How many lines a union merge of these paths goes over, as `MERGE_PUSH_LINES` counts them.
+export function mergeLines(paths: { base: string | null; theirs: string; chain: (string | null)[] }[], of: (id: string) => Uint8Array): number {
+  const lines = (id: string | null) => {
+    if (id === null) return 0;
+    let n = 1;
+    for (const byte of of(id)) if (byte === 10) n++;
+    return n;
+  };
+  return paths.reduce((n, p) => n + p.chain.length * Math.max(...[p.base, p.theirs, ...p.chain].map(lines)), 0);
+}
+
 export function merging(module: WebAssembly.Module): Merger {
   const wasm = new WebAssembly.Instance(module).exports as unknown as Compiled;
   // Memory grows as the merge allocates: a view is taken afresh each time it is used.

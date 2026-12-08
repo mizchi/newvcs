@@ -156,8 +156,10 @@ before:
   the server indexed every change to every path (one row per path a commit
   changes, beside the row it had). A merged push writes the bucket twice:
   the contents it brought, then the merged ones. A file over 256 KiB is
-  not merged here: the push is refused and its writer's sync merges it, so
-  that no push holds the server for longer than a moment. Where pushes
+  not merged here, nor a push whose paths come to more than 32,768 lines
+  (each path's largest side, once for each commit that changes it): the
+  push is refused and its writer's sync merges it, so that no push holds
+  the server for longer than a moment. Where pushes
   arrive at once, a merge made on a tip that moved is made again, up to
   sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its

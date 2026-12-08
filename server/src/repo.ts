@@ -27,6 +27,7 @@ import { type Commit, decode, encode, hex, idOf, MAX_PATH, pathOk, refBeside } f
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellNames, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
+import { RPC_MAX } from "./steps.ts";
 
 /// What a key may do in a repository. Writing includes reading.
 export type May = "read" | "write";
@@ -73,6 +74,10 @@ const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattr
 /// to merge and send again; what is kept here is for whoever wants to see what was refused, and
 /// a ref with writers at work all day refuses all day.
 const ASIDE = 64;
+/// The most of a commit one row holds: a Durable Object's SQLite takes a row of 2 MB at most, and
+/// a commit may be larger (twenty-third round: one of 4 MB was refused by SQLite, with its words).
+/// The rest is in `commit_parts`, in order.
+export const ROW_MAX = 1 << 20;
 
 export class Repo extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -95,6 +100,7 @@ export class Repo extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS history_by_id ON history (ref, id);
       CREATE TABLE IF NOT EXISTS changed (ref TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS commits (id BLOB PRIMARY KEY, bytes BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS commit_parts (id BLOB NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (id, n)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS divergent (ref TEXT NOT NULL, id BLOB NOT NULL, onto BLOB NOT NULL, paths TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS landed (ref TEXT NOT NULL, sent BLOB NOT NULL, landed BLOB NOT NULL, moved INTEGER NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS placed (id BLOB PRIMARY KEY, pack BLOB, at INTEGER NOT NULL, length INTEGER NOT NULL) WITHOUT ROWID;
@@ -175,13 +181,64 @@ export class Repo extends DurableObject<Env> {
     });
   }
 
-  private steps(ref: string, after: number): Step[] {
-    const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer; bytes: ArrayBuffer }>(
-      "SELECT h.seq AS seq, h.id AS id, c.bytes AS bytes FROM history h JOIN commits c ON c.id = h.id WHERE h.ref = ? AND h.seq > ? ORDER BY h.seq",
-      ref,
-      after,
-    );
-    return rows.toArray().map((r) => ({ seq: r.seq, id: hex(new Uint8Array(r.id)), bytes: new Uint8Array(r.bytes) }));
+  /// The commits the ref went through after position `after`, up to `upto`: as many as one answer
+  /// from here may hold (`RPC_MAX`), and at least one. The Worker asks again from the last of them
+  /// for the rest (`allSteps`): a value handed to it is 32 MiB at most (twenty-third round: a
+  /// history of nine 4 MB commits could no longer be read from before them, nor pushed onto).
+  private steps(ref: string, after: number, upto = Number.MAX_SAFE_INTEGER): Step[] {
+    const out: Step[] = [];
+    let size = 0;
+    for (let from = after; ; ) {
+      const rows = this.ctx.storage.sql
+        .exec<{ seq: number; id: ArrayBuffer; bytes: ArrayBuffer }>(
+          "SELECT h.seq AS seq, h.id AS id, c.bytes AS bytes FROM history h JOIN commits c ON c.id = h.id WHERE h.ref = ? AND h.seq > ? AND h.seq <= ? ORDER BY h.seq LIMIT 256",
+          ref,
+          from,
+          upto,
+        )
+        .toArray();
+      for (const r of rows) {
+        const id = new Uint8Array(r.id);
+        const bytes = this.joined(id, new Uint8Array(r.bytes));
+        if (out.length > 0 && size + bytes.length > RPC_MAX) return out;
+        out.push({ seq: r.seq, id: hex(id), bytes });
+        size += bytes.length;
+      }
+      if (rows.length < 256) return out;
+      from = rows[rows.length - 1]!.seq;
+    }
+  }
+
+  /// What `steps` hands over, for the Worker to ask again from where an answer stopped.
+  stepsAfter(ref: string, after: number, upto: number): Step[] {
+    this.schema();
+    return this.steps(ref, after, upto);
+  }
+
+  /// Keep a commit, once: as much of it as a row holds, and the rest in parts.
+  private putCommit(id: Uint8Array, bytes: Uint8Array): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM commits WHERE id = ?", id).toArray().length > 0) return;
+    sql.exec("INSERT INTO commits (id, bytes) VALUES (?, ?)", id, bytes.slice(0, ROW_MAX));
+    for (let n = 1; n * ROW_MAX < bytes.length; n++) {
+      sql.exec("INSERT OR REPLACE INTO commit_parts (id, n, bytes) VALUES (?, ?, ?)", id, n, bytes.slice(n * ROW_MAX, (n + 1) * ROW_MAX));
+    }
+  }
+
+  /// A commit whole, from its first row: one that fills the row may have more. One kept before
+  /// commits were kept in parts is whole in its row, however large.
+  private joined(id: Uint8Array, first: Uint8Array): Uint8Array {
+    if (first.length < ROW_MAX) return first;
+    const parts = this.ctx.storage.sql.exec<{ bytes: ArrayBuffer }>("SELECT bytes FROM commit_parts WHERE id = ? ORDER BY n", id).toArray();
+    if (parts.length === 0) return first;
+    const out = new Uint8Array(first.length + parts.reduce((n, p) => n + p.bytes.byteLength, 0));
+    out.set(first);
+    let at = first.length;
+    for (const p of parts) {
+      out.set(new Uint8Array(p.bytes), at);
+      at += p.bytes.byteLength;
+    }
+    return out;
   }
 
   /// Everything between reading the ref and moving it is synchronous: no
@@ -292,7 +349,7 @@ export class Repo extends DurableObject<Env> {
         // Kept aside once, however often it is sent, and the newest of those kept.
         this.dropAside(ref, sent);
         for (const bytes of chain) {
-          sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", idOf(bytes), bytes);
+          this.putCommit(idOf(bytes), bytes);
           sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
         }
         sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify(clash));
@@ -318,6 +375,7 @@ export class Repo extends DurableObject<Env> {
         "DELETE FROM commits WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM aside WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM refs JOIN history ON history.ref = refs.name AND history.id = ?1)",
         row.id,
       );
+      sql.exec("DELETE FROM commit_parts WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM commits WHERE id = ?1)", row.id);
     }
   }
 
@@ -349,7 +407,7 @@ export class Repo extends DurableObject<Env> {
       const landed = decode(encoded);
       const id = idOf(encoded);
       seq += 1;
-      sql.exec("INSERT OR IGNORE INTO commits (id, bytes) VALUES (?, ?)", id, encoded);
+      this.putCommit(id, encoded);
       sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, ?, ?)", ref, seq, id);
       for (const c of landed.changes) {
         const path = decoder.decode(c.path);
@@ -812,6 +870,6 @@ export class Repo extends DurableObject<Env> {
   commit(id: Uint8Array): Uint8Array | null {
     this.schema();
     const row = this.ctx.storage.sql.exec<{ bytes: ArrayBuffer }>("SELECT bytes FROM commits WHERE id = ?", id).toArray()[0];
-    return row ? new Uint8Array(row.bytes) : null;
+    return row ? this.joined(id, new Uint8Array(row.bytes)) : null;
   }
 }

@@ -3411,3 +3411,27 @@ Beside Git:
   `switch` of 300 changed files in 20,000, about three times Git's time.
 
 Case 124 holds `nv git` to Git for the above.
+
+The server, found by the reviewer who had its address, and fixed after
+the local server had stopped. Each has a test that runs the repository's
+Durable Object on node's SQLite (`server/test/repo.test.ts`), with a
+row held to 2 MB and an answer to the Worker to 32 MiB, as a Durable
+Object holds them. None was run against a live server.
+
+- **A commit larger than 2 MB was refused by SQLite**, in SQLite's
+  words (`SQLITE_TOOBIG`). A commit is now kept as rows of 1 MiB at most,
+  in order, and read back whole.
+- **Nine commits of 4 MB broke every sync from before them, and a push
+  from behind them landed and was answered 400.** What the repository
+  handed the Worker went in one value, and a value is 32 MiB at most.
+  It now hands over 16 MiB at a time, and the Worker asks again from
+  where an answer stopped. A push is answered with all it missed;
+  `since` answers with one such part, as the ref was at its last commit
+  (`docs/limitations.md`).
+- **A push of four `merge=union` files of 131,000 short lines took 10 s
+  to merge**, and the repository's other requests waited. The bounds
+  were in bytes, and a merge costs more than its lines. A push is now
+  merged on the server only if its paths come to 32,768 lines at most
+  (116 ms in node 22 on the 4-core VM, densely changed); more is
+  refused as a conflict, for the writer's sync to merge, as a file too
+  large is.

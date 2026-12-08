@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { merging } from "../src/merger.ts";
+import { MERGE_PUSH_LINES, mergeLines, merging } from "../src/merger.ts";
 
 const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
 const merger = merging(new Module(readFileSync(join(import.meta.dirname, "../src/merger.wasm"))));
@@ -45,4 +45,18 @@ test("a macro on a line that ends in CRLF is one, and one below the top is none"
   ]);
   for (const path of ["f.txt", "f.md", "sub/x.txt", "sub/x.dat"]) assert.equal(merger.isUnion(path, files), true, path);
   assert.equal(merger.isUnion("sub/x.log", files), false);
+});
+
+test("a push the server would merge by union is bounded by its lines, not only its bytes", () => {
+  // Twenty-third round: four files of 131,000 short lines, under the bounds in bytes, took 10 s.
+  const lines = (n: number) => text("x\n".repeat(n));
+  const contents = new Map([["big", lines(131_000)], ["small", lines(100)], ["base", lines(99)]]);
+  const of = (id: string) => contents.get(id)!;
+  const path = (id: string, commits = 1) => ({ base: "base", theirs: "small", chain: Array(commits).fill(id) as string[] });
+  assert.ok(mergeLines([path("big")], of) > MERGE_PUSH_LINES);
+  assert.ok(mergeLines([path("small")], of) <= MERGE_PUSH_LINES);
+  // Each commit of the chain that changes a path merges it once more.
+  assert.equal(mergeLines([path("small", 3)], of), 3 * 101);
+  // A side the path is not on counts nothing; the largest side counts.
+  assert.equal(mergeLines([{ base: null, theirs: "big", chain: ["small"] }], of), 131_001);
 });
