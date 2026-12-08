@@ -1820,7 +1820,7 @@ fn a_restore_cut_short_is_given_up_when_git_moved_before_it_was_finished() {
   let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
   ok(&dir, "echo a3 > a.txt");
   let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
-  assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
   ok(&dir, "echo \"developer's a\" > a.txt && git commit -q -am 'dev changes a'");
   let finished = sh(&dir, &format!("$NV restore . {state}"));
   assert_ne!(finished.status.code(), Some(0), "{}", text(&finished));
@@ -1839,7 +1839,7 @@ fn a_restore_cut_short_is_given_up_when_git_moved_before_it_was_finished() {
   let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
   ok(&dir, "echo a3 > a.txt");
   let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
-  assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
   ok(&dir, "git rm -q b.txt && git commit -q -m 'rm b'");
   let finished = sh(&dir, &format!("$NV restore . {state}"));
   assert_ne!(finished.status.code(), Some(0), "{}", text(&finished));
@@ -1858,7 +1858,7 @@ fn a_restore_cut_short_is_given_up_when_git_moved_before_it_was_finished() {
     let state = ok(&dir, "echo a1 > a.txt && $NV snapshot . | cut -d' ' -f1");
     ok(&dir, "echo a2 > a.txt && echo c2 > c.txt && $NV snapshot . >/dev/null");
     let out = sh(&dir, &format!("NV_DIE_AT={point} $NV restore . {state}"));
-    assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+    assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
     ok(&dir, "git reset -q --hard HEAD~1");
     let finished = sh(&dir, &format!("$NV restore . {state}"));
     let said = text(&finished);
@@ -1953,9 +1953,13 @@ fn a_commit_of_someone_else_is_not_taken_for_the_one_nv_made() {
 #[test]
 fn a_refused_commit_does_not_name_an_earlier_one_reset_away() {
   let dir = adopted("refused-names-earlier");
-  ok(&dir, "printf '#!/bin/sh\\nsleep 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "printf '#!/bin/sh\\ntouch .git/hook-began\\nsleep 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
   ok(&dir, "echo a2 > a.txt && $NV record . a.txt");
-  let _ = sh(&dir, "timeout -s KILL 0.4 $NV commit . first --recorded; sleep 2");
+  // Killed while its hook runs (macOS has no `timeout`).
+  let _ = sh(
+    &dir,
+    "$NV commit . first --recorded & pid=$!; n=0; until [ -e .git/hook-began ] || [ $n -gt 3000 ]; do n=$((n+1)); sleep 0.01; done; kill -9 $pid; sleep 2; rm -f .git/hook-began",
+  );
   assert_eq!(ok(&dir, "git log -1 --format=%s"), "first", "the step finished the commit");
   ok(&dir, "git reset -q --soft HEAD~1");
   ok(&dir, "printf '#!/bin/sh\\necho hook-refuses >&2; exit 1\\n' > .git/hooks/pre-commit");
@@ -2206,7 +2210,7 @@ fn a_merge_begun_while_nv_publishes_is_not_concluded_by_its_commit() {
   assert!(said.contains(".git/MERGE_HEAD"), "the merge left its state: {said}");
   assert!(said.contains("nv exit 2") && said.contains("a merge"), "{said}");
   // No commit of nv's came of it, merge or not; the merge is Git's to conclude or abort.
-  assert_eq!(ok(&dir, "git log --format=%s -1; git log -1 --format=%P | wc -w"), "two\n1", "{said}");
+  assert_eq!(ok(&dir, "git log --format=%s -1; git log -1 --format=%P | wc -w | tr -d ' '"), "two\n1", "{said}");
   assert_eq!(ok(&dir, "git log --all --format=%s | grep -c 'agent work'; true"), "0", "{said}");
   assert!(dir.join(".git/MERGE_HEAD").exists(), "the merge is left to Git: {said}");
 }

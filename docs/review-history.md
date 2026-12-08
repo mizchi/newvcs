@@ -3889,3 +3889,16 @@ The round also found two things in the suite itself: `merge --abort` took a path
 staged as removed, under a directory made a file, for an edit (case 30, fixed), and the test of
 the watcher's lock failed when a process another test forked held the asking lock for a moment
 (now tried again for a while).
+
+macOS CI then found what the round's Linux runs could not. Git 2.56 refuses `HEAD` as a tag's
+name (Git 2.43 makes the tag) and says where the rules of a branch's name are; nv now does both,
+and case 129, which needs Git 2.56, holds it to them, while case 128 keeps what both Gits say.
+Four tests of commands killed by `NV_DIE_AT` took the shell's 137 for the only sign of a kill,
+where macOS's `sh` runs a last command in its own place and is killed with it; one used
+`timeout`, which macOS lacks; one read `wc`'s count, which macOS pads. And the test of a fork
+killed while it copies took a copy cut half way for the only outcome: on macOS the copy is one
+`clonefile` call, made whole or not at all, and what a kill leaves is a copy nv did not finish,
+whose index is a copy's. Cases 123 to 125 set a file's time with GNU `touch -d` and edited with
+GNU `sed -i`, which macOS refuses: there they did not make the files they meant to, and case 124
+then depended on whether Git took a file of this second for one to read again. They now use
+`touch -t` and `sed -i.bak`, as the older cases do.

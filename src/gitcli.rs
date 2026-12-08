@@ -2209,8 +2209,8 @@ fn cleaned(message: &str) -> String {
 /// Whether Git would take this as the name of a branch or a tag (`git check-ref-format`).
 fn ref_name_ok(name: &str) -> bool {
   let part_ok = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
-  // `@` alone is refused as a whole ref's name, `refs/heads/@` is not; nor is `refs/tags/HEAD`,
-  // where a branch of that name is refused (twenty-seventh round).
+  // `@` alone is refused as a whole ref's name, `refs/heads/@` is not (twenty-seventh round).
+  // `HEAD` is refused by the callers: as a branch's name, and since Git 2.56 as a tag's.
   !name.is_empty()
     && !name.starts_with('-')
     && !name.ends_with('.')
@@ -2225,10 +2225,14 @@ impl Repo {
   /// not a name, or one that is, or is inside, a name there already.
   fn new_ref(&self, kind: &str, name: &str) -> Res<()> {
     let what = if kind == "heads" { "branch" } else { "tag" };
-    if !ref_name_ok(name) || (kind == "heads" && name == "HEAD") {
-      // Git ends one sentence with a stop and not the other.
-      let stop = if what == "tag" { "." } else { "" };
-      return fatal(128, format!("fatal: '{name}' is not a valid {what} name{stop}"));
+    // Git 2.56 refuses `HEAD` as a tag's name too (Git 2.43 made the tag).
+    if !ref_name_ok(name) || name == "HEAD" {
+      // Git ends one sentence with a stop and not the other, and says where the rules are
+      // only of a branch's.
+      if what == "tag" {
+        return fatal(128, format!("fatal: '{name}' is not a valid tag name."));
+      }
+      return fatal(128, format!("fatal: '{name}' is not a valid branch name{}", self.ref_syntax_hint()));
     }
     let taken = self.store.refs_under(kind).into_iter().map(|(other, _)| other).find(|other| {
       let inside = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/';
@@ -6173,7 +6177,7 @@ fn ancestors(store: &mut Store, id: Id) -> crate::Result<std::collections::HashS
 fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let names = positional("branch", args);
   if has(args, "-") {
-    return fatal(128, "fatal: '-' is not a valid branch name");
+    return fatal(128, format!("fatal: '-' is not a valid branch name{}", repo.ref_syntax_hint()));
   }
   let delete = if has(args, "-D") { Some(true) } else { has(args, "-d").then_some(false) };
   // `--show-current` is a mode of its own: with another, Git prints its usage and does nothing;
@@ -7375,6 +7379,16 @@ running \"git config advice.objectNameWarning false\"";
 
 /// The keys `nv git config` sets: who commits, and Git's merge drivers (`merge.<name>.name`,
 /// `merge.<name>.driver`), which a merge of a path whose attributes name one runs.
+impl Repo {
+  /// What Git 2.56 adds to its refusal of a branch's name, unless `advice.refSyntax` is off.
+  fn ref_syntax_hint(&self) -> &'static str {
+    match advised(self, "refSyntax") {
+      true => "\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\"",
+      false => "",
+    }
+  }
+}
+
 /// Whether Git's configuration leaves a hint on (`advice.<name>`, on unless set to false).
 fn advised(repo: &Repo, name: &str) -> bool {
   let key = format!("advice.{name}");

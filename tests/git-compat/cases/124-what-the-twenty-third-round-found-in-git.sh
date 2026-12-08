@@ -5,10 +5,10 @@
 git init -q -b main base && cd base
 seq 1 8 > e; git add e; git commit -q -m base
 git switch -q -c b1
-sed -i "5s/.*/gamma/" e; git commit -q -am c1
+sed -i.bak "5s/.*/gamma/" e && rm e.bak; git commit -q -am c1
 git switch -q main
 git merge -q --no-edit --no-ff b1
-sed -i "5s/.*/5/" e; git commit -q -am 'revert line 5'
+sed -i.bak "5s/.*/5/" e && rm e.bak; git commit -q -am 'revert line 5'
 git switch -q b1
 echo other > o; git add o; git commit -q -m 'b1 goes on'
 git merge -q --no-edit main; echo "merge exit $?"
@@ -20,10 +20,10 @@ git init -q -b main spurious && cd spurious
 seq 1 8 > e; git add e; git commit -q -m base
 echo a > a; git add a; git commit -q -m c0
 git switch -q -c b1
-sed -i "5s/.*/gamma/" e; git commit -q -am c1
+sed -i.bak "5s/.*/gamma/" e && rm e.bak; git commit -q -am c1
 git switch -q main
 git merge -q --no-edit --no-ff b1; echo "merge1 exit $?"
-sed -i "5s/.*/x/" e; git commit -q -am c2
+sed -i.bak "5s/.*/x/" e && rm e.bak; git commit -q -am c2
 git switch -q b1
 git merge -q --no-edit --no-ff main; echo "merge2 exit $?"
 git log --format='%H %P %s' -1; cat e
@@ -54,7 +54,7 @@ cd ..
 # A file of an old time, as an archive unpacks it, added and then said to be `text`: its times
 # are as the index has them, Git does not read it again, and it stays as it was stored.
 git init -q -b main old && cd old
-printf 'one\r\ntwo\r\n' > a.txt; touch -d '2020-01-01' a.txt
+printf 'one\r\ntwo\r\n' > a.txt; touch -t 202001010000 a.txt
 git add a.txt && git commit -q -m one
 echo '*.txt text' > .gitattributes
 git status --porcelain

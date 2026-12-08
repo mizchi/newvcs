@@ -105,13 +105,4 @@ git tag
 git branch @; echo "branch: $?"
 git branch
 git tag a..b 2>&1; echo "tag: $?"
-git branch a..b 2>&1; echo "branch: $?"
-cd ..
-
-# `HEAD` is a tag's name too, and not a branch's.
-git init -q -b main head-tag && cd head-tag
-echo a > a; git add a; git commit -qm one
-git tag HEAD; echo "tag: $?"
-git tag
-git branch HEAD 2>&1; echo "branch: $?"
 cd ..

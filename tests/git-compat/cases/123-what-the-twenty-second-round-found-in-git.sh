@@ -6,7 +6,7 @@ git init -q -b main repo && cd repo
 printf 'one\r\ntwo\r\n' > a.txt
 git add a.txt && git commit -q -m one
 echo '*.txt text' > .gitattributes
-touch -d '2030-01-01 00:00:00' a.txt
+touch -t 203001010000 a.txt
 git status --porcelain
 git add -A && git commit -q -m two
 git rev-parse HEAD; git ls-tree HEAD a.txt
@@ -15,7 +15,7 @@ cd ..
 # A merge of a step back on a branch is that branch's early part, in Git's message.
 git init -q -b main early && cd early
 seq 1 5 > a; git add a; git commit -q -m base; git branch side
-sed -i 's/^1$/m1/' a; git commit -q -am m1
+sed -i.bak 's/^1$/m1/' a && rm a.bak; git commit -q -am m1
 git switch -q side; echo 1 > s1; git add s1; git commit -q -m s1; echo 2 > s2; git add s2; git commit -q -m s2
 git switch -q main
 git merge -q --no-edit side~1; git log --format='%H %s' -1

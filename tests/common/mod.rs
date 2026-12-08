@@ -34,3 +34,10 @@ pub fn finish(child: Child) -> Output {
     }
   }
 }
+
+/// Whether the command ended killed (`NV_DIE_AT`): the shell's 137 where it waited for it, or the
+/// signal itself where it ran the command in its own place, as macOS's `sh` does with a last one.
+pub fn killed(out: &Output) -> bool {
+  use std::os::unix::process::ExitStatusExt;
+  out.status.code() == Some(137) || out.status.signal() == Some(libc::SIGKILL)
+}

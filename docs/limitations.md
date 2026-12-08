@@ -622,3 +622,11 @@
     workspace's. A command given `--recorded` in the fork takes only the
     writes reported to it until `nv watch <fork> --start`; `nv fork` says
     so.
+  - On macOS a fork killed once its copy is made (one `clonefile` call,
+    whole or nothing) leaves a whole copy that nv did not finish: a
+    workspace whose index is a copy's, so every file is read once, and
+    which says a watcher is expected there, where none runs: a command
+    given `--recorded` starts one, which looks at every file once. A
+    second `nv fork` to it says only that it exists. On Linux a killed
+    fork stops copying and leaves a directory that says it is no
+    workspace.

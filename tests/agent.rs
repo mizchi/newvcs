@@ -2907,7 +2907,7 @@ fn a_restore_finished_does_not_read_beyond_a_link() {
   let state = id_of(&ok(&dir, "echo a2 > a.txt && $NV snapshot ."));
   ok(&dir, "rm -r d && ln -s ../elsewhere d");
   let out = sh_with(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"), "");
-  assert_eq!(out.status.code(), Some(137), "killed where the note is written: {}", text(&out));
+  assert!(common::killed(&out), "killed where the note is written: {:?} {}", out.status, text(&out));
   let finished = ok(&dir, &format!("$NV restore . {state}"));
   assert_eq!(ok(&dir, "cat d/x.txt"), "x1");
   assert_eq!(ok(&root, "cat elsewhere/x.txt"), "outside", "nothing beyond the link was written");
@@ -3062,9 +3062,19 @@ fn a_fork_killed_while_it_copies_stops_copying() {
     "($NV fork main copy >/dev/null 2>&1 & echo $! > pid; wait) & n=0; while [ ! -s pid ] || [ $(find copy -type f 2>/dev/null | wc -l) -lt 200 ]; do n=$((n+1)); [ $n -gt 200000 ] && break; done; kill -9 $(cat pid); sleep 0.5; a=$(find copy -type f | wc -l); sleep 1; b=$(find copy -type f | wc -l); echo $a $b",
   );
   let counts: Vec<usize> = said.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-  assert!(counts.len() == 2 && counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
+  assert_eq!(counts.len(), 2, "{said}");
   assert_eq!(counts[0], counts[1], "files kept coming after the kill");
+  // On macOS the copy is one call (`clonefile`), made whole or not at all: what is there after a
+  // kill is a copy nv did not finish, whose index is a copy's (every file read once). Elsewhere it
+  // is copied file by file, and stops half way.
+  let half = !dir.join("copy/.nv/index.root").is_file() || cfg!(target_os = "linux");
+  if cfg!(target_os = "linux") {
+    assert!(counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
+  }
   // Forking there again says what is there.
   let again = sh_with(&dir, "$NV fork main copy", "");
-  assert!(!again.status.success() && text(&again).contains("not a workspace"), "{}", text(&again));
+  assert!(!again.status.success(), "{}", text(&again));
+  if half {
+    assert!(text(&again).contains("not a workspace"), "{}", text(&again));
+  }
 }

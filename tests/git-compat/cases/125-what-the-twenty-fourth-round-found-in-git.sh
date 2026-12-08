@@ -10,9 +10,9 @@ cd ..
 # again while its times say it is unchanged, and nv read it again and committed other bytes.
 git init -q -b main staged && cd staged
 echo '* text=auto' > .gitattributes; echo x > x; git add -A; git commit -q -m one
-printf 'a\r\nb\r\n' > b; touch -d '2020-01-01' b
+printf 'a\r\nb\r\n' > b; touch -t 202001010000 b
 git add b
-echo 'x -text' > .gitattributes; touch -d '2020-01-01' .gitattributes
+echo 'x -text' > .gitattributes; touch -t 202001010000 .gitattributes
 git status --porcelain
 git diff --name-only
 git commit -q -a -m two; git log -1 --format=%H; git ls-tree -r HEAD
@@ -78,7 +78,7 @@ cd ..
 
 # `blame <file> <revision>`, the order Git still takes.
 git init -q -b main blame && cd blame
-seq 1 3 > f; git add f; git commit -q -m one; sed -i 2s/.*/two/ f; git commit -qam two
+seq 1 3 > f; git add f; git commit -q -m one; sed -i.bak 2s/.*/two/ f && rm f.bak; git commit -qam two
 git blame f HEAD > out; echo "exit $?"; cut -c10- out
 cd ..
 
