@@ -418,19 +418,21 @@ export class Repo extends DurableObject<Env> {
     // A ref started from nothing has had every path it holds spelled in \`live\` (one started on a
     // parent, or before that table, has not): a removal on it is of a path it holds.
     if (!at && !parent) sql.exec("INSERT OR IGNORE INTO spelled_from_start (ref) VALUES (?)", ref);
-    const spelled = sql.exec("SELECT 1 FROM spelled_from_start WHERE ref = ?", ref).toArray().length > 0;
-    // Every change to every path from here on is in `path_index`: what a merge on the server
-    // reads a path's entry at a push's base from. A ref older than the index is not merged on.
-    sql.exec("INSERT OR IGNORE INTO indexed (ref, since) VALUES (?, ?)", ref, seq);
-    // What the ref has below links and set whole, asked once: a ref with neither is not asked
-    // again for each path (a push of one file ran 27 statements, where one before these tables
-    // ran 15, each while every other writer of the repository waits).
+    // What the ref is, asked once: whether every path it holds is spelled, whether it is in the
+    // index, and whether it has anything below links or set whole, so that a ref with neither is
+    // not asked again for each path (a push of one file ran 27 statements, where one before these
+    // tables ran 15, each while every other writer of the repository waits).
     const [has] = sql
-      .exec<{ unspelled: number; dirs: number }>(
-        "SELECT EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs",
+      .exec<{ spelled: number; indexed: number; unspelled: number; dirs: number }>(
+        `SELECT EXISTS (SELECT 1 FROM spelled_from_start WHERE ref = ?1) AS spelled, EXISTS (SELECT 1 FROM indexed WHERE ref = ?1) AS indexed,
+           EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs`,
         ref,
       )
       .toArray();
+    const spelled = has?.spelled === 1;
+    // Every change to every path from here on is in `path_index`: what a merge on the server
+    // reads a path's entry at a push's base from. A ref older than the index is not merged on.
+    if (has?.indexed !== 1) sql.exec("INSERT OR IGNORE INTO indexed (ref, since) VALUES (?, ?)", ref, seq);
     const linked = { unspelled: has?.unspelled === 1 };
     let dirsHeld = has?.dirs === 1;
     let setDir = false;

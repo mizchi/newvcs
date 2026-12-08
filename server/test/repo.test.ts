@@ -201,8 +201,8 @@ test("a push of one file to a ref with nothing set whole asks only what it needs
   const behind = counted(r, () => pushOne(7, previous));
   assert.equal(behind.out.result.status, "rebased");
   const say = (c: { total: number; by: Map<string, number> }) => [...c.by].map(([k, n]) => `${n} ${k.slice(0, 100)}`).join("\n");
-  // Measured before: 32 and 35. Each statement a push runs is time the repository's one thread
+  // Measured before: 27 and 31. Each statement a push runs is time the repository's one thread
   // spends while every other writer waits (64 writers on node: 1,002 pushes/s at c877c8e, 623 now).
-  assert.ok(onTip.total <= 22, `${onTip.total} statements:\n${say(onTip)}`);
-  assert.ok(behind.total <= 25, `${behind.total} statements:\n${say(behind)}`);
+  assert.ok(onTip.total <= 19, `${onTip.total} statements:\n${say(onTip)}`);
+  assert.ok(behind.total <= 23, `${behind.total} statements:\n${say(behind)}`);
 });
