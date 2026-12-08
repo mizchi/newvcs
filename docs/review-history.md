@@ -3633,9 +3633,9 @@ with a test that failed first (in `tests/remote.rs`, against the Worker under no
   which files stay changes not committed.
 
 Then four reviewers who had not written the code were given the binary, the documentation and
-a use case each, and the server's address went to one of them alone. Nothing here ran against
-workerd: the server was the Worker on node (`test/node-server.ts`), as in the twenty-fourth
-round. What they found, each fixed with a test that failed first:
+a use case each, and the server's address went to one of them alone. The reviewers had the
+Worker on node (`test/node-server.ts`), as in the twenty-fourth round; the fixes were then run
+against workerd as well (below). What they found, each fixed with a test that failed first:
 
 **Writers at once** (`tests/remote.rs`):
 
@@ -3699,3 +3699,11 @@ as Git cleans it, `add d/` with its slash, an add below a tracked file made a di
 path above the top of the repository, a name that looks like a pattern, and the width a
 `--stat` keeps for a binary change's "Bin X -> Y bytes", each as Git does it or refused as Git
 refuses it.
+
+**Against workerd.** Once the fixes were in, the Worker was run under `cf dev` (workerd, on
+this 4-core Linux VM) and everything that takes a server's address was run against it: the
+client's `tests/remote.rs` (149 tests), `tests/lying_server.rs` (13) and `tests/colocated.rs`
+(92), and the server's own `test/e2e.ts` and `test/hostile.ts`, all passing. The reviewers'
+reproductions behave there as on node: the stale removal of `D` and the names that fold to
+`..` are refused with 400, and the push of 200,000 removals is refused in 2.5 s, during which
+a read of the same repository waited 1.5 s (1.4 s on node). Nothing was deployed.

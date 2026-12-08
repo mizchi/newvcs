@@ -567,7 +567,8 @@
     committed until `git restore` of it.
   - A push of many removals is refused at the first path the ref does
     not hold, and is still decoded whole first: 200,000 of them (2.4 MB)
-    hold the repository for 1.4 s on node. A body may be 32 MiB.
+    hold the repository for 1.4 s on node and 2.5 s on workerd (`cf dev`, a
+    4-core Linux VM). A body may be 32 MiB.
   - A ref started on a parent the server never held, or before the
     server kept every spelling of a ref, takes a removal of a path it
     does not hold, as before.
