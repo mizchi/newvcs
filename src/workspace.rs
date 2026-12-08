@@ -4044,6 +4044,7 @@ fn commit_state_with(
         {
           continue;
         }
+        let joined = carried.is_some();
         let rest = match carried.take() {
           Some(before) => joined_rest(&before, &c.rest),
           None => c.rest.clone(),
@@ -4086,6 +4087,13 @@ fn commit_state_with(
           }
         }
         whole.sort_by(|a, b| a.0.cmp(&b.0));
+        // Its own version of the settled files being what the commit below has already, and
+        // nothing else in it, the commit holds nothing: it goes, as Git's rebase drops a commit
+        // its settling left empty (twenty-eighth round: a copy's commit that another workspace
+        // had settled and pushed was pushed again, empty, under the same message).
+        if j < at_short && whole.is_empty() && !joined {
+          continue;
+        }
         let rest = if add.is_empty() {
           c.rest.clone()
         } else {

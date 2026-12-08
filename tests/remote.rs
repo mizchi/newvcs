@@ -3123,6 +3123,31 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
   (root, run)
 }
 
+/// A commit not pushed in two workspaces (a copy, or a fork): one settles it against the ref and
+/// pushes it, the other syncs and settles the same file for a commit of its own after it. The
+/// copy's commit, its version of the file being what the ref has now, holds nothing: it goes, as
+/// Git's rebase drops a commit its settling left empty, and is not on the ref twice under one
+/// message (twenty-eighth round).
+#[test]
+fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("settled-empty-dropped");
+  run("w1", "sed -i 's/^2$/A2/' a.txt && $NV commit . msg-C >/dev/null");
+  sh(&root, "cp -a w1 w3");
+  run("w2", "sed -i 's/^2$/B2/' a.txt && $NV commit . msg-b >/dev/null && $NV push . >/dev/null");
+  run("w1", "$NV sync . >/dev/null; printf '1\\nA2\\nB2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . >/dev/null && $NV push . >/dev/null");
+  run("w3", "sed -i 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . >/dev/null");
+  let (code, said) = run("w3", "printf '1\\nA2\\nB2\\n3\\n4\\nF5\\n6\\n' > a.txt && $NV commit . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (_, log) = run("w3", "$NV git log --format=%s");
+  assert_eq!(log, "msg-F\nmsg-C\nmsg-b\ninit\n", "{said}");
+  let (_, file) = run("w3", "cat a.txt");
+  assert_eq!(file, "1\nA2\nB2\n3\n4\nF5\n6\n");
+}
+
 /// What a thirteenth reviewer found with several writers on one ref, through Git's verbs: what
 /// `git add` staged is not carried across a pull to be committed over what the pull brought; a
 /// pull that stopped is finished or undone before anything moves; undoing it undoes its staging;
