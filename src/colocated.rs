@@ -1954,6 +1954,10 @@ pub fn publish_step(args: &[String]) -> i32 {
   // A hook of this commit that runs nv on this workspace is told so, instead of waiting for ever
   // for the lock this publishing holds.
   commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).env_remove(STEP_LOCK_FD).args(["commit", "-q", "-m", message]);
+  // HEAD's log says `commit:` of this commit, which is how it is known for nv's: an action the
+  // command was started with (`git pull` running it) would have Git say that instead (a reviewer
+  // of the pull request: the commit was made, and nv said none was).
+  commit.env_remove("GIT_REFLOG_ACTION");
   // The hooks run in the environment the user gave, not in the one nv gives the Git it runs to
   // look (`git`): a partial clone's hook may fetch what it lacks.
   match std::env::var_os("GIT_NO_LAZY_FETCH") {

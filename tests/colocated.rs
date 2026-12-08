@@ -2256,3 +2256,24 @@ fn a_hook_is_heard_while_it_runs() {
   assert!(said.contains("exit 0") && said.contains("hook: done"), "{said}");
   assert_eq!(said.matches("hook: running the tests").count(), 1, "said once: {said}");
 }
+
+/// A `GIT_REFLOG_ACTION` nv was started with (a `git pull` that runs it, a user's shell) is not
+/// handed to the Git that makes nv's commit: Git wrote `<action>: <message>` in HEAD's log, nv did
+/// not know the commit for its own, said none was made, and left the index staging the commit's
+/// reversal (a reviewer of the pull request).
+#[test]
+fn a_reflog_action_nv_inherits_does_not_hide_its_commit() {
+  for staged in [false, true] {
+    let dir = adopted(&format!("reflog-action-{staged}"));
+    if staged {
+      ok(&dir, "echo user > u.txt && git add u.txt");
+    }
+    let said = ok(&dir, "echo agent >> a.txt && GIT_REFLOG_ACTION=pull $NV commit . agent");
+    assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "{staged}: {said}");
+    assert_eq!(said.split_whitespace().next(), Some(ok(&dir, "git rev-parse HEAD").as_str()), "{staged}: {said}");
+    // What the user staged goes into the commit with nv's, as with `git commit`; nothing is left
+    // staged as the commit's reversal.
+    assert_eq!(ok(&dir, "git status --porcelain"), "", "{staged}: {said}");
+    assert!(!ok(&dir, "$NV status . 2>&1").contains("took in Git's commits"), "{staged}");
+  }
+}
