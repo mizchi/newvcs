@@ -226,6 +226,9 @@ fn wait_for_step(root: &Path) -> Result<()> {
   wait_for_steps_git(root)
 }
 
+/// The commit of nv's being given to Git under a branch of its own, until the branch is there.
+const KEEPING: &str = "git-keeping";
+
 /// Where the step of a publishing notes the Git it started, by process id, while that Git runs.
 const STEPS_GIT: &str = "publishing-git";
 
@@ -782,13 +785,18 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       if let (Some(mine), Some(theirs)) = (ws.base, id)
         && Some(mine) != was
         && !holds(store, theirs, mine)?
-        && !git_has(store, &root, &mine)
+        // Given to Git and not yet under its name, by a command that failed or was killed between
+        // the two, it is in Git's objects all the same (a reviewer of the pull request: the next
+        // command found it there and made no branch, and nothing named nv's commit any more).
+        && (!git_has(store, &root, &mine) || std::fs::read_to_string(meta(&root, KEEPING)).is_ok_and(|noted| noted.trim() == hex(&mine)))
       {
         let name = format!("refs/heads/nv-kept-{}", &hex(&mine)[..8]);
         // Git's id of a commit needs every version of a file the ref went through, where a sync
         // fetched the last.
         crate::remote::fetch_for_export(store, ws)?;
+        crate::write_whole(&meta(&root, KEEPING), format!("{}\n", hex(&mine))).map_err(|e| e.to_string())?;
         crate::git::export(store, &mine, &root, &name)?;
+        let _ = std::fs::remove_file(meta(&root, KEEPING));
         kept = Some(name);
       }
       // What nv had recorded and not published is, from here on, a difference between the files

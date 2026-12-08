@@ -2355,3 +2355,34 @@ chmod +x .git/hooks/*"#,
   // still on disk and nowhere else.
   assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt");
 }
+
+/// A reviewer of the pull request: what nv had from a server was given to Git, and the branch that
+/// names it could not be made (a hook refused it). The next command found the commit among Git's
+/// objects, took it for Git's own, and made no branch: nothing named nv's commit any more.
+#[test]
+fn a_kept_commit_whose_branch_failed_is_kept_by_the_next_command() {
+  let dir = adopted("kept-retry");
+  ok(&dir, "echo m >> a.txt && git commit -qam M && $NV reconcile . >/dev/null");
+  let m = ok(&dir, "sed -n 's/^base //p' .nv/workspace");
+  let mg = ok(&dir, "git rev-parse HEAD");
+  ok(&dir, "git reset -q --hard HEAD~1 && $NV reconcile . >/dev/null && git reflog expire --expire=now --all && git gc -q --prune=now");
+  // What a sync to a server's M leaves: nv on M, its files on disk, the point on Git's commit.
+  ok(&dir, &format!("sed -i 's/^base .*/base {m}/; s/^head .*/head {m}/' .nv/workspace && echo m >> a.txt"));
+  ok(&dir, "echo c > c.txt && git add c.txt && git commit -qm C");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/reference-transaction <<'H'
+#!/bin/sh
+[ "$1" = prepared ] || exit 0
+while read old new ref; do case "$ref" in refs/heads/nv-kept-*) exit 1;; esac; done
+exit 0
+H
+chmod +x .git/hooks/reference-transaction"#,
+  );
+  let out = sh(&dir, "$NV reconcile .");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "rm .git/hooks/reference-transaction");
+  let said = ok(&dir, "$NV reconcile . 2>&1");
+  assert!(said.contains("nv-kept-"), "{said}");
+  assert_eq!(ok(&dir, &format!("git rev-parse refs/heads/nv-kept-{}", &m[..8])), mg, "{said}");
+}
