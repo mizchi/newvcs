@@ -3302,7 +3302,9 @@ Many writers:
   `text=auto`.
 - **Messages and output.**
   - A merge of `branch~N` is now "Merge branch 'b' (early part)".
-  - `log -n` reads its count as Git does: a negative count is no limit.
+  - `log -n -1` is no limit, as in Git; it was refused. A count that is
+    not a whole number stays fatal, as newer Git has it (Git 2.43 takes
+    what `atoi` makes of it).
   - `--name-only` with `--name-status` is fatal, as in Git, and either
     one wins over `--stat`.
   - `--stat` is as wide as `COLUMNS`.

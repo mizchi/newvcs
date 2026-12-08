@@ -4102,18 +4102,13 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
   format_spoken(&repo.ws.root, args)?;
   let format = format_of(args);
   let separates = format_separates(args);
-  // As Git reads a count (`atoi`): the digits it begins with, after a sign, or none; below zero
-  // there is no limit (twenty-second round: `-n x` and `-n -1` were refused).
+  // As newer Git reads a count (`strtol_i`, mizchi/newvcs#16): a whole number that fits an int,
+  // after blanks and a sign, and nothing else; below zero there is no limit (twenty-second round:
+  // `-n -1` was refused). Git 2.43 took what `atoi` made of anything.
   let count = |text: &str| -> Res<usize> {
-    let text = text.trim_start();
-    let (negative, digits) = match text.as_bytes().first() {
-      Some(b'-') => (true, &text[1..]),
-      Some(b'+') => (false, &text[1..]),
-      _ => (false, text),
-    };
-    let end = digits.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
-    let value = digits[..end].parse::<u64>().unwrap_or(if end == 0 { 0 } else { u64::MAX });
-    Ok(if negative && value > 0 { usize::MAX } else { usize::try_from(value).unwrap_or(usize::MAX) })
+    let not = || Fail { code: 128, message: format!("fatal: '{text}': not an integer") };
+    let value = text.trim_start().parse::<i32>().map_err(|_| not())?;
+    Ok(usize::try_from(value).unwrap_or(usize::MAX))
   };
   let mut limit = usize::MAX;
   for (i, arg) in args.iter().enumerate() {

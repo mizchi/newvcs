@@ -1161,7 +1161,10 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Re
     // Landed now, or found landed: where the workspace stands is asked for once more, and the push
     // is known as its own (twenty-second round: sent again after a 503, it landed, and the push
     // said it had not been heard back from and that there was nothing to push).
-    Some("updated" | "rebased") => {
+    // Only where what was sent is still this workspace's line: a sync since has made its commits
+    // again, and the ones that landed are not in its history (the push that follows sends the
+    // line it has now, and the server takes what the tip has already as nothing).
+    Some("updated" | "rebased") if holds_commit(store, ws.base, ws.pushed, last)? => {
       (ws.pushed, ws.seq) = (None, 0);
       if find_place(store, ws, url, name)? {
         landed_unheard(store, ws)?;
@@ -1170,6 +1173,20 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Re
     _ => {}
   }
   Ok(())
+}
+
+/// Whether `wanted` is on the first-parent line from `from` down to (not into) `until`.
+fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id) -> Result<bool> {
+  let mut at = from;
+  let mut walked = 0;
+  while let Some(id) = at.filter(|id| Some(*id) != until && walked < 10_000) {
+    if id == wanted {
+      return Ok(true);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+    walked += 1;
+  }
+  Ok(false)
 }
 
 /// One request for all of a push's commits, as it is sent: they land together or not at all,

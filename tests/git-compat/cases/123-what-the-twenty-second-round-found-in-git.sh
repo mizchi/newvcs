@@ -37,9 +37,7 @@ git show --stat --name-status --format=%s; echo "exit $?"
 git log --format=hello; echo "exit $?"
 git show --format=nothing-known; echo "exit $?"
 git commit -q -am two
-git log -n x; echo "exit $?"
 git log --oneline -n -1; echo "exit $?"
-git log --oneline -n 1x; echo "exit $?"
 cd ..
 
 # A path after a revision is taken as written, unless it begins with `./`.

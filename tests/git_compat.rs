@@ -49,6 +49,8 @@ fn a_count_that_is_not_a_number_is_refused() {
   for count in ["abc", "99999999999999999999"] {
     assert_eq!(git(&["log", "-n", count]).status.code(), Some(128), "log -n {count}");
   }
+  // Below zero is no limit, in every Git.
+  assert_eq!(String::from_utf8_lossy(&git(&["log", "--format=%s", "-n", "-1"]).stdout), "one\n");
 }
 
 /// `git fsck` says nothing about a sound repository; this is the other half.
