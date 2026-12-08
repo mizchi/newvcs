@@ -3631,3 +3631,71 @@ with a test that failed first (in `tests/remote.rs`, against the Worker under no
   with the held-out file settled to the ref's version said it "was committed apart, as" the
   commit's own id, where nothing was committed: it now says the commit stands as it is, and
   which files stay changes not committed.
+
+Then four reviewers who had not written the code were given the binary, the documentation and
+a use case each, and the server's address went to one of them alone. Nothing here ran against
+workerd: the server was the Worker on node (`test/node-server.ts`), as in the twenty-fourth
+round. What they found, each fixed with a test that failed first:
+
+**Writers at once** (`tests/remote.rs`):
+
+- **A push that landed unheard, and a directory made a file meanwhile.** The push added
+  `d/z.txt`; its answer was lost; another writer made `d` a file. The sync that followed said
+  the workspace's own `d/z.txt` "is not nv's to remove". What came after the push is now taken
+  in as from where the push left the ref (the commit the workspace published), not from where
+  the workspace stood before it: its own files are its own.
+- **A push found landed by a sync that could not merge.** The resend of an unheard push was
+  answered, the catching up could not merge a file another writer had made binary, and every
+  way out the tool named was refused: `restore pushed` said the push had not been heard back
+  from. The refusal now notes the push as landed (`landed-apart`), so the work can be set
+  aside, and the next push catches up first.
+- **A workspace pointed again at its ref under another address** (`127.0.0.1` for
+  `localhost`) pushed and synced, and `restore pushed` said it had never pushed or synced. A
+  sync or a push that finds where the workspace stands on the ref now writes it down, under
+  whatever address it was asked by.
+- **A file edited after a sync was killed mid-write**, that could not be merged with what the
+  ref brought: the sync refused, and so did `commit`, `restore pushed` and `restore
+  before-sync`, each because the sync was cut short. A sync that finishes a killed one now
+  leaves such a file as it is on disk, a change not committed on top of the ref's, and says
+  so with the way on (commit it, or `nv git restore <path>` for the ref's).
+
+**Beside Git** (`tests/colocated.rs`):
+
+- **A merge begun while nv published was concluded by nv's commit.** `git merge` failed on
+  the index lock nv held, and left `MERGE_HEAD` all the same; Git's commit, started after,
+  read it and made a merge with none of the other branch's changes (3 of 4 tries). The step
+  that runs Git's commit looks for a merge or a rebase under the locks, the moment before Git
+  starts, and refuses (0 of 20 tries).
+- **A commit stopped by SIGTERM or SIGINT while it held Git's index lock** left
+  `.git/index.lock` behind, and every Git command that writes the index failed until some nv
+  command ran (1 of 40 tries at a few milliseconds). A signal now lets go of the lock first,
+  when it is still the one nv wrote.
+- **`nv status` was 1.5 times slower than `git status`** on 20,000 files in 200
+  directories at the top of the tree and none below them: only the second level of
+  directories was walked on several threads. The first is now too: 10.9 ms against Git's
+  21.8 ms (`docs/performance.md`).
+- **What a pre-commit hook printed was held back** until Git was done: a hook that ran the
+  tests showed nothing while they ran, and an interrupted commit showed none of it. What Git
+  and its hooks say on their errors is now shown as it comes, as `git commit` shows it.
+
+**The server, sent what the client never would** (`server/test`):
+
+- **A removal was held to nothing.** A stale writer's removal of `D`, where the ref held
+  `d/a`, landed as a change to a path nobody had touched, beside another writer's edit of
+  `d/a` that macOS takes it to remove; and one push of 200,000 removals of paths that never
+  were (2.4 MB) held the repository for 12 s, each removal indexed before anything looked at
+  it. On a ref started from nothing, whose every path the server has spelled, a removal is now
+  of a path the ref holds, under the spelling it holds it; and a commit's changes are checked
+  before any of them is written. The same push is refused in 1.4 s, spent decoding it (on
+  node, this machine). A ref started on a parent the server never held, or before the table
+  of spellings, is taken as before: the server does not know all its paths.
+- **`..` was not held to the fold `.git` is.** `．git` was refused as a name some program
+  takes for `.git`, and `．．`, `․․` and `‥`, which Unicode compatibility folding makes `..`,
+  were taken, also on the way to a file. Both sides now refuse a name that folds to `.` or
+  `..`.
+
+**Against Git, in a twin directory** (`tests/git-compat/cases/126`): a message's whitespace
+as Git cleans it, `add d/` with its slash, an add below a tracked file made a directory, a
+path above the top of the repository, a name that looks like a pattern, and the width a
+`--stat` keeps for a binary change's "Bin X -> Y bytes", each as Git does it or refused as Git
+refuses it.

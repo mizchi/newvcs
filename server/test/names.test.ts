@@ -143,3 +143,46 @@ test("names deep in a linked directory are held to the ref's spellings; a commit
     assert.equal(pushed.status === 400, refused, `${added}: ${JSON.stringify(pushed.answer)}`);
   }
 });
+
+// Twenty-fifth round: a removal was held to nothing. A stale writer's removal of `D`, where the ref
+// holds `d/a`, landed as a change to a path nobody had touched, beside an edit of `d/a` that a
+// file system folding case takes it to remove; and one push of 200,000 removals of paths that
+// never were held the repository for as long as it took.
+test("a removal is of a path the ref holds, under the spelling it holds it", async () => {
+  const repo = fresh();
+  const c0 = commit(null, [
+    ["d/a", "base\n"],
+    ["top", "t\n"],
+  ]);
+  assert.equal((await push(repo, 0, [c0], ["base\n", "t\n"])).answer.status, "updated");
+  assert.equal((await push(repo, 1, [commit(idOf(c0), [["d/a", "edited\n"]])], ["edited\n"])).answer.status, "updated");
+  const twin = await push(repo, 1, [commit(idOf(c0), [["D", null]])], []);
+  assert.equal(twin.status, 400, `the removal of \`D\` landed: ${JSON.stringify(twin.answer)}`);
+  assert.match(twin.answer.error ?? "", /`d`, which macOS and Windows take for `D`/);
+  const never = await push(repo, 1, [commit(idOf(c0), [["never", null]])], []);
+  assert.equal(never.status, 400, `the removal of a path that never was landed: ${JSON.stringify(never.answer)}`);
+  assert.match(never.answer.error ?? "", /removes `never`, which the ref does not have/);
+  // What the ref holds is removed, rebased or not; and what a chain adds, a later commit of it removes.
+  const added = commit(idOf(c0), [["new", "n\n"]]);
+  assert.equal((await push(repo, 1, [added, commit(idOf(added), [["new", null], ["top", null]])], ["n\n"])).answer.status, "rebased");
+});
+
+test("a removal below a linked directory is of what the directory holds", async () => {
+  const blob = (s: string) => blobIdOf(text(s));
+  const tree = (entries: [string, number, Uint8Array][]) => joined(entries.flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));
+  const treeId = (bytes: Uint8Array) => blake3(joined([Uint8Array.of(2), bytes]));
+  const s = tree([["r", 0o100644, blob("r\n")]]);
+  const top = tree([["s", 0o40000, treeId(s)]]);
+  for (const [removed, ok] of [
+    ["d/s/r", true],
+    ["d/s/R", false],
+    ["d/s/x", false],
+  ] as const) {
+    const repo = fresh();
+    assert.equal((await call(`${repo}/adopt/trees`, frame([s, top]))).status, 200);
+    const link = encode({ parents: [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nlink\n"), changes: [{ path: text("d"), entry: { mode: 0o40000, id: treeId(top) } }] });
+    assert.equal((await push(repo, 0, [link], ["r\n"])).answer.status, "updated");
+    const gone = await push(repo, 1, [commit(idOf(link), [[removed, null]])], []);
+    assert.equal(gone.status === 200, ok, `${removed}: ${JSON.stringify(gone.answer)}`);
+  }
+});

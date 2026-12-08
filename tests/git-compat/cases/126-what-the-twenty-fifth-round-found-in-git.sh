@@ -48,3 +48,15 @@ echo b > '[br]'; git add -A; git commit -q -m one
 git rev-parse 'nope:*star'; echo "rev-parse: $?"
 git rev-parse HEAD 'HEAD~5:[br]' >/dev/null; echo "rev-parse two: $?"
 cd ..
+
+# A binary change in a stat takes room for its "Bin X -> Y bytes": Git keeps the graph column at
+# least that wide less four, and a long name gives way to it.
+git init -q -b main binstat && cd binstat
+long=$(printf 'L%.0s' $(seq 1 120))
+printf 'a\0b\n' > "$long"; printf 'x\ny\n' > short; git add -A; git commit -q -m one
+printf 'a\0b and more bytes than before here\n' > "$long"; : > short
+COLUMNS=80 git diff --stat
+COLUMNS=80 git diff --stat | awk '{ print length($0) }'
+git add -A; git commit -q -m two
+COLUMNS=80 git show --stat --format=%s HEAD
+cd ..

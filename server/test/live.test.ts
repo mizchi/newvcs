@@ -133,18 +133,18 @@ test("names deep in a directory set whole are held to the ref's spellings, as th
   const link = { mode: 0o40000, id: id("D") };
   const file = { mode: 0o100644, id: id("f") };
   // Linking reads one directory, whatever is below it.
-  spellChange(sql, "main", "d", link, entries);
+  spellChange(sql, "main", "d", link, true, entries);
   assert.equal(read, 1);
   for (const twin of ["d/X", "d/S/new", "d/s/R", "d/s/t/Q", "d/s/T/new", "d/s/t/q."]) {
-    assert.throws(() => spellChange(sql, "main", twin, file, entries), /macOS and Windows take/, twin);
+    assert.throws(() => spellChange(sql, "main", twin, file, true, entries), /macOS and Windows take/, twin);
   }
-  spellChange(sql, "main", "d/s/new", file, entries);
+  spellChange(sql, "main", "d/s/new", file, true, entries);
   // A file of the link removed: the directory holding it, which holds more, is still known.
-  spellChange(sql, "main", "d/s/r", null, entries);
-  assert.throws(() => spellChange(sql, "main", "d/S/other", file, entries), /`d\/s`/);
+  spellChange(sql, "main", "d/s/r", null, true, entries);
+  assert.throws(() => spellChange(sql, "main", "d/S/other", file, true, entries), /`d\/s`/);
   // The link set again from nothing: what was spelled below it goes, and its own entries come.
-  spellChange(sql, "main", "d", null, entries);
-  spellChange(sql, "main", "D", link, entries);
-  assert.throws(() => spellChange(sql, "main", "D/s/t/Q", file, entries), /macOS and Windows take/);
-  spellChange(sql, "main", "D/s/t/z", file, entries);
+  spellChange(sql, "main", "d", null, true, entries);
+  spellChange(sql, "main", "D", link, true, entries);
+  assert.throws(() => spellChange(sql, "main", "D/s/t/Q", file, true, entries), /macOS and Windows take/);
+  spellChange(sql, "main", "D/s/t/z", file, true, entries);
 });

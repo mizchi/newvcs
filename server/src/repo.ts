@@ -110,6 +110,7 @@ export class Repo extends DurableObject<Env> {
       ${LIVE}
       CREATE TABLE IF NOT EXISTS path_index (ref TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, mode INTEGER, id BLOB, PRIMARY KEY (ref, path, seq)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS indexed (ref TEXT PRIMARY KEY, since INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS spelled_from_start (ref TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS links_awaited (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tree_links (tree BLOB NOT NULL, child BLOB NOT NULL, PRIMARY KEY (tree, child)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tree_files (id BLOB PRIMARY KEY, files INTEGER NOT NULL, linked INTEGER NOT NULL) WITHOUT ROWID;
@@ -414,6 +415,10 @@ export class Repo extends DurableObject<Env> {
     // A ref's first commit brings its parent along as position 0, so that
     // a workspace still on that parent can find itself in the history.
     if (!at && parent) sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, 0, ?)", ref, parent);
+    // A ref started from nothing has had every path it holds spelled in \`live\` (one started on a
+    // parent, or before that table, has not): a removal on it is of a path it holds.
+    if (!at && !parent) sql.exec("INSERT OR IGNORE INTO spelled_from_start (ref) VALUES (?)", ref);
+    const spelled = sql.exec("SELECT 1 FROM spelled_from_start WHERE ref = ?", ref).toArray().length > 0;
     // Every change to every path from here on is in `path_index`: what a merge on the server
     // reads a path's entry at a push's base from. A ref older than the index is not merged on.
     sql.exec("INSERT OR IGNORE INTO indexed (ref, since) VALUES (?, ?)", ref, seq);
@@ -426,6 +431,14 @@ export class Repo extends DurableObject<Env> {
       seq += 1;
       this.putCommit(id, encoded);
       sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, ?, ?)", ref, seq, id);
+      // Spelled first, what is refused refused before anything is written of it (twenty-fifth round:
+      // 200,000 removals of paths that never were were each indexed before the first was refused).
+      // What the commit removes goes before what it sets, as it is one change of the files: in the
+      // order of their paths, `README` set before `readme` removed was refused for a spelling the
+      // commit removes, and `a/y` removed after `a` set took the spelling `a` with the directory
+      // it emptied, letting `A` in beside it (round 18).
+      for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null, spelled);
+      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry, spelled);
       for (const c of landed.changes) {
         const path = decoder.decode(c.path);
         sql.exec("INSERT INTO changed (ref, path, seq) VALUES (?, ?, ?) ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq", ref, path, seq);
@@ -434,12 +447,6 @@ export class Repo extends DurableObject<Env> {
         sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
         if (c.entry?.mode === MODE_DIR) sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
       }
-      // What the commit removes goes before what it sets, as it is one change of the files: in the
-      // order of their paths, `README` set before `readme` removed was refused for a spelling the
-      // commit removes, and `a/y` removed after `a` set took the spelling `a` with the directory
-      // it emptied, letting `A` in beside it (round 18).
-      for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null);
-      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry);
       ids.push(id);
       previous = id;
     });
@@ -611,9 +618,9 @@ export class Repo extends DurableObject<Env> {
   /// system that folds case would take for a path the ref has under another spelling: on macOS
   /// one would be written on, or through, the other, and no one could sync the ref there. The
   /// directories on the way count, and so do the entries of a directory set whole.
-  private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null): void {
+  private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean): void {
     const sql = this.ctx.storage.sql as unknown as Sql;
-    spellChange(sql, ref, path, entry, (tree) =>
+    spellChange(sql, ref, path, entry, held, (tree) =>
       sql
         .exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", tree)
         .toArray()

@@ -25,13 +25,23 @@ export type Entries = (tree: Uint8Array) => { name: string; child: Uint8Array; d
 /// one a file system that folds case would take for a path the ref holds under another spelling.
 /// The directories on the way count, and so do the entries of a directory set whole; those of
 /// directories below it, once something on the way to them changes.
-export function spellChange(sql: Sql, ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, entries: Entries): void {
+///
+/// Where every path the ref holds is spelled (\`held\`), a removal is of one of them, as it is
+/// spelled (twenty-fifth round: a removal of \`D\`, where the ref holds \`d/a\`, landed as a change
+/// to a path nobody had touched, beside an edit of \`d/a\` that macOS takes it to remove; and
+/// removals of paths that never were took no more than their names to send, and held the
+/// repository while each was looked for).
+export function spellChange(sql: Sql, ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean, entries: Entries): void {
   const parts = path.split("/");
   // Top down: each directory on the way that a link holds, and whose entries are not spelled.
   for (let n = 1; n < parts.length; n++) {
     const dir = parts.slice(0, n).join("/");
     const [unspelled] = sql.exec<{ tree: Uint8Array }>("SELECT tree FROM live_unspelled WHERE ref = ? AND path = ?", ref, dir).toArray();
     if (unspelled) spellWhole(sql, ref, dir, new Uint8Array(unspelled.tree), entries);
+  }
+  if (!entry && held && sql.exec("SELECT 1 FROM live WHERE ref = ? AND path = ? LIMIT 1", ref, path).toArray().length === 0) {
+    const [other] = sql.exec<{ path: string }>("SELECT path FROM live WHERE ref = ? AND folded = ? LIMIT 1", ref, folded(path)).toArray();
+    throw new Error(other ? `the ref has \`${other.path}\`, which macOS and Windows take for \`${path}\`` : `the commit removes \`${path}\`, which the ref does not have`);
   }
   unspell(sql, ref, path, !entry);
   if (!entry) return;

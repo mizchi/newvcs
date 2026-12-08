@@ -262,7 +262,10 @@ function partOk(part: string): boolean {
   // Folded as `folded` folds two names, through capitals: `ı` is `i` (round 15). A name of ASCII
   // alone has nothing to compose and nothing HFS+ ignores, and its capitals are its own.
   const ascii = /^[\x00-\x7f]*$/.test(part);
-  const folded = (ascii ? part.toLowerCase() : part.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase()).replace(/[. ]+$/, "");
+  const whole = ascii ? part.toLowerCase() : part.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase();
+  // Nor the directory or its parent once folded, as `.git` is not (twenty-fifth round: `‥`).
+  if (whole === "." || whole === "..") return false;
+  const folded = whole.replace(/[. ]+$/, "");
   return folded !== ".git" && folded !== ".nv" && !/^(git|nv)~\d+$/.test(folded);
 }
 

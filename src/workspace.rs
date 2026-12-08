@@ -3083,56 +3083,62 @@ fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ct
     found.0.merge(seen);
     found.1.extend(todo);
   };
-  let mut second = Vec::new();
-  for below in first {
-    let (part, later, _) = walk_one(below, true, &mut inline)?;
-    take(&mut found, part);
-    second.extend(later);
-  }
   let mut compared: Vec<Part> = Vec::new();
-  let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(second.len());
-  if threads <= 1 {
-    for below in second {
-      take(&mut found, walk_one(below, false, &mut inline)?.0);
+  // The directories of one level, walked several at a time where there are several: each taken
+  // by the next number, with no lock shared by every thread. Walking a directory can take less
+  // time than a lock shared by four threads costs (#55: one held for a pop made 750 of the
+  // threads' waits in a walk of 850 directories). With `split`, what is below each is kept for
+  // the next level. The first level is walked so too: a tree of many directories at its top and
+  // none below them was walked on one thread (twenty-fifth round: 20,000 files in 200 such
+  // directories took 1.5 times what `git status` takes).
+  type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>, Vec<Below>)>;
+  let mut level = |items: Vec<Below>, split: bool, inline: &mut Option<Inline>| -> Result<Vec<Below>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+    let mut deeper = Vec::new();
+    if threads <= 1 {
+      for below in items {
+        let (part, later, _) = walk_one(below, split, inline)?;
+        take(&mut found, part);
+        deeper.extend(later);
+      }
+      return Ok(deeper);
     }
-    compared.extend(inline.map(Inline::part));
-    return Ok((found, compared));
-  }
-  compared.extend(inline.map(Inline::part));
-  // Each directory is taken by the next number: no lock shared by every thread. Walking a
-  // directory can take less time than a lock shared by four threads costs (#55: one held for a
-  // pop made 750 of the threads' waits in a walk of 850 directories).
-  let queue: Vec<std::sync::Mutex<Option<Below>>> = second.into_iter().map(|below| std::sync::Mutex::new(Some(below))).collect();
-  let next = std::sync::atomic::AtomicUsize::new(0);
-  type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>)>;
-  let parts: Vec<Walked> = std::thread::scope(|scope| {
-    let running: Vec<_> = (0..threads)
-      .map(|_| {
-        scope.spawn(|| {
-          let mut mine = Vec::new();
-          let mut spent = Vec::new();
-          let mut inline = new_inline();
-          loop {
-            let Some(slot) = queue.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
-              return Ok((mine, inline, spent));
-            };
-            let Some(below) = slot.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.take() else { continue };
-            let (found, _, used) = walk_one(below, false, &mut inline)?;
-            mine.push(found);
-            spent.push(used);
-          }
+    let queue: Vec<std::sync::Mutex<Option<Below>>> = items.into_iter().map(|below| std::sync::Mutex::new(Some(below))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Walked> = std::thread::scope(|scope| {
+      let running: Vec<_> = (0..threads)
+        .map(|_| {
+          scope.spawn(|| {
+            let (mut mine, mut spent, mut later) = (Vec::new(), Vec::new(), Vec::new());
+            let mut inline = new_inline();
+            loop {
+              let Some(slot) = queue.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
+                return Ok((mine, inline, spent, later));
+              };
+              let Some(below) = slot.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.take() else { continue };
+              let (found, below_it, used) = walk_one(below, split, &mut inline)?;
+              mine.push(found);
+              spent.push(used);
+              later.extend(below_it);
+            }
+          })
         })
-      })
-      .collect();
-    running.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("a thread walking the tree stopped".to_string()))).collect()
-  });
-  for part in parts {
-    let (walked, inline, _spent) = part?;
-    for one in walked {
-      take(&mut found, one);
+        .collect();
+      running.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("a thread walking the tree stopped".to_string()))).collect()
+    });
+    for part in parts {
+      let (walked, inline, _spent, later) = part?;
+      for one in walked {
+        take(&mut found, one);
+      }
+      compared.extend(inline.map(Inline::part));
+      deeper.extend(later);
     }
-    compared.extend(inline.map(Inline::part));
-  }
+    Ok(deeper)
+  };
+  let second = level(first, true, &mut inline)?;
+  level(second, false, &mut inline)?;
+  compared.extend(inline.map(Inline::part));
   Ok((found, compared))
 }
 

@@ -557,3 +557,29 @@
     stays on disk, held out of `nv commit`, is listed by
     `status --unrecorded` right after the commit: it is in no snapshot
     on top of the new commit until the next one.
+
+- What the twenty-fifth round left as it is:
+  - `git clean -fd` run while `nv commit` publishes a new file beside Git
+    removes the file from disk after nv staged it in an index of its own,
+    where Git still takes it for untracked: the commit has the file and
+    the working tree does not (`git status` shows it deleted). Nothing is
+    lost, as the commit holds it; the working tree is not what was
+    committed until `git restore` of it.
+  - A push of many removals is refused at the first path the ref does
+    not hold, and is still decoded whole first: 200,000 of them (2.4 MB)
+    hold the repository for 1.4 s on node. A body may be 32 MiB.
+  - A ref started on a parent the server never held, or before the
+    server kept every spelling of a ref, takes a removal of a path it
+    does not hold, as before.
+  - `nv git` writes nothing over an ignored file to make way, where Git
+    takes ignored files as expendable: `switch`, `merge` and
+    `reset --hard` to a commit that tracks a file where an ignored one
+    stands are refused, and the file is named.
+  - `nv git branch @`, `nv git tag @` and `nv git tag HEAD` are refused
+    as invalid names; Git 2.43 makes them.
+  - `nv git merge` fast-forwards where Git refuses because an untracked
+    file stands where a directory the merge empties was. The file is
+    kept as it was; only the exit code and HEAD differ from Git's.
+  - After a push that landed and whose answer was lost, a later request
+    that fails is reported as a failure of the network, not as a push
+    that landed: the next sync or push finds it landed.

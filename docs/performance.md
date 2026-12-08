@@ -59,9 +59,9 @@ the same as Git, which was the stated goal ("level with `git status`").
 
 Timing the two halves showed where it went: 39 ms listing 2,499
 directories, 22 ms asking about 14,716 files. Both are now done on up to
-eight threads. The top two levels of the tree are listed first and the
-directories found there are walked at the same time; the files to compare
-are then compared at the same time. Commands that have no use for the
+eight threads. The directories at the top of the tree are listed at the
+same time, and then the directories found in them, each walked whole; the
+files to compare are compared on the thread that came to them. Commands that have no use for the
 whole tree no longer look at it: `git add <path>` looks at that path,
 `git diff` and `git commit -a` at the files Git tracks.
 
@@ -315,6 +315,24 @@ tree; a server that puts non-overlapping pushes on the tip itself; a
 workspace of one directory with nothing else on disk; forks that carry
 build output; a directory of another repository standing in this one as
 an ordinary directory, by its id.
+
+## Status on a tree that is wide at its top
+
+The twenty-fifth round's reviewer found `nv status` 1.5 times slower than
+`git status` beside Git, on 20,000 files of five lines in 200 directories
+at the top and nothing below them. The top level was listed on one
+thread, and only the directories below it on several: here there were
+none, so the whole walk was one thread's. The first level is now walked
+as the second is. On a 4-core Linux VM (ext4), Git 2.43, medians of 40
+runs (`hyperfine -N`), each run looking at the same 20,000 files:
+
+| | before | now | Git |
+| --- | ---: | ---: | ---: |
+| `nv status .`, 200 directories of 100 files | 34.9 ms | 10.9 ms | 21.8 ms |
+| `nv status .`, 400 directories three levels down | 12.5 ms | 13.8 ms | 25.8 ms |
+
+The second line, a tree whose files are two levels further down, is the
+same within its spread (fastest runs 10.5 and 10.3 ms).
 
 ## Status on a generated tree
 

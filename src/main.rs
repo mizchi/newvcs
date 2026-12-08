@@ -1753,7 +1753,8 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.outside_view == 0
     && s.merged == 0
     && s.moved_under.is_empty()
-    && s.unstaged.is_empty();
+    && s.unstaged.is_empty()
+    && s.stood_over.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
       "finished the sync that was cut short: it had brought everything, and nothing else came from the ref".to_string()
@@ -1863,6 +1864,12 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\nunstaged, as the ref changed them since they were added: {}. What is on disk is merged with what the ref brought, and is to be added again{kept}",
       s.unstaged.join(", ")
+    ));
+  }
+  if !s.stood_over.is_empty() {
+    text.push_str(&format!(
+      "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
+      s.stood_over.join(", ")
     ));
   }
   if s.before.is_some() {

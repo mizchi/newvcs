@@ -65,6 +65,10 @@ test("the check of .git folds as the check of two names does, and both leave out
   // Round 15, the same as the end of `manifest::tests` on reserved names: `.gıt/hooks/x` was taken
   // where `d/git` and `d/gıt` were one name, and a link `x\u200c` was taken beside `x/f`.
   for (const name of [".g\u0131t", ".G\u0131T"]) assert.ok(!nameOk(text(name)), name);
+  // Twenty-fifth round: `.git` was held to Unicode compatibility folding, and `..` was not: `．．`,
+  // `․․` and `‥` are `..` to a program that folds them, also on the way to a file.
+  for (const name of ["\uff0e\uff0e", "\u2024\u2024", "\u2025", "\uff0e", "\u2024", "a\\\u2025"]) assert.ok(!nameOk(text(name)), name);
+  for (const name of ["\u2025x", "\uff0e\uff0e\uff0e", "x\uff0e"]) assert.ok(nameOk(text(name)), name);
   assert.ok(modulesLink(".g\u0131tmodules", 0o120000));
   for (const [one, other] of [["x", "x\u200c"], ["x", "\ufeffX"], ["git", "g\u0131t"], ["a\u202ab", "AB"], ["d/x", "d/x\u206a"]]) {
     assert.equal(folded(one!), folded(other!), `${one} and ${other}`);

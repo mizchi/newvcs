@@ -6614,3 +6614,138 @@ fn a_push_killed_while_it_caught_up_is_heard_back_from_by_the_next() {
   let (_, said) = run("$NV sync a >/dev/null && ls a");
   assert_eq!(said, "s.txt\nt.txt\nx.txt\ny.txt\n");
 }
+
+/// Found by the twenty-fifth round (a random tester of many writers): a push that added `d/z.txt`
+/// landed unheard, and another writer then made `d` a file. The sync took the ref's changes from
+/// the point before the push, which never had `d/z.txt`, so its removal was no change of theirs:
+/// the file, this workspace's own and committed, was "in the way and not nv's to remove", and
+/// every sync and push after said so. What the ref did after a workspace's own commits landed is
+/// taken from what those commits left.
+#[test]
+fn a_directory_made_a_file_after_a_push_that_landed_unheard_is_taken_in() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-dir-file");
+  assert_eq!(run("w1", "mkdir d && echo q > d/q.txt && $NV commit . q >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo z > d/z.txt && $NV commit . z >/dev/null").0, 0);
+  run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  assert_eq!(
+    run(
+      "w1",
+      "$NV sync . >/dev/null && test -f d/z.txt && rm -r d && echo file > d && $NV commit . file >/dev/null && $NV push . >/dev/null"
+    )
+    .0,
+    0
+  );
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat d").1, "file\n");
+  assert_eq!(run("w2", "$NV status . 2>&1 | grep -c 'cut short'; true").1.trim(), "0");
+  let (code, said) = run("w2", "echo more >> a.txt && $NV commit . more >/dev/null && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Found by the twenty-fifth round (a random tester of many writers): a push the server put on a
+/// newer tip landed unheard; the ref then made `b.txt` binary, and this writer edited it. The
+/// sync a push does first found the push on the ref, and stopped at `b.txt`; it named
+/// `restore pushed`, which was refused because the push "may have landed", though it had been
+/// found. Found by a sync, a push is known to have landed even where the sync goes no further,
+/// and what is set aside is only what came after it.
+#[test]
+fn a_push_found_landed_by_a_sync_that_stopped_lets_the_work_be_set_aside() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-unmergeable");
+  assert_eq!(run("w1", "echo x2 >> a.txt && $NV commit . w1-x >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo c > c.txt && $NV commit . c >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  assert_eq!(
+    run("w2", "$NV sync . >/dev/null && printf '\\0\\1binary' > b.txt && $NV commit . binary >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  assert_eq!(run("w1", "echo 'b by w1' >> b.txt && $NV commit . w1-b >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV push .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("restore <dir> pushed"), "{said}");
+  let (code, said) = run("w1", "$NV restore . pushed");
+  assert_eq!(code, 0, "{said}");
+  let kept = said.split_whitespace().find(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  // The commit that landed is on the ref and on disk; the one after it is kept, and only it.
+  assert_eq!(run("w1", "tail -1 a.txt && test -f c.txt && od -c b.txt | head -1").1.lines().next(), Some("x2"));
+  let kept = kept.expect(&said);
+  let (_, shown) = run("w1", &format!("rm -rf ../kept && $NV checkout .nv/store {kept} ../kept >/dev/null && cat ../kept/b.txt"));
+  assert!(shown.contains("b by w1"), "{shown}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV git log --format=%s | grep -c w1-x").1.trim(), "1");
+}
+
+/// Found by the twenty-fifth round (a random tester of many writers): a workspace pointed again
+/// at its ref under another address (`127.0.0.1` for `localhost`) asks where it stands, and
+/// pushes and syncs; but what it found was not kept where the command stopped at a file that
+/// cannot be merged, so `restore pushed`, which that sync names, said the workspace had never
+/// pushed or synced, and `nv pending` listed the ref's own commit. What a workspace finds of
+/// where it stands is kept as soon as it is found.
+#[test]
+fn a_workspace_pointed_again_at_its_ref_keeps_where_it_found_it_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("readdressed");
+  // A ref started by nv, and a clone of it: one that stands where the ref was, made at no
+  // commit of its own.
+  let made = "U=\"$(sed -n 's/^remote //p' .nv/workspace)-0\" && cd .. && $NV git init -q -b main w0 && echo one > w0/b.txt \
+    && $NV commit w0 init >/dev/null && $NV remote w0 \"$U\" main >/dev/null && $NV push w0 >/dev/null && $NV clone \"$U\" main w3";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let again = "$NV remote . \"$(sed -n 's/^remote //p' .nv/workspace | sed 's#//localhost:#//127.0.0.1:#')\" main >/dev/null";
+  assert_eq!(run("w3", again).0, 0);
+  assert_eq!(run("w0", "echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w3", "rm b.txt && $NV commit . removed >/dev/null").0, 0);
+  let (code, said) = run("w3", "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  let (code, said) = run("w3", "$NV pending .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("removed") && !said.contains(" init ") && !said.contains("not yet asked"), "{said}");
+  let (code, said) = run("w3", "$NV restore . pushed");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w3", "$NV sync . && cat b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("theirs\n"), "{said}");
+}
+
+/// Found by the twenty-fifth round (a random tester of many writers): a sync killed before it
+/// wrote a file the ref made binary, and the writer then edited that file. The sync that finishes
+/// the arrival took the edit for the writer's, as it is, and then found it could not be merged
+/// with what arrives: it refused, as a sync begun now does, though half of it was written, and
+/// `commit` and `restore` were refused for the sync cut short. Nothing could move again. What
+/// cannot be merged stands as the writer's, on top of what arrives, as a removal does, and is said.
+#[test]
+fn a_file_edited_after_a_killed_sync_that_cannot_be_merged_stands_on_top() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("killed-unmergeable");
+  assert_eq!(
+    run("w1", "echo W1 >> a.txt && printf '\\0\\1binary' > b.txt && $NV commit . binary >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  run("w2", "NV_DIE_AT=arrive-removed $NV sync . >/dev/null 2>&1; true");
+  assert!(run("w2", "$NV status . 2>&1").1.contains("cut short"));
+  assert_eq!(run("w2", "cat b.txt").1, "x\n", "the kill came after b.txt was written");
+  assert_eq!(run("w2", "echo w2 >> b.txt").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("b.txt"), "{said}");
+  assert_eq!(run("w2", "cat b.txt").1, "x\nw2\n");
+  assert_eq!(run("w2", "tail -1 a.txt").1, "W1\n");
+  assert_eq!(run("w2", "$NV status . 2>/dev/null | grep b.txt").1, "M b.txt\n");
+  let (code, said) = run("w2", "$NV commit . mine && $NV push .");
+  assert_eq!(code, 0, "{said}");
+}

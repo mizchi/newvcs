@@ -893,6 +893,11 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   if unheard.is_some() && known {
     landed_unheard(store, ws)?;
   }
+  // Where it was found to stand is kept at once, as a sync keeps it: a push the server refuses
+  // still learnt it.
+  if known && unheard.is_none() && ws.pushed != heard_at {
+    ws.save()?;
+  }
   // The published commits the ref has not seen, oldest first. A ref that does
   // not exist yet is started by every commit made since the workspace was.
   // Still not known to have landed, and not found as it was sent: it may have landed on a newer
@@ -1381,6 +1386,9 @@ pub struct Synced {
   pub unstaged_kept: Option<Id>,
   /// Some of this is what an arrival a kill cut short did when this command finished it.
   pub finished: bool,
+  /// Files changed here while an arrival was cut short that cannot be merged with what it brings:
+  /// left as they are on disk, on top of what arrived, as changes not committed.
+  pub stood_over: Vec<String>,
 }
 
 impl Synced {
@@ -1406,6 +1414,7 @@ impl Synced {
     all.superseded += self.superseded;
     all.unstaged.extend(self.unstaged);
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
+    all.stood_over.extend(self.stood_over);
     all
   }
 }
@@ -1486,6 +1495,13 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // Where it stands on the ref, it may find a push not heard back from: landed, and known now.
   if !joining {
     landed_unheard(store, ws)?;
+  }
+  // And what it found of where it stands is kept at once, whatever comes of the rest: a sync
+  // stopped at a file that cannot be merged names `restore pushed`, which sets aside what came
+  // after that place (twenty-fifth round: pointed again at its ref under another address, the
+  // workspace found its place, stopped, and `restore pushed` said it had never synced).
+  if ws.pushed != knew {
+    ws.save()?;
   }
   if let Some(done) = resume(store, ws, &url, author)? {
     *finished = Some(done.after(finished.take()));
@@ -2239,7 +2255,7 @@ fn arrive_from(
   // killed after it landed): the ref's commits since the common point, in order, that are these
   // commits again (the same message, the same changes) on whatever the server put them on. The
   // last of them is where the two agree now, and only what came after is this workspace's to merge.
-  let (mine_since, own_landed, own_on_ref) = {
+  let (mine_since, own_landed) = {
     let walk = |store: &mut Store, from: Option<Id>| -> Result<Vec<Id>> {
       let mut out = Vec::new();
       let mut at = from;
@@ -2259,7 +2275,6 @@ fn arrive_from(
       Ok((commit.rest, commit.changes))
     };
     let mut matched: Option<(Id, Id)> = None;
-    let mut their_copies: Vec<Change> = Vec::new();
     let mut from_ref = 0;
     let mut count = 0;
     'mine: for own in &mine {
@@ -2275,7 +2290,6 @@ fn arrive_from(
               differ_only_by_union(store, landed_with, &changes, &wanted.1)?
             })
         } {
-          their_copies.extend(wanted.1.iter().cloned());
           matched = Some((*own, candidate));
           count += 1;
           continue 'mine;
@@ -2283,7 +2297,7 @@ fn arrive_from(
       }
       break;
     }
-    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)), their_copies)
+    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)))
   };
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.
@@ -2296,16 +2310,17 @@ fn arrive_from(
   // A directory either side set whole, and that still is that directory, stays one change.
   let mut whole = workspace::whole_since(store, Some(tip), common)?;
   whole.extend(workspace::whole_since(store, ws.head, common)?);
-  let mut theirs = diff_keeping(store, from, tip_root, &whole)?;
-  if published_from.is_some() {
-    // A change of this workspace's landed commits, as the ref still has it, is no change of theirs.
-    theirs.retain(|change| !own_on_ref.contains(change));
-  }
-  // And what it published since is merged on what those commits left, not on the old common
-  // point: a line it changed again (or back) after them is its change, not a match for theirs.
-  // Where they changed a file, nobody else did before they landed, or they would not have; where
-  // they did not, what they left is what the old common point had.
+  // What this workspace published since is merged on what those commits left, not on the old
+  // common point: a line it changed again (or back) after them is its change, not a match for
+  // theirs. Where they changed a file, nobody else did before they landed, or they would not
+  // have; where they did not, what they left is what the old common point had.
   let merge_base = published_from.unwrap_or(from);
+  // And what the ref did is taken from there too: the changes of the landed commits are not
+  // theirs, and what the ref did to a file those commits added is (twenty-fifth round: `d/z.txt`,
+  // added by a push that landed unheard, was never in the old common point, so a directory made
+  // a file after it was no removal of it, and the file was in the way of every sync after).
+  let theirs_from = merge_base;
+  let mut theirs = diff_keeping(store, theirs_from, tip_root, &whole)?;
   let mut published = diff_keeping(store, merge_base, base_root, &whole)?;
   let _ = mine_since;
   // What the files have become since the last commit made here: kept apart from that commit all
@@ -2409,7 +2424,7 @@ fn arrive_from(
       })?;
     }
   }
-  let theirs_files = workspace::removals_first(expand(store, from, &theirs)?);
+  let theirs_files = workspace::removals_first(expand(store, theirs_from, &theirs)?);
   // Where this file system takes two names for one, a directory of the ref's that has both cannot
   // be written: one would land on the other, or be written through it.
   if ws.root.join(".NV").join("workspace").is_file() {
@@ -2461,7 +2476,8 @@ fn arrive_from(
   };
   let mut links: Vec<Change> = theirs.iter().filter(|(path, e)| e.is_some_and(|e| read_by_git(path, &e))).cloned().collect();
   if !dirs.is_empty() {
-    links.extend(crate::manifest::expand(store, from, &dirs)?.into_iter().filter(|(path, e)| e.is_some_and(|e| read_by_git(path, &e))));
+    links
+      .extend(crate::manifest::expand(store, theirs_from, &dirs)?.into_iter().filter(|(path, e)| e.is_some_and(|e| read_by_git(path, &e))));
   }
   for (path, entry) in &links {
     let Some(link) = *entry else { continue };
@@ -2632,6 +2648,19 @@ fn arrive_from(
       continue;
     }
     let was = at(store, base_root, path)?;
+    // Finishing an arrival a kill cut short, what cannot be merged was changed since the kill: the
+    // arrival began, as no sync begins over a clash, and is finished. The writer's file stands as
+    // it is, on top of what arrives, a change not committed, and that is said (twenty-fifth round:
+    // refused as a sync begun now is, the half-written arrival could never be finished, and
+    // nothing could be committed or restored while it was not).
+    let mut cannot_merge = |path: &Vec<u8>| {
+      if resuming {
+        outcome.insert(path.clone(), Outcome::Pending(*now));
+        done.stood_over.push(name(path));
+      } else {
+        clash.push(name(path));
+      }
+    };
     match (file(now), file(&new)) {
       (Some(ours), Some(their)) => match three_way(store, path, was, ours, their)? {
         Some((text, true, mode)) => {
@@ -2645,9 +2674,9 @@ fn arrive_from(
           given.insert(path.clone(), length_now(path));
           outcome.insert(path.clone(), Outcome::Both(text, mode));
         }
-        None => clash.push(name(path)),
+        None => cannot_merge(path),
       },
-      _ => clash.push(name(path)),
+      _ => cannot_merge(path),
     }
   }
   // A file the two commits changed in the same lines: both versions, the workspace's being the
@@ -2683,6 +2712,18 @@ fn arrive_from(
   if !clash.is_empty() {
     clash.sort();
     clash.dedup();
+    // A push not heard back from that this arrival found on the ref landed, though the arrival
+    // goes no further: noted as one that landed and has not been caught up with, which is what it
+    // is (twenty-fifth round: left "not heard back from", the setting aside the refusal names was
+    // refused for it). The note first, then the other goes: killed between, both say no less.
+    if !resuming
+      && let Some((sent, last)) = workspace::unheard_push(ws)
+      && let Some((own, _, count)) = own_landed
+      && (count >= sent || own == last)
+    {
+      crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+    }
     return Err(cannot_merge(&clash));
   }
   done.merged = merged_published.len() + merges;

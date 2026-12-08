@@ -291,6 +291,7 @@ impl Drop for IndexHeld {
   fn drop(&mut self) {
     if !self.handed {
       let_go_of_index(&self.root);
+      crate::limits::release_on_stop(None);
     }
   }
 }
@@ -299,6 +300,8 @@ impl Drop for IndexHeld {
 /// one can do: a kill at any moment leaves no lock, or one that says it is nv's.
 fn hold_index(root: &Path) -> Result<IndexHeld> {
   let dir = root.join(".git");
+  // A signal from the moment the lock is there lets go of it: the handling is in place before.
+  crate::limits::release_on_stop(None);
   let mine = dir.join(format!("nv-index-held.{}", std::process::id()));
   std::fs::write(&mine, INDEX_HELD).map_err(|e| format!("cannot take Git's index lock: {e}"))?;
   let linked = std::fs::hard_link(&mine, dir.join("index.lock"));
@@ -308,6 +311,7 @@ fn hold_index(root: &Path) -> Result<IndexHeld> {
       .to_string(),
     _ => format!("cannot take Git's index lock: {e}"),
   })?;
+  crate::limits::release_on_stop(Some((dir.join("index.lock"), INDEX_HELD)));
   Ok(IndexHeld { root: root.to_path_buf(), handed: false })
 }
 
@@ -980,6 +984,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
   let mut index_held = hold_index(&dir)?;
+  crate::limits::pause_at("index-held");
   if index_seen(&dir) != seen {
     drop(index_held);
     return Err(STAGING_MOVED.into());
@@ -1368,12 +1373,38 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
           .any(|(other, entry)| entry.is_some() && other.len() > path.len() && other.starts_with(path) && other[path.len()] == b'/')
       })
       .collect();
-    feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })))?;
+    // What Git and its hooks say is shown as they say it, as `git commit` shows it, and kept to be
+    // read after (twenty-fifth round: a hook that ran the tests was silent while they ran, and an
+    // interrupted commit lost all it had said).
+    let heard = child.stderr.take().map(|mut from| {
+      std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(read @ 1..) = from.read(&mut chunk) {
+          let _ = std::io::stderr().lock().write_all(&chunk[..read]);
+          kept.extend_from_slice(&chunk[..read]);
+        }
+        kept
+      })
+    });
+    let fed = feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })));
     let out = child.wait_with_output().map_err(|e| e.to_string());
     crate::limits::let_step_go();
-    let out = out?;
+    let mut out = out?;
+    fed?;
+    out.stderr = heard.and_then(|reading| reading.join().ok()).unwrap_or_default();
     drop(step_held);
     out
+  };
+  // Everything Git said, to read; what it said on its output, to show, the rest having been shown.
+  let unshown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).trim().to_string();
+  let told = |out: &std::process::Output| {
+    use std::os::unix::process::ExitStatusExt;
+    match (unshown(out), out.status.signal()) {
+      (text, Some(signal)) if text.is_empty() => format!("the process making the commit was stopped (signal {signal})"),
+      (text, _) => text,
+    }
   };
   let said = |out: &std::process::Output| {
     use std::os::unix::process::ExitStatusExt;
@@ -1415,7 +1446,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
           let out =
             command.args(["diff", "--name-only", "-z", "--no-renames", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
           if !out.status.success() {
-            return Err(format!("Git did not make the commit, and cannot say what differs from its commit:\n{}", said(&committed)));
+            return Err(format!("Git did not make the commit, and cannot say what differs from its commit:\n{}", told(&committed)));
           }
           out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect()
         }
@@ -1436,7 +1467,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         if differ.contains(path) || (now.is_some() && theirs.is_none()) {
           return Err(format!(
             "Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}",
-            said(&committed)
+            told(&committed)
           ));
         }
         // Git took every file it was given for what its commit has (a clean filter, `ident`): so
@@ -1448,16 +1479,15 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       note_same(store, ws, same)?;
       return Ok(None);
     }
-    return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", said(&committed)));
+    return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", told(&committed)));
   }
   let oid = made.ok_or("Git has no commit after committing")?;
-  // What Git's hooks said, as `git commit` shows it: Git itself is quiet here (twenty-fourth
-  // round: a pre-commit hook's warning was shown only when the commit was refused).
+  // What Git's hooks said on Git's output, as `git commit` shows it: Git itself is quiet here
+  // (twenty-fourth round: a pre-commit hook's warning was shown only when the commit was
+  // refused). What they said on its errors was shown as they said it.
   {
     use std::io::Write;
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(&committed.stdout);
-    let _ = err.write_all(&committed.stderr);
+    let _ = std::io::stderr().lock().write_all(&committed.stdout);
   }
   bring_index_up(&dir, Some(&oid), false)?;
   let id = take_in(store, &dir, &oid)?;
@@ -1925,6 +1955,17 @@ pub fn publish_step(args: &[String]) -> i32 {
   let noted = |pid: u32| {
     let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
   };
+  // Looked for again here, under the locks, the moment before Git starts: a merge begun before nv
+  // took Git's index fails on it, and leaves `MERGE_HEAD` all the same, which the commit would
+  // read and conclude, as a merge with none of the other branch's changes (twenty-fifth round).
+  // Git's own commit looks for a merge before it takes the index; so does this.
+  if let Some(what) = busy(dir) {
+    eprintln!(
+      "Git began {what} while nv was publishing: Git's commit would have concluded it, so none was made. Conclude it or abort it with Git; what nv recorded is kept."
+    );
+    let_go_of_index(dir);
+    return 2;
+  }
   let log_from = log_mark(dir);
   crate::limits::interrupt_children_on_signals();
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);

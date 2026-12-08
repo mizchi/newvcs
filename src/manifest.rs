@@ -177,7 +177,12 @@ fn reserved(name: &[u8]) -> bool {
         && trimmed[stem.len()] == b'~'
         && trimmed[stem.len() + 1..].iter().all(u8::is_ascii_digit)
     };
-    return trimmed.eq_ignore_ascii_case(b".git") || trimmed.eq_ignore_ascii_case(b".nv") || short(b"git") || short(b"nv");
+    return name == b"."
+      || name == b".."
+      || trimmed.eq_ignore_ascii_case(b".git")
+      || trimmed.eq_ignore_ascii_case(b".nv")
+      || short(b"git")
+      || short(b"nv");
   }
   reserved_folded(name)
 }
@@ -190,6 +195,10 @@ fn reserved_folded(name: &[u8]) -> bool {
   // (round 15: `.gıt/hooks/x` was taken where `git` and `gıt` were one name).
   let folded: String =
     text.chars().filter(|c| !hfs_ignorable(*c)).collect::<String>().nfkc().collect::<String>().to_lowercase().to_uppercase().to_lowercase();
+  // Nor the directory or its parent once folded, as `.git` is not (twenty-fifth round: `‥`).
+  if folded == "." || folded == ".." {
+    return true;
+  }
   let trimmed = folded.trim_end_matches(['.', ' ']);
   let short = |stem: &str| {
     trimmed
@@ -676,6 +685,13 @@ mod tests {
     }
     for name in [&b"a:b"[..], b"a\\b", b"...", b"x.git", b"git"] {
       assert!(name_ok(name), "{:?} was refused", String::from_utf8_lossy(name));
+    }
+    // Twenty-fifth round: `.git` was held to Unicode compatibility folding, and `..` was not.
+    for name in ["\u{ff0e}\u{ff0e}", "\u{2024}\u{2024}", "\u{2025}", "\u{ff0e}", "\u{2024}", "a\\\u{2025}"] {
+      assert!(!name_ok(name.as_bytes()), "{name:?} was taken as a name");
+    }
+    for name in ["\u{2025}x", "\u{ff0e}\u{ff0e}\u{ff0e}", "x\u{ff0e}"] {
+      assert!(name_ok(name.as_bytes()), "{name:?} was refused");
     }
     for (one, other) in [(&b"a"[..], &b"a::$DATA"[..]), (b"a", b"a."), (b"a", b"a "), (b"a", b"A.")] {
       assert_eq!(fold_name(one), fold_name(other), "{:?} and {:?}", String::from_utf8_lossy(one), String::from_utf8_lossy(other));

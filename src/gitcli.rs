@@ -5311,8 +5311,20 @@ fn diffstat(changes: &[FileChange]) -> String {
   let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse::<usize>().ok()).filter(|c| *c > 0).unwrap_or(80);
   let width = columns.max(16 + 6 + digits);
   let mut name_width = rows.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
+  // What a binary change says in place of its bar, "Bin X -> Y bytes": the bar is at least as wide
+  // as all of it past "Bin ", as Git has it (twenty-fifth round: a long name kept the room).
+  let bin_width = changes
+    .iter()
+    .zip(&rows)
+    .filter(|(_, (_, lines))| lines.is_none())
+    .map(|(change, _)| {
+      let (old, new) = binary_sizes(change).unwrap_or((0, 0));
+      14 + old.to_string().len() + new.to_string().len()
+    })
+    .max()
+    .unwrap_or(0);
   // The bar is as long as the largest change, unless that does not fit the line.
-  let mut bar_width = most;
+  let mut bar_width = if most + 4 > bin_width { most } else { bin_width - 4 };
   if name_width + digits + 6 + bar_width > width {
     bar_width = bar_width.min((width * 3 / 8).saturating_sub(digits + 6).max(6));
     if name_width > width - digits - 6 - bar_width {
@@ -5355,24 +5367,28 @@ fn diffstat(changes: &[FileChange]) -> String {
         text.push_str(format!(" {name:<name_width$} | {:>digits$} {bar}", added + removed).trim_end());
         text.push('\n');
       }
-      None => {
-        let change = &changes[index];
-        let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
-        // Bytes that are as they were (a mode changed, a file moved) are not counted; but Git
-        // knows that only of ids it has, and a file of the working tree has none (twentieth round).
-        // Nor are none on either side: an empty file said to be binary is `Bin` (twenty-fourth round).
-        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid && !new.on_disk)
-          || (size(&change.old) == 0 && size(&change.new) == 0)
-        {
-          text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin"));
-        } else {
-          text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
-        }
-      }
+      None => match binary_sizes(&changes[index]) {
+        None => text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin")),
+        Some((old, new)) => text.push_str(&format!(" {name:<name_width$} | {:>digits$} {old} -> {new} bytes\n", "Bin")),
+      },
     }
   }
   text.push_str(&summary(changes));
   text
+}
+
+/// The sizes a stat gives a binary change, before and after; none where it says only `Bin`.
+fn binary_sizes(change: &FileChange) -> Option<(usize, usize)> {
+  let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
+  // Bytes that are as they were (a mode changed, a file moved) are not counted; but Git knows that
+  // only of ids it has, and a file of the working tree has none (twentieth round). Nor are none on
+  // either side: an empty file said to be binary is `Bin` (twenty-fourth round).
+  if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid && !new.on_disk)
+    || (size(&change.old) == 0 && size(&change.new) == 0)
+  {
+    return None;
+  }
+  Some((size(&change.old), size(&change.new)))
 }
 
 fn names(changes: &[FileChange], with_status: bool) -> Vec<u8> {

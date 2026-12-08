@@ -2124,3 +2124,77 @@ fn what_git_s_hooks_say_is_shown() {
   let said = ok(&dir, "echo agent >> a.txt && $NV commit . agent 2>&1");
   assert!(said.contains("lint: one warning") && said.contains("posted"), "{said}");
 }
+
+/// Found by the twenty-fifth round (a random tester beside Git): a `git merge` begun while
+/// `nv commit` published failed on the index nv held ("Unable to write index"), and left
+/// `MERGE_HEAD` all the same. Git's commit, started by nv after it, read it, and made nv's commit a
+/// merge of the other branch with none of that branch's changes: `git merge` said "Already up to
+/// date" after, and nv said Git had made no commit. Git's own commit takes the index after it looks
+/// for a merge, so a merge that fails on it is never one the commit concludes. nv looks again
+/// under its locks, the moment before Git starts.
+#[test]
+fn a_merge_begun_while_nv_publishes_is_not_concluded_by_its_commit() {
+  let dir = adopted("merge-begun");
+  ok(
+    &dir,
+    "git switch -q -c side && echo s > s.txt && git add s.txt && git commit -qm side && git switch -q main && echo y > d/x.txt && git commit -qam two",
+  );
+  // What the merge leaves when it fails on the index nv holds, written while the step is about to
+  // start (the race itself, a merge begun just before nv takes the index, is the reviewer's
+  // `merge-swallowed.sh`: 9 runs in 10).
+  let said = sh(
+    &dir,
+    "echo agent >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . 'agent work' > ../merge-begun-nv 2>&1 & pid=$!; \
+     sleep 0.5; git rev-parse side > .git/MERGE_HEAD && echo \"Merge branch 'side'\" > .git/MERGE_MSG && : > .git/MERGE_MODE; \
+     ls .git/MERGE_HEAD; wait $pid; echo \"nv exit $?\"; cat ../merge-begun-nv",
+  );
+  let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+  assert!(said.contains(".git/MERGE_HEAD"), "the merge left its state: {said}");
+  assert!(said.contains("nv exit 2") && said.contains("a merge"), "{said}");
+  // No commit of nv's came of it, merge or not; the merge is Git's to conclude or abort.
+  assert_eq!(ok(&dir, "git log --format=%s -1; git log -1 --format=%P | wc -w"), "two\n1", "{said}");
+  assert_eq!(ok(&dir, "git log --all --format=%s | grep -c 'agent work'; true"), "0", "{said}");
+  assert!(dir.join(".git/MERGE_HEAD").exists(), "the merge is left to Git: {said}");
+}
+
+/// Found by the twenty-fifth round (a random tester beside Git): `nv commit` stopped by SIGTERM a
+/// few milliseconds in, after it had taken Git's index lock and before it had started anything,
+/// ended as the signal ends a process that does not handle it, and left the lock: every Git
+/// command that writes the index failed after it, as if another Git were running. Interrupted, it
+/// lets go of what it took, as an interrupted `git commit` does.
+#[test]
+fn a_commit_stopped_while_it_holds_gits_index_lets_go_of_it() {
+  for signal in ["TERM", "INT"] {
+    let dir = adopted(&format!("lock-stopped-{signal}"));
+    let said = text(&sh(
+      &dir,
+      &format!(
+        "echo agent >> a.txt; NV_PAUSE_AT=index-held $NV commit . agent & pid=$!; sleep 0.5; kill -{signal} $pid; wait $pid; echo \"exit $?\""
+      ),
+    ));
+    assert!(!said.contains("exit 0"), "{said}");
+    assert!(!dir.join(".git/index.lock").exists(), "{signal}: {said}");
+    assert_eq!(ok(&dir, "git add a.txt && git status --porcelain"), "M  a.txt", "{signal}: {said}");
+  }
+}
+
+/// What a hook prints is shown as it prints it, as `git commit` shows it, not held back until Git
+/// is done (twenty-fifth round: a hook that ran the tests showed nothing while they ran, and
+/// nothing at all when the commit was interrupted).
+#[test]
+fn a_hook_is_heard_while_it_runs() {
+  let dir = adopted("hook-heard");
+  std::fs::write(
+    dir.join(".git/hooks/pre-commit"),
+    "#!/bin/sh\necho 'hook: running the tests'\ni=0; while [ ! -e go ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\necho 'hook: done'\n",
+  )
+  .unwrap();
+  ok(&dir, "chmod +x .git/hooks/pre-commit");
+  let said = text(&sh(
+    &dir,
+    "echo agent >> a.txt; $NV commit . agent 2> said & pid=$!; i=0; until grep -q 'running the tests' said || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; grep -q 'running the tests' said && echo heard || echo unheard; touch go; wait $pid; echo \"exit $?\"; cat said",
+  ));
+  assert!(said.starts_with("heard"), "{said}");
+  assert!(said.contains("exit 0") && said.contains("hook: done"), "{said}");
+  assert_eq!(said.matches("hook: running the tests").count(), 1, "said once: {said}");
+}

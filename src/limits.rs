@@ -307,6 +307,15 @@ fn stop_with_this_process() {
       if let Some((_, before)) = running.first() {
         stop_new_children(before);
       }
+      // A lock this process took of another program's (Git's index), and holds: let go of, as the
+      // one it was taken from lets go of it when interrupted (twenty-fifth round: a commit stopped
+      // by SIGTERM a few milliseconds in left Git's index locked for every Git after it). Only
+      // while it still says it is this process's; a step it was handed to has ended by now.
+      if let Some((lock, said)) = RELEASE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner()).take()
+        && std::fs::read(&lock).is_ok_and(|now| now == said)
+      {
+        let _ = std::fs::remove_file(&lock);
+      }
       pause_at("signal-stopping");
       // SAFETY: the signal's own handling put back, and the signal raised again, to end as it would have.
       unsafe {
@@ -320,6 +329,17 @@ fn stop_with_this_process() {
       unsafe { libc::signal(signal, on_stop as *const () as libc::sighandler_t) };
     }
   });
+}
+
+/// A lock file this process holds, and what it says while it does: removed if a signal stops the
+/// process.
+static RELEASE_ON_STOP: std::sync::Mutex<Option<(std::path::PathBuf, &'static [u8])>> = std::sync::Mutex::new(None);
+
+/// A signal stops this process as it would, from here on, once it has let go of `lock` (a file and
+/// what it says while it is this process's), or of none.
+pub fn release_on_stop(lock: Option<(std::path::PathBuf, &'static [u8])>) {
+  stop_with_this_process();
+  *RELEASE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner()) = lock;
 }
 
 /// A signal to this process is handed on to the children `run` started, as SIGINT to their

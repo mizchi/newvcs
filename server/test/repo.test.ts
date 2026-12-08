@@ -114,7 +114,9 @@ test("a push from behind a large history lands and is told all it missed", async
 
 test("a large commit kept aside and then dropped leaves no part of it behind", () => {
   const r = repo();
-  const base = chain(null, 1, 100);
+  // Started on a parent the repository does not hold, the ref's paths are not all known to it, and
+  // a removal is taken without its path being looked for: changes here need no contents.
+  const base = chain(new Uint8Array(32).fill(7), 1, 100);
   r.push("main", base, null);
   // Two writers change nothing at the same path, so a clash needs a path: kept aside needs a
   // refusal, which a change to the same file makes. Without contents, a removal is a change.
@@ -136,7 +138,8 @@ test("a push that begins with commits the ref has lands the rest on them", () =>
   // Twenty-third round: a workspace and its fork share the commits made before the fork, and the
   // second to push was refused, those commits' changes taken for someone else's.
   const r = repo();
-  const base = chain(null, 1, 10, "base");
+  // On a parent the repository does not hold: a removal is a change that needs no contents.
+  const base = chain(new Uint8Array(32).fill(7), 1, 10, "base");
   r.push("main", base, null);
   const change = (parent: Uint8Array, path: string, message: string) =>
     encode({ parents: [parent], rest: said(message), changes: [{ path: text(path), entry: null }] });
