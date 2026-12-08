@@ -5954,11 +5954,14 @@ pub fn unsettled_again(store: &mut Store, ws: &Workspace) -> Result<Vec<String>>
   let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
   let mut found = Vec::new();
   for (path, entry) in crate::manifest::diff(store, from, to)? {
-    if entry.is_none_or(|entry| entry.is_dir()) {
+    // A link holds no marker, and is not followed: what it points at may be endless, or never
+    // answer (a reviewer of the pull request: a link to `/dev/zero` grew without bound, one to a
+    // FIFO waited for ever). Nor is a file beyond one.
+    if entry.is_none_or(|entry| entry.is_dir() || entry.mode == crate::manifest::MODE_LINK) || link_on_the_way(&ws.root, &path).is_some() {
       continue;
     }
     let Ok(text) = String::from_utf8(path.clone()) else { continue };
-    if std::fs::read(ws.root.join(to_path(&path))).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, &path, &bytes)) {
+    if read_regular(&ws.root.join(to_path(&path))).is_some_and(|bytes| crate::drivers::holds_a_marker(&ws.root, &path, &bytes)) {
       found.push(text);
     }
   }
@@ -5974,8 +5977,10 @@ pub fn unsettled_again(store: &mut Store, ws: &Workspace) -> Result<Vec<String>>
 /// A file that no longer does is settled, and forgotten here.
 pub fn unsettled(ws: &Workspace) -> Vec<String> {
   let listed = std::fs::read_to_string(unsettled_file(ws)).unwrap_or_default();
-  let marked =
-    |path: &&str| std::fs::read(ws.root.join(path)).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes));
+  let marked = |path: &&str| {
+    link_on_the_way(&ws.root, path.as_bytes()).is_none()
+      && read_regular(&ws.root.join(path)).is_some_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes))
+  };
   let left: Vec<String> = listed.lines().map(unnoted).filter(|p| marked(&p.as_str())).collect();
   let _ = set_unsettled(ws, &left, &Default::default());
   left

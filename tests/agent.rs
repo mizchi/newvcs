@@ -3039,6 +3039,22 @@ fn two_snapshots_killed_before_their_index_forget_no_file() {
   assert_eq!(ok(&dir, "$NV status ."), "");
 }
 
+/// A reviewer of the pull request: what a restore checks for conflict markers was read through a
+/// link. One to a FIFO waited for ever; one to `/dev/zero` grew until memory ran out. A link is
+/// looked at as a link.
+#[test]
+fn a_restore_does_not_read_through_a_link_for_markers() {
+  let dir = fresh("restore-link-fifo");
+  ok(&dir, "git init -q -b main seed && (cd seed && echo a > a && git add -A && git commit -q -m C) && $NV git clone -q seed ws");
+  let ws = dir.join("ws");
+  ok(&ws, "echo d > dfile && $NV commit . D >/dev/null && mkfifo ../fifo && ln -s \"$PWD/../fifo\" x && $NV mark . S >/dev/null");
+  let _ = code_of(&ws, "$NV restore . pushed");
+  let (code, said) = code_of(&ws, "timeout 20 $NV restore . S");
+  assert_ne!(code, 124, "the restore waited on what the link points at: {said}");
+  assert_eq!(code, 0, "{said}");
+  assert!(ok(&ws, "ls -l x").contains("->"), "the link is back as a link");
+}
+
 /// Twenty-fourth round: a restore cut short before it wrote anything, a file the state has as it
 /// is edited meanwhile, and the restore finished: the edit was neither restored nor in any state,
 /// though the restore said what was on disk was kept. Finishing records it, as beginning would.
