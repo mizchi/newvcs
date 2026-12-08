@@ -525,13 +525,15 @@ fn only_paths_inside_the_workspace_can_be_reported() {
     let out = sh_with(&dir, &format!("$NV record . '{bad}'"), "");
     assert!(!out.status.success(), "`{bad}` was taken: {}", text(&out));
   }
-  // A directory that is a link out of the workspace is not a way out of it either.
+  // A directory that is a link out of the workspace is not a way out of it either: a path beyond
+  // it answers for the link, which is recorded as a link, and nothing it leads to is read
+  // (twenty-first round: it was refused, and the rest of the report with it).
   ok(&dir, "ln -s .. way-out");
-  let out = sh_with(&dir, "$NV record . way-out/agent-outside-secret.txt", "");
-  assert!(!out.status.success() && text(&out).contains("beyond a symbolic link"), "{}", text(&out));
+  ok(&dir, "$NV record . way-out/agent-outside-secret.txt && $NV snapshot . --recorded");
+  assert_eq!(ok(&dir, "$NV since . base"), "M a.txt\nD b.txt\nA way-out", "the link, and nothing it leads to");
   let out = sh_with(&dir, "$NV record . \"$PWD/way-out/agent-outside-secret.txt\"", "");
   assert!(!out.status.success(), "{}", text(&out));
-  ok(&dir, "rm way-out && $NV record . d/../a.txt");
+  ok(&dir, "rm way-out && $NV record . way-out d/../a.txt");
   // A path inside it, given from the root of the file system, a removed file, and a path through `.`: all fine.
   ok(&dir, "$NV record . \"$PWD/a.txt\" b.txt ./d/x.txt && $NV commit . 'reported' --recorded");
   assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt");
@@ -2841,4 +2843,19 @@ fn a_reported_path_whose_directory_is_gone_is_taken_with_the_rest() {
   // Still refused: a path that goes out of the workspace through what is gone.
   let (code, said) = code_of(&dir, "$NV record . \"$PWD/zz/../../elsewhere\"");
   assert_ne!(code, 0, "{said}");
+}
+
+/// A path reported beyond a link answers for the link: the rest of the report is taken, and the
+/// link is recorded as a link (twenty-first round's second run of its testers: the report was
+/// refused whole, as "beyond a symbolic link").
+#[test]
+fn a_reported_path_beyond_a_link_answers_for_the_link() {
+  let dir = workspace("record-beyond-link");
+  ok(&dir, "mkdir -p e && echo x > e/f && $NV commit . 'e' >/dev/null");
+  ok(&dir, "echo two > a.txt && rm -r e && ln -s nowhere e && $NV record . a.txt e/f/w.log");
+  assert_eq!(ok(&dir, "$NV snapshot . --recorded >/dev/null && $NV since . base"), "M a.txt\nA e\nD e/f");
+  // A link to a directory of the workspace: what was written through it is where it leads.
+  ok(&dir, "mkdir real && echo r > real/f && $NV commit . 'real' >/dev/null && ln -s real via && echo r2 > real/f");
+  ok(&dir, "$NV record . via/f && $NV snapshot . --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV since . '~1' --recorded"), "M real/f\nA via");
 }

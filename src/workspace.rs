@@ -604,12 +604,41 @@ impl Workspace {
       full.parent().and_then(|dir| std::fs::canonicalize(dir).ok()).map(|dir| dir.join(full.file_name().unwrap_or_default()))
         == rules.parent().and_then(|dir| std::fs::canonicalize(dir).ok()).map(|dir| dir.join("exclude"))
     };
-    let inside: Vec<Vec<u8>> = paths.iter().filter(|path| !theirs(path)).map(|path| self.inside(path)).collect::<Result<_>>()?;
+    let mut inside: Vec<Vec<u8>> = Vec::new();
+    for path in paths.iter().filter(|path| !theirs(path)) {
+      inside.extend(self.reported(path)?);
+    }
     self.note(&inside)
   }
 
   /// A path as the workspace names it: from its top, with no `.` or `..` in it.
   pub fn inside(&self, path: &[u8]) -> Result<Vec<u8>> {
+    let (named, link) = self.named(path)?;
+    match link {
+      Some(_) => Err(format!("`{}` is beyond a symbolic link", String::from_utf8_lossy(path))),
+      None => Ok(named),
+    }
+  }
+
+  /// `inside`, for a path reported written. One beyond a link answers for the link, which stands
+  /// where a directory of the tree may have been, and for where the link leads, if that is in
+  /// the workspace: the write is there (twenty-first round: refused, and the other paths of the
+  /// report with it). Where it leads out of the workspace, there is nothing of the tree to look at.
+  fn reported(&self, path: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let (named, link) = self.named(path)?;
+    let Some(at) = link else { return Ok(vec![named]) };
+    let mut out = vec![named[..at].to_vec()];
+    // Asked as an absolute path, which is resolved through the links on its way.
+    let root = std::fs::canonicalize(&self.root).map_err(|e| e.to_string())?;
+    let whole = root.join(to_path(&named));
+    if let Ok((led, None)) = self.named(whole.as_os_str().as_encoded_bytes()) {
+      out.push(led);
+    }
+    Ok(out)
+  }
+
+  /// A path from the workspace's top, and where the first link on the way to it ends, if one is.
+  fn named(&self, path: &[u8]) -> Result<(Vec<u8>, Option<usize>)> {
     let refused = || format!("`{}` is not a path inside the workspace", String::from_utf8_lossy(path));
     let mut relative = path.to_vec();
     if path.first() == Some(&b'/') {
@@ -647,13 +676,14 @@ impl Workspace {
       return Err(refused());
     }
     // A directory on the way that is a link leads somewhere else, perhaps out of the workspace.
+    let joined = parts.join(&b'/');
     for upto in 1..parts.len() {
-      let dir = self.root.join(to_path(&parts[..upto].join(&b'/')));
-      if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(format!("`{}` is beyond a symbolic link", String::from_utf8_lossy(path)));
+      let dir = parts[..upto].join(&b'/');
+      if std::fs::symlink_metadata(self.root.join(to_path(&dir))).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok((joined, Some(dir.len())));
       }
     }
-    Ok(parts.join(&b'/'))
+    Ok((joined, None))
   }
 
   /// Note paths to be looked at by the next command that trusts reported writes: ones nv knows of

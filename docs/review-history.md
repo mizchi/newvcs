@@ -3107,7 +3107,10 @@ case 121 or a test:
   its own on the commit, which `nv restore` goes back to.
 - **`nv record` refused a path whose directory was gone** ("not a path
   inside the workspace"), and dropped the other paths of the same report,
-  so a write to another file was missed by `--recorded`.
+  so a write to another file was missed by `--recorded`. Run again on the
+  fixed build, the tester found the same for a relative path through a
+  link: it now answers for the link, and for where the link leads inside
+  the workspace.
 - A fast-forward merge over a file staged as the commit has it, with an
   edit on top, was refused (Git goes, and keeps the edit, as `switch`
   does here). `switch` refused over a directory holding only an ignored
