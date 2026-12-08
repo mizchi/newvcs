@@ -772,7 +772,6 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
         ws.log_commits(store, &[made])?;
         own = made == theirs;
       }
-      let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       // What nv has that Git's commit does not hold came from a server. It is given to Git under a name.
       // One Git has itself (a commit Git made and moved away from, taken in by a command that was
       // killed before it wrote that down) is Git's, and not given to it again (twenty-fourth round:
@@ -825,6 +824,10 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       store.flush()?;
       crate::limits::die_at("follow-moved");
       write_point(&root, &Point { git: oid.clone(), branch, nv: id })?;
+      // The note of what a killed publishing made goes only once the point says where the two agree:
+      // gone before, a follow killed on its way left nothing to tell nv's commit from Git's (a
+      // reviewer of the pull request: Git was brought forward over a reset).
+      let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       let at = oid.map_or("no commit".to_string(), |oid| oid[..7].to_string());
       Ok(Some(match kept {

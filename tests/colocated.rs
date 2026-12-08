@@ -2097,6 +2097,24 @@ fn a_commit_taken_back_with_git_after_a_killed_commit_stays_taken_back() {
   assert_eq!(git, nv);
 }
 
+/// A reviewer of the pull request: the follow after such a reset removed the note of what the
+/// killed commit published before it wrote down what it was taking in. Killed between the two,
+/// the next command took nv's head for nv's own move and brought Git forward over the reset.
+#[test]
+fn a_follow_killed_after_a_killed_commit_still_leaves_the_reset_standing() {
+  let dir = adopted("killed-commit-reset-follow");
+  let out = sh(&dir, "echo agent >> a.txt && NV_DIE_AT=publish-moved $NV commit . agent");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "git reset -q --hard HEAD~1");
+  let out = sh(&dir, "NV_DIE_AT=write-whole $NV reconcile .");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "$NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base", "nv moved Git over the developer's reset");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+}
+
 /// Twenty-fourth round: a command killed while it took in a `git reset --hard HEAD~1`, then a
 /// `git checkout --detach HEAD~1`: the next command made a branch `nv-kept-<id>` in Git's
 /// repository and spoke of a server, where there was none. What nv had came from Git, and Git
