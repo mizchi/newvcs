@@ -3415,11 +3415,13 @@ Beside Git:
 Case 124 holds `nv git` to Git for the above.
 
 The server, found by the reviewer who had its address, and fixed after
-the local server had stopped. Each has a test that runs the repository's
-Durable Object on node's SQLite (`server/test/repo.test.ts`), with a
-row held to 2 MB and an answer to the Worker to 32 MiB, as a Durable
-Object holds them. None was run against a live server then; the first was
-in the twenty-fifth round, against workerd (below there).
+the local server had stopped. The first two have a test that runs the
+repository's Durable Object on node's SQLite (`server/test/repo.test.ts`),
+with a row held to 2 MB and an answer to the Worker to 32 MiB, as a
+Durable Object holds them; the third, the bound in lines of a union
+merge, has a test of the merge's own (`server/test/merger.test.ts`),
+without a Durable Object. None was run against a live server then; the
+first was in the twenty-fifth round, against workerd (below there).
 
 - **A commit larger than 2 MB was refused by SQLite**, in SQLite's
   words (`SQLITE_TOOBIG`). A commit is now kept as rows of 1 MiB at most,
@@ -3635,7 +3637,7 @@ with a test that failed first (in `tests/remote.rs`, against the Worker under no
 
 Then four reviewers who had not written the code were given the binary, the documentation and
 a use case each, and the server's address went to one of them alone. The reviewers had the
-Worker on node (`test/node-server.ts`), as in the twenty-fourth round; the fixes were then run
+Worker on node (`server/test/node-server.ts`), as in the twenty-fourth round; the fixes were then run
 against workerd as well (below). What they found, each fixed with a test that failed first:
 
 **Writers at once** (`tests/remote.rs`):
@@ -3902,3 +3904,17 @@ whose index is a copy's. Cases 123 to 125 set a file's time with GNU `touch -d` 
 GNU `sed -i`, which macOS refuses: there they did not make the files they meant to, and case 124
 then depended on whether Git took a file of this second for one to read again. They now use
 `touch -t` and `sed -i.bak`, as the older cases do.
+
+## The twenty-eighth round
+
+The reviewer who had the server's address and nothing else, against `cf dev` on a 4-core Linux
+VM, and a review of mizchi/newvcs#49. What they found, each reproduced and fixed with a test that
+failed first, or written down where it is not fixed.
+
+The server:
+
+- **A union merge counted every commit of a push for each path, changed or not.** A path of
+  400 lines changed in one of 90 commits came to 36,090 lines, over the bound of 32,768, and a
+  push the server merges in a moment was refused for its writer to sync. Only the commits that
+  change a path count now, in lines and in bytes, as `docs/server.md` says
+  (`server/test/merger.test.ts`).

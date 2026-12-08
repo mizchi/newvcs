@@ -86,7 +86,7 @@ import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, nameText, refOk
 import { allSteps, asFarAsHanded } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
-import { MERGE_PUSH_LINES, mergeLines, merging } from "./merger.ts";
+import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { type Attested, enough, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
@@ -342,8 +342,7 @@ async function mergeOnServer(
     // And the push as a whole: so many files and commits, each under the bound, held the server
     // for seconds as one file did (second pass).
     const size = new Map(plan.contents.map((c) => [hex(c.id), c.raw ?? c.length]));
-    const largest = (p: (typeof plan.paths)[number]) => Math.max(...[p.base, p.theirs, ...p.chain].map((id) => (id === null ? 0 : (size.get(id) ?? 0))));
-    if (plan.paths.reduce((n, p) => n + p.chain.length * largest(p), 0) > MERGE_PUSH_LIMIT) return null;
+    if (mergeBytes(plan.paths, size) > MERGE_PUSH_LIMIT) return null;
     const bytes = await read(env, plan.contents);
     const of = (id: string) => bytes.get(id)!;
     // And by its lines, which is what a merge costs: a megabyte of short lines held the

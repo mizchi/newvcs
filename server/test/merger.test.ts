@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MERGE_PUSH_LINES, mergeLines, merging } from "../src/merger.ts";
+import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "../src/merger.ts";
 
 const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
 const merger = merging(new Module(readFileSync(join(import.meta.dirname, "../src/merger.wasm"))));
@@ -59,4 +59,18 @@ test("a push the server would merge by union is bounded by its lines, not only i
   assert.equal(mergeLines([path("small", 3)], of), 3 * 101);
   // A side the path is not on counts nothing; the largest side counts.
   assert.equal(mergeLines([{ base: null, theirs: "big", chain: ["small"] }], of), 131_001);
+});
+
+test("a commit of the chain that does not change a path merges it no more", () => {
+  // Round 28 (a review of mizchi/newvcs#49): a path of 400 lines changed in one of 90 commits was
+  // counted 90 times, and a push the server merges in a moment was left to its writer.
+  const contents = new Map([["log", text("x\n".repeat(400))], ["base", text("x\n".repeat(399))]]);
+  const of = (id: string) => contents.get(id)!;
+  const chain = [...Array(89).fill(null), "log"] as (string | null)[];
+  const path = { base: "base", theirs: "log", chain };
+  assert.equal(mergeLines([path], of), 401);
+  const size = new Map([["log", 800], ["base", 798]]);
+  assert.equal(mergeBytes([path], size), 800);
+  // Each commit that does change it counts, as before.
+  assert.equal(mergeBytes([{ ...path, chain: ["log", null, "log"] }], size), 1600);
 });
