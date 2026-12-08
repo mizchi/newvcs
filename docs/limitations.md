@@ -538,7 +538,9 @@
   far as the answer goes, to a commit the ref was at, and the next sync
   goes on from there: catching up on more than 16 MiB of commits takes
   more than one `nv sync`, and each says where it went. The answer to a
-  push from that far behind carries every commit it missed in one answer.
+  push from that far behind carries every commit it missed, made a part
+  at a time as it is read, and without the contents they name, which the
+  client then fetches.
 
 - The twenty-third and twenty-fourth rounds' server and many-writers
   findings were reproduced and fixed against a stand-in that runs the
@@ -630,3 +632,33 @@
     second `nv fork` to it says only that it exists. On Linux a killed
     fork stops copying and leaves a directory that says it is no
     workspace.
+
+- What the twenty-eighth round left as it is (measured on `cf dev`, a
+  4-core Linux VM that other builds shared at the time):
+  - A push of one path below a directory set whole spells, while every
+    other request of the repository waits, every entry of each
+    directory on its way that nothing pushed below before: what a
+    case-folding file system would take for the new name has to be
+    known. A directory of 300,000 entries held reads for 7.4 s here
+    (13 s in the reviewer's run), at the first push below it. The same
+    directory object set under four names is spelled again under each,
+    one push each; a push below it after that costs what any push does
+    (0.06 s). The push that sets the directory holds reads too, while
+    the directories below it are walked once to know that their files
+    were sent and their links lead somewhere: 10.5 s for that one
+    directory of 300,000 files. What it costs scales with the entries
+    of the directories on the way, not with the paths of the push. A
+    key that may write can do it under any number of names. Spelling a
+    directory a part at a time, other requests going between, was
+    tried and not kept: with parts of 8,192 entries the push took 16 s
+    and reads still waited up to 5 s, though no part took more than
+    1.5 s (why was not found; a deployed object may differ); parts of
+    2,048 took 17 to 19 s and reads waited 4 s.
+  - `adopt/trees` takes the directories it is handed in one step of the
+    repository: 100,000 small trees (5 MB, in one request) held reads of
+    the repository for 12.2 s here (20 s in the reviewer's run). The
+    work is linear in the trees and their entries, as a push is in its
+    paths, and only a key that may write can ask for it. Taking them in
+    steps of 2,048 trees, each list asked for in parts of 4,096, was
+    tried and not kept: the request took 49 s, and reads still waited
+    up to 8.3 s, as above.

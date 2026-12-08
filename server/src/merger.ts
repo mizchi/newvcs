@@ -28,15 +28,28 @@ const encoder = new TextEncoder();
 /// More is the writer's to merge, by a sync, as a file too large is.
 export const MERGE_PUSH_LINES = 32_768;
 
+type Planned = { base: string | null; theirs: string; chain: (string | null)[] };
+
+/// How often a path is merged: once for each commit of the chain that changes it. One that does
+/// not (`null`) merges nothing (round 28: a path changed in one of 90 commits counted 90 times).
+const merges = (p: Planned) => p.chain.reduce((n, id) => n + (id === null ? 0 : 1), 0);
+
 /// How many lines a union merge of these paths goes over, as `MERGE_PUSH_LINES` counts them.
-export function mergeLines(paths: { base: string | null; theirs: string; chain: (string | null)[] }[], of: (id: string) => Uint8Array): number {
+export function mergeLines(paths: Planned[], of: (id: string) => Uint8Array): number {
   const lines = (id: string | null) => {
     if (id === null) return 0;
     let n = 1;
     for (const byte of of(id)) if (byte === 10) n++;
     return n;
   };
-  return paths.reduce((n, p) => n + p.chain.length * Math.max(...[p.base, p.theirs, ...p.chain].map(lines)), 0);
+  return paths.reduce((n, p) => n + merges(p) * Math.max(...[p.base, p.theirs, ...p.chain].map(lines)), 0);
+}
+
+/// And how many bytes, each content as large as `size` says (unpacked): each path's largest side,
+/// once for each commit that changes it.
+export function mergeBytes(paths: Planned[], size: Map<string, number>): number {
+  const bytes = (id: string | null) => (id === null ? 0 : (size.get(id) ?? 0));
+  return paths.reduce((n, p) => n + merges(p) * Math.max(...[p.base, p.theirs, ...p.chain].map(bytes)), 0);
 }
 
 export function merging(module: WebAssembly.Module): Merger {
