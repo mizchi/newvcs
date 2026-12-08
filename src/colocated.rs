@@ -1682,6 +1682,27 @@ pub fn staged_in_gits_index(root: &Path) -> Result<Vec<Vec<u8>>> {
   Ok(listed.into_iter().map(|(_, path)| path).collect())
 }
 
+/// Which of these paths Git's index has, at any stage. Asked only of paths nv has reason to
+/// doubt, so it costs what they are, not the tree.
+pub fn in_gits_index(root: &Path, paths: &[Vec<u8>]) -> Result<std::collections::HashSet<Vec<u8>>> {
+  use std::os::unix::ffi::OsStrExt;
+  if paths.is_empty() {
+    return Ok(Default::default());
+  }
+  let mut joined = Vec::new();
+  for path in paths {
+    joined.extend_from_slice(path);
+    joined.push(0);
+  }
+  let named: Vec<std::ffi::OsString> =
+    literally(&joined).split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| std::ffi::OsStr::from_bytes(p).to_os_string()).collect();
+  let out = looking(git(root)).args(["ls-files", "-z", "--"]).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  Ok(out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
 /// What Git's index has for these paths, its contents put in the store: each path with its
 /// entry, `None` where the index has none (a removal staged).
 pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Option<Entry>)>> {

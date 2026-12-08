@@ -2443,3 +2443,27 @@ fn a_tracked_file_the_rules_leave_out_written_again_is_in_the_state() {
   assert_eq!(ok(&dir, "cat f"), "precious work");
   assert_eq!(ok(&dir, "git status --porcelain"), "M f");
 }
+
+/// Found by the twenty-eighth round: a new file a snapshot recorded, then left out by the rules
+/// before it was committed, is a file Git does not track: `nv commit` said there was nothing to
+/// commit, and `nv status` went on saying it was recorded and that `nv commit` published it. The
+/// next look takes it out of the state, file and all left where it is. A restore to a state from
+/// before a removal Git's index made of an ignored file is the same.
+#[test]
+fn a_new_file_the_rules_leave_out_before_it_is_committed_is_not_waiting_to_be() {
+  let dir = adopted("new-then-ignored");
+  ok(&dir, "echo new > new.txt && $NV snapshot . >/dev/null && echo new.txt >> .git/info/exclude");
+  assert_eq!(ok(&dir, "$NV status . 2>&1 | grep -c 'not yet published' || true"), "0");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "cat new.txt"), "new");
+  // Committed by Git all the same (`git add -f`), it is tracked, and stays in the state.
+  ok(&dir, "echo kept > forced.txt && $NV snapshot . >/dev/null && echo forced.txt >> .git/info/exclude && git add -f forced.txt");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "A forced.txt");
+  // A restore to a state from before Git's index let go of an ignored file it had.
+  let dir = adopted("restored-then-ignored");
+  ok(&dir, "echo f2 > f2 && echo f2 >> .git/info/exclude && git add -f f2 && git commit -qm f2 && $NV reconcile . >/dev/null");
+  ok(&dir, "echo edited > f2 && $NV mark . had >/dev/null && git rm -q --cached f2 && $NV commit . untrack >/dev/null");
+  ok(&dir, "$NV restore . had >/dev/null");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "cat f2"), "edited");
+}

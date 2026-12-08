@@ -557,11 +557,20 @@ fn run(args: &[String]) -> Result<()> {
       // snapshots are a diff of two trees, which costs what they changed, not the tree's size.
       type Listed = (Option<newvcs::manifest::Entry>, Option<newvcs::manifest::Entry>, bool);
       let mut listed: std::collections::BTreeMap<Vec<u8>, Listed> = std::collections::BTreeMap::new();
+      // What a snapshot added that Git does not track and the rules now leave out: not listed, as
+      // the next snapshot lets go of it (`workspace::left_out_untracked`).
+      let untracked: std::collections::HashSet<Vec<u8>> = if ws.head != ws.base && workspace::rules_may_have_moved(&ws, &found) {
+        let mut store = Store::open(&ws.store)?;
+        workspace::left_out_untracked(&mut store, &ws)?.into_iter().map(|(path, _)| path).collect()
+      } else {
+        Default::default()
+      };
+      let found: Vec<workspace::Difference> = found.into_iter().filter(|(path, _, _)| !untracked.contains(path)).collect();
       if !unrecorded && ws.head != ws.base {
         let mut store = Store::open(&ws.store)?;
         let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
         let (from, to) = (root(ws.base)?, root(ws.head)?);
-        for (path, now) in newvcs::manifest::diff(&mut store, from, to)? {
+        for (path, now) in newvcs::manifest::diff(&mut store, from, to)?.into_iter().filter(|(path, _)| !untracked.contains(path)) {
           let was = match from {
             Some(tree) => newvcs::manifest::lookup(&mut store, tree, &path)?.filter(|e| !e.is_dir()),
             None => None,
@@ -622,7 +631,8 @@ fn run(args: &[String]) -> Result<()> {
           let mut store = Store::open(&ws.store)?;
           let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
           let (from, to) = (root(ws.base)?, root(ws.head)?);
-          let changed = newvcs::manifest::diff(&mut store, from, to)?;
+          let changed: Vec<_> =
+            newvcs::manifest::diff(&mut store, from, to)?.into_iter().filter(|(path, _)| !untracked.contains(path)).collect();
           changed.len() - newvcs::colocated::same_as_committed(&mut store, &ws, &changed)?.len()
         } else {
           recorded

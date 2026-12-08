@@ -3546,6 +3546,29 @@ fn rules_outside_changed(ws: &Workspace) -> bool {
   std::fs::read_to_string(rules_seen(ws)).map_or(true, |seen| !seen.trim().is_empty() && seen.trim() != rules_outside(ws))
 }
 
+/// The note that the state may hold what the rules leave out and Git does not track, beside the
+/// rules not having changed: the state was moved by a restore. The next snapshot looks, and takes
+/// the note away (`left_out_untracked`).
+fn rules_doubt(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("rules-doubt")
+}
+
+fn doubt_rules(ws: &Workspace) {
+  if crate::colocated::shared(&ws.root) {
+    let _ = crate::write_whole(&rules_doubt(ws), String::new());
+  }
+}
+
+/// Whether the state may hold files the rules leave out that Git does not track: the rules outside
+/// the tree changed, a `.gitignore` is among what was found, or a restore moved the state. Only
+/// then is each path recorded since the last commit held to the rules, which a look at what was
+/// reported, or at every tracked file, does not do otherwise.
+pub fn rules_may_have_moved(ws: &Workspace, found: &[Difference]) -> bool {
+  rules_outside_changed(ws)
+    || rules_doubt(ws).exists()
+    || found.iter().any(|(path, _, _)| path.rsplit(|&b| b == b'/').next() == Some(b".gitignore".as_slice()))
+}
+
 /// Say, of a workspace just made, that no snapshot was taken in it yet.
 fn rules_unnoted(ws: &Workspace) {
   let _ = crate::write_whole(&rules_seen(ws), String::new());
@@ -3572,12 +3595,24 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let began = now_nanos();
   let (mut found, looked) = status(ws, look)?;
   found.extend(tracked_though_left_out(store, ws, &found)?);
+  // Only where the rules may have changed since what was recorded: a look at everything, rules
+  // outside the tree that changed, or a `.gitignore` among what was found. A file the rules left
+  // out when it was written was never recorded.
+  let rules_moved = unnoted || rules_may_have_moved(ws, &found);
+  let untracked = if rules_moved { left_out_untracked(store, ws)? } else { Vec::new() };
+  if !untracked.is_empty() {
+    found.retain(|(path, _, _)| !untracked.iter().any(|(gone, _)| gone == path));
+    found.extend(untracked.into_iter().map(|(path, entry)| (path, None, Some(entry))));
+  }
   crate::limits::pause_at("snapshot-looked");
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
   if found.is_empty() {
     forget_reported(ws, seen)?;
     note_rules(ws, rules);
+    if rules_moved {
+      let _ = std::fs::remove_file(rules_doubt(ws));
+    }
     return Ok((None, looked));
   }
   // A file whose name no tree may have is refused before anything is recorded: recorded, it
@@ -3639,6 +3674,9 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let _ = std::fs::remove_file(&ahead);
   forget_reported(ws, seen)?;
   note_rules(ws, rules);
+  if rules_moved {
+    let _ = std::fs::remove_file(rules_doubt(ws));
+  }
   Ok((Some(id), looked))
 }
 
@@ -3671,7 +3709,42 @@ fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Differenc
   Ok(back)
 }
 
-/// Whether `file` is the one at `path` now./// Whether `file` is the one at `path` now.
+/// Beside Git, the paths a snapshot added that were never committed, that the rules leave out
+/// now, and that Git's index does not have: files Git does not track, which no commit made there
+/// will take. They are not waiting to be published, and the state lets go of them, leaving the
+/// files where they are (twenty-eighth round: `nv status` said `nv commit` published one, and
+/// `nv commit` said there was nothing to commit). Each with what the state has for it.
+pub fn left_out_untracked(store: &mut Store, ws: &Workspace) -> Result<Vec<(Vec<u8>, Entry)>> {
+  if ws.head == ws.base || !crate::colocated::shared(&ws.root) {
+    return Ok(Vec::new());
+  }
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut added = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    let Some(entry) = entry.filter(|e| !e.is_dir()) else { continue };
+    if let Some(from) = from
+      && crate::manifest::lookup(store, from, &path)?.is_some()
+    {
+      continue;
+    }
+    if link_on_the_way(&ws.root, &path).is_none() {
+      added.push((path, entry));
+    }
+  }
+  let paths: Vec<Vec<u8>> = added.iter().map(|(path, _)| path.clone()).collect();
+  let ignored = crate::ignore::are_ignored(&ws.root, &paths);
+  let mut doubted: Vec<(Vec<u8>, Entry)> = added.into_iter().zip(ignored).filter(|(_, ignored)| *ignored).map(|(added, _)| added).collect();
+  if doubted.is_empty() {
+    return Ok(doubted);
+  }
+  let paths: Vec<Vec<u8>> = doubted.iter().map(|(path, _)| path.clone()).collect();
+  let tracked = crate::colocated::in_gits_index(&ws.root, &paths)?;
+  doubted.retain(|(path, _)| !tracked.contains(path));
+  Ok(doubted)
+}
+
+/// Whether `file` is the one at `path` now.
 fn same_file(file: &std::fs::File, path: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   match (file.metadata(), std::fs::metadata(path)) {
@@ -4498,6 +4571,13 @@ pub struct Restored {
 /// about to be overwritten are looked at. A change nobody reported, to a
 /// file the two states agree on, then stays as it is on disk.
 pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
+  let done = restore_to_now(store, ws, target, author, look)?;
+  // The state it went to may hold what the rules leave out now and Git does not track.
+  doubt_rules(ws);
+  Ok(done)
+}
+
+fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
   // A restore cut short is finished first, from its note, and asked whether it may go there
   // when it began; another is not begun over it. Beside Git, Git may have moved since: asked
   // again, below, as a restore begun now would be.
@@ -5157,6 +5237,13 @@ impl Standing {
 /// since is again something the workspace has not seen. A push will be
 /// refused as it was before, and a sync will merge again.
 pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Restored> {
+  let done = restore_before_sync_now(store, ws, author, look)?;
+  // The state it went to may hold what the rules leave out now and Git does not track.
+  doubt_rules(ws);
+  Ok(done)
+}
+
+fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Restored> {
   // A push of what the sync made may have landed: undoing the sync would make its commits again.
   // An undo cut short after it put back the note of a push from before the sync is finished.
   if !undoing(ws).exists() {
