@@ -387,7 +387,14 @@ export function blobHasher() {
 
 export const blobIdOf = (bytes: Uint8Array) => objectId(KIND_BLOB, bytes);
 
-export const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const HEX_PAIRS = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
+/// Lower-case hex of bytes. A table of the 256 pairs: building a string per byte and joining
+/// them was a tenth of a push's own time.
+export const hex = (bytes: Uint8Array) => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX_PAIRS[bytes[i]!];
+  return out;
+};
 
 export function unhex(text: string): Uint8Array {
   if (!/^([0-9a-f]{2})*$/.test(text)) throw new Error("not a hex string");
