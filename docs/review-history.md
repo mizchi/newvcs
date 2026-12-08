@@ -3335,9 +3335,11 @@ the twenty-second round: one with the server's address and nothing else,
 one beside Git, one comparing `nv git` with real Git in a twin directory,
 and one running many writers against a server. The findings beside Git
 and against Git were reproduced before they were fixed, and each has a
-test that failed first. The server's and the many writers' were not: the
-local server these need stopped during the round and was not started
-again, so they are listed under [Not done](limitations.md) as found.
+test that failed first. The local server stopped during the round and was
+not started again. The server's findings and the many writers' were then
+reproduced against a stand-in that runs the Worker under node
+(`server/test/node-server.ts`, in [CONTRIBUTING](../CONTRIBUTING.md)), and
+fixed test-first there; that is node and its SQLite, not workerd.
 
 Beside Git:
 
@@ -3435,3 +3437,51 @@ Object holds them. None was run against a live server.
   (116 ms in node 22 on the 4-core VM, densely changed); more is
   refused as a conflict, for the writer's sync to merge, as a file too
   large is.
+
+Many writers, found by the reviewer who ran them against a server, each
+reproduced from the reviewer's script against the stand-in and fixed with a
+test that failed first:
+
+- **A commit the server merged was reopened and published again.** The
+  writer's `.gitattributes` was changed and not committed. The push's
+  catching-up judged whether the landed commit was its own by the rules on
+  disk, which no longer said `merge=union`. So it held the file out of a
+  copy of the commit. `nv commit` with no message then published the
+  commit a second time, with the uncommitted edit in it. The rules are now
+  read from the tree of the commit that landed.
+- **Two names that differ only in case were committed**, and refused only
+  by the server, after the push. `nv commit` now refuses them, naming
+  both, for the directories that receive new names.
+- **A fork pushing a commit it shares with its parent was refused.** The
+  server now skips the commits at the start of a push that are on the ref
+  already, and lands the rest. If all of them are there, it answers with
+  where the last one is.
+- **A 503 to the question that checks where the workspace stands** was
+  told as "the ref's own history does not hold" its commit. It is now told
+  as a server that did not answer. The push after it, which sent the
+  commits again, said "nothing to push"; it now says it pushed them.
+- **A refusal offered `nv restore <dir> before-sync` where there was
+  nothing to undo:** markers a push's own catching-up left, which keeps no
+  state to go back to. The command it named then refused. It is now
+  offered only where there is a catching-up to undo, in the push's
+  refusal and in `restore`'s.
+- **Settling gave a commit a change that changed nothing.** The settled
+  file went onto the commit the files were held out of, even where its
+  parent already had that version. That commit then listed the path, and
+  the server would have taken it for a writer of it. The no-op change is
+  no longer recorded.
+- **A workspace pointed at its ref under another address** (127.0.0.1 for
+  localhost) was told there was nothing to push. `nv pending` went on
+  listing its whole history as not pushed, because the push did not keep
+  where it found the workspace stood. It does now. `pending` and
+  `rebuild` say that the workspace has not yet asked where it stands, not
+  that it has no ref.
+- On the server, also looked at again against the stand-in: a link whose
+  content id is a directory's is refused where the push lands (400), and
+  a grant by a key's hash, which only the server's own key can make,
+  opens nothing that no key has.
+- Looked at and found as they should be: disjoint pushes into one
+  directory (all land), settling with commits that each change the file
+  (each keeps its own version), a push killed before it was sent or after
+  it landed, and `before-sync` after a commit (refused, with the way to
+  set the work aside).

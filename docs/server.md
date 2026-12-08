@@ -242,6 +242,10 @@ reads anything else of the request.
   on a server, and how `adopt/trees?from=` is allowed: taking contents
   over from another repository by naming their ids needs a key that may
   write to the one and read the other. It asked no permission before.
+  The server takes the hash as given, from its own key alone: a hash no
+  key has opens nothing, and one of a key taken back elsewhere is still
+  refused there (twenty-third round, looked at against the node
+  stand-in).
   A `from` that is not `/<owner>/<repo>` is refused (400): spelled any
   other way it was taken for no source at all and went past the check,
   which a reviewer given two keys and the server's address found. It

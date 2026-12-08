@@ -3753,6 +3753,7 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
     return Ok(None);
   }
   refuse_filtered(ws, &changes)?;
+  refuse_folded_twins(store, from, to, &changes)?;
   let (rest, settling_left) = with_settled(store, ws, rest, &changes)?;
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
@@ -3763,6 +3764,47 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
     set_settling(ws, &left)?;
   }
   Ok(Some(id))
+}
+
+/// Names a file system that does not tell case or composed characters apart takes for one are
+/// not committed side by side: the server refuses a commit that has both, and such a tree cannot
+/// be checked out on macOS or Windows (twenty-third round: committed, the commit was refused by
+/// every push until it was undone by hand). Only the directories a change gives a new name are
+/// looked in: a commit that changes files already there looks in none.
+fn refuse_folded_twins(store: &mut Store, from: Option<Id>, to: Option<Id>, changes: &[Change]) -> Result<()> {
+  let mut dirs: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+  for (path, entry) in changes {
+    if entry.is_none() {
+      continue;
+    }
+    // The directory a new name is in, and each above it the name is new to as well.
+    let mut at = path.as_slice();
+    loop {
+      let there = match from {
+        Some(root) => crate::manifest::lookup(store, root, at)?.is_some(),
+        None => false,
+      };
+      if there {
+        break;
+      }
+      let parent = at.iter().rposition(|&b| b == b'/').map_or(&at[..0], |slash| &at[..slash]);
+      dirs.insert(parent.to_vec());
+      if parent.is_empty() {
+        break;
+      }
+      at = parent;
+    }
+  }
+  for dir in dirs {
+    if let Some((a, b)) = crate::manifest::dir_twins(store, to, &dir)? {
+      return Err(format!(
+        "`{}` and `{}` are names a file system that does not tell case or composed characters apart (macOS, Windows) takes for one: a commit that has both cannot be checked out there, and the server refuses it. Rename or remove one of them, then commit. Nothing was committed.",
+        String::from_utf8_lossy(&a),
+        String::from_utf8_lossy(&b)
+      ));
+    }
+  }
+  Ok(())
 }
 
 /// Who a commit made here is by, and when, as Git would say it: the
@@ -3868,6 +3910,7 @@ fn commit_state_with(
     return Ok(None);
   }
   refuse_filtered(ws, &changes)?;
+  refuse_folded_twins(store, from, to, &changes)?;
   // The settling of files a sync left out of this workspace's own commit completes that commit,
   // under its message: not a commit of its own after one that falls short of what it says.
   let mut spent = Spent::default();
@@ -3927,10 +3970,25 @@ fn commit_state_with(
           changes.iter().filter(|(path, _)| (j == at_short && paths.contains(path)) || (last && !paths.contains(path))).cloned().collect()
         };
         let mut whole = c.changes.clone();
+        // A path the commit did not change, whose parent has it as settled already, is not a
+        // change of this commit (twenty-third round: C2 said it changed x.txt, which C1 had
+        // settled, and the server would take C2 for a writer of it).
+        let parent_root = match parents.first() {
+          Some(parent) => root_of(store, parent)?,
+          None => None,
+        };
         for (path, entry) in &add {
           match whole.iter_mut().find(|(p, _)| p == path) {
             Some(change) => change.1 = *entry,
-            None => whole.push((path.clone(), *entry)),
+            None => {
+              let had = match parent_root {
+                Some(root) => crate::manifest::lookup(store, root, path)?,
+                None => None,
+              };
+              if had != *entry {
+                whole.push((path.clone(), *entry));
+              }
+            }
           }
         }
         whole.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4082,9 +4140,11 @@ pub fn rebuild(store: &mut Store, ws: &mut Workspace, plan: &[(Id, Vec<u8>)], au
   // What is not pushed has to have an end: the ref as last seen, or the commit the workspace was
   // made at. Without either it is the whole history, and nothing is made again of that.
   if ws.pushed.or(ws.start).is_none() {
-    return Err(
-      "this workspace has no ref it pushes to (`nv remote`), nor a commit it was made at: every commit it has would be made again. Nothing was changed".to_string(),
-    );
+    return Err(if ws.remote.is_some() {
+      "this workspace has not yet asked where it stands on its ref, and was not made at a commit: every commit it has would be made again. Nothing was changed; `nv sync <dir>` asks, and then what is not pushed can be rebuilt".to_string()
+    } else {
+      "this workspace has no ref it pushes to (`nv remote`), nor a commit it was made at: every commit it has would be made again. Nothing was changed".to_string()
+    });
   }
   let chain = pending(store, ws)?;
   if chain.is_empty() {
@@ -4407,8 +4467,15 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
           "that state is from before Git moved this directory to other commits (a pull, a merge, another branch, a commit made with Git). Going back to its files would undo, in the next commit, what those commits did.\nTo see what that state had: nv since <dir> <state>\n{beside}\nTo go back to it and what it stood on, move Git there first (git switch, git reset), then restore."
         )
       } else {
+        // Offered only where there is one to undo: a push's catching-up keeps none (twenty-third
+        // round: the advice was refused by the command it named).
+        let undo = if Standing::kept(ws).is_some() {
+          "To undo the last catching-up itself, files and all: nv restore <dir> before-sync\n"
+        } else {
+          ""
+        };
         format!(
-          "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\nTo undo the last catching-up itself, files and all: nv restore <dir> before-sync\nTo see what that state had: nv since <dir> <state>\n{beside}"
+          "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\n{undo}To see what that state had: nv since <dir> <state>\n{beside}"
         )
       });
     }

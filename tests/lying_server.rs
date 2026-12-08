@@ -689,3 +689,36 @@ fn a_push_the_server_was_too_busy_to_take_is_said_so_and_pushed_by_the_next() {
   workspace(&dir, "c", &real);
   assert_eq!(ok(&dir, "cat c/k1"), "1");
 }
+
+/// Twenty-third round (many writers): after a push answered 503, the next push asks where the
+/// workspace stands; a 503 to its `log` question, which holds the answer to `locate` to the ref's
+/// own history, was said as "the ref's own history does not hold" the workspace's commit. A server
+/// that did not answer is said to have not answered, and the next push goes on.
+#[test]
+fn a_server_too_busy_to_list_its_history_is_not_taken_for_one_that_lied() {
+  let Some((dir, real)) = setup("busy-log") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  ok(
+    &dir,
+    &format!(
+      "$NV git init -q -b main a && echo 0 > a/k0 && $NV commit a init >/dev/null && $NV remote a {real} main >/dev/null && $NV push a >/dev/null 2>&1"
+    ),
+  );
+  ok(&dir, &format!("$NV clone {url} main b >/dev/null 2>&1 && echo 1 > b/k1 && $NV commit b k1 >/dev/null"));
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/push/"), 503));
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  UNSENT.lock().unwrap().push((format!("GET /t/{repo}/log/"), 503));
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("503") && !said.contains("does not hold"), "{said}");
+  // The push that sends it again says it pushed it, not that there was nothing to push.
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("nothing to push") && said.contains("pushed 1 commit"), "{said}");
+  ok(&dir, &format!("$NV clone {url} main c >/dev/null 2>&1"));
+  assert_eq!(ok(&dir, "cat c/k1"), "1");
+}

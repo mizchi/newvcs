@@ -2937,3 +2937,39 @@ fn a_link_removed_does_not_blind_the_watcher_to_its_directory() {
   let _ = sh_with(&dir, "$NV watch . --stop", "");
   assert_eq!(ok(&dir, "$NV git show --name-only --format= HEAD"), "d/new\nl");
 }
+
+/// Two names a file system that does not tell case apart takes for one are not committed side
+/// by side: the server refuses such a commit, and the workspace could push nothing after it
+/// (twenty-third round: `Case.txt` and `case.txt` in one commit, or `case.txt` beside a
+/// `Case.txt` committed before, were refused by every push until the commit was undone by hand).
+#[test]
+fn names_that_fold_together_are_refused_when_committed_not_when_pushed() {
+  let dir = workspace("fold-at-commit");
+  std::fs::write(dir.join("Case.txt"), "upper\n").unwrap();
+  if dir.join("case.txt").exists() {
+    eprintln!("this file system takes Case.txt and case.txt for one name: nothing to test");
+    return;
+  }
+  std::fs::write(dir.join("case.txt"), "lower\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . both");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("Case.txt") && said.contains("case.txt"), "{said}");
+  assert!(said.contains("Nothing was committed"), "{said}");
+  // One of them, and it is committed; then the other beside it is refused in turn.
+  std::fs::remove_file(dir.join("case.txt")).unwrap();
+  ok(&dir, "$NV commit . upper");
+  std::fs::write(dir.join("case.txt"), "lower\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . lower");
+  assert_ne!(code, 0, "{said}");
+  // And a directory beside one spelled otherwise.
+  std::fs::remove_file(dir.join("case.txt")).unwrap();
+  std::fs::create_dir(dir.join("D")).unwrap();
+  std::fs::write(dir.join("D/y.txt"), "y\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . dir");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("`D`") && said.contains("`d`"), "{said}");
+  // A change to a file that is already there is no new name, and is committed as before.
+  std::fs::remove_dir_all(dir.join("D")).unwrap();
+  std::fs::write(dir.join("Case.txt"), "changed\n").unwrap();
+  ok(&dir, "$NV commit . changed");
+}

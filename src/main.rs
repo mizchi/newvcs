@@ -1051,7 +1051,15 @@ fn run(args: &[String]) -> Result<()> {
         println!("nothing committed here that is not pushed");
       }
       if ws.pushed.or(ws.start).is_none() && !chain.is_empty() {
-        println!("(this workspace has no ref it pushes to, nor a commit it was made at: all of its history is listed)");
+        // A ref named but not yet asked about is not no ref: `nv remote` to another address leaves
+        // the workspace to ask where it stands (twenty-third round).
+        if ws.remote.is_some() {
+          println!(
+            "(this workspace has not yet asked where it stands on its ref, and was not made at a commit: all of its history is listed until `nv sync` or `nv push` asks)"
+          );
+        } else {
+          println!("(this workspace has no ref it pushes to, nor a commit it was made at: all of its history is listed)");
+        }
       }
       let held = workspace::held_out(&mut store, &ws)?;
       for (n, (id, commit)) in chain.iter().enumerate() {

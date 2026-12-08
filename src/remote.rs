@@ -274,6 +274,9 @@ fn not_undoing(ws: &Workspace) -> Result<()> {
 
 fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
   let left = workspace::unsettled(ws);
+  // Offered only where there is a catching-up to undo: markers a push's own catching-up left
+  // have none, and `before-sync` refused what it was offered for (twenty-third round).
+  let undo = if workspace::Standing::kept(ws).is_some() { "; or `nv restore <dir> before-sync` undoes that sync" } else { "" };
   if left.is_empty() {
     // Settled and not yet in the commit the sync held them out of: a push would carry that commit
     // without them, and a sync would put it on the tip so (thirteenth round).
@@ -291,12 +294,12 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
         .to_string()
     };
     return Err(format!(
-      "these were settled and are not yet in the commit the last sync held them out of: {}\n{how}; or `nv restore <dir> before-sync` undoes that sync.",
+      "these were settled and are not yet in the commit the last sync held them out of: {}\n{how}{undo}.",
       waiting.join(", ")
     ));
   }
   Err(format!(
-    "these still hold both versions between markers, from the last sync: {}\nEdit them to what they should be and `nv commit`; or `nv restore <dir> before-sync` to undo that sync.",
+    "these still hold both versions between markers, from the last sync: {}\nEdit them to what they should be and `nv commit`{undo}.",
     left.join(", ")
   ))
 }
@@ -607,7 +610,12 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
       // answer is not taken (seventh pass: one lying answer, the workspace's own commit never
       // pushed, was saved as where it stood, and nothing could be pushed or synced after it).
       let (status, listed) = send(("GET", &format!("{url}/log/{name}?after={}", seq as i64 - 1)), None)?;
-      let at = (status == 200).then(|| json(&listed).ok()).flatten();
+      // A server that did not list its history has not said the answer is wrong (twenty-third
+      // round: a 503 here was told as a history that does not hold the workspace's commit).
+      if status != 200 {
+        return Err(not_answered("which commit is at that position of the ref", status, &listed));
+      }
+      let at = json(&listed).ok();
       let first = at.as_ref().and_then(|at| at.as_array()?.first().cloned());
       let holds = first.as_ref().is_some_and(|row| row["seq"].as_u64() == Some(seq) && id_of(&row["id"]).ok() == Some(id))
         && ids.chunks(32).any(|asked| asked == id.as_slice());
@@ -895,7 +903,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // the one it would have. Refused, it never lands, the first sending neither (fifteenth round:
   // the workspace stayed unsure, and the setting aside a refused sync advised was refused for it).
   if known && unheard.is_some() {
-    ask_again(store, ws, &url, &name)?;
+    ask_again(store, ws, &url, &name, &mut done)?;
   }
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
     // Said before a file is written: what the files become is a sync's doing, which was not asked
@@ -917,6 +925,12 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     chain.push(commit);
   }
   if chain.is_empty() {
+    // Where it was found to stand is kept: the sync that follows starts from it, and keeps only
+    // what it learns itself (twenty-third round: re-pointed at its ref under another address, the
+    // workspace was told there was nothing to push and went on listing its history as unpushed).
+    if ws.pushed != heard_at {
+      ws.save()?;
+    }
     done.synced = sync(store, ws, author)?;
     return Ok(done);
   }
@@ -1135,7 +1149,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
 /// The server answers a push that landed with where it landed; one that did not is checked now,
 /// against everything the ref took since that position, which only grows. Refused, it never
 /// lands, and the note goes. Landed, the note stays until the catching up finds it on the ref.
-fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Result<()> {
+fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done: &mut Pushed) -> Result<()> {
   let Some((count, last, Some(after))) = workspace::unheard_sent(ws) else { return Ok(()) };
   let mut chain = Vec::new();
   let mut at = Some(last);
@@ -1148,7 +1162,8 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Re
     return Ok(());
   }
   chain.reverse();
-  let (body, stated) = push_body(store, ws, url, &chain, &mut Pushed::default())?;
+  let mut sending = Pushed::default();
+  let (body, stated) = push_body(store, ws, url, &chain, &mut sending)?;
   let stated_flag = if stated { "&stated=1" } else { "" };
   let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
   if status >= 500 {
@@ -1164,7 +1179,19 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Re
     // Only where what was sent is still this workspace's line: a sync since has made its commits
     // again, and the ones that landed are not in its history (the push that follows sends the
     // line it has now, and the server takes what the tip has already as nothing).
-    Some("updated" | "rebased") if holds_commit(store, ws.base, ws.pushed, last)? => {
+    Some(how @ ("updated" | "rebased")) if holds_commit(store, ws.base, ws.pushed, last)? => {
+      // Said as what this push did: it sent them, and they are on the ref (twenty-third round:
+      // "nothing to push", for commits this push had just sent).
+      if let Ok(answer) = json(&answer) {
+        if how == "updated" {
+          done.updated += count;
+        } else {
+          done.rebased += count;
+          done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+        }
+      }
+      done.contents_sent += sending.contents_sent;
+      done.large_sent += sending.large_sent;
       (ws.pushed, ws.seq) = (None, 0);
       if find_place(store, ws, url, name)? {
         landed_unheard(store, ws)?;
@@ -2087,13 +2114,41 @@ const MODE_FILE: u32 = 0o100000;
 
 /// Whether two commits' changes are the same but for the contents of paths `.gitattributes`
 /// merges by union: a commit of this workspace's own as it landed where the server merged such
-/// a path (`merged_on_server`), which is still the workspace's own.
-fn differ_only_by_union(root: &std::path::Path, a: &[Change], b: &[Change]) -> bool {
+/// a path (`merged_on_server`), which is still the workspace's own. By the rules of the tree the
+/// commit landed with (`tree`), which the server merged by: not by the rules on disk, which may
+/// have changed since and not been committed (twenty-third round: the commit was taken for
+/// someone else's, and published again with the edit that was not committed).
+fn differ_only_by_union(store: &mut Store, tree: Option<Id>, a: &[Change], b: &[Change]) -> Result<bool> {
   let file = |e: &Option<Entry>| e.is_some_and(|e| !e.is_dir() && e.mode != MODE_GITLINK && e.mode != 0o120000);
-  a.len() == b.len()
-    && a.iter().zip(b).all(|((pa, ea), (pb, eb))| {
-      pa == pb && (ea == eb || (file(ea) && file(eb) && ea.map(|e| e.mode) == eb.map(|e| e.mode) && crate::eol::merges_by_union(root, pa)))
-    })
+  if a.len() != b.len() {
+    return Ok(false);
+  }
+  for ((pa, ea), (pb, eb)) in a.iter().zip(b) {
+    if pa != pb {
+      return Ok(false);
+    }
+    if ea == eb {
+      continue;
+    }
+    if !(file(ea) && file(eb) && ea.map(|e| e.mode) == eb.map(|e| e.mode)) || !union_in_tree(store, tree, pa)? {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
+/// Whether the `.gitattributes` files of a tree give `path` the union merge. A rules file is a
+/// regular file: a link is none, nor is what it leads to read.
+fn union_in_tree(store: &mut Store, tree: Option<Id>, path: &[u8]) -> Result<bool> {
+  let Some(tree) = tree else { return Ok(false) };
+  let mut texts: std::collections::HashMap<Vec<u8>, Vec<u8>> = Default::default();
+  for dir in crate::union::attribute_dirs(path) {
+    let file = if dir.is_empty() { b".gitattributes".to_vec() } else { [dir, b"/.gitattributes"].concat() };
+    if let Some(entry) = crate::manifest::lookup(store, tree, &file)?.filter(|e| e.mode & MODE_KIND == MODE_FILE) {
+      texts.insert(dir.to_vec(), store.get(&entry.id)?.map(|b| b.to_vec()).unwrap_or_default());
+    }
+  }
+  Ok(crate::union::is_union(|dir| texts.get(dir).cloned(), path))
 }
 
 /// The header of the state that keeps what was on disk when an arrival begun before the machine
@@ -2178,7 +2233,11 @@ fn arrive_from(
         from_ref += 1;
         if candidate == *own || {
           let (rest, changes) = key(store, &candidate)?;
-          rest == wanted.0 && (changes == wanted.1 || differ_only_by_union(&ws.root, &changes, &wanted.1))
+          rest == wanted.0
+            && (changes == wanted.1 || {
+              let landed_with = root(store, Some(candidate))?;
+              differ_only_by_union(store, landed_with, &changes, &wanted.1)?
+            })
         } {
           their_copies.extend(wanted.1.iter().cloned());
           matched = Some((*own, candidate));

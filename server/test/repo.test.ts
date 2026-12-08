@@ -131,3 +131,27 @@ test("a large commit kept aside and then dropped leaves no part of it behind", (
   assert.equal(r.commit(idOf(mine)), null);
   assert.equal(parts((r as unknown as { inner: object }).inner), 0, "no part of it is left");
 });
+
+test("a push that begins with commits the ref has lands the rest on them", () => {
+  // Twenty-third round: a workspace and its fork share the commits made before the fork, and the
+  // second to push was refused, those commits' changes taken for someone else's.
+  const r = repo();
+  const base = chain(null, 1, 10, "base");
+  r.push("main", base, null);
+  const change = (parent: Uint8Array, path: string, message: string) =>
+    encode({ parents: [parent], rest: said(message), changes: [{ path: text(path), entry: null }] });
+  const shared = change(last(base), "b", "B");
+  const forks = change(idOf(shared), "f", "F");
+  assert.equal(r.push("main", [shared, forks], 0).status, "updated");
+  const mine = change(idOf(shared), "b2", "B2");
+  const result = r.push("main", [shared, mine], 0);
+  assert.equal(result.status, "rebased");
+  if (result.status !== "rebased") return;
+  assert.equal(result.commits.length, 1, "the commit the ref had is not put on it again");
+  assert.equal(result.seq, 4);
+  // A push of nothing but commits the ref has: it has them.
+  const again = r.push("main", [shared], 0);
+  assert.equal(again.status, "updated");
+  if (again.status === "updated") assert.equal(again.commit, hex(idOf(shared)));
+  assert.equal(r.head("main")!.seq, 4, "nothing more went on the ref");
+});

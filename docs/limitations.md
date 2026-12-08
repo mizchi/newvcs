@@ -525,17 +525,10 @@
   more than one `nv sync`, and each says where it went. The answer to a
   push from that far behind carries every commit it missed in one answer.
 
-- Found in the twenty-third round and not yet looked into, because the
-  local server they need stopped during the round. On the server: a
-  grant by a key's hash took any hash (the server's own key only); a link whose content id is a directory's was
-  reported as not refused (the code refuses it where a push lands, so this
-  needs the reproduction). With many writers: a pushed commit reopened
-  and published again with what was not committed; one writer's two names
-  differing only in case, sent as raw JSON; a 503 on `log` misread; a fork
-  pushing a commit it shares with its parent refused; settling a sync
-  moving a hunk from one commit to another; a remote pointed elsewhere
-  confusing `pending`; a push found landed on retry saying nothing was
-  pushed.
+- The twenty-third round's server and many-writers findings were
+  reproduced and fixed against a stand-in that runs the Worker under node
+  and its SQLite (`server/test/node-server.ts`), not against workerd: the
+  local server had stopped. They have not been run against a live server.
 
 - A file whose bytes on disk are LF under `eol=crlf`, committed so and
   never recorded by nv, comes back CRLF from `nv restore`: nv keeps the

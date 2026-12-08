@@ -257,13 +257,24 @@ export class Repo extends DurableObject<Env> {
   push(ref: string, chain: Uint8Array[], after: number | null, contents: Placed[] = [], asker: string | null = null): PushResult {
     this.schema();
     const sql = this.ctx.storage.sql;
-    const commits = chain.map(decode);
-    const first = commits[0];
-    if (!first) throw new Error("a push carries a commit");
+    let commits = chain.map(decode);
+    if (!commits[0]) throw new Error("a push carries a commit");
     for (let i = 1; i < commits.length; i++) {
       const parent = commits[i]!.parents[0];
       if (!parent || hex(parent) !== hex(idOf(chain[i - 1]!))) throw new Error("the commits of a push are a chain, each on the one before");
     }
+    // The first commits of the chain the ref has already, as they are: a fork pushes the commits
+    // the workspace it was made from pushed too. What lands is the rest, on the last of them
+    // (twenty-third round: refused, as if those commits' changes were someone else's).
+    const onRef = (bytes: Uint8Array) => sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, idOf(bytes)).toArray().length > 0;
+    let had = 0;
+    while (had < chain.length && onRef(chain[had]!)) had++;
+    const all = chain;
+    if (had > 0 && had < chain.length) {
+      chain = chain.slice(had);
+      commits = commits.slice(had);
+    }
+    const first = commits[0]!;
     const paths = [...new Set(commits.flatMap((commit) => commit.changes.map((c) => decoder.decode(c.path))))];
     // A change may set a whole directory. Its files are not in the commit, so the
     // repository has to have been handed the directory first (`adopt`).
@@ -328,6 +339,12 @@ export class Repo extends DurableObject<Env> {
           since: since(),
           ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
         };
+      }
+
+      // Every one of them is on the ref already, though not from this push: the ref has them.
+      if (had === all.length && at) {
+        const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, sent).toArray()[0]!.seq;
+        return { status: "updated", commit: hex(sent), commits: all.map((c) => hex(idOf(c))), seq, behind: 0, since: since() };
       }
 
       const parent = first.parents[0] ?? null;
@@ -455,6 +472,9 @@ export class Repo extends DurableObject<Env> {
   unionPlan(ref: string, chain: Uint8Array[], attested: Attested): UnionPlan | { why: string } {
     this.schema();
     const sql = this.ctx.storage.sql;
+    // A chain that begins with commits the ref has is put on the ref without them (`push`), and
+    // is merged here only from where it is its own: its writer's sync merges it.
+    if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, idOf(chain[0]!)).toArray().length > 0) return { why: "the push begins with commits the ref has" };
     const commits = chain.map(decode);
     const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
     const parent = commits[0]?.parents[0];

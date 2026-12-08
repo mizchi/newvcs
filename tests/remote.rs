@@ -603,8 +603,9 @@ fn the_same_lines_changed_on_both_sides_are_left_for_a_person_with_both_versions
   assert_eq!(cat.read("other.txt").as_deref(), Some("other\n"));
   // Bob's files as they were before the sync are not somewhere to go back to by themselves: on top
   // of what the workspace is now on, they would be ann's work undone, and the next commit would say so.
+  // Bob has pushed since: there is no catching-up left to undo, and none is offered.
   let refused = workspace::restore_to(&mut bob.store, &mut bob.ws, synced.before.unwrap(), AUTHOR, Look::Everywhere).unwrap_err();
-  assert!(refused.contains("before-sync"), "{refused}");
+  assert!(refused.contains("nv since") && !refused.contains("before-sync"), "{refused}");
   assert!(bob.read("shared.txt").unwrap().contains("ann's five"));
 }
 
@@ -6072,10 +6073,12 @@ fn the_server_takes_a_commits_removals_before_its_spellings() {
   run("$NV clone $URL main b >/dev/null");
   run("mv a/readme a/README && mv a/lib a/Lib && $NV commit a 'in capitals' >/dev/null && $NV push a >/dev/null");
   run("rm -r a/d && echo file > a/d && $NV commit a 'a file' >/dev/null && $NV push a >/dev/null");
-  // Another writer, who has not seen either, names the file with a capital: refused, and kept.
-  run("$NV sync b >/dev/null && echo other > b/D && $NV commit b 'other D' >/dev/null");
-  let refused = sh(&root, &format!("{nv} push b 2>&1 || echo refused"));
-  assert!(refused.contains("macOS and Windows take for") && refused.ends_with("refused\n"), "{refused}");
+  // Another writer names the file with a capital: refused where it is committed (twenty-third
+  // round; the server refused it after the push before), and the file is kept.
+  run("$NV sync b >/dev/null && echo other > b/D");
+  let refused = sh(&root, &format!("{nv} commit b 'other D' 2>&1 || echo refused"));
+  assert!(refused.contains("`D` and `d`") && refused.ends_with("refused\n"), "{refused}");
+  assert_eq!(run("cat b/D"), "other\n");
   run(&format!("rm -rf c && {nv} clone $URL main c >/dev/null"));
   assert_eq!(run("ls c | tr '\\n' ' '"), "Lib README d ");
 }
@@ -6240,4 +6243,176 @@ fn a_commit_dropped_among_others_is_said_to_be_dropped() {
   assert!(said.contains("1 commits made here and not yet pushed are dropped"), "{said}");
   let (_, pending) = run("w1", "$NV pending .");
   assert!(pending.contains("a1") && pending.contains("a3") && !pending.contains("adel"), "{pending}");
+}
+
+/// A commit of this workspace's that the server merged by union is still this workspace's, by
+/// the rules the commits have, whatever the rules on disk say since (twenty-third round: with
+/// `.gitattributes` changed and not committed, the push's catch-up took the commit as landed by
+/// someone else, held its file out of a copy of it, and `nv commit` with no message published it
+/// a second time, with the edit not committed in it).
+#[test]
+fn a_commit_merged_on_the_server_is_ones_own_whatever_the_rules_on_disk_say() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-union-rules-on-disk");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/union-rules-on-disk-{unique}", server.trim_end_matches('/'));
+  let (code, said) = script(
+    &root,
+    &format!(
+      r##"
+      $NV git init -q -b main a && printf 'a\nb\nc\n' > a/u.log && echo '*.log merge=union' > a/.gitattributes
+      $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 &&
+      $NV clone {url} main b >/dev/null 2>&1 &&
+      printf 'a\nb\nc\nA\n' > a/u.log && $NV commit a A >/dev/null && $NV push a >/dev/null 2>&1 &&
+      printf 'a\nb\nc\nB\n' > b/u.log && $NV commit b B >/dev/null &&
+      printf 'B2\n' >> b/u.log && echo 'other' > b/.gitattributes && $NV mark b before-push >/dev/null
+      "##
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = script(&root, "$NV push b");
+  assert!(said.contains("merged on the server (merge=union): u.log"), "{said}");
+  // The commit landed; nothing of it is held out, and nothing of it is pending.
+  assert!(!said.contains("left out of the commit"), "{said}");
+  let (code, pending) = script(&root, "$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  assert!(!pending.contains(" B "), "the commit that landed is not pending again: {pending}");
+  // The markers came with the push: no sync is left to undo, and the refusal of a second push
+  // does not offer one (twenty-third round: it offered `before-sync`, which then said there was
+  // no catching-up to undo).
+  let (code, said) = script(&root, "$NV push b");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("u.log") && !said.contains("before-sync"), "{said}");
+  let (code, said) = script(&root, "$NV restore b before-push");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv checkout") && !said.contains("before-sync"), "{said}");
+  // What was not committed stays not committed: settled, it is an edit on top, and `nv commit`
+  // with no message does not make it a second `B`.
+  std::fs::write(root.join("b/u.log"), "a\nb\nc\nB\nB2\nA\n").unwrap();
+  let (code, said) = script(&root, "$NV commit b");
+  assert_ne!(code, 0, "nothing to complete, and no message: {said}");
+  let (_, log) = script(&root, "cd b && $NV git log --format=%s");
+  assert_eq!(log.lines().filter(|l| *l == "B").count(), 1, "{log}");
+}
+
+/// A workspace and its fork share the commits made before the fork: the second of them to push
+/// lands what is its own on what the first pushed, as a push of commits the ref has lands
+/// (twenty-third round: refused, its own commit taken for a change of someone else's to the same
+/// file, until it synced).
+#[test]
+fn a_push_of_commits_a_fork_pushed_first_lands_the_rest() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-fork-shared");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/fork-shared-{unique}", server.trim_end_matches('/'));
+  let (code, said) = script(
+    &root,
+    &format!(
+      r##"
+      $NV git init -q -b main a && echo x > a/a.txt && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 &&
+      $NV clone {url} main b >/dev/null 2>&1 &&
+      echo b > b/b.txt && $NV commit b B >/dev/null && $NV fork b f >/dev/null &&
+      echo f > f/f.txt && $NV commit f F >/dev/null &&
+      echo b2 > b/b2.txt && $NV commit b B2 >/dev/null &&
+      $NV push f
+      "##
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, "$NV push b");
+  assert_eq!(code, 0, "{said}");
+  let (code, pending) = script(&root, "$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("nothing committed here that is not pushed"), "{pending}");
+  let (_, log) = script(&root, "cd b && $NV git log --format=%s");
+  assert_eq!(log.lines().collect::<Vec<_>>(), ["B2", "F", "B", "init"], "{log}");
+  // The fork catches up with it as with anyone's.
+  let (code, said) = script(&root, "$NV sync f && cat f/b2.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("b2\n"), "{said}");
+}
+
+/// A workspace pointed at its ref under another address asks where it stands; a push that then
+/// has nothing to send keeps what it found (twenty-third round: it said there was nothing to
+/// push, and `nv pending` went on listing the whole history as not pushed).
+#[test]
+fn a_push_with_nothing_to_send_keeps_where_it_found_the_workspace_stands() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let server = server.trim_end_matches('/').to_string();
+  let Some(other) = server.contains("localhost").then(|| server.replace("localhost", "127.0.0.1")) else {
+    eprintln!("NV_SERVER is not on localhost: no second address to point at");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-repoint");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let repo = format!("t/repoint-{unique}");
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main a && echo x > a/a.txt && $NV commit a init >/dev/null && $NV remote a {server}/{repo} main >/dev/null && $NV push a >/dev/null 2>&1 &&
+       $NV clone {server}/{repo} main b >/dev/null 2>&1 && $NV remote b {other}/{repo} main >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  // It has a ref; it has not asked where it stands on it.
+  let (_, pending) = script(&root, "$NV pending b");
+  assert!(pending.contains("not yet asked") && !pending.contains("no ref"), "{pending}");
+  let (code, said) = script(&root, "$NV push b");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push"), "{said}");
+  let (code, pending) = script(&root, "$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.starts_with("nothing committed here that is not pushed"), "{pending}");
+}
+
+/// Settling gives each commit that changed a settled file its own version, and the commit the
+/// files were held out of the settled one; a commit whose parent already has that version
+/// changes nothing there, and does not say it does (twenty-third round: C2, which never touched
+/// x.txt, listed `M x.txt` once C1 had x.txt as settled, and the server would take C2 for a
+/// writer of x.txt).
+#[test]
+fn a_settled_file_is_not_a_change_of_a_commit_whose_parent_has_it_already() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-settle-noop");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/settle-noop-{unique}", server.trim_end_matches('/'));
+  let (code, said) = script(
+    &root,
+    &format!(
+      r##"
+      $NV git init -q -b main a && for f in x y z; do printf '1\n2\n3\n' > a/$f.txt; done && $NV commit a init >/dev/null &&
+      $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 && $NV clone {url} main b >/dev/null 2>&1 &&
+      sed -i.o 's/^1$/B1/' b/x.txt && rm b/x.txt.o && $NV commit b C1 >/dev/null &&
+      sed -i.o 's/^1$/B1/' b/y.txt && sed -i.o 's/^1$/B1/' b/z.txt && rm b/*.o && $NV commit b C2 >/dev/null &&
+      sed -i.o 's/^1$/A1/' a/x.txt a/z.txt && rm a/*.o && $NV commit a A >/dev/null && $NV push a >/dev/null 2>&1 &&
+      {{ $NV sync b >/dev/null 2>&1; test $? = 1; }} &&
+      printf 'B1\nA1\n2\n3\n' > b/x.txt && printf 'B1\nA1\n2\n3\n' > b/z.txt && $NV commit b >/dev/null
+      "##
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, pending) = script(&root, "$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  let c2 = &pending[pending.find(" C2 ").expect("C2 is pending")..];
+  assert!(c2.contains("y.txt") && c2.contains("z.txt") && !c2.contains("x.txt"), "{pending}");
 }
