@@ -43,6 +43,24 @@ fn code_of(dir: &Path, script: &str) -> (i32, String) {
   (out.status.code().unwrap_or(-1), text(&out))
 }
 
+/// Whether a file made unreadable is unreadable to whoever runs the tests. As root it is not,
+/// and what nv does with a file it may not read cannot be seen: those parts say so and are left
+/// out, rather than failing for the user and not for nv (run them as another user to see them).
+fn permissions_bind() -> bool {
+  static BIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *BIND.get_or_init(|| {
+    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("agent-permission-probe-{}", std::process::id()));
+    let _ = std::fs::write(&probe, "x");
+    let _ = Command::new("chmod").arg("000").arg(&probe).status();
+    let bind = std::fs::read(&probe).is_err();
+    let _ = std::fs::remove_file(&probe);
+    if !bind {
+      eprintln!("a file made unreadable can be read here (root): the parts about files nv may not read are left out");
+    }
+    bind
+  })
+}
+
 fn fresh(name: &str) -> PathBuf {
   let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("agent-{name}"));
   let _ = std::fs::remove_dir_all(&dir);
@@ -1387,10 +1405,12 @@ fn what_a_reviewer_broke_in_a_fourth_round_stays_fixed() {
   // A pipe in the tree is not a file: nothing waits on it.
   ok(&dir, "mkfifo pipe && $NV status . --unrecorded >/dev/null 2>&1 && $NV snapshot . >/dev/null; rm pipe");
   // A file that may not be read does not stop the others from being recorded.
-  ok(&dir, "echo s > secret.txt && $NV snapshot . >/dev/null && chmod 000 secret.txt && echo more >> a.txt");
-  let said = ok(&dir, "$NV snapshot . 2>&1; chmod 644 secret.txt");
-  assert!(said.contains("may not be read"), "{said}");
-  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  if permissions_bind() {
+    ok(&dir, "echo s > secret.txt && $NV snapshot . >/dev/null && chmod 000 secret.txt && echo more >> a.txt");
+    let said = ok(&dir, "$NV snapshot . 2>&1; chmod 644 secret.txt");
+    assert!(said.contains("may not be read"), "{said}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  }
   // Two ways of looking at once is a command given wrongly.
   assert_eq!(code_of(&dir, "$NV snapshot . --recorded --tracked 2>/dev/null").0, 2);
   // One bit of the store flipped: nothing is restored from it, and verify says so.
@@ -1459,13 +1479,15 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   let store = String::from_utf8(std::fs::read(dir.join(".nv/workspace")).unwrap()).unwrap();
   let store = store.lines().find_map(|line| line.strip_prefix("store ")).map(|at| dir.join(at)).expect("a store");
   // A file that may not be read, and was never recorded as it is: a restore that would remove it is refused.
-  ok(&dir, "$NV mark . clean >/dev/null && rm b.txt && $NV mark . no-b >/dev/null && $NV restore . clean >/dev/null");
-  ok(&dir, "echo 'an edit nobody recorded' > b.txt && chmod 000 b.txt");
-  let (code, said) = code_of(&dir, "$NV restore . no-b 2>&1");
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("b.txt"), "{said}");
-  assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "an edit nobody recorded");
-  ok(&dir, "$NV restore . clean >/dev/null");
+  if permissions_bind() {
+    ok(&dir, "$NV mark . clean >/dev/null && rm b.txt && $NV mark . no-b >/dev/null && $NV restore . clean >/dev/null");
+    ok(&dir, "echo 'an edit nobody recorded' > b.txt && chmod 000 b.txt");
+    let (code, said) = code_of(&dir, "$NV restore . no-b 2>&1");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("b.txt"), "{said}");
+    assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "an edit nobody recorded");
+    ok(&dir, "$NV restore . clean >/dev/null");
+  }
   // A file the rules leave out, where a tracked file has to be written: refused, and the file stays.
   ok(
     &dir,
@@ -1477,10 +1499,12 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   assert!(said.contains(".env"), "{said}");
   assert_eq!(ok(&dir, "cat .env && rm .env .gitignore && $NV snapshot . >/dev/null; true"), "KEY=local-secret");
   // A directory that may not be listed is left out; the rest is looked at and recorded.
-  ok(&dir, "mkdir locked && echo l > locked/l.txt && $NV snapshot . >/dev/null && chmod 000 locked && echo more >> a.txt");
-  let said = ok(&dir, "$NV snapshot . 2>&1; $NV status . --unrecorded 2>/dev/null; chmod 755 locked");
-  assert!(said.contains("may not be listed") && !said.contains("D locked"), "{said}");
-  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  if permissions_bind() {
+    ok(&dir, "mkdir locked && echo l > locked/l.txt && $NV snapshot . >/dev/null && chmod 000 locked && echo more >> a.txt");
+    let said = ok(&dir, "$NV snapshot . 2>&1; $NV status . --unrecorded 2>/dev/null; chmod 755 locked");
+    assert!(said.contains("may not be listed") && !said.contains("D locked"), "{said}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  }
   // The store's ready copy of a file, with a byte changed: not what a restore writes, and verify says so.
   ok(
     &dir,
@@ -1727,27 +1751,29 @@ fn nothing_waits_for_ever() {
 #[test]
 fn what_a_ninth_reviewer_found_in_recording_stays_fixed() {
   let dir = workspace("ninth");
-  // A tracked directory that cannot be gone into: refused before anything is written.
-  ok(
-    &dir,
-    "mkdir -p e/d && echo v1 > e/d/a && $NV mark . x >/dev/null && echo v2 > e/d/a && echo v2 > a.txt && $NV mark . y >/dev/null && chmod 000 e && echo v3 > a.txt",
-  );
-  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
-  ok(&dir, "chmod 755 e");
-  assert_eq!(code, 2, "{said}");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
-  ok(&dir, "$NV restore . x >/dev/null");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
-  // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
-  // wrote what came before it, then stopped half-way.
-  ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
-  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
-  ok(&dir, "chmod 755 e/d");
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("e/d"), "{said}");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
-  ok(&dir, "$NV restore . x >/dev/null");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  if permissions_bind() {
+    // A tracked directory that cannot be gone into: refused before anything is written.
+    ok(
+      &dir,
+      "mkdir -p e/d && echo v1 > e/d/a && $NV mark . x >/dev/null && echo v2 > e/d/a && echo v2 > a.txt && $NV mark . y >/dev/null && chmod 000 e && echo v3 > a.txt",
+    );
+    let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+    ok(&dir, "chmod 755 e");
+    assert_eq!(code, 2, "{said}");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
+    ok(&dir, "$NV restore . x >/dev/null");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+    // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
+    // wrote what came before it, then stopped half-way.
+    ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
+    let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+    ok(&dir, "chmod 755 e/d");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("e/d"), "{said}");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
+    ok(&dir, "$NV restore . x >/dev/null");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  }
   // A file put back with a sync's markers in it is not committed.
   ok(&dir, "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > b.txt");
   let (code, said) = code_of(&dir, "$NV commit . 'with markers' 2>&1");
@@ -1926,13 +1952,15 @@ fn what_an_eleventh_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "test -s .nv/journal && tr '\\0' ' ' < .nv/journal; true"), "");
   // A file that may not be read, changed since the state gone back to: not recorded, so not
   // restored, and the restore says so instead of saying it is done. Reported, the same.
-  ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
-  for look in ["", "--recorded"] {
-    let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
-    assert_eq!(code, 2, "{look}: {said}");
-    assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
+  if permissions_bind() {
+    ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
+    for look in ["", "--recorded"] {
+      let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
+      assert_eq!(code, 2, "{look}: {said}");
+      assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
+    }
+    assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
   }
-  assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
   // The rules of what is left out that are not in the tree: a change to them is seen without a
   // report, and reporting one is not refused.
   ok(&dir, "$NV snapshot . >/dev/null; echo '*.log' > .nv/exclude && echo l > x.log && $NV snapshot . >/dev/null");
