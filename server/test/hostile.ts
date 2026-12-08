@@ -434,6 +434,30 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   assert.equal(said.status, 409, "a file that was never at the base was merged from what the push said it was");
 }
 
+// A list merged here is held to what it would be held to if it were pushed (twenty-second round:
+// `.gitmodules` made union, one writer's `update = \` and the other's `!cmd` came together as
+// `update = !cmd`, a file every client's fsck refuses, on the ref). Not merged: the second writer
+// is told it is behind and syncs.
+{
+  const file = (s: string) => ({ bytes: text(s), id: blobIdOf(text(s)) });
+  const entry = (f: { id: Uint8Array }) => ({ mode: 0o100644, id: f.id });
+  const rules = file(".gitmodules merge=union\n");
+  const base = file('[submodule "s"]\n\turl = ./s\n\tx = 0\n\tpath = p\n');
+  const theirs = file('[submodule "s"]\n\turl = ./s\n\t!cmd\n\tpath = p\n');
+  const ours = file('[submodule "s"]\n\turl = ./s\n\tupdate = \\\n\tpath = p\n');
+  const begun = (await (await push("modules", commit(null, [{ path: text(".gitattributes"), entry: entry(rules) }, { path: text(".gitmodules"), entry: entry(base) }]), rules.bytes, base.bytes)).json()) as { commit: string };
+  assert.equal((await push("modules", commit(begun.commit, [{ path: text(".gitmodules"), entry: entry(theirs) }]), theirs.bytes)).status, 200);
+  const tipOf = async () => ((await (await fetch(`${server}/${repo}/refs/modules`)).json()) as { tip: string }).tip;
+  const before = await tipOf();
+  const statement = text(JSON.stringify({ union: [{ path: ".gitmodules", base: { mode: 0o100644, id: hex(base.id) } }], attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(rules.id) } }] }));
+  const said = await fetch(`${server}/${repo}/push/modules?commits=1&stated=1`, {
+    method: "POST",
+    body: frame(commit(begun.commit, [{ path: text(".gitmodules"), entry: entry(ours) }]), statement, ours.bytes),
+  });
+  assert.equal(said.status, 409, `a merged .gitmodules no client can check out landed: ${await said.clone().text()}`);
+  assert.equal(await tipOf(), before, "and the ref did not move");
+}
+
 // ---------------------------------------------------------------- the thirteenth round
 {
   // What follows a commit's tree and parents in Git's commit is its author, committer and message:

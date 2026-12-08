@@ -140,6 +140,57 @@ const writer = await grant(a, "writer", "write");
   }
 }
 
+// ------------------------------------------- one key under one label (twenty-second round)
+{
+  // A key granted again under a second label took the first label's place: the first was gone
+  // from the list, could not be taken back, and the key it named still opened the repository.
+  const d = `t/keys-d-${stamp}`;
+  const ann = await grant(d, "ann", "write");
+  const twice = await fetch(`${server}/${d}/keys/ann-mirror?may=read&hash=${ann.hash}`, { method: "POST" });
+  assert.equal(twice.status, 409, await twice.clone().text());
+  assert.match(await said(twice), /ann/);
+  const listed = (await (await fetch(`${server}/${d}/keys/all`)).json()) as { label: string; may: string }[];
+  assert.deepEqual(listed.map((k) => [k.label, k.may]), [["ann", "write"]]);
+  // Granted again under its own label, it is what it is said to be now.
+  assert.equal((await grant(d, "ann", "read", `&hash=${ann.hash}`)).may, "read");
+  assert.equal((await bare(`${server}/${d}/push/main`, { method: "POST", body: first(text("d\n")), key: ann.key })).status, 403);
+  assert.equal((await fetch(`${server}/${d}/keys/ann`, { method: "DELETE" })).status, 204);
+  assert.equal((await bare(`${server}/${d}/refs/main`, { key: ann.key })).status, 403, "taken back, it opens nothing");
+}
+
+// --------------------------------- reading the source taken back while an adopt's body comes
+{
+  // `adopt?from=` asked whether the key read the source before the body came, and never again:
+  // taken back meanwhile, the key still had the source's contents handed to the target, and read
+  // them there (twenty-second round).
+  const { request } = await import("node:http");
+  const [src, dst] = [`t/keys-src-${stamp}`, `t/keys-dst-${stamp}`];
+  const secret = text(`secret ${stamp}\n`);
+  assert.equal((await fetch(`${server}/${src}/push/main`, { method: "POST", body: first(secret) })).status, 200);
+  const ann = await grant(src, "ann", "read");
+  await grant(dst, "ann", "write", `&hash=${ann.hash}`);
+  const id = Array.from(blobIdOf(secret), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const u = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
+  const name = text("taken.txt");
+  const body = frame(new Uint8Array([...u(0o100644), ...u(name.length), ...name, ...blobIdOf(secret)]));
+  const at = new URL(`${server}/${dst}/adopt/trees?from=/${src}`);
+  const [status, answer] = await new Promise<[number, string]>((done, fail) => {
+    const req = request({ host: at.hostname, port: at.port, path: at.pathname + at.search, method: "POST", headers: { authorization: `Bearer ${ann.key}`, "transfer-encoding": "chunked" } }, (res) => {
+      let b = "";
+      res.on("data", (d) => (b += d));
+      res.on("end", () => done([res.statusCode!, b]));
+    });
+    req.on("error", fail);
+    req.write(body.subarray(0, 4));
+    setTimeout(async () => {
+      assert.equal((await fetch(`${server}/${src}/keys/ann`, { method: "DELETE" })).status, 204);
+      req.end(body.subarray(4));
+    }, 500);
+  });
+  assert.equal(status, 403, answer);
+  assert.equal((await bare(`${server}/${dst}/objects/${id}`, { key: ann.key })).status, 404, "nothing of the source reached the target");
+}
+
 // ------------------------------------------------------------- taken back, and made anew
 {
   assert.equal((await fetch(`${server}/${a}/keys/writer`, { method: "DELETE" })).status, 204);

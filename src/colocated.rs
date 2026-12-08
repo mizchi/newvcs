@@ -1052,11 +1052,16 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       .filter(|(status, _)| status != b"D")
       .map(|(_, path)| path)
       .filter(|staged| {
+        let below = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
         changed.iter().any(|(path, entry)| {
-          entry.is_some_and(|e| !e.is_dir()) && {
-            let name = git_name(&dir, path);
-            staged.len() > name.len() && staged.starts_with(&name) && staged[name.len()] == b'/'
-          }
+          let name = git_name(&dir, path);
+          // Under a path nv makes a file, or removes: the pathspec of the removal names what is
+          // below it too (twenty-second round: `a` made a directory by the developer, `a/k`
+          // staged, the directory gone, and nv's removal of `a` took `a/k` out of the index).
+          (entry.is_none_or(|e| !e.is_dir()) && below(staged, &name))
+          // Or a file staged where nv has a directory and writes below it: Git's index cannot have
+          // both (twenty-second round: a staged `d`, and the agent's `d/e`).
+          || (entry.is_some() && below(&name, staged))
         })
       })
       .map(|path| String::from_utf8_lossy(path).into_owned())
@@ -1064,7 +1069,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     if !under.is_empty() {
       under.sort();
       return Err(format!(
-        "these are staged in Git's index under a directory that is a file now, and committing the file would take them out of the index: {}\nCommit or unstage them with Git, and `nv commit` again. Nothing was touched.",
+        "these are staged in Git's index where a path went between file and directory, and committing nv's change would take them out of the index: {}\nCommit or unstage them with Git, and `nv commit` again. Nothing was touched.",
         under.join(", ")
       ));
     }
@@ -1279,6 +1284,10 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // of its own: whoever kills this command (a tool's time limit) does not leave a commit made and
   // an index that has not heard of it.
   let log_from = log_mark(&dir);
+  // A note an earlier step left of the commit it made, that nothing took in because Git went back
+  // to where nv stood (`git reset --soft`): not this step's commit, and read after it as if it
+  // were (twenty-second round: a commit the hook refused named the earlier one, exit 0).
+  let _ = std::fs::remove_file(meta(&dir, PUBLISHED));
   let committed = {
     use std::os::unix::process::CommandExt;
     let mut step = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -1846,6 +1855,11 @@ pub fn publish_step(args: &[String]) -> i32 {
   let log_from = log_mark(dir);
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
+  // Whether Git ended of itself and said it made no commit: then it made none, whatever HEAD's log
+  // says (twenty-second round: Git lets go of the index before its hook runs, and a commit of the
+  // developer's, a hook's own, or an amend that moved HEAD meanwhile made Git fail to lock HEAD;
+  // the first commit in the log was theirs, and nv named it as its own).
+  let refused = matches!(&ran, Ok(status) if status.code().is_some_and(|code| code != 0));
   let code = match ran {
     Ok(status) => status.code().unwrap_or(2),
     Err(why) => {
@@ -1855,7 +1869,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
-  let made = made_by_commit(dir, before, log_from, code, after.as_deref(), message);
+  let made = if refused { None } else { made_by_commit(dir, before, log_from, code, after.as_deref(), message) };
   crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
   if let Some(made) = made {
     // The commit is nv's, whoever lives to take it in.
@@ -1933,7 +1947,9 @@ fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Opt
         let (ids, said) = (&line[..tab], &line[tab + 1..]);
         let mut ids = ids.splitn(3, |&b| b == b' ');
         let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
-        if said.starts_with(b"commit") {
+        // nv's commit is a commit, or the first; never an amend, a merge or a cherry-pick of a
+        // hook's (`commit (amend)`, `commit (merge)`).
+        if said.starts_with(b"commit:") || said.starts_with(b"commit (initial):") {
           return Some(String::from_utf8_lossy(made).into_owned());
         }
       }
@@ -2231,6 +2247,16 @@ pub fn adopt(root: &Path) -> Result<String> {
   let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
   // How the file was found, so that taking nv out again can leave it exactly so.
   let mut found = None;
+  let linked = std::fs::symlink_metadata(&exclude).is_ok_and(|m| m.file_type().is_symlink());
+  if linked && !listed.lines().any(|line| line.trim() == EXCLUDED) {
+    // A file of patterns shared through a link is not written through, nor replaced by a copy
+    // that no longer follows it (twenty-second round: adopt replaced the link, and undo left the
+    // copy). Refused before anything is written.
+    let to = std::fs::read_link(&exclude).map(|to| to.display().to_string()).unwrap_or_default();
+    return Err(format!(
+      ".git/info/exclude is a link (to {to}), and nv neither writes through it nor replaces it. Nothing was touched. Add the line `{EXCLUDED}` to the file it leads to, or make .git/info/exclude a file of its own, and `nv adopt` again"
+    ));
+  }
   if !listed.lines().any(|line| line.trim() == EXCLUDED) {
     let info = exclude.parent().expect("in .git");
     found = Some(match (info.is_dir(), exclude.exists()) {
@@ -2279,7 +2305,9 @@ pub fn unadopt(root: &Path) -> Result<String> {
   }
   let _ = crate::watch::stop(root);
   let exclude = root.join(".git").join("info").join("exclude");
-  if let Ok(listed) = std::fs::read_to_string(&exclude) {
+  // A link is left as it is: nv never wrote through one.
+  let linked = std::fs::symlink_metadata(&exclude).is_ok_and(|m| m.file_type().is_symlink());
+  if let Ok(listed) = std::fs::read_to_string(&exclude).map_err(drop).and_then(|listed| if linked { Err(()) } else { Ok(listed) }) {
     let found = std::fs::read_to_string(meta(root, "git-exclude-before")).unwrap_or_default();
     let ours = format!("{EXCLUDED}\n");
     // As it was found, to the byte, when nothing but nv's line was added since.

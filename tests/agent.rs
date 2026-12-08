@@ -2859,3 +2859,37 @@ fn a_reported_path_beyond_a_link_answers_for_the_link() {
   ok(&dir, "$NV record . via/f && $NV snapshot . --recorded >/dev/null");
   assert_eq!(ok(&dir, "$NV since . '~1' --recorded"), "M real/f\nA via");
 }
+
+/// A restore cut short after a directory became a link to one outside the workspace: finished, it
+/// looks at the link and not at what it leads to (twenty-second round: the file beyond the link was
+/// read into the state said to keep what was on disk, and a restore and a commit published it).
+#[test]
+fn a_restore_finished_does_not_read_beyond_a_link() {
+  let root = fresh("restore-finish-link");
+  ok(&root, "mkdir elsewhere && echo outside > elsewhere/x.txt");
+  let dir = root.join("ws");
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "$NV git init -q -b main . && echo a1 > a.txt && mkdir d && echo x1 > d/x.txt && $NV git add -A && $NV git commit -q -m base");
+  let state = id_of(&ok(&dir, "echo a2 > a.txt && $NV snapshot ."));
+  ok(&dir, "rm -r d && ln -s ../elsewhere d");
+  let out = sh_with(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"), "");
+  assert_eq!(out.status.code(), Some(137), "killed where the note is written: {}", text(&out));
+  let finished = ok(&dir, &format!("$NV restore . {state}"));
+  assert_eq!(ok(&dir, "cat d/x.txt"), "x1");
+  assert_eq!(ok(&root, "cat elsewhere/x.txt"), "outside", "nothing beyond the link was written");
+  // What was kept is the link, and nothing that was read through it.
+  let kept =
+    finished.split("kept as ").nth(1).map(|rest| rest.split_whitespace().next().unwrap().trim_end_matches(['.', ',', ')']).to_string());
+  for id in kept.into_iter().chain(ok(&dir, "$NV log . | awk '{print $3}'").lines().map(str::to_string)) {
+    let listed = sh_with(&dir, &format!("$NV since . {id} 2>&1; $NV git show {id}:d/x.txt 2>&1"), "");
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("outside"), "{id}: {}", text(&listed));
+    let back = sh_with(
+      &root,
+      &format!(
+        "rm -rf kept && $NV checkout ws/.nv/store {id} kept >/dev/null 2>&1 && {{ [ -L kept/d ] || cat kept/d/x.txt 2>/dev/null; }}"
+      ),
+      "",
+    );
+    assert_ne!(String::from_utf8_lossy(&back.stdout), "outside\n", "the state {id} holds what was beyond the link");
+  }
+}

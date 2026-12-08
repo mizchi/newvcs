@@ -26,9 +26,13 @@ import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, hex, idOf, MAX_PATH, pathOk, refBeside } from "./commit.ts";
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellNames, type Sql, unspell } from "./live.ts";
+import { TAKEN_BACK } from "./body.ts";
 
 /// What a key may do in a repository. Writing includes reading.
 export type May = "read" | "write";
+
+/// Whether what a key may do is enough for what it asks.
+export const enough = (has: May | null, needs: May) => has === "write" || (has === "read" && needs === "read");
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
 /// in an object of its own when `pack` is null.
@@ -124,9 +128,24 @@ export class Repo extends DurableObject<Env> {
   }
 
   /// A key under a label, in place of the one the label had: the old one opens nothing from here on.
-  grant(label: string, hash: string, may: May): void {
+  /// A key is under one label: granted under a second, it would take the first one's place unsaid,
+  /// and the first could no longer be taken back (twenty-second round). The label it has already,
+  /// where it has another, and nothing is granted.
+  grant(label: string, hash: string, may: May): string | null {
     this.schema();
-    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
+    const sql = this.ctx.storage.sql;
+    const [other] = sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ? AND label != ?", hash, label).toArray();
+    if (other) return other.label;
+    sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
+    return null;
+  }
+
+  /// Refuse, as a key taken back, a request whose key no longer may do what it asks. Asked in the
+  /// same synchronous step as the write it guards, so that a key taken back before the write is
+  /// refused by it, however long the request took to get here (twenty-second round: a push whose
+  /// body had come, checked, landed after its key was taken back). `null` is the server's own key.
+  private hold(asker: string | null, needs: May): void {
+    if (asker !== null && !enough(this.may(asker), needs)) throw new Error(TAKEN_BACK);
   }
 
   /// Whether there was a key under that label to take back.
@@ -178,7 +197,7 @@ export class Repo extends DurableObject<Env> {
   ///
   /// Sent again, a push that landed gets the answer it got: a writer that
   /// never heard back can simply repeat it.
-  push(ref: string, chain: Uint8Array[], after: number | null, contents: Placed[] = []): PushResult {
+  push(ref: string, chain: Uint8Array[], after: number | null, contents: Placed[] = [], asker: string | null = null): PushResult {
     this.schema();
     const sql = this.ctx.storage.sql;
     const commits = chain.map(decode);
@@ -194,6 +213,7 @@ export class Repo extends DurableObject<Env> {
     const dirs = commits.flatMap((commit) => commit.changes.flatMap((c) => (c.entry?.mode === MODE_DIR ? [c.entry.id] : [])));
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
       // The contents are in the bucket already. Whatever becomes of the commits, the repository has them.
       this.place(contents);
       if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
@@ -459,13 +479,23 @@ export class Repo extends DurableObject<Env> {
   /// Land what the server merged for a push: `merged` is the push's chain made again on the tip
   /// the plan was made at, with the union paths' merged contents, which are in `contents`.
   /// `{ moved: true }` if the ref moved since, for the merge to be made again.
-  landMerged(ref: string, chain: Uint8Array[], merged: Uint8Array[], tipSeq: number, unionPaths: string[], contents: Placed[], after: number | null): PushResult | { moved: true } {
+  landMerged(
+    ref: string,
+    chain: Uint8Array[],
+    merged: Uint8Array[],
+    tipSeq: number,
+    unionPaths: string[],
+    contents: Placed[],
+    after: number | null,
+    asker: string | null = null,
+  ): PushResult | { moved: true } {
     this.schema();
     const sql = this.ctx.storage.sql;
     const commits = chain.map(decode);
     const remade = merged.map(decode);
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at || at.seq !== tipSeq) return { moved: true as const };
       this.place(contents);
@@ -570,8 +600,9 @@ export class Repo extends DurableObject<Env> {
   }
 
   /// Note where contents are. One that is placed already stays where it is.
-  place(contents: Placed[]): void {
+  place(contents: Placed[], asker: string | null = null): void {
     this.schema();
+    this.hold(asker, "write");
     const sql = this.ctx.storage.sql;
     for (const c of contents) {
       // How it is kept goes with where it is kept: of a content placed already, neither changes.
@@ -668,6 +699,35 @@ export class Repo extends DurableObject<Env> {
   linksSound(dirs: Uint8Array[]): void {
     this.schema();
     for (const id of dirs) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO links_checked (id) VALUES (?)", id);
+  }
+
+  /// Directories handed over, at once: the contents taken over with them, the trees themselves,
+  /// what each holds, and that each is a tree. One step, so that nobody sees a tree placed and
+  /// not yet known for one (twenty-second round: a push in between gave a file a directory's id).
+  adopt(
+    asker: string | null,
+    theirs: Placed[],
+    fresh: Placed[],
+    trees: { id: Uint8Array; entries: { name: string; child: Uint8Array; dir: boolean; gitlink: boolean; link: boolean }[]; deepest: number; files: number; linked: boolean }[],
+  ): void {
+    this.schema();
+    this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      this.markTrees(trees.map((t) => t.id));
+      this.place(theirs);
+      this.place(fresh);
+      for (const t of trees) this.describe(t.id, t.entries, t.deepest, t.files, t.linked);
+    });
+  }
+
+  /// Of these ids, where the contents are that are files and not directories: for another
+  /// repository to take over, by a key that reads this one now (twenty-second round: the key was
+  /// asked before the request's body came, and a key taken back meanwhile still took them).
+  takeOver(asker: string | null, ids: Uint8Array[]): Placed[] {
+    this.schema();
+    if (asker !== null && !enough(this.may(asker), "read")) throw new Error(TAKEN_BACK);
+    const dirs = this.trees(ids);
+    return this.where(ids).filter((c) => !dirs.has(hex(c.id)));
   }
 
   /// Note that these objects are directories: handed over as trees, and read as trees.

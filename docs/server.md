@@ -230,7 +230,10 @@ reads anything else of the request.
   their SHA-256, under the label. `nv keys <url>` lists labels and what
   each may do; `nv revoke <url> <label>` takes one back, and the next
   request with it is refused; granting a label again replaces its key.
-  A key opens nothing in a repository it was not given.
+  A key opens nothing in a repository it was not given. A key has one
+  label in a repository: granting it under a second is refused (409,
+  naming the first), as the second took the first's place and the first
+  could then not be taken back (twenty-second round).
 - **The same key for a second repository**: `nv grant <url> <label>
   read|write <url-of-the-other>` gives the key that has the label there
   the label here too, by its hash. That is how one person has one key
@@ -522,4 +525,10 @@ What the fifteenth round's server reviewer asked to have written down:
   where no key has that label. A request it began whose body was still
   coming is asked about its key again once the body has come, and refused
   (403) before anything is made of it (twentieth round: a push begun
-  before the key was taken back landed after).
+  before the key was taken back landed after). The question is asked
+  again inside the repository's own transaction, with the write it
+  allows: a push, a merge the server lands, contents put, and an
+  adoption, which also asks again whether the key reads the repository
+  it takes contents over from (twenty-second round: a key taken back
+  between the first question and the write still landed a push, and
+  still had another repository's contents handed over).

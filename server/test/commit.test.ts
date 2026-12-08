@@ -171,3 +171,49 @@ test("a ref is taken beside another only where a file system folding case could 
     assert.equal(refBeside(one!, other!), null, `${one} beside ${other}`);
   }
 });
+
+test("a commit of deep paths costs its bytes, not their prefixes over again", () => {
+  // Twenty-second round: each directory on the way of each path was folded again from the root,
+  // 22 ms for a path of 512 parts, and two minutes of the server's time for a megabyte.
+  const t = new TextEncoder();
+  const id = new Uint8Array(32);
+  const rest = t.encode("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n");
+  const deep = (n: number, name: (i: number, j: number) => string) =>
+    encode({
+      parents: [],
+      rest,
+      changes: Array.from({ length: n }, (_, i) => {
+        let path = "";
+        for (let j = 0; path.length < 1010; j++) path += name(i, j) + "/";
+        return { path: t.encode((path + i.toString(36)).slice(0, 1024)), entry: { mode: 0o100644, id } };
+      }),
+    });
+  for (const [what, bytes] of [
+    ["one name, over and over", deep(400, () => "a")],
+    ["no name twice", deep(400, (i, j) => `${i.toString(36)}.${j.toString(36)}`)],
+  ] as const) {
+    const start = performance.now();
+    assert.equal(decode(bytes).changes.length, 400);
+    const ms = performance.now() - start;
+    assert.ok(ms < 5000, `${what}: ${bytes.length} bytes took ${ms.toFixed(0)} ms`);
+  }
+  // And the folding still finds two spellings of one directory deep down.
+  const twice = encode({
+    parents: [],
+    rest,
+    changes: [
+      { path: t.encode("a/".repeat(300) + "Dir/x"), entry: { mode: 0o100644, id } },
+      { path: t.encode("a/".repeat(300) + "dir/y"), entry: { mode: 0o100644, id } },
+    ],
+  });
+  assert.throws(() => decode(twice), /differ only in case/);
+  const below = encode({
+    parents: [],
+    rest,
+    changes: [
+      { path: t.encode("a/".repeat(300) + "f"), entry: { mode: 0o100644, id } },
+      { path: t.encode("a/".repeat(300) + "f/g"), entry: { mode: 0o100644, id } },
+    ],
+  });
+  assert.throws(() => decode(below), /a path and something below it/);
+});

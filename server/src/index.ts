@@ -81,11 +81,11 @@
 // knowing an id is not having the content.
 
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } from "./commit.ts";
-import { BodyRefused, type Bounds, guarded, readBody, saidLength, takenBack } from "./body.ts";
+import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { type Attested, type Landed, type May, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { type Attested, enough, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
@@ -319,7 +319,15 @@ async function read(env: Env, placed: Placed[]): Promise<Map<string, Uint8Array>
 /// refused, and its writer syncs. Made again if the ref moved meanwhile: as often as other writers'
 /// pushes landing at the same moment take for it to land, within a bound (thirteenth round: with a
 /// dozen at once, three tries refused half of them).
-async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: string, chain: Uint8Array[], attested: Attested, after: number | null): Promise<Landed | null> {
+async function mergeOnServer(
+  env: Env,
+  repo: DurableObjectStub<Repo>,
+  ref: string,
+  chain: Uint8Array[],
+  attested: Attested,
+  after: number | null,
+  bearer: string | null,
+): Promise<Landed | null> {
   for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
     if (attempt > 0) await new Promise((done) => setTimeout(done, Math.random() * 5 * attempt));
     const plan = await repo.unionPlan(ref, chain, attested);
@@ -347,6 +355,7 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
     const sentBefore = new Map(plan.paths.map((p) => [p.path, p.base === null ? new Uint8Array() : of(p.base)]));
     const madeBefore = new Map(plan.paths.map((p) => [p.path, of(p.theirs)]));
     let previous = unhex(plan.tip);
+    let refused = false;
     for (const [i, commit] of commits.entries()) {
       const changes = commit.changes.map((c) => {
         const path = new TextDecoder().decode(c.path);
@@ -354,6 +363,11 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
         if (!p || !c.entry) return c;
         const ours = of(p.chain[i]!);
         const mergedBytes = merger.mergeUnion(sentBefore.get(path)!, ours, madeBefore.get(path)!);
+        // What is merged here is held to what it would be held to, pushed: lines of two writers
+        // that Git's fsck takes each alone can come together as a file it refuses (twenty-second
+        // round: `update = \` and `!cmd` made `update = !cmd` in `.gitmodules`).
+        const kind = dotfile(path.split("/").pop()!);
+        if (kind && contentSaid(path, kind, mergedBytes)) refused = true;
         sentBefore.set(path, ours);
         madeBefore.set(path, mergedBytes);
         contents.push(mergedBytes);
@@ -363,6 +377,7 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
       made.push(encoded);
       previous = idOf(encoded);
     }
+    if (refused) return null;
     const placed: Placed[] = [];
     if (contents.length > 0) {
       const [pack, at] = packed(contents);
@@ -370,7 +385,7 @@ async function mergeOnServer(env: Env, repo: DurableObjectStub<Repo>, ref: strin
       contents.forEach((c, i) => placed.push({ id: blobId(c), pack: packId, at: at[i]!, length: c.length }));
       await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
     }
-    const landed = await repo.landMerged(ref, chain, made, plan.tipSeq, plan.paths.map((p) => p.path), placed, after);
+    const landed = await repo.landMerged(ref, chain, made, plan.tipSeq, plan.paths.map((p) => p.path), placed, after, bearer);
     if ("moved" in landed) continue;
     if (landed.status !== "updated" && landed.status !== "rebased") return null;
     return { ...landed, merged: plan.paths.map((p) => p.path) };
@@ -401,7 +416,6 @@ async function asker(request: Request, env: Env): Promise<{ admin: boolean; hash
 }
 
 /// Whether a key that may do `has` may do `needs`.
-const enough = (has: May | null, needs: May) => has === "write" || (has === "read" && needs === "read");
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -470,6 +484,8 @@ export default {
       const who = await asker(request, env);
       if (who instanceof Response) return who;
       const reading = async (stub: DurableObjectStub<Repo>) => who.admin || enough(await stub.may(who.hash), "read");
+      // Who asks, as the repository's own writes ask again whether they still may: `null` for the server's key.
+      const bearer = who.admin ? null : who.hash;
       if (what === "keys") {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
@@ -483,12 +499,13 @@ export default {
         const known = url.searchParams.get("hash");
         if (known !== null) {
           if (!/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
-          await repo.grant(arg, known, may);
+          const other = await repo.grant(arg, known, may);
+          if (other !== null) return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
           return json({ label: arg, may, hash: known });
         }
         const key = `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}`;
         const hash = await keyHash(key);
-        await repo.grant(arg, hash, may);
+        if ((await repo.grant(arg, hash, may)) !== null) throw new Error("a key just made is under another label already");
         return json({ label: arg, may, hash, key });
       }
       const writes = (request.method === "POST" && (what === "push" || what === "adopt")) || (request.method === "PUT" && what === "objects");
@@ -516,6 +533,8 @@ export default {
           if (!Number.isInteger(count) || count < 1 || all.length < count) return json({ error: "a push carries a commit" }, 400);
           // Their own bytes: a view into the request would take the whole request along to the object.
           const commits = all.slice(0, count).map((bytes) => bytes.slice());
+          // Each decoded, and so checked, once here: what follows asks the decoded commits.
+          const decoded = commits.map(decode);
           const stated = url.searchParams.get("stated") === "1";
           let attested: Attested | null = null;
           if (stated) {
@@ -561,16 +580,16 @@ export default {
           const sentOf = (c: Sent) => (c.raw === undefined ? c.stored : unpack(c.stored, c.raw)!);
           // A link is written where its content says it leads, by every client that syncs: a target
           // no file system takes would leave the ref one nobody can sync (thirteenth round).
-          const links = commits.flatMap((bytes) => decode(bytes).changes.flatMap((c) => (c.entry?.mode === MODE_LINK ? [c.entry.id] : [])));
+          const links = decoded.flatMap((commit) => commit.changes.flatMap((c) => (c.entry?.mode === MODE_LINK ? [c.entry.id] : [])));
           // And the links below a directory set whole, however their contents came: checked where
           // the directory comes into the ref, not where a content comes in, as the same bytes may be
           // any file's (fourth pass: a note of them refused honest files, and missed adoption).
-          const dirs = commits.flatMap((bytes) => decode(bytes).changes.flatMap((c) => (c.entry?.mode === MODE_DIR ? [c.entry.id] : [])));
+          const dirs = decoded.flatMap((commit) => commit.changes.flatMap((c) => (c.entry?.mode === MODE_DIR ? [c.entry.id] : [])));
           // What a push sets whole is bounded as a whole: many directories set to one large tree
           // hold its files many times over (sixth pass: 64 of 2^22 each, in 3 KB).
           if (dirs.length > 0) {
             const sums = await repo.sumsOf(dirs);
-            const set = commits.flatMap((bytes) => decode(bytes).changes.flatMap((c) => (c.entry?.mode === MODE_DIR ? [c.entry.id] : [])));
+            const set = decoded.flatMap((commit) => commit.changes.flatMap((c) => (c.entry?.mode === MODE_DIR ? [c.entry.id] : [])));
             const total = set.reduce((n, id) => n + (sums.get(hex(id))?.files ?? 0), 0);
             if (total > MAX_FILES) return json({ error: `the directories this push sets hold more than ${MAX_FILES} files` }, 400);
           }
@@ -583,14 +602,18 @@ export default {
             for (const id of links) {
               const here = sent.get(hex(id));
               const target = here ? sentOf(here) : stored.get(hex(id));
-              if (target && !linkOk(target)) return json({ error: "a link leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
+              // One not here to be checked is not let by: it may come by another request before
+              // the push lands, unchecked (twenty-second round). A push lands only with every
+              // content it names, so it is refused as it would be then.
+              if (!target) return json({ error: "the commit names contents this repository was not sent" }, 400);
+              if (!linkOk(target)) return json({ error: "a link leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
             }
           }
           // A file Git reads, `.gitmodules` or `.gitattributes`, is held to what Git's fsck holds it
           // to (round 20: a submodule's `url` that is an option was taken, and so was an attributes
           // line Git ignores): the history is exported to Git, and a remote that checks refuses it.
-          const gitReads = commits.flatMap((bytes) =>
-            decode(bytes).changes.flatMap((c) => {
+          const gitReads = decoded.flatMap((commit) =>
+            commit.changes.flatMap((c) => {
               const path = new TextDecoder().decode(c.path);
               const kind = c.entry && (c.entry.mode & 0o170000) === 0o100000 ? dotfile(path.split("/").pop()!) : null;
               return kind && c.entry ? [{ path, kind, id: c.entry.id }] : [];
@@ -603,7 +626,8 @@ export default {
             for (const r of gitReads) {
               const here = sent.get(hex(r.id));
               const bytes = here ? sentOf(here) : stored.get(hex(r.id));
-              const said = bytes ? contentSaid(r.path, r.kind, bytes) : null;
+              if (!bytes) return json({ error: "the commit names contents this repository was not sent" }, 400);
+              const said = contentSaid(r.path, r.kind, bytes);
               if (said) return json({ error: `${said}; a Git remote that checks what it is pushed refuses it` }, 400);
             }
           }
@@ -613,9 +637,9 @@ export default {
             const known = new Set((await repo.where(below.links)).map((c) => hex(c.id)));
             if (below.links.every((id) => sent.has(hex(id)) || known.has(hex(id)))) await repo.linksSound(below.walked);
           }
-          const result = await repo.push(arg, commits, after, placed);
+          const result = await repo.push(arg, commits, after, placed, bearer);
           if (result.status === "conflict" && attested) {
-            const merged = await mergeOnServer(env, repo, arg, commits, attested, after);
+            const merged = await mergeOnServer(env, repo, arg, commits, attested, after, bearer);
             if (merged) return withContents({ ...merged, since: steps(merged.since) }, merged.since, contents);
           }
           if (result.status === "conflict" || result.status === "unknown-base") return json(result, 409);
@@ -716,15 +740,15 @@ export default {
           const had = await has(files);
           let missing = files.filter((id) => !had.has(hex(id)));
           let adopted = 0;
+          let theirs: Placed[] = [];
           const from = source;
           if (from && missing.length > 0) {
             const source = repos.get(repos.idFromName(from));
-            // A file's content, not a directory: what the source repository was handed as one stays one.
-            const dirs = await source.trees(missing);
-            const theirs = (await source.where(missing)).filter((c) => !dirs.has(hex(c.id)));
+            // A file's content, not a directory: what the source repository was handed as one stays
+            // one. Asked of the source by the key as it is now, not as it was before the body came.
+            theirs = await source.takeOver(bearer, missing);
             const links = new Set(linkIds.map(hex));
             if (await badLink(theirs.filter((c) => links.has(hex(c.id))))) return linkRefused();
-            await repo.place(theirs);
             adopted = theirs.length;
             const taken = new Set(theirs.map((c) => hex(c.id)));
             missing = missing.filter((id) => !taken.has(hex(id)));
@@ -732,25 +756,28 @@ export default {
           // Those whose content is still to come are checked when a push sets a directory holding them.
           const known = await has(trees.map((t) => t.id));
           const fresh = trees.filter((t) => !known.has(hex(t.id)));
+          let placedTrees: Placed[] = [];
           if (fresh.length > 0) {
             const [pack, at] = packed(fresh.map((t) => t.bytes));
             const packId = hash(pack);
             await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
-            await repo.place(fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.bytes.length })));
+            placedTrees = fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.bytes.length }));
           }
-          // Each of them a directory from now on, with what it holds and how deep it goes.
+          // Each of them a directory from now on, with what it holds and how deep it goes: in one
+          // step with the contents taken over and the trees placed, by a key that still may.
           const names = new TextDecoder();
-          for (const t of trees) {
-            const entries = t.entries.map((e) => ({
-              name: names.decode(e.name),
-              child: e.id,
-              dir: e.mode === MODE_DIR,
-              gitlink: e.mode === MODE_GITLINK,
-              link: e.mode === MODE_LINK,
-            }));
-            await repo.describe(t.id, entries, deepest.get(hex(t.id))!, fileCount.get(hex(t.id))!, linkBelow.get(hex(t.id))!);
-          }
-          await repo.markTrees(trees.map((t) => t.id));
+          await repo.adopt(
+            bearer,
+            theirs,
+            placedTrees,
+            trees.map((t) => ({
+              id: t.id,
+              entries: t.entries.map((e) => ({ name: names.decode(e.name), child: e.id, dir: e.mode === MODE_DIR, gitlink: e.mode === MODE_GITLINK, link: e.mode === MODE_LINK })),
+              deepest: deepest.get(hex(t.id))!,
+              files: fileCount.get(hex(t.id))!,
+              linked: linkBelow.get(hex(t.id))!,
+            })),
+          );
           return json({ adopted, missing: missing.map(hex) });
         }
         if (what === "fetch" && arg === "trees") {
@@ -830,7 +857,7 @@ export default {
             await env.OBJECTS.delete(arriving);
           }
           if (still && !(await still())) throw takenBack();
-          await repo.place([{ id, pack: null, at: 0, length }]);
+          await repo.place([{ id, pack: null, at: 0, length }], bearer);
           return new Response(null, { status: 204 });
         }
         const [placed] = await repo.where([id]);
@@ -863,6 +890,9 @@ export default {
       return json({ error: `unknown operation ${what}` }, 404);
     } catch (error) {
       if (error instanceof BodyRefused) return json({ error: error.message }, error.status);
+      // Refused by the repository itself, in the step that would have written: the error crosses
+      // to here as its message.
+      if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }
   },

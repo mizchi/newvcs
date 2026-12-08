@@ -2301,9 +2301,12 @@ fn compare_at(
     _ => read_content(full, &meta)?,
   };
   let mode = as_git_mode(mode, known.map(|k| k.entry.mode), found.modes);
-  // As it is first: most files are stored as they are on disk. Then as its rules say it is stored.
+  // As it is first: most files are stored as they are on disk. Then as its rules say it is stored,
+  // even where the bytes are the very ones stored: rules that came since may store them otherwise,
+  // and then the file is changed, as Git has it once it reads the file again (twenty-second round:
+  // a file stored with CRLF and since said to be `text` was taken as clean, and committed so).
   let mut same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
-  if !same && mode != MODE_LINK {
+  if (!same || !eols.none()) && mode != MODE_LINK {
     let how = eols.how(path);
     let stored = eols.to_store_at(path, &bytes, known.map(|k| k.entry.id));
     if let Some(warning) = crate::eol::round_trip_warning(how, &bytes, stored.as_deref()) {
@@ -3406,6 +3409,16 @@ pub fn cut_short(ws: &Workspace) -> Option<CutShort> {
   Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside") })
 }
 
+/// Give up a restore cut short: its note goes, and what it wrote stays as files on disk, to be
+/// recorded as any edit is. Only where finishing it would undo what came since.
+fn give_up_restore(ws: &Workspace) -> Result<()> {
+  match std::fs::remove_file(restoring(ws)) {
+    Ok(()) => crate::sync_dir(&ws.root.join(META)).map_err(|e| format!("{}: {e}", ws.root.join(META).display())),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(format!("{}: {e}", restoring(ws).display())),
+  }
+}
+
 pub fn cut_short_said(cut: &CutShort) -> String {
   if cut.aside {
     "a `nv restore <dir> pushed` was cut short while it was writing files here: `nv restore <dir> pushed` finishes it, and nothing is recorded until then".to_string()
@@ -4277,12 +4290,16 @@ pub struct Restored {
 /// file the two states agree on, then stays as it is on disk.
 pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
   // A restore cut short is finished first, from its note, and asked whether it may go there
-  // when it began; another is not begun over it.
-  if let Some(cut) = cut_short(ws) {
+  // when it began; another is not begun over it. Beside Git, Git may have moved since: asked
+  // again, below, as a restore begun now would be.
+  let cut = cut_short(ws);
+  if let Some(cut) = &cut {
     if cut.aside || cut.target != target {
-      return Err(cut_short_said(&cut));
+      return Err(cut_short_said(cut));
     }
-    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+    if !crate::colocated::shared(&ws.root) {
+      return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+    }
   }
   // A state is somewhere to go back to when it stands on where the workspace is, or on a commit
   // this workspace made itself and has since built on. A state that stands on anything else (what
@@ -4350,6 +4367,17 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         store.dir.display(),
         hex(&target)
       );
+      // A restore to it, cut short, and Git moved before it was finished: given up, its files
+      // as the restore and Git left them, and nothing waits on it any more (twenty-second round:
+      // finished, it wrote the state over what Git had committed, and the next commit undid it).
+      if let Some(cut) = &cut {
+        give_up_restore(ws)?;
+        let kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
+        return Err(format!(
+          "a restore to {} was cut short, and Git has moved since (a commit, a pull, a merge, another branch): finishing it would undo, in the next commit, what Git's commits did. It is given up, and the files are as it and Git left them.{kept}\nTo see what that state had: nv since <dir> <state>\n{beside}",
+          &hex(&target)[..12]
+        ));
+      }
       return Err(if crate::colocated::shared(&ws.root) {
         format!(
           "that state is from before Git moved this directory to other commits (a pull, a merge, another branch, a commit made with Git). Going back to its files would undo, in the next commit, what those commits did.\nTo see what that state had: nv since <dir> <state>\n{beside}\nTo go back to it and what it stood on, move Git there first (git switch, git reset), then restore."
@@ -4377,6 +4405,9 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         return restore_noted(store, ws, target, author, look, Going::State, Some(*stood_on));
       }
     }
+  }
+  if let Some(cut) = cut {
+    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
   }
   restore_across(store, ws, target, author, look)
 }
@@ -4614,6 +4645,12 @@ fn restore_noted(
   if resuming {
     let mut edited: Vec<(Vec<u8>, Option<Entry>)> = Vec::new();
     for (path, entry) in &changes {
+      // Beyond a link is not the workspace's: the link itself is a change of its own here, and
+      // what it leads to is nobody's edit (twenty-second round: a file outside the workspace was
+      // read through a directory made a link, and kept as what was on disk).
+      if link_on_the_way(&ws.root, path).is_some() {
+        continue;
+      }
       let full = ws.root.join(to_path(path));
       let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
       if !meta.is_file() && !meta.file_type().is_symlink() {
@@ -6758,7 +6795,8 @@ fn recorded_as(full: &Path, path: &[u8], known: Option<Entry>, eols: &mut Eols, 
   let (mode, bytes) = read_content(full, &meta).ok()?;
   let mode = as_git_mode(mode, known.map(|k| k.mode), modes);
   let as_is = Entry { mode, id: object_id(Kind::Blob, &bytes) };
-  if known == Some(as_is) || mode == MODE_LINK {
+  // The bytes stored are what the rules store now, or the file is not what was stored (as `compare_at`).
+  if (known == Some(as_is) && eols.none()) || mode == MODE_LINK {
     return Some(as_is);
   }
   Some(eols.to_store_at(path, &bytes, known.map(|k| k.id)).map_or(as_is, |stored| Entry { mode, id: object_id(Kind::Blob, &stored) }))

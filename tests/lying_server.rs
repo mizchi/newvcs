@@ -25,6 +25,10 @@ type Lie = Box<dyn Fn(&str, &str, u16, &[u8]) -> Option<(u16, Vec<u8>)> + Send>;
 /// The body of the request a lie is answering, for a lie that depends on what was asked.
 static REQUEST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
+/// Requests answered with a status and never passed on, each once: `(part of the path, status)`.
+/// The part names the repository, as tests run at once through servers that share this.
+static UNSENT: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+
 /// A server on a port of its own, passing requests on to `real` and answering as `lie` says.
 fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -58,6 +62,16 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
         }
         let mut body = vec![0; length];
         let _ = reader.read_exact(&mut body);
+        let unsent = {
+          let mut unsent = UNSENT.lock().unwrap();
+          let at = unsent.iter().position(|(part, _)| format!("{method} {path}").contains(part.as_str()));
+          at.map(|at| unsent.remove(at).1)
+        };
+        if let Some(status) = unsent {
+          let mut stream = stream;
+          let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n");
+          return;
+        }
         let request = ureq::request(&method, &format!("{real}{path}"));
         let request = match &key {
           Some(key) => request.set("Authorization", key),
@@ -623,4 +637,55 @@ fn a_gitmodules_git_refuses_is_refused_at_a_sync_and_nothing_is_written() {
   assert!(said.contains("fsck") && said.contains(".gitmodules"), "{said}");
   assert!(!dir.join("b/.gitmodules").exists());
   ok(&dir, "echo more >> b/README && $NV commit b more >/dev/null");
+}
+
+/// Twenty-second round (many writers): one answer of 503 from a server that is busy, to the
+/// question where the ref is or where the workspace stands on it, was said as "the ref's history
+/// does not reach any commit of this workspace", with a clone into a new workspace for advice.
+/// A server that did not answer is said to have not answered, and the next try goes on.
+#[test]
+fn a_server_that_did_not_answer_where_the_ref_is_is_not_taken_for_another_history() {
+  let Some((dir, real)) = setup("busy-place") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  for (asked, what) in [("GET", "refs"), ("POST", "locate")] {
+    let ws = format!("b-{what}");
+    ok(&dir, &format!("$NV import seed st-{ws} >/dev/null && $NV checkout st-{ws} HEAD {ws} >/dev/null && $NV remote {ws} {url} main"));
+    ok(&dir, &format!("echo mine > {ws}/mine-{what} && $NV commit {ws} mine >/dev/null"));
+    UNSENT.lock().unwrap().push((format!("{asked} /t/{repo}/{what}/"), 503));
+    let (code, said) = code_of(&dir, &format!("$NV push {ws} 2>&1"));
+    assert_ne!(code, 0, "{what}: {said}");
+    assert!(said.contains("503"), "{what}: {said}");
+    assert!(!said.contains("does not reach") && !said.contains("nv clone"), "{what}: {said}");
+    ok(&dir, &format!("$NV push {ws} >/dev/null"));
+    assert_eq!(ok(&dir, &format!("cat {ws}/k1")), "1");
+  }
+}
+
+/// Twenty-second round (many writers): a push answered 503, never passed on, printed "the
+/// server's answer is not JSON"; the next push landed it, and said it had not been heard back
+/// from and that there was nothing to push.
+#[test]
+fn a_push_the_server_was_too_busy_to_take_is_said_so_and_pushed_by_the_next() {
+  let Some((dir, real)) = setup("busy-push") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &url);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null");
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/push/"), 503));
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("503") && !said.contains("not JSON"), "{said}");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("nothing to push") && !said.contains("not heard back"), "{said}");
+  assert!(ok(&dir, "$NV pending a").starts_with("nothing committed here that is not pushed"), "{said}");
+  workspace(&dir, "c", &real);
+  assert_eq!(ok(&dir, "cat c/k1"), "1");
 }

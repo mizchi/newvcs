@@ -6143,3 +6143,101 @@ fn a_sync_killed_while_a_directory_becomes_a_file_is_finished_by_the_next() {
     assert_eq!(run("w1", "$NV sync . >/dev/null && cat d").1.trim(), "file", "{point}: the file stays on the ref");
   }
 }
+
+#[test]
+fn two_writers_add_names_that_differ_only_in_case() {
+  // Twenty-second round: the limitations said both land; the server refuses the second. What
+  // the second writer is told, and how it goes on.
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-case");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo x > x && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/remote-case-{unique}", server.trim_end_matches('/'));
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  let mut bob = Peer::new(&root, "bob", &[], &url);
+  ann.write("README", "ann\n");
+  ann.commit("ann: README");
+  ann.push().unwrap();
+  bob.write("readme", "bob\n");
+  bob.commit("bob: readme");
+  let refused = bob.push().unwrap_err();
+  assert!(refused.contains("README"), "{refused}");
+  // Catching up does not make of the two a commit no server takes: it is refused as a clash,
+  // and says the way on (it made one, and with it every later push was refused, for good).
+  let synced = bob.sync().unwrap_err();
+  assert!(synced.contains("readme") && synced.contains("README") && synced.contains("nv restore <dir> pushed"), "{synced}");
+  assert_eq!(bob.read("readme").as_deref(), Some("bob\n"), "nothing was touched");
+  assert_eq!(bob.read("README"), None);
+  // The way it says: the work set aside, the ref taken in, the change made again under another name.
+  workspace::set_aside(&mut bob.store, &mut bob.ws, AUTHOR, Look::Everywhere).unwrap();
+  bob.sync().unwrap();
+  assert_eq!(bob.read("README").as_deref(), Some("ann\n"));
+  bob.write("readme.bob", "bob\n");
+  bob.commit("bob: readme.bob");
+  bob.push().unwrap();
+  // A rename only in case of one's own is no clash: the old spelling goes as the new one comes.
+  ann.sync().unwrap();
+  std::fs::rename(ann.dir.join("readme.bob"), ann.dir.join("README.BOB")).unwrap();
+  ann.commit("ann: README.BOB");
+  bob.write("x", "bob\n");
+  bob.commit("bob: x");
+  bob.push().unwrap();
+  ann.sync().unwrap();
+  ann.push().unwrap();
+}
+
+/// Twenty-second round (many writers): a `restore pushed` killed while a sync left a file with
+/// both versions. `sync` and `push` then advised `nv commit <dir>` or `nv restore <dir>
+/// before-sync`, both refused until the restore is finished: an agent following the advice went
+/// round for ever. What is refused names the command that is not.
+#[test]
+fn after_a_setting_aside_cut_short_every_refusal_names_what_finishes_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("aside-cut-advice");
+  assert_eq!(run("w2", "sed -i 's/^2$/theirs/' a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "sed -i 's/^2$/mine/' a.txt && $NV commit . mine >/dev/null && echo edit >> b.txt").0, 0);
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 1, "both versions");
+  assert_eq!(run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; echo $?").1, "137\n");
+  for command in ["sync", "push"] {
+    let (code, said) = run("w1", &format!("$NV {command} ."));
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("nv restore <dir> pushed"), "{command}: {said}");
+    assert!(!said.contains("`nv commit <dir>`") && !said.contains("before-sync"), "{command}: {said}");
+  }
+  assert_eq!(run("w1", "$NV restore . pushed >/dev/null").0, 0);
+  assert_eq!(run("w1", "$NV sync . >/dev/null && sed -n 2p a.txt").1, "theirs\n");
+}
+
+/// Twenty-second round (many writers): of three commits not pushed, the middle one made a change
+/// the ref already had. The sync put the other two on the tip and dropped it, message and all,
+/// without a word; alone, it was said to be dropped.
+#[test]
+fn a_commit_dropped_among_others_is_said_to_be_dropped() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("drop-among");
+  assert_eq!(run("w2", "rm b.txt && $NV commit . 'b goes' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(
+    run(
+      "w1",
+      "sed -i 's/^1$/one/' a.txt && $NV commit . a1 >/dev/null && rm b.txt && $NV commit . adel >/dev/null && echo h > h.txt && $NV commit . a3 >/dev/null"
+    )
+    .0,
+    0
+  );
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("1 commits made here and not yet pushed are dropped"), "{said}");
+  let (_, pending) = run("w1", "$NV pending .");
+  assert!(pending.contains("a1") && pending.contains("a3") && !pending.contains("adel"), "{pending}");
+}

@@ -1807,3 +1807,166 @@ fn the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index() {
   ok(&dir, "$NV reconcile . >/dev/null 2>&1; while pgrep -f \"slowgit-wait-git-alive.sh -C $(pwd -P)\" >/dev/null; do sleep 0.1; done");
   assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
 }
+
+/// A restore cut short, and Git moved before it was finished: finishing it would put the state's
+/// files over what Git committed meanwhile, and the next `nv commit` would publish the undoing of
+/// it (twenty-second round). It is given up, as a fresh restore to that state is refused, and the
+/// workspace goes on from where Git is.
+#[test]
+fn a_restore_cut_short_is_given_up_when_git_moved_before_it_was_finished() {
+  // The developer commits the file the restore would write.
+  let dir = adopted("restore-cut-git-moved");
+  ok(&dir, "echo b1 > b.txt && git add b.txt && git commit -q -m b");
+  let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
+  ok(&dir, "echo a3 > a.txt");
+  let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
+  assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+  ok(&dir, "echo \"developer's a\" > a.txt && git commit -q -am 'dev changes a'");
+  let finished = sh(&dir, &format!("$NV restore . {state}"));
+  assert_ne!(finished.status.code(), Some(0), "{}", text(&finished));
+  assert!(text(&finished).contains("Git has moved"), "{}", text(&finished));
+  assert_eq!(ok(&dir, "cat a.txt"), "developer's a", "nothing was written over Git's commit");
+  // Nothing is left half done: the next commit is the agent's own, and undoes nothing.
+  ok(&dir, "echo agent > c.txt");
+  ok(&dir, "$NV commit . agent");
+  assert_eq!(ok(&dir, "git show HEAD --format= --name-only"), "c.txt");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "developer's a");
+
+  // The developer removes a file the restore had not got to: no file is left that Git and nv
+  // disagree about, and `nv commit` is not stuck on it.
+  let dir = adopted("restore-cut-git-rm");
+  ok(&dir, "echo b1 > b.txt && git add b.txt && git commit -q -m b");
+  let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
+  ok(&dir, "echo a3 > a.txt");
+  let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
+  assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+  ok(&dir, "git rm -q b.txt && git commit -q -m 'rm b'");
+  let finished = sh(&dir, &format!("$NV restore . {state}"));
+  assert_ne!(finished.status.code(), Some(0), "{}", text(&finished));
+  assert!(!dir.join("b.txt").exists());
+  ok(&dir, "echo agent > c.txt");
+  ok(&dir, "$NV commit . agent");
+  assert_eq!(ok(&dir, "git show HEAD --format= --name-only"), "a.txt\nc.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// What the developer staged is not taken out of Git's index by `nv commit`, whichever way a path
+/// went between file and directory (twenty-second round: a staged file where the agent made a
+/// directory, and a staged file under a directory the agent removed, were both dropped, rc 0).
+#[test]
+fn a_commit_leaves_what_is_staged_where_a_path_went_between_file_and_directory() {
+  for flag in ["", "--recorded", "--tracked"] {
+    // Staged `d`, a file; the agent makes `d` a directory and publishes `d/e`.
+    let dir = adopted(&format!("staged-file-made-dir{flag}"));
+    ok(&dir, "echo \"developer's only copy\" > f && git add f && rm f && mkdir f && echo agent > f/e && $NV record . f/e f");
+    let out = sh(&dir, &format!("$NV commit . agent {flag}"));
+    assert_ne!(out.status.code(), Some(0), "{flag}: {}", text(&out));
+    assert!(text(&out).contains('f'), "{}", text(&out));
+    assert!(ok(&dir, "git ls-files -s f").ends_with("\tf"), "{flag}: the staged f is still staged");
+
+    // A directory of the developer's, `a/k` staged in it, gone from disk; the agent's own change elsewhere.
+    let dir = adopted(&format!("staged-under-removed{flag}"));
+    ok(
+      &dir,
+      "rm a.txt && mkdir a.txt && echo 'staged, only copy' > a.txt/k && git add a.txt/k && rm -r a.txt && $NV record . a.txt a.txt/k",
+    );
+    ok(&dir, "echo x2 > d/x.txt && $NV record . d/x.txt");
+    let out = sh(&dir, &format!("$NV commit . agent {flag}"));
+    if out.status.code() == Some(0) {
+      assert!(
+        ok(&dir, "git ls-files -s a.txt/k").contains("a.txt/k"),
+        "{flag}: committed, and the staged a.txt/k was dropped: {}",
+        text(&out)
+      );
+    } else {
+      assert!(text(&out).contains("a.txt/k"), "{flag}: {}", text(&out));
+      assert!(ok(&dir, "git ls-files -s a.txt/k").contains("a.txt/k"), "{flag}");
+    }
+  }
+}
+
+/// A commit of the developer's that lands while `nv commit` waits on its hook is not taken for the
+/// one `nv commit` made (twenty-second round: Git lets go of the index before its hook runs, the
+/// developer's commit moved HEAD first, nv's Git failed to lock HEAD, and nv printed the
+/// developer's commit as its own, exit 0, its change never committed).
+#[test]
+fn a_commit_of_someone_else_is_not_taken_for_the_one_nv_made() {
+  let dir = adopted("not-my-commit");
+  ok(&dir, "printf '#!/bin/sh\\nsleep ${HOOK_SLEEP:-0}\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  let out = sh(
+    &dir,
+    "echo \"developer's change\" > a.txt && git add a.txt && (HOOK_SLEEP=2 git commit -q -m \"developer's commit\" &) ; sleep 0.5; \
+     echo \"agent's change\" > d/x.txt && $NV record . d/x.txt && HOOK_SLEEP=3 $NV commit . \"agent's commit\" --recorded; echo rc=$?; sleep 3",
+  );
+  let said = text(&out);
+  // An id nv names as its own, not one Git names in saying why it failed.
+  let printed = said
+    .lines()
+    .filter(|line| !line.starts_with("fatal:"))
+    .flat_map(str::split_whitespace)
+    .find(|w| w.len() == 40 && w.bytes().all(|b| b.is_ascii_hexdigit()));
+  if said.contains("rc=0") {
+    let id = printed.unwrap_or_else(|| panic!("{said}"));
+    assert_eq!(ok(&dir, &format!("git log -1 --format=%s {id}")), "agent's commit", "{said}");
+    assert_eq!(ok(&dir, &format!("git show {id}:d/x.txt")), "agent's change");
+  } else if let Some(id) = printed {
+    assert_ne!(ok(&dir, &format!("git log -1 --format=%s {id}")), "developer's commit", "{said}");
+  }
+  // Whatever came of it, what nv says next stands on Git's commits, and the agent's change is
+  // either committed or still to commit, never taken for committed.
+  let status = ok(&dir, "git status --porcelain");
+  let committed = ok(&dir, "git log --format=%s");
+  assert!(committed.contains("agent's commit") || status.contains("d/x.txt"), "{committed}\n{status}\n{said}");
+  ok(&dir, "$NV commit . 'agent again' >/dev/null 2>&1 || true");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "agent's change");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "developer's change");
+}
+
+/// A `nv commit` killed while its hook ran, its commit finished by the step and then reset away
+/// with `git reset --soft`: the next `nv commit`, refused by its hook, says so, and does not name
+/// the earlier commit as the one it made (twenty-second round: it printed it, exit 0).
+#[test]
+fn a_refused_commit_does_not_name_an_earlier_one_reset_away() {
+  let dir = adopted("refused-names-earlier");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "echo a2 > a.txt && $NV record . a.txt");
+  let _ = sh(&dir, "timeout -s KILL 0.4 $NV commit . first --recorded; sleep 2");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "first", "the step finished the commit");
+  ok(&dir, "git reset -q --soft HEAD~1");
+  ok(&dir, "printf '#!/bin/sh\\necho hook-refuses >&2; exit 1\\n' > .git/hooks/pre-commit");
+  ok(&dir, "echo x2 > d/x.txt && $NV record . d/x.txt");
+  let out = sh(&dir, "$NV commit . second --recorded");
+  assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("hook-refuses"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "base");
+}
+
+/// Twenty-second round (beside Git): `.git/info/exclude` a link to a file of patterns several
+/// repositories share. `nv adopt` replaced the link with a copy, and `--undo` left the copy:
+/// the repository no longer followed the shared file. A link there is not written through nor
+/// replaced: adopt says what to add where, and goes on once the file has it; undo leaves it.
+#[test]
+fn a_linked_exclude_file_is_never_replaced_or_written_through() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-linked-exclude");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(dir.join("repo")).unwrap();
+  ok(&dir, "printf 'secret.env\\n' > shared-exclude");
+  let repo = dir.join("repo");
+  ok(
+    &repo,
+    "git init -q -b main . && echo a > a && git add a && git commit -q -m init && ln -sf ../../../shared-exclude .git/info/exclude",
+  );
+  let out = sh(&repo, "$NV adopt .");
+  assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+  assert!(text(&out).contains("shared-exclude") && text(&out).contains(".nv/"), "{}", text(&out));
+  assert!(!repo.join(".nv").exists(), "nothing written: {}", text(&out));
+  assert!(std::fs::symlink_metadata(repo.join(".git/info/exclude")).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read_to_string(dir.join("shared-exclude")).unwrap(), "secret.env\n");
+  // Once the shared file has the line, adopted, and taken out again, the link stays a link.
+  ok(&dir, "echo .nv/ >> shared-exclude");
+  ok(&repo, "$NV adopt . && echo TOKEN=x > secret.env && git add -A");
+  assert_eq!(ok(&repo, "git diff --cached --name-only"), "");
+  ok(&repo, "$NV adopt . --undo");
+  assert!(std::fs::symlink_metadata(repo.join(".git/info/exclude")).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read_to_string(dir.join("shared-exclude")).unwrap(), "secret.env\n.nv/\n");
+}

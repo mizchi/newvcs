@@ -105,6 +105,17 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   Err(Fail { code: UNSUPPORTED, message: format!("nv: `git {what}{close} is not supported") })
 }
 
+/// A path argument Git reads as a pattern (`*`, `?`, `[`, a backslash) or by its magic (`:!`,
+/// `:(exclude)`, `:/`): refused by a command that takes paths as written, which would otherwise
+/// do nothing and say it was done (twenty-second round: `reset -- '*.txt'` unstaged nothing,
+/// exit 0, and `checkout -- '*.txt'` said no file matched).
+fn paths_as_written(command: &str, given: &[&str]) -> Res<()> {
+  match given.iter().find(|a| a.starts_with(':') || a.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))) {
+    Some(arg) => unsupported(format_args!("{command} {arg}` (a path read as a pattern, or with pathspec magic)")),
+    None => Ok(()),
+  }
+}
+
 /// A revision nv does not look for, refused as what it is: the command it was given to may be
 /// any (`merge origin` was refused as `git rev-parse origin`, which nobody had run).
 fn unsupported_revision<T>(spec: &str, why: &str) -> Res<T> {
@@ -408,6 +419,12 @@ impl Repo {
   /// Whether a name given on the command line is that of something on disk, as Git asks: of the
   /// name itself, a link that leads nowhere included (sixteenth round: it was taken for nothing).
   fn names_on_disk(&self, name: &str) -> bool {
+    // A step up is the file system's: `HEAD:d/../a` names no file unless there is a directory
+    // `HEAD:d` (twenty-second round: taken as `a`, and the revision printed as a file's name).
+    if name.split('/').any(|part| part == "..") {
+      let here = self.ws.root.join(std::ffi::OsStr::from_bytes(&self.rooted(".")));
+      return std::fs::symlink_metadata(here.join(name)).is_ok();
+    }
     std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&self.rooted(name)))).is_ok()
   }
 
@@ -839,6 +856,18 @@ impl Repo {
         self.inside(path).map_err(|f| if f.code == 128 { self.outside(path, false) } else { f })?;
       }
       let given = path;
+      // Taken as written, unless it begins with `./` or `../`: one slash may end it, and no part of
+      // it is empty or `.` (twenty-second round: `HEAD:d//a` was found as `d/a`).
+      if !given.starts_with("./") && !given.starts_with("../") {
+        let parts = given.strip_suffix('/').unwrap_or(given);
+        if !parts.is_empty() && parts.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+          return if std::fs::symlink_metadata(self.ws.root.join(given)).is_ok() {
+            Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
+          } else {
+            Err(missing())
+          };
+        }
+      }
       let path = self.rooted_from_top(path);
       let root = match root_of(&mut self.store, &commit)? {
         Some(root) => root,
@@ -2568,6 +2597,11 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if paths.is_empty() && patterns.is_empty() {
     // Said on the errors, as Git says it.
     eprintln!("Nothing specified, nothing added.");
+    if advised(&repo, "addEmptyPathspec") {
+      eprintln!(
+        "hint: Maybe you wanted to say 'git add .'?\nhint: Turn this message off by running\nhint: \"git config advice.addEmptyPathspec false\""
+      );
+    }
     return Ok(0);
   }
   // A path has to be something: on disk, or in the index and now gone.
@@ -2650,6 +2684,23 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       }
       said
     });
+  // A pattern under a directory the rules leave out: Git's walk meets the directory, and names it,
+  // and what is tracked there is added all the same (twenty-second round: `add 'd/*'`, exit 0).
+  let mut ignored = ignored;
+  for pattern in &patterns {
+    let root = pattern.root();
+    let mut ends: Vec<usize> = root.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
+    ends.push(root.len());
+    let Some(first) = ends.iter().position(|&at| at > 0 && crate::ignore::is_ignored(&repo.ws.root, &root[..at])) else { continue };
+    let mut said = &pattern.given[..pattern.given.bytes().position(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).unwrap_or(0)];
+    said = said.rfind('/').map_or("", |at| said[..at].trim_end_matches('/'));
+    for _ in 0..ends.len() - first - 1 {
+      said = said.rfind('/').map_or(said, |at| said[..at].trim_end_matches('/'));
+    }
+    if !said.is_empty() && !ignored.contains(&said) {
+      ignored.push(said);
+    }
+  }
   stage(&mut repo, &states, &|path, state| {
     under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
   })?;
@@ -2697,6 +2748,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
   if positional("rm", args).is_empty() {
     return fatal(128, "fatal: No pathspec was given. Which files should I remove?");
   }
+  paths_as_written("rm", &positional("rm", args))?;
   let mut doomed: Vec<Vec<u8>> = Vec::new();
   for arg in positional("rm", args) {
     let path = repo.inside(arg)?;
@@ -2872,8 +2924,10 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   // directory is no directory to move into, and a link that leads nowhere is still in the way.
   let here = |path: &[u8]| std::fs::symlink_metadata(full(path)).ok();
   let a_directory = |path: &[u8]| here(path).is_some_and(|m| m.is_dir());
-  if to_arg.ends_with('/') && !a_directory(&to) {
-    return fatal(128, "fatal: destination directory does not exist");
+  // A directory moved to a name that ends in a slash and is not there takes that name (twenty-second
+  // round: refused); a file has to go into a directory that is.
+  if to_arg.ends_with('/') && !a_directory(&to) && !a_directory(&from) {
+    return fatal(128, format!("fatal: destination directory does not exist, source={from_arg}, destination={to_arg}"));
   }
   // Into a directory that is there, under its own name.
   if a_directory(&to) {
@@ -2969,6 +3023,7 @@ fn unstage(repo: &Repo, paths: &[Vec<u8>]) -> Res<()> {
 
 fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let given = positional("restore", args);
+  paths_as_written("restore", &given)?;
   let paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
   if paths.is_empty() {
     return fatal(128, "fatal: you must specify path(s) to restore");
@@ -3098,6 +3153,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     _ => None,
   };
+  paths_as_written("reset", &given)?;
   let paths: Vec<Vec<u8>> = given.iter().map(|a| repo.rooted(a)).collect();
   if !paths.is_empty() {
     if mode != "--mixed" || target.is_some_and(|t| Some(t) != repo.ws.head) {
@@ -4016,24 +4072,55 @@ fn format_separates(args: &[&str]) -> bool {
     .is_some_and(|a| a.contains("=format:"))
 }
 
-/// The formats Git has names for are not spoken: taken as a format they would be printed as they stand.
-fn format_spoken(args: &[&str]) -> Res<()> {
+/// The formats Git has names for are not spoken: taken as a format they would be printed as they
+/// stand. Git takes the beginning of a name for the name, and a name of the user's (`pretty.<name>`)
+/// too; a word that is none of these, with no `%` in it, is no format to Git (twenty-second round:
+/// `--format=ref` and `--format=hello` were printed as they stand). And the names of what changed
+/// are listed one way: `--name-only` and `--name-status` together are refused, as Git refuses them,
+/// before anything is shown.
+fn format_spoken(root: &Path, args: &[&str]) -> Res<()> {
   const NAMED: &[&str] = &["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"];
-  match args.iter().find_map(|a| a.strip_prefix("--format=")).filter(|format| NAMED.contains(format)) {
-    Some(name) => unsupported(format_args!("log --format={name}")),
-    None => Ok(()),
+  for given in args.iter().filter_map(|a| a.strip_prefix("--format=")) {
+    if given.contains('%') || given.starts_with("format:") || given.starts_with("tformat:") {
+      continue;
+    }
+    if given.is_empty() {
+      continue;
+    }
+    if NAMED.iter().any(|name| name.starts_with(given)) || crate::git::config_value(root, "pretty", given).is_some() {
+      return unsupported(format_args!("log --format={given}"));
+    }
+    return fatal(128, format!("fatal: invalid --pretty format: {given}"));
   }
+  if has(args, "--name-only") && has(args, "--name-status") {
+    return fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together");
+  }
+  Ok(())
 }
 
 fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
-  format_spoken(args)?;
+  format_spoken(&repo.ws.root, args)?;
   let format = format_of(args);
   let separates = format_separates(args);
-  let count = |text: &str| text.parse::<usize>().map_err(|_| Fail { code: 128, message: format!("fatal: '{text}': not an integer") });
+  // As Git reads a count (`atoi`): the digits it begins with, after a sign, or none; below zero
+  // there is no limit (twenty-second round: `-n x` and `-n -1` were refused).
+  let count = |text: &str| -> Res<usize> {
+    let text = text.trim_start();
+    let (negative, digits) = match text.as_bytes().first() {
+      Some(b'-') => (true, &text[1..]),
+      Some(b'+') => (false, &text[1..]),
+      _ => (false, text),
+    };
+    let end = digits.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+    let value = digits[..end].parse::<u64>().unwrap_or(if end == 0 { 0 } else { u64::MAX });
+    Ok(if negative && value > 0 { usize::MAX } else { usize::try_from(value).unwrap_or(usize::MAX) })
+  };
   let mut limit = usize::MAX;
   for (i, arg) in args.iter().enumerate() {
     if *arg == "-n" {
       limit = count(args.get(i + 1).copied().unwrap_or(""))?;
+    } else if i > 0 && args[i - 1] == "-n" {
+      // The count of the `-n` before it, whatever it looks like.
     } else if arg.len() > 1
       && arg.starts_with('-')
       && arg.trim_start_matches("-n").trim_start_matches('-').bytes().all(|b| b.is_ascii_digit())
@@ -5015,19 +5102,22 @@ fn diffstat(changes: &[FileChange]) -> String {
   if changes.is_empty() {
     return String::new();
   }
-  const WIDTH: usize = 80;
   let rows: Vec<(String, Option<(usize, usize)>)> = changes.iter().map(|c| (c.shown(), c.lines())).collect();
   let most = rows.iter().filter_map(|(_, l)| l.map(|(a, r)| a + r)).max().unwrap_or(0);
   let digits = most.to_string().len().max(if rows.iter().any(|(_, l)| l.is_none()) { 3 } else { 1 });
+  // As wide as `COLUMNS` says the terminal is, as Git takes it, and 80 where it says nothing; never
+  // narrower than Git lets it be (twenty-second round: `COLUMNS` was not read).
+  let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse::<usize>().ok()).filter(|c| *c > 0).unwrap_or(80);
+  let width = columns.max(16 + 6 + digits);
   let mut name_width = rows.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
   // The bar is as long as the largest change, unless that does not fit the line.
   let mut bar_width = most;
-  if name_width + digits + 6 + bar_width > WIDTH {
-    bar_width = bar_width.min((WIDTH * 3 / 8).saturating_sub(digits + 6).max(6));
-    if name_width > WIDTH - digits - 6 - bar_width {
-      name_width = WIDTH - digits - 6 - bar_width;
+  if name_width + digits + 6 + bar_width > width {
+    bar_width = bar_width.min((width * 3 / 8).saturating_sub(digits + 6).max(6));
+    if name_width > width - digits - 6 - bar_width {
+      name_width = width - digits - 6 - bar_width;
     } else {
-      bar_width = WIDTH - digits - 6 - name_width;
+      bar_width = width - digits - 6 - name_width;
     }
   }
   // Git's rule, to the letter: a non-zero count never scales to nothing, the total is scaled, and
@@ -5102,9 +5192,13 @@ fn rendered(args: &[&str], changes: &[FileChange]) -> Res<Vec<u8>> {
   let chosen: Vec<&str> = ["--name-status", "--name-only", "--stat"].into_iter().filter(|o| has(args, o)).collect();
   Ok(match chosen[..] {
     [] => patch(changes),
-    ["--name-status"] => names(changes, true),
-    ["--name-only"] => names(changes, false),
+    // Names, where a stat was asked for too: Git lists them, and no stat (twenty-second round).
+    ["--name-status"] | ["--name-status", "--stat"] => names(changes, true),
+    ["--name-only"] | ["--name-only", "--stat"] => names(changes, false),
     ["--stat"] => diffstat(changes).into_bytes(),
+    ["--name-status", "--name-only", ..] => {
+      return fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together");
+    }
     _ => return unsupported(format_args!("diff {} {}` (two ways of listing at once)", chosen[0], chosen[1])),
   })
 }
@@ -5209,6 +5303,10 @@ fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'
       revisions.push(name);
     } else if file {
       paths.push(repo.rooted(name));
+    } else if name.starts_with(':') || name.contains(['*', '?', '[']) {
+      // Git takes a name that looks like a pattern for a path, with no `--`: a pattern, which is not
+      // spoken, rather than Git's error for a name that is nothing (twenty-second round).
+      return unsupported(format_args!("{name}` (a pattern: paths here are names of files and directories"));
     } else {
       return ambiguous(name, "unknown revision or path not in the working tree.");
     }
@@ -5375,13 +5473,15 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if !message.trim_end().is_empty() {
       println!("{}", message.trim_end());
     }
-    if format_of(args).is_none() {
+    // A line between the tag and its commit in Git's own format, and in one given as `format:`,
+    // which puts a line between what it shows (twenty-second round: none with `format:`).
+    if format_of(args).is_none() || format_separates(args) {
       println!();
     }
   }
   let id = crate::git::peel(&mut repo.store, named)?;
   let commit = Commit::load(&mut repo.store, &id)?;
-  format_spoken(args)?;
+  format_spoken(&repo.ws.root, args)?;
   let format = format_of(args);
   // A merge whose files differ from every parent (a decision of its own) is shown by Git as a
   // combined diff, which nv does not write: its names are said, and its lines refused before
@@ -6134,6 +6234,12 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     return unsupported(format_args!("{command} <revision> -- <paths>` (files as another commit has them)"));
   }
   if paths_meant {
+    // No paths after `--`: Git lists what differs, as a bare `checkout` does, and that is not
+    // spoken (twenty-second round: nothing said, exit 0, and exit 0 where Git has no branch yet).
+    if plain.is_empty() {
+      return unsupported(format_args!("{command} --` with no paths"));
+    }
+    paths_as_written(command, &plain)?;
     let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
     let before = put_back(&mut repo, &plain, &paths, "checkout --")?;
     if !has(args, "--") {
@@ -6186,6 +6292,9 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       let on_disk = state.disk.as_ref().map(|(mode, _)| *mode).or(state.index.filter(|_| state.disk_is_index).map(|e| e.mode));
       let retyped = state.head.zip(on_disk).is_some_and(|(head, disk)| kind(head.mode) != kind(disk));
       let mark = match (state.staged(), state.unstaged()) {
+        // Added and gone again: neither the commit nor the files have it, and Git names nothing
+        // (twenty-second round: named as removed).
+        (Some('A'), Some('D')) => continue,
         (Some('D'), _) | (_, Some('D')) => 'D',
         (Some('A'), _) => 'A',
         _ if retyped => 'T',
@@ -6597,7 +6706,28 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Some((Named::Branch, _)) => "branch",
     _ => "commit",
   };
-  let message = given_message(args).or(as_tag).unwrap_or_else(|| format!("Merge {kind} '{name}'{into}"));
+  // `<branch>^…` or `<branch>~<n>` of a branch here is that branch, as Git names it: its "early
+  // part" where the steps go back at all (twenty-second round: "Merge commit 'side~1'").
+  let early = || -> Option<String> {
+    let carets = name.len() - name.trim_end_matches('^').len();
+    let (cut, early) = if carets > 0 {
+      (carets, true)
+    } else {
+      let at = name.rfind('~')?;
+      let digits = &name[at + 1..];
+      if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+      }
+      (name.len() - at, digits.is_empty() || digits.bytes().any(|b| b != b'0'))
+    };
+    let stem = &name[..name.len() - cut];
+    matches!(repo.named(stem), Some((Named::Branch, _)))
+      .then(|| format!("Merge branch '{stem}'{}{into}", if early { " (early part)" } else { "" }))
+  };
+  let message = given_message(args)
+    .or(as_tag)
+    .or_else(|| if found.is_none() { early() } else { None })
+    .unwrap_or_else(|| format!("Merge {kind} '{name}'{into}"));
   if !marked.is_empty() {
     // The merge stops here: what could be merged is in the files and in the index, and the
     // rest is in the files for someone to settle, add and commit.

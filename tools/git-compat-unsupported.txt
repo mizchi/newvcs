@@ -132,3 +132,17 @@ diff --cached -- a.txt/
 log -- a.txt/
 ls-tree HEAD a.txt/
 show HEAD -- a.txt/
+# Paths read as patterns or with magic, where a command takes paths as written (twenty-second
+# round: reset did nothing and said it was done; checkout said nothing matched).
+reset -q -- '*.txt'
+reset -q -- :!a.txt
+checkout -- '*.txt'
+restore '*.txt'
+restore --staged ':(exclude)a.txt'
+rm -r -q --cached ':(exclude)a.txt'
+rm 'a.tx?'
+log --format=ref
+log --format=onel
+checkout --
+diff --name-only '*.txt'
+log --oneline '*.txt'

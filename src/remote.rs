@@ -230,6 +230,30 @@ pub fn revoke(url: &str, label: &str) -> Result<()> {
   }
 }
 
+/// A push whose answer was no answer.
+fn unheard_push_said(status: u16, answer: &[u8]) -> String {
+  let said = String::from_utf8_lossy(&answer[..answer.len().min(200)]).trim().to_string();
+  format!(
+    "the server gave no answer to the push ({status}{}): it may have landed or not. Nothing here was changed; `nv push <dir>` again asks which, and sends nothing twice",
+    if said.is_empty() { String::new() } else { format!(": {said}") }
+  )
+}
+
+/// A server that did not answer a question: which, the status, and what it said, and that
+/// nothing was touched.
+fn not_answered(what: &str, status: u16, answer: &[u8]) -> String {
+  let said = String::from_utf8_lossy(&answer[..answer.len().min(200)]);
+  let said = said.trim();
+  let said = serde_json::from_str::<serde_json::Value>(said)
+    .ok()
+    .and_then(|v| v["error"].as_str().map(str::to_string))
+    .unwrap_or_else(|| said.to_string());
+  format!(
+    "the server did not say {what} ({status}{}). Nothing was touched; the same command again asks again",
+    if said.is_empty() { String::new() } else { format!(": {said}") }
+  )
+}
+
 fn json(bytes: &[u8]) -> Result<serde_json::Value> {
   serde_json::from_slice(bytes).map_err(|e| format!("the server's answer is not JSON: {e}"))
 }
@@ -298,6 +322,58 @@ fn cannot_merge(paths: &[String]) -> String {
 fn paths_conflict(a: &[u8], b: &[u8]) -> bool {
   let inside = |x: &[u8], y: &[u8]| x.len() > y.len() && x.starts_with(y) && x[y.len()] == b'/';
   a == b || inside(a, b) || inside(b, a)
+}
+
+/// A path of the tree at `root` that a file system folding case and composition takes for
+/// `path`, or for a directory on its way, and that is spelled otherwise: the server refuses a
+/// commit that holds both, on any platform.
+fn spelled_otherwise(store: &mut Store, root: Option<Id>, path: &[u8]) -> Result<Option<Vec<u8>>> {
+  let Some(mut dir) = root else { return Ok(None) };
+  let mut at: Vec<u8> = Vec::new();
+  for part in path.split(|&b| b == b'/') {
+    let entries = crate::manifest::load(store, &dir)?;
+    let joined = |name: &[u8]| if at.is_empty() { name.to_vec() } else { [&at[..], b"/", name].concat() };
+    let folded = crate::manifest::fold_name(part);
+    if let Some(name) = entries.keys().find(|name| name.as_slice() != part && crate::manifest::fold_name(name) == folded) {
+      return Ok(Some(joined(name)));
+    }
+    match entries.get(part) {
+      Some(entry) if entry.is_dir() => {
+        at = joined(part);
+        dir = entry.id;
+      }
+      _ => return Ok(None),
+    }
+  }
+  Ok(None)
+}
+
+/// Whether `changes` take away everything the tree at `root` has at `path`: a file removed, or
+/// every file below a directory.
+fn all_removed(store: &mut Store, root: Option<Id>, path: &[u8], changes: &[Change]) -> Result<bool> {
+  let gone = |p: &[u8]| changes.iter().any(|(other, entry)| other.as_slice() == p && entry.is_none());
+  let Some(root) = root else { return Ok(true) };
+  let Some(entry) = crate::manifest::lookup(store, root, path)? else { return Ok(true) };
+  if !entry.is_dir() {
+    return Ok(gone(path));
+  }
+  if gone(path) {
+    return Ok(true);
+  }
+  let mut todo = vec![(path.to_vec(), entry.id)];
+  while let Some((dir, id)) = todo.pop() {
+    for (name, entry) in crate::manifest::load(store, &id)? {
+      let below = [&dir[..], b"/", &name[..]].concat();
+      if gone(&below) {
+        continue;
+      }
+      if !entry.is_dir() {
+        return Ok(false);
+      }
+      todo.push((below, entry.id));
+    }
+  }
+  Ok(true)
 }
 
 fn remote_of(ws: &Workspace) -> Result<(&str, &str)> {
@@ -504,9 +580,14 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   if ws.pushed.is_some() {
     return Ok(true);
   }
-  let (status, _) = send(("GET", &format!("{url}/refs/{name}")), None)?;
+  let (status, answer) = send(("GET", &format!("{url}/refs/{name}")), None)?;
   if status == 404 {
     return Ok(false);
+  }
+  // A server that did not say is not one that said the ref has other commits (twenty-second
+  // round: a 503 from a busy server was told as another history, with a new clone for advice).
+  if status != 200 {
+    return Err(not_answered("where the ref is", status, &answer));
   }
   // The workspace's base is usually in the history itself, or a few commits ahead of something that is.
   let mut at = ws.base;
@@ -566,6 +647,9 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
       }
       (ws.pushed, ws.seq) = (Some(id), seq);
       return Ok(true);
+    }
+    if status != 404 {
+      return Err(not_answered("where this workspace stands on the ref", status, &answer));
     }
     batch = 4096;
   }
@@ -779,6 +863,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
   not_undoing(ws)?;
+  not_restoring(ws)?;
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   *finished = resume(store, ws, &url, author)?;
@@ -901,9 +986,14 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
   let inline = inline_asked(&ws.prefixes);
-  let (_, answer) =
+  let (status, answer) =
     send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}", ws.seq, chain.len())), Some(&body))?;
   crate::limits::die_at("push-unheard");
+  // An answer that is no answer (a busy server's 503, a proxy's 502): not heard. The push may have
+  // landed or not; the next push asks which (twenty-second round: "the answer is not JSON").
+  if status >= 500 {
+    return Err(unheard_push_said(status, &answer));
+  }
   let (answer, inlined) = with_contents(&answer, !inline.is_empty())?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);
@@ -1060,9 +1150,24 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Re
   chain.reverse();
   let (body, stated) = push_body(store, ws, url, &chain, &mut Pushed::default())?;
   let stated_flag = if stated { "&stated=1" } else { "" };
-  let (_, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
-  if matches!(json(&answer)?["status"].as_str(), Some("conflict" | "unknown-base")) {
-    let _ = std::fs::remove_file(workspace::unheard(ws));
+  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
+  if status >= 500 {
+    return Err(unheard_push_said(status, &answer));
+  }
+  match json(&answer)?["status"].as_str() {
+    Some("conflict" | "unknown-base") => {
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+    }
+    // Landed now, or found landed: where the workspace stands is asked for once more, and the push
+    // is known as its own (twenty-second round: sent again after a 503, it landed, and the push
+    // said it had not been heard back from and that there was nothing to push).
+    Some("updated" | "rebased") => {
+      (ws.pushed, ws.seq) = (None, 0);
+      if find_place(store, ws, url, name)? {
+        landed_unheard(store, ws)?;
+      }
+    }
+    _ => {}
   }
   Ok(())
 }
@@ -1266,6 +1371,16 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   Ok(())
 }
 
+/// Nothing moves while a restore is cut short, and that is what is said first: what else is
+/// left to do waits for it (twenty-second round: a sync and a push named `nv commit <dir>` and
+/// `nv restore <dir> before-sync` for a sync's settling, and both were refused for the restore).
+fn not_restoring(ws: &Workspace) -> Result<()> {
+  match workspace::cut_short(ws) {
+    Some(cut) => Err(workspace::cut_short_said(&cut)),
+    None => Ok(()),
+  }
+}
+
 /// `sync`; what an arrival cut short did when this finished it goes into `finished`.
 fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut Option<Synced>) -> Result<Synced> {
   let (url, name) = remote_of(ws)?;
@@ -1273,6 +1388,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // Nothing moves while an undo is cut short: its files are half what it goes back to (the
   // oracle of formal/stop: a sync went ahead, and forgot a file still to be settled).
   not_undoing(ws)?;
+  not_restoring(ws)?;
   // An arrival a kill cut short is finished first, and where it leaves files with both versions,
   // that is what this sync did.
   *finished = resume(store, ws, &url, author)?;
@@ -2283,6 +2399,7 @@ fn arrive_from(
       Ok(Some((text, clean, mode)))
     };
   let mut clash: Vec<String> = Vec::new();
+  let mut spelled: Vec<(String, String)> = Vec::new();
   let name = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
 
   // First what was published here against what the ref took: commit against commit.
@@ -2335,8 +2452,24 @@ fn arrive_from(
         _ => clash.push(name(path)),
       },
       None if theirs.iter().any(|(other, _)| paths_conflict(path, other)) => clash.push(name(path)),
+      // A name the ref has under another spelling, that this work does not take away: the commit
+      // made of the two would be one no server takes, and every push after it refused
+      // (twenty-second round: `README` landed, `readme` was put on it, and nothing went on).
+      None if ours.is_some() => {
+        if let Some(other) = spelled_otherwise(store, tip_root, path)?
+          && !all_removed(store, tip_root, &other, &published)?
+        {
+          spelled.push((name(&other), name(path)));
+        }
+      }
       None => {}
     }
+  }
+  if !spelled.is_empty() {
+    let pairs = spelled.iter().map(|(theirs, mine)| format!("`{theirs}` and your `{mine}`")).collect::<Vec<_>>().join(", ");
+    return Err(format!(
+      "the ref has {pairs}: names macOS and Windows take for one, which no server takes in one tree. Nothing was touched. Set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again under another name."
+    ));
   }
   // What this workspace's commit is, put on the tip: its changes, the merged ones merged. A file
   // left for a person is out of it: there the workspace is on what the ref has.
@@ -2780,6 +2913,8 @@ fn arrive_from(
   let holds = !published.is_empty() || (had_some && !unsettled.is_empty());
   let base = match (holds, ws.base) {
     (true, Some(was)) => {
+      // Commits of this workspace's whose change the tip has already: not made again, and said.
+      let mut on_the_tip = 0;
       let replayed: Option<Replayed> = if still_mine > 1 {
         (|| -> Result<Option<Replayed>> {
           let mut own = Vec::new();
@@ -2838,6 +2973,7 @@ fn arrive_from(
             // left with both versions, and nothing else, is on the tip with nothing in it, until the
             // settling gives it its version of them (`commit_state`).
             if changes.is_empty() && !left_out {
+              on_the_tip += 1;
               continue;
             }
             let id = Commit { parents: vec![prev], rest: c.rest.clone(), changes }.store(store)?;
@@ -2874,6 +3010,9 @@ compared
           origins = made_from;
           ws.log_commits(store, &made)?;
           done.folded = 0;
+          // Dropped among the others, as one dropped alone is (twenty-second round: it went
+          // without a word, message and all).
+          done.superseded += on_the_tip;
           settles_into = owned;
           *made.last().expect("not empty")
         }

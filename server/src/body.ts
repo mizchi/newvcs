@@ -77,7 +77,8 @@ export async function readBody(request: Request, bounds: Bounds, still?: () => P
 }
 
 /// What a request whose key was taken back while its body came is told.
-export const takenBack = () => new BodyRefused(403, "the key this request bears was taken back while its body came");
+export const TAKEN_BACK = "the key this request bears was taken back while its body came";
+export const takenBack = () => new BodyRefused(403, TAKEN_BACK);
 
 async function readWhole(request: Request, bounds: Bounds): Promise<Uint8Array> {
   const said = declared(request, bounds);

@@ -96,9 +96,13 @@
   not refused: going back to what one marked is what was asked, and nothing is lost by it.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
-- Two writers who each add a file whose names differ only in case both
-  land; on a file system that does not tell the names apart, a workspace
-  then has one file on disk for the two.
+- Two writers who each add a file whose names differ only in case do not
+  both land: the server refuses the second push, naming the file the ref
+  has, and the second writer's sync refuses too rather than make a
+  commit no server takes. The way on is by hand: `nv restore <dir>
+  pushed` sets the unpushed work aside, a sync takes in the ref, and the
+  change is made again under another name. Nothing renames it for the
+  writer.
 - The server knows a writer by a key and by nothing else (["Who may read
   and who may write"](server.md#who-may-read-and-who-may-write)): no expiry, no limit on how much or how often a key
   may write, no record of which key pushed what, and one permission for
