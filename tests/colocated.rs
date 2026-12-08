@@ -2404,3 +2404,16 @@ fn a_signal_as_the_step_starts_leaves_git_s_index_locked_until_the_step_is_done(
   let (git, nv) = heads(&dir);
   assert_eq!(git, nv);
 }
+
+/// A reviewer of the pull request: the refusal of a commit that would take a path staged where a
+/// file became a directory out of Git's index was made before Git's rules left out what nv had
+/// recorded under it; a path Git leaves out is not committed, and refused nothing.
+#[test]
+fn a_path_git_leaves_out_does_not_refuse_the_commit_for_what_is_staged_above_it() {
+  let dir = adopted("under-ignored");
+  ok(&dir, "mkdir q && echo e > q/e && $NV snapshot . >/dev/null");
+  ok(&dir, "rm -r q && echo f > q && git add q && rm q && mkdir q && echo e > q/e && echo /q/e >> .git/info/exclude");
+  let said = ok(&dir, "echo agent >> a.txt && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "{said}");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{said}");
+}

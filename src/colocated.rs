@@ -1120,36 +1120,6 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         partly.join(", ")
       ));
     }
-    // Staged under a directory that is a file now: Git's index cannot have both, and committing the
-    // file would take what is staged out of it, where it may be its only copy (round 18).
-    // A removal staged there is no copy of anything (round 19: `git rm -r d` and `git add d` of
-    // the file was refused).
-    let mut under: Vec<String> = staged_list
-      .iter()
-      .filter(|(status, _)| status != b"D")
-      .map(|(_, path)| path)
-      .filter(|staged| {
-        let below = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
-        changed.iter().any(|(path, entry)| {
-          let name = git_name(&dir, path);
-          // Under a path nv makes a file, or removes: the pathspec of the removal names what is
-          // below it too (twenty-second round: `a` made a directory by the developer, `a/k`
-          // staged, the directory gone, and nv's removal of `a` took `a/k` out of the index).
-          (entry.is_none_or(|e| !e.is_dir()) && below(staged, &name))
-          // Or a file staged where nv has a directory and writes below it: Git's index cannot have
-          // both (twenty-second round: a staged `d`, and the agent's `d/e`).
-          || (entry.is_some() && below(&name, staged))
-        })
-      })
-      .map(|path| String::from_utf8_lossy(path).into_owned())
-      .collect();
-    if !under.is_empty() {
-      under.sort();
-      return Err(format!(
-        "these are staged in Git's index where a path went between file and directory, and committing nv's change would take them out of the index: {}\nCommit or unstage them with Git, and `nv commit` again. Nothing was touched.",
-        under.join(", ")
-      ));
-    }
   }
 
   // What Git's index has of the paths that changed. A path gone from the disk that the index does
@@ -1240,6 +1210,40 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     changed.iter().filter(|(path, _)| !left_out.contains(&git_name(&dir, path))).collect();
   if changed.is_empty() {
     return Ok(None);
+  }
+  // Asked of what goes in, once Git's rules have left out what they leave out (a reviewer of the pull
+  // request: a path nv recorded under a directory Git now leaves out was refused as if committed).
+  if !only_ours {
+    // Staged under a directory that is a file now: Git's index cannot have both, and committing the
+    // file would take what is staged out of it, where it may be its only copy (round 18).
+    // A removal staged there is no copy of anything (round 19: `git rm -r d` and `git add d` of
+    // the file was refused).
+    let mut under: Vec<String> = staged_list
+      .iter()
+      .filter(|(status, _)| status != b"D")
+      .map(|(_, path)| path)
+      .filter(|staged| {
+        let below = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
+        changed.iter().any(|(path, entry)| {
+          let name = git_name(&dir, path);
+          // Under a path nv makes a file, or removes: the pathspec of the removal names what is
+          // below it too (twenty-second round: `a` made a directory by the developer, `a/k`
+          // staged, the directory gone, and nv's removal of `a` took `a/k` out of the index).
+          (entry.is_none_or(|e| !e.is_dir()) && below(staged, &name))
+        // Or a file staged where nv has a directory and writes below it: Git's index cannot have
+        // both (twenty-second round: a staged `d`, and the agent's `d/e`).
+        || (entry.is_some() && below(&name, staged))
+        })
+      })
+      .map(|path| String::from_utf8_lossy(path).into_owned())
+      .collect();
+    if !under.is_empty() {
+      under.sort();
+      return Err(format!(
+        "these are staged in Git's index where a path went between file and directory, and committing nv's change would take them out of the index: {}\nCommit or unstage them with Git, and `nv commit` again. Nothing was touched.",
+        under.join(", ")
+      ));
+    }
   }
   // A removal nv recorded of a file that is on disk again and not in Git's index (the user
   // removed it from Git with `git rm --cached`): the removal is the user's, staged by them, and
