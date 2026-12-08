@@ -35,15 +35,20 @@ pub fn merge_of(root: &Path, path: &[u8]) -> Merge {
 /// Of `paths`, those whose changes the attributes Git would read in the workspace say are not
 /// shown as lines (`-diff`, `binary`): a patch says they differ, and a stat counts their bytes.
 /// Each attributes file is read once.
-pub fn not_diffed<'a>(root: &Path, paths: impl IntoIterator<Item = &'a [u8]>) -> std::collections::HashSet<Vec<u8>> {
+pub fn not_diffed<'a>(root: &Path, store: &Path, paths: impl IntoIterator<Item = &'a [u8]>) -> std::collections::HashSet<Vec<u8>> {
   let mut read: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = std::collections::HashMap::new();
   let beyond = beyond(root);
   let mut found = std::collections::HashSet::new();
+  // A `.gitattributes` gone from the disk is read from the index, as Git reads it (twenty-sixth
+  // round: a directory removed took its `binary` with it, and a patch was shown).
+  let mut in_index = crate::eol::AttributesInIndex::of_workspace(root, store);
   for path in paths {
     let file = |dir: &[u8]| {
       read
         .entry(dir.to_vec())
-        .or_insert_with(|| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")))
+        .or_insert_with(|| {
+          crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")).or_else(|| in_index.read(dir))
+        })
         .clone()
     };
     if crate::union::diff_unset(file, &beyond, path) {

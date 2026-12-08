@@ -6622,7 +6622,21 @@ fn on_disk_is(store: &mut Store, ws: &Workspace, eols: &mut Eols, path: &[u8], e
 fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bool) -> Result<()> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
-  let mut eols = Eols::of_worktree(&ws.root);
+  // The rules the files are written by are those of the index the move leaves, as Git's.
+  let attributes = planned
+    .files
+    .iter()
+    .filter(|(path, ..)| is_attributes(path))
+    .map(|(path, _, becomes)| {
+      let dir = path[..path.len() - ".gitattributes".len()].strip_suffix(b"/").unwrap_or(&[]).to_vec();
+      let entry = match becomes {
+        Becomes::File(entry) | Becomes::Bytes(entry) | Becomes::Kept(entry) => Some(*entry),
+        Becomes::Gone | Becomes::Untracked => None,
+      };
+      (dir, entry.filter(|entry| entry.mode & 0o170000 == 0o100000).map(|entry| entry.id))
+    })
+    .collect();
+  let mut eols = if planned.keep_index { Eols::of_worktree(&ws.root) } else { Eols::of_checkout(&ws.root, &ws.store, attributes) };
   // What goes, first: a file may be written where a directory of files that go stood.
   let mut order: Vec<&Moved> = planned.files.iter().collect();
   order.sort_by_key(|(_, _, becomes)| matches!(becomes, Becomes::File(_) | Becomes::Bytes(_)));
@@ -6811,9 +6825,21 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   // ENOENT, and it takes the file for changed here (twenty-fourth round: nv switched over it).
   let not_a_directory =
     |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
+  // Nor is a tracked file that is a directory now, its removal not staged: Git takes it for
+  // changed, empty or holding only what the rules leave out (twenty-sixth round: nv switched
+  // over it). One holding untracked files is refused below, in Git's other words.
+  let holds_untracked = |path: &[u8]| {
+    found
+      .iter()
+      .any(|(at, new, old)| old.is_none() && new.is_some() && at.len() > path.len() && at.starts_with(path) && at[path.len()] == b'/')
+  };
+  let made_a_directory =
+    |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir()) && !holds_untracked(path);
   let in_the_way: Vec<String> = found
     .iter()
-    .filter(|(path, new, _)| !kept.contains(path) && (new.is_some() || not_a_directory(path)))
+    .filter(|(path, new, old)| {
+      !kept.contains(path) && (new.is_some() || not_a_directory(path) || (old.is_some_and(|e| !e.is_dir()) && made_a_directory(path)))
+    })
     .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && !already(path, new, entry)))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())
     .collect();

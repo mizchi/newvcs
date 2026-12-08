@@ -1094,7 +1094,18 @@ impl Repo {
       let unmerged = unmerged.contains(&path);
       states.insert(path, State { head: old, index: in_index, disk, disk_is_index: same, unmerged, ignored });
     }
-    // Where it does not, but the index does.
+    // Where it does not, but the index does. A file read here is what its rules of line endings
+    // store of it, as the look stores what it reads (twenty-sixth round: one taken out of the
+    // index and added again, or staged and then left out by the rules, was its bytes on disk).
+    let mut eols: Option<crate::eol::Eols> = None;
+    let mut stored = |path: &[u8], known: Option<Id>| {
+      let (mode, bytes) = on_disk_as_is(&self.ws.root, path)?;
+      if mode == MODE_LINK {
+        return Some((mode, bytes));
+      }
+      let eols = eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir));
+      Some((mode, eols.to_store_at(path, &bytes, known).map_or(bytes, std::sync::Arc::new)))
+    };
     for (path, entry) in staged {
       let head = index.get(&path).map(|known| known.entry);
       if states.contains_key(&path) {
@@ -1105,12 +1116,12 @@ impl Repo {
         // Git does not track, unless its rules leave it out.
         // Where a file is there under another spelling of the name, it is that name's.
         (Some(_), None) if respelt.contains_key(&path) => (None, true),
-        (Some(_), None) if !crate::ignore::is_ignored(&self.ws.root, &path) => (on_disk_as_is(&self.ws.root, &path), false),
+        (Some(_), None) if !crate::ignore::is_ignored(&self.ws.root, &path) => (stored(&path, None), false),
         // Staged, and not reported by the look over the tree: under a directory the rules now
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
         (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
-        (_, Some(staged)) => match on_disk_as_is(&self.ws.root, &path) {
+        (_, Some(staged)) => match stored(&path, Some(staged.id)) {
           Some((mode, bytes)) if mode == staged.mode && crate::store::object_id(Kind::Blob, &bytes) == staged.id => (None, true),
           other => (other, false),
         },
@@ -4990,7 +5001,7 @@ fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
 /// The changes the attributes say are not shown as lines, marked so (`FileChange::binary`), as
 /// Git reads them for a diff whatever the commits compared: from the files of the working tree.
 fn attributed(repo: &Repo, mut changes: Vec<FileChange>) -> Vec<FileChange> {
-  let marked = crate::drivers::not_diffed(&repo.ws.root, changes.iter().map(|c| c.path.as_slice()));
+  let marked = crate::drivers::not_diffed(&repo.ws.root, &repo.store.dir, changes.iter().map(|c| c.path.as_slice()));
   for change in &mut changes {
     // What the attributes say is about a file's bytes: a link is its target, a line, whatever its
     // name (PR 46's review). Where a link becomes a file, the file's half is binary (`patch`).

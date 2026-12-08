@@ -510,7 +510,15 @@
   between. A file the restore did not have to change, and that the writer
   changed in between, it neither records nor writes back: the change stays
   on disk, uncommitted, though the restore says it went to the state
-  (nineteenth round).
+  (nineteenth round). Until it is finished, `nv status` says it was cut
+  short and compares the half-written files with what the workspace
+  stood on: once (twenty-sixth round, a random tester beside Git, not
+  made smaller) it listed as added and changed files that were as the
+  last commit has them, and as removed one that neither it nor the disk
+  had. Finishing the restore wrote nothing Git saw, and `status` then
+  agreed with Git. Beside Git, a restore cut short is given up, its files
+  left as it and Git left them, when Git moved at all before it was
+  finished, back as well as forward.
 
 - Beside Git, a file the rules leave out that the user added with
   `git add -f`, or renamed to with `git mv` where Git does not pair the

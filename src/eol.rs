@@ -204,6 +204,10 @@ pub struct Eols {
   from_index: Option<FromIndex>,
   /// Whether each stored content asked about is text with CRLF in it (`stored_crlf`).
   crlf_stored: HashMap<crate::Id, bool>,
+  /// For what comes out to the files (`of_checkout`): the index is asked before the disk, as Git
+  /// asks it when it checks files out, with the `.gitattributes` the move itself sets, by their
+  /// directories (`None`, one the move takes out of the index).
+  checkout: Option<HashMap<Vec<u8>, Option<crate::Id>>>,
 }
 
 /// A `.gitattributes` gone from the disk is read from the index, as Git reads the attributes of
@@ -216,6 +220,22 @@ struct FromIndex {
   opened: Option<(crate::index::Index, crate::gitcli::Staged)>,
   /// What `nv git` staged, alone: read when a file with CRLF in it is first stored by `text=auto`.
   staged: Option<crate::gitcli::Staged>,
+  /// The store, once a file was found in the index: opened once for every file read from it.
+  contents: Option<crate::store::Store>,
+}
+
+/// The `.gitattributes` of a directory as the index has it, for what reads the attributes of
+/// the working tree and falls back to the index where the disk has none, as Git does for a diff.
+pub struct AttributesInIndex(FromIndex);
+
+impl AttributesInIndex {
+  pub fn of_workspace(root: &Path, store: &Path) -> Self {
+    AttributesInIndex(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None, contents: None })
+  }
+
+  pub fn read(&mut self, dir: &[u8]) -> Option<Vec<u8>> {
+    self.0.read(dir)
+  }
 }
 
 impl FromIndex {
@@ -237,8 +257,14 @@ impl FromIndex {
     if entry.mode != 0o100644 && entry.mode != 0o100755 {
       return None;
     }
-    let mut store = crate::store::Store::open(&self.store).ok()?;
-    store.get(&entry.id).ok()?.map(|bytes| bytes.to_vec())
+    self.blob(&entry.id)
+  }
+
+  fn blob(&mut self, id: &crate::Id) -> Option<Vec<u8>> {
+    if self.contents.is_none() {
+      self.contents = crate::store::Store::open(&self.store).ok();
+    }
+    self.contents.as_mut()?.get(id).ok()?.map(|bytes| bytes.to_vec())
   }
 }
 
@@ -282,6 +308,7 @@ impl Eols {
       below: Vec::new(),
       from_index: None,
       crlf_stored: HashMap::new(),
+      checkout: None,
     }
   }
 
@@ -289,7 +316,17 @@ impl Eols {
   /// the disk is read from the index (`FromIndex`).
   pub fn of_workspace(root: &Path, store: &Path) -> Self {
     let mut eols = Eols::of_worktree(root);
-    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None });
+    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None, contents: None });
+    eols
+  }
+
+  /// The rules by which a move of the workspace writes its files, as Git's checkout reads them:
+  /// the `.gitattributes` of the index the move leaves first (`moving`, those the move sets, by
+  /// directory; then what the index has now), and the disk's only where the index has none
+  /// (twenty-sixth round: a switch wrote a file by an edit of the attributes not committed).
+  pub fn of_checkout(root: &Path, store: &Path, moving: HashMap<Vec<u8>, Option<crate::Id>>) -> Self {
+    let mut eols = Eols::of_workspace(root, store);
+    eols.checkout = Some(moving);
     eols
   }
 
@@ -307,6 +344,7 @@ impl Eols {
       below: Vec::new(),
       from_index: None,
       crlf_stored: HashMap::new(),
+      checkout: None,
     }
   }
 
@@ -367,9 +405,17 @@ impl Eols {
   fn read(&mut self, dir: &[u8]) {
     let Some(root) = self.root.clone() else { return };
     let from_index = &mut self.from_index;
+    let checkout = &self.checkout;
     let mut file = |dir: &[u8]| {
-      crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"))
-        .or_else(|| from_index.as_mut().and_then(|from| from.read(dir)))
+      let disk = || crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+      match checkout {
+        Some(moving) => match moving.get(dir) {
+          Some(Some(id)) => from_index.as_mut().and_then(|from| from.blob(id)).or_else(disk),
+          Some(None) => disk(),
+          None => from_index.as_mut().and_then(|from| from.read(dir)).or_else(disk),
+        },
+        None => disk().or_else(|| from_index.as_mut().and_then(|from| from.read(dir))),
+      }
     };
     if self.macros.is_none() {
       let top = file(b"").unwrap_or_default();

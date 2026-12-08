@@ -378,11 +378,27 @@ all of Git has it by keeping Git in the directory.
   nv reads them by the index as it was: they are stored as the removed
   file said. `diff`, `show` and their `--stat` show a file whose
   attributes say `-diff` or `binary` as Git shows a binary file, by the
-  attributes on disk, for history too; a driver named by `diff=<name>` is
+  attributes on disk, for history too, and by the index's for a directory
+  whose `.gitattributes` is gone from the disk; a driver named by `diff=<name>` is
   not run, and its file is shown as text. Filters, `ident` and
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
-  would keep its CRLF.
+  would keep its CRLF. A move of the workspace (`switch`, `checkout
+  <branch>`, `merge`, `reset --hard`) writes files by the attributes of
+  the index it leaves, and by the disk's only where the index has none,
+  as Git's checkout reads them: an edit of a `.gitattributes` not staged
+  does not change how the files of a switch are written. A file read
+  where only the index knows it (taken out with `rm --cached` and added
+  again, or staged and then left out by `.gitignore`) is stored by its
+  rules of line endings, as every file read is. Git's own stat rules are
+  not copied where they make a file changed whose stored content is not:
+  Git calls a file whose size changed modified without reading it (` M`,
+  with an empty `diff`), and its `restore` writes a file again whose
+  times changed though its normalized content did not; nv reads such a
+  file, finds it as stored, and leaves it. And where an attributes edit
+  leaves a staged file's rules behind, Git's `diff --cached` prints that
+  file's bytes from the disk under the staged blob's id; nv prints the
+  blob.
 - `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
   where `git merge` (its `ort` strategy) finds each side's lines by the
   histogram diff. Where the two diffs part, so do the merges: on 200
@@ -392,7 +408,14 @@ all of Git has it by keeping Git in the directory.
   700 between `merge-tree` and `merge-file`). The histogram diff of
   `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. A
   merge made otherwise is a commit with another id.
-- A file that was added and then became ignored is not looked at again.
+- A file that was added and then became ignored is not looked at again
+  while it stays as it was added; changed, it is read by its rules, as
+  Git reads it.
+- A merge refused because files have local changes leaves the working
+  tree as it was. Git resets and puts back what it had set aside, and in
+  doing so can remove an untracked file standing where a tracked
+  directory was, or drop what was staged (twenty-sixth round); nv
+  removes nothing it cannot give back.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
