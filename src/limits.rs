@@ -399,6 +399,17 @@ pub fn die_at(point: &str) {
   }
 }
 
+/// Add a line to the file `NV_TRACE_STEP` names, where it names one: what the step of a
+/// publishing beside Git and the bringing up of Git's index did, for a test to print when it
+/// fails where it cannot be watched (macOS in CI). Nothing else reads it.
+pub fn trace_step(line: &str) {
+  let Some(path) = std::env::var_os("NV_TRACE_STEP") else { return };
+  if let Ok(mut file) = std::fs::File::options().create(true).append(true).open(path) {
+    use std::io::Write;
+    let _ = writeln!(file, "{} {line}", std::process::id());
+  }
+}
+
 /// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the

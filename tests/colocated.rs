@@ -624,7 +624,7 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
   // Each write is reported, then the publishing of it killed: Git's own commit may finish behind nv's back.
   ok(
     &dir,
-    "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; $NV commit . \"c$i\" --recorded >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; done; sleep 1",
+    "mkdir -p ../reported-kills-said && rm -f ../reported-kills-said/* && i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; NV_TRACE_STEP=../reported-kills-said/trace $NV commit . \"c$i\" --recorded >../reported-kills-said/$i 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; echo \"== c$i\" >> ../reported-kills-said/trace; done; sleep 1",
   );
   // Without looking at any file nobody reported, the next publishing has all of them. (What it
   // said is kept for the assertion: once, on Linux under load, the count was not right after it,
@@ -639,7 +639,11 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
     text(&rest),
     text(&sh(
       &dir,
-      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; true"
+      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; \
+       git reflog -6 --format='%h %gs'; cat .nv/git-publishing .nv/git-published 2>/dev/null; \
+       last=$(git log --format=%s | grep -m1 '^c' | tr -d c); echo \"== what each publishing from c$last on said, and the trace\"; \
+       for i in $(seq $last $((last + 3))); do echo \"-- c$i: $(cat ../reported-kills-said/$i 2>/dev/null)\"; done; \
+       sed -n \"/^== c$((last - 1))\\$/,/^== c$((last + 3))\\$/p\" ../reported-kills-said/trace; true"
     ))
   );
 }

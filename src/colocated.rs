@@ -1308,6 +1308,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       })
     };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
+    crate::limits::trace_step(&format!("command: started step {} ({how}) on {before_text}", child.id()));
     // Git's index lock is the step's to let go of now, however this command ends.
     index_held.handed = true;
     // A file that became a directory is not named: Git takes the name for a repository of its own
@@ -1344,6 +1345,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // commit is found as the step finds it.
   let made = published_on(&dir, before.as_deref())
     .or_else(|| made_by_commit(&dir, &before_text, log_from, committed.status.code().unwrap_or(0), after.as_deref()));
+  crate::limits::trace_step(&format!("command: step ended {:?}, made {made:?}", committed.status));
   if made.is_none() {
     // No commit came, and the step that could have made one has ended: nothing is half done, and
     // a note left here would be read, after a commit of the user's own, as nv's to finish.
@@ -1810,7 +1812,9 @@ pub fn publish_step(args: &[String]) -> i32 {
   crate::limits::pause_at("publish-step-begun");
   // Held for as long as this step lives: the next publishing waits for it. The command that
   // started it hands it over held; started otherwise, it is taken here.
-  let _held = handed_step_lock(dir).or_else(|| step_lock(dir, true));
+  let handed = handed_step_lock(dir);
+  crate::limits::trace_step(&format!("step {how} on {before}, lock handed: {}", handed.is_some()));
+  let _held = handed.or_else(|| step_lock(dir, true));
   let mut commit = git(dir);
   // A hook of this commit that runs nv on this workspace is told so, instead of waiting for ever
   // for the lock this publishing holds.
@@ -1848,7 +1852,9 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
-  if let Some(made) = made_by_commit(dir, before, log_from, code, after.as_deref()) {
+  let made = made_by_commit(dir, before, log_from, code, after.as_deref());
+  crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
+  if let Some(made) = made {
     // The commit is nv's, whoever lives to take it in.
     note_published(dir, before, &made);
     // All of the index was nv's to commit: the one the commit was made from is the index now, once
@@ -1858,6 +1864,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     let mut lock = own.as_os_str().to_owned();
     lock.push(".lock");
     let written = code == 0 && !Path::new(&lock).exists();
+    crate::limits::trace_step(&format!("written {written}, own there {}", own.exists()));
     if (how == "all" || how == "include") && written && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       crate::limits::die_at("publish-step-index-written");
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
@@ -1868,7 +1875,8 @@ pub fn publish_step(args: &[String]) -> i32 {
       // is let go of: a `git commit` between the two committed the index from before nv's commit,
       // undoing it (round 19).
       crate::limits::pause_at("publish-step-index-up");
-      let _ = bring_index_up(dir, Some(&made), true);
+      let up = bring_index_up(dir, Some(&made), true);
+      crate::limits::trace_step(&format!("step brought the index up: {up:?}"));
       let_go_of_index(dir);
       let _ = std::fs::remove_file(own);
       // Git is gone, by now: what it locked of nv's index is nobody's.
@@ -1967,7 +1975,12 @@ fn repair(root: &Path) -> Result<()> {
 /// that takes its place before the lock is let go of.
 fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
   let note = meta(root, "git-publishing");
-  let Ok(bytes) = std::fs::read(&note) else { return Ok(()) };
+  let Ok(bytes) = std::fs::read(&note) else {
+    if ours.is_some() {
+      crate::limits::trace_step("index up: no note");
+    }
+    return Ok(());
+  };
   let mut parts = bytes.splitn(2, |&b| b == b'\n');
   let first = parts.next().map(|line| String::from_utf8_lossy(line).into_owned()).unwrap_or_default();
   let mut words = first.split(' ');
@@ -1985,6 +1998,7 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
   let idle = HOLDS_STEP.load(std::sync::atomic::Ordering::SeqCst) || step_lock(root, false).is_some();
   // Git's HEAD has not moved: no commit was made. While a step lives the note stays, for the
   // commit that may still come; with none alive there is nothing left to come.
+  crate::limits::trace_step(&format!("index up: note on {before} {how}, ours {ours:?}, HEAD {now:?}, held {held}, idle {idle}"));
   if now.as_deref().unwrap_or("-") == before {
     if idle {
       let _ = std::fs::remove_file(&note);
@@ -2001,6 +2015,7 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     let by_message =
       said.is_empty() || given.is_some_and(|given| String::from_utf8_lossy(&message.stdout).trim().starts_with(given.as_str()));
     if !by_message || (String::from_utf8_lossy(&parent.stdout).trim() != before && !(before == "-" && !parent.status.success())) {
+      crate::limits::trace_step(&format!("index up: not ours (by message {by_message})"));
       if idle {
         let _ = std::fs::remove_file(&note);
       }
@@ -2017,6 +2032,7 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     note_published(root, before, now);
   }
   if !held && root.join(".git").join("index.lock").exists() {
+    crate::limits::trace_step("index up: Git's index lock is there");
     return Ok(());
   }
   // Held, the reset is made on a copy of Git's index, which then takes its place: Git's index is
@@ -2031,10 +2047,12 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     command
   };
   if whole && target == "HEAD" {
-    let _ = reset().status();
+    let done = reset().status();
+    crate::limits::trace_step(&format!("index up: reset {done:?}"));
   } else if whole {
     // Not where Git is: HEAD stays where the hook put it, as it does after Git's own commit.
-    let _ = reset().args([target, "--", "."]).status();
+    let done = reset().args([target, "--", "."]).status();
+    crate::limits::trace_step(&format!("index up: reset to {target} {done:?}"));
   } else {
     // Every path the commit changed, not only those nv gave it: a hook may have added others to
     // it, and Git's index has to know of them too, or the user's next commit takes them back.
@@ -2055,7 +2073,8 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
     feed(&mut child, &literally(&paths))?;
-    child.wait().map_err(|e| e.to_string())?;
+    let done = child.wait().map_err(|e| e.to_string())?;
+    crate::limits::trace_step(&format!("index up: reset of paths to {target} {done:?}"));
   }
   if let Some(copy) = copy {
     let index = root.join(".git").join("index");
