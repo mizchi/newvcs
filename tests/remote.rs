@@ -6878,6 +6878,37 @@ fn a_directory_made_a_file_after_a_push_that_landed_unheard_is_taken_in() {
   assert_eq!(code, 0, "{said}");
 }
 
+/// The same, the sync killed once it has noted its arrival and before it removed `d/z.txt`, and
+/// the file edited then: the arrival is finished from what was noted, the edit kept, and each
+/// removal is made once (a review of the pull request: the directory's removal and the file's
+/// were both listed, and finishing the arrival made a commit of the edit with the path twice in
+/// it, which nothing decodes).
+#[test]
+fn a_directory_made_a_file_arriving_after_a_kill_and_an_edit_lists_each_removal_once() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-dir-file-killed");
+  assert_eq!(run("w1", "mkdir d && echo q > d/q.txt && $NV commit . q >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo z > d/z.txt && $NV commit . z >/dev/null").0, 0);
+  run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  assert_eq!(
+    run(
+      "w1",
+      "$NV sync . >/dev/null && test -f d/z.txt && rm -r d && echo file > d && $NV commit . file >/dev/null && $NV push . >/dev/null"
+    )
+    .0,
+    0
+  );
+  run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+  run("w2", "test -f d/z.txt && echo edited-late >> d/z.txt; true");
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV status . 2>&1; $NV pending . 2>&1");
+  assert!(!said.contains("cut short"), "{code}: {said}");
+}
+
 /// Found by the twenty-fifth round (a random tester of many writers): a push the server put on a
 /// newer tip landed unheard; the ref then made `b.txt` binary, and this writer edited it. The
 /// sync a push does first found the push on the ref, and stopped at `b.txt`; it named
