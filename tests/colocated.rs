@@ -2295,3 +2295,31 @@ fn a_reflog_action_nv_inherits_does_not_hide_its_commit() {
     assert!(!ok(&dir, "$NV status . 2>&1").contains("took in Git's commits"), "{staged}");
   }
 }
+
+/// A reviewer of the pull request: Git moved HEAD to nv's commit and then failed to write the index
+/// (exit 128, "unable to write new index file"). The commit was made, and nv said none was and
+/// left Git's index as it was before it, which the next `git commit` would take for a revert.
+#[test]
+fn a_commit_git_made_before_it_failed_is_nv_s() {
+  let dir = adopted("commit-then-128");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/commit-msg <<'H'
+#!/bin/sh
+for f in "$(git rev-parse --show-toplevel)"/.nv/git-index-publishing.*; do
+  case "$f" in *.lock) ;; *) rm -f "$f"; mkdir "$f";; esac
+done
+H
+chmod +x .git/hooks/commit-msg"#,
+  );
+  let out = sh(&dir, "echo user > u.txt && git add u.txt && echo agent >> a.txt && $NV commit . agent");
+  let said = text(&out);
+  ok(&dir, "rm .git/hooks/commit-msg");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "{said}");
+  assert!(!said.contains("no commit") && !said.contains("none was"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv, "{said}");
+}

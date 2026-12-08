@@ -2011,7 +2011,11 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
-  let made = if refused { None } else { made_by_commit(dir, before, log_from, code, after.as_deref(), message) };
+  let made = if refused {
+    after.as_deref().and_then(|after| made_before_failing(dir, before, log_from, after, message))
+  } else {
+    made_by_commit(dir, before, log_from, code, after.as_deref(), message)
+  };
   crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
   if let (None, Some(signal)) = (&made, crate::limits::signal_came()) {
     eprintln!("the commit was stopped (signal {signal}) before Git made it");
@@ -2048,6 +2052,36 @@ pub fn publish_step(args: &[String]) -> i32 {
     let_go_of_index(dir);
   }
   code
+}
+
+/// The commit a Git that failed made all the same: Git moves HEAD and then writes the index, and
+/// one that cannot write it says so and exits 128 with the commit made (a reviewer of the pull
+/// request: nv said none was, and left Git's index from before it). Only the one entry that can be
+/// nothing but this commit's: written since the mark, a `commit:` from the commit the step was
+/// started on to where HEAD is now, under the message's subject. A hook's commit, or one of the
+/// developer's that made Git fail, is not that (twenty-second round).
+fn made_before_failing(dir: &Path, before: &str, from: LogMark, after: &str, message: &str) -> Option<String> {
+  use std::io::{Read, Seek};
+  use std::os::unix::fs::MetadataExt;
+  let mut log = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")).ok()?;
+  let meta = log.metadata().ok()?;
+  if from.file.is_some_and(|file| file != meta.ino()) || meta.len() < from.len {
+    return None;
+  }
+  let mut new = Vec::new();
+  log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).ok()?;
+  let subject = message.trim().lines().next().unwrap_or_default().trim();
+  let old = if before == "-" { "0".repeat(after.len()) } else { before.to_string() };
+  let mut entries = new.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+  let line = String::from_utf8_lossy(entries.next()?).into_owned();
+  if entries.next().is_some() {
+    return None;
+  }
+  let (ids, said) = line.split_once('\t')?;
+  let mut ids = ids.splitn(3, ' ');
+  let (Some(was), Some(made)) = (ids.next(), ids.next()) else { return None };
+  let said = said.strip_prefix("commit: ").or_else(|| said.strip_prefix("commit (initial): "))?;
+  (was == old && made == after && said.trim() == subject).then(|| made.to_string())
 }
 
 /// How long HEAD's log is, and which file it is: the mark from which `made_by_commit` reads.
