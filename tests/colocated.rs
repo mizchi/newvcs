@@ -2168,8 +2168,15 @@ fn a_killed_follow_of_a_git_commit_does_not_undo_a_reset_after_it() {
 #[cfg(target_os = "linux")]
 fn an_interrupted_commit_makes_no_commit() {
   let dir = adopted("interrupted-commit");
-  ok(&dir, "printf '#!/bin/sh\\nsleep 3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
-  let out = sh(&dir, "echo agent >> a.txt; $NV commit . agent & pid=$!; sleep 0.7; kill -INT $pid; wait $pid; echo \"exit $?\"");
+  // The signal comes once the hook is running (a reviewer of the pull request: after a fixed wait,
+  // it could come before publishing began, and the test passed without testing anything).
+  ok(&dir, "printf '#!/bin/sh\\n: > .git/hook-running\\nsleep 3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  let out = sh(
+    &dir,
+    "echo agent >> a.txt; $NV commit . agent & pid=$!; for i in $(seq 1 100); do [ -e .git/hook-running ] && break; sleep 0.05; done; \
+     [ -e .git/hook-running ] || echo 'the hook never ran'; kill -INT $pid; wait $pid; echo \"exit $?\"",
+  );
+  assert!(!text(&out).contains("the hook never ran"), "{}", text(&out));
   assert!(text(&out).contains("exit 130"), "{}", text(&out));
   // Whatever of it outlives the command has ended well before the hook would have: a step still
   // there is a failure, not a wait that ran out (a build of the twenty-fourth round left one
@@ -2221,12 +2228,15 @@ fn a_merge_begun_while_nv_publishes_is_not_concluded_by_its_commit() {
   let said = sh(
     &dir,
     "echo agent >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . 'agent work' > ../merge-begun-nv 2>&1 & pid=$!; \
-     sleep 0.5; git rev-parse side > .git/MERGE_HEAD && echo \"Merge branch 'side'\" > .git/MERGE_MSG && : > .git/MERGE_MODE; \
+     for i in $(seq 1 100); do pgrep -f \"publish-step $(pwd -P) \" >/dev/null && break; sleep 0.05; done; \
+     git rev-parse side > .git/MERGE_HEAD && echo \"Merge branch 'side'\" > .git/MERGE_MSG && : > .git/MERGE_MODE; \
      ls .git/MERGE_HEAD; wait $pid; echo \"nv exit $?\"; cat ../merge-begun-nv",
   );
   let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
   assert!(said.contains(".git/MERGE_HEAD"), "the merge left its state: {said}");
-  assert!(said.contains("nv exit 2") && said.contains("a merge"), "{said}");
+  // Refused by the step's own look, under its locks, not by the command's first (a reviewer of the
+  // pull request: begun before that one, the merge tested nothing new).
+  assert!(said.contains("nv exit 2") && said.contains("while nv was publishing"), "{said}");
   // No commit of nv's came of it, merge or not; the merge is Git's to conclude or abort.
   assert_eq!(ok(&dir, "git log --format=%s -1; git log -1 --format=%P | wc -w | tr -d ' '"), "two\n1", "{said}");
   assert_eq!(ok(&dir, "git log --all --format=%s | grep -c 'agent work'; true"), "0", "{said}");
@@ -2245,10 +2255,13 @@ fn a_commit_stopped_while_it_holds_gits_index_lets_go_of_it() {
     let said = text(&sh(
       &dir,
       &format!(
-        "echo agent >> a.txt; NV_PAUSE_AT=index-held $NV commit . agent & pid=$!; sleep 0.5; kill -{signal} $pid; wait $pid; echo \"exit $?\""
+        "echo agent >> a.txt; NV_PAUSE_AT=index-held $NV commit . agent & pid=$!; \
+         for i in $(seq 1 100); do [ -e .git/index.lock ] && break; sleep 0.02; done; [ -e .git/index.lock ] || echo 'never held'; \
+         kill -{signal} $pid; wait $pid; echo \"exit $?\""
       ),
     ));
-    assert!(!said.contains("exit 0"), "{said}");
+    // The lock was there to let go of before the signal came (a reviewer of the pull request).
+    assert!(!said.contains("exit 0") && !said.contains("never held"), "{said}");
     assert!(!dir.join(".git/index.lock").exists(), "{signal}: {said}");
     assert_eq!(ok(&dir, "git add a.txt && git status --porcelain"), "M  a.txt", "{signal}: {said}");
   }
