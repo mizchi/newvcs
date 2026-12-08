@@ -736,10 +736,21 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
   {
     state = Drift::GitMoved(git_at);
   }
+  // Nor is a commit of Git's that a follow took in, and did not live to write down that the two
+  // agreed there (twenty-sixth round: taken back with `git reset HEAD~1`, it was brought back to
+  // Git over the reset).
+  else if state == Drift::NvMoved
+    && let Some(taken) =
+      std::fs::read_to_string(meta(&root, FOLLOWING)).ok().and_then(|t| unhex(t.trim())).and_then(|b| <[u8; 20]>::try_from(b).ok())
+    && store.of_git(&taken).is_some_and(|taken| ws.base == Some(taken))
+  {
+    state = Drift::GitMoved(git_at);
+  }
   match state {
     Drift::InStep => {
-      // What a publishing noted is done with once the two agree, wherever they agree.
+      // What a publishing or a follow noted is done with once the two agree, wherever they agree.
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
+      let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       Ok(None)
     }
     Drift::NvMoved => mirror(store, ws, was).map(|()| Some("Git brought along to where nv is".to_string())),
@@ -801,11 +812,20 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
           }
         }
       }
-      // Git wrote the files as it moved, so only what nv believes has to change.
+      // Git wrote the files as it moved, so only what nv believes has to change. What is taken in
+      // is noted first: killed before the point says the two agree there, nv's move is Git's,
+      // and never one for Git to be brought along to.
+      match &oid {
+        Some(oid) => crate::write_whole(&meta(&root, FOLLOWING), format!("{oid}\n")).map_err(|e| e.to_string())?,
+        None => {
+          let _ = std::fs::remove_file(meta(&root, FOLLOWING));
+        }
+      }
       move_to(store, ws, id)?;
       store.flush()?;
       crate::limits::die_at("follow-moved");
       write_point(&root, &Point { git: oid.clone(), branch, nv: id })?;
+      let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       let at = oid.map_or("no commit".to_string(), |oid| oid[..7].to_string());
       Ok(Some(match kept {
         Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git"),
@@ -2120,6 +2140,10 @@ fn stopped_gits_locks(dir: &Path, own: &Path) {
 /// (sixteenth round: taken for Git's, it put every state recorded before it out of reach of
 /// `nv restore`). Removed by whoever takes the commit in.
 const PUBLISHED: &str = "git-published";
+
+/// Where a follow notes the commit of Git's it is taking in, until the point says the two agree
+/// there: a command killed in between leaves nv on Git's commit, which is no move of nv's own.
+const FOLLOWING: &str = "git-following";
 
 fn note_published(root: &Path, before: &str, after: &str) {
   let _ = crate::write_whole(&meta(root, PUBLISHED), format!("{before} {after}\n"));

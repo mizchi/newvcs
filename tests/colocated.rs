@@ -1848,6 +1848,31 @@ fn a_restore_cut_short_is_given_up_when_git_moved_before_it_was_finished() {
   ok(&dir, "$NV commit . agent");
   assert_eq!(ok(&dir, "git show HEAD --format= --name-only"), "a.txt\nc.txt");
   assert_eq!(ok(&dir, "git status --porcelain"), "");
+
+  // The developer resets away the commit that added a file the state has: finished from the files
+  // as they were when it began, the restore wrote nothing for it, and nv believed in a file Git had
+  // removed; every `nv commit` then failed on it (twenty-sixth round).
+  for point in ["restore-noted", "restore-written"] {
+    let dir = adopted(&format!("restore-cut-git-reset-{point}"));
+    ok(&dir, "echo x > x.txt && git add x.txt && git commit -q -m x");
+    let state = ok(&dir, "echo a1 > a.txt && $NV snapshot . | cut -d' ' -f1");
+    ok(&dir, "echo a2 > a.txt && echo c2 > c.txt && $NV snapshot . >/dev/null");
+    let out = sh(&dir, &format!("NV_DIE_AT={point} $NV restore . {state}"));
+    assert_eq!(out.status.code(), Some(137), "{}", text(&out));
+    ok(&dir, "git reset -q --hard HEAD~1");
+    let finished = sh(&dir, &format!("$NV restore . {state}"));
+    let said = text(&finished);
+    if finished.status.code() == Some(0) {
+      assert!(dir.join("x.txt").exists(), "{point}: restored, and the state's x.txt is not on disk: {said}");
+    } else {
+      assert!(said.contains("Git has moved"), "{point}: {said}");
+    }
+    ok(&dir, "echo agent > d.txt");
+    let committed = sh(&dir, "$NV commit . agent");
+    assert_eq!(committed.status.code(), Some(0), "{point}: {}", text(&committed));
+    assert!(ok(&dir, "git show HEAD --format= --name-only").contains("d.txt"));
+    assert_eq!(ok(&dir, "git status --porcelain"), "", "{point}");
+  }
 }
 
 /// What the developer staged is not taken out of Git's index by `nv commit`, whichever way a path
@@ -2087,6 +2112,30 @@ fn a_killed_follow_of_git_makes_no_branch_of_git_s() {
   assert_eq!(ok(&dir, "git log --format=%s -1"), "c1");
   let (git, nv) = heads(&dir);
   assert_eq!(git, nv);
+}
+
+/// Twenty-sixth round: a command killed while it took in a commit Git made, then the commit taken
+/// back (`git reset HEAD~1`): the next command took nv's move for a server's and brought Git
+/// forward again, over the reset, to the commit taken back. With `--hard` the files stayed as the
+/// reset left them, and the next `nv commit` published a revert of the developer's commit.
+#[test]
+fn a_killed_follow_of_a_git_commit_does_not_undo_a_reset_after_it() {
+  // With `--mixed` the developer's edit is still in the file, a change like any other.
+  for (reset, committed) in [("--mixed", "a.txt\nb.txt"), ("--hard", "b.txt")] {
+    let dir = adopted(&format!("killed-follow-reset{reset}"));
+    ok(&dir, "echo a1 >> a.txt && git commit -qam c1");
+    let out = sh(&dir, "echo b > b.txt && NV_DIE_AT=follow-moved $NV snapshot .");
+    assert!(!out.status.success(), "{}", text(&out));
+    ok(&dir, &format!("git reset -q {reset} HEAD~1"));
+    let before = ok(&dir, "git rev-parse HEAD");
+    let said = ok(&dir, "$NV mark . green 2>&1");
+    assert!(!said.contains("brought along"), "{reset}: {said}");
+    assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "{reset}: {said}");
+    let (git, nv) = heads(&dir);
+    assert_eq!(git, nv, "{reset}");
+    ok(&dir, "$NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), committed, "{reset}");
+  }
 }
 
 /// Twenty-fourth round: `nv commit` interrupted (a Ctrl-C, `timeout -s INT`) while Git's

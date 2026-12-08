@@ -3445,20 +3445,23 @@ pub fn restoring(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("restoring")
 }
 
-/// A restore cut short: what it went to, the commit it was to stand on, what it went from, and
-/// whether it was `restore pushed` (`aside`) or of a state.
+/// A restore cut short: what it went to, the commit it was to stand on, what it went from,
+/// whether it was `restore pushed` (`aside`) or of a state, and the commit the workspace stood on
+/// when it began (`began_on`; a note written before it was kept has none).
 pub struct CutShort {
   pub target: Id,
   pub stand_on: Option<Id>,
   pub from: Option<Id>,
   pub aside: bool,
+  pub began_on: Option<Option<Id>>,
 }
 
 pub fn cut_short(ws: &Workspace) -> Option<CutShort> {
   let text = std::fs::read_to_string(restoring(ws)).ok()?;
   let fields: Vec<&str> = text.split_whitespace().collect();
   let id = |i: usize| fields.get(i).and_then(|f| unhex(f)).and_then(|b| Id::try_from(b).ok());
-  Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside") })
+  let began_on = fields.get(4).map(|_| id(4));
+  Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside"), began_on })
 }
 
 /// Give up a restore cut short: its note goes, and what it wrote stays as files on disk, to be
@@ -4444,6 +4447,12 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     if !crate::colocated::shared(&ws.root) {
       return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
     }
+    // Git moved back, or to a commit the state stands on as well: finished from the files as they
+    // were when it began, it would write nothing for a file Git took away or changed since, and nv
+    // would believe in a file that is not there (twenty-sixth round: every `nv commit` failed on it).
+    if cut.began_on.is_some_and(|began| began != ws.base) {
+      return Err(given_up_after_git(store, ws, cut)?);
+    }
   }
   // A state is somewhere to go back to when it stands on where the workspace is, or on a commit
   // this workspace made itself and has since built on. A state that stands on anything else (what
@@ -4515,12 +4524,7 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       // as the restore and Git left them, and nothing waits on it any more (twenty-second round:
       // finished, it wrote the state over what Git had committed, and the next commit undid it).
       if let Some(cut) = &cut {
-        give_up_restore(ws)?;
-        let kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
-        return Err(format!(
-          "a restore to {} was cut short, and Git has moved since (a commit, a pull, a merge, another branch): finishing it would undo, in the next commit, what Git's commits did. It is given up, and the files are as it and Git left them.{kept}\nTo see what that state had: nv since <dir> <state>\n{beside}",
-          &hex(&target)[..12]
-        ));
+        return Err(given_up_after_git(store, ws, cut)?);
       }
       return Err(if crate::colocated::shared(&ws.root) {
         format!(
@@ -4561,6 +4565,19 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
   }
   restore_across(store, ws, target, author, look)
+}
+
+/// Give up a restore cut short beside Git, Git having moved since it began, and say so.
+fn given_up_after_git(store: &Store, ws: &Workspace, cut: &CutShort) -> Result<String> {
+  give_up_restore(ws)?;
+  let kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
+  // Its files are still to be had, in a directory of their own (thirteenth round, third pass).
+  Ok(format!(
+    "a restore to {} was cut short, and Git has moved since (a commit, a reset, a pull, a merge, another branch): finishing it would write the state's files over what Git's move did. It is given up, and the files are as it and Git left them.{kept}\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+    &hex(&cut.target)[..12],
+    store.dir.display(),
+    hex(&cut.target)
+  ))
 }
 
 /// `restore_to` without asking whether the state knows of what the ref has.
@@ -4787,12 +4804,15 @@ fn restore_noted(
       Some(note) => note.trim_end().to_string(),
       None => format!("{} {}", hex(&target), stand_on.map_or("-".to_string(), |id| hex(&id))),
     };
+    // And where the workspace stood: beside Git, a move of Git's before the restore is finished,
+    // back as well as forward, means the files are not those the restore began from.
+    let began_on = ws.base.map_or("-".to_string(), |id| hex(&id));
     let what = if undo.is_some() {
-      ""
+      String::new()
     } else if aside {
-      " aside"
+      format!(" aside {began_on}")
     } else {
-      " state"
+      format!(" state {began_on}")
     };
     crate::write_durable(&note_file, format!("{note} {from}{what}\n"))?;
   }
