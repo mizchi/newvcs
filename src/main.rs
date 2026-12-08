@@ -701,10 +701,19 @@ fn run(args: &[String]) -> Result<()> {
           }
           _ => (String::new(), None),
         };
-        let on = ws.base;
+        let (on, into) = (ws.base, workspace::settles_into(&ws.root));
         if let Some((id, besides)) = workspace::complete_settling(&mut store, &mut ws, AUTHOR, look(3), None, GATED.get().is_some())? {
-          if Some(id) == on {
+          if Some(id) == on && Some(id) != into {
             println!("nothing to commit: what the sync held out of {what} was committed apart, as {}", &hex(&id)[..12]);
+            return Ok(());
+          }
+          if Some(id) == on {
+            // Settled as the commit already has them: nothing was made (twenty-fourth round: this
+            // said the files "were committed apart, as" the commit's own id).
+            println!("nothing to commit: settled, the files the sync held out of {what} are as it has them, and it stands as it is");
+            if !besides.is_empty() {
+              println!("{} stay as they are, changes not committed: `nv commit <dir> <message>` commits them", besides.join(", "));
+            }
             return Ok(());
           }
           // Everything on disk is in it: what `nv git add` had set apart is spent (second pass).
@@ -1133,8 +1142,27 @@ fn run(args: &[String]) -> Result<()> {
           (false, true) => "Once they are settled, `nv commit <dir>` with no message: ",
           (false, false) => "Once they are settled, ",
         };
+        // A file none of the commits above changed came to hold both versions from an edit not
+        // committed: settled, it stays one (twenty-fourth round: it was said to go into a commit).
+        let noted: Vec<Vec<u8>> = workspace::stopped_at(&ws.root).map(|(_, paths)| paths).unwrap_or_default();
+        let (of_commits, of_edits): (Vec<String>, Vec<String>) = unsettled.iter().cloned().partition(|path| {
+          chain.is_empty()
+            || noted.is_empty() && held.is_empty()
+            || noted.iter().any(|held| held.as_slice() == path.as_bytes())
+            || held.values().flatten().any(|held| held == path)
+        });
         let in_none = if chain.is_empty() { "" } else { ", and so in none of the commits above" };
-        println!("still holding both versions{in_none}: {}. {when}{into}", unsettled.join(", "));
+        if !of_commits.is_empty() {
+          println!("still holding both versions{in_none}: {}. {when}{into}", of_commits.join(", "));
+        }
+        if !of_edits.is_empty() {
+          println!(
+            "still holding both versions, where an edit not committed met the ref's: {}. Once {} settled, {} a change not committed, as the edit was",
+            of_edits.join(", "),
+            if of_edits.len() == 1 { "it is" } else { "they are" },
+            if of_edits.len() == 1 { "it stays" } else { "they stay" }
+          );
+        }
       }
       if let Some(settled) = SETTLED.get() {
         println!("{settled}");

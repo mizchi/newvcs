@@ -5940,6 +5940,97 @@ fn a_push_whose_catching_up_was_refused_leaves_the_workspace_where_it_stood() {
   assert_eq!(bob.read("x.txt").as_deref(), Some("bob\n"));
 }
 
+/// A push that landed and whose catching up was refused (an uncommitted removal of a file the ref
+/// had edited): the commit that landed is not listed as unpushed, `restore pushed` does not set it
+/// aside, and once the path is what the ref has and committed, the next push catches up first and
+/// lands (twenty-fourth round: `nv pending` listed the landed commit, and that push was refused
+/// for the workspace's own file).
+#[test]
+fn a_push_whose_catching_up_was_refused_knows_its_commit_landed() {
+  let Some((root, url)) = shared_file("push-landed-apart") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("c.txt", "1\n2\n3\n");
+  ann.commit("ann adds c.txt");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  ann.write("c.txt", "1\nA\n3\n");
+  ann.commit("ann changes c.txt");
+  ann.push().unwrap();
+  bob.write("mine.txt", "mine\n");
+  let mine = bob.commit("bob adds mine.txt");
+  std::fs::remove_file(bob.dir.join("c.txt")).unwrap();
+  let refused = bob.push().unwrap_err();
+  assert!(refused.contains("the push landed") && refused.contains("c.txt"), "{refused}");
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  let unpushed: Vec<Id> = workspace::pending(&mut bob.store, &bob.ws).unwrap().into_iter().map(|(id, _)| id).collect();
+  assert!(!unpushed.contains(&mine), "the commit that landed is not unpushed");
+  assert_eq!(workspace::state_named(&mut bob.store, &bob.ws, "pushed").unwrap(), mine, "set aside to, not set aside");
+  bob.write("c.txt", "1\nA\n3\n");
+  bob.commit("bob takes the ref's c.txt");
+  bob.push().unwrap();
+  assert!(workspace::pending(&mut bob.store, &bob.ws).unwrap().is_empty());
+  assert_eq!(history(&mut bob).iter().filter(|m| *m == "bob adds mine.txt").count(), 1, "{:?}", history(&mut bob));
+  assert_eq!(bob.read("c.txt").as_deref(), Some("1\nA\n3\n"));
+}
+
+/// The same push, and the other way its refusal offers: the work set aside keeps the commit that
+/// landed, and the sync after it finds it on the ref (twenty-fifth round: set aside past it, the
+/// workspace's file went from the disk until a sync brought it back as someone else's).
+#[test]
+fn setting_aside_after_a_push_that_landed_keeps_what_landed() {
+  let Some((root, url)) = shared_file("push-landed-aside") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("c.txt", "1\n2\n3\n");
+  ann.commit("ann adds c.txt");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  ann.write("c.txt", "1\nA\n3\n");
+  ann.commit("ann changes c.txt");
+  ann.push().unwrap();
+  bob.write("mine.txt", "mine\n");
+  let mine = bob.commit("bob adds mine.txt");
+  std::fs::remove_file(bob.dir.join("c.txt")).unwrap();
+  assert!(bob.push().unwrap_err().contains("the push landed"));
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  workspace::set_aside(&mut bob.store, &mut bob.ws, AUTHOR, Look::Everywhere).unwrap();
+  assert_eq!(bob.ws.base, Some(mine));
+  assert_eq!(bob.read("mine.txt").as_deref(), Some("mine\n"), "what landed stays on disk");
+  bob.sync().unwrap();
+  assert!(workspace::pending(&mut bob.store, &bob.ws).unwrap().is_empty());
+  assert_eq!(history(&mut bob).iter().filter(|m| *m == "bob adds mine.txt").count(), 1, "{:?}", history(&mut bob));
+  assert_eq!(bob.read("c.txt").as_deref(), Some("1\nA\n3\n"));
+}
+
+/// A file held out of a commit of the workspace's own and one whose edit was never committed,
+/// both with both versions after a sync: `nv pending` says the second stays a change not
+/// committed, and `nv commit` with the first settled to the ref's version says the commit stands
+/// as it is (twenty-fourth round: both were said to go into the commit, and the commit said what
+/// was held out of it "was committed apart, as" its own id, where nothing was committed).
+#[test]
+fn settling_says_what_goes_into_a_commit_and_what_stays_uncommitted() {
+  let Some((root, url)) = shared_file("settle-says") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main a && printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a/s.txt && cp a/s.txt a/t.txt && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null \
+       && $NV clone {url} main b >/dev/null \
+       && sed -i 's/^2$/A/' a/s.txt && sed -i 's/^2$/A/' a/t.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+       && sed -i 's/^2$/B/' b/s.txt && echo o > b/o.txt && $NV commit b b1 >/dev/null && sed -i 's/^2$/B/' b/t.txt \
+       && {{ $NV sync b >/dev/null 2>&1; true; }} && echo @pending && $NV pending b \
+       && printf '1\\nA\\n3\\n4\\n5\\n6\\n' > b/s.txt && printf '1\\nB and A\\n3\\n4\\n5\\n6\\n' > b/t.txt \
+       && echo @commit && $NV commit b && echo @status && $NV status b"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let pending = said.split("@pending").nth(1).and_then(|rest| rest.split("@commit").next()).unwrap_or_default();
+  assert!(pending.contains("t.txt") && pending.contains("not committed"), "t.txt stays uncommitted: {pending}");
+  assert!(!pending.lines().any(|line| line.contains("t.txt") && line.contains("they go into")), "{pending}");
+  let commit = said.split("@commit").nth(1).and_then(|rest| rest.split("@status").next()).unwrap_or_default();
+  assert!(!commit.contains("committed apart"), "nothing was committed apart: {commit}");
+  assert!(commit.contains("b1") && commit.contains("t.txt"), "{commit}");
+  assert!(said.split("@status").nth(1).unwrap_or_default().contains("M t.txt"), "{said}");
+}
+
 /// The commit that completes a stop, killed before the workspace names it or once it has: the
 /// next `nv commit` completes the stopped commit, under its message and with what it was settled
 /// against, and nothing is pushed empty (seventeenth round: the notes of the stop were removed

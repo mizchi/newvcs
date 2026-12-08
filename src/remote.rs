@@ -916,6 +916,18 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
       return Ok(done);
     }
   }
+  // The last push landed and did not catch up: it catches up now, as that push would have, and
+  // pushes what is left (twenty-fourth round: sent again, the commit that had landed met itself
+  // on the ref, and the push was refused for the workspace's own file).
+  if known && workspace::landed_apart(ws).exists() {
+    eprintln!(
+      "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
+    );
+    done.synced = sync(store, ws, author)?;
+    if !done.synced.conflicts.is_empty() {
+      return Ok(done);
+    }
+  }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
   let mut at = ws.base;
@@ -931,7 +943,11 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     if ws.pushed != heard_at {
       ws.save()?;
     }
-    done.synced = sync(store, ws, author)?;
+    // What a catching up first did is said with what this one finds.
+    let first = std::mem::take(&mut done.synced);
+    let caught_up = first.commits > 0 || first.superseded > 0 || first.written > 0 || first.removed > 0;
+    done.synced = sync(store, ws, author)?.after(caught_up.then_some(first));
+    done.synced.finished = false;
     return Ok(done);
   }
   // A file holding both versions between a sync's markers is not published, however it was
@@ -1118,6 +1134,11 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     let _ = landed_at;
     let arrived = arrive(store, ws, &url, tip, author, Staging::Unstage);
     if arrived.is_err() {
+      // What landed is known as pushed, until a catching up takes it in: before the note of the
+      // push goes, so that a kill between leaves the push to be asked about again.
+      if let Some(last) = ws.base {
+        crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
+      }
       heard();
     }
     done.synced = arrived.map_err(|why| {
@@ -1138,6 +1159,7 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
   // is forgotten (`formal/crash`, the weak file system).
   ws.save_durable()?;
   heard();
+  let _ = std::fs::remove_file(workspace::landed_apart(ws));
   // What was pushed stands on what the last sync brought: there is no sync left to take back, and
   // none is offered (second pass: the push said `before-sync` undid it, which then had nothing).
   workspace::Standing::forget(ws);
@@ -1394,6 +1416,13 @@ impl Synced {
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
   let mut finished = None;
   let synced = sync_on(store, ws, author, &mut finished)?;
+  // Caught up: what a push landed apart from the workspace is in it now.
+  if synced.conflicts.is_empty()
+    && workspace::landed_apart(ws).exists()
+    && workspace::pending_of(store, ws.base, ws.pushed, ws.start)?.iter().all(|(id, _)| Some(*id) != workspace::landed_apart_commit(ws))
+  {
+    let _ = std::fs::remove_file(workspace::landed_apart(ws));
+  }
   Ok(synced.after(finished))
 }
 

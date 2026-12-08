@@ -3611,3 +3611,23 @@ change dropped, no workspace emptied, every push landed once. What it found:
   did not help. Sent again and answered as landed, it is heard back from.
 
 What the round left as it is is under ["Not done"](limitations.md).
+
+## The twenty-fifth round
+
+Before new reviewers, two of what the twenty-fourth round had left were taken up again, each
+with a test that failed first (in `tests/remote.rs`, against the Worker under node):
+
+- **A push that landed and whose catching up was refused** (an uncommitted removal of a file
+  the ref had edited) left the workspace not knowing its commit was on the ref. `nv pending`
+  listed it, `restore pushed` went back past it and took its files off the disk, and once the
+  path was made what the ref has and committed, the next push was refused for the
+  workspace's own file. The push now leaves a note of the last commit it landed
+  (`landed-apart`): what it names is not pending, setting the work aside keeps it, and the
+  next push catches up first, as the refused one would have, and pushes what is left. A sync
+  that catches up removes the note.
+- **Settling said what it did not do.** A file whose edit was never committed, holding both
+  versions after a sync, was said by `nv pending` to go into the commit the sync held another
+  file out of; it stays a change not committed, and that is what is said now. And `nv commit`
+  with the held-out file settled to the ref's version said it "was committed apart, as" the
+  commit's own id, where nothing was committed: it now says the commit stands as it is, and
+  which files stay changes not committed.

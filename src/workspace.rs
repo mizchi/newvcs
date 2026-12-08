@@ -3322,6 +3322,27 @@ pub(crate) fn unheard(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("pushing")
 }
 
+/// The note a push leaves that landed and whose catching up was refused: the last of the
+/// workspace's commits that it carried. Those commits are on the ref, under the ids the ref gave
+/// them, while the workspace still stands where it last saw the ref: they are not unpushed, and
+/// the next push catches up first. A sync that catches up removes it.
+pub(crate) fn landed_apart(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("landed-apart")
+}
+
+/// The commit `landed_apart` names, where there is a note.
+pub fn landed_apart_commit(ws: &Workspace) -> Option<Id> {
+  let text = std::fs::read_to_string(landed_apart(ws)).ok()?;
+  unhex(text.trim()).and_then(|bytes| Id::try_from(bytes).ok())
+}
+
+/// The last commit a push landed that the workspace has not caught up with, while it is among
+/// the workspace's commits since it last saw the ref.
+pub fn landed_unseen(store: &mut Store, ws: &Workspace) -> Result<Option<Id>> {
+  let Some(landed) = landed_apart_commit(ws) else { return Ok(None) };
+  Ok(pending_of(store, ws.base, ws.pushed, ws.start)?.iter().any(|(id, _)| *id == landed).then_some(landed))
+}
+
 /// Where a fetch last found the ref: its tip and its position in the ref's history. It is only
 /// something to look at (`origin/<ref>` in `nv git`); what the workspace stands on is `pushed`.
 fn fetched_note(ws: &Workspace) -> PathBuf {
@@ -4084,7 +4105,14 @@ struct Spent {
 /// The commits published here and not pushed, oldest first: since the ref's tip as this workspace
 /// last saw it, or, for one that never saw it, since the commit it was made at.
 pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
-  pending_of(store, ws.base, ws.pushed, ws.start)
+  let mut chain = pending_of(store, ws.base, ws.pushed, ws.start)?;
+  // What a push landed, and the workspace has not caught up with, is pushed all the same.
+  if let Some(landed) = landed_apart_commit(ws)
+    && let Some(at) = chain.iter().position(|(id, _)| *id == landed)
+  {
+    chain.drain(..=at);
+  }
+  Ok(chain)
 }
 
 /// `pending` of a workspace whose last published commit, ref as last seen and commit it was made
@@ -5133,7 +5161,11 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   // What is set aside is what the ref does not have: not known while a push may have landed.
   not_unheard(ws, "setting aside what was not pushed")?;
   // The ref as last seen; for a workspace that never saw it, the commit the workspace was made at.
-  let pushed = ws.pushed.or(ws.start).ok_or("this workspace has not pushed to or synced with a server, and was not made at a commit")?;
+  // What a push landed, though the workspace has not caught up with it, the ref has.
+  let pushed = match landed_unseen(store, ws)? {
+    Some(landed) => landed,
+    None => ws.pushed.or(ws.start).ok_or("this workspace has not pushed to or synced with a server, and was not made at a commit")?,
+  };
   // A setting aside cut short is finished from its note: what was on disk was recorded when it
   // began, and named there. A restore of a state cut short is finished first.
   let cut = cut_short(ws);
@@ -5942,6 +5974,11 @@ pub fn state_named(store: &mut Store, ws: &Workspace, spec: &str) -> Result<Id> 
     });
   }
   if spec == "pushed" {
+    // What a push landed is pushed, though the workspace has not caught up with it: setting the
+    // work aside keeps it.
+    if let Some(landed) = landed_unseen(store, ws)? {
+      return Ok(landed);
+    }
     // For a workspace that has not seen the ref, the commit it was made at: where it goes to set its work aside.
     return ws
       .pushed
