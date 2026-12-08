@@ -667,6 +667,25 @@ fn a_step_started_and_not_yet_running_is_waited_for() {
   assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
 }
 
+/// Found by the test above on macOS in CI, with what each publishing said kept: Git 2.56 expires
+/// reflog entries in the background after a commit, and this file's dates are of 2023. HEAD's log
+/// was emptied between the step's look at its length and Git's commit, the commit made was found
+/// nowhere after that length, and taken for none: Git's index was never brought up to it, and
+/// every publishing after it refused it as staged in part (a `git commit` would have undone it).
+/// A `git gc --auto` does the same in any repository whose log has old entries.
+#[test]
+fn a_commit_is_found_when_heads_log_is_rewritten_under_it() {
+  let dir = adopted("log-rewritten");
+  ok(&dir, "for i in 1 2 3; do echo $i >> a.txt && git commit -qam pad$i; done");
+  ok(&dir, "printf '#!/bin/sh\\ngit reflog expire --expire=all --all\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit");
+  let said = ok(&dir, "echo first >> a.txt && echo new > new.txt && $NV commit . first 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "first", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  let said = ok(&dir, "echo second >> a.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+}
+
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the
 /// command leaves the step committing. The next command waits for that step before it asks
 /// whether a Git is running: a lock of Git's that is there while the step lives is the step's

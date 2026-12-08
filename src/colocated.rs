@@ -1278,7 +1278,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // The commit, and Git's index brought up to it, are made by a process of their own, in a session
   // of its own: whoever kills this command (a tool's time limit) does not leave a commit made and
   // an index that has not heard of it.
-  let log_from = std::fs::metadata(dir.join(".git").join("logs").join("HEAD")).map_or(0, |meta| meta.len());
+  let log_from = log_mark(&dir);
   let committed = {
     use std::os::unix::process::CommandExt;
     let mut step = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -1344,7 +1344,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // A step killed before it noted the commit, while its Git went on to make it, noted nothing: the
   // commit is found as the step finds it.
   let made = published_on(&dir, before.as_deref())
-    .or_else(|| made_by_commit(&dir, &before_text, log_from, committed.status.code().unwrap_or(0), after.as_deref()));
+    .or_else(|| made_by_commit(&dir, &before_text, log_from, committed.status.code().unwrap_or(0), after.as_deref(), message));
   crate::limits::trace_step(&format!("command: step ended {:?}, made {made:?}", committed.status));
   if made.is_none() {
     // No commit came, and the step that could have made one has ended: nothing is half done, and
@@ -1840,7 +1840,7 @@ pub fn publish_step(args: &[String]) -> i32 {
   let noted = |pid: u32| {
     let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
   };
-  let log_from = std::fs::metadata(dir.join(".git").join("logs").join("HEAD")).map_or(0, |meta| meta.len());
+  let log_from = log_mark(dir);
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
   let code = match ran {
@@ -1852,7 +1852,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
-  let made = made_by_commit(dir, before, log_from, code, after.as_deref());
+  let made = made_by_commit(dir, before, log_from, code, after.as_deref(), message);
   crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
   if let Some(made) = made {
     // The commit is nv's, whoever lives to take it in.
@@ -1888,36 +1888,68 @@ pub fn publish_step(args: &[String]) -> i32 {
   code
 }
 
+/// How long HEAD's log is, and which file it is: the mark from which `made_by_commit` reads.
+#[derive(Clone, Copy)]
+struct LogMark {
+  len: u64,
+  file: Option<u64>,
+}
+
+fn log_mark(dir: &Path) -> LogMark {
+  use std::os::unix::fs::MetadataExt;
+  let meta = std::fs::metadata(dir.join(".git").join("logs").join("HEAD")).ok();
+  LogMark { len: meta.as_ref().map_or(0, |meta| meta.len()), file: meta.map(|meta| meta.ino()) }
+}
+
 /// The commit Git's commit made, if it made one: as HEAD's log has it, the first commit written
 /// since the log was `from` long, which, while nv holds Git's index lock, no `git commit` but the
 /// step's can have written. Not merely where HEAD is now (twentieth round): a hook that moved HEAD
 /// before the commit landed made Git refuse it, and one that moved it after left HEAD on somebody
 /// else's commit, and each was taken for nv's; HEAD reset under the commit (`git reset --soft`
-/// takes no lock) put it on another parent, and it was taken for none. Where Git keeps no log of
-/// HEAD, a commit Git said it made whose parent is `before` (`-` for none).
-fn made_by_commit(dir: &Path, before: &str, from: u64, code: i32, after: Option<&str>) -> Option<String> {
-  // Only what was written since: HEAD's log of a long-lived repository is long.
+/// takes no lock) put it on another parent, and it was taken for none.
+///
+/// Where Git keeps no log of HEAD, or the log is no longer the file it was (Git expires old
+/// entries by writing it anew, in the background after a commit or a `gc`, and the commit's own
+/// entry may go with them), a commit Git said it made on `before` (`-` for none): HEAD's, or, a
+/// few commits down HEAD's first parents, one whose message begins with `message` (a hook that
+/// committed after it).
+fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Option<&str>, message: &str) -> Option<String> {
   if let Ok(mut log) = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")) {
     use std::io::{Read, Seek};
-    let mut new = Vec::new();
-    if log.seek(std::io::SeekFrom::Start(from)).and_then(|_| log.read_to_end(&mut new)).is_err() {
+    use std::os::unix::fs::MetadataExt;
+    let same = log.metadata().is_ok_and(|meta| from.file.is_none_or(|file| file == meta.ino()) && meta.len() >= from.len);
+    if same {
+      // Only what was written since: HEAD's log of a long-lived repository is long.
+      let mut new = Vec::new();
+      if log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).is_err() {
+        return None;
+      }
+      for line in new.split(|&b| b == b'\n') {
+        let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+        let (ids, said) = (&line[..tab], &line[tab + 1..]);
+        let mut ids = ids.splitn(3, |&b| b == b' ');
+        let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
+        if said.starts_with(b"commit") {
+          return Some(String::from_utf8_lossy(made).into_owned());
+        }
+      }
       return None;
     }
-    for line in new.split(|&b| b == b'\n') {
-      let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
-      let (ids, said) = (&line[..tab], &line[tab + 1..]);
-      let mut ids = ids.splitn(3, |&b| b == b' ');
-      let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
-      if said.starts_with(b"commit") {
-        return Some(String::from_utf8_lossy(made).into_owned());
-      }
-    }
-    return None;
+    crate::limits::trace_step("HEAD's log was written anew under the commit");
   }
   let after = after.filter(|after| code == 0 && *after != before)?;
-  let parent = looking(git(dir)).args(["rev-parse", "--verify", "-q", &format!("{after}^")]).output().ok()?;
-  let parent = String::from_utf8_lossy(&parent.stdout).trim().to_string();
-  (parent == before || (before == "-" && parent.is_empty())).then(|| after.to_string())
+  let out = looking(git(dir)).args(["log", "--first-parent", "-n", "8", "--format=%H%x00%P%x00%B%x1e", after]).output().ok()?;
+  let text = String::from_utf8_lossy(&out.stdout);
+  for (n, record) in text.split('\x1e').map(|r| r.trim_start_matches('\n')).filter(|r| !r.is_empty()).enumerate() {
+    let mut fields = record.splitn(3, '\0');
+    let (Some(id), Some(parents), Some(said)) = (fields.next(), fields.next(), fields.next()) else { continue };
+    let parent = parents.split(' ').next().unwrap_or_default();
+    let on_before = parent == before || (before == "-" && parent.is_empty());
+    if on_before && (n == 0 || said.trim().starts_with(message.trim())) {
+      return Some(id.to_string());
+    }
+  }
+  None
 }
 
 /// What a Git stopped part-way leaves: the lock on the index nv built for it, and the index of

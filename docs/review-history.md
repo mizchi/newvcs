@@ -3135,14 +3135,23 @@ of cases run (`tools/git-compat-allowlist.txt`); it is now.
 - **Git's index left at an older commit's, beside Git, after many killed
   publishings.** Seen in CI on macOS, now and then since the eighteenth
   round: once a file short of the commit, once 33 files and a line short,
-  and the next publishing refused the file staged in part. The step that
-  makes Git's commit took the lock that the next publishing waits on only
-  once it ran; a command killed after starting it and before that left a
-  step alive and the lock nobody's. The next command took no step to be
-  alive: it removed the index the step was to commit, let go of Git's
-  index lock, and went on, and the step came after it. The command now
-  holds the lock from its wait for an earlier step, and the step inherits
-  it held, so there is no moment at which a step is alive and the lock
-  is free. A test pauses a step before it runs, kills the command, and
-  publishes again: before, the second commit was made on the first's
-  parent and the first came after it.
+  and every publishing after it refused as staged in part. Kept output
+  and a trace (`NV_TRACE_STEP`, read only by tests) showed Git's commit
+  made and nv taking it for none. nv found its commit in HEAD's log, past
+  where the log ended before the commit; Git 2.56 expires old entries in
+  the background after a commit by writing the log anew, and the test's
+  dates are of 2023, so around the hundredth commit the log was emptied
+  under the commit. Git's index was never brought up to it, and a
+  `git commit` then would have undone it. A `git gc --auto` does the same
+  in any repository whose log has old entries. A log that is no longer the
+  file it was is not read: the commit is found on `before` down HEAD's
+  first parents, as where Git keeps no log. A test has a hook expire the
+  log after the commit.
+- Looking for it found a gap of its own. The step that makes Git's
+  commit took the lock that the next publishing waits on only once it
+  ran; a command killed after starting it and before that left a step
+  alive and the lock free, and the next command removed the index the
+  step was to commit, let go of Git's index lock and went on. The command
+  now holds the lock from its wait, and the step inherits it held. A test
+  pauses a step before it runs: before, the second commit was made on the
+  first's parent and the first came after it.
