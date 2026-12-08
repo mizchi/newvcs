@@ -3570,7 +3570,8 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   // What was reported up to here is what this look takes in; what is reported after it stays.
   let seen = reported_so_far(ws)?;
   let began = now_nanos();
-  let (found, looked) = status(ws, look)?;
+  let (mut found, looked) = status(ws, look)?;
+  found.extend(tracked_though_left_out(store, ws, &found)?);
   crate::limits::pause_at("snapshot-looked");
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
@@ -3641,7 +3642,36 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   Ok((Some(id), looked))
 }
 
-/// Whether `file` is the one at `path` now.
+/// Files the last published commit has, that a snapshot since recorded as gone, and that are on
+/// disk again where the rules leave them out: to Git they are tracked all along (its index has
+/// them), and the rules do not apply to them. A look leaves them out as ignored and unknown to the
+/// index; here they are taken in as written again (a reviewer of the twenty-eighth round: a file
+/// `git add -f` had tracked, removed and written again, was in no state, and a restore did not
+/// give it back). Only what changed since the commit is looked at.
+fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
+  if ws.head == ws.base {
+    return Ok(Vec::new());
+  }
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut back = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    if entry.is_some() || found.iter().any(|(found, _, _)| *found == path) || link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    let full = ws.root.join(to_path(&path));
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+    if meta.is_dir() || !crate::ignore::is_ignored(&ws.root, &path) {
+      continue;
+    }
+    if let Ok(content) = read_content(&full, &meta) {
+      back.push((path, Some(content), None));
+    }
+  }
+  Ok(back)
+}
+
+/// Whether `file` is the one at `path` now./// Whether `file` is the one at `path` now.
 fn same_file(file: &std::fs::File, path: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   match (file.metadata(), std::fs::metadata(path)) {

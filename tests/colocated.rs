@@ -2430,3 +2430,16 @@ fn a_path_git_leaves_out_does_not_refuse_the_commit_for_what_is_staged_above_it(
   assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "{said}");
   assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{said}");
 }
+
+/// Found by the twenty-eighth round (a random tester beside Git): a file the rules leave out that
+/// Git tracks (`git add -f`), removed and written again, was taken for an ignored file nv did not
+/// know: no state had it, and a restore to one taken while it was there did not give it back.
+#[test]
+fn a_tracked_file_the_rules_leave_out_written_again_is_in_the_state() {
+  let dir = adopted("tracked-ignored-again");
+  ok(&dir, "echo keep > f && echo f > .gitignore && git add .gitignore && git add -f f && git commit -qm f && $NV reconcile . >/dev/null");
+  ok(&dir, "rm f && $NV snapshot . >/dev/null && echo 'precious work' > f && $NV mark . green >/dev/null");
+  ok(&dir, "echo broken > f && $NV restore . green >/dev/null");
+  assert_eq!(ok(&dir, "cat f"), "precious work");
+  assert_eq!(ok(&dir, "git status --porcelain"), "M f");
+}
