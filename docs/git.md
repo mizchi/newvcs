@@ -37,7 +37,8 @@ refused as it was written:
 | `reset` | `--soft` `--mixed` `--hard` `-q`, a revision or paths |
 | `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
-| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%` |
+| `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%`. `-p` (`--patch`), `--stat`, `--name-only` or `--name-status` for each commit (a merge shows none, as Git's default); `-S <text>`; paths after `--`, or named without it, simplified as Git's default (a merge with the same at those paths as a parent is followed down that parent alone) |
+| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Followed across a commit that moved the whole file, as Git follows it without `-M` or `-C`, with each line's name in a column of its own where any came from another name. `-L` once, a range of numbers: `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>`, `<start>,` (to the end), `,<end>`, read as Git reads them. Not several `-L`, a range found by a regular expression (`/re/`) or a function's (`:<name>`); not a file with changes not committed (`blame HEAD -- <file>` blames it as committed) |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
 | `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
@@ -47,7 +48,7 @@ refused as it was written:
 | `tag` | list, create, `-a` / `-m` for an annotated one, `-d` (listing and deleting each alone: Git's error for both, and a refusal for either with `-a` or `-m`) |
 | `checkout`, `switch` | a branch (one only `origin` has is made, following it; `<branch> --` where the name is a path too), `-b` / `-c` with a start point (one of origin's branches is followed), `checkout [--] <paths>` |
 | `merge` | `-q` `--no-ff` `--ff-only` `--no-verify` `-m`, one branch; `--abort` (alone). It stops for lines that met and for a file that is not merged by lines (binary, or `-merge` in `.gitattributes`), which keeps ours |
-| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver`; `--unset` of one of them (exit 5 where it is not set) |
+| `config` | `user.name`, `user.email`, `alias.<name>`, `core.hooksPath`, a merge driver's `name` and `driver`; `--unset` of one of them (exit 5 where it is not set); `set <key> <value>`, `get <key>` and `unset <key>`, the forms a Git later than 2.43 names in its hints, as the same |
 | `fsck` | `--full` `--strict` `--no-dangling` |
 
 Revisions are `HEAD` (or `@`), a branch (also as `refs/heads/<name>`), a
@@ -218,13 +219,55 @@ Where it is not Git even inside those commands:
   an addition.
 - On a file system that does not tell `File.txt` from `file.txt`, renaming
   one to the other shows as a removal and a new file.
-- `show --stat` of a merge prints no statistics, and the words of some
-  errors (`mv`, `rm`, `switch` during a merge) are not Git's.
+- The words of some errors (`mv`, `rm`, `switch` during a merge) are not
+  Git's. An untracked file in the way of `switch` or `merge` is said in the
+  words Git uses for an edit ("Your local changes ... would be
+  overwritten"), and `branch -d` of a branch not merged says it in a later
+  Git's words than 2.43's. A revision that is nothing is "ambiguous
+  argument" in places where Git says "invalid object name" or "Not a valid
+  object name", with the same exit code.
+- `reset --hard`, `restore .`, `checkout -- .` and `switch` refuse, naming
+  it, an untracked file where they would write a tracked one, and change
+  nothing; Git writes over it. nv removes only what it can give back. An
+  untracked link standing where a tracked directory was is in the way of
+  `switch` and `merge`, as to Git; `reset --hard` removes it to put the
+  directory back, as Git does, and records it first.
+- What `reset --hard`, `restore <path>` and `checkout -- <path>` discard
+  (an edit, what was staged and is in no commit, a link a hard reset
+  removes) is recorded first, as
+  a state on the commit named "what was on disk before `git reset
+  --hard`" (or the command's name). The files are put back as Git puts
+  them back, and the workspace stays on its commit; the state is the last
+  one `nv log` names, and `nv restore <dir> <id>` goes to it. Git keeps
+  nothing of them.
+- `restore --staged .` or `rm -r --cached .`, run in a directory that took
+  the place of a tracked file, takes `.` for that file and exits 0, where
+  Git finds nothing under the directory and fails. `add` of a path under a
+  directory the rules leave out, where that directory was a tracked file,
+  is refused with Git's advice about ignored paths; Git adds nothing and
+  exits 0. An `add` pattern that matches such a directory exits 0 where Git
+  gives the advice and exits 1. `merge --abort` refuses over an untracked
+  file at a path the merge removed in some cases where Git aborts.
+- `switch` to the branch one is on lists `D` for a file staged as new and
+  gone from disk, which Git does not list; `reset` lists a path under what
+  is a file now as `D` where Git says `M`; `log -- .`, run in a directory
+  that was a file, lists the commit that changed the file.
 - A directory with a Git repository of its own inside is left alone: Git
-  would record it as a submodule.
-- A tag of a tag, `show` of a merge that settled a conflict (Git shows
-  both sides), and a merge where one side renamed a file the other edited
-  are refused or stop, where Git goes on. A branch does not remember which
+  would record it as a submodule. A `.git` that Git could not open as a
+  repository (an empty directory, a file that names nothing) does not make
+  one, as it does not to Git.
+- A staged file under a directory that became a link to itself is gone to
+  nv (`AD`), as any file beyond a link is. Git cannot look through the
+  loop, says so, and keeps the file staged (`A `), and `commit -a` commits
+  it.
+- A tag of a tag, the lines of `show` of a merge whose files differ from
+  each of its parents (Git's combined diff: their names, with
+  `--name-only`, `--name-status` or `--stat`, are shown as Git shows
+  them), and a merge where one side renamed a file the other edited are
+  refused or stop, where Git goes on. So is the tree of a commit of no
+  files named through the commit (`HEAD^{tree}`, `HEAD:`): nv stores no
+  object for it and a command that only looks writes none. The empty tree
+  by its id, `4b825dc6...`, is known. A branch does not remember which
   branch of `origin` it follows: the lines Git prints about being ahead or
   behind are not printed.
 - Short ids are as long as Git makes them from the number of objects
@@ -240,8 +283,8 @@ Where it is not Git even inside those commands:
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
-it: `diff HEAD`, `diff <path>`, `log -p`, `log -- <path>`, `stash`,
-`rebase`, `cherry-pick`, `blame`, `switch -`, a detached `HEAD`. A
+it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
+`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -331,12 +374,45 @@ all of Git has it by keeping Git in the directory.
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
   would keep its CRLF.
+- `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
+  where `git merge` (its `ort` strategy) finds each side's lines by the
+  histogram diff. Where the two diffs part, so do the merges: on 200
+  random three-way merges of short files made of five kinds of line,
+  `git merge-tree` 2.43 and `nv git merge` made other bytes, or one was
+  clean where the other was not, in 10 (the twentieth round found 8 in
+  700 between `merge-tree` and `merge-file`). The histogram diff of
+  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. A
+  merge made otherwise is a commit with another id.
 - A file that was added and then became ignored is not looked at again.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
-- Patches come from a plain shortest-edit diff. Where Git's heuristics pick
-  among equally short ones, the lines shown can differ.
+- Which lines a patch shows, and so which commit `blame` puts a line on, is
+  Git's choice among equally short diffs (mizchi/newvcs#60): gitoxide's
+  Myers diff and Git's indentation heuristic, given the whole of both files,
+  and for `blame`, which writes no context, without the tail both files end
+  with in blocks of 1,024 bytes, as Git leaves it out. Before, nv placed a
+  run of lines by its own shortest diff and slid it down as far as it went:
+  `show` of 91 of this repository's 336 commits differed from Git's, and
+  `blame` put 302 lines of 27 of its 447 files on another commit. Now all
+  336 and all 447 give Git's bytes, as do 6,000 commits of 200 random
+  histories of indented lines, blank lines and copied blocks (a 4-core
+  Linux VM, busy). The time did not move the wrong way: `blame
+  src/gitcli.rs` took 70 ms before and 71 after where Git took 75 to 97,
+  and `log -p` of the whole history 590 ms before and 527 after, where Git
+  took 911 (medians of 11, release builds). Splitting each version into
+  lines had been half of `blame`'s time; it is `memchr` now. Following a
+  file across a move costs the diff of the commit that made it, as in Git.
+- Where Git's output changed between versions, nv's is the newest Git's
+  it has been held to (2.56, macOS CI's): `blame` keeps a column for a
+  boundary's `^` only where a line shown is from one (2.43 kept it
+  always, and printed the other ids a character longer), and a rename's
+  score counts a last line with no line feed after it (2.43 did not: a
+  rename it scored 61% is 79%). Case 122 holds nv to these and runs only
+  on Git 2.56 or later (`# needs Git 2.56`; the harness passes over it
+  elsewhere). One difference is left as 2.43 has it: `config --get
+  --unset` says "only one action at a time" (2.56: "options '--get' and
+  '--unset' cannot be used together"), and the cases avoid that line.
 
 ## Sharing a directory with Git
 
@@ -354,7 +430,11 @@ them took `.nv/` away before, and every snapshot and mark with it. Git
 removes such a directory only when told twice, `git clean -ffdx`; there
 `-e .nv` keeps it (`git clean -ffdx -e .nv`). Were the line in
 `.git/info/exclude` lost, `git add -A` refuses (`'.nv/' does not have a
-commit checked out`) instead of taking the store into Git.
+commit checked out`) instead of taking the store into Git. For the same
+reason `git add -f .` and `git add -f -A`, which set the exclude line
+aside, refuse with that message and stage nothing, where Git alone would
+stage every ignored file; `git add -f` of the files themselves
+(`git add -f build.log`) stages them as Git does.
 
 There Git is Git:
 
@@ -438,8 +518,10 @@ There Git is Git:
   Git it had started went on staging after it; nothing could then tell
   that staging from the user's.)
 - **nv keeps out of what Git is in the middle of.** During a merge, a
-  rebase, a cherry-pick or a revert that stopped, `nv commit` refuses
-  before touching anything, and says to conclude or abort it with Git. A
+  rebase, a cherry-pick or a revert that stopped (or a series of them,
+  stopped and settled, that Git has not been told to `--continue`), `nv
+  commit` refuses before touching anything, and says to conclude or abort
+  it with Git. A
   commit made around a stopped merge would lose what the index says is
   settled; a reviewer showed the merge then concluding without the other
   side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
@@ -473,8 +555,9 @@ and adds a 252 MB store beside a 283 MB `.git`. That is the price of
 admission and it is paid once; `--undo` takes 10 ms.
 
 Not done here: a Git worktree or submodule (`.git` as a file) is not
-recognised. A file marked `skip-worktree` that was edited stops
-`nv commit` (Git will not add it); files a sparse checkout keeps out of
+recognised. A file marked `skip-worktree` or `assume-unchanged` that nv
+recorded an edit of stops `nv commit`, which names it (Git would not
+commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` does not

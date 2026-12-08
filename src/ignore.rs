@@ -2,10 +2,12 @@
 //! gitoxide's `gix-ignore`. The rules are Git's and nothing here adds to them.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use bstr::ByteSlice;
 use gix_glob::pattern::Case;
-use gix_ignore::search::Ignore;
+use gix_glob::search::pattern::List;
+use gix_ignore::search::{Ignore, pattern_matching_relative_path};
 
 use crate::workspace::to_path;
 
@@ -13,13 +15,27 @@ use crate::workspace::to_path;
 /// shares the directory, the files Git reads that are not in the tree; the
 /// workspace's own `.nv/exclude`; then the `.gitignore` of each directory
 /// from the root down.
+///
+/// A directory's `.gitignore` is read and parsed the first time a rule is
+/// asked for below it, not when the walk enters it: rules are for what is not
+/// tracked, and most directories hold only tracked files (#55: with 60 rules
+/// in each of 850 directories, parsing them all was 4 ms of a 20 ms
+/// `status`). What is parsed is shared by the walks of every thread that took
+/// a copy before or after.
 #[derive(Clone)]
 pub struct Ignores {
   root: PathBuf,
-  search: gix_ignore::Search,
+  lists: Vec<Arc<Rules>>,
   /// As Git matches them where it shares the directory (`core.ignorecase`), or, with no Git, as
   /// the file system tells names apart: on one that does not, `Secret.env` is the file `secret.env`.
   case: Case,
+}
+
+/// One file of rules, parsed when first needed.
+struct Rules {
+  /// The `.gitignore` to read, for one in the tree; none for a file read at once.
+  file: Option<PathBuf>,
+  parsed: OnceLock<List<Ignore>>,
 }
 
 /// How names are matched against rules in this workspace.
@@ -33,41 +49,66 @@ fn case_of(root: &Path) -> Case {
   if folds { Case::Fold } else { Case::Sensitive }
 }
 
+/// No rules: a file that could not be read, or whose rules could not be taken in.
+fn none() -> List<Ignore> {
+  List { patterns: Vec::new(), source: None, base: None }
+}
+
 impl Ignores {
   pub fn new(root: &Path) -> Self {
-    let mut search = gix_ignore::Search::default();
+    let mut lists = Vec::new();
+    let mut read = |bytes: &[u8], source: PathBuf| {
+      let list = List::from_bytes(bytes, source, None, Ignore::default()).unwrap_or_else(|_| none());
+      lists.push(Arc::new(Rules { file: None, parsed: OnceLock::from(list) }));
+    };
     // Beside a Git repository, what Git leaves out is left out here: the user's file for
     // every repository, then this clone's own. A `.gitignore` in the tree outranks both.
     if crate::colocated::as_git(root) {
       let files = crate::git::global_excludes(root).into_iter().chain([root.join(".git").join("info").join("exclude")]);
       for file in files {
         if let Ok(bytes) = std::fs::read(&file) {
-          let _ = search.add_patterns_buffer(&bytes, file, None, Ignore::default());
+          read(&bytes, file);
         }
       }
     }
     if let Ok(bytes) = std::fs::read(root.join(crate::workspace::META).join("exclude")) {
-      let _ = search.add_patterns_buffer(&bytes, root.join(".nv/exclude"), None, Ignore::default());
+      read(&bytes, root.join(".nv/exclude"));
     }
-    Ignores { root: root.to_path_buf(), search, case: case_of(root) }
+    Ignores { root: root.to_path_buf(), lists, case: case_of(root) }
   }
 
-  /// Take in the `.gitignore` of a directory being entered. Whether there
-  /// was one, in which case `leave` is owed.
+  /// Take in the `.gitignore` of a directory being entered: noted, and read when a rule is first
+  /// asked for. `leave` is owed.
   pub fn enter(&mut self, dir: &[u8]) -> bool {
     let file = self.root.join(to_path(dir)).join(".gitignore");
-    let Some(bytes) = crate::workspace::read_regular(&file) else { return false };
-    self.search.add_patterns_buffer(&bytes, file, Some(&self.root), Ignore::default()).is_ok()
+    self.lists.push(Arc::new(Rules { file: Some(file), parsed: OnceLock::new() }));
+    true
   }
 
   pub fn leave(&mut self) {
-    self.search.patterns.pop();
+    self.lists.pop();
   }
 
   /// Whether the rules taken in so far ignore this path. The last rule that
-  /// matches decides, and a `!` rule decides against.
+  /// matches decides, and a `!` rule decides against: the files from the
+  /// deepest up, as `gix_ignore::Search` asks them.
   pub fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
-    self.search.pattern_matching_relative_path(path.as_bstr(), Some(is_dir), self.case).is_some_and(|found| !found.pattern.is_negative())
+    let path = path.as_bstr();
+    let basename = path.rfind(b"/").map(|at| at + 1);
+    self
+      .lists
+      .iter()
+      .rev()
+      .find_map(|rules| pattern_matching_relative_path(self.parsed(rules), path, basename, Some(is_dir), self.case))
+      .is_some_and(|found| !found.pattern.is_negative())
+  }
+
+  fn parsed<'a>(&self, rules: &'a Rules) -> &'a List<Ignore> {
+    rules.parsed.get_or_init(|| {
+      let Some(file) = &rules.file else { return none() };
+      let Some(bytes) = crate::workspace::read_regular(file) else { return none() };
+      List::from_bytes(&bytes, file.clone(), Some(&self.root), Ignore::default()).unwrap_or_else(|_| none())
+    })
   }
 }
 

@@ -176,6 +176,82 @@ fn work_recorded_between_commits_is_published_as_one_commit_by_git() {
   assert_eq!(ok(&dir, "git log -1 --format='%an <%ae>'"), "Real <real@example.com>");
 }
 
+/// Where nothing of the user's is staged, the paths Git knows are staged by the commit itself
+/// (`commit --include`) and only new files by `git add` first: an edit, a removal, a new file and
+/// what a hook stages all land in the one commit, and Git's index is left as that commit.
+#[test]
+fn a_commit_of_edits_removals_new_files_and_a_hooks_additions_is_whole() {
+  let dir = adopted("include");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\necho hooked > hooked.txt && echo by-hook >> a.txt && git add hooked.txt a.txt\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "echo four >> a.txt && rm d/x.txt && echo new > new.txt && $NV record . a.txt d/x.txt new.txt");
+  ok(&dir, "$NV commit . 'all of it' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD"), "M\ta.txt\nD\td/x.txt\nA\thooked.txt\nA\tnew.txt");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "one\ntwo\nthree\nfour\nby-hook");
+  assert_eq!(ok(&dir, "git status --porcelain; git diff --cached --name-only"), "");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+  // Edits of files Git knows, and nothing new: no `git add` at all.
+  ok(&dir, "rm .git/hooks/pre-commit && echo five >> a.txt && echo again >> new.txt && $NV record . a.txt new.txt");
+  ok(&dir, "$NV commit . 'edits' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\tnew.txt");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  ok(&dir, "git fsck --strict");
+}
+
+/// mizchi/newvcs#56: with nothing of the user's staged, a commit beside Git asks Git to make it
+/// and to say what it made, and nothing more. What Git's index has, and whether anything in it
+/// is staged, is read from the index as Git reads it; the commit and its files are read from
+/// where Git wrote them. Where the user has staged something, or set a file aside, it is seen.
+#[test]
+fn a_commit_with_nothing_staged_asks_git_only_to_make_it() {
+  let dir = adopted("few-gits");
+  let gits =
+    |dir: &Path| ok(dir, "grep -o 'built-in: git [a-z-]*' ../colocated-few-gits.trace | sed 's/built-in: git //' | sort -u | tr '\\n' ' '");
+  ok(&dir, "echo four >> a.txt && echo y >> d/x.txt && $NV record . a.txt d/x.txt");
+  ok(&dir, "rm -f ../colocated-few-gits.trace; GIT_TRACE=$PWD/../colocated-few-gits.trace $NV commit . edits --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\td/x.txt");
+  let ran = gits(&dir);
+  assert!(!ran.contains("diff ") && !ran.contains("ls-files") && !ran.contains("cat-file"), "{ran}");
+  assert_eq!(heads(&dir).0, heads(&dir).1);
+  // A file Git was told of without its content (`add -N`) is in the index and is not staged.
+  ok(&dir, "echo later > later.txt && git add -N later.txt && echo five >> a.txt && $NV record . a.txt");
+  ok(&dir, "$NV commit . 'beside an intent' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\n A later.txt");
+  ok(&dir, "git rm -q --cached later.txt && rm later.txt");
+  // Staged, though the index's record of its trees is whole (`reset --soft`): seen as staged,
+  // and the commit names its paths (nv takes in what the reset left as its own).
+  ok(&dir, "git reset -q --soft HEAD~1 && echo six >> d/x.txt && $NV record . d/x.txt");
+  ok(&dir, "$NV commit . 'beside what is staged' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-status HEAD; git status --porcelain"), "M\ta.txt\nM\td/x.txt");
+  // Set aside by the user: refused, as before.
+  ok(&dir, "git update-index --skip-worktree d/x.txt && echo seven >> d/x.txt && $NV record . d/x.txt");
+  let out = sh(&dir, "$NV commit . 'with a skipped file' --recorded");
+  assert!(!out.status.success() && text(&out).contains("skip-worktree"), "{}", text(&out));
+  ok(&dir, "git fsck --strict");
+}
+
+/// Git stopped after its branch moved and before it wrote the index the commit was made from (a
+/// hook past the time limit): Git's index is brought up to the commit, so that the user's next
+/// `git commit` does not take it back (seventeenth round: since the paths went in by `commit
+/// --include`, the index was put back as it was before them, and `git status` showed the commit
+/// reverted).
+#[test]
+fn a_commit_git_was_stopped_in_after_its_branch_moved_leaves_the_index_at_the_commit() {
+  let dir = adopted("stopped-after-ref");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ \"$1\" = committed ] && [ -e ../stopped-after-ref-slow ] && sleep 5\\nexit 0\\n' > .git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction",
+  );
+  ok(&dir, "echo four >> a.txt && rm d/x.txt && touch ../stopped-after-ref-slow");
+  let out = sh(&dir, "NV_GIT_TIMEOUT=2 $NV commit . 'stopped' 2>&1; rm ../stopped-after-ref-slow");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "stopped", "{}", text(&out));
+  assert_eq!(ok(&dir, "git status --porcelain; git diff --cached --name-only"), "", "{}", text(&out));
+  assert_eq!(ok(&dir, "ls .git | grep 'index.*lock'; ls .nv | grep git-index-publishing; true"), "");
+}
+
 #[test]
 fn what_git_would_not_commit_nv_does_not_either() {
   let dir = adopted("rules");
@@ -202,6 +278,61 @@ fn what_git_would_not_commit_nv_does_not_either() {
   assert!(!refused.status.success() && text(&refused).contains("not today"), "{}", text(&refused));
   assert_eq!(ok(&dir, "git log -1 --format=%s; git status --porcelain; $NV since . base"), "by the rules\n M fine.txt\nM fine.txt");
   let _ = std::fs::remove_file(dir.join("../colocated-rules-global-ignore"));
+}
+
+/// A restore gives back the line endings the file had when the state was recorded, not those of
+/// another moment: a file once recorded with CRLF under `autocrlf=input`, which Git then wrote
+/// again with LF, comes back with LF (seventeenth round, A7: the note of the CRLF bytes, made for
+/// the same stored content, outlived the file it was made of, and the restore wrote CRLF).
+#[test]
+fn a_restore_gives_back_the_line_endings_of_the_state_not_of_another_moment() {
+  let dir = adopted("eol-moment");
+  let bytes = |file: &str| String::from_utf8_lossy(&std::fs::read(dir.join(file)).unwrap()).into_owned();
+  ok(&dir, "git config core.autocrlf input && printf 'x\\r\\ny\\r\\n' > w.txt && $NV commit . crlf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\r\ny\r\n");
+  // Git writes it again, as it stores it: LF.
+  ok(&dir, "rm w.txt && git checkout -- w.txt");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+  ok(&dir, "$NV mark . lf >/dev/null && echo edit > w.txt");
+  ok(&dir, "$NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n", "the bytes of the state marked");
+  // And a state a restore kept, of other lines with CRLF, is given back as it was too, both ways.
+  ok(&dir, "printf 'q\\r\\n' > w.txt && $NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+  let kept = ok(&dir, "$NV log . | grep snapshot | tail -1 | cut -d' ' -f3");
+  ok(&dir, &format!("$NV restore . {kept} >/dev/null"));
+  assert_eq!(bytes("w.txt"), "q\r\n", "what was on disk before the restore");
+  ok(&dir, "$NV restore . lf >/dev/null");
+  assert_eq!(bytes("w.txt"), "x\ny\n");
+}
+
+/// A file whose stored content has CRLF, under `core.autocrlf`: Git leaves CRLF in it as it is,
+/// since what it has of the file has CRLF already, and so does nv (seventeenth round, A8: nv took
+/// the CRLF out of what it recorded, and called the file changed once Git had put it back).
+/// Compared with Git itself, on the same files.
+#[test]
+fn a_file_stored_with_crlf_is_as_git_says_under_autocrlf() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-crlf-blob");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(
+    &dir,
+    "git init -q -b main . && printf 'a\\r\\nb\\r\\n' > w.txt && printf 'lf\\n' > l.txt && git add -A && git commit -q -m crlf-blob \
+      && git config core.autocrlf true && $NV adopt . >/dev/null",
+  );
+  let both = |dir: &Path| (ok(dir, "git status --porcelain"), ok(dir, "$NV status . 2>/dev/null"));
+  assert_eq!(both(&dir), (String::new(), String::new()));
+  // Edited and recorded: what nv recorded is what Git would store, CRLF and all.
+  ok(&dir, "printf 'edit\\r\\n' >> w.txt && $NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "git add -n w.txt >/dev/null; git hash-object w.txt"), ok(&dir, "$NV git hash-object w.txt"));
+  assert_eq!(ok(&dir, "$NV git diff | grep -c '^+' || true"), "2", "one line added, none changed: {}", ok(&dir, "$NV git diff"));
+  // Put back by Git: unchanged, to both.
+  ok(&dir, "git reset -q --hard");
+  assert_eq!(both(&dir), (String::new(), String::new()));
+  // Published, the CRLF is in Git's commit as Git would have made it.
+  ok(&dir, "printf 'more\\r\\n' >> w.txt && $NV commit . more >/dev/null");
+  assert_eq!(ok(&dir, "git cat-file -p HEAD:w.txt | cmp - w.txt && echo same"), "same", "the CRLF kept");
+  assert_eq!(both(&dir), (String::new(), String::new()));
 }
 
 /// Line endings Git is asked for outside the tree: by its own attributes file beside the
@@ -356,8 +487,19 @@ fn publishing_leaves_what_the_user_staged_as_the_user_staged_it() {
   assert_eq!(ok(&dir, "git status --porcelain; git show HEAD:us.txt | tail -1"), "formatted");
   // A file Git is told to leave out of the tree stops the commit, with the index as it was.
   ok(&dir, "rm .git/hooks/pre-commit && git update-index --skip-worktree d/x.txt && echo skipped >> d/x.txt && echo plain >> a.txt");
+  let before = ok(&dir, "git rev-parse HEAD");
   let out = sh(&dir, "$NV commit . 'with a skipped file'");
+  assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("skip-worktree"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "nothing committed without it unsaid (seventeenth round)");
   assert_eq!(ok(&dir, "git diff --cached --name-only | wc -l").trim(), "0", "{}", text(&out));
+  // Nor one Git is told to take for unchanged.
+  ok(&dir, "git update-index --no-skip-worktree d/x.txt && git update-index --assume-unchanged d/x.txt");
+  let out = sh(&dir, "$NV commit . 'with a file taken for unchanged'");
+  assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("assume-unchanged"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), before);
+  // Told to look again, Git commits it.
+  ok(&dir, "git update-index --no-assume-unchanged d/x.txt && $NV commit . 'with it' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt\nd/x.txt");
 }
 
 #[test]
@@ -400,6 +542,25 @@ fn a_file_staged_in_part_and_a_bisect_are_the_users_to_finish() {
   let refused = sh(&dir, "$NV commit . oops");
   assert!(!refused.status.success() && text(&refused).contains("in the middle of a bisect"), "{}", text(&refused));
   ok(&dir, "git checkout -q d/x.txt; git bisect reset -q >/dev/null 2>&1; git fsck --strict");
+}
+
+#[test]
+fn a_conflict_a_stash_left_is_called_a_conflict() {
+  let dir = adopted("stash-conflict");
+  // A stash popped over a commit that changed the same lines: the file holds both versions, and
+  // Git's index has it unmerged, not staged in part (seventeenth round).
+  ok(
+    &dir,
+    "echo stashed >> a.txt && git stash -q && echo committed >> a.txt && git commit -q -am committed && git stash pop -q >/dev/null 2>&1; true",
+  );
+  assert_eq!(ok(&dir, "git status --porcelain"), "UU a.txt");
+  let refused = sh(&dir, "$NV commit . settled");
+  let said = text(&refused);
+  assert!(!refused.status.success() && said.contains("not settled") && !said.contains("staged in part"), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; git log --format=%s -1"), "UU a.txt\ncommitted");
+  // Settled and marked so, it is published.
+  ok(&dir, "printf 'a\\nstashed\\n' > a.txt && git add a.txt && $NV commit . settled >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1; git status --porcelain"), "settled");
 }
 
 #[test]
@@ -463,7 +624,7 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
   // Each write is reported, then the publishing of it killed: Git's own commit may finish behind nv's back.
   ok(
     &dir,
-    "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; $NV commit . \"c$i\" --recorded >/dev/null 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; done; sleep 1",
+    "mkdir -p ../reported-kills-said && rm -f ../reported-kills-said/* && i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo \"e$i\" >> a.txt; echo $i > new-$i.txt; $NV record . a.txt new-$i.txt; NV_TRACE_STEP=../reported-kills-said/trace $NV commit . \"c$i\" --recorded >../reported-kills-said/$i 2>&1 & pid=$!; perl -e 'select(undef,undef,undef,rand(0.07))'; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; echo \"== c$i\" >> ../reported-kills-said/trace; done; sleep 1",
   );
   // Without looking at any file nobody reported, the next publishing has all of them. (What it
   // said is kept for the assertion: once, on Linux under load, the count was not right after it,
@@ -478,9 +639,97 @@ fn a_reported_write_is_published_however_often_publishing_is_killed() {
     text(&rest),
     text(&sh(
       &dir,
-      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; true"
+      "git log --format='%h %s' -3; $NV status . 2>&1; $NV check . 2>&1; ls .git | grep -e lock -e next-index; ls -a .nv | grep -e publishing -e tmp -e reported; \
+       git reflog -6 --format='%h %gs'; cat .nv/git-publishing .nv/git-published 2>/dev/null; \
+       last=$(git log --format=%s | grep -m1 '^c' | tr -d c); echo \"== what each publishing from c$last on said, and the trace\"; \
+       for i in $(seq $last $((last + 3))); do echo \"-- c$i: $(cat ../reported-kills-said/$i 2>/dev/null)\"; done; \
+       sed -n \"/^== c$((last - 1))\\$/,/^== c$((last + 3))\\$/p\" ../reported-kills-said/trace; true"
     ))
   );
+}
+
+/// Seen twice on macOS in CI, in the test above: Git's index left at an older commit's, once a
+/// file short, once 33 files and a line short. The step was started and had not yet taken the
+/// lock the next publishing waits on when the command was killed: the next command took no step
+/// to be alive, removed the index the step was to commit, let go of Git's index lock, and went
+/// on, with the step coming after it. The lock is the command's before the step starts, and the
+/// step's from the moment it does.
+#[test]
+fn a_step_started_and_not_yet_running_is_waited_for() {
+  let dir = adopted("step-not-yet-running");
+  ok(
+    &dir,
+    "echo first >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . first >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 $pid; wait $pid 2>/dev/null; true",
+  );
+  let said = ok(&dir, "echo second > new.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
+}
+
+/// Found by the test above on macOS in CI, with what each publishing said kept: Git 2.56 expires
+/// reflog entries in the background after a commit, and this file's dates are of 2023. HEAD's log
+/// was emptied between the step's look at its length and Git's commit, the commit made was found
+/// nowhere after that length, and taken for none: Git's index was never brought up to it, and
+/// every publishing after it refused it as staged in part (a `git commit` would have undone it).
+/// A `git gc --auto` does the same in any repository whose log has old entries.
+#[test]
+fn a_commit_is_found_when_heads_log_is_rewritten_under_it() {
+  let dir = adopted("log-rewritten");
+  ok(&dir, "for i in 1 2 3; do echo $i >> a.txt && git commit -qam pad$i; done");
+  ok(&dir, "printf '#!/bin/sh\\ngit reflog expire --expire=all --all\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit");
+  let said = ok(&dir, "echo first >> a.txt && echo new > new.txt && $NV commit . first 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "first", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+  let said = ok(&dir, "echo second >> a.txt && $NV commit . second 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+}
+
+/// A step that ended has said whether it made a commit: what HEAD's log says after it let go of
+/// Git's index lock is somebody else's to write (found by the model, `log-held`). A hook refused
+/// nv's commit and left a process that commits as the developer once the lock goes, and holds
+/// the step's output open meanwhile: nv took that commit for its own, and said it published it.
+#[test]
+fn a_commit_the_developer_made_after_the_step_is_not_taken_for_nvs() {
+  let dir = adopted("log-held");
+  ok(
+    &dir,
+    "cat > .git/hooks/pre-commit <<'HOOK'
+#!/bin/sh
+[ -n \"$NV_PUBLISHING\" ] || exit 0
+( unset GIT_INDEX_FILE NV_PUBLISHING
+  while [ -e .git/index.lock ]; do sleep 0.02; done
+  git commit -q --no-verify --allow-empty -m developer; sleep 1 ) &
+echo 'refused by the hook' >&2; exit 1
+HOOK
+chmod +x .git/hooks/pre-commit",
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  let developer = ok(&dir, "git log -1 --format=%s%n%H");
+  assert!(developer.starts_with("developer\n"), "{developer}");
+  let id = developer.lines().nth(1).unwrap();
+  assert!(!out.status.success() && !text(&out).contains(id), "{}", text(&out));
+  assert!(text(&out).contains("refused by the hook"), "{}", text(&out));
+  // The edit is still nv's to publish, on the developer's commit.
+  let said = ok(&dir, "rm .git/hooks/pre-commit && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\ndeveloper", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
+}
+
+/// Once HEAD's log has been written anew, a commit is found by nv's message, whether or not the
+/// Git that made it lived to say so (found by the model, `anew-message`): a Git killed after it
+/// moved the branch was taken for no commit, and Git's index was left before it.
+#[test]
+fn a_commit_is_found_when_its_git_was_killed_after_the_log_was_written_anew() {
+  let dir = adopted("anew-message");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -n \"$NV_PUBLISHING\" ] || exit 0\\ngit reflog expire --expire=all --all\\nkill -9 $PPID\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit",
+  );
+  let said = ok(&dir, "echo agent >> a.txt && echo new > new.txt && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "agent", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
 }
 
 /// The step that makes Git's commit outlives the command that started it, by design: killed, the
@@ -568,9 +817,14 @@ fn what_a_seventh_reviewer_found_beside_git_stays_fixed() {
     &dir,
     "echo new > g.txt && $NV commit . 'nv publishes g.txt' >/dev/null && echo a2 >> a.txt && $NV snapshot . >/dev/null && git reset -q --hard",
   );
-  ok(&dir, "$NV commit . x --recorded >/dev/null 2>&1; git reset -q --soft HEAD~1 && $NV commit . y --recorded >/dev/null 2>&1; true");
-  assert_eq!(ok(&dir, "git status --porcelain | tr ' ' _"), "A__g.txt");
-  ok(&dir, "git commit -q -m 'the user commits it'");
+  ok(&dir, "$NV commit . x --recorded >/dev/null 2>&1; git reset -q --soft HEAD~1 && git status --porcelain > ../seventh-staged");
+  assert_eq!(std::fs::read_to_string(dir.parent().unwrap().join("seventh-staged")).unwrap(), "A  g.txt\n");
+  // What the soft reset left different from Git's commit is published as a walk would publish
+  // it, and nothing staged is lost on the way (seventeenth round: trusting reported writes, it
+  // was said to be nothing to commit).
+  ok(&dir, "$NV commit . y --recorded >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git status --porcelain; git show --name-only --format= HEAD"), "g.txt");
+  ok(&dir, "git commit -q --allow-empty -m 'the user commits it'");
   // A new file nv recorded is still published after a commit Git made on its own.
   ok(&dir, "echo new > n1.txt && echo a3 >> a.txt && $NV mark . m1 >/dev/null && echo x2 >> d/x.txt && git commit -q -am 'by git'");
   ok(&dir, "echo a4 >> a.txt && $NV commit . pub --tracked >/dev/null");
@@ -1077,4 +1331,479 @@ fn an_amended_commit_the_ref_had_leaves_the_history_before_it_pushed() {
   let pending = ok(&dir, "$NV pending . 2>/dev/null");
   assert!(pending.contains("two, amended"), "{pending}");
   assert!(!pending.contains(" one "), "the commit both stand on is no commit made here: {pending}");
+}
+
+/// `[commit] each` beside Git: a state every condition passed on, and that is still what the
+/// files are, is committed by Git (seventeenth round: it was never committed there, and
+/// `nv checkpoint` said the files had moved on though nothing had changed).
+#[test]
+fn a_state_that_passed_is_committed_by_git_where_the_runner_commits_each() {
+  let dir = adopted("each");
+  ok(
+    &dir,
+    "printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && git add nv.toml && git commit -qm conditions",
+  );
+  let said = ok(&dir, "echo four >> a.txt && $NV checkpoint .");
+  assert!(said.contains("committed as"), "{said}");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "checkpoint: unit passed");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt");
+  assert_eq!(ok(&dir, "git status --short"), "", "Git's index is the commit");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+  // Nothing more to commit: said so, and nothing made.
+  let again = ok(&dir, "$NV checkpoint .");
+  assert!(again.contains("committed already"), "{again}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), git);
+}
+
+/// While nv's commit beside Git runs, Git's index is locked as it is during `git commit`: a
+/// `git add` from elsewhere is refused there, as Git refuses it, and not taken and then lost
+/// when the commit brings the index up to itself (seventeenth round: the staging was lost
+/// without a word).
+#[test]
+fn git_s_index_is_locked_while_nv_commits_beside_it() {
+  let dir = adopted("index-locked");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -qm b");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n( unset GIT_INDEX_FILE; git add b.txt ) 2> ../index-locked-err\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "echo more >> a.txt && echo b2 >> b.txt && $NV record . a.txt && $NV commit . c1 --recorded >/dev/null");
+  let err = std::fs::read_to_string(dir.parent().unwrap().join("index-locked-err")).unwrap_or_default();
+  assert!(err.contains("index.lock"), "the add was refused as during `git commit`: {err}");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "M b.txt", "nothing the user staged was taken and lost");
+  assert!(!dir.join(".git/index.lock").exists());
+}
+
+/// A commit killed while it holds Git's index lock leaves it behind; the next nv command that
+/// needs Git's index knows the lock for its own and takes it away, and one that is not nv's is
+/// left alone and named.
+#[test]
+fn a_lock_on_git_s_index_left_by_a_killed_commit_is_taken_away_by_the_next() {
+  let dir = adopted("index-lock-left");
+  // The step killed: the commit that started it lets go of the lock once the step has ended
+  // (round 18). Killed with it, the next command does.
+  let _ = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publish-step-index-written $NV commit . c1");
+  assert!(!dir.join(".git/index.lock").exists(), "the commit let go of the lock its step left");
+  ok(&dir, "printf 'held by nv while it publishes; no Git is writing this\\n' > .git/index.lock");
+  ok(&dir, "echo again >> a.txt && $NV commit . c2 >/dev/null");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "git log --format=%s | head -2"), "c2\nc1");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  // Git's own lock is Git's.
+  ok(&dir, "touch .git/index.lock && echo third >> a.txt");
+  let out = sh(&dir, "$NV commit . c3");
+  assert!(!out.status.success() && text(&out).contains("index.lock"), "{}", text(&out));
+  assert!(dir.join(".git/index.lock").exists());
+}
+
+/// What a commit killed after it copied Git's index leaves (the copy, and the lock on Git's index
+/// it took) is gone after the next nv command that builds on where the workspace stands, not kept
+/// until the next commit (seventeenth round, C6: `git add` was refused meanwhile, and the copy
+/// stayed in `.nv`).
+#[test]
+fn what_a_killed_commit_left_goes_with_the_next_command() {
+  let dir = adopted("copy-left");
+  let out = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publishing-copied $NV commit . c1");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert_eq!(ok(&dir, "ls .nv | grep -c git-index-publishing || true"), "1", "the kill left the copy");
+  assert!(dir.join(".git/index.lock").exists(), "the kill left the lock");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "ls .nv | grep -c git-index- || true"), "0");
+  assert!(!dir.join(".git/index.lock").exists());
+  ok(&dir, "git add a.txt && git commit -q -m by-git");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// A path a commit held back (its removal staged by the user with `git rm --cached`, its file
+/// edited) stays reported: the next `--recorded` commit names it again, and once the user adds it
+/// back, publishes it (seventeenth round: it said there was nothing to commit, and the way on it
+/// had given published nothing).
+#[test]
+fn a_path_a_commit_held_back_is_still_reported_after_it() {
+  let dir = adopted("held-back");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -qm b");
+  ok(&dir, "git rm -q --cached a.txt && echo a2 >> a.txt && echo b2 >> b.txt && $NV record . a.txt b.txt");
+  let first = sh(&dir, "$NV commit . c1 --recorded");
+  assert!(first.status.success() && text(&first).contains("a.txt"), "{}", text(&first));
+  let again = sh(&dir, "$NV commit . c2 --recorded");
+  assert!(!again.status.success() && text(&again).contains("a.txt"), "{}", text(&again));
+  ok(&dir, "git add a.txt && $NV commit . c3 --recorded >/dev/null");
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git show --name-only --format= HEAD"), "c3\na.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Git taking back a commit nv published (`git reset --soft HEAD~1`) leaves files that differ from
+/// where Git now is: following that move hands their paths to the reported writes, and a commit
+/// that trusts them publishes them (seventeenth round: it said there was nothing to commit).
+#[test]
+fn files_a_reset_of_git_s_left_different_are_reported_to_a_recorded_commit() {
+  let dir = adopted("reset-soft");
+  ok(&dir, "echo n > n.txt && echo more >> a.txt && $NV record . n.txt a.txt && $NV commit . c1 --recorded >/dev/null");
+  ok(&dir, "git reset -q --soft HEAD~1");
+  let out = ok(&dir, "$NV commit . c2 --recorded");
+  assert!(!out.contains("nothing to commit"), "{out}");
+  assert_eq!(ok(&dir, "git log --format=%s | head -1; git show --name-only --format= HEAD"), "c2\na.txt\nn.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Asking Git whether a filtered file is its commit's does not write Git's index: not from a look,
+/// and not from a commit a hook refused (seventeenth round: `git diff HEAD` refreshed the index
+/// and wrote it, though no lock was to be taken).
+#[test]
+fn asking_git_about_a_filtered_file_leaves_its_index_as_it_was() {
+  let dir = adopted("filtered-look");
+  ok(
+    &dir,
+    "git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge cat && echo '*.f filter=up' > .gitattributes && echo E > e.f && git add -A && git commit -qm filtered",
+  );
+  ok(&dir, "echo lower > e.f && $NV commit . c1 >/dev/null && git status -s >/dev/null && sleep 1.1");
+  ok(&dir, "cp e.f e.tmp && mv e.tmp e.f && cp .git/index ../filtered-i0 && $NV status . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "cmp .git/index ../filtered-i0 && echo same"), "same", "a look wrote Git's index");
+  ok(&dir, "cp e.f e.tmp && mv e.tmp e.f && cp .git/index ../filtered-i1");
+  ok(&dir, "printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && echo a2 >> a.txt");
+  assert!(!sh(&dir, "$NV commit . c2").status.success());
+  assert_eq!(ok(&dir, "cmp .git/index ../filtered-i1 && echo same"), "same", "a refused commit wrote Git's index");
+}
+
+/// Round 18: the step that makes nv's commit beside Git killed while Git ran a hook. Git went on
+/// and made the commit; the command that started the step said it was made, and left Git's index
+/// as it was before it, under Git's index lock, so that the user's next commit took nv's back.
+/// Stopped by a signal Git heeds as well, it said Git did not make the commit, and gave no reason.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_commit_whose_step_was_killed_leaves_git_s_index_at_the_commit_and_unlocked() {
+  for signal in ["KILL", "TERM"] {
+    let dir = adopted(&format!("step-killed-{signal}"));
+    // The hook stops the step (its parent's parent), then lets Git make the commit.
+    ok(
+      &dir,
+      &format!(
+        "printf '#!/bin/sh\\nkill -{signal} $(cut -d\" \" -f4 /proc/$PPID/stat)\\nsleep 0.3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit"
+      ),
+    );
+    let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+    assert!(!dir.join(".git/index.lock").exists(), "{signal}: the lock is let go of: {}", text(&out));
+    match ok(&dir, "git log -1 --format=%s").as_str() {
+      "agent" => {
+        assert!(out.status.success(), "{signal}: {}", text(&out));
+        assert_eq!(ok(&dir, "git status --porcelain"), "", "{signal}: Git's index is at the commit");
+      }
+      _ => {
+        assert!(!out.status.success());
+        assert!(text(&out).contains("stopped"), "{signal}: the reason is said: {}", text(&out));
+        assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt", "{signal}");
+      }
+    }
+    ok(&dir, "rm .git/hooks/pre-commit && echo other > o && git add o && git commit -qm developer");
+    assert!(ok(&dir, "git show HEAD:a.txt").contains("agent") || !ok(&dir, "git log --format=%s").contains("agent"));
+  }
+}
+
+/// Round 18: a tracked file that became a directory, with something of the user's staged: nv
+/// named the file to `git commit --only`, and Git, finding a directory there, refused it as a
+/// repository with no commit. Git itself publishes it from the files under it.
+#[test]
+fn a_file_made_a_directory_is_published_beside_the_user_s_staging() {
+  let dir = adopted("file-to-dir-staged");
+  ok(&dir, "echo p > p && echo b > b && git add p b && git commit -qm files && echo more >> b && git add b");
+  ok(&dir, "rm p && mkdir p && echo q > p/q && $NV commit . agent >/dev/null");
+  // `b`, staged whole and as it is on disk, goes with the rest, as before.
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\tb\nD\tp\nA\tp/q");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 18: a file the user staged under a directory that is a file now, its only copy in Git's
+/// index: committing the file would take it out of the index, as `git add` would. nv refuses and
+/// names it, and so for a conflict Git has not settled there.
+#[test]
+fn a_file_staged_under_a_directory_made_a_file_is_not_dropped() {
+  let dir = adopted("dir-to-file-staged");
+  ok(&dir, "mkdir p && echo only > p/q && git add p/q && rm -r p && echo agent > p");
+  let out = sh(&dir, "$NV commit . agent");
+  assert!(!out.status.success() && text(&out).contains("p/q"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git ls-files -s p/q | cut -c1-6"), "100644");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "base");
+}
+
+/// Round 18: a cherry-pick of several commits that stopped, settled and committed by the user,
+/// is still under way in Git (`.git/sequencer`) with no `CHERRY_PICK_HEAD`: nv published there,
+/// and its commit landed inside the user's series.
+#[test]
+fn a_cherry_pick_of_several_still_under_way_is_left_to_git() {
+  let dir = adopted("sequencer");
+  ok(&dir, "git switch -q -c side && echo s1 > a.txt && git commit -qam s1 && echo s2 > d/x.txt && git commit -qam s2");
+  ok(&dir, "git switch -q main && echo m1 > a.txt && git commit -qam m1 && $NV status . >/dev/null");
+  let _ = sh(&dir, "git cherry-pick side~1 side");
+  ok(&dir, "echo settled > a.txt && git add a.txt && GIT_EDITOR=true git commit -q");
+  assert!(dir.join(".git/sequencer").exists());
+  let out = sh(&dir, "echo agent > n && $NV commit . agent");
+  assert!(!out.status.success() && text(&out).contains("cherry-pick"), "{}", text(&out));
+  ok(&dir, "GIT_EDITOR=true git cherry-pick --continue");
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "s2\ns1\nm1");
+}
+
+/// Round 18: a commit beside Git killed with its step while Git ran a hook. Git went on and made
+/// the commit after the next nv command had looked: that command took the step's end for the end
+/// of the publishing, and the commit was taken in later as one Git made on its own, with Git's
+/// index left before it. The Git a step started is waited for while it lives.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_git_a_killed_step_started_is_waited_for() {
+  let dir = adopted("step-git-orphaned");
+  // Once: the hook kills the step and the command that started it, and Git goes on.
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\nrm -f \"$0\"\\nstep=$(cut -d\" \" -f4 /proc/$PPID/stat)\\ncommand=$(cut -d\" \" -f4 /proc/$step/stat)\\nkill -KILL $command $step\\nsleep 0.5\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  let out = sh(&dir, "echo agent >> a.txt && echo new > n && $NV commit . agent");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "$NV since . base >/dev/null || true");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "the commit came, and was waited for");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "Git's index is at the commit");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "$NV commit . more 2>&1 || true"), ok(&dir, "echo nothing to commit"));
+}
+
+/// Round 19: with something of the user's staged, the step let go of Git's index lock once Git had
+/// moved the branch, and only then took it again to bring the index up to the commit. A
+/// `git commit` in between committed the index from before nv's commit, undoing it. The lock is
+/// held until the index is the commit's.
+#[test]
+fn git_s_index_stays_locked_until_it_is_brought_up_to_nv_s_commit() {
+  let dir = adopted("index-up-locked");
+  ok(&dir, "echo s > s && git add s && echo agent >> a.txt && echo n > n");
+  let out = ok(
+    &dir,
+    "h0=$(git rev-parse HEAD)
+     NV_PAUSE_AT=publish-step-index-up $NV commit . agent >/dev/null 2>&1 & nv=$!
+     i=0; while [ \"$(git rev-parse HEAD)\" = \"$h0\" ] && [ $i -lt 1000 ]; do i=$((i+1)); sleep 0.01; done
+     git commit -q --allow-empty -m developer 2>/dev/null; echo \"developer $?\"
+     wait $nv; echo \"nv $?\"",
+  );
+  assert_eq!(out, "developer 128\nnv 0", "Git's commit was refused while the index was not yet the commit's");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\nbase");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  assert!(!dir.join(".git/index.lock").exists());
+  ok(&dir, "git commit -q --allow-empty -m developer");
+  assert!(ok(&dir, "git show HEAD:a.txt").contains("agent"), "the developer's commit stands on nv's");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "");
+}
+
+/// Round 19: a directory the user removed with Git and made a file, staged whole: nothing staged
+/// is under the file, and the commit is made, as `git commit` makes it.
+#[test]
+fn a_directory_made_a_file_and_staged_whole_is_published() {
+  let dir = adopted("dir-made-file-staged");
+  ok(&dir, "git rm -q -r d && echo file > d && git add d && echo more >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\td\nD\td/x.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file made a directory, and a file under it the user marked with `git add -N`: it
+/// is not staged in part, and the commit is made.
+#[test]
+fn a_file_marked_to_be_added_under_a_file_made_a_directory_is_published() {
+  let dir = adopted("ita-under-file-made-dir");
+  ok(&dir, "echo p > p && git add p && git commit -qm p && rm p && mkdir p && echo z > p/z && git add -N p/z");
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "D\tp\nA\tp/z");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file, a directory and a link swapped for one another, with something of the user's
+/// staged: each was an error from Git, and nothing was published.
+#[test]
+fn files_directories_and_links_swapped_are_published_beside_the_user_s_staging() {
+  for (name, swap, published) in [
+    ("nested", "rm p && mkdir -p p/e && echo z > p/e/z", "M\ta.txt\nM\tb\nD\tp\nA\tp/e/z"),
+    ("empty", "rm p && mkdir -p p/e", "M\ta.txt\nM\tb\nD\tp"),
+    ("link", "mv d dd && ln -s dd d", "M\ta.txt\nM\tb\nA\td\nD\td/x.txt\nA\tdd/x.txt"),
+  ] {
+    let dir = adopted(&format!("swap-{name}"));
+    ok(&dir, "echo p > p && echo b > b && git add p b && git commit -qm files && echo more >> b && git add b");
+    ok(&dir, &format!("{swap} && echo agent >> a.txt && $NV commit . agent >/dev/null"));
+    // `b`, staged whole and as it is on disk, goes with the rest (round 18).
+    assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), published, "{name}");
+    assert_eq!(ok(&dir, "git status --porcelain --untracked-files=no"), "", "{name}");
+  }
+  // The link swap staged by the user as well.
+  let dir = adopted("swap-link-staged");
+  ok(&dir, "mv d dd && ln -s dd d && git add -A && echo agent >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), "M\ta.txt\nA\td\nD\td/x.txt\nA\tdd/x.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 19: a file the user removed with Git, an empty directory in its place: its removal was
+/// never published, and `nv status` named it while `nv commit` found nothing to commit.
+#[test]
+fn the_removal_of_a_file_made_an_empty_directory_is_published() {
+  let dir = adopted("file-made-empty-dir");
+  ok(&dir, "echo e > e && git add e && git commit -qm e && rm e && mkdir e && git add -A && echo agent >> a.txt");
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nD\te");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  assert_eq!(ok(&dir, "$NV commit . again 2>&1"), "nothing to commit");
+}
+
+/// Round 19: a rename the user made with `git mv` to a name Git's rules leave out was published
+/// as the removal of the old name alone, the content left staged under the new one.
+#[test]
+fn a_rename_to_a_name_the_rules_leave_out_is_published_whole() {
+  let dir = adopted("mv-to-ignored");
+  ok(&dir, "echo '*.log' > .gitignore && echo content > x && git add .gitignore x && git commit -qm x");
+  ok(&dir, "git mv x x.log && echo agent >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --no-renames --format= HEAD"), "M\ta.txt\nD\tx\nA\tx.log");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Round 20: a file the user marked with `git add -N` is tracked to `git commit -a`, which commits
+/// it; `nv commit --tracked` left it out, and `snapshot --tracked` did not record it.
+#[test]
+fn a_file_marked_with_add_n_is_tracked_to_a_look_at_the_tracked_files() {
+  let dir = adopted("tracked-ita");
+  ok(&dir, "echo n1 > n1 && git add -N n1 && echo x >> a.txt && $NV commit . agent --tracked >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\tn1");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  // Asked again with nothing staged since: the mark is in the index all the same.
+  ok(&dir, "echo n2 > n2 && git add -N n2 && $NV snapshot . --tracked >/dev/null && echo n3 > n3 && git add -N n3");
+  ok(&dir, "$NV commit . more --tracked >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "A\tn2\nA\tn3");
+}
+
+/// Round 20: a `git stash pop` that left a file unmerged, with no merge or rebase stopped: Git
+/// refuses to commit until it is settled, and so does nv, where it published the agent's other
+/// change beside it.
+#[test]
+fn nothing_is_published_while_git_has_a_file_unmerged() {
+  let dir = adopted("unmerged-by-stash");
+  ok(&dir, "git rm -q d/x.txt && git stash -q && echo m >> d/x.txt && git commit -qam mod && (git stash pop >/dev/null 2>&1; true)");
+  ok(&dir, "echo agent >> a.txt");
+  let head = ok(&dir, "git rev-parse HEAD");
+  let said = ok(&dir, "$NV commit . agent 2>&1; echo rc=$?");
+  assert!(said.contains("not settled: d/x.txt") && said.contains("rc=2"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), head);
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt\nUD d/x.txt");
+}
+
+/// Round 20: HEAD moved while Git made nv's commit. A hook that moves HEAD before the commit
+/// lands makes Git refuse it, and nv said it had made one, naming the commit HEAD was moved to;
+/// one that moves HEAD after it lands left nv naming the other commit as its own.
+#[test]
+fn a_head_moved_while_git_commits_is_not_taken_for_nvs_commit() {
+  let dir = adopted("head-moved-in-commit");
+  ok(&dir, "echo m > m && git add m && git commit -qm m1");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft HEAD~1\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  let base = ok(&dir, "git rev-parse HEAD~1");
+  let said = ok(&dir, "echo agent >> a.txt && touch .git/do-reset && $NV commit . agent 2>&1; echo rc=$?");
+  assert!(said.contains("cannot lock ref") && said.ends_with("rc=2"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), base);
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt\nA  m");
+  // What nv recorded is published by the next commit, on where Git is now.
+  ok(&dir, "$NV commit . again >/dev/null");
+  assert_eq!(ok(&dir, "git rev-parse HEAD~1"), base);
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nA\tm");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+
+  // HEAD reset under the commit while nv prepares it, something of the user's staged (a hook of
+  // nv's own `git add` stands in for a command in another terminal): Git commits on where HEAD is
+  // then, and the commit is nv's all the same, with Git's index brought up to it (the user's next
+  // `git commit` took the agent's change back).
+  let dir = adopted("head-reset-under-commit");
+  ok(&dir, "echo m > m && git add m && git commit -qm m1");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft HEAD~1\\nexit 0\\n' > .git/hooks/post-index-change && chmod +x .git/hooks/post-index-change",
+  );
+  ok(&dir, "echo st >> d/x.txt && git add d/x.txt && git show HEAD:d/x.txt > d/x.txt && echo agent >> a.txt && touch .git/do-reset");
+  let said = ok(&dir, "$NV commit . agent");
+  assert!(said.starts_with(&ok(&dir, "git rev-parse HEAD")), "{said}");
+  assert_eq!(ok(&dir, "git show --name-status --format=%s HEAD"), "agent\n\nM\ta.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "MM d/x.txt\nA  m");
+  ok(&dir, "git commit -qm 'staged by the user'");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "one\ntwo\nthree\nagent");
+
+  let dir = adopted("head-moved-after-commit");
+  ok(&dir, "git checkout -qb other && echo o > o && git add o && git commit -qm o1 && git checkout -q main");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -f .git/do-reset ] && rm .git/do-reset && git reset -q --soft other\\nexit 0\\n' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit",
+  );
+  let said = ok(&dir, "echo agent >> a.txt && touch .git/do-reset && $NV commit . agent");
+  let made = ok(&dir, "git rev-parse 'HEAD@{1}'");
+  assert_eq!(ok(&dir, "git log -1 --format=%s 'HEAD@{1}'"), "agent");
+  assert!(said.starts_with(&made), "{said} is not {made}");
+  // nv's commit is nv's, and the hook's move one of Git's to follow.
+  let checked = sh(&dir, "$NV check .");
+  assert!(text(&checked).contains("Git moved") || checked.status.success(), "{}", text(&checked));
+  ok(&dir, "$NV reconcile . >/dev/null && $NV check .");
+  // Where Git is now is followed, as any move of Git's own: against it, the files are what `git
+  // commit -a` would commit.
+  ok(&dir, "$NV commit . more >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-status --format= HEAD"), "M\ta.txt\nD\to");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `staged-locked`): what the user stages
+/// after nv read what is staged and before it took Git's lock is the user's, not nv's to commit.
+#[test]
+fn what_is_staged_while_nv_prepares_is_left_to_the_user() {
+  let dir = adopted("staged-while-preparing");
+  ok(
+    &dir,
+    "echo agent >> a.txt && (NV_PAUSE_AT=snapshot-looked $NV commit . agent >/dev/null 2>&1 & sleep 1; echo y > d/x.txt; git add d/x.txt; echo x > d/x.txt; wait)",
+  );
+  assert_eq!(ok(&dir, "git show --name-only --format=%s HEAD"), "agent\n\na.txt");
+  assert_eq!(ok(&dir, "git diff --cached --name-only"), "d/x.txt");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `follow-line`): a commit of the user's made
+/// while nv prepared, and `nv commit` killed while its step made nv's commit on it. The next
+/// command takes nv's commit in as the workspace's own, not as one Git made on its own.
+#[test]
+#[cfg(target_os = "linux")]
+fn nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill() {
+  let dir = adopted("follow-line");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(
+    &dir,
+    "echo agent >> a.txt && here=$(pwd -P) && (NV_PAUSE_AT=snapshot-looked $NV commit . agent >/dev/null 2>&1 & nv=$!; sleep 1; \
+     echo y > d/x.txt; git add d/x.txt; git commit -q --no-verify -m developer; \
+     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; \
+     while pgrep -f \"publish-step $here\" >/dev/null; do sleep 0.1; done)",
+  );
+  let said = ok(&dir, "$NV reconcile .");
+  assert!(said.contains("an earlier `nv commit` made"), "{said}");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\ndeveloper");
+}
+
+/// Model of the commit beside Git (`formal/colocated`, `wait-git-alive`): `nv commit` and its step
+/// killed after the step started its Git and before that Git took the index nv built for it. The
+/// next command waits for that Git, and does not remove the index from under it: it committed an
+/// empty index, which removed every file.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index() {
+  let dir = adopted("wait-git-alive");
+  let slow = dir.parent().unwrap().join("slowgit-wait-git-alive.sh");
+  // Another user's run may have left it.
+  let _ = std::fs::remove_file(&slow);
+  std::fs::write(&slow, "#!/bin/sh\ncase \"$*\" in *\" commit \"*) [ -n \"${GIT_INDEX_FILE:-}\" ] && sleep 3 ;; esac\nexec git \"$@\"\n")
+    .unwrap();
+  std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+  ok(
+    &dir,
+    &format!(
+      "echo agent >> a.txt && here=$(pwd -P) && (NV_REAL_GIT={slow} $NV commit . agent >/dev/null 2>&1 & nv=$!; \
+       i=0; while ! pgrep -f \"slowgit-wait-git-alive.sh -C .* commit\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; \
+       kill -9 $nv; pkill -9 -f \"publish-step $here\"; true)",
+      slow = slow.display()
+    ),
+  );
+  ok(&dir, "$NV reconcile . >/dev/null 2>&1; while pgrep -f \"slowgit-wait-git-alive.sh -C $(pwd -P)\" >/dev/null; do sleep 0.1; done");
+  assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
 }

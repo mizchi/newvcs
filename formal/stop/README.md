@@ -19,7 +19,10 @@ the same steps run on nv as the test (`conformance/`).
   the notes of commands under way (an arrival, an undo, a push not heard back from).
 - Commands of one write: an edit by hand, `git add`.
 - Commands of several writes, each a step the model can be killed after:
-  - `git commit` / `nv commit`: where the workspace stands, then the index;
+  - `git commit` / `nv commit`: (with `index-ahead`) a note of what the index is to say, then
+    where the workspace stands, then the index, then the note removed. The index is kept as the
+    file holds it, a tree: where the workspace has moved and the index has not been written yet,
+    it says the commit before as staged on the new commit, which `git commit` of it would undo;
   - an arrival (`nv sync`, `git pull --rebase`, the catching-up of a push that landed rebased):
     worked out whole, noted, a file at a time, then where the workspace stands, then the index,
     then the note removed;
@@ -39,6 +42,7 @@ the same steps run on nv as the test (`conformance/`).
 | `keep-unstaged` | a catching-up that unstages a path the ref changed keeps what was staged |
 | `staged-refuse` | a sync refuses where the ref changed a staged path |
 | `head-first` | a command saves where the workspace stands before the index |
+| `index-ahead` | a commit notes what the index is to say before it writes either; the next command to open the index takes the note while the workspace stands on the commit, and drops it otherwise (`INDEX_AHEAD` in `src/workspace.rs`, round 17) |
 
 ## What must hold
 
@@ -46,7 +50,8 @@ the same steps run on nv as the test (`conformance/`).
   `Sync.tla`; `CommittedWins` counts the index as somewhere a commit is still with its writer.
 - `WhatWasOrWhatWasMeant`: a command killed with no note to finish it from has left the
   workspace as it was before the command, or as the command meant to leave it. The index is
-  compared by the tree it says a commit would have.
+  compared by the tree it says a commit would have, read through a commit's `index-ahead` note
+  where one is left.
 - `NoWriteLost`: no write is lost. Each is in its writer's files, index or commits not pushed,
   in a commit, kept under an id, or replaced by its writer or by someone who saw it.
 
@@ -63,12 +68,28 @@ reached by the configuration. It needs `idealis` (a TLA+ checker in Rust); TLC w
 
 | Configuration | What it covers | States |
 | --- | --- | --- |
-| `Core` | one file, `a` and `b` writing it, two kills | 76,712, 15 minutes |
+| `Core` | one file, `a` and `b` writing it, two kills | 82,837, depth 67, 46 minutes (before `index-ahead`: 76,712, 15 minutes) |
 | `Staged` | two files, one staged and one not, so that a catching-up unstages; no kills | 226,494, 56 minutes |
 
-`Core` breaks without `arrive-note` and `undo-note` (`WhatWasOrWhatWasMeant`), without
-`keep-edits` (`NoWriteLost`), and without `head-first` (`WhatWasOrWhatWasMeant`). `Staged` holds
-with the whole design.
+`Core` breaks without each of these:
+
+- `arrive-note` and `undo-note` break `WhatWasOrWhatWasMeant` (683 and 4,095 states);
+- `keep-edits` breaks `NoWriteLost` (1,806 states);
+- `head-first` breaks `WhatWasOrWhatWasMeant` (75 states): the index is written first, and the
+  commit is killed;
+- `index-ahead` breaks `WhatWasOrWhatWasMeant` (41 states, depth 4). Here `git commit -a` is
+  killed between where the workspace stands and the index, and the index says the line as it was
+  before the commit, staged on the commit.
+
+`Staged` held with the whole design before `index-ahead` was added. It has not been run since.
+
+Until `index-ahead` was added, the model kept the index as what differs from where the workspace
+stands, so moving the workspace also moved the index with it. A kill between the two writes then
+left an index that said "no change". The seventeenth round's finding, the index left saying the
+commit before, could not be seen, and `head-first` looked sufficient on its own. The model now
+keeps the index file as it is, and the commit writes the note that `src/workspace.rs` writes
+(`INDEX_AHEAD`, then the head, then the index). The rerun of `Core` for the leave-one-outs above
+did not repeat `keep-unstaged` and `staged-refuse`; their numbers below are from before.
 
 `keep-unstaged` and `staged-refuse` break nothing in either (`Core` with `staged-refuse` left out:
 80,797 states; `Staged` without `keep-unstaged`: 226,461 states, 54 minutes), and no
@@ -92,7 +113,9 @@ left, and the ref.
 command with nv on a pair of fresh workspaces against a local server, and compares. nv is killed
 where the model kills it through `NV_DIE_AT` (`arrive-noted`, `arrive-written`, `arrive-head`,
 `undo-noted`, `undo-written`, `undo-head`, and `push-unheard` for a push that landed and was not
-heard back from; `src/limits.rs`). The graph is built once and cached under
+heard back from; `src/limits.rs`). A commit is one step in `StopConnect.tla` and is never killed
+there, so the commit's own kill point (`commit-head-saved`, which `index-ahead` is for) is
+checked by `Stop.tla` and by `tests/git_compat.rs`, not by this oracle. The graph is built once and cached under
 `conformance/target/`. It needs idealis at `bcf018be` with `conformance/idealis-graph-labels.patch`
 applied: `act` and `obs`, the variables idealis-connect reads a step's command and what it shows
 from, label a step and say nothing of the state, and as variables they made a state one for each

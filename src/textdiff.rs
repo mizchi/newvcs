@@ -1,138 +1,62 @@
 //! Line differences, written the way `git diff` writes them.
 //!
-//! A shortest edit script by Myers' algorithm, then the one adjustment Git
-//! makes that shows in everyday output: a run of added or removed lines that
-//! could sit in several places is moved as far down as it goes, so that a
-//! line appended after an identical one is reported as the last line and not
-//! the one before. Hunks carry three lines of context, hunks whose context
-//! would touch are one hunk, and each header names the nearest line above
-//! that starts like a definition.
-//!
-//! This is not Git's diff engine. On inputs where several shortest scripts
-//! exist and Git's heuristics choose among them (indentation, mostly) the
-//! lines reported can differ, though never what applying them gives.
+//! Which lines changed is Git's answer (`changed`): where several shortest edit scripts exist,
+//! the one Git's default heuristics choose. Hunks carry three lines of context, hunks whose
+//! context would touch are one hunk, and each header names the nearest line above that starts
+//! like a definition.
 
 /// The lines of `bytes`, each with its line ending if it has one.
 pub fn lines(bytes: &[u8]) -> Vec<&[u8]> {
-  bytes.split_inclusive(|&b| b == b'\n').collect()
+  // Found with `memchr`: a blame splits every version of a file it passes through.
+  bstr::ByteSlice::lines_with_terminator(bytes).collect()
 }
 
-/// How many lines the two middles may have together for the search written here to be used.
-const LONG: usize = 2000;
-
-/// Which lines of `a` are removed and which of `b` are added to turn one into the other.
+/// Which lines of `a` are removed and which of `b` are added to turn one into the other, as Git
+/// 2.43 chooses them by default: a shortest edit script by Myers' algorithm, then each run of lines
+/// that could sit in several places put where Git's indentation heuristic puts it
+/// (`xdl_change_compact`). Both are gitoxide's (`imara-diff`), given the whole of both files: the
+/// heuristic looks at lines on either side of a run, those both files start or end with included,
+/// and placed with less than that it chose other lines than Git (mizchi/newvcs#60).
 pub fn changed(a: &[&[u8]], b: &[&[u8]]) -> (Vec<bool>, Vec<bool>) {
-  let (n, m) = (a.len(), b.len());
-  let (mut removed, mut added) = (vec![false; n], vec![false; m]);
-  // What both start and end with is not part of the question.
-  let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-  let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
-  let (a_mid, b_mid) = (&a[head..n - tail], &b[head..m - tail]);
-  // Nothing in the middle of one side: all of the other's middle is the difference. A file that
-  // is new, or gone, or only grew, is settled here without asking how its lines compare.
-  if a_mid.is_empty() || b_mid.is_empty() {
-    removed[head..n - tail].fill(true);
-    added[head..m - tail].fill(true);
-    return (removed, added);
+  // A file that is new, or gone, is all difference.
+  if a.is_empty() || b.is_empty() {
+    return (vec![true; a.len()], vec![true; b.len()]);
   }
-  // The search below remembers every step it took, which for two long texts with little in
-  // common is more memory than there is. Past a size, gitoxide's diff does it in linear space.
-  if a_mid.len() + b_mid.len() > LONG {
-    let mut input = imara_diff::InternedInput::default();
-    input.update_before(a_mid.iter().copied());
-    input.update_after(b_mid.iter().copied());
-    let mut diff = imara_diff::Diff::compute(imara_diff::Algorithm::Myers, &input);
-    diff.postprocess_lines(&input);
-    for at in 0..a_mid.len() {
-      removed[head + at] = diff.is_removed(at as u32);
-    }
-    for at in 0..b_mid.len() {
-      added[head + at] = diff.is_added(at as u32);
-    }
-    return (removed, added);
+  let mut input = imara_diff::InternedInput::default();
+  input.update_before(a.iter().copied());
+  input.update_after(b.iter().copied());
+  let mut diff = imara_diff::Diff::compute(imara_diff::Algorithm::Myers, &input);
+  diff.postprocess_lines(&input);
+  ((0..a.len() as u32).map(|at| diff.is_removed(at)).collect(), (0..b.len() as u32).map(|at| diff.is_added(at)).collect())
+}
+
+/// `changed`, as Git finds it for a diff written with no lines of context (`blame`'s): before it
+/// compares, Git leaves out what both end with, in blocks of 1,024 bytes, from the first line
+/// that starts after the last block's first byte (`trim_common_tail`, `xdiff-interface.c`). What
+/// it leaves out is unchanged, and a run of lines that could sit in several places is placed
+/// without looking at it. `a` and `b` are the bytes, `al` and `bl` their `lines`.
+pub fn changed_without_context(a: &[u8], al: &[&[u8]], b: &[u8], bl: &[&[u8]]) -> (Vec<bool>, Vec<bool>) {
+  const BLOCK: usize = 1024;
+  let smaller = a.len().min(b.len());
+  let mut trimmed = 0;
+  while BLOCK + trimmed <= smaller && a[a.len() - trimmed - BLOCK..a.len() - trimmed] == b[b.len() - trimmed - BLOCK..b.len() - trimmed] {
+    trimmed += BLOCK;
   }
-  let (an, bn) = (a_mid.len() as isize, b_mid.len() as isize);
-  let max = (an + bn) as usize;
-  // The furthest point reached on each diagonal, kept per number of edits so the path can be walked back.
-  let mut v = vec![0isize; 2 * max + 2];
-  let mut trace: Vec<Vec<isize>> = Vec::new();
-  let at = |k: isize| (k + max as isize) as usize;
-  let mut found = max == 0;
-  for d in 0..=max as isize {
-    if found {
-      break;
-    }
-    trace.push(v.clone());
-    let mut k = -d;
-    while k <= d {
-      let down = k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]);
-      let mut x = if down { v[at(k + 1)] } else { v[at(k - 1)] + 1 };
-      let mut y = x - k;
-      while x < an && y < bn && a_mid[x as usize] == b_mid[y as usize] {
-        x += 1;
-        y += 1;
-      }
-      v[at(k)] = x;
-      if x >= an && y >= bn {
-        found = true;
-        break;
-      }
-      k += 2;
-    }
-  }
-  // Back from the end, one edit at a time.
-  let (mut x, mut y) = (an, bn);
-  for (d, v) in trace.iter().enumerate().rev() {
-    let d = d as isize;
-    let k = x - y;
-    let down = k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]);
-    let prev_k = if down { k + 1 } else { k - 1 };
-    let prev_x = v[at(prev_k)];
-    let prev_y = prev_x - prev_k;
-    while x > prev_x && y > prev_y {
-      x -= 1;
-      y -= 1;
-    }
-    if d > 0 {
-      if down {
-        added[head + prev_y as usize] = true;
-      } else {
-        removed[head + prev_x as usize] = true;
-      }
-    }
-    (x, y) = (prev_x, prev_y);
-  }
-  slide_down(a, &mut removed);
-  slide_down(b, &mut added);
+  let from = a.len() - trimmed;
+  let recovered = match memchr_newline(&a[from..]) {
+    Some(at) => at + 1,
+    None => trimmed,
+  };
+  // What is left out starts a line, and is the same whole lines on both sides.
+  let tail = lines(&a[a.len() - (trimmed - recovered)..]).len();
+  let (mut removed, mut added) = changed(&al[..al.len() - tail], &bl[..bl.len() - tail]);
+  removed.resize(al.len(), false);
+  added.resize(bl.len(), false);
   (removed, added)
 }
 
-/// Move each run of marked lines as far down as it can go without changing
-/// what the marks mean: while the line after the run equals its first line.
-fn slide_down(lines: &[&[u8]], marked: &mut [bool]) {
-  let mut i = 0;
-  while i < lines.len() {
-    if !marked[i] {
-      i += 1;
-      continue;
-    }
-    let mut start = i;
-    let mut end = i;
-    while end < lines.len() && marked[end] {
-      end += 1;
-    }
-    while end < lines.len() && !marked[end] && lines[start] == lines[end] {
-      marked[start] = false;
-      marked[end] = true;
-      start += 1;
-      end += 1;
-      // The run may now touch the next one and become part of it.
-      while end < lines.len() && marked[end] {
-        end += 1;
-      }
-    }
-    i = end;
-  }
+fn memchr_newline(bytes: &[u8]) -> Option<usize> {
+  bstr::ByteSlice::find_byte(bytes, b'\n')
 }
 
 const CONTEXT: usize = 3;
@@ -218,7 +142,9 @@ pub const RENAME: u32 = 30_000;
 
 /// A content cut into spans as Git cuts it when it looks for renames (a line, or 64 bytes of
 /// one), each as Git's hash of it and its length, in the order of the hashes, the lengths of one
-/// hash added up. Two spans of one hash are one span to Git, and so they are here.
+/// hash added up. Two spans of one hash are one span to Git, and so they are here. What follows
+/// the last line feed, under 64 bytes, is a span as well, as Git 2.56 counts it (2.43 did not:
+/// a rename it scored 72% is 79% to 2.56, which macOS CI runs).
 pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
   let text = !binary(bytes);
   let mut all: Vec<(u32, u32)> = Vec::new();
@@ -360,6 +286,20 @@ mod tests {
     // The order of lines is nothing to the score, and the hash of a span is Git's.
     assert_eq!(spans(b"one\ntwo\n"), spans(b"two\none\n"));
     assert_eq!(spans(b"a\n"), vec![(12_426, 2)]);
+  }
+
+  #[test]
+  fn a_last_line_without_a_line_feed_is_a_span_as_git_2_56_counts_it() {
+    // The scores macOS CI's Git 2.56 gave these renames (case 122); 2.43 gave 72% to the first.
+    let percent = |a: &[u8], b: &[u8]| similarity(a, b) * 100 / SAME;
+    assert_eq!(
+      percent(
+        b"line 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r",
+        b"LINE 1 of r\nline 2 of r\nline 3 of r\nline 4 of r\nline 5 of r"
+      ),
+      79
+    );
+    assert_eq!(percent(b"X\nthe same last line, long enough to matter", b"Y\nthe same last line, long enough to matter"), 95);
   }
 
   #[test]

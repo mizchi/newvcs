@@ -69,7 +69,7 @@ nv recover <store> <dir>                   put back from that copy what was cut 
 nv checkout <store> <rev> <dir> [prefix…]  a workspace of the given path prefixes (all, if none)
 nv fork <dir> <new-dir>                    clone a workspace copy-on-write, build output included
 
-nv status <dir>
+nv status <dir> [--unrecorded]             what is not committed, recorded or not
 nv snapshot <dir> [--recorded | --tracked] record what is on disk as a commit nobody else sees
 nv record <dir> <path>…                    say that these paths were written
 nv hook claude                             the same, from a Claude Code hook
@@ -86,6 +86,7 @@ nv note <dir> <line>                       say what was just done: the next pass
 nv rebuild <dir> <commit> <message>…       make the commits not pushed again, as fewer
 nv publish <dir> [--message <line>]        one commit at each note, pushed, catching up where the ref moved
 nv tell <dir> <line>, nv inbox <dir>       leave a line for a workspace's writer; read the lines left
+nv trust <dir>                             let the commands of an nv.toml that came from a server run here
 
 nv remote <dir> <url-of-repository> <ref>  point the workspace at a server: http://host/<owner>/<repo>
 nv clone <url-of-repository> <ref> [<dir>] a new workspace of a ref, taken from the server
@@ -117,8 +118,9 @@ nv help [command | all], nv --version     the everyday commands; one command; al
 
 A state is a name given with `nv mark`, `base` (the last commit), `pushed`
 (the ref's tip when the workspace last looked), `before-sync` (where the
-workspace stood before its last `nv sync`), `~N` (N recorded states ago)
-or the start of an id. An option a command does not take is an error,
+workspace stood before its last `nv sync`), `~N` (the state recorded N
+before the newest one, `~0`; restores and syncs are not counted) or the
+start of an id. An option a command does not take is an error,
 not something ignored: `--recoded` for `--recorded` would otherwise quietly
 do the slow thing.
 

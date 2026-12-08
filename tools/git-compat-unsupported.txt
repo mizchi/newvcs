@@ -7,7 +7,6 @@ rebase side
 cherry-pick side
 revert HEAD
 stash
-blame a.txt
 clean -fd
 submodule status
 worktree list
@@ -38,8 +37,13 @@ diff --numstat
 show --numstat
 diff --word-diff
 log --graph
-log --stat
-log -p
+log -S ''
+log -p --stat
+blame -L 1,1 -L 2,2 a.txt
+blame -L /b/,+1 a.txt
+blame -L 1,/b/ a.txt
+blame -L ^/b/ a.txt
+blame -L :a a.txt
 log --all
 log --author=someone
 commit --fixup HEAD
@@ -112,3 +116,19 @@ merge ORIG_HEAD
 branch --show-current -D side
 tag -a -m x -d side
 merge --abort side
+config get --all user.name
+config set --append user.name someone
+# The twentieth round: a path that ends in a slash names a directory only, and Git matches no file
+# with it; nv took it for the file, and `rm -f a.txt/` threw an edit away.
+rm -f a.txt/
+rm --cached a.txt/
+checkout -- a.txt/
+restore a.txt/
+add a.txt/
+reset -- a.txt/
+blame a.txt/
+diff a.txt/
+diff --cached -- a.txt/
+log -- a.txt/
+ls-tree HEAD a.txt/
+show HEAD -- a.txt/

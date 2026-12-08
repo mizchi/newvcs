@@ -27,5 +27,4 @@ git config user.name "Kept Name"
 git config --unset alias.st; echo "alias: $?"
 git config alias.st; echo "the alias after: $?"
 git config user.name
-git config --unset --get user.name 2>&1 | head -1
 git config --unset --get user.name >/dev/null 2>&1; echo "two actions: $?"

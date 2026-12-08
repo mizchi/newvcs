@@ -107,3 +107,17 @@
 106-a-link-the-attributes-call-binary.sh
 107-config-unset.sh
 108-a-driver-that-leaves-a-link.sh
+109-reading-history.sh
+110-blame.sh
+111-config-subcommands.sh
+112-blame-a-range-of-lines.sh
+113-blame-across-a-move.sh
+114-an-option-without-its-value.sh
+115-a-directory-that-became-a-link.sh
+116-the-seventeenth-rounds-smaller-differences.sh
+117-where-a-diff-could-put-its-lines.sh
+118-what-the-eighteenth-round-found-in-git.sh
+119-the-eighteenth-rounds-smaller-differences.sh
+120-what-the-twentieth-round-found-in-git.sh
+121-what-the-twenty-first-round-found-in-git.sh
+122-what-git-2-56-says-otherwise.sh

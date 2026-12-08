@@ -3,6 +3,7 @@
 // and the id are those of `src/commit.rs` and `src/store.rs`; a test on each
 // side pins the same id for the same commit.
 
+import { entrySaid, pathSaid } from "./fsck.ts";
 import { blake3 } from "@noble/hashes/blake3.js";
 
 export type Change = { path: Uint8Array; entry: { mode: number; id: Uint8Array } | null };
@@ -69,7 +70,14 @@ export function decode(bytes: Uint8Array): Commit {
     const entry = kind === 0 ? null : { mode: u32(), id: take(32) };
     if (!pathOk(path)) throw new Error("a commit names a path no tree may have");
     if (entry && !MODES.includes(entry.mode)) throw new Error("a commit gives a path a mode no file has");
-    if (entry && modulesLink(utf8.decode(path).split("/").pop()!, entry.mode)) throw new Error("a commit sets a link where Git looks for .gitmodules, which no tree may have");
+    if (entry && !gitlinkOk(entry.mode, entry.id)) throw new Error("a commit names another repository's commit by more than its Git id");
+    // Nothing but a file where Git reads `.gitmodules` or `.gitattributes`, there or on the way
+    // (round 20: a directory there was taken, and Git's fsck refused the history).
+    if (entry) {
+      const text = utf8.decode(path);
+      const said = entrySaid(text, text.split("/").pop()!, entry.mode) ?? pathSaid(text);
+      if (said) throw new Error(`a commit sets what no tree may have: ${said}`);
+    }
     changes.push({ path, entry });
   }
   if (at !== bytes.length) throw new Error("bytes after the end of a commit object");
@@ -160,6 +168,12 @@ export function linkOk(target: Uint8Array): boolean {
 }
 
 /// A file, one that can be run, a link, a directory, another repository's commit.
+/// Another repository's commit is named by Git's id and twelve zero bytes (`padded` on the other
+/// side): other bytes there would be a second nv id for one Git commit (seventeenth round).
+export function gitlinkOk(mode: number, id: Uint8Array): boolean {
+  return mode !== 0o160000 || id.subarray(20).every((b) => b === 0);
+}
+
 export const MODES = [0o100644, 0o100755, 0o100664, 0o120000, 0o40000, 0o160000];
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -209,12 +223,20 @@ function partOk(part: string): boolean {
 /// of `gi7eba`, a `~` and digits, eight characters in all). Git reads that file from wherever a
 /// link leads, so it adds no such link and checks none out; a ref here is exported to Git.
 export function modulesLink(name: string, mode: number): boolean {
-  if (mode !== MODE_LINK) return false;
+  return mode === MODE_LINK && dotName(name, "gitmodules", "gi7eba");
+}
+
+/// Whether a name is, to a file system, `.<long>` (`manifest::is_dot` on the other side): in any
+/// case, with the characters HFS+ ignores, with what NTFS drops from the end or after a `:`, or as
+/// one of NTFS's short names, the first six of `long` and `~1` to `~4`, and where those are taken,
+/// what is left of `short`, a `~` and digits, eight characters in all.
+export function dotName(name: string, long: string, short: string): boolean {
   const stem = name.split("\\").pop()!.split(":")[0]!;
   const folded = stem.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
   const tilde = folded.indexOf("~");
-  const fallback = tilde >= 0 && folded.length === 8 && "gi7eba".startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
-  return folded === ".gitmodules" || /^gitmod~[1-4]$/.test(folded) || fallback;
+  const fallback = tilde >= 0 && folded.length === 8 && short.startsWith(folded.slice(0, tilde)) && /^[1-9]\d*$/.test(folded.slice(tilde + 1));
+  const numbered = folded.length === 8 && folded.slice(0, 6) === long.slice(0, 6) && /^~[1-4]$/.test(folded.slice(6));
+  return folded === `.${long}` || numbered || fallback;
 }
 
 /// Whether a name may be an entry of a tree, and is text.
@@ -230,6 +252,29 @@ export function nameOk(name: Uint8Array): boolean {
 
 /// The longest path a tree may have (`manifest::MAX_PATH`): what macOS takes in one path.
 export const MAX_PATH = 1024;
+
+/// What is wrong with starting the ref `ref` where the ref `other` is, as Git's loose refs on a
+/// file system that folds case would hold them: a name that is also a directory of the other's,
+/// a name the other is in another case, or a directory both have spelled two ways (twentieth
+/// round: `A/b` was taken beside `a`, and `FEAT/y` beside `feat/x`).
+export function refBeside(ref: string, other: string): string | null {
+  const [mine, theirs] = [ref.split("/"), other.split("/")];
+  const [a, b] = [mine.map(folded), theirs.map(folded)];
+  const shared = Math.min(a.length, b.length);
+  const same = (n: number) => a.slice(0, n).every((part, i) => part === b[i]);
+  if (a.length !== b.length && same(shared)) {
+    return `the ref \`${other}\` is here, and Git cannot hold \`${ref}\` beside it: one name is a directory of the other's`;
+  }
+  if (a.length === b.length && same(shared)) {
+    return `the ref \`${other}\` is here, and \`${ref}\` differs from it only in case: a file system that folds case holds one of them`;
+  }
+  for (let i = 0; i < shared - 1 && a[i] === b[i]; i++) {
+    if (mine[i] !== theirs[i]) {
+      return `the ref \`${other}\` is here, and \`${ref}\` has its directory \`${theirs.slice(0, i + 1).join("/")}\` spelled \`${mine.slice(0, i + 1).join("/")}\`: a file system that folds case holds one directory`;
+    }
+  }
+  return null;
+}
 
 /// A name as a file system that does not tell case or composed characters apart sees it
 /// (`manifest::fold_name` on the other side): composed, and folded as Unicode folds case in full,

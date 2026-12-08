@@ -279,6 +279,11 @@ struct GitIds {
   back: OidMap<Id>,
   /// Whether this process recorded any: only then is `git.idx` worth rewriting.
   added: bool,
+  /// How many records of `git.map` are in here, from the table or read. Forks append to the same
+  /// log under other names and keep tables of their own: a table that said it held the records
+  /// the log had when it was written, rather than those taken in, left out what a fork appended
+  /// meanwhile, for good (round 18: "a parent without a git id").
+  read: usize,
 }
 
 const GIT_RECORD: usize = 53;
@@ -288,6 +293,23 @@ const GIT_IDX_MAGIC: &[u8; 8] = b"nvgitid1";
 const GIT_CHECKPOINT_AT: usize = 1024;
 
 impl GitIds {
+  /// The records of `log` from the first not taken in to the `records`th.
+  fn take_in(&mut self, log: &File, records: usize) {
+    if records <= self.read {
+      return;
+    }
+    let mut tail = vec![0u8; (records - self.read) * GIT_RECORD];
+    if log.read_exact_at(&mut tail, (self.read * GIT_RECORD) as u64).is_err() {
+      return;
+    }
+    for record in tail.as_chunks::<GIT_RECORD>().0.iter().filter(|r| names_something(&r[1..33])) {
+      let (id, oid): (Id, GitOid) = (record[1..33].try_into().unwrap(), record[33..53].try_into().unwrap());
+      self.of.entry(id).or_insert(oid);
+      self.back.entry(oid).or_insert(id);
+    }
+    self.read = records;
+  }
+
   /// The `at`th pair of the table sorted by nv id (`by_git` false) or by Git id.
   fn pair(&self, by_git: bool, at: usize) -> &[u8] {
     let (map, count) = self.sorted.as_ref().expect("asked only when there is one");
@@ -297,10 +319,29 @@ impl GitIds {
 
   fn find(&self, by_git: bool, key: &[u8]) -> Option<&[u8]> {
     let (_, count) = self.sorted.as_ref()?;
-    let (mut lo, mut hi) = (0, *count);
+    let count = *count;
+    // The first eight bytes, as a number, settle nearly every comparison without a call to compare
+    // the rest.
+    let head = u64::from_be_bytes(key[..8].try_into().expect("eight bytes"));
+    let order = |at: usize| {
+      let pair = self.pair(by_git, at);
+      u64::from_be_bytes(pair[..8].try_into().expect("eight bytes")).cmp(&head).then_with(|| pair[8..key.len()].cmp(&key[8..]))
+    };
+    // Both ids are hashes, spread evenly: the key's first bytes say about where it is. The search
+    // starts in a window around there (a key is seldom more than half the square root of the
+    // count away from it), and in the whole table when the window turns out not to hold it.
+    let (mut lo, mut hi) = (0, count);
+    if count > 64 {
+      let guess = ((head as u128 * count as u128) >> 64) as usize;
+      let reach = count.isqrt().max(16);
+      let (from, to) = (guess.saturating_sub(reach), (guess + reach).min(count));
+      if (from == 0 || order(from - 1).is_lt()) && (to == count || order(to).is_gt()) {
+        (lo, hi) = (from, to);
+      }
+    }
     while lo < hi {
       let mid = (lo + hi) / 2;
-      match self.pair(by_git, mid)[..key.len()].cmp(key) {
+      match order(mid) {
         std::cmp::Ordering::Less => lo = mid + 1,
         std::cmp::Ordering::Greater => hi = mid,
         std::cmp::Ordering::Equal => return Some(&self.pair(by_git, mid)[key.len()..]),
@@ -628,22 +669,25 @@ impl Store {
           ids.sorted = Some((map, count));
         }
       }
-      let mut tail = vec![0u8; (records - covered) * GIT_RECORD];
-      if log.read_exact_at(&mut tail, (covered * GIT_RECORD) as u64).is_ok() {
-        for record in tail.as_chunks::<GIT_RECORD>().0.iter().filter(|r| names_something(&r[1..33])) {
-          let (id, oid): (Id, GitOid) = (record[1..33].try_into().unwrap(), record[33..53].try_into().unwrap());
-          ids.of.insert(id, oid);
-          ids.back.insert(oid, id);
-        }
-      }
+      ids.read = covered;
+      ids.take_in(log, records);
       ids
     })
   }
 
+  /// Take in what other processes appended to `git.map` since this one last looked.
+  fn git_ids_now(&mut self) -> &mut GitIds {
+    let records = self.git_log.metadata().map_or(0, |m| m.len() as usize / GIT_RECORD);
+    if let Some(ids) = self.git.as_mut() {
+      ids.take_in(&self.git_log, records);
+    }
+    self.git_ids()
+  }
+
   /// Write every Git id into the sorted table, so that the next process reads none of the log.
   fn checkpoint_git(&mut self) -> Result<()> {
-    let records = self.git_log.metadata().map_or(0, |m| m.len() as usize / GIT_RECORD);
-    let ids = self.git_ids();
+    let ids = self.git_ids_now();
+    let records = ids.read;
     if ids.of.is_empty() && ids.sorted.is_some() {
       return Ok(());
     }
@@ -673,7 +717,8 @@ impl Store {
 
   /// Git's id of an object, if it has been given one.
   pub fn git_of(&mut self, id: &Id) -> Option<GitOid> {
-    self.git_ids().git_of(id)
+    // Not known here, it may be one another process gave since this one looked.
+    self.git_ids().git_of(id).or_else(|| self.git_ids_now().git_of(id))
   }
 
   /// What kind of object this is, read from its record.
@@ -692,7 +737,7 @@ impl Store {
 
   /// The object Git knows by this id.
   pub fn of_git(&mut self, oid: &GitOid) -> Option<Id> {
-    self.git_ids().of_git(oid)
+    self.git_ids().of_git(oid).or_else(|| self.git_ids_now().of_git(oid))
   }
 
   /// The objects whose Git id, in hex, begins with `prefix`.
@@ -703,7 +748,7 @@ impl Store {
     if prefix.len() > whole.len() && half.is_none() {
       return Vec::new();
     }
-    self.git_ids().beginning(&bytes, half)
+    self.git_ids_now().beginning(&bytes, half)
   }
 
   /// How many objects have a Git id: about as many as the Git repository they came from holds.
@@ -983,13 +1028,11 @@ impl Store {
     record.extend_from_slice(&id);
     record.extend_from_slice(&oid);
     // Not before the object it names is in the segment: a process killed in between
-    // would leave a Git id that leads to nothing.
-    if self.pending.is_empty() {
-      self.git_log.write_all(&record).map_err(|e| format!("cannot write the git map: {e}"))
-    } else {
-      self.pending_gits.extend_from_slice(&record);
-      Ok(())
-    }
+    // would leave a Git id that leads to nothing. With nothing waiting, appended now, as every
+    // append is: holding the segment, after the last whole record (round 18: written straight
+    // after a torn end, every later record was read out of step).
+    self.pending_gits.extend_from_slice(&record);
+    if self.pending.is_empty() { self.flush() } else { Ok(()) }
   }
 
   /// The root tree of a commit, if it was worked out before: `Some(None)` for one with no files.
@@ -1404,6 +1447,60 @@ fn apply_delta(base: &[u8], delta: &[u8], raw: usize, is: &dyn Fn(&[u8]) -> bool
 mod tests {
   use super::*;
 
+  /// A blob put in `store` and given a made-up Git id, flushed: the id it got, and the Git id.
+  fn given_git_id(store: &mut Store, n: u8) -> (Id, GitOid) {
+    let id = store.put(Kind::Blob, format!("blob {n}\n").as_bytes(), None).unwrap();
+    store.flush().unwrap();
+    let oid = [n; 20];
+    store.map_git(Kind::Blob, id, oid).unwrap();
+    store.flush().unwrap();
+    (id, oid)
+  }
+
+  #[test]
+  fn a_git_id_table_holds_what_another_process_appended_meanwhile() {
+    // Round 18: forks append to one `git.map` and each keeps a `git.idx`. A table written by a
+    // process that had not taken in what another appended since it looked said it held it.
+    let dir = std::env::temp_dir().join(format!("nv-gitidx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut first = Store::create(&dir).unwrap();
+    let (own, own_oid) = given_git_id(&mut first, 1);
+    let mut other = Store::open(&dir).unwrap();
+    let (theirs, their_oid) = given_git_id(&mut other, 2);
+    drop(other);
+    // Looked before, it finds what the other gave all the same.
+    assert_eq!(first.of_git(&their_oid), Some(theirs));
+    let (later, later_oid) = given_git_id(&mut first, 3);
+    first.checkpoint_git().unwrap();
+    drop(first);
+    let mut fresh = Store::open(&dir).unwrap();
+    for (id, oid) in [(own, own_oid), (theirs, their_oid), (later, later_oid)] {
+      assert_eq!(fresh.of_git(&oid), Some(id));
+      assert_eq!(fresh.git_of(&id), Some(oid));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_git_id_is_appended_after_the_last_whole_record() {
+    // Round 18: a Git id written with nothing else waiting went straight after a torn end of
+    // `git.map`, and every record after it was read out of step.
+    let dir = std::env::temp_dir().join(format!("nv-gitmap-torn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let (a, a_oid) = given_git_id(&mut store, 1);
+    drop(store);
+    let mut log = std::fs::OpenOptions::new().append(true).open(dir.join("git.map")).unwrap();
+    std::io::Write::write_all(&mut log, &[0u8; 17]).unwrap();
+    let mut store = Store::open(&dir).unwrap();
+    let (b, b_oid) = given_git_id(&mut store, 2);
+    drop(store);
+    assert_eq!(std::fs::metadata(dir.join("git.map")).unwrap().len() % GIT_RECORD as u64, 0);
+    let mut store = Store::open(&dir).unwrap();
+    assert_eq!((store.of_git(&a_oid), store.of_git(&b_oid)), (Some(a), Some(b)));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   #[test]
   fn roots_are_found_in_the_sorted_index_and_after_it() {
     let dir = std::env::temp_dir().join(format!("nv-roots-{}", std::process::id()));
@@ -1439,6 +1536,43 @@ mod tests {
     assert_eq!(store.roots.len(), 2010);
     assert_eq!(store.root_known(&id(7)), Some(Some(id(100_007))));
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The sorted table of Git ids is searched from where a key's first bytes say it is. Keys that
+  /// are not spread evenly (here half of them begin with a zero byte, all at one end of the
+  /// table as far as the guess knows) are found all the same, both ways, and ids it does not hold
+  /// are not.
+  #[test]
+  fn every_git_id_in_the_sorted_table_is_found_wherever_it_is() {
+    let mut pairs: Vec<(Id, GitOid)> = (0u32..20_000)
+      .map(|n| {
+        let (mut id, oid) = (*blake3::hash(&n.to_le_bytes()).as_bytes(), *blake3::hash(&(n + (1 << 20)).to_le_bytes()).as_bytes());
+        let mut oid: GitOid = oid[..20].try_into().unwrap();
+        if n % 2 == 0 {
+          (id[0], oid[0]) = (0, 0);
+        }
+        (id, oid)
+      })
+      .collect();
+    let mut table = vec![0u8; 16];
+    pairs.sort_unstable();
+    pairs.iter().for_each(|(id, oid)| table.extend_from_slice(&[&id[..], &oid[..]].concat()));
+    pairs.sort_unstable_by_key(|pair| pair.1);
+    pairs.iter().for_each(|(id, oid)| table.extend_from_slice(&[&oid[..], &id[..]].concat()));
+    let mut map = memmap2::MmapMut::map_anon(table.len()).unwrap();
+    map.copy_from_slice(&table);
+    let ids = GitIds { sorted: Some((map.make_read_only().unwrap(), pairs.len())), ..Default::default() };
+    for (id, oid) in &pairs {
+      assert_eq!(ids.git_of(id), Some(*oid));
+      assert_eq!(ids.of_git(oid), Some(*id));
+    }
+    let (mut absent, mut gone) = ([0u8; 32], [0xffu8; 20]);
+    for n in 0..256u32 {
+      absent[..4].copy_from_slice(&n.to_be_bytes());
+      gone[19] = n as u8;
+      assert_eq!(ids.git_of(&absent), None);
+      assert_eq!(ids.of_git(&gone), None);
+    }
   }
 
   fn temp(name: &str) -> PathBuf {

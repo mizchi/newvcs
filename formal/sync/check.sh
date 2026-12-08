@@ -3,9 +3,12 @@
 #
 #   formal/sync/check.sh [config ...]      (all of them when none is named)
 #
-# Each configuration is run twice: as it is, with the fixes nv has, where no invariant may be
-# violated; and with `Fixed = {}`, where the counterexample it was written to reach has to be
-# found again, so that the model still sees the bug its fix is for.
+# Each configuration is run as it is, with the fixes nv has, where no invariant may be violated;
+# with `Fixed = {}`, where the counterexample it was written to reach has to be found again, so
+# that the model still sees the bug its fix is for; and once with each fix left out on its own,
+# where something has to be broken too, so that each fix is seen to be needed and not carried by
+# the other. A fix a configuration cannot reach is named on a line `\* Unexposed: <fix> ...` of
+# it, with the reason, and has to break nothing.
 #
 # The configurations are larger than idealis's built-in search bounds and its default IR take.
 # This was run with a local build of idealis that reads them from the environment
@@ -37,5 +40,16 @@ for name in $configs; do
     *"is violated"*) echo "         $name without the fixes: $(printf '%s\n' "$out" | head -1) ($(printf '%s\n' "$out" | tail -1))" ;;
     *) echo "FAILED   $name without the fixes found nothing: $(printf '%s\n' "$out" | tail -1)"; failed=$((failed + 1)) ;;
   esac
+  unexposed=" $(sed -n 's/^\\\* Unexposed: //p' "$name.cfg" | tr '\n' ' ') "
+  for fix in $(sed -n 's/^  Fixed = {\(.*\)}/\1/p' "$name.cfg" | tr -d '",'); do
+    sed "s/\"$fix\", //; s/, \"$fix\"//; s/{\"$fix\"}/{}/" "$name.cfg" > "$scratch/$name-without-$fix.cfg"
+    out="$(cd "$scratch" && tlc "$name-without-$fix.cfg" 2>&1)"
+    case "$unexposed" in *" $fix "*) said=yes ;; *) said=no ;; esac
+    case "$said:$out" in
+      no:*"is violated"*) echo "         $name without $fix: $(printf '%s\n' "$out" | head -1) ($(printf '%s\n' "$out" | tail -1))" ;;
+      yes:*"Model checking completed. No error has been found."*) echo "         $name without $fix: nothing broken, as said ($(printf '%s\n' "$out" | tail -1))" ;;
+      *) echo "FAILED   $name without $fix: $(printf '%s\n' "$out" | head -1) ($(printf '%s\n' "$out" | tail -1))"; failed=$((failed + 1)) ;;
+    esac
+  done
 done
 exit "$failed"

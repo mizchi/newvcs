@@ -37,9 +37,21 @@ if [ ${#cases[@]} -eq 0 ]; then
   done < "$here/tools/git-compat-allowlist.txt"
 fi
 
+# A case whose first lines say `# needs Git <major>.<minor>` prints what that Git and later
+# print, and is passed over, saying so, where the Git here is older: nv speaks the newest
+# Git's words, and a case that holds it to them runs on a Git that has them (macOS CI).
+version() { printf '%d' "$(( $1 * 1000 + $2 ))"; }
+have=$(git --version | sed -E 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/')
+have=$(version $have)
+
 failed=0
 for name in "${cases[@]}"; do
   script="$here/tests/git-compat/cases/$name"
+  needs=$(head -5 "$script" | sed -nE 's/^# needs Git ([0-9]+)\.([0-9]+)$/\1 \2/p' | head -1)
+  if [ -n "$needs" ] && [ "$(version $needs)" -gt "$have" ]; then
+    echo "skipped  $name (needs Git $(echo $needs | tr ' ' .), $(git --version | cut -d' ' -f3) is here)"
+    continue
+  fi
   run git "$work/$name/git" "$script" > "$work/$name.git.out" 2> "$work/$name.git.err"; git_exit=$?
   run nv "$work/$name/nv" "$script" > "$work/$name.nv.out" 2> "$work/$name.nv.err"; nv_exit=$?
   if [ "$git_exit" = "$nv_exit" ] && cmp -s "$work/$name.git.out" "$work/$name.nv.out"; then

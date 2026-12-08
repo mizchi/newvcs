@@ -9,11 +9,16 @@ description = "Reading what a client compressed, for the Worker: a zstd decoder 
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
+# The decoder is the client's own, libzstd, at the version the client links (`zstd-sys` in the
+# repository's Cargo.lock; a test in `src/remote.rs` holds the two to one version). A decoder written
+# apart took frames the client refused, and the ref was dead for every client after them
+# (round 20).
 [dependencies]
-ruzstd = { version = "0.8", default-features = false }
+zstd-safe = { version = "=7.4.1", default-features = false }
+zstd-sys = { version = "=2.1.3", default-features = false }
 
 [dev-dependencies]
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "=0.13.5", default-features = false }
 
 [profile.release]
 opt-level = 3

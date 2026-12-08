@@ -81,6 +81,13 @@ before:
   the ref took since the chain's base. Sent a commit at a time, the second
   commit's parent was by then the tip, nothing was checked, and it wrote
   over a change it had never seen.
+- **A sync that brings small contents is one request, and so is a push
+  put on a newer tip.** The answer carries up to 1 MiB of the contents its
+  commits name (`inline`), and to a workspace that sees part of the tree
+  only those of paths it sees (`under`); the client keeps only what a
+  commit of the answer names, under the id it hashes to. Two requests where one would
+  do cost a round trip and a connection each over a network
+  ([Over a network](performance.md#over-a-network)).
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
   that was killed before it heard back repeats the push and goes on.
@@ -396,10 +403,19 @@ a content sent compressed is 16 MB at most. A frame of 2 KB that unpacks
 to 64 MB is refused after the megabyte it was said to be, not after 64.
 The client holds a server's answer to the same: `tests/lying_server.rs`
 has a server say a byte more, a byte less, eight megabytes of nothing
-and no frame at all, and nothing is written. The decoder is `ruzstd`
-0.8.3 compiled to WebAssembly (`server/unpacker`, 64 KB as
-`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`): 261 MB
-a second in node, checked against Node's own zstd at three levels.
+and no frame at all, and nothing is written. The decoder is the client's
+own: libzstd, at the version the client links (1.5.7, held to it by a
+test), compiled to WebAssembly (`server/unpacker`, 131 KB as
+`server/src/unpacker.wasm`, rebuilt by `pnpm run build:unpacker`),
+checked against Node's own zstd at three levels. Until round 20 it was
+`ruzstd` 0.8.3, a decoder written apart, and it took frames libzstd
+refuses: a block of literals that regenerates more than a block may hold,
+a block larger than the frame's window or its content. One such push and
+no client could sync or clone the ref. The server now takes only what the
+client reads; `server/unpacker` checks that on thousands of frames made
+by hand, with libzstd as the oracle. It is faster too: 10 MB of text at
+level 3 unpacks at 350 MB a second in node 22, where `ruzstd` made 130
+(4-core Linux VM).
 
 Large is now what is large as it is sent. A snapshot of 1.7 MB is a frame
 of some tens of kilobytes and goes with the push; before, each version of
@@ -432,6 +448,31 @@ What the fifteenth round's server reviewer asked to have written down:
   as file systems compare them. A backslash, a `:` stream, and NTFS's
   reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
   Windows, and Git takes them.
+- **Names of refs.** A ref is started beside the others only where Git's
+  loose refs could hold both on a file system that folds case: not where
+  one name is a directory of the other's (`feat` and `feat/x`), nor where
+  they differ only in case (`main` and `Main`), nor, as the twentieth
+  round found, where the two hold together (`a` and `A/b`) or spell a
+  directory they share two ways (`feat/x` and `FEAT/y`, which such a file
+  system writes into `feat/` and lists back as `feat/y`).
+- **The files Git reads from a tree** (round 20). Where Git reads
+  `.gitmodules` or `.gitattributes`, under any name a file system takes
+  for one, there is a file: no directory, no other repository's commit,
+  no link at `.gitmodules`, and neither as a directory on the way to a
+  path. And the file is held to what Git's `fsck` holds it to, as a Git
+  remote that checks what it is pushed (GitHub does) would hold the
+  exported history: of `.gitmodules`, each submodule's name has no `..`
+  between slashes, its `url` and `path` are not options and its `url`
+  writes no newline where Git asks for credentials, and its `update` is
+  not a command; of `.gitattributes`, no line is 2,048 bytes or longer
+  and the file is 100 MB at most. `server/src/fsck.ts` on this side and
+  `src/fsck.rs` on the client's agree on 2,712 files made from pieces,
+  and both agree with Git 2.56's own `fsck` on each
+  (`tests/dotfile-cases.txt`; a Git before 2.44 took 14 of them that
+  `url_normalize` refuses, such as `https://u@e.com@f/x`). A client holds what a server hands it to
+  the same, before it writes. A directory handed over whole is checked
+  for the names, not for the contents of the files below it (see
+  `limitations.md`).
 - **A file where a directory is to be.** A change at `x/y` where the ref
   has a file `x` replaces the file: `x` is gone from the tree that
   follows, as when Git writes a directory where a file was.
@@ -454,6 +495,31 @@ What the fifteenth round's server reviewer asked to have written down:
   A client takes a frame the server hands it when it unpacks to exactly
   the bytes it was said to hold, 16 MB at most, and those hash to the
   content's name; what the server took, a client can read.
+- **What one request may be.** A push's body, a list of ids and the
+  directories handed over are held whole in memory, and are 32 MiB at
+  most; a content sent by itself is streamed into the bucket, and is
+  4 GiB at most. A length said up front past either is refused (413)
+  before a byte of the body is read, and a body that runs past it, said
+  or not, is refused when it does. A body that has not come whole within
+  30 s and a second for each 256 KiB it said it would be is given up on
+  (408), and one that said no length is given a second for each 256 KiB
+  that has come (twentieth round: it was given the time of the most it
+  might be, 158 s for a byte every 5 s); one that said no length, and a content streamed into the bucket,
+  also when nothing of it comes for 20 s. What a push unpacks in all is at most
+  16 MB more than 32 times its body, or it is refused (413) before the
+  frame that would take it past is read: a few kilobytes no longer make
+  a gigabyte of work. The client keeps within both bounds and sends what
+  would take a push past them by itself, as it sends a large file: the
+  heaviest as sent first where the body is too long, the most compressed
+  first where it would unpack too much. A push hashes its contents a
+  megabyte at a time and lets other requests go between. None of it costs
+  a push anything to speak of: `bench.ts`, run with the code before and
+  after in turn on one local `cf dev` (a 4-core Linux VM, medians of 15,
+  three rounds each), one path 29–35 ms before and 29–34 after, a
+  thousand paths 504–537 ms before and 491–565 after.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
-  where no key has that label.
+  where no key has that label. A request it began whose body was still
+  coming is asked about its key again once the body has come, and refused
+  (403) before anything is made of it (twentieth round: a push begun
+  before the key was taken back landed after).

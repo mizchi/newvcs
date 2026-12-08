@@ -205,6 +205,67 @@ for something like twenty million commits at half a kilobyte each; and one
 object is expected to serve about a thousand requests a second, which is the
 ceiling for one repository whatever the number of writers.
 
+## Over a network
+
+How many times a command goes to the server does not grow with the
+commits or the files it carries. `NV_TRACE_HTTP=1` prints each request,
+which is how these were counted:
+
+| Command | Requests |
+| --- | --- |
+| `nv sync`, nothing new, or bringing contents that fit in the answer | 1 (`since`) |
+| `nv sync` that brings more than fits | 2 (`since`, then the rest at once), and 1 more for each large file |
+| `nv push` of any number of commits | 1, and 1 more for what of the others' contents did not fit in its answer |
+| `nv clone` | 2 |
+| The first sync of a workspace that has to ask where it stands | 4 (`refs`, `locate`, `log`, `since`) |
+| The first push to a ref that does not exist yet | 2 |
+
+The answer to `since`, and to a push the server put on a newer tip, carries
+the contents the commits in it name, up to 1 MiB as the server keeps them
+(`inline` in the protocol): the last version of each path first, then the
+versions between, which a workspace beside Git wants for Git's id of each
+commit. A large file (1 MiB and over) is never among them. A workspace with
+a view names the directories it sees (`under`, up to 64 of them), and is
+handed the contents there and nothing else: a view catches up in one
+request too, and is not sent what is outside it. Before, it asked for
+none and then for each in a second request (seventeenth round: 35 ms of a
+127 ms sync on the local server). A view of more than 64 directories asks
+as before. Nor does a push from a view fetch what is outside it to say Git's
+id of the tip: where the store cannot give it, nv's id is said. The client keeps
+only a content that a commit of the answer names, under the id it hashes
+to (`tests/lying_server.rs`).
+
+Each request is made on a new connection: a round trip to open it, and
+over https one more for TLS, before the round trip of the request. Each
+`nv` command is a process of its own, so nothing could be kept between
+commands; within one, a second request pays for its connection again.
+
+Measured on a 4-core Linux VM against the local server (`pnpm dev`),
+directly and through a proxy that adds 50 ms to every round trip and to
+opening a connection (no TLS), release builds, a ref of 200 files in 20
+directories. The first three rows and the last are the median of 5, before
+contents came with the answer (2e6980a); the two rows of before and after
+are the median of 15, the old and the new binary one after the other:
+
+| | direct | 50 ms round trip |
+| --- | ---: | ---: |
+| `nv sync`, nothing new | 36 ms | 146 ms |
+| `nv push`, one commit | 53 ms | 157 ms |
+| `nv clone` | 397 ms | 491 ms |
+| `nv sync`, one commit and its content: two requests (before) | 73 ms | 283 ms |
+| the same, one request | 48 ms | 152 ms |
+| `nv push`, put on a newer tip with one content of another's: two requests (before) | 89 ms | 296 ms |
+| the same, one request | 57 ms | 163 ms |
+
+A push that lands as it was takes what it took (54 ms before, 46 to 49
+after, direct, median of 15): with nothing of the others' to hand over,
+the server asks the bucket nothing more.
+
+A request with nothing to do takes 25 to 35 ms on the local server, and
+now and then 160 to 170 ms. In the dogfooding round, with three agents
+building Rust on the same four cores, pushes and syncs took 0.3 to 2 s
+there; the same commands on a quiet machine take what the table says.
+
 ## Tuning on Linux
 
 Measured on oxc (17,002 files, 22,530 commits) on a
@@ -255,6 +316,200 @@ workspace of one directory with nothing else on disk; forks that carry
 build output; a directory of another repository standing in this one as
 an ordinary directory, by its id.
 
+## Status on a generated tree
+
+Measured on a generated tree of 17,000 files of 30 lines in 850
+directories, on a 4-core Xeon VM (2.1 GHz, tmpfs, Git 2.43), the old binary
+and the new one in the same `hyperfine` run, medians of 40 runs, Git beside
+them in the same run (two runs each; both numbers given where they
+differ). Outputs compared byte for byte between the two binaries. The oxc
+figures above and in `AGENTS.md` are older than this change.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv git status` (no Git beside it) / `git status` | 30.3–30.8 ms | 15.6–20.4 ms | 21.5–22.4 ms |
+| `nv status` | 27.7 ms | 15.8–18.3 ms | |
+| `nv snapshot` (walking) | 28.0 ms | 17.9 ms | |
+| `nv snapshot --tracked` | 11.5 ms | 10.0 ms | |
+| `nv git diff --stat` | 15.4–16.9 ms | 13.3–13.5 ms | 11.0–13.0 ms |
+
+Instructions (callgrind) for `nv git status`: 74 million before, 45 million
+after; Git's are 37 million. What changed: the list of what to compare
+borrows the index's paths instead of copying each one, and the tree walk
+compares a file with its record as it comes to it, on the thread that
+found it, where it used to list every file for a second pass. The look
+for files Git does not track runs beside the look at tracked ones, and
+finds a tracked path by a binary search in a sorted list rather than in a
+set of every path hashed. A directory is listed with `readdir` into one
+buffer, not as an `OsString` per name. A note of which index records were
+seen is a list of their numbers, not a map. `nv snapshot --recorded` did
+not move (2.4 ms).
+
+## Status with a `.gitignore` in every directory
+
+A tree where every directory has its own rules (mizchi/newvcs#55): 17,000
+files of 30 lines in 850 directories, each directory with a 61-line
+`.gitignore`, and an ignored `x.log` in one directory of ten; on the same
+4-core VM (tmpfs, Git 2.43). The old binary and the new one alternate, run
+by run, 30 runs each; medians. oxc is the shallow clone above (17,640
+files) as nv's own workspace. Outputs, with untracked and ignored files
+added, are byte for byte the same from both binaries.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv git status` (no Git beside it), rules everywhere | 22.0 ms | 17.2 ms | 21.9 ms |
+| `nv status`, rules everywhere | 15.7 ms | 16.2 ms | |
+| `nv status`, rules everywhere, no `x.log` | 18.7 ms | 17.0 ms | |
+| `nv git status`, oxc | 22.7 ms | 21.6 ms | 37.5 ms |
+| `nv status`, oxc | 20.1 ms | 18.8 ms | |
+
+nv was not slower than Git here before this change (G5 was measured on a
+busier machine), but it parsed every rule file it walked past, wanted or
+not: 47 million of the 111 million instructions (callgrind) of
+`nv git status`, against Git's 44 million in all. A directory's rules are
+now parsed the first time a name below it has to be matched, which on a
+clean tree is never: 63 million instructions. With an untracked file in
+every directory every file is parsed, and nothing is saved.
+
+Fewer instructions first came out slower (24.4 ms against 16.5), with
+1,100 voluntary context switches in place of 88. The walk's threads freed
+what the main thread had allocated for each directory (the list of what
+to compare, the rules in force), and frees across threads contend in
+malloc; parsing the rules had hidden that by spacing them out
+(`MALLOC_ARENA_MAX=1` made it worse, which is how it was found). Each
+thread now hands back what it is done with, and the main thread frees it
+after the walk: 416 switches. Directories are handed out by an atomic
+counter over a list rather than taken from a shared vector under a lock.
+
+## Publishing beside Git on a generated tree
+
+The same generated tree (17,000 files, 850 directories, a 1.4 MB index) as
+a Git repository adopted by nv, on the same VM; three files edited and
+reported before each run, medians of 30 runs, the old binary and the new
+one in the same `hyperfine` run, Git's own commit in a twin repository.
+Git's configuration has `git-lfs` installed system-wide (a `filter.lfs`
+section), as many machines do; "no filter" is with
+`GIT_CONFIG_NOSYSTEM=1`. Commit signing is off, as signing alone took
+66 ms of each commit in the session's own configuration.
+
+| | before | after | Git (`commit -qam`) |
+| --- | ---: | ---: | ---: |
+| `nv commit --recorded` | 80.5–91.6 ms | 55.5–58.9 ms | 25.6–27.1 ms |
+| `nv commit --recorded`, no filter | 69.8 ms | 55.1 ms | 23.7 ms |
+| `nv commit --tracked` | 93.9 ms | 66.7 ms | |
+
+Two things went. Where nothing of the user's is staged, the paths Git's
+index has are staged by Git's commit itself (`commit --include`), and only
+a file new to Git goes through `git add` first: Git's index is written once
+where it was written twice. And taking Git's commit in asked Git, wherever
+any filter was configured, which files differ from its index and which are
+staged, with a stat of every tracked file (12.7 ms here): it now asks only
+about the paths Git's commit has other than as nv recorded them, and after
+a publishing there are none. What is left, from Git's trace: Git's commit
+21 ms, `diff --cached` and `ls-files` 3 ms each, reading the new commit
+back 3 ms, and nv's own 25 ms, most of it two processes started (nv for the
+commit's step, and Git) rather than work.
+
+The seventeenth round made the commit hold Git's index lock while it runs,
+read which paths Git is told to leave alone from the `ls-files` it ran
+already, and made following a move of Git's look at the paths the move
+changed. Measured on a tree of the same size (17,000 files in 100
+directories, no filter), the binary before and after alternating, medians
+of 15 runs in each of four rounds: following one raw `git commit`
+(`nv reconcile`) 12.3 ms before and 12.2 after, and `nv commit --recorded`
+of one path 60 ms before and 58 after. Neither moved.
+
+Then what was left of the gap (mizchi/newvcs#56). Of 47 ms, Git's commit
+was 20–25; two Git commands before it asked what Git's index has (`diff
+--cached`, whether anything is staged; `ls-files`, whether each path is
+known and set aside), 4–5 ms each; reading the commit back started `log`
+and `cat-file` (5–6 ms); and the commit's step found Git's commit ended
+2.5 ms late on average, looking for its end every 5 ms. Git's index is now
+read by nv with gitoxide's `gix-index`, at the boundary with Git, where
+AGENTS.md allows it (no crate added: `gix-merge` built it already; the
+stripped binary 7.03 MB before, 7.21 MB after), 1.3–1.7 ms a read: nothing is staged where the index's record of its own
+trees is whole and is the tree of HEAD, which is what `git diff --cached`
+would find (a file added with `add -N` is in neither); where that record is
+not whole (anything staged since, a split or sparse index), Git is asked as
+before. A loose object is read from its file, inflated and hashed to its
+id; `cat-file` is started at the first one that is not. And the end of a
+process nv started is waited for, with a thread to stop it at its time
+limit. Same tree and VM, old and new binary in one `hyperfine` run, 30 runs
+each, medians; oxc as a Git repository of its 17,640 files (one commit),
+three files edited and reported:
+
+| | before | after | Git (`commit -qam`) |
+| --- | ---: | ---: | ---: |
+| `nv commit --recorded`, generated tree | 55.2–55.5 ms | 46.3–46.4 ms | 26.2–27.6 ms |
+| `nv commit --tracked`, generated tree | 63.2 ms | 51.4 ms | 25.3 ms |
+| `nv commit --recorded`, oxc | 53.6 ms | 43.2 ms | 28.9 ms |
+| following one raw `git commit` (`nv reconcile`), oxc | 10.8 ms | 7.0 ms | |
+
+The Git commands left are the commit and the `log` that reads it back. Not
+taken: building the commit's changes from Git's trees without `log`, as the
+order of a commit's changes is part of its nv id and has to be the one an
+import gives; and starting nv again for the commit's step, which is what
+lets a commit made by a killed command be taken in whole (see
+[Safety](safety.md)).
+
+## `nv git` against Git on the same commands
+
+The commands of mizchi/newvcs#57, on 5,000 files in 250 directories and 43
+commits (a branch `other` that changes 2,000 of them), in a Git repository
+and in an nv workspace with no Git beside it, on tmpfs on the 4-core Linux
+VM; the binary before (the state after mizchi/newvcs#56) and after, and
+Git, interleaved, 31 runs each, medians of wall time and of the CPU time
+(user and system) the process used. `ls-tree -r` also on 19,600 files in
+1,400 directories. Before each `switch` and `reset`, the setup's last step
+is a `status`: a command does not trust the times of the files it wrote in
+its last 20 ms (`RACY_NANOS`) and the next look reads them, which Git does
+only for a file written in the tick its index is, so without it a run
+measured how much of the setup's own writing fell in that window.
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `ls-tree -r HEAD`, 5,000 files | 6.9 ms (CPU 6.5) | 5.5 ms (5.3) | 4.3 ms (3.7) |
+| `ls-tree -r HEAD`, 19,600 files | 16.0 ms | 10.3 ms | 8.7 ms |
+| `show --stat HEAD` | 3.2 ms (3.0) | 3.2 ms (3.0) | 2.7 ms (2.3) |
+| `switch other`, 2,000 files written | 52.6 ms (57.1) | 44.6 ms (45.1) | 39.2 ms (42.1) |
+| `reset --hard other`, 2,000 files written | 46.8 ms (50.0) | 41.6 ms (46.5) | 29.5 ms (28.0) |
+
+`ls-tree -r` printed each line as the walk reached it from directories it
+had already read: they were kept in the store's cache only to be freed at
+the end, a tenth of the command. And Git's id of each entry is looked up in
+a sorted table of 52-byte pairs: the search starts where the key's first
+eight bytes put it (both ids are hashes, spread evenly), and compares those
+eight bytes as a number before it calls anything to compare the rest. That
+took the lookups from 575 instructions each to 150, and the command from
+79.7 to 76.4 million instructions on 19,600 files; on time it was more
+than that, from touching fewer pages of the table. Output is the same,
+byte for byte, as the binary before and as Git, with and without `-r`,
+`--name-only`, a path and `<rev>:<path>`.
+
+`switch` and `reset --hard` looked at each file they wrote six times; now
+three, and the system calls of a switch that writes 2,000 files went from
+34,422 to 28,423 (Git: 18,095), the stats among them from 18,052 to 12,053. Gone: a look for a free name for the file
+being made, in a directory of the thread's own that is now emptied when it
+is made; the look for an untracked file at a path the commit already
+tracks, which comes after asking the tree; and a look at the path before
+the rename that puts the file there, as a rename takes the place of a link
+without following it, and only a rename that meets a directory has it
+cleared first. What is left per file is what Git does not do: the copy
+kept in the store is read and hashed before it is cloned (a copy cloned
+without being read is checked some other way, AGENTS.md), the file is made
+under another name and renamed into place (killed, a file is what it was or
+what it was to be), it is looked at once more after the rename for the
+index (a rename changes when a file last changed), and the check before any
+file is written that no untracked file stands under a directory to be
+replaced. `show --stat` was not changed: the difference is starting the
+process and opening the store.
+
+Opening the store reads the records appended since each of its sorted
+tables was written: up to 1,024 of `roots.map` and of `git.map`, 512
+objects. A store that recorded that many rewrites the table on closing, so
+the reading is bounded; reading none would mean rewriting a table on every
+append.
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note
@@ -277,3 +532,27 @@ before the syncs, which add about 15 ms on this VM (see
 [Safety](safety.md)), and has not been measured again. A `syncfs` of the whole file system in
 place of a sync for each file would cost what other processes have left
 unwritten, not what the restore wrote, and is not used.
+
+## Diffs as Git chooses them
+
+`nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for
+files under 2,000 changed lines and gitoxide's (`imara-diff`, already built
+for `gix-merge`: no crate added) above, each given only what lay between
+what both files start and end with. They now take gitoxide's Myers diff and
+Git's indentation heuristic for every file, given the whole of both, and
+`blame` leaves out the common tail as Git does for a diff without context
+(mizchi/newvcs#60). Measured on this repository's 336 commits (447 files)
+on a 4-core Linux VM busy with other work, release builds, medians of 11,
+before and after against the same files:
+
+| | before | after | Git 2.43 |
+| --- | --- | --- | --- |
+| `blame src/gitcli.rs` (6,772 lines, 83 commits) | 70 ms | 71 ms | 75–97 ms |
+| `log -p`, whole history | 590 ms | 527 ms | 911 ms |
+| commits whose `show` is not Git's bytes | 91 of 336 | 0 | |
+| files whose `blame` is not Git's bytes | 27 of 447 (302 lines) | 0 | |
+
+The first version of the change made `blame` a third to a half slower
+(99–103 ms to 129–151 ms in the same runs): it split each version into lines four times, and splitting was
+44% of the instructions (callgrind). Splitting once with `memchr` and
+handing the lines to the diff that leaves out the tail put it back.

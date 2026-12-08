@@ -10,7 +10,8 @@
 import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { blobHasher, blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
-import "./key.ts";
+import { request as httpRequest } from "node:http";
+import { admin } from "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const stamp = Date.now();
@@ -163,6 +164,19 @@ const fetched = await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", b
 assert.equal(fetched.status, 200);
 assert.equal((await fetch(`${server}/${repo}/fetch/trees`, { method: "POST", body: hex(blobIdOf(payload)) + "\n" })).status, 404, "a file is not handed out as a directory");
 
+// ---------------------------------------------------------------- one Git commit, one nv id
+// Another repository's commit is Git's id and twelve zero bytes. Other bytes there would make a
+// second nv id of one Git commit (seventeenth round): refused in a commit and in a tree.
+{
+  const padded = new Uint8Array(32).fill(0x12);
+  const zeroed = Uint8Array.from([...new Uint8Array(20).fill(0x12), ...new Uint8Array(12)]);
+  const at = await tip();
+  assert.equal((await push("main", commit(at.tip, [{ path: text("sub"), entry: { mode: 0o160000, id: padded } }]))).status, 400, "a padded gitlink was taken");
+  assert.deepEqual(await tip(), at);
+  assert.equal((await adopt(tree([0o160000, text("sub"), padded]))).status, 400, "a tree with a padded gitlink was taken");
+  assert.equal((await adopt(tree([0o160000, text("sub"), zeroed]))).status, 200);
+}
+
 // ---------------------------------------------------------------- history a ref cannot hold
 const head = await tip();
 const merge = encode({ parents: [Uint8Array.from(head.tip.match(/../g)!.map((b) => parseInt(b, 16))), new Uint8Array(32).fill(0xab)], rest, changes: [] });
@@ -174,6 +188,48 @@ assert.equal((await fetch(`${server}/t%zz/x/refs/main`)).status, 400, "a broken 
 assert.equal((await fetch(`${server}/t%2Fa/b/refs/main`)).status, 400, "a slash in an owner");
 for (const bad of ["abc", "-5", "1e300", "1.5"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=${bad}`)).status, 400, `after=${bad}`);
 assert.equal((await fetch(`${server}/${repo}/since/main?after=0`)).status, 200);
+for (const bad of ["abc", "-1", "1e3", "01", "", "0x10"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=${bad}`)).status, 400, `inline=${bad}`);
+{
+  // Asked for more than the server hands over in one answer: taken as its own bound, and
+  // answered in frames whose head says so.
+  const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=-1&inline=9999999999999999`)).arrayBuffer());
+  const length = new DataView(answer.buffer).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length)));
+  assert.equal(head.z, true);
+  assert.ok(answer.length < (1 << 20) + 65536, "no more than the server's bound of contents: 1 MiB, as docs/server.md says");
+}
+{
+  // A file of 1 MiB or more is not handed over inline, however it came to the server: named among
+  // those to fetch by themselves (seventeenth round: one sent in a push's body went inline, 3 MB).
+  const big = new Uint8Array(1_500_000).map((_, i) => (i * 2654435761) >>> 24);
+  const from = await tip();
+  assert.equal((await push("main", commit(from.tip, [{ path: text("big.bin"), entry: { mode: 0o100644, id: blobIdOf(big) } }]), big)).status, 200);
+  const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=${from.seq}&inline=9999999999999999`)).arrayBuffer());
+  const length = new DataView(answer.buffer).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { direct?: string[] };
+  assert.ok(answer.length < 65536, `a file of 1 MiB went inline: ${answer.length} bytes`);
+  assert.deepEqual(head.direct, [hex(blobIdOf(big))]);
+  // A client that sees part of the tree names what it sees, and is handed nothing else: not a
+  // path that merely begins with the same bytes as a directory it sees.
+  const seen = async (under: string[]) => {
+    const asked = under.map((u) => `&under=${u}`).join("");
+    const answer = new Uint8Array(await (await fetch(`${server}/${repo}/since/main?after=${from.seq}&inline=9999999999999999${asked}`)).arrayBuffer());
+    const length = new DataView(answer.buffer).getUint32(0, true);
+    return (JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { direct?: string[] }).direct ?? [];
+  };
+  assert.deepEqual(await seen([hex(text("big.bin"))]), [hex(blobIdOf(big))]);
+  assert.deepEqual(await seen([hex(text("bi"))]), [], "a path that begins as a directory does is not in it");
+  assert.deepEqual(await seen([hex(text("elsewhere")), hex(text("big.bin"))]), [hex(blobIdOf(big))]);
+  assert.deepEqual(await seen([hex(text("elsewhere"))]), []);
+}
+for (const bad of ["", "abc", "AB", "zz", "0", "61".repeat(1025)])
+  assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=10&under=${bad}`)).status, 400, `under=${bad.slice(0, 20)}`);
+assert.equal(
+  (await fetch(`${server}/${repo}/since/main?after=0&inline=10${"&under=61".repeat(65)}`)).status,
+  400,
+  "more directories named than a view may name",
+);
+assert.equal((await fetch(`${server}/${repo}/since/main?after=0&inline=10${"&under=61".repeat(64)}`)).status, 200);
 // ---------------------------------------------------------------- names a file system takes for one
 const twins: [string, string][] = [
   ["README", "readme"],
@@ -514,5 +570,47 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   // A position is a number written as one.
   for (const bad of ["0x1", "1e0", "+1", "%201", "01", "", "-0"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=${bad}`)).status, 400, `after=${bad}`);
   assert.equal((await fetch(`${server}/${repo}/since/main?after=-1`)).status, 200);
+}
+// ---------------------------------------------------------------- bodies within bounds
+// A length said up front past what the server takes is refused before a byte of it is read, and
+// a body that stops coming is given up on (seventeenth round: a 10 GB claim was taken, and a body
+// sent half-way was held as long as the platform held it).
+{
+  /// A request that says it is `length` bytes, sends `sent` of them, and then nothing more.
+  const half = (method: string, path: string, length: number, sent: Uint8Array, waitMs: number) =>
+    new Promise<{ status: number; body: string; ms: number }>((done, fail) => {
+      const started = Date.now();
+      const at = new URL(`${server}${path}`);
+      const asked = httpRequest(
+        { host: at.hostname, port: at.port, path: at.pathname + at.search, method, headers: { "content-length": String(length), authorization: `Bearer ${admin}` } },
+        (answer) => {
+          let body = "";
+          answer.on("data", (part) => (body += part));
+          answer.on("end", () => {
+            clearTimeout(timer);
+            asked.destroy();
+            done({ status: answer.statusCode!, body, ms: Date.now() - started });
+          });
+        },
+      );
+      asked.on("error", (error) => (clearTimeout(timer), fail(error)));
+      const timer = setTimeout(() => (asked.destroy(), fail(new Error(`${method} ${path}: no answer in ${waitMs} ms`))), waitMs);
+      asked.write(sent);
+    });
+  const now = await tip();
+  const pushed = frame(commit(now.tip, [{ path: text("b.txt"), entry: { mode: 0o100644, id: blobIdOf(good) } }]), good);
+  const claim = await half("POST", `/${repo}/push/main`, 10 * 1024 ** 3, pushed, 10_000);
+  assert.equal(claim.status, 413, claim.body);
+  assert.match(claim.body, /at most/);
+  const object = await half("PUT", `/${repo}/objects/${hex(blobIdOf(good))}`, 10 * 1024 ** 3, good, 10_000);
+  assert.equal(object.status, 413, object.body);
+  // Half of a push, and then nothing: given up on in a time a writer that means well never needs.
+  const stalled = await half("POST", `/${repo}/push/main`, pushed.length + 10, pushed, 60_000);
+  assert.equal(stalled.status, 408, stalled.body);
+  assert.ok(stalled.ms < 40_000, `${stalled.ms} ms`);
+  const upload = await half("PUT", `/${repo}/objects/${hex(blobIdOf(good))}`, good.length + 10, good, 60_000);
+  assert.equal(upload.status, 408, upload.body);
+  // Nothing of any of it moved the ref.
+  assert.deepEqual(await tip(), now);
 }
 console.log("ok");

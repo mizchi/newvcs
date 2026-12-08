@@ -60,6 +60,11 @@ pub fn git_commit() -> Option<Duration> {
   seconds("NV_GIT_TIMEOUT", 300)
 }
 
+/// How many times `nv commit` beside Git prepares its commit again because Git's index changed
+/// between nv reading what is staged and nv taking Git's lock on it: a user's `git add` now and
+/// then is ordinary, a tool staging all the while is not waited out.
+pub const PREPARE_TRIES: u32 = 8;
+
 /// How many times a command may be handed from `nv git` to Git, one inside the other: Git runs
 /// a hook, the hook runs `git`, and that is nv again where nv stands in for it. A few deep is
 /// ordinary. A `git` that is nv itself, with nothing saying where the real one is, hands the
@@ -128,6 +133,16 @@ pub fn lock_within(file: &std::fs::File, what: &str, limit: Option<Duration>, ho
 /// process group) is stopped and an error says so. The child is put in a process group of its
 /// own for that, so it must not need the terminal's.
 pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &str) -> Result<std::process::ExitStatus> {
+  run_noting(command, limit, what, |_| {})
+}
+
+/// `run`, telling `started` the child's process id once it is started.
+pub fn run_noting(
+  command: &mut std::process::Command,
+  limit: Option<Duration>,
+  what: &str,
+  started: impl FnOnce(u32),
+) -> Result<std::process::ExitStatus> {
   use std::os::unix::process::CommandExt;
   command.process_group(0);
   // What the child starts in a session of its own is out of its process group: it comes back to
@@ -150,26 +165,56 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
     running.push((child.id() as i32, before.clone()));
     child
   };
+  started(child.id());
   // A test's hold comes once the child is known: a stop meanwhile stops it (mizchi/newvcs#8: held
   // before, the stop waited for the list, and the child ran to its end).
   pause_at("child-started");
   let group = child.id() as i32;
   let done = (|| {
     let Some(limit) = limit else { return child.wait().map_err(|e| e.to_string()) };
-    let started = Instant::now();
+    // The end is waited for, not looked for every few milliseconds (mizchi/newvcs#56: a Git
+    // commit was found ended 2.5 ms late on average). A watchdog stops the child's group once the
+    // time is up; the child's end is waited for without taking it in (`WNOWAIT`), so that until
+    // the watchdog has been told, the group it may signal is still this child's and nobody else's.
+    let gate = std::sync::Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+    let watchdog = {
+      let gate = gate.clone();
+      std::thread::spawn(move || {
+        let (lock, told) = &*gate;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut held, _) = told.wait_timeout_while(held, limit, |(ended, _)| !*ended).unwrap_or_else(|e| e.into_inner());
+        if !held.0 {
+          // SAFETY: a signal to the process group the child leads, made for it above; the child
+          // has not been taken in, so the group is not another's.
+          unsafe { libc::kill(-group, libc::SIGKILL) };
+          held.1 = true;
+        }
+      })
+    };
     loop {
-      if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-        return Ok(status);
+      // SAFETY: a wait for the child started above, into a zeroed record on this stack.
+      let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+      if unsafe { libc::waitid(libc::P_PID, group as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0
+        || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+      {
+        break;
       }
-      if started.elapsed() >= limit {
-        // SAFETY: a signal to the process group the child leads, made for it above.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = child.wait();
-        stop_new_children(&before);
-        return Err(format!("{what} did not finish in {} s and was stopped, with what it had started", limit.as_secs()));
-      }
-      std::thread::sleep(Duration::from_millis(5));
     }
+    let stopped = {
+      let (lock, told) = &*gate;
+      let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+      held.0 = true;
+      told.notify_all();
+      held.1
+    };
+    // Told once the end has come, it signals nothing after it.
+    let _ = watchdog.join();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if stopped {
+      stop_new_children(&before);
+      return Err(format!("{what} did not finish in {} s and was stopped, with what it had started", limit.as_secs()));
+    }
+    Ok(status)
   })();
   RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _)| *g != group);
   // Stopped meanwhile: nothing goes on from what the child left (a driver killed with the command
@@ -354,6 +399,17 @@ pub fn die_at(point: &str) {
   }
 }
 
+/// Add a line to the file `NV_TRACE_STEP` names, where it names one: what the step of a
+/// publishing beside Git and the bringing up of Git's index did, for a test to print when it
+/// fails where it cannot be watched (macOS in CI). Nothing else reads it.
+pub fn trace_step(line: &str) {
+  let Some(path) = std::env::var_os("NV_TRACE_STEP") else { return };
+  if let Ok(mut file) = std::fs::File::options().create(true).append(true).open(path) {
+    use std::io::Write;
+    let _ = writeln!(file, "{} {line}", std::process::id());
+  }
+}
+
 /// Wait two seconds at a named point, where `NV_PAUSE_AT` names it: for a test to have something
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the
@@ -364,4 +420,17 @@ pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
     std::thread::sleep(Duration::from_secs(2));
   }
+}
+
+/// Wait while `busy` says so, for a process that is not this one's child and so cannot be waited
+/// for, looking every 10 ms: as long as `limit`, and then an error that says what was waited for.
+pub fn wait_while(what: &str, limit: Option<Duration>, mut busy: impl FnMut() -> bool) -> Result<()> {
+  let start = std::time::Instant::now();
+  while busy() {
+    if let Some(limit) = limit.filter(|limit| start.elapsed() > *limit) {
+      return Err(format!("gave up waiting for {what} after {} s", limit.as_secs()));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  Ok(())
 }

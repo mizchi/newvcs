@@ -18,7 +18,7 @@ tlc() {
 }
 name="${1:-Core}"
 [ $# -gt 0 ] && shift
-choices="${*:-arrive-note undo-note keep-edits keep-unstaged staged-refuse head-first}"
+choices="${*:-arrive-note undo-note keep-edits keep-unstaged staged-refuse head-first index-ahead}"
 cp MC.tla Stop.tla StopCore.tla "$scratch/"
 failed=0
 out="$(tlc "$here/$name.cfg" "$scratch" 2>&1)"

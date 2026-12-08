@@ -123,6 +123,10 @@ included). A script runs by default only once it is listed in
 tools/git-compat.sh target/fast/nv 106-a-link-the-attributes-call-binary
 ```
 
+- Where Git's output changed between versions, nv prints the newest
+  Git's, and a case that holds it to that starts with `# needs Git
+  <major>.<minor>`; where the Git here is older, the harness passes over
+  it and says so (`skipped`). macOS CI's Git runs it.
 - `tests/git-compat/reads` has Git build a history that nv then reads.
 - `tools/git-compat-unsupported.txt` lists command lines that nv must
   refuse (exit 125, "not supported").

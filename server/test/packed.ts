@@ -138,4 +138,28 @@ const nothing = new Uint8Array();
   assert.deepEqual([(await storage(repo)).bytes, (await storage(repo)).raw], [source.length, source.length]);
 }
 
+// ------------------------------------------------------ what a push unpacks in all is bounded
+// Each content is 16 MB at most unpacked, and a push of many was bounded by nothing but its body
+// (seventeenth round: a few kilobytes made a gigabyte). It unpacks at most 16 MB more than 32
+// times what it sent; a client sends what is past that by itself.
+{
+  const repo = `t/packed-bounded-${stamp}`;
+  const zeros = (last: number) => {
+    const bytes = new Uint8Array((16 << 20) - 1);
+    bytes[bytes.length - 1] = last;
+    return bytes;
+  };
+  const files: [string, Uint8Array][] = [1, 2, 3, 4].map((n) => [`zeros-${n}`, zeros(n)]);
+  const body = frame(commit(null, files), ...files.map(([, bytes]) => packed(bytes)));
+  assert.ok(body.length < 64 << 10, `a push of ${body.length} bytes`);
+  const refused = await push(repo, body);
+  assert.equal(refused.status, 413, await refused.clone().text());
+  assert.match(await said(refused), /unpacks/);
+  assert.equal((await fetch(`${server}/${repo}/refs/main`)).status, 404);
+  assert.equal((await storage(repo)).contents, 0);
+  // One of them is within the bound, however small it was sent.
+  const one = await push(repo, frame(commit(null, files.slice(0, 1)), packed(files[0]![1])));
+  assert.equal(one.status, 200, await one.clone().text());
+}
+
 console.log("ok");

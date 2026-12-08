@@ -115,6 +115,10 @@ fn unsupported_revision<T>(spec: &str, why: &str) -> Res<T> {
 /// no files, and known by its id wherever a tree is named (thirteenth round).
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// Why the tree of a commit of no files is refused by name: nv stores no object for it, and a
+/// command that reads may not write one (eighteenth round: refused in Git's words, as if unknown).
+const EMPTY_TREE_OF_A_COMMIT: &str = "the tree of a commit with no files, which is the empty tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 fn is_empty_tree(spec: &str) -> bool {
   spec.strip_suffix("^{tree}").unwrap_or(spec).eq_ignore_ascii_case(EMPTY_TREE)
 }
@@ -125,6 +129,36 @@ fn both_revision_and_file<T>(name: &str) -> Res<T> {
     128,
     format!(
       "fatal: ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+    ),
+  )
+}
+
+/// Whether a merge that writes `path` would write over a change made here: Git's word for it is
+/// a change in the index or in the file. A file removed and not staged as removed is neither
+/// (there is nothing on disk to lose), and Git writes it back (seventeenth round).
+fn overwrites(states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]) -> bool {
+  states.get(path).is_some_and(|s| s.unmerged || s.head != s.index || s.disk.is_some())
+}
+
+/// `overwrites`, for a merge, which takes a tracked file gone from the disk for one it may write
+/// back, but not where a file stands where one of its directories was: Git asks the file system
+/// for the file, and only "no such file" lets it by (twenty-first round: nv went on, wrote, met
+/// the file in its way, and left a merge half done).
+fn overwrites_in(root: &Path, states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]) -> bool {
+  overwrites(states, path)
+    || states.get(path).is_some_and(|s| s.index.is_some() && s.disk.is_none() && !s.disk_is_index)
+      && std::fs::symlink_metadata(root.join(std::ffi::OsStr::from_bytes(path)))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+}
+
+/// A merge that is not a fast-forward, stopped before it began by what Git does not track: the
+/// strategy failed, and Git exits 2 (seventeenth round: nv exited 1).
+fn untracked_stop_a_merge(blocking: &[String]) -> Res<i32> {
+  fatal(
+    2,
+    format!(
+      "error: The following untracked working tree files would be overwritten by merge:\n\t{}\nPlease move or remove them before you merge.\nAborting\nMerge with strategy ort failed.",
+      blocking.join("\n\t")
     ),
   )
 }
@@ -204,9 +238,26 @@ fn kind(mode: u32) -> u32 {
   mode & 0o170000
 }
 
+/// Whether what is at `path` cannot be known: a directory on the way may not be searched, or the
+/// file may not be read. Such a file is as the index has it, not gone, as it is left out of a
+/// look over the tree (seventeenth round: a staged file in a directory that may not be listed was
+/// taken for removed, and its removal committed).
+fn unknowable(root: &Path, path: &[u8]) -> bool {
+  let full = root.join(std::ffi::OsStr::from_bytes(path));
+  match std::fs::symlink_metadata(&full) {
+    Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+    Ok(meta) => meta.is_file() && std::fs::File::open(&full).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+  }
+}
+
 /// The mode and bytes of a file at `path`, if a file (or a link) is there and can be read.
+/// Nothing is read beyond a link: where one of the directories on the way is a link, the file is
+/// not there (seventeenth round: a staged file was read, and committed, from where the link led).
 fn on_disk_as_is(root: &Path, path: &[u8]) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
   use std::os::unix::fs::PermissionsExt;
+  if workspace::link_on_the_way(root, path).is_some() {
+    return None;
+  }
   let full = root.join(std::ffi::OsStr::from_bytes(path));
   let meta = std::fs::symlink_metadata(&full).ok()?;
   if meta.file_type().is_symlink() {
@@ -471,7 +522,15 @@ impl Repo {
   /// added, removed or moved, the entry a commit would now record (`None`
   /// for no file). Every other path is in the index as HEAD has it.
   fn staged(&self) -> Staged {
-    staged_of(&self.ws.root)
+    let mut staged = staged_of(&self.ws.root);
+    // A commit killed once it was the head and before it let go of what it staged: what is the
+    // index's now is no staging (eighteenth round: a `switch` carried it to another branch as
+    // staged, and the next commit there put this branch's edits on it).
+    if !staged.is_empty() && self.ws.index_ahead() {
+      let index = self.ws.load_index();
+      staged.retain(|path, entry| index.get(path).map(|known| known.entry) != *entry);
+    }
+    staged
   }
 
   /// The paths a merge could not settle, until each is added; and those a pull with --rebase
@@ -779,9 +838,13 @@ impl Repo {
       if path.starts_with("./") || path.starts_with("../") {
         self.inside(path).map_err(|f| if f.code == 128 { self.outside(path, false) } else { f })?;
       }
-      let root = root_of(&mut self.store, &commit)?.ok_or_else(missing)?;
       let given = path;
       let path = self.rooted_from_top(path);
+      let root = match root_of(&mut self.store, &commit)? {
+        Some(root) => root,
+        None if path.is_empty() => return unsupported_revision(spec, EMPTY_TREE_OF_A_COMMIT),
+        None => return Err(missing()),
+      };
       if path.is_empty() {
         return Ok(root);
       }
@@ -796,7 +859,10 @@ impl Repo {
     }
     if let Some(commit) = spec.strip_suffix("^{tree}") {
       let commit = self.resolve(commit)?;
-      return root_of(&mut self.store, &commit)?.ok_or_else(unknown);
+      return match root_of(&mut self.store, &commit)? {
+        Some(root) => Ok(root),
+        None => unsupported_revision(spec, EMPTY_TREE_OF_A_COMMIT),
+      };
     }
     let (spec, peeled) = match spec.strip_suffix("^{commit}").or_else(|| spec.strip_suffix("^{}")) {
       Some(inner) => (inner, true),
@@ -950,6 +1016,7 @@ impl Repo {
         // Staged, and not reported by the look over the tree: under a directory the rules now
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
+        (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
         (_, Some(staged)) => match on_disk_as_is(&self.ws.root, &path) {
           Some((mode, bytes)) if mode == staged.mode && crate::store::object_id(Kind::Blob, &bytes) == staged.id => (None, true),
           other => (other, false),
@@ -1117,16 +1184,7 @@ fn date(seconds: i64, zone: &str) -> String {
   let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
   let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
   let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
-  // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-  let z = days + 719_468;
-  let era = z.div_euclid(146_097);
-  let doe = z.rem_euclid(146_097);
-  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let day = doy - (153 * mp + 2) / 5 + 1;
-  let month = if mp < 10 { mp + 3 } else { mp - 9 };
-  let year = yoe + era * 400 + (month <= 2) as i64;
+  let (year, month, day) = crate::civil(days);
   let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
   let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(month - 1) as usize];
   format!("{weekday} {name} {day} {:02}:{:02}:{:02} {year} {zone}", secs / 3600, secs % 3600 / 60, secs % 60)
@@ -1167,9 +1225,29 @@ pub const SPOKEN: &[(&str, &[&str])] = &[
     ],
   ),
   ("status", &["--porcelain", "--short", "-s", "-b", "--branch", "-sb", "-bs"]),
-  ("log", &["--oneline", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "-n=", "-n#", "-#", "--"]),
+  (
+    "log",
+    &[
+      "--oneline",
+      "--format=*",
+      "--pretty=format:*",
+      "--pretty=tformat:*",
+      "-n=",
+      "-n#",
+      "-#",
+      "-p",
+      "--patch",
+      "--stat",
+      "--name-only",
+      "--name-status",
+      "-S=",
+      "-S*",
+      "--",
+    ],
+  ),
   ("show", &["--name-status", "--name-only", "--stat", "--format=*", "--pretty=format:*", "--pretty=tformat:*", "--"]),
   ("diff", &["--name-status", "--name-only", "--stat", "--cached", "--staged", "--diff-filter=*", "--"]),
+  ("blame", &["-L=", "--"]),
   ("rev-parse", &["--short", "--abbrev-ref", "--show-toplevel"]),
   ("cat-file", &["-t", "-p", "-e"]),
   ("ls-tree", &["-r", "--name-only"]),
@@ -1217,7 +1295,7 @@ fn permitted(command: &str, args: &[&str]) -> Res<()> {
       // The option's value is whatever comes next, even if it looks like an option.
       Some(option) if option.ends_with('=') => {
         if it.next().is_none() {
-          return fatal(129, format!("error: option `{arg}` requires a value"));
+          return no_value(command, arg);
         }
       }
       Some(_) if arg == "--" => break,
@@ -1226,6 +1304,64 @@ fn permitted(command: &str, args: &[&str]) -> Res<()> {
     }
   }
   Ok(())
+}
+
+/// A path that ends in a slash names a directory only: Git matches no file with it, and says the
+/// path matched nothing. Where it names a file, a command here would have taken it for the file
+/// (twentieth round: `rm -f d/` threw away an edit to `d`, and `checkout -- k/` one to `k`), so it
+/// is refused, before anything is read or written.
+fn slash_on_a_file(repo: &Repo, command: &str, args: &[&str]) -> Res<()> {
+  let options = SPOKEN.iter().find(|(name, _)| *name == command).map_or(&[][..], |(_, o)| *o);
+  let (mut it, mut paths_only) = (args.iter(), false);
+  let index = std::cell::OnceCell::new();
+  let staged = std::cell::OnceCell::new();
+  while let Some(&arg) = it.next() {
+    if !paths_only && arg == "--" {
+      paths_only = true;
+      continue;
+    }
+    if !paths_only && arg.starts_with('-') && arg != "-" {
+      // The value of an option that takes one is no path.
+      if options.iter().any(|o| o.strip_suffix('=') == Some(arg)) {
+        it.next();
+      }
+      continue;
+    }
+    let trimmed = arg.trim_end_matches('/');
+    if trimmed.len() == arg.len() || trimmed.is_empty() || trimmed.split('/').next_back().is_some_and(|last| last == "." || last == "..") {
+      continue;
+    }
+    let path = repo.rooted(trimmed);
+    if path.is_empty() || own_place(&path) {
+      continue;
+    }
+    let disk = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path)));
+    if disk.as_ref().is_ok_and(|meta| meta.is_dir()) {
+      continue;
+    }
+    let file = disk.is_ok()
+      || index.get_or_init(|| repo.ws.load_index()).get(&path).is_some()
+      || staged.get_or_init(|| repo.staged()).get(&path).is_some_and(Option::is_some);
+    if file {
+      return unsupported(format_args!(
+        "{command} {arg}` (a path that ends in a slash, where there is a file: Git matches nothing with it)"
+      ));
+    }
+  }
+  Ok(())
+}
+
+/// An option that takes a value given last, with none, in Git's words: its parser's "switch `m'"
+/// of a letter (the last of a cluster, `-am`), "option `file'" of a word; and `log -n`, which is
+/// the revision parser's and exits 128.
+fn no_value<T>(command: &str, arg: &str) -> Res<T> {
+  if command == "log" && arg == "-n" {
+    return fatal(128, "error: -n requires an argument");
+  }
+  match arg.strip_prefix("--") {
+    Some(word) => fatal(129, format!("error: option `{word}' requires a value")),
+    None => fatal(129, format!("error: switch `{}' requires a value", arg.chars().last().unwrap_or('-'))),
+  }
 }
 
 /// Short options run together (`-qa`, `-qaF <file>`, `-m<text>`) as the options they are, as Git's
@@ -1791,6 +1927,12 @@ fn answered(args: &[String]) -> i32 {
         );
       }
     }
+    // A commit killed once it was the head left what it staged noted as staged: a command that
+    // writes lets go of it before it moves anything, as the commit would have (eighteenth round:
+    // a `switch` carried it to another branch).
+    if writes && repo.ws.index_ahead() {
+      repo.set_staged(&repo.staged())?;
+    }
     if workspace::undoing(&repo.ws).exists() {
       if writes {
         return fatal(128, format!("fatal: {}", workspace::UNDO_CUT_SHORT));
@@ -1798,6 +1940,16 @@ fn answered(args: &[String]) -> i32 {
       // One that only looks goes on, and says what it is looking at (fourth pass: `git status`
       // said nothing of it).
       eprintln!("nv: {}; what is shown is half of it", workspace::UNDO_CUT_SHORT);
+    }
+    // Nor while a restore is cut short: its files are half the state it went to, and the restore
+    // that finishes it writes them again (nineteenth round: `git add -A` and `git commit` made a
+    // commit of the half-written files, which `nv commit` refused).
+    if let Some(cut) = workspace::cut_short(&repo.ws) {
+      let said = workspace::cut_short_said(&cut);
+      if writes {
+        return fatal(128, format!("fatal: {said}"));
+      }
+      eprintln!("nv: {said}; what is shown is half of it");
     }
     // Nor while an arrival is cut short: its files are half the ref's, and the sync that finishes
     // it writes them again from what it noted (the oracle of formal/stop: `git add` there staged
@@ -1809,6 +1961,7 @@ fn answered(args: &[String]) -> i32 {
       }
       eprintln!("nv: {CUT_SHORT}; what is shown is half of it");
     }
+    slash_on_a_file(&repo, command, &rest)?;
     Ok(repo)
   };
   // One that only looks holds the workspace while it reads, not while somebody reads what it
@@ -1827,6 +1980,7 @@ fn answered(args: &[String]) -> i32 {
     "commit" => commit(open()?, &rest),
     "status" => status(open()?, &rest),
     "log" => log(open()?, &rest),
+    "blame" => blame(open()?, &rest),
     "show" => show(open()?, &rest),
     "diff" => diff_command(open()?, &rest),
     "rev-parse" => rev_parse(open()?, &rest),
@@ -1923,12 +2077,18 @@ impl Repo {
   /// A path of the repository as Git shows it to someone standing where the command was run.
   fn shown(&self, path: &[u8]) -> Vec<u8> {
     let here: Vec<&[u8]> = self.prefix.split(|&b| b == b'/').filter(|part| !part.is_empty()).collect();
-    let there: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
-    let shared = here.iter().zip(&there).take_while(|(a, b)| a == b).count().min(there.len().saturating_sub(1));
+    let dir = path.ends_with(b"/");
+    let there: Vec<&[u8]> = path.strip_suffix(b"/").unwrap_or(path).split(|&b| b == b'/').collect();
+    let shared = here.iter().zip(&there).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<&[u8]> = vec![b".."; here.len() - shared];
     parts.extend(&there[shared..]);
-    // The directory the command is run in, shown from inside it, is `./` to Git.
-    Some(parts.join(&b'/')).filter(|shown| !shown.is_empty()).unwrap_or_else(|| b"./".to_vec())
+    // The directory the command is run in, or one above it, is a directory to Git, shown with a
+    // slash: `./`, `../` (seventeenth round: a file `b` shown from inside a directory `b` was `../b`).
+    let mut shown = parts.join(&b'/');
+    if dir || shared == there.len() {
+      shown.extend_from_slice(if shown.is_empty() { b"./" } else { b"/" });
+    }
+    shown
   }
 }
 
@@ -2296,8 +2456,11 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
       // (A directory standing there is not the file.)
       // Unless the index had let it go and the rules now leave it out: then it stays out, as an
       // untracked file the rules ignore is not added.
+      // (Nor is a file beyond a link that stands where one of its directories was: seventeenth
+      // round, the removal of a file was not committed where the link led to one of its name.)
       None
-        if std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir())
+        if workspace::link_on_the_way(&repo.ws.root, path).is_none()
+          && std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| !meta.is_dir())
           && !(state.index.is_none() && crate::ignore::is_ignored(&repo.ws.root, path)) =>
       {
         state.head
@@ -2393,6 +2556,11 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(128, format!("fatal: pathspec '{arg}' is beyond a symbolic link"));
     }
   }
+  // A pattern too, as Git reads its directories: as they are written, wildcards and all (twentieth
+  // round: `add 'd/*'` with `d` a link staged the removal of what `d` had held).
+  if let Some(pattern) = patterns.iter().find(|pattern| workspace::link_on_the_way(&repo.ws.root, &pattern.whole).is_some()) {
+    return fatal(128, format!("fatal: pathspec '{}' is beyond a symbolic link", pattern.given));
+  }
   // `-A` alone is the whole tree; with paths, what is under them.
   if (has(args, "-A") || has(args, "--all")) && paths.is_empty() {
     paths.push(Vec::new());
@@ -2438,29 +2606,42 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A name at or below a directory the rules leave out is said too, tracked or not, as Git's walk
   // comes across the directory before it asks the index (sixteenth round: a tracked file there was
   // added and nothing said); a tracked file left out by its own name is not.
+  let mut refused: Vec<Vec<u8>> = Vec::new();
   let ignored: Vec<&str> = paths
     .iter()
     .zip(&given)
     .filter(|(path, _)| !path.is_empty())
     .filter_map(|(path, arg)| {
       let mut ends: Vec<usize> = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
-      let a_directory = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok_and(|meta| meta.is_dir());
+      let meta = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
+      let a_directory = meta.as_ref().is_ok_and(|meta| meta.is_dir());
+      // A file where the index has a directory is that file to the rules (seventeenth round: one
+      // the rules leave out was added in silence, as a directory of tracked files is).
+      let a_file = meta.is_ok() && !a_directory;
       if a_directory {
         ends.push(path.len());
       }
       // Git names the outermost directory the rules leave out, not the file in it that was asked for.
       let below = match ends.iter().position(|&at| crate::ignore::is_ignored(&repo.ws.root, &path[..at])) {
         Some(first) => ends.len() - first - usize::from(a_directory),
-        None if !known.iter().any(|k| under(std::slice::from_ref(path), k)) && crate::ignore::is_ignored(&repo.ws.root, path) => 0,
+        None
+          if !known.iter().any(|k| if a_file { k == path } else { under(std::slice::from_ref(path), k) })
+            && crate::ignore::is_ignored(&repo.ws.root, path) =>
+        {
+          0
+        }
         None => return None,
       };
-      Some((arg, below))
+      Some((path, arg, below))
     })
-    .map(|(arg, below)| {
+    .collect::<Vec<_>>()
+    .into_iter()
+    .map(|(path, arg, below)| {
       let mut said = arg.trim_end_matches('/');
       for _ in 0..below {
         said = said.rfind('/').map_or(said, |at| said[..at].trim_end_matches('/'));
       }
+      refused.push(path.clone());
       said
     })
     .fold(Vec::new(), |mut said, one| {
@@ -2473,11 +2654,12 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
   })?;
   // A path inside what was a tracked file and is now a directory: the file is gone, and Git
-  // stages that with the first thing added below it.
+  // stages that with the first thing added below it, and not for a path the rules leave out,
+  // as nothing is added there (twenty-first round: the removal was staged all the same).
   let index = repo.ws.load_index();
   let mut staged = repo.staged();
   let before = staged.len();
-  for path in &paths {
+  for path in paths.iter().filter(|path| !refused.contains(path)) {
     let mut upto = 0;
     while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
       let parent = &path[..upto + slash];
@@ -2724,10 +2906,18 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported(format_args!("mv {from_arg} {to_arg}` (a destination outside the workspace)"));
   }
   std::fs::rename(full(&from), full(&to)).map_err(|e| format!("renaming '{from_arg}' failed: {e}"))?;
-  // What the index had at the destination, a tracked file gone from disk, is gone from the index:
-  // the moved files take its place.
+  // What the index had in the moved files' way, a tracked file gone from disk, is gone from the
+  // index: the moved files take its place. Git replaces only an entry that one of them would
+  // stand on or under, and keeps others under the destination's name (eighteenth round: a file
+  // staged under a directory removed from disk was dropped).
+  let arriving: Vec<Vec<u8>> = moving.iter().map(|(path, _)| [to.as_slice(), &path[from.len()..]].concat()).collect();
+  let in_the_way = |path: &[u8]| {
+    arriving
+      .iter()
+      .any(|moved| under(std::slice::from_ref(moved), path) || (moved.starts_with(path) && moved.get(path.len()) == Some(&b'/')))
+  };
   for path in in_index(&repo) {
-    if under(std::slice::from_ref(&to), &path) && !under(std::slice::from_ref(&from), &path) {
+    if in_the_way(&path) && !under(std::slice::from_ref(&from), &path) {
       if index.get(&path).is_some() {
         staged.insert(path, None);
       } else {
@@ -2790,14 +2980,15 @@ fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     let known: Vec<Vec<u8>> = repo.ws.load_index().entries().into_iter().map(|(p, _)| p).chain(repo.staged().into_keys()).collect();
     for (path, arg) in paths.iter().zip(&given) {
-      if !path.is_empty() && !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
+      // The top as well, where there is nothing at all (twentieth round: exit 0).
+      if !known.iter().any(|k| path.is_empty() || under(std::slice::from_ref(path), k)) {
         return fatal(1, format!("error: pathspec '{arg}' did not match any file(s) known to git"));
       }
     }
     unstage(&repo, &paths)?;
     return Ok(0);
   }
-  put_back(&mut repo, &given, &paths).map(|_| 0)
+  put_back(&mut repo, &given, &paths, "restore").map(|_| 0)
 }
 
 /// The paths the index has now: HEAD's files and what was added, less what was taken out. A path
@@ -2812,7 +3003,7 @@ fn in_index(repo: &Repo) -> Vec<Vec<u8>> {
 
 /// Files back to what the index has for them: what was added, or else what HEAD has. Says how
 /// many there were to write: the tree is looked over once, for the count and for the writing.
-fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
+fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> Res<usize> {
   let known = in_index(repo);
   for (path, arg) in paths.iter().zip(given) {
     if !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
@@ -2834,11 +3025,48 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
   // stands where one of its directories has to be is in the way.
   let mut blocking = workspace::blocked(&mut repo.store, &repo.ws, &changes)?;
   blocking.retain(|path| !wanted.iter().any(|(want, _)| want.as_slice() == path.as_bytes()));
+  // And a file where one of their directories has to be that Git's index does not have: one the
+  // commit has and the index let go of is not tracked either (eighteenth round: the files before
+  // it were written, and the rest stopped at the system's error).
+  for (path, _) in &wanted {
+    for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+      let dir = &path[..at];
+      let stands = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(dir))).is_ok_and(|meta| !meta.is_dir());
+      if stands && !known.iter().any(|k| k.as_slice() == dir) {
+        blocking.push(String::from_utf8_lossy(dir).into_owned());
+      }
+    }
+  }
+  blocking.sort();
+  blocking.dedup();
   if !blocking.is_empty() {
     return fatal(1, format!("error: these are not tracked, and stand where a tracked file has to be written: {}", blocking.join(", ")));
   }
+  // What is on disk and goes, recorded first as a state beside the commit (twenty-first round:
+  // an edit put back was had back from nowhere).
+  let edited: Vec<(Vec<u8>, workspace::Kept)> = wanted
+    .iter()
+    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
+    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
+    .collect();
+  workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
   workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
   Ok(wanted.len())
+}
+
+/// Of the tracked files, what is on disk and is not what the index has, and what the index has
+/// and the last commit does not: what a command that puts files back as committed discards. A
+/// file the index let go of is not among them, nor one gone from the disk.
+fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8>, workspace::Kept)> {
+  states
+    .iter()
+    .filter(|(_, state)| state.index.is_some())
+    .filter_map(|(path, state)| match (&state.disk, state.index) {
+      (Some((mode, bytes)), _) => Some((path.clone(), workspace::Kept::Bytes(*mode, bytes.clone()))),
+      (None, Some(index)) if state.disk_is_index && state.head != Some(index) => Some((path.clone(), workspace::Kept::Stored(index))),
+      _ => None,
+    })
+    .collect()
 }
 
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -2849,7 +3077,8 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut before_dashes = explicit.map_or(given.len(), |at| positional("reset", &args[..at]).len());
   // Before the first commit `HEAD` names nothing, and Git's reset takes it for a commit with no
   // files: paths are taken out of the index (twelfth round: refused as an unknown revision).
-  if repo.ws.head.is_none() && before_dashes > 0 && given.first() == Some(&"HEAD") {
+  // With no paths after it, `HEAD` is a revision Git cannot find (eighteenth round: taken as one).
+  if repo.ws.head.is_none() && before_dashes > 0 && given.len() > 1 && given.first() == Some(&"HEAD") {
     given.remove(0);
     before_dashes -= 1;
   }
@@ -2873,6 +3102,10 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if !paths.is_empty() {
     if mode != "--mixed" || target.is_some_and(|t| Some(t) != repo.ws.head) {
       return unsupported("reset` of paths to another commit, or with --hard or --soft");
+    }
+    // Said however quiet it was asked to be, as Git says it (twentieth round: not said).
+    if has(args, "--mixed") {
+      eprintln!("warning: --mixed with paths is deprecated; use 'git reset -- <paths>' instead.");
     }
     unstage(&repo, &paths)?;
     if !quiet(args) {
@@ -2898,7 +3131,10 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
       for (path, state) in &states {
-        let (Some(_), None, Some((mode, bytes))) = (state.head, state.index, state.disk.clone()) else { continue };
+        let (Some(_), None) = (state.head, state.index) else { continue };
+        // One the rules leave out is not in the look's answer, and is on disk all the same
+        // (seventeenth round: it was removed). Files let go of are few.
+        let Some((mode, bytes)) = state.disk.clone().or_else(|| on_disk_as_is(&repo.ws.root, path)) else { continue };
         let path = path.clone();
         let at = match target_root {
           Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
@@ -2920,6 +3156,18 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
+      // What the reset discards, recorded first as a state beside the commit: an edit, and what
+      // was staged and is in no commit (twenty-first round: nothing could give them back).
+      let mut discarded = discarded(&states);
+      // And a link that took the place of a tracked directory, which the reset removes to put
+      // the directory back, as Git does: nothing else has recorded it.
+      for (path, new, old) in &found {
+        let (Some((mode, bytes)), None) = (new, old) else { continue };
+        let below = |k: &Vec<u8>| k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/';
+        if *mode == MODE_LINK && states.iter().any(|(k, state)| state.index.is_some() && below(k)) {
+          discarded.push((path.clone(), workspace::Kept::Bytes(*mode, std::sync::Arc::new(bytes.clone()))));
+        }
+      }
       // The index and the files both become the commit, as one move noted before it starts. What
       // was added and is in no commit goes, with the directories it leaves empty, as Git removes
       // them; what was never added stays where it is; a file the index let go of stays as it is.
@@ -2937,6 +3185,16 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         .collect();
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
       let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
+      if let Some(here) = written_where_run(&repo, &planned) {
+        return fatal(
+          128,
+          format!(
+            "error: Refusing to remove '{here}' since it is the current working directory.\nfatal: Could not reset index file to revision '{}'.",
+            args.iter().rev().find(|a| !a.starts_with('-')).copied().unwrap_or("HEAD")
+          ),
+        );
+      }
+      workspace::keep_aside(&mut repo.store, &repo.ws, discarded, crate::AUTHOR, "what was on disk before `git reset --hard`")?;
       planned.meta =
         vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
       if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -3146,6 +3404,17 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       out(as_commit_says(long_status(&mut repo, &lines, &untracked)?).as_bytes());
       return Ok(1);
     }
+    if let Some(refusal) = markers_refused(&mut repo, &staged)? {
+      for (path, was) in &notes_before {
+        match was {
+          Some(bytes) => crate::write_whole(path, bytes)?,
+          None => {
+            let _ = std::fs::remove_file(path);
+          }
+        }
+      }
+      return Err(refusal);
+    }
     let completed = match workspace::complete_settling_staged(&mut repo.store, &mut repo.ws, staged, &committer, reword) {
       Ok(done) => done,
       Err(why) => return fatal(128, format!("fatal: {why}")),
@@ -3203,24 +3472,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let changes: Vec<Change> = repo.staged().into_iter().filter(|(path, entry)| known.get(path).map(|k| k.entry) != *entry).collect();
   // A file holding both versions between the markers a sync writes is not published, as `nv
   // commit` does not publish it (the oracle of formal/stop: `commit -a` published them).
-  let mut marked = Vec::new();
-  for (path, entry) in &changes {
-    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
-    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
-    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
-      marked.push(String::from_utf8_lossy(path).into_owned());
-    }
-  }
-  if !marked.is_empty() {
+  if let Some(refusal) = markers_refused(&mut repo, &changes)? {
     repo.set_staged(&staged_before)?;
-    return fatal(
-      128,
-      format!(
-        "fatal: these hold both versions between the markers a sync leaves (<<<<<<< yours ... >>>>>>> theirs): {}\nEdit them to what they should be, then commit. {}",
-        marked.join(", "),
-        crate::drivers::MEANT
-      ),
-    );
+    return Err(refusal);
   }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
     // There is nothing to commit, and why is what status says: of the index as the commit
@@ -3308,24 +3562,42 @@ struct Line {
 fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
   // What Git tracks, looked at as `--tracked` looks; what it does not, by a look of its own that
   // reads no file (mizchi/newvcs#13).
-  let states = repo.states_of_tracked()?;
-  // What Git has in its index: the files of HEAD and what was added.
-  // A file of HEAD's the index no longer has is not among them: those are few, and looked for
-  // only where there are some.
-  let dropped: workspace::PathSet =
-    states.iter().filter(|(_, s)| s.head.is_some() && s.index.is_none()).map(|(p, _)| p.as_slice().into()).collect();
+  // What Git has in its index: the files of HEAD and what was added, less what was taken out.
+  // Known from the staging alone, so that what is not tracked is looked for while what is
+  // tracked is looked at, each on threads of its own.
+  let staged = repo.staged();
   let index = repo.ws.load_index();
   let mut tracked: Vec<&[u8]> = index.entries_borrowed().into_iter().map(|(p, _)| p).collect();
-  if !dropped.is_empty() {
-    tracked.retain(|p| !dropped.contains(*p));
+  if staged.values().any(|entry| entry.is_none()) {
+    tracked.retain(|p| !matches!(staged.get(*p), Some(None)));
   }
-  tracked.extend(states.iter().filter(|(_, s)| s.index.is_some()).map(|(p, _)| p.as_slice()));
-  let mut untracked: std::collections::BTreeSet<Vec<u8>> = workspace::untracked_shown(&repo.ws, &tracked)?.into_iter().collect();
-  let mut holding = workspace::PathSet::default();
-  for path in &tracked {
-    workspace::holding_dirs(&mut holding, path, Into::into);
-  }
-  let holds_tracked = |dir: &[u8]| holding.contains(dir);
+  tracked.extend(staged.iter().filter(|(_, entry)| entry.is_some()).map(|(p, _)| p.as_slice()));
+  let (states, untracked) = {
+    let repo: &Repo = repo;
+    let tracked = &tracked;
+    std::thread::scope(|scope| {
+      let ws = &repo.ws;
+      let looking = scope.spawn(move || workspace::untracked_shown(ws, tracked));
+      let states = repo.states_of_tracked();
+      (states, looking.join().unwrap_or_else(|_| Err("the look for files not tracked stopped".to_string())))
+    })
+  };
+  let states = states?;
+  let mut untracked: std::collections::BTreeSet<Vec<u8>> = untracked?.into_iter().collect();
+  // The directories that hold something tracked, asked about only for an untracked file the
+  // look at what is tracked came across: made the first time, and only then.
+  let holding = std::cell::OnceCell::new();
+  let holds_tracked = |dir: &[u8]| {
+    holding
+      .get_or_init(|| {
+        let mut holding = workspace::PathSet::default();
+        for path in &tracked {
+          workspace::holding_dirs(&mut holding, path, Into::into);
+        }
+        holding
+      })
+      .contains(dir)
+  };
   let mut lines: Vec<Line> = Vec::new();
   for (path, state) in &states {
     if state.untracked() {
@@ -3476,7 +3748,9 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push_str("\nNo commits yet\n\n");
   }
   let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-  match upstream(repo)? {
+  // On no branch, Git says nothing of one followed.
+  let followed = if repo.branch().is_some() { upstream(repo)? } else { None };
+  match followed {
     Some(Upstream { ahead, behind, server: Some(url), name }) => {
       let name = name.strip_prefix("origin/").unwrap_or(&name);
       let there = format!("'{name}' at {url}");
@@ -3568,7 +3842,11 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
   match args {
     ["--show-toplevel"] => println!("{}", std::fs::canonicalize(&repo.ws.root).map_err(|e| e.to_string())?.display()),
     ["--abbrev-ref", "HEAD"] => match (repo.ws.head, repo.branch()) {
-      (None, _) => return fatal(128, unknown_revision("HEAD")),
+      // Git prints the name it was given before it finds there is nothing there (eighteenth round).
+      (None, _) => {
+        println!("HEAD");
+        return fatal(128, unknown_revision("HEAD"));
+      }
       // Shortened as Git shortens it: by a name that finds the branch and nothing else (fourth pass).
       (_, Some(name)) => println!("{}", repo.short_branch(&name)),
       (_, None) => println!("HEAD"),
@@ -3577,30 +3855,58 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       let id = repo.resolve_any(spec)?;
       println!("{}", &repo.git_oid(&id)?[..abbrev()]);
     }
-    [spec] if is_empty_tree(spec) => println!("{EMPTY_TREE}"),
-    [spec] if !spec.starts_with('-') => match spec.strip_suffix("^{tree}") {
-      Some(commit) => {
-        // A name that is nothing is said again on the output, as for any other.
-        let id = repo.resolve(commit).inspect_err(|refusal| {
-          if refusal.code == 128 {
-            println!("{spec}");
+    // Each revision on a line of its own, in the order given (dogfooding: more than one was
+    // refused); one that is nothing stops the rest.
+    // From the first that is no revision but a file, Git takes each for a file and says it as it
+    // was given (twentieth round: `rev-parse HEAD a` was refused as ambiguous with `a` a file).
+    specs if !specs.is_empty() && specs.iter().all(|spec| !spec.starts_with('-')) => {
+      let mut files = false;
+      for spec in specs {
+        if files {
+          println!("{spec}");
+          if !repo.names_on_disk(spec) {
+            return fatal(128, unknown_revision(spec));
           }
-        })?;
-        let root = root_of(&mut repo.store, &id)?;
-        println!("{}", repo.tree_oid(root)?);
+          continue;
+        }
+        match rev_parse_one(&mut repo, spec) {
+          Err(refusal) if refusal.code == 128 && repo.names_on_disk(spec) => files = true,
+          other => other?,
+        }
       }
-      None => {
-        let id = repo.resolve_any(spec).inspect_err(|refusal| {
-          if refusal.code == 128 {
-            println!("{spec}");
-          }
-        })?;
-        println!("{}", repo.object_oid(&id)?);
-      }
-    },
+    }
     other => return unsupported(format_args!("rev-parse {}", other.join(" "))),
   }
   Ok(0)
+}
+
+/// What `rev-parse` prints for one revision.
+fn rev_parse_one(repo: &mut Repo, spec: &str) -> Res<()> {
+  if is_empty_tree(spec) {
+    println!("{EMPTY_TREE}");
+    return Ok(());
+  }
+  match spec.strip_suffix("^{tree}") {
+    Some(commit) => {
+      // A name that is nothing is said again on the output, as for any other.
+      let id = repo.resolve(commit).inspect_err(|refusal| {
+        if refusal.code == 128 {
+          println!("{spec}");
+        }
+      })?;
+      let root = root_of(&mut repo.store, &id)?;
+      println!("{}", repo.tree_oid(root)?);
+    }
+    None => {
+      let id = repo.resolve_any(spec).inspect_err(|refusal| {
+        if refusal.code == 128 {
+          println!("{spec}");
+        }
+      })?;
+      println!("{}", repo.object_oid(&id)?);
+    }
+  }
+  Ok(())
 }
 
 /// One commit as `log` and `show` print it: in the given format, or Git's default.
@@ -3736,46 +4042,59 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
       limit = count(arg.trim_start_matches("-n").trim_start_matches('-'))?;
     }
   }
-  // `--` with nothing after it says only that what came before is a revision; what comes after it
-  // are paths, which a log is not kept to here (but a path outside is Git's refusal).
-  let dashes = args.iter().position(|a| *a == "--");
-  if let Some(at) = dashes
-    && at + 1 < args.len()
-  {
-    for path in &args[at + 1..] {
-      repo.inside(path)?;
-    }
-    return unsupported("log` of paths");
+  // What each commit shows of what it changed: nothing, or a diff, a stat or the names.
+  let patched = has(args, "-p") || has(args, "--patch");
+  let listing = ["--stat", "--name-only", "--name-status"].iter().any(|o| has(args, o));
+  if patched && listing {
+    return unsupported("log -p` with a stat or names (two ways of listing at once)");
   }
-  let from = match positional("log", &args[..dashes.unwrap_or(args.len())])[..] {
+  let showing = patched || listing;
+  // `-S <text>`: only commits where the times the text is in a file changed, as Git's pickaxe.
+  let pickaxe: Option<Vec<u8>> = args.iter().enumerate().find_map(|(i, a)| match *a {
+    "-S" => args.get(i + 1).map(|t| t.as_bytes().to_vec()),
+    a => a.strip_prefix("-S").filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec()),
+  });
+  // An empty text is a bug in Git 2.43 (it aborts): refused here, not answered.
+  if pickaxe.as_ref().is_some_and(|t| t.is_empty()) {
+    return unsupported("log -S` of an empty text");
+  }
+  // Revisions, then paths: after `--`, or else names that are files and not revisions.
+  let (revisions, within) = match args.iter().position(|a| *a == "--") {
+    Some(_) => revisions_and_paths(&repo, "log", args)?,
+    None => revisions_then_paths(&mut repo, positional("log", args))?,
+  };
+  let from = match revisions[..] {
     [] => None,
     [from] => Some(from),
-    _ => return unsupported("log` of more than one revision, or of paths"),
+    _ => return unsupported("log` of more than one revision"),
   };
   if repo.ws.head.is_none() && from.is_none() {
     let branch = repo.branch().unwrap_or_default();
     return fatal(128, format!("fatal: your current branch '{branch}' does not have any commits yet"));
   }
-  if let Some(named) = from
-    && dashes.is_none()
-    && repo.names_on_disk(named)
-  {
-    if repo.resolve_any(named).is_err() {
-      return unsupported("log` of paths");
-    }
-    return fatal(
-      128,
-      format!(
-        "fatal: ambiguous argument '{named}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
-      ),
-    );
-  }
+  let dashes = has(args, "--");
   let start = repo.resolve(from.unwrap_or("HEAD")).map_err(|f| match (dashes, from) {
-    (Some(_), Some(from)) => bad_revision(from, f),
+    (true, Some(from)) => bad_revision(from, f),
     _ => f,
   })?;
   // From here on only the store is read, and a history may be long: the workspace is let go of.
   repo.let_go();
+  let within = within.as_deref();
+  // Whether two trees have the same at every path given: a directory's id says all below it.
+  let same_at = |store: &mut Store, a: Option<Id>, b: Option<Id>, paths: &[Vec<u8>]| -> Res<bool> {
+    for path in paths {
+      let at = |store: &mut Store, root: Option<Id>| -> Res<Option<(u32, Id)>> {
+        Ok(match root {
+          Some(root) => lookup(store, root, path)?.map(|e| (e.mode, e.id)),
+          None => None,
+        })
+      };
+      if at(store, a)? != at(store, b)? {
+        return Ok(false);
+      }
+    }
+    Ok(true)
+  };
   // Newest first by committer date; of two made at the same second, the one reached first.
   let mut queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id)> = Default::default();
   let mut seen = std::collections::HashSet::new();
@@ -3789,10 +4108,59 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Ok(())
   };
   push(&mut repo.store, &mut queue, start)?;
+  let oneline =
+    args.iter().rev().find(|a| **a == "--oneline" || a.starts_with("--format=") || a.starts_with("--pretty=")) == Some(&"--oneline");
   let mut shown = 0;
   while let Some((_, _, id)) = queue.pop() {
     if shown == limit {
       break;
+    }
+    let parents = Commit::parents_of(&mut repo.store, &id)?;
+    let root = root_of(&mut repo.store, &id)?;
+    // Kept to paths, as Git simplifies a history by default: a commit with the same at those
+    // paths as a parent is not shown, and a merge with the same as one of its parents is
+    // followed down that parent alone.
+    let mut follow = parents.clone();
+    let mut relevant = true;
+    if let Some(paths) = within {
+      let mut roots = Vec::with_capacity(parents.len());
+      for p in &parents {
+        roots.push(root_of(&mut repo.store, p)?);
+      }
+      if parents.is_empty() {
+        relevant = !same_at(&mut repo.store, None, root, paths)?;
+      } else {
+        for (p, parent_root) in parents.iter().zip(&roots) {
+          if same_at(&mut repo.store, *parent_root, root, paths)? {
+            relevant = false;
+            follow = vec![*p];
+            break;
+          }
+        }
+      }
+    }
+    for p in follow {
+      push(&mut repo.store, &mut queue, p)?;
+    }
+    if !relevant {
+      continue;
+    }
+    // What it changed against its first parent, where that is shown or searched; a merge shows
+    // nothing of its own, and is not searched.
+    let mut changes = Vec::new();
+    if (showing || pickaxe.is_some()) && parents.len() <= 1 {
+      let from = match parents.first() {
+        Some(p) => root_of(&mut repo.store, p)?,
+        None => None,
+      };
+      changes = between_within(&mut repo, from, root, within)?;
+    }
+    if let Some(text) = &pickaxe {
+      let count = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.windows(text.len()).filter(|w| *w == text.as_slice()).count());
+      changes.retain(|c| count(&c.old) != count(&c.new));
+      if changes.is_empty() {
+        continue;
+      }
     }
     if shown > 0 && (format.is_none() || (separates && format != Some(""))) {
       println!();
@@ -3803,12 +4171,352 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if format.is_some() && !separates && !(format == Some("") && text.is_empty()) {
       println!();
     }
-    shown += 1;
-    for p in Commit::parents_of(&mut repo.store, &id)? {
-      push(&mut repo.store, &mut queue, p)?;
+    if showing && !changes.is_empty() {
+      // Before what it changed, an empty line, except after `--oneline` or a format that is
+      // empty; after a format that separates, the newline that ends its line.
+      if format != Some("") && !oneline {
+        println!();
+      }
+      out(&rendered(args, &changes)?);
     }
+    shown += 1;
   }
   Ok(0)
+}
+
+/// Files among `changes` that hold the markers a sync writes, refused as what `nv git commit`
+/// does not do (Git commits them): with exit 125 and nv's words, not Git's. Files the last sync
+/// left with both versions are said to be so; others only have lines that look like markers.
+fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
+  let mut marked = Vec::new();
+  for (path, entry) in changes {
+    let Some(entry) = entry.filter(|e| e.mode != crate::manifest::MODE_LINK && !e.is_dir()) else { continue };
+    let Some(bytes) = repo.store.get(&entry.id)? else { continue };
+    if crate::drivers::holds_both(&repo.ws.root, path, &bytes) {
+      marked.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  if marked.is_empty() {
+    return Ok(None);
+  }
+  let unsettled = workspace::unsettled(&repo.ws);
+  let message = if marked.iter().any(|path| unsettled.contains(path)) {
+    format!(
+      "nv: `git commit` of files the last sync left with both versions in them, between <<<<<<< and >>>>>>> markers, is not supported: {}\nEdit them to what they should be, then commit.",
+      marked.join(", ")
+    )
+  } else {
+    let said = crate::drivers::marked_said(&marked.join(", "));
+    format!(
+      "nv: `git commit` of files with a sync's markers in them is not supported: {}\n{}",
+      marked.join(", "),
+      said.split_once('\n').map_or("", |(_, rest)| rest)
+    )
+  };
+  Ok(Some(Fail { code: UNSUPPORTED, message }))
+}
+
+/// `blame [-L <range>] <file>`, `blame [-L <range>] <rev> [--] <file>`: for each line (of the
+/// range, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
+/// commit's lines that a parent has, by a diff of the two, are that parent's to answer for, the
+/// first parent first; a parent with the very same file takes them all. A parent without the file
+/// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
+/// does for a whole file, and a line from another name is shown with that name. What no parent
+/// has is the commit's. The diff is Git's choice among equally short ones, without the common
+/// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
+fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
+  let mut ranges = Vec::new();
+  let mut it = args.iter();
+  while let Some(&arg) = it.next() {
+    match arg {
+      "--" => break,
+      "-L" => ranges.extend(it.next().copied()),
+      _ => {}
+    }
+  }
+  if ranges.len() > 1 {
+    return unsupported("blame` with more than one `-L");
+  }
+  let (revisions, paths) = if has(args, "--") {
+    revisions_and_paths(&repo, "blame", args)?
+  } else {
+    match positional("blame", args)[..] {
+      [file] => (vec![], Some(vec![repo.inside(file)?])),
+      [rev, file] => (vec![rev], Some(vec![repo.inside(file)?])),
+      _ => return unsupported("blame` of other than one file"),
+    }
+  };
+  let path = match (revisions.len(), paths.as_deref()) {
+    (0 | 1, Some([path])) => path.clone(),
+    _ => return unsupported("blame` of other than one file, at one revision"),
+  };
+  let named = revisions.first().copied();
+  // With no revision Git blames the file as it is on disk, lines not committed among them:
+  // nv answers only for a file as it was committed.
+  if named.is_none()
+    && let Some(state) = repo.states_at(false, std::slice::from_ref(&path))?.get(&path)
+    && (state.index.map(|e| e.id) != state.head.map(|e| e.id) || !state.disk_is_index)
+  {
+    return unsupported("blame` of a file with changes not committed (`git blame HEAD -- <file>` blames it as committed)");
+  }
+  let start = repo.resolve(named.unwrap_or("HEAD")).map_err(|f| match named {
+    Some(named) => bad_revision(named, f),
+    None => f,
+  })?;
+  repo.let_go();
+  let file_at = |store: &mut Store, commit: &Id, path: &[u8]| -> Res<Option<Id>> {
+    Ok(match root_of(store, commit)? {
+      Some(root) => lookup(store, root, path)?.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK).map(|e| e.id),
+      None => None,
+    })
+  };
+  let shown_path = String::from_utf8_lossy(&path).into_owned();
+  let Some(blob) = file_at(&mut repo.store, &start, &path)? else {
+    return fatal(128, format!("fatal: no such path '{shown_path}' in {}", named.unwrap_or("HEAD")));
+  };
+  let read = |store: &mut Store, blob: &Id| -> Res<std::sync::Arc<Vec<u8>>> {
+    Ok(store.get(blob)?.ok_or_else(|| "a file is missing from the store".to_string())?)
+  };
+  let text = read(&mut repo.store, &blob)?;
+  let count = textdiff::lines(&text).len();
+  // The lines shown, from 0, the last not included: all of them, or those `-L` names. Git reads
+  // the range once it has the file, so a file that is not there is said before a range that is wrong.
+  let (first, end) = match ranges.first() {
+    Some(spec) => blame_range(spec, count, &shown_path)?,
+    None => (0, count),
+  };
+  // Each commit and name still to answer: its file, and its lines as (line of the file blamed,
+  // line here).
+  let mut pending: Suspects = Default::default();
+  let mut queue: Queue = Default::default();
+  let mut reached = 0;
+  // Each line's commit, the name the file had there, and whether the commit is a root.
+  let mut blamed: Vec<Option<(Id, Vec<u8>, bool)>> = vec![None; count];
+  let mut hand = |store: &mut Store,
+                  queue: &mut Queue,
+                  pending: &mut Suspects,
+                  suspect: (Id, Vec<u8>),
+                  blob: Id,
+                  lines: Vec<(usize, usize)>|
+   -> Res<()> {
+    match pending.entry(suspect) {
+      std::collections::hash_map::Entry::Occupied(mut was) => was.get_mut().1.extend(lines),
+      std::collections::hash_map::Entry::Vacant(slot) => {
+        let (commit, file) = slot.key().clone();
+        slot.insert((blob, lines));
+        let (_, rest) = Commit::told(store, &commit)?;
+        queue.push((who(&told(&rest).committer).2, std::cmp::Reverse(reached), commit, file));
+        reached += 1;
+      }
+    }
+    Ok(())
+  };
+  hand(&mut repo.store, &mut queue, &mut pending, (start, path.clone()), blob, (first..end).map(|n| (n, n)).collect())?;
+  while let Some((_, _, commit, file)) = queue.pop() {
+    let Some((blob, mut lines)) = pending.remove(&(commit, file.clone())) else { continue };
+    let parents = Commit::parents_of(&mut repo.store, &commit)?;
+    // What each parent has of the file, and under which name: its own, or, where no parent has
+    // the very same content under it, the name a parent without it had for what this commit
+    // moved there. A parent whose file moved here as it was takes every line, the first such.
+    let mut theirs: Vec<Option<(Vec<u8>, Id)>> = Vec::with_capacity(parents.len());
+    for parent in &parents {
+      theirs.push(file_at(&mut repo.store, parent, &file)?.map(|their| (file.clone(), their)));
+    }
+    let same = |theirs: &[Option<(Vec<u8>, Id)>]| theirs.iter().position(|their| their.as_ref().is_some_and(|(_, b)| *b == blob));
+    if same(&theirs).is_none() {
+      for (parent, their) in parents.iter().zip(theirs.iter_mut()) {
+        if their.is_none() {
+          *their = moved_to(&mut repo, parent, &commit, &file)?;
+          if their.as_ref().is_some_and(|(_, b)| *b == blob) {
+            break;
+          }
+        }
+      }
+    }
+    if let Some(at) = same(&theirs)
+      && let Some((name, their_blob)) = theirs[at].clone()
+    {
+      hand(&mut repo.store, &mut queue, &mut pending, (parents[at], name), their_blob, lines)?;
+      continue;
+    }
+    let mine_bytes = read(&mut repo.store, &blob)?;
+    let mine = textdiff::lines(&mine_bytes);
+    for (parent, their) in parents.iter().zip(&theirs) {
+      let Some((their_file, their_blob)) = their else { continue };
+      if lines.is_empty() {
+        break;
+      }
+      let their_bytes = read(&mut repo.store, their_blob)?;
+      let their_lines = textdiff::lines(&their_bytes);
+      let (removed, added) = textdiff::changed_without_context(&their_bytes, &their_lines, &mine_bytes, &mine);
+      // Which line of the parent's each unchanged line of this commit's is.
+      let mut kept = vec![None; mine.len()];
+      let (mut i, mut j) = (0, 0);
+      while i < their_lines.len() && j < mine.len() {
+        if removed[i] {
+          i += 1;
+        } else if added[j] {
+          j += 1;
+        } else {
+          kept[j] = Some(i);
+          i += 1;
+          j += 1;
+        }
+      }
+      let (passed, stays): (Vec<_>, Vec<_>) = lines.into_iter().partition(|(_, here)| kept[*here].is_some());
+      lines = stays;
+      if !passed.is_empty() {
+        let passed = passed.into_iter().map(|(line, here)| (line, kept[here].unwrap_or(here))).collect();
+        hand(&mut repo.store, &mut queue, &mut pending, (*parent, their_file.clone()), *their_blob, passed)?;
+      }
+    }
+    for (line, _) in lines {
+      blamed[line] = Some((commit, file.clone(), parents.is_empty()));
+    }
+  }
+  // Written as Git writes it: the commit (a root one marked `^`), the name the file had there
+  // where any line came from another name, the author, when, the line.
+  let mut said: std::collections::HashMap<Id, (String, String, String)> = Default::default();
+  for (id, _, _) in blamed.iter().flatten() {
+    if said.contains_key(id) {
+      continue;
+    }
+    let oid = repo.git_oid(id)?;
+    let (_, rest) = Commit::told(&mut repo.store, id)?;
+    let author = told(&rest).author;
+    let (name, _, seconds, zone) = who(&author);
+    said.insert(*id, (oid, name.to_string(), iso_date(seconds, zone)));
+  }
+  let widest = said.values().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
+  // Names are padded to the longest as Git's `printf` pads them: by bytes. The line number's
+  // column is as wide as the last line shown needs, as the author's is as wide as the longest
+  // name shown needs.
+  let names = blamed.iter().flatten().any(|(_, file, _)| *file != path);
+  let longest = blamed.iter().flatten().map(|(_, file, _)| file.len()).max().unwrap_or(0);
+  let digits = end.to_string().len();
+  // A column for a boundary's `^` is kept only where a line shown is from one (Git 2.56; Git
+  // 2.43 kept it always).
+  let marked = blamed[first..end].iter().flatten().any(|(_, _, root)| *root);
+  let mut written = Vec::new();
+  for (n, line) in textdiff::lines(&text).into_iter().enumerate().take(end).skip(first) {
+    let Some((id, file, root)) = &blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
+    let (oid, name, when) = &said[id];
+    let hash = if *root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + usize::from(marked)].to_string() };
+    written.extend_from_slice(hash.as_bytes());
+    if names {
+      written.push(b' ');
+      written.extend_from_slice(file);
+      written.resize(written.len() + longest - file.len(), b' ');
+    }
+    written.extend_from_slice(format!(" ({name:<widest$} {when} {:>digits$}) ", n + 1).as_bytes());
+    written.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+      written.push(b'\n');
+    }
+  }
+  out(&written);
+  Ok(0)
+}
+
+/// The lines one `-L` of `blame` names in a file of `lines` lines, from 0 and the last not
+/// included, read as Git 2.43 reads a range of numbers (`line-range.c`, `builtin/blame.c`):
+/// `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>` (the lines that end at `<start>`),
+/// either side left out (from the first line, to the last), an end before the start (the two
+/// swapped), an end past the last line (the last line). Numbers are read as C's `strtol` reads
+/// them, spaces and a sign before the digits included. A regular expression and `:<funcname>`
+/// are refused as not spoken.
+fn blame_range(spec: &str, lines: usize, path: &str) -> Res<(usize, usize)> {
+  // `strtol`: spaces, a sign, digits; and what comes after them. None where there are no digits.
+  fn number(text: &str) -> Option<(i64, &str)> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, unsigned) = match text.as_bytes().first() {
+      Some(b'-') => (true, &text[1..]),
+      Some(b'+') => (false, &text[1..]),
+      _ => (false, text),
+    };
+    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+      return None;
+    }
+    let value = unsigned[..digits].bytes().fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+    Some((if negative { -value } else { value }, &unsigned[digits..]))
+  }
+  let invalid = |n: i64| fatal(128, format!("fatal: -L invalid line number: {n}"));
+  if spec.starts_with(':') || spec.starts_with("^:") {
+    return unsupported(format_args!("blame -L {spec}` (a function's lines"));
+  }
+  let regex = || unsupported(format_args!("blame -L {spec}` (a range found by a regular expression"));
+  // Git's start and end, from 1; 0 where the range leaves one out.
+  let (mut start, mut end) = (0i64, 0i64);
+  let mut rest = spec;
+  if let Some((n, after)) = number(rest) {
+    if n <= 0 {
+      return invalid(n);
+    }
+    (start, rest) = (n, after);
+  } else {
+    // A `^` before the start is taken whatever follows; before a `/`, it anchors a search.
+    rest = rest.strip_prefix('^').unwrap_or(rest);
+    if rest.starts_with('/') {
+      return regex();
+    }
+  }
+  if let Some(after) = rest.strip_prefix(',') {
+    rest = after;
+    // An end of `+<count>` or `-<count>` counts from the start (from the first line where none was given).
+    let from = start + 1;
+    match rest.as_bytes().first() {
+      Some(&sign @ (b'+' | b'-')) => {
+        if let Some((n, after)) = number(&rest[1..]) {
+          if n == 0 {
+            return fatal(128, "fatal: -L invalid empty range");
+          }
+          let n = if sign == b'-' { n.saturating_neg() } else { n };
+          end = if n > 0 { from.saturating_add(n) - 2 } else { (from + n).max(1) };
+          rest = after;
+        }
+      }
+      _ => {
+        if let Some((n, after)) = number(rest) {
+          if n <= 0 {
+            return invalid(n);
+          }
+          (end, rest) = (n, after);
+        } else if rest.starts_with('/') {
+          return regex();
+        }
+      }
+    }
+  }
+  if !rest.is_empty() {
+    return fatal(129, "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
+  }
+  if start != 0 && end != 0 && end < start {
+    std::mem::swap(&mut start, &mut end);
+  }
+  let count = i64::try_from(lines).unwrap_or(i64::MAX);
+  if (count == 0 && (start != 0 || end != 0)) || count < start {
+    let plural = if count == 1 { "" } else { "s" };
+    return fatal(128, format!("fatal: file {path} has only {count} line{plural}"));
+  }
+  let last = if end < 1 || count < end { count } else { end };
+  Ok(((start.max(1) - 1) as usize, last as usize))
+}
+
+/// Commits still to answer in a `blame`, each with the name the file had there: its content, and
+/// its lines as (line of the file blamed, line in that commit's file).
+type Suspects = std::collections::HashMap<(Id, Vec<u8>), (Id, Vec<(usize, usize)>)>;
+/// Commits newest first by committer date; of two made at the same second, the one reached first.
+type Queue = std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, Id, Vec<u8>)>;
+
+/// A date as `git blame` prints it: `2023-11-15 07:16:00 +0900`, in the zone it was made in.
+fn iso_date(seconds: i64, zone: &str) -> String {
+  let sign = if zone.starts_with('-') { -1 } else { 1 };
+  let digits: i64 = zone.get(1..).and_then(|digits| digits.parse().ok()).unwrap_or(0);
+  let local = seconds + sign * (digits / 100 * 3600 + digits % 100 * 60);
+  let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
+  let (year, month, day) = crate::civil(days);
+  format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} {zone}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 /// One side of a changed file: its mode, its bytes, and Git's id for them.
@@ -3817,6 +4525,8 @@ struct Side {
   mode: u32,
   bytes: std::sync::Arc<Vec<u8>>,
   oid: String,
+  /// Read from the working tree, whose files Git's diff has no id for until it reads them.
+  on_disk: bool,
 }
 
 struct FileChange {
@@ -3986,7 +4696,7 @@ fn rename_pairs(removed: &[Moved], added: &[Moved]) -> Vec<(usize, usize, u32)> 
 
 fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
   let bytes = repo.store.get(&entry.id)?.ok_or_else(|| "a blob is missing from the store".to_string())?;
-  Ok(Side { mode: entry.mode, bytes, oid: repo.blob_oid(&entry.id)? })
+  Ok(Side { mode: entry.mode, bytes, oid: repo.blob_oid(&entry.id)?, on_disk: false })
 }
 
 /// The changes the attributes say are not shown as lines, marked so (`FileChange::binary`), as
@@ -4039,6 +4749,12 @@ fn between(repo: &mut Repo, from: Option<Id>, to: Option<Id>) -> Res<Vec<FileCha
 /// `between`, kept to the paths at or below `within` where it is given. As in Git, the paths
 /// are applied before moves are paired: a move with one end outside them is the other end alone.
 fn between_within(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Option<&[Vec<u8>]>) -> Res<Vec<FileChange>> {
+  let changes = unpaired(repo, from, to, within)?;
+  Ok(pair_renames(attributed(repo, changes)))
+}
+
+/// `between_within` before moves are paired: each path that changed, in the order of paths.
+fn unpaired(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Option<&[Vec<u8>]>) -> Res<Vec<FileChange>> {
   let mut changes = Vec::new();
   for (path, entry) in diff(&mut repo.store, from, to)? {
     if within.is_some_and(|within| !is_within(&path, within)) {
@@ -4053,7 +4769,28 @@ fn between_within(repo: &mut Repo, from: Option<Id>, to: Option<Id>, within: Opt
     changes.push(FileChange { path, from: None, score: 0, old, new, binary: false });
   }
   changes.sort_by(|a, b| a.path.cmp(&b.path));
-  Ok(pair_renames(attributed(repo, changes)))
+  Ok(changes)
+}
+
+/// The file a commit moved to `path`, where its parent has none there: its name and content in
+/// the parent. As `git blame` asks (`find_rename`), the moves from the parent to the commit are
+/// paired as a diff pairs them, with `path` the one added file looked for, so that any file the
+/// commit removed may be the one, whatever else it added.
+fn moved_to(repo: &mut Repo, parent: &Id, commit: &Id, path: &[u8]) -> Res<Option<(Vec<u8>, Id)>> {
+  let (Some(from), to) = (root_of(&mut repo.store, parent)?, root_of(&mut repo.store, commit)?) else { return Ok(None) };
+  let changes = unpaired(repo, Some(from), to, None)?;
+  let Some((dest, new)) = changes.iter().find(|c| c.path == path && c.old.is_none()).and_then(|c| Some((c, c.new.as_ref()?))) else {
+    return Ok(None);
+  };
+  let removed: Vec<(&FileChange, &Side)> = changes.iter().filter(|c| c.new.is_none()).filter_map(|c| Some((c, c.old.as_ref()?))).collect();
+  fn moved<'a>(change: &'a FileChange, side: &'a Side) -> Moved<'a> {
+    Moved { path: &change.path, mode: side.mode, content: side.oid.as_bytes(), bytes: &side.bytes }
+  }
+  let gone: Vec<Moved> = removed.iter().map(|(change, side)| moved(change, side)).collect();
+  let Some(&(i, _, _)) = rename_pairs(&gone, &[moved(dest, new)]).first() else { return Ok(None) };
+  let old = removed[i].0.path.clone();
+  let Some(entry) = lookup(&mut repo.store, from, &old)? else { return Ok(None) };
+  Ok(Some((old, entry.id)))
 }
 
 /// The index against the last commit (`cached`), or the working tree against the index; kept to
@@ -4080,7 +4817,7 @@ fn on_disk(repo: &mut Repo, cached: bool, within: Option<&[Vec<u8>]>) -> Res<Vec
       if state.unstaged().is_none() {
         continue;
       }
-      let disk = state.disk.clone().map(|(mode, bytes)| Side { mode, oid: hex(&git_hash("blob", &bytes)), bytes });
+      let disk = state.disk.clone().map(|(mode, bytes)| Side { mode, oid: hex(&git_hash("blob", &bytes)), bytes, on_disk: true });
       (state.index.map(|e| side_of(repo, e)).transpose()?, disk)
     };
     changes.push(FileChange { path, from: None, score: 0, old, new, binary: false });
@@ -4330,8 +5067,9 @@ fn diffstat(changes: &[FileChange]) -> String {
       None => {
         let change = &changes[index];
         let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
-        // Bytes that are as they were (a mode changed, a file moved) are not counted.
-        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid) {
+        // Bytes that are as they were (a mode changed, a file moved) are not counted; but Git
+        // knows that only of ids it has, and a file of the working tree has none (twentieth round).
+        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid && !new.on_disk) {
           text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin"));
         } else {
           text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
@@ -4404,7 +5142,7 @@ fn against_files(repo: &mut Repo, rev: Option<Id>, cached: bool, within: Option<
     let old = file(&mut repo.store, rev)?.map(|e| side_of(repo, e)).transpose()?;
     let new = match states.get(&path) {
       Some(state) if cached || state.index.is_none() || state.disk_is_index => state.index.map(|e| side_of(repo, e)).transpose()?,
-      Some(state) => state.disk.clone().map(|(mode, bytes)| Side { mode, oid: hex(&git_hash("blob", &bytes)), bytes }),
+      Some(state) => state.disk.clone().map(|(mode, bytes)| Side { mode, oid: hex(&git_hash("blob", &bytes)), bytes, on_disk: true }),
       // Not among what differs from the last commit: as it has it.
       None => file(&mut repo.store, head)?.map(|e| side_of(repo, e)).transpose()?,
     };
@@ -4549,7 +5287,14 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
 }
 
 fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
-  let (revisions, within) = revisions_and_paths(&repo, "show", args)?;
+  // With no `--`, a name that is no revision but a file is a path (twentieth round: `show a`).
+  // Otherwise a name is taken for a revision, so that what is wrong with it is said as it is.
+  let names = positional("show", args);
+  let a_file = |repo: &mut Repo, name: &str| repo.names_on_disk(name) && repo.resolve_any(name).is_err();
+  let (revisions, within) = match !has(args, "--") && names.iter().any(|name| a_file(&mut repo, name)) {
+    true => revisions_then_paths(&mut repo, names)?,
+    false => revisions_and_paths(&repo, "show", args)?,
+  };
   let spec = match revisions[..] {
     [] => "HEAD",
     [spec] => spec,
@@ -4638,6 +5383,14 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let commit = Commit::load(&mut repo.store, &id)?;
   format_spoken(args)?;
   let format = format_of(args);
+  // A merge whose files differ from every parent (a decision of its own) is shown by Git as a
+  // combined diff, which nv does not write: its names are said, and its lines refused before
+  // anything is printed (eighteenth round: nothing was shown, as for a merge that decided nothing).
+  let names = has(args, "--name-only") || has(args, "--name-status");
+  let decided = if commit.parents.len() > 1 { decided_by_merge(&mut repo, &id, &commit.parents)? } else { Vec::new() };
+  if !decided.is_empty() && !names && !has(args, "--stat") {
+    return unsupported("show` of a merge whose files differ from each of its parents (Git shows a combined diff)");
+  }
   out(described(&mut repo, &id, format)?.as_bytes());
   // A format that separates (`format:`) ends its line only where something follows: a commit
   // that changed nothing is shown without a newline at its end (twelfth round).
@@ -4647,6 +5400,22 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   // A merge that needed no decisions has nothing of its own to show: an empty line stands for it.
   // Its stat is what it brought, against its first parent, as Git counts it.
+  if commit.parents.len() > 1 && names && !decided.is_empty() {
+    if format.is_none_or(|format| !format.is_empty() && !format_separates(args)) {
+      println!();
+    }
+    let mut text = Vec::new();
+    for (path, letters) in &decided {
+      if has(args, "--name-status") {
+        text.extend_from_slice(letters.as_bytes());
+        text.push(b'\t');
+      }
+      text.extend_from_slice(&quoted(path, false));
+      text.push(b'\n');
+    }
+    out(&text);
+    return Ok(0);
+  }
   if commit.parents.len() > 1 {
     println!();
     if has(args, "--stat") && !has(args, "--name-only") && !has(args, "--name-status") {
@@ -4682,9 +5451,48 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
-/// `(path, entry)` for the tree `dir`, in Git's order; below subdirectories too when `recursive`.
-fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into: &mut Vec<(Vec<u8>, Entry)>) -> Res<()> {
-  let dir = store.dir(dir)?;
+/// The files a merge has as none of its parents has them, each with how it differs from each
+/// parent in turn (`M`, `A`, `D`), as Git's combined diff names them.
+fn decided_by_merge(repo: &mut Repo, id: &Id, parents: &[Id]) -> Res<Vec<(Vec<u8>, String)>> {
+  let to = root_of(&mut repo.store, id)?;
+  let mut decided: Option<std::collections::BTreeMap<Vec<u8>, String>> = None;
+  for parent in parents {
+    let from = root_of(&mut repo.store, parent)?;
+    let mut here = std::collections::BTreeMap::new();
+    for (path, entry) in diff(&mut repo.store, from, to)? {
+      let had = match from {
+        Some(root) => lookup(&mut repo.store, root, &path)?,
+        None => None,
+      };
+      let letter = match (had, entry) {
+        (None, _) => 'A',
+        (_, None) => 'D',
+        _ => 'M',
+      };
+      here.insert(path, letter);
+    }
+    decided = Some(match decided {
+      None => here.into_iter().map(|(path, letter)| (path, letter.to_string())).collect(),
+      Some(mut so_far) => {
+        so_far.retain(|path, _| here.contains_key(path));
+        for (path, letters) in so_far.iter_mut() {
+          letters.push(here[path]);
+        }
+        so_far
+      }
+    });
+  }
+  Ok(decided.unwrap_or_default().into_iter().collect())
+}
+
+/// What `listing` hands each entry to, with its path.
+type EachEntry<'a> = dyn FnMut(&mut Repo, &[u8], &Entry) -> Res<()> + 'a;
+
+/// Each entry of a directory in Git's order, and with `recursive` each below it, handed to `each`
+/// with its path as it is reached. A directory is read for this and not kept: a listing reads
+/// each once, and keeping them all only to free them at the end was a tenth of `ls-tree -r`.
+fn listing(repo: &mut Repo, dir: &Id, at: &mut Vec<u8>, recursive: bool, each: &mut EachEntry) -> Res<()> {
+  let dir = crate::manifest::load(&mut repo.store, dir)?;
   for (name, entry) in in_git_order(&dir) {
     let len = at.len();
     if len > 0 {
@@ -4692,9 +5500,9 @@ fn listing(store: &mut Store, dir: &Id, at: &mut Vec<u8>, recursive: bool, into:
     }
     at.extend_from_slice(name);
     if entry.is_dir() && recursive {
-      listing(store, &entry.id, at, recursive, into)?;
+      listing(repo, &entry.id, at, recursive, each)?;
     } else {
-      into.push((at.clone(), entry));
+      each(repo, at, &entry)?;
     }
     at.truncate(len);
   }
@@ -4765,16 +5573,42 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   // Run below the top with no path given, Git lists where it was run, with names from there.
   let here = (only.is_none() && !by_path && !repo.prefix.is_empty()).then(|| repo.prefix.clone());
-  let mut entries = Vec::new();
-  if let Some(root) = top {
-    match &here {
-      Some(dir) => {
-        if let Some(entry) = crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir) {
-          listing(&mut repo.store, &entry.id, &mut Vec::new(), recursive, &mut entries)?;
-        }
-      }
-      None => listing(&mut repo.store, &root, &mut Vec::new(), recursive, &mut entries)?,
+  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
+  let mut lines = Vec::new();
+  let line = |repo: &mut Repo, lines: &mut Vec<u8>, path: &[u8], entry: &Entry| -> Res<()> {
+    if names {
+      lines.extend_from_slice(&quoted(path, false));
+      lines.push(b'\n');
+    } else {
+      entry_line(repo, lines, path, entry)?;
     }
+    if lines.len() >= 64 << 10 {
+      out(lines);
+      lines.clear();
+    }
+    Ok(())
+  };
+  // No path given: each line is written as the walk reaches it.
+  if only.is_none() {
+    if let Some(root) = top {
+      let start = match &here {
+        Some(dir) => crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir).map(|entry| entry.id),
+        None => Some(root),
+      };
+      if let Some(start) = start {
+        listing(&mut repo, &start, &mut Vec::new(), recursive, &mut |repo, path, entry| line(repo, &mut lines, path, entry))?;
+      }
+    }
+    out(&lines);
+    return Ok(0);
+  }
+  let mut entries: Vec<(Vec<u8>, Entry)> = Vec::new();
+  let mut kept = |_: &mut Repo, path: &[u8], entry: &Entry| -> Res<()> {
+    entries.push((path.to_vec(), *entry));
+    Ok(())
+  };
+  if let Some(root) = top {
+    listing(&mut repo, &root, &mut Vec::new(), recursive, &mut kept)?;
   }
   // A path names itself, and with `-r` or a `/` after it what is below it.
   let below = recursive || plain.get(1).is_some_and(|path| path.ends_with('/'));
@@ -4784,7 +5618,10 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   {
     entries.clear();
     if let Some(entry) = crate::manifest::lookup(&mut repo.store, root, dir)?.filter(Entry::is_dir) {
-      listing(&mut repo.store, &entry.id, &mut dir.clone(), false, &mut entries)?;
+      listing(&mut repo, &entry.id, &mut dir.clone(), false, &mut |_, path, entry| {
+        entries.push((path.to_vec(), *entry));
+        Ok(())
+      })?;
     }
   }
   // One path, not listed recursively: the entry at that path, wherever in the tree it is.
@@ -4798,21 +5635,10 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => true,
     Some(only) => path == only || (below && path.len() > only.len() && path.starts_with(only) && path[only.len()] == b'/'),
   };
-  // Written in pieces of some size: a write for each line of a large tree took as long as reading it.
-  let mut lines = Vec::new();
   for (path, entry) in entries.iter().filter(|(p, _)| wanted(p)) {
     // A path that was asked for by name is told from where the command was run, as Git tells it.
-    let path = if only.is_some() && !by_path { std::borrow::Cow::Owned(repo.shown(path)) } else { std::borrow::Cow::Borrowed(path) };
-    if names {
-      lines.extend_from_slice(&quoted(&path, false));
-      lines.push(b'\n');
-    } else {
-      entry_line(&mut repo, &mut lines, &path, entry)?;
-    }
-    if lines.len() >= 64 << 10 {
-      out(&lines);
-      lines.clear();
-    }
+    let path = if !by_path { repo.shown(path) } else { path.clone() };
+    line(&mut repo, &mut lines, &path, entry)?;
   }
   out(&lines);
   Ok(0)
@@ -4951,6 +5777,11 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
     (None, _) if has(args, "--show-current") => println!("{}", repo.branch().unwrap_or_default()),
     (None, []) => {
       let current = repo.branch();
+      // On no branch, the commit is listed first as Git lists it where it cannot say where HEAD
+      // was detached (dogfooding: nothing was printed).
+      if current.is_none() && repo.ws.head.is_some() {
+        println!("* (no branch)");
+      }
       for name in repo.branches() {
         println!("{} {name}", if Some(&name) == current.as_ref() { '*' } else { ' ' });
       }
@@ -5152,7 +5983,11 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
   let to = root_of(&mut repo.store, &target)?;
   let mut removed = Vec::new();
   for (path, entry) in repo.staged() {
-    if entry.is_some() || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_err() {
+    // A directory there now is not removed by going where the file is not: whether it holds
+    // something to lose is the move's to say.
+    if entry.is_some()
+      || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path))).map_or(true, |meta| meta.is_dir())
+    {
       continue;
     }
     let theirs = match to {
@@ -5167,6 +6002,22 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
 }
 
 /// Make a move worked out whole: noted, done, and the note let go.
+/// The directory the command was run from, or one above it, where a move writes a file: Git
+/// will not take the directory someone stands in from under them (seventeenth round: nv did).
+fn written_where_run(repo: &Repo, planned: &workspace::Move) -> Option<String> {
+  if repo.prefix.is_empty() {
+    return None;
+  }
+  let here = repo.prefix.strip_suffix(b"/").unwrap_or(&repo.prefix);
+  planned
+    .files
+    .iter()
+    .filter(|(_, _, becomes)| !matches!(becomes, workspace::Becomes::Gone | workspace::Becomes::Untracked))
+    .map(|(path, ..)| path)
+    .find(|path| here == path.as_slice() || (here.starts_with(path) && here[path.len()] == b'/'))
+    .map(|path| String::from_utf8_lossy(path).into_owned())
+}
+
 fn carry(repo: &mut Repo, planned: workspace::Move) -> Res<()> {
   workspace::carry_out(&mut repo.store, &mut repo.ws, &planned)?;
   Ok(())
@@ -5200,6 +6051,9 @@ fn switch_planned(repo: &mut Repo, target: Id, command: &str) -> Res<workspace::
   let kept = staged_as(repo, target)?;
   match workspace::switch_plan(&mut repo.store, &repo.ws, target, &[], &kept, command) {
     Ok(mut planned) => {
+      if let Some(here) = written_where_run(repo, &planned) {
+        return fatal(1, format!("error: Refusing to remove the current working directory:\n\t{here}\n\nAborting"));
+      }
       if !kept.is_empty() {
         let mut staged = repo.staged();
         staged.retain(|path, _| !kept.contains(path));
@@ -5281,7 +6135,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   }
   if paths_meant {
     let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
-    let before = put_back(&mut repo, &plain, &paths)?;
+    let before = put_back(&mut repo, &plain, &paths, "checkout --")?;
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));
     }
@@ -5457,6 +6311,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     );
   }
   let [name] = positional("merge", args)[..] else { return unsupported("merge` of anything but one branch") };
+  // Into a branch with no commit there is nothing to merge with, as Git says before it looks for
+  // what was named (eighteenth round).
+  if repo.ws.head.is_none() && has(args, "--no-ff") {
+    return fatal(128, "fatal: Non-fast-forward commit does not make sense into an empty head");
+  }
   // What nv does not look for is refused as everywhere else (third pass: `merge origin` was Git's
   // "not something we can merge"); only what is nothing at all is Git's answer.
   let theirs = match repo.resolve(name) {
@@ -5494,6 +6353,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // a staged file, and the one staged as new and then removed written back).
   if base.is_none() {
     return fatal(128, "fatal: refusing to merge unrelated histories");
+  }
+  // Nor is what is staged looked at where only a fast-forward is asked for and none can be had
+  // (eighteenth round: refused for the staged files, with exit 2).
+  if has(args, "--ff-only") && !ahead.contains(&ours) {
+    return fatal(128, "fatal: Not possible to fast-forward, aborting.");
   }
   // A fast-forward is a checkout: what is staged stays staged, unless the move has to write it.
   // There, what is staged has to be what the move brings, or Git will not move.
@@ -5558,8 +6422,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   if ahead.contains(&ours) && !has(args, "--no-ff") {
     // Nothing of ours that they lack: the branch just moves to where they are. What was staged
-    // as they have it is, once there, no longer a difference from HEAD.
-    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, &[], "merge") {
+    // as they have it is, once there, no longer a difference from HEAD, and is left on disk as
+    // it is, edited or not, as by a switch (twenty-first round: an edit on top was refused as a
+    // change in the way).
+    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &[], &brought_as_staged, "merge") {
       Ok(planned) => planned,
       Err(refusal) => {
         // Git says where it is going before it finds what is in the way.
@@ -5643,7 +6509,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         // A driver the configuration defines is given the file whatever it holds, as Git gives it.
         let how = crate::drivers::merge_of(&repo.ws.root, path);
         let driven = matches!(how, crate::union::Merge::Driver(ref d) if crate::drivers::command(&repo.ws.root, d).is_some());
-        let content = if ours.id == theirs.id {
+        // A side that changed the mode alone takes the other's content, as Git's merge does
+        // before it looks at what a file holds: nothing to merge and nothing said (twentieth round:
+        // a binary file conflicted).
+        let content = if ours.id == theirs.id || base.id == ours.id {
+          Some(t.to_vec())
+        } else if base.id == theirs.id {
           Some(o.to_vec())
         } else if (binary && !driven) || how == crate::union::Merge::Binary {
           // What holds no lines, or is said not to be merged (`-merge`, `binary`, `merge=binary`):
@@ -5733,7 +6604,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     their_changes.retain(|(path, _)| !marked.iter().any(|(p, _)| p == path));
     let states = repo.states_of_tracked()?;
     let touched = their_changes.iter().map(|(p, _)| p).chain(marked.iter().map(|(p, _)| p));
-    let in_the_way: Vec<String> = touched.filter(|p| states.contains_key(*p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    let in_the_way: Vec<String> =
+      touched.filter(|p| overwrites_in(&repo.ws.root, &states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     if !in_the_way.is_empty() {
       return fatal(
         2,
@@ -5743,12 +6615,15 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         ),
       );
     }
-    let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
+    // What nv does not track, in the way of their files and of the ones with both versions in
+    // them alike: found before the first is written.
+    let mut writes = their_changes.clone();
+    writes.extend(
+      marked.iter().map(|(path, bytes)| (path.clone(), Some(Entry { mode: 0o100644, id: crate::store::object_id(Kind::Blob, bytes) }))),
+    );
+    let blocking = workspace::blocked(&mut repo.store, &repo.ws, &writes)?;
     if !blocking.is_empty() {
-      return fatal(
-        1,
-        format!("error: The following untracked working tree files would be overwritten by merge:\n\t{}\nAborting", blocking.join("\n\t")),
-      );
+      return untracked_stop_a_merge(&blocking);
     }
     say_merged();
     // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
@@ -5772,8 +6647,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A tracked file the merge has to write that was changed here and not committed: Git will not
   // start. An untracked one in the way is the next check's.
   let states = repo.states_of_tracked()?;
-  let in_the_way: Vec<String> =
-    their_changes.iter().map(|(p, _)| p).filter(|p| states.contains_key(*p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+  let in_the_way: Vec<String> = their_changes
+    .iter()
+    .map(|(p, _)| p)
+    .filter(|p| overwrites_in(&repo.ws.root, &states, p))
+    .map(|p| String::from_utf8_lossy(p).into_owned())
+    .collect();
   if !in_the_way.is_empty() {
     return fatal(
       2,
@@ -5788,10 +6667,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if given_message(args).is_some_and(|given| given.is_empty()) {
     let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
     if !blocking.is_empty() {
-      return fatal(
-        1,
-        format!("error: The following untracked working tree files would be overwritten by merge:\n\t{}\nAborting", blocking.join("\n\t")),
-      );
+      return untracked_stop_a_merge(&blocking);
     }
     say_merged();
     let mut planned = stopped_merge(&mut repo, &their_changes)?;
@@ -5799,7 +6675,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     carry(&mut repo, planned)?;
     return fatal(1, "error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.");
   }
-  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge") {
+  let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
+  if !blocking.is_empty() {
+    return untracked_stop_a_merge(&blocking);
+  }
+  let mut planned = match workspace::apply_plan(&mut repo.store, &repo.ws, &their_changes, "merge", true) {
     Ok(planned) => planned,
     Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
   };
@@ -5845,9 +6725,38 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
   paths.dedup();
   let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
   let states = repo.states_of(found.clone(), &[Vec::new()])?;
+  // A file the merge staged and that was edited since: Git's `reset --merge` will not write over
+  // it, and names the first of the last commit's files, else the first of the others (twentieth
+  // round: nv put them back and the edits were gone). One the merge left both sides in is the
+  // merge's to put back, whatever it holds; one that is gone has nothing to lose.
+  let edited = |in_head: bool| {
+    paths.iter().find(|path| {
+      states.get(*path).is_some_and(|state| {
+        !state.unmerged && state.head.is_some() == in_head && state.staged().is_some() && matches!(state.unstaged(), Some('M' | 'T'))
+      })
+    })
+  };
+  if let Some(path) = edited(true).or_else(|| edited(false)) {
+    return fatal(
+      128,
+      format!(
+        "error: Entry '{}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD'.",
+        String::from_utf8_lossy(path)
+      ),
+    );
+  }
   let going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
-  let blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &found)?;
+  let mut blocking = workspace::hard_reset_blocked(&mut repo.store, &repo.ws, repo.ws.head, &going, &found)?;
+  // A file the index let go of and the commit has, on disk now: Git takes it for the user's, not the
+  // merge's, and will not write the commit's over it whatever it holds.
+  for path in &paths {
+    let let_go = states.get(path).is_some_and(|state| state.head.is_some() && state.index.is_none() && !state.unmerged);
+    if let_go && std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok() {
+      blocking.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  blocking.sort();
   if let Some(first) = blocking.first() {
     return fatal(
       128,
@@ -5957,6 +6866,32 @@ fn unset(repo: &Repo, args: &[&str]) -> Res<i32> {
 }
 
 fn config(repo: Repo, args: &[&str]) -> Res<i32> {
+  // The forms a Git later than 2.43 names in its hints (`config set <key> <value>`, `config get
+  // <key>`, `config unset <key>`) are the older ones under other words: no key is one word, so
+  // none of the three is ever a key. Mixed with the older actions, they are not spoken.
+  if let Some(verb) = positional("config", args).first().copied().filter(|v| matches!(*v, "set" | "get" | "unset")) {
+    if has(args, "--get") || has(args, "--unset") {
+      return unsupported(format_args!("config {}", args.join(" ")));
+    }
+    let mut rest: Vec<&str> = Vec::with_capacity(args.len());
+    let mut taken = false;
+    for arg in args {
+      if !taken && *arg == verb {
+        taken = true;
+        continue;
+      }
+      rest.push(arg);
+    }
+    let keys = positional("config", &rest).len();
+    return match (verb, keys) {
+      ("set", 2) | ("get", 1) => config(repo, &rest),
+      ("unset", 1) => {
+        rest.insert(0, "--unset");
+        unset(&repo, &rest)
+      }
+      _ => unsupported(format_args!("config {}", args.join(" "))),
+    };
+  }
   if has(args, "--unset") {
     return unset(&repo, args);
   }

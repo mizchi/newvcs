@@ -39,11 +39,14 @@ the files. Build output and anything else nv does not track stays put.
 
 A `<dir>` may be the top of a workspace or any directory inside it, and
 paths given to `nv record` are told from that directory. Only paths inside
-the workspace are taken: not `../x`, not an absolute path elsewhere, not a
-relative path through a directory that is a symbolic link. An absolute path
-is resolved first: `/workspace/link/f`, where `link` leads to `real` inside
-the workspace, is recorded as `real/f`, and one whose link leads out of the
-workspace is refused. A path that begins with
+the workspace are taken: not `../x`, not an absolute path elsewhere. An
+absolute path is resolved first: `/workspace/link/f`, where `link` leads to
+`real` inside the workspace, is recorded as `real/f`, and one whose link
+leads out of the workspace is refused. A relative path through a directory
+that is a symbolic link answers for the link (`link`), and for where it
+leads when that is in the workspace (`real/f`); nothing the link leads to
+outside the workspace is read. A path whose directories are gone is taken
+as it is named. A path that begins with
 `-` is taken for an option and refused, as Git takes it: given after `--`
 (`nv record <dir> -- -n`), or as `./-n`, it is a path.
 
@@ -74,9 +77,13 @@ before it is used. A bit that changed on disk is a refusal that names the
 object, not a file restored with other bytes in it; `nv verify` checks
 every object this way before it compares ids with Git's.
 
-`nv status` lists what no snapshot has yet. It also says, without listing,
-how many paths are recorded and not yet published (`nv since <dir> base`
-lists those), and whether Git has moved since nv last looked.
+`nv status` lists what is not committed, against the last commit, whether
+a snapshot, a watcher or a hook recorded it or not: with a watcher running
+it is not empty after every write, and an agent does not take it for
+nothing to commit. It says, without listing, how many of those are
+recorded and wait only to be published, and whether Git has moved since nv
+last looked. `nv status <dir> --unrecorded` lists only what no snapshot
+has yet, which is how to see that the writes were all reported.
 
 There are three ways to look for what changed, and a command says which:
 
@@ -192,9 +199,19 @@ directories it lists), so each snapshot brought on the next. Measured on a
 builds, before and after it takes only writes: idle, 258 and 0 ticks of
 CPU in 3 s; `nv since --recorded` after a write, 98 and 33 ms (median of
 11), where the same command walking the tree takes 6 to 7 ms. The 25 ms
-left over is the quiet the watcher waits for before it says it has caught
-up, which on Linux, where inotify keeps events in order, may be more than
-is needed.
+left over was the quiet the watcher waited for before it said it had
+caught up. On Linux inotify keeps the events of every directory in one
+queue, in the order the writes were made, and `notify` hands them on in
+that order: once the watcher reads the event of a question, the events of
+every write made before it are read too, so it answers then, without
+waiting for a pause (on macOS, where FSEvents keeps no order, it still
+waits for one). A write followed at once by `nv since --recorded`, 200
+files, a 4-core Linux VM: 32.1 ms before, 6.4 ms after (median of 40;
+release build before, the `fast` profile after). A file written every
+5 ms no longer keeps such a command waiting to its two-second limit and
+then walking. Checked against a walk after each of 100 bursts of up to
+2,000 writes, removals, directory renames and writes from other
+processes: no difference.
 
 ### Checkpoints: what the tests passed on
 
@@ -239,6 +256,17 @@ A key `nv.toml` does not have (`afetr`, `[commit] eahc`), an empty
 `run`, `auto = "yes"` or a timeout that is not a whole number of seconds
 is refused, naming it, by every command that reads the file.
 
+An `nv.toml` written by a `sync` or a `clone`, with commands in it, is
+another writer's, and nothing of it runs here until this one has read it
+and said so with `nv trust <dir>`, which prints the commands it now lets
+run. Until then the arrival says so on stderr; `nv commit`, `nv
+checkpoint` and the like refuse, naming `nv trust`; and what runs behind
+the writer (`auto`, `[commit] each`) does not start. A file the writer
+edits itself needs nothing. The commands of an `nv.toml` that came in
+through Git (`nv git clone`, a `git pull` beside Git) are not held: Git
+itself would run none of them, and nv runs them as a `Makefile` would be
+run, by whoever works in the directory (`limitations.md`).
+
 `nv commit <dir>` with no message then publishes that state under the
 drafted message. A message given is used instead. Either way, where
 conditions are declared, the state must pass them first: a state they
@@ -258,6 +286,13 @@ file, even with the same bytes, makes every run of it prove nothing (the
 runner gives up after its twenty rounds); and a file that was not tracked,
 made and removed again during a run with nothing reporting either, is not
 seen.
+
+A condition runs as `sh -c` under a guard of nv's (`nv condition-step`),
+in a process group of its own with everything it starts. Past its
+`timeout`, or when the runner is stopped by a signal it can act on, the
+group is stopped. When the runner is killed outright (SIGKILL), the guard
+sees it gone within 50 ms and stops the group, itself included: no
+condition goes on running beside the next runner.
 
 With `auto = true` a watcher starts the runs too, after each snapshot that
 recorded something: a writer that only writes files needs neither a hook
@@ -344,7 +379,10 @@ workspace last saw it, from a sync, a push or a fetch, whichever came
 furthest along the ref; `log`, `show`, `diff` and `status` compare with
 it, as Git's do after `git fetch`. `git rebase origin/<ref>` is not
 spoken: nv puts work on the ref's tip as it is now (`pull --rebase`), not
-on a tip fetched earlier.
+on a tip fetched earlier. Beside Git (`nv adopt`) none of this holds:
+`nv git` is Git there, `origin/<ref>` is Git's own remote's, and Git has
+the ref's commits only once `nv sync` brings them; `nv fetch` names the
+tip by the Git id its commit will have.
 
 A `git pull --rebase` that left files with both versions says what comes
 next in Git's verbs: `git add` them and `git rebase --continue`, or

@@ -129,10 +129,75 @@ impl Run {
   }
 }
 
-/// The conditions of the workspace at `root`, or `None` where it declares none.
+/// The conditions of the workspace at `root`, or `None` where it declares none. An `nv.toml`
+/// that came from a server with commands in it, and that the writer has not said they trust
+/// (`nv trust`), is an error: what another writer pushed does not run in this one's workspace
+/// unread (round 18).
 pub fn load(root: &Path) -> Result<Option<Config>> {
   let Ok(text) = std::fs::read_to_string(root.join(FILE)) else { return Ok(None) };
-  parse(&text).map(Some)
+  trusted(root, parse(&text)?).map(Some)
+}
+
+/// The note that `nv.toml` came from a server, and says where from: while it is there, nothing
+/// of what the file declares runs.
+fn arrived_note(root: &Path) -> PathBuf {
+  root.join(workspace::META).join("config-arrived")
+}
+
+/// Whether a config runs anything: conditions, or a command that writes a message.
+fn runs_commands(config: &Config) -> bool {
+  !config.checks.is_empty() || config.message.is_some() || config.body.is_some()
+}
+
+fn trusted(root: &Path, config: Config) -> Result<Config> {
+  if !runs_commands(&config) {
+    return Ok(config);
+  }
+  match std::fs::read_to_string(arrived_note(root)) {
+    Ok(from) => Err(format!(
+      "{FILE} came from {} with commands in it, and nothing of it runs until it is read: read it, then `nv trust {}`",
+      from.trim(),
+      root.display()
+    )),
+    Err(_) => Ok(config),
+  }
+}
+
+/// Before an arrival from `url` writes `nv.toml`: the file is held until the writer trusts it.
+/// Noted before the file is written, so that a kill in between errs towards holding it.
+pub fn hold_arriving(root: &Path, url: &str) -> Result<()> {
+  crate::write_whole(&arrived_note(root), format!("{url}\n"))
+}
+
+/// After an arrival wrote `nv.toml`: held only if it runs something. What it says to the writer,
+/// if anything.
+pub fn arrived(root: &Path) -> Option<String> {
+  let from = std::fs::read_to_string(arrived_note(root)).ok()?;
+  let runs = std::fs::read_to_string(root.join(FILE)).is_ok_and(|text| parse(&text).map_or(true, |c| runs_commands(&c)));
+  if !runs {
+    let _ = std::fs::remove_file(arrived_note(root));
+    return None;
+  }
+  Some(format!(
+    "{FILE} came from {} with commands in it: nothing of it runs until you have read it and said `nv trust {}`",
+    from.trim(),
+    root.display()
+  ))
+}
+
+/// The writer has read `nv.toml` and lets it run: the commands it declares, one per line.
+pub fn trust(root: &Path) -> Result<Vec<String>> {
+  let text = std::fs::read_to_string(root.join(FILE)).unwrap_or_default();
+  let config = parse(&text)?;
+  match std::fs::remove_file(arrived_note(root)) {
+    Ok(()) => {}
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => return Err(format!("cannot remove {}: {e}", arrived_note(root).display())),
+  }
+  let mut commands: Vec<String> = config.checks.iter().map(|c| format!("checks.{}: {}", c.name, c.run)).collect();
+  commands.extend(config.message.iter().map(|h| format!("message: {}", h.run)));
+  commands.extend(config.body.iter().map(|h| format!("body: {}", h.run)));
+  Ok(commands)
 }
 
 /// The conditions a recorded state declares: its own `nv.toml`, as the store has it; where it has
@@ -143,7 +208,7 @@ fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
   let Some(tree) = root_of(store, state)? else { return unrecorded() };
   let Some(entry) = crate::manifest::lookup(store, tree, FILE.as_bytes())?.filter(|e| !e.is_dir()) else { return unrecorded() };
   let bytes = store.get(&entry.id)?.ok_or_else(|| format!("{FILE} of the state is not in the store"))?;
-  parse(&String::from_utf8_lossy(&bytes))
+  trusted(root, parse(&String::from_utf8_lossy(&bytes))?)
 }
 
 fn parse(text: &str) -> Result<Config> {
@@ -295,9 +360,12 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
       continue;
     }
     let log = std::fs::File::create(dir.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
-    let mut command = std::process::Command::new("sh");
+    // Through a guard of its own, in the condition's process group: a runner killed outright
+    // (SIGKILL, which it cannot act on) leaves nothing of the condition running behind it.
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command
-      .arg("-c")
+      .arg("condition-step")
+      .arg(std::process::id().to_string())
       .arg(&check.run)
       .current_dir(root)
       .env("NV_STATE", hex(&state))
@@ -338,12 +406,15 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     }
     let line = |(name, outcome, _): &(String, Outcome, Duration)| format!("{name} {outcome:?}\n");
     let said: String = run.results.iter().map(line).collect();
-    crate::write_whole(&dir.join(hex(&state)), &said)?;
-    // And under its files: a commit of the same files, made again, passed as well.
+    // Under its files first: a commit of the same files, made again, passed as well. What a
+    // commit trusts, to run nothing again, is written last, so that a run killed between the two
+    // is run again rather than taken for passed where nothing else says so.
     let mut store = Store::open(&ws.store)?;
     if let Some(tree) = root_of(&mut store, &state)? {
-      crate::write_whole(&dir.join(format!("tree-{}", hex(&tree))), said)?;
+      crate::write_whole(&dir.join(format!("tree-{}", hex(&tree))), &said)?;
     }
+    crate::limits::die_at("run-said");
+    crate::write_whole(&dir.join(hex(&state)), said)?;
   }
   Ok(run)
 }
@@ -440,7 +511,26 @@ pub fn commit_checkpoint(root: &Path, config: &Config, state: &Id, author: &str)
     }
     _ => *state,
   };
-  let made = workspace::commit_state(&mut store, &mut ws, files, rest, author)?;
+  // Beside a Git repository it is Git that commits, from the files: only a state that is still
+  // what they are can be committed there, and it is, by Git's rules as any commit made there is.
+  let made = if crate::colocated::shared(root) {
+    let now = match ws.head {
+      Some(head) => root_of(&mut store, &head)? == root_of(&mut store, state)?,
+      None => false,
+    };
+    if !now {
+      return Err(
+        "the files have changed since it passed, and beside Git a commit is made from the files: the next state that passes is committed"
+          .to_string(),
+      );
+    }
+    match crate::colocated::commit(&mut store, &mut ws, author, &message, workspace::Look::Recorded)? {
+      Some(_) => ws.base,
+      None => None,
+    }
+  } else {
+    workspace::commit_state(&mut store, &mut ws, files, rest, author)?
+  };
   // Which commit was the runner's own, for a command to say so: a note, nothing depends on it.
   if let Some(id) = made {
     let _ = crate::write_whole(&runs_dir(root).join("committed"), hex(&id).as_bytes());
@@ -1017,6 +1107,51 @@ pub fn start_behind(root: &Path) {
   // A command that ends first leaves the runner to be reaped as any orphan is.
   if let Ok(mut child) = command.spawn() {
     std::thread::spawn(move || child.wait());
+  }
+}
+
+/// Not a command for a person: the guard a condition runs under, the leader of its process group.
+/// It runs the condition with `sh -c` and ends as it ended; and should the runner that started it
+/// be gone (killed outright, so that it could stop nothing), it stops the whole group, itself
+/// included. `args` is the runner's process id and the condition.
+pub fn condition_step(args: &[String]) -> i32 {
+  let [runner, script] = args else {
+    eprintln!("nv: condition-step takes a process id and a condition");
+    return 2;
+  };
+  let Ok(runner) = runner.parse::<i32>() else {
+    eprintln!("nv: condition-step: `{runner}` is not a process id");
+    return 2;
+  };
+  // SAFETY: getppid(2) and kill(2) of this process's own group, which this process leads.
+  let orphaned = || unsafe { libc::getppid() } != runner;
+  let stop_all = || -> ! {
+    unsafe { libc::kill(0, libc::SIGKILL) };
+    std::process::exit(137)
+  };
+  if orphaned() {
+    stop_all();
+  }
+  let mut child = match std::process::Command::new("sh").arg("-c").arg(script).spawn() {
+    Ok(child) => child,
+    Err(e) => {
+      eprintln!("nv: cannot start the condition: {e}");
+      return 127;
+    }
+  };
+  loop {
+    match child.try_wait() {
+      Ok(Some(status)) => {
+        use std::os::unix::process::ExitStatusExt;
+        return status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+      }
+      Ok(None) => {}
+      Err(_) => return 1,
+    }
+    if orphaned() {
+      stop_all();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
   }
 }
 

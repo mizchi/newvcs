@@ -297,7 +297,7 @@ sequenceDiagram
   D->>D: check every commit and path
   D->>D: which of its paths changed since its base?
   D-->>W: updated, rebased, merged or conflict
-  W-->>C: the answer, with the commits since
+  W-->>C: the answer, with the commits since,<br/>and the small contents they name
   C->>C: catch up with what it was told
 ```
 

@@ -722,34 +722,48 @@ pub fn git_hash(kind: &str, bytes: &[u8]) -> GitOid {
   h.finalize().into()
 }
 
-/// `git cat-file --batch`, kept open.
+/// Git's objects, as Git hands them out: read from the file Git wrote an object to where it is
+/// one (as a commit and its files are, just made), and asked of `git cat-file --batch` once one is
+/// not, which is kept open for the rest (mizchi/newvcs#56: starting it was a twelfth of a commit
+/// beside Git).
 pub struct Objects {
-  child: Child,
-  input: ChildStdin,
-  output: BufReader<ChildStdout>,
+  repo: std::path::PathBuf,
+  loose: Option<std::path::PathBuf>,
+  batch: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
 }
 
 impl Objects {
   pub fn open(repo: &Path) -> Result<Objects> {
-    let mut child = git(repo)
-      .args(["cat-file", "--batch"])
-      .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .spawn()
-      .map_err(|e| format!("cannot run git: {e}"))?;
-    let (input, output) = (child.stdin.take().expect("piped"), BufReader::new(child.stdout.take().expect("piped")));
-    Ok(Objects { child, input, output })
+    Ok(Objects { repo: repo.to_path_buf(), loose: loose_objects(repo), batch: None })
   }
 
   pub fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+    if let Some(dir) = &self.loose {
+      match read_loose(dir, oid) {
+        Some(bytes) => return Ok(bytes),
+        // Packed, as the rest of a history is as a rule: Git is asked from now on.
+        None => self.loose = None,
+      }
+    }
     let failed = |e: std::io::Error| format!("cannot read from git: {e}");
-    writeln!(self.input, "{oid}").map_err(failed)?;
+    if self.batch.is_none() {
+      let mut child = git(&self.repo)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+      let (input, output) = (child.stdin.take().expect("piped"), BufReader::new(child.stdout.take().expect("piped")));
+      self.batch = Some((child, input, output));
+    }
+    let (_, input, output) = self.batch.as_mut().expect("started");
+    writeln!(input, "{oid}").map_err(failed)?;
     let mut header = String::new();
-    self.output.read_line(&mut header).map_err(failed)?;
+    output.read_line(&mut header).map_err(failed)?;
     let size: usize =
       header.split_whitespace().nth(2).and_then(|s| s.parse().ok()).ok_or_else(|| format!("git does not have object {oid}"))?;
     let mut bytes = vec![0; size + 1];
-    self.output.read_exact(&mut bytes).map_err(failed)?;
+    output.read_exact(&mut bytes).map_err(failed)?;
     bytes.pop();
     Ok(bytes)
   }
@@ -757,9 +771,48 @@ impl Objects {
 
 impl Drop for Objects {
   fn drop(&mut self) {
-    let _ = self.child.kill();
-    let _ = self.child.wait();
+    if let Some((child, _, _)) = &mut self.batch {
+      let _ = child.kill();
+      let _ = child.wait();
+    }
   }
+}
+
+/// Where a repository keeps its loose objects, if what Git would hand out for an id is surely
+/// what the file of that id holds: `None` where an object may stand in for another
+/// (`refs/replace`), which Git honours and a file does not say.
+fn loose_objects(repo: &Path) -> Option<std::path::PathBuf> {
+  let dot = repo.join(".git");
+  let dir = if dot.is_dir() {
+    dot
+  } else if repo.join("objects").is_dir() && repo.join("HEAD").is_file() {
+    repo.to_path_buf()
+  } else {
+    return None;
+  };
+  let replaced = std::fs::read_dir(dir.join("refs").join("replace")).is_ok_and(|mut entries| entries.next().is_some())
+    || std::fs::read(dir.join("packed-refs")).is_ok_and(|packed| packed.windows(13).any(|w| w == b" refs/replace"));
+  (!replaced).then(|| dir.join("objects"))
+}
+
+/// The object a loose file holds, once it is found to be the one asked for: inflated, its kind
+/// and length as its header says, and hashed to the id it is filed under.
+fn read_loose(dir: &Path, oid: &str) -> Option<Vec<u8>> {
+  let want = unhex(oid).filter(|b| b.len() == 20)?;
+  let file = std::fs::File::open(dir.join(&oid[..2]).join(&oid[2..])).ok()?;
+  let mut all = Vec::new();
+  flate2::read::ZlibDecoder::new(std::io::BufReader::new(file)).read_to_end(&mut all).ok()?;
+  let nul = all.iter().position(|&b| b == 0)?;
+  let header = std::str::from_utf8(&all[..nul]).ok()?;
+  let (kind, size) = header.split_once(' ')?;
+  if !["blob", "tree", "commit", "tag"].contains(&kind) || size.parse::<usize>().ok()? != all.len() - nul - 1 {
+    return None;
+  }
+  if Sha1::digest(&all).as_slice() != want.as_slice() {
+    return None;
+  }
+  all.drain(..=nul);
+  Some(all)
 }
 
 fn oid(hex_text: &str) -> Result<GitOid> {

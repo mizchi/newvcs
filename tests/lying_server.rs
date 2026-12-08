@@ -170,12 +170,16 @@ fn an_answer_to_a_push_that_moves_the_ref_back_is_not_taken() {
     if method != "POST" || !path.contains("/push/") || status != 200 {
       return None;
     }
-    let mut answer: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    // The answer's head, in JSON, or the first frame where contents came with it.
+    let framed_answer = serde_json::from_slice::<serde_json::Value>(bytes).is_err();
+    let head = if framed_answer { frames_of(bytes).into_iter().next()? } else { bytes.to_vec() };
+    let mut answer: serde_json::Value = serde_json::from_slice(&head).ok()?;
     answer["commit"] = serde_json::json!(first);
     answer["commits"] = serde_json::json!([first]);
     answer["seq"] = serde_json::json!(1);
     answer["since"] = serde_json::json!([]);
-    Some((200, serde_json::to_vec(&answer).unwrap()))
+    let head = serde_json::to_vec(&answer).unwrap();
+    Some((200, if framed_answer { framed(&[head]) } else { head }))
   });
   let (code, said) = code_of(&dir, "$NV push b 2>&1");
   assert_ne!(code, 0, "{said}");
@@ -487,7 +491,10 @@ fn a_content_handed_over_compressed_is_held_to_what_was_said_of_it() {
   let lying_frames = |how: How| -> Lie {
     let wanted = wanted.clone();
     Box::new(move |method, path, status, body| {
-      (method == "POST" && path.contains("/fetch/objects") && status == 200).then(|| {
+      // Asked for, or handed over with the commits that name it.
+      let fetched = method == "POST" && path.contains("/fetch/objects");
+      let inlined = method == "GET" && path.contains("/since/") && path.contains("inline=") && frames_of(body).len() == 3;
+      ((fetched || inlined) && status == 200).then(|| {
         let mut parts = frames_of(body);
         assert_eq!(parts.len(), 3, "the head, and the one content's name and bytes");
         assert_eq!(parts[1].len(), 36, "the server hands the content over as a frame");
@@ -536,4 +543,84 @@ fn a_content_handed_over_compressed_is_held_to_what_was_said_of_it() {
   let (code, said) = code_of(&dir, "$NV sync c 2>&1");
   assert_eq!(code, 2, "{said}");
   assert!(!dir.join("c/numbers.txt").exists(), "{said}");
+}
+
+/// Contents handed over with the commits in the answer to `since` are taken only as what a
+/// commit of that answer names, and only under the id they hash to: bytes said to be a file and
+/// not that file are not it, and the file is asked for; bytes no commit names are not kept.
+#[test]
+fn contents_handed_over_with_commits_are_only_what_the_commits_name() {
+  let Some((dir, real)) = setup("inline") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "seq 1 20000 > a/numbers.txt && $NV commit a numbers >/dev/null && $NV push a >/dev/null");
+  let wanted = std::fs::read(dir.join("a/numbers.txt")).unwrap();
+  let junk: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+  let junk_id = object_id(Kind::Blob, &junk);
+  // What the store keeps of contents is in its segment; beside it are copies of files to clone.
+  let store_bytes = |name: &str| std::fs::metadata(dir.join(name).join("objects.seg")).unwrap().len();
+  // The file's bytes changed for others of the same size, under its name; and beside it, a
+  // content of its own name that no commit names.
+  *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+    (method == "GET" && path.contains("/since/") && path.contains("inline=") && status == 200 && frames_of(body).len() == 3).then(|| {
+      let mut parts = frames_of(body);
+      parts[1].truncate(32);
+      parts[2] = vec![b'x'; 300_000];
+      parts.push(junk_id.to_vec());
+      parts.push(junk.clone());
+      (200, framed(&parts))
+    })
+  });
+  ok(&dir, &format!("$NV import seed st-b >/dev/null && $NV checkout st-b HEAD b >/dev/null && $NV remote b {url} main"));
+  let before = store_bytes("st-b");
+  let said = ok(&dir, "NV_TRACE_HTTP=1 $NV sync b 2>&1");
+  assert_eq!(std::fs::read(dir.join("b/numbers.txt")).unwrap(), wanted, "{said}");
+  assert!(said.contains("/fetch/objects"), "the file is asked for: {said}");
+  assert!(store_bytes("st-b") < before + 100_000, "neither the lie nor the junk is kept: {said}");
+}
+
+/// Round 20: a server took a `.gitmodules` whose submodule `url` is an option (the way
+/// submodules were once made to run commands), and every client wrote it, and exported it to
+/// Git. A client holds what a server hands it to what Git's fsck holds it to, before it writes.
+#[test]
+fn a_gitmodules_git_refuses_is_refused_at_a_sync_and_nothing_is_written() {
+  let Some((dir, real)) = setup("modules") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let base = real.split("/t/").next().unwrap().to_string();
+  let through = lying(base, lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  workspace(&dir, "b", &url);
+  let (at, seq) = tip(&real);
+  let content = b"[submodule \"x\"]\n\tpath = x\n\turl = --upload-pack=touch${IFS}pwned\n".to_vec();
+  let parent: Id = newvcs::unhex(&at).unwrap().try_into().unwrap();
+  let commit = Commit {
+    parents: vec![parent],
+    rest: b"author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nmodules\n".to_vec(),
+    changes: vec![(b".gitmodules".to_vec(), Some(Entry { mode: 0o100644, id: object_id(Kind::Blob, &content) }))],
+  };
+  let bytes = commit.encode();
+  let id = hex(&object_id(Kind::Commit, &bytes));
+  let answer = framed(&[b"{}".to_vec(), object_id(Kind::Blob, &content).to_vec(), content]);
+  *lie.lock().unwrap() = Box::new(move |method, path, _, _| {
+    if method == "GET" && path.contains("/since/") {
+      let step = serde_json::json!({ "seq": seq + 1, "id": id, "bytes": hex(&bytes) });
+      return Some((200, serde_json::to_vec(&serde_json::json!({ "tip": id, "seq": seq + 1, "since": [step] })).unwrap()));
+    }
+    if method == "GET" && path.ends_with("/refs/main") {
+      return Some((200, serde_json::to_vec(&serde_json::json!({ "tip": id, "seq": seq + 1 })).unwrap()));
+    }
+    if method == "POST" && path.contains("/fetch/objects") {
+      return Some((200, answer.clone()));
+    }
+    None
+  });
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("fsck") && said.contains(".gitmodules"), "{said}");
+  assert!(!dir.join("b/.gitmodules").exists());
+  ok(&dir, "echo more >> b/README && $NV commit b more >/dev/null");
 }

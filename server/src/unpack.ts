@@ -1,5 +1,5 @@
 // A zstd frame a client sent, to the content it holds (`unpacker/`, a decoder compiled to
-// WebAssembly: 64 KB as `unpacker.wasm`, rebuilt by `pnpm run build:unpacker`).
+// WebAssembly: libzstd, the client's own decoder, 131 KB as `unpacker.wasm`, rebuilt by `pnpm run build:unpacker`).
 //
 // The server never compresses anything. It reads a frame to work out the name of what is in it,
 // to merge it, and to hand it as it is to a client that does not take frames.

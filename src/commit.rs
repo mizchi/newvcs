@@ -189,8 +189,16 @@ impl Commit {
       if entry.is_some_and(|entry| !crate::manifest::mode_ok(entry.mode)) {
         return Err(format!("a commit gives `{}` a mode no file has", String::from_utf8_lossy(&path)));
       }
-      if entry.is_some_and(|entry| crate::manifest::modules_link(path.rsplit(|&b| b == b'/').next().unwrap_or(&path), entry.mode)) {
-        return Err(format!("a commit sets what no tree may have: {}", crate::manifest::modules_link_said(&path)));
+      if entry.is_some_and(|entry| !crate::manifest::gitlink_ok(entry.mode, &entry.id)) {
+        return Err(format!("a commit names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&path)));
+      }
+      // Nor anything but a file where Git reads `.gitmodules` or `.gitattributes`, there or on
+      // the way to the path (round 20: a directory there was taken, and Git's fsck refused it).
+      if let Some(entry) = entry
+        && let Some(said) = crate::fsck::entry_said(&path, path.rsplit(|&b| b == b'/').next().unwrap_or(&path), entry.mode)
+          .or_else(|| crate::fsck::path_said(&path))
+      {
+        return Err(format!("a commit sets what no tree may have: {said}"));
       }
       changes.push((path, entry));
     }
@@ -270,6 +278,26 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
 #[cfg(test)]
 mod tests {
   const TEST_REST: &[u8] = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n";
+
+  /// Another repository's commit is its Git id and twelve zero bytes: other bytes there would be a
+  /// second nv id for one Git commit (seventeenth round), in a commit and in a tree.
+  #[test]
+  fn another_repositorys_commit_is_named_by_its_git_id_alone() {
+    let mut padded = [0x12u8; 32];
+    let commit = |id| Commit {
+      parents: vec![],
+      rest: TEST_REST.to_vec(),
+      changes: vec![(b"sub".to_vec(), Some(crate::manifest::Entry { mode: crate::manifest::MODE_GITLINK, id }))],
+    };
+    assert!(Commit::decode(&commit(padded).encode()).is_err());
+    let mut dir = crate::manifest::Dir::new();
+    dir.insert(b"sub".to_vec(), crate::manifest::Entry { mode: crate::manifest::MODE_GITLINK, id: padded });
+    assert!(crate::manifest::decode(&crate::manifest::encode(&dir)).is_err());
+    padded[20..].fill(0);
+    assert!(Commit::decode(&commit(padded).encode()).is_ok());
+    dir.insert(b"sub".to_vec(), crate::manifest::Entry { mode: crate::manifest::MODE_GITLINK, id: padded });
+    assert!(crate::manifest::decode(&crate::manifest::encode(&dir)).is_ok());
+  }
 
   /// mizchi/newvcs#34: the front of a commit read by itself is what the whole commit says there,
   /// and is refused where the whole commit would be for what stands there.
@@ -499,7 +527,12 @@ mod tests {
   #[test]
   fn a_commit_that_names_a_path_no_tree_may_have_is_refused() {
     let with = |path: &[u8], mode: u32| {
-      Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(path.to_vec(), Some(Entry { mode, id: [1; 32] }))] }.encode()
+      // Another repository's commit is its Git id and twelve zero bytes.
+      let mut id = [1; 32];
+      if mode == crate::manifest::MODE_GITLINK {
+        id[20..].fill(0);
+      }
+      Commit { parents: vec![], rest: TEST_REST.to_vec(), changes: vec![(path.to_vec(), Some(Entry { mode, id }))] }.encode()
     };
     for path in [
       &b""[..],

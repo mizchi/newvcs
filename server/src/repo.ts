@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, pathOk } from "./commit.ts";
+import { type Commit, decode, encode, hex, idOf, MAX_PATH, pathOk, refBeside } from "./commit.ts";
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellNames, type Sql, unspell } from "./live.ts";
 
@@ -223,12 +223,8 @@ export class Repo extends DurableObject<Env> {
       // not two refs (twelfth round).
       if (!at) {
         for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
-          if (other.startsWith(`${ref}/`) || ref.startsWith(`${other}/`)) {
-            throw new Error(`the ref \`${other}\` is here, and Git cannot hold \`${ref}\` beside it: one name is a directory of the other's`);
-          }
-          if (folded(other) === folded(ref)) {
-            throw new Error(`the ref \`${other}\` is here, and \`${ref}\` differs from it only in case: a file system that folds case holds one of them`);
-          }
+          const why = refBeside(ref, other);
+          if (why) throw new Error(why);
         }
       }
 
@@ -342,8 +338,13 @@ export class Repo extends DurableObject<Env> {
         // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
         sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
         if (c.entry?.mode === MODE_DIR) sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
-        this.spell(ref, path, c.entry);
       }
+      // What the commit removes goes before what it sets, as it is one change of the files: in the
+      // order of their paths, `README` set before `readme` removed was refused for a spelling the
+      // commit removes, and `a/y` removed after `a` set took the spelling `a` with the directory
+      // it emptied, letting `A` in beside it (round 18).
+      for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null);
+      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry);
       ids.push(id);
       previous = id;
     });

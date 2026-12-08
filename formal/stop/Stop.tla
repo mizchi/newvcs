@@ -41,6 +41,9 @@ CONSTANTS
               \*  "keep-unstaged" a catching-up that unstages a path the ref changed keeps what was staged
               \*  "staged-refuse" a sync refuses where the ref changed a path that is staged
               \*  "head-first"    a command saves where the workspace stands before the index
+              \*  "index-ahead"   a commit notes what the index is to say before it writes either, and
+              \*                  whoever opens the index while the workspace stands on the commit takes
+              \*                  the note's word for it (`INDEX_AHEAD`, seventeenth round)
 
 VARIABLES
   \* The ref and the way to it.
@@ -50,12 +53,13 @@ VARIABLES
   replies,   \* the server's answers, to workspaces that still wait for them
   \* What a workspace keeps on disk.
   seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  ahead,     \* [W -> what a commit noted the index is to say, on which chain, or None]
   \* What a command has in memory: lost when it is killed.
   pc, waiting,
   \* What the invariants follow, and nothing reads.
   edits, commits, stages, kills, wrote, committed, kept, atom, torn
 
-vars == <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+vars == <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard, ahead,
           pc, waiting, edits, commits, stages, kills, wrote, committed, kept, atom, torn>>
 
 Tip == Len(hist)
@@ -63,8 +67,16 @@ HeadTree(s) == HeadTreeIn(hist, s)
 IndexTree(s) == IndexTreeIn(hist, s)
 Plan(s, tip) == PlanIn(hist, s, tip)
 
+\* The index as whoever opens it reads it: what a commit noted, while the workspace stands on it.
+\* The index file holds what a commit would have (it is a tree, as Git's is); `index` holds it as
+\* what differs from where the workspace stands, None where nothing does.
+IndexOf(w) == IF ahead[w] # None /\ chain[w] = ahead[w].chain THEN ahead[w].index ELSE index[w]
+
+\* A tree as an index on a commit whose tree is `ht`: None where they agree.
+Rel(t, ht) == [p \in P |-> IF Same(t[p], ht[p]) THEN None ELSE t[p]]
+
 \* A workspace as it is on disk: what a kill leaves, and what the implementation is compared with.
-Snap(w) == [seen |-> seen[w], chain |-> chain[w], disk |-> disk[w], index |-> index[w],
+Snap(w) == [seen |-> seen[w], chain |-> chain[w], disk |-> disk[w], index |-> IndexOf(w),
             unsettled |-> unsettled[w], stop |-> stop[w]]
 
 ---------------------------------------------------------------------------
@@ -84,6 +96,7 @@ Init ==
   /\ arriving = [w \in W |-> None]
   /\ undoing = [w \in W |-> None]
   /\ unheard = [w \in W |-> 0]
+  /\ ahead = [w \in W |-> None]
   /\ pc = [w \in W |-> None]
   /\ waiting = [w \in W |-> None]
   /\ edits = [w \in W |-> 0]
@@ -97,7 +110,7 @@ Init ==
   /\ torn = {}
 
 \* No command under way, and no note of one cut short: what an ordinary command needs.
-Free(w) == pc[w] = None /\ waiting[w] = None /\ arriving[w] = None /\ undoing[w] = None
+Free(w) == pc[w] = None /\ waiting[w] = None /\ arriving[w] = None /\ undoing[w] = None /\ ahead[w] = None
 
 \* The server serves one push at a time and a workspace runs one command at a time; a step of a
 \* command is one write. Steps of different workspaces interleave.
@@ -118,7 +131,7 @@ Edit(w, p, l) ==
         /\ wrote' = wrote \cup {[n |-> n, over |-> {x.n : x \in Plain(old)} \cup UNION {Over(x.n) : x \in Plain(old)}]}
         /\ unsettled' = [unsettled EXCEPT ![w] = IF Marked(f) THEN @ ELSE @ \ {p}]
   /\ edits' = [edits EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, index, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, index, stop, standing, arriving, undoing, unheard,
                  pc, waiting, commits, stages, kills, committed, kept, atom, torn>>
 
 ---------------------------------------------------------------------------
@@ -131,7 +144,7 @@ Stage(w, p) ==
   /\ ~Same(disk[w][p], IndexTree(Snap(w))[p])
   /\ index' = [index EXCEPT ![w][p] = IF Same(disk[w][p], HeadTree(Snap(w))[p]) THEN None ELSE disk[w][p]]
   /\ stages' = [stages EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, unsettled, stop, standing, arriving, undoing, unheard,
                  pc, waiting, edits, commits, kills, wrote, committed, kept, atom, torn>>
 
 Record(w, ch) == {<<w, p, l, ch[p][l]>> : p \in DOMAIN ch, l \in L}
@@ -160,28 +173,52 @@ CommitStart(w, all) ==
      IN /\ DOMAIN ch # {}
         /\ \A p \in DOMAIN ch : ~Marked(ch[p])
         /\ completes \/ Len(chain[w]) < 2
-        /\ pc' = [pc EXCEPT ![w] = [cmd |-> "commit", step |-> 1, goal |-> goal, ch |-> ch]]
+        /\ pc' = [pc EXCEPT ![w] = [cmd |-> "commit", step |-> IF "index-ahead" \in Design THEN 0 ELSE 1, goal |-> goal, ch |-> ch]]
         /\ atom' = [atom EXCEPT ![w] = [before |-> s, goal |-> goal, edited |-> {}]]
   /\ commits' = [commits EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  waiting, edits, stages, kills, wrote, committed, kept, torn>>
 
+\* Steps: (with "index-ahead") the note of what the index is to say; where the workspace stands and
+\* the index, in the order "head-first" says; (with "index-ahead") the note removed. Each write is
+\* of the file as it is: the index file holds a tree, so written before the workspace stands on the
+\* commit it says the commit's tree as staged on the commit before, and left as it was when the
+\* workspace moves it says what the commit before had as staged on the commit.
 CommitStep(w) ==
   /\ pc[w] # None /\ pc[w].cmd = "commit"
   /\ LET g == pc[w].goal
-         first == IF "head-first" \in Design THEN 1 ELSE 2
-     IN IF pc[w].step = first
-        THEN /\ chain' = [chain EXCEPT ![w] = g.chain]
-             /\ stop' = [stop EXCEPT ![w] = g.stop]
-             \* The commit is made when it is where the workspace stands.
-             /\ committed' = committed \cup Record(w, pc[w].ch)
-             /\ UNCHANGED index
-        ELSE /\ index' = [index EXCEPT ![w] = g.index]
-             /\ UNCHANGED <<chain, stop, committed>>
-  /\ pc' = [pc EXCEPT ![w] = IF @.step = 2 THEN None ELSE [@ EXCEPT !.step = 2]]
-  /\ atom' = [atom EXCEPT ![w] = IF pc[w].step = 2 THEN None ELSE @]
+         k == pc[w].step
+         raw == [seen |-> seen[w], chain |-> chain[w], index |-> index[w]]
+         headStep == IF "head-first" \in Design THEN 1 ELSE 2
+         last == IF "index-ahead" \in Design THEN 3 ELSE 2
+     IN /\ IF k = 0
+           THEN /\ ahead' = [ahead EXCEPT ![w] = [chain |-> g.chain, index |-> g.index]]
+                /\ UNCHANGED <<chain, stop, committed, index>>
+           ELSE IF k = 3
+           THEN /\ ahead' = [ahead EXCEPT ![w] = None]
+                /\ UNCHANGED <<chain, stop, committed, index>>
+           ELSE IF k = headStep
+           THEN /\ chain' = [chain EXCEPT ![w] = g.chain]
+                /\ stop' = [stop EXCEPT ![w] = g.stop]
+                \* The commit is made when it is where the workspace stands.
+                /\ committed' = committed \cup Record(w, pc[w].ch)
+                /\ index' = [index EXCEPT ![w] = Rel(IndexTree(raw), HeadTreeIn(hist, g))]
+                /\ UNCHANGED ahead
+           ELSE /\ index' = [index EXCEPT ![w] = Rel(IndexTreeIn(hist, g), HeadTree(raw))]
+                /\ UNCHANGED <<chain, stop, committed, ahead>>
+        /\ pc' = [pc EXCEPT ![w] = IF k = last THEN None ELSE [@ EXCEPT !.step = k + 1]]
+        /\ atom' = [atom EXCEPT ![w] = IF k = last THEN None ELSE @]
   /\ UNCHANGED <<hist, landed, net, replies, seen, disk, unsettled, standing, arriving, undoing, unheard,
                  waiting, edits, commits, stages, kills, wrote, kept, torn>>
+
+\* The next command opens the index with a commit's note left by a kill: taken as said while the
+\* workspace stands on the commit, and the index saved; dropped otherwise.
+TakeAhead(w) ==
+  /\ pc[w] = None /\ ahead[w] # None
+  /\ index' = [index EXCEPT ![w] = IndexOf(w)]
+  /\ ahead' = [ahead EXCEPT ![w] = None]
+  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, unsettled, stop, standing, arriving, undoing, unheard,
+                 pc, waiting, edits, commits, stages, kills, wrote, committed, kept, atom, torn>>
 
 ---------------------------------------------------------------------------
 (* An arrival: a sync, or the catching-up of a push that landed on a newer *)
@@ -208,14 +245,14 @@ Sync(w) ==
   /\ Tip > seen[w]
   /\ "staged-refuse" \in Design => Plan(Snap(w), Tip).unstaged = {}
   /\ ArriveBegin(w, Tip, "sync")
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  waiting, edits, commits, stages, kills, wrote, committed, kept, torn>>
 
 \* The next command finds an arrival cut short and finishes it from what was noted. With
 \* "keep-edits", a file edited since, which is neither what the arrival went from nor where it goes,
 \* is recorded first.
 ArriveResume(w) ==
-  /\ pc[w] = None /\ waiting[w] = None /\ undoing[w] = None
+  /\ pc[w] = None /\ waiting[w] = None /\ undoing[w] = None /\ ahead[w] = None
   /\ arriving[w] # None
   /\ LET a == arriving[w]
          edited == {p \in P : ~Same(disk[w][p], a.from.disk[p]) /\ ~Same(disk[w][p], a.goal.disk[p])}
@@ -223,7 +260,7 @@ ArriveResume(w) ==
         /\ kept' = IF "keep-edits" \in Design
                    THEN [kept EXCEPT ![w] = @ \cup UNION {UNION {Plain(v) : v \in Vals(disk[w][p])} : p \in edited}]
                    ELSE kept
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  waiting, edits, commits, stages, kills, wrote, committed, atom, torn>>
 
 ArriveStep(w) ==
@@ -262,7 +299,7 @@ ArriveStep(w) ==
            /\ pc' = [pc EXCEPT ![w] = None]
            /\ UNCHANGED <<seen, chain, disk, index, unsettled, stop, standing, unheard, kept>>
   /\ atom' = [atom EXCEPT ![w] = IF pc[w].step = 3 THEN None ELSE @]
-  /\ UNCHANGED <<hist, landed, net, replies, undoing, waiting, edits, commits, stages, kills, wrote, committed, torn>>
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, undoing, waiting, edits, commits, stages, kills, wrote, committed, torn>>
 
 ---------------------------------------------------------------------------
 (* `nv restore <dir> before-sync` / `git rebase --abort`: the workspace as *)
@@ -282,11 +319,11 @@ UndoBegin(w) ==
         /\ pc' = [pc EXCEPT ![w] = [cmd |-> "undo", step |-> IF "undo-note" \in Design THEN 0 ELSE 1,
                                      goal |-> g, from |-> s, todo |-> P]]
         /\ atom' = [atom EXCEPT ![w] = [before |-> s, goal |-> g, edited |-> {}]]
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  waiting, edits, commits, stages, kills, wrote, committed, torn>>
 
 UndoResume(w) ==
-  /\ pc[w] = None /\ waiting[w] = None /\ arriving[w] = None
+  /\ pc[w] = None /\ waiting[w] = None /\ arriving[w] = None /\ ahead[w] = None
   /\ undoing[w] # None
   /\ LET u == undoing[w]
          edited == {p \in P : ~Same(disk[w][p], u.from.disk[p]) /\ ~Same(disk[w][p], u.goal.disk[p])}
@@ -294,7 +331,7 @@ UndoResume(w) ==
         /\ kept' = IF "keep-edits" \in Design
                    THEN [kept EXCEPT ![w] = @ \cup UNION {UNION {Plain(v) : v \in Vals(disk[w][p])} : p \in edited}]
                    ELSE kept
-  /\ UNCHANGED <<hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  waiting, edits, commits, stages, kills, wrote, committed, atom, torn>>
 
 UndoStep(w) ==
@@ -327,7 +364,7 @@ UndoStep(w) ==
            /\ pc' = [pc EXCEPT ![w] = None]
            /\ UNCHANGED <<seen, chain, disk, index, unsettled, stop, standing>>
   /\ atom' = [atom EXCEPT ![w] = IF pc[w].step = 3 THEN None ELSE @]
-  /\ UNCHANGED <<hist, landed, net, replies, arriving, unheard, waiting, edits, commits, stages, kills, wrote, committed, kept, torn>>
+  /\ UNCHANGED <<ahead, hist, landed, net, replies, arriving, unheard, waiting, edits, commits, stages, kills, wrote, committed, kept, torn>>
 
 ---------------------------------------------------------------------------
 (* Pushing.                                                                *)
@@ -343,7 +380,7 @@ Push(w) ==
         /\ waiting' = [waiting EXCEPT ![w] = sent]
   /\ unheard' = [unheard EXCEPT ![w] = Len(chain[w])]
   /\ standing' = [standing EXCEPT ![w] = None]
-  /\ UNCHANGED <<hist, landed, replies, seen, chain, disk, index, unsettled, stop, arriving, undoing,
+  /\ UNCHANGED <<ahead, hist, landed, replies, seen, chain, disk, index, unsettled, stop, arriving, undoing,
                  pc, edits, commits, stages, kills, wrote, committed, kept, atom, torn>>
 
 Answer(r, status, pos) ==
@@ -369,13 +406,13 @@ Serve(r) ==
                      /\ hist' = hist \o new
                      /\ landed' = landed \cup {<<r.sent, Len(hist) + n>>}
                      /\ Answer(r, "ok", Len(hist) + n)
-  /\ UNCHANGED <<seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  pc, waiting, edits, commits, stages, kills, wrote, committed, kept, atom, torn>>
 
 \* The answer: landed, and the workspace catches up to where it landed; refused, and nothing changes
 \* but that the push is heard.
 Hear(w) ==
-  /\ pc[w] = None
+  /\ pc[w] = None /\ ahead[w] = None
   /\ \E r \in replies :
        /\ r.w = w /\ r.sent = waiting[w]
        /\ replies' = replies \ {r}
@@ -385,7 +422,7 @@ Hear(w) ==
                /\ UNCHANGED unheard
           ELSE /\ unheard' = [unheard EXCEPT ![w] = 0]
                /\ UNCHANGED <<pc, atom>>
-  /\ UNCHANGED <<hist, landed, net, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing,
+  /\ UNCHANGED <<ahead, hist, landed, net, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing,
                  edits, commits, stages, kills, wrote, committed, kept, torn>>
 
 ---------------------------------------------------------------------------
@@ -410,7 +447,7 @@ Kill(w) ==
                 /\ ~SameAs(Snap(w), atom[w].before) /\ ~SameAs(Snap(w), atom[w].goal)
              THEN torn \cup {w} ELSE torn
   /\ atom' = [atom EXCEPT ![w] = None]
-  /\ UNCHANGED <<hist, landed, net, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
+  /\ UNCHANGED <<ahead, hist, landed, net, seen, chain, disk, index, unsettled, stop, standing, arriving, undoing, unheard,
                  edits, commits, stages, wrote, committed, kept>>
 
 Next ==
@@ -419,7 +456,7 @@ Next ==
   \/ \E w \in W : \/ CommitStart(w, TRUE) \/ CommitStart(w, FALSE) \/ CommitStep(w)
                   \/ Sync(w) \/ ArriveResume(w) \/ ArriveStep(w)
                   \/ UndoBegin(w) \/ UndoResume(w) \/ UndoStep(w)
-                  \/ Push(w) \/ Hear(w) \/ Kill(w)
+                  \/ Push(w) \/ Hear(w) \/ Kill(w) \/ TakeAhead(w)
   \/ \E r \in net : Serve(r)
 
 Spec == Init /\ [][Next]_vars
@@ -450,7 +487,7 @@ CommittedWins ==
         holds(f) == \E y \in Plain(f[l]) : y.c = u.c
     IN (x[2] = p /\ x[3] = l /\ u.c # v.c /\ v.n \in Over(u.n)) =>
          \/ holds(disk[w][p])
-         \/ index[w][p] # None /\ holds(index[w][p])
+         \/ IndexOf(w)[p] # None /\ holds(IndexOf(w)[p])
          \/ \E k \in 1..Len(chain[w]) : holds(chain[w][k].tree[p])
          \/ \E y \in kept[w] : y.n = u.n
          \/ \E y \in wrote : u.n \in y.over
@@ -475,7 +512,7 @@ NoWriteLost ==
     LET w == x.n[1]
         here(f) == \E l \in L : \E y \in Plain(f[l]) : y.n = x.n
     IN \/ \E p \in P : here(disk[w][p])
-       \/ \E p \in P : index[w][p] # None /\ here(index[w][p])
+       \/ \E p \in P : IndexOf(w)[p] # None /\ here(IndexOf(w)[p])
        \/ \E k \in 1..Len(chain[w]) : \E p \in P : here(chain[w][k].tree[p])
        \/ \E c \in committed : c[4].n = x.n
        \/ \E y \in kept[w] : y.n = x.n

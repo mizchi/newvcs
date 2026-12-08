@@ -194,6 +194,13 @@ fn busy(root: &Path) -> Option<&'static str> {
   .into_iter()
   .find(|(file, _)| dir.join(file).exists())
   .map(|(_, what)| what)
+  .or_else(|| {
+    // A series of picks or reverts that stopped and was settled has no `*_HEAD` left, and is
+    // under way until `--continue` (round 18): its kind is its next step's, as `git status` says.
+    let todo = std::fs::read_to_string(dir.join("sequencer").join("todo")).ok()?;
+    let next = todo.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    Some(if next.starts_with("revert ") || next.starts_with("r ") { "a revert" } else { "a cherry-pick" })
+  })
 }
 
 /// A lock of Git's that is there: another Git is running, or one was stopped and left it. Git
@@ -211,7 +218,131 @@ fn wait_for_step(root: &Path) -> Result<()> {
   if let Ok(step) = std::fs::File::options().append(true).open(meta(root, "publishing.lock")) {
     crate::limits::lock(&step, "an earlier publishing's commit")?;
   }
+  wait_for_steps_git(root)
+}
+
+/// Where the step of a publishing notes the Git it started, by process id, while that Git runs.
+const STEPS_GIT: &str = "publishing-git";
+
+/// The Git a killed step started goes on without it, and may still make the commit: it is waited
+/// for, for as long as it lives and holds the index nv built for it (round 18: taken for gone, its
+/// commit came after the next command had said none would, and was taken in as Git's own, with
+/// Git's index never brought up to it).
+fn wait_for_steps_git(root: &Path) -> Result<()> {
+  let note = meta(root, STEPS_GIT);
+  let Some(pid) = std::fs::read_to_string(&note).ok().and_then(|text| text.trim().parse::<i32>().ok()) else {
+    return Ok(());
+  };
+  let committing = || {
+    std::fs::read_dir(root.join(".nv")).into_iter().flatten().flatten().any(|entry| {
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      name.starts_with("git-index-publishing.") && name.ends_with(".lock")
+    })
+  };
+  // Alive and not yet holding the copy is waited for too: it is about to read it (model of the
+  // commit beside Git, `wait-git-alive`: the copy was removed under it, and it committed an empty
+  // index, which removed every file). So long as the process is the Git started for this
+  // workspace, not another that took its number.
+  crate::limits::wait_while(&format!("the Git an earlier publishing started (process {pid})"), crate::limits::git_commit(), || {
+    !gone(pid) && (committing() || steps_git(root, pid))
+  })?;
+  let _ = std::fs::remove_file(note);
   Ok(())
+}
+
+/// Whether process `pid` is a Git a publishing step started for this workspace: it has the step's
+/// `NV_PUBLISHING` in its environment where the system says (Linux), or is a `git` committing
+/// where only its command line can be read.
+fn steps_git(root: &Path, pid: i32) -> bool {
+  if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) {
+    let Ok(dir) = std::fs::canonicalize(root) else { return false };
+    let wanted = [b"NV_PUBLISHING=".as_slice(), dir.as_os_str().as_encoded_bytes()].concat();
+    return environ.split(|&b| b == 0).any(|entry| entry == wanted.as_slice());
+  }
+  if Path::new("/proc/self/environ").exists() {
+    return false;
+  }
+  std::process::Command::new("ps")
+    .args(["-o", "command=", "-p", &pid.to_string()])
+    .output()
+    .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().any(|word| word == "commit"))
+}
+
+/// What Git's index lock holds while a publishing of nv's holds it: Git keeps the next index in
+/// that file, and nv nothing, so a lock that says this is nv's, and one that does not is Git's.
+const INDEX_HELD: &[u8] = b"held by nv while it publishes; no Git is writing this\n";
+
+/// Take Git's index lock, as `git commit` holds it while it runs: a `git add` from elsewhere
+/// meanwhile is refused, as Git refuses it, rather than taken and then lost when the index is
+/// brought up to the commit. Let go of by the committing step, or by this guard where no step
+/// was started.
+struct IndexHeld {
+  root: PathBuf,
+  handed: bool,
+}
+
+impl Drop for IndexHeld {
+  fn drop(&mut self) {
+    if !self.handed {
+      let_go_of_index(&self.root);
+    }
+  }
+}
+
+/// The lock is made whole under a name of this process's own and linked into place, which only
+/// one can do: a kill at any moment leaves no lock, or one that says it is nv's.
+fn hold_index(root: &Path) -> Result<IndexHeld> {
+  let dir = root.join(".git");
+  let mine = dir.join(format!("nv-index-held.{}", std::process::id()));
+  std::fs::write(&mine, INDEX_HELD).map_err(|e| format!("cannot take Git's index lock: {e}"))?;
+  let linked = std::fs::hard_link(&mine, dir.join("index.lock"));
+  let _ = std::fs::remove_file(&mine);
+  linked.map_err(|e| match e.kind() {
+    std::io::ErrorKind::AlreadyExists => "Git's lock `.git/index.lock` is there: another Git is running, or one was stopped and left it behind. Nothing was touched.\nOnce no Git is running here, remove it and try again."
+      .to_string(),
+    _ => format!("cannot take Git's index lock: {e}"),
+  })?;
+  Ok(IndexHeld { root: root.to_path_buf(), handed: false })
+}
+
+/// Let go of Git's index lock if it is one nv took.
+fn let_go_of_index(root: &Path) {
+  let dir = root.join(".git");
+  let lock = dir.join("index.lock");
+  if std::fs::read(&lock).is_ok_and(|said| said == INDEX_HELD) {
+    let _ = std::fs::remove_file(&lock);
+  }
+}
+
+/// The copies of Git's index that publishings and looks killed part-way left in `.nv`. Called with
+/// the workspace held and no step of a publishing alive: every publishing's copy is nobody's, and
+/// a look's is once its process is gone, as another may be reading its own.
+fn clear_index_copies(nv_dir: &Path) {
+  for left in std::fs::read_dir(nv_dir).into_iter().flatten().flatten() {
+    let name = left.file_name().to_string_lossy().into_owned();
+    let looker_gone = name.strip_prefix("git-index-looking.").and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone);
+    if name.starts_with("git-index-publishing") || looker_gone {
+      let _ = std::fs::remove_file(left.path());
+    }
+  }
+}
+
+/// Whether the process of this id has ended.
+fn gone(pid: i32) -> bool {
+  // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+  (unsafe { libc::kill(pid, 0) }) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// What a publishing killed while it took Git's index lock left under a name of its own.
+fn clear_index_held(root: &Path) {
+  let dir = root.join(".git");
+  for left in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+    let name = left.file_name();
+    if name.to_str().and_then(|n| n.strip_prefix("nv-index-held.")).and_then(|pid| pid.parse::<i32>().ok()).is_some_and(gone) {
+      let _ = std::fs::remove_file(left.path());
+    }
+  }
 }
 
 pub fn locked(root: &Path) -> Result<()> {
@@ -219,6 +350,10 @@ pub fn locked(root: &Path) -> Result<()> {
     return Ok(());
   }
   wait_for_step(root)?;
+  // A lock on Git's index that a publishing of nv's took and was killed holding: no step of one
+  // is alive now, and the workspace is this command's, so it is nobody's.
+  let_go_of_index(root);
+  clear_index_held(root);
   let dir = root.join(".git");
   let mut locks = vec![PathBuf::from("index.lock"), PathBuf::from("HEAD.lock")];
   if let Some(branch) =
@@ -296,10 +431,33 @@ fn move_to(store: &mut Store, ws: &mut Workspace, target: Option<Id>) -> Result<
   if !crate::git::may_set_filters(&ws.root) {
     return workspace::move_head(store, ws, target);
   }
+  // Git is asked only about the paths the move gives an entry: the others are not asked about
+  // below. After a publishing, Git's commit is what nv recorded, and there are none.
+  let root = |store: &mut Store, id: Option<Id>| match id {
+    Some(id) => root_of(store, &id),
+    None => Ok(None),
+  };
+  let (from, to) = (root(store, ws.head)?, root(store, target)?);
+  let moving: Vec<Vec<u8>> =
+    crate::manifest::diff(store, from, to)?.into_iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| path).collect();
+  if moving.is_empty() {
+    return workspace::move_head(store, ws, target);
+  }
+  // A few are named to Git, which then looks at those alone; many are a look at every file.
+  let named: Vec<std::ffi::OsString> = if moving.len() <= 256 {
+    let listed: Vec<u8> = moving.iter().flat_map(|path| git_name(&ws.root, path).into_iter().chain([0])).collect();
+    literally(&listed)
+      .split(|&b| b == 0)
+      .filter(|spec| !spec.is_empty())
+      .map(|spec| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(spec.to_vec()))
+      .collect()
+  } else {
+    Vec::new()
+  };
   // The paths Git finds changed against its index, and those it has staged: every other is as committed.
   let mut changed = std::collections::HashSet::new();
-  for args in [&["diff-files", "--name-only", "-z"][..], &["diff-index", "--cached", "--name-only", "-z", "HEAD"][..]] {
-    let out = looking(git(&ws.root)).args(args).output().map_err(|e| format!("cannot run git: {e}"))?;
+  for args in [&["diff-files", "--name-only", "-z", "--"][..], &["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"][..]] {
+    let out = looking(git(&ws.root)).args(args).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
     changed.extend(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
   }
   let same = workspace::move_head_trusting(store, ws, target, &|path| !changed.contains(path))?;
@@ -417,7 +575,8 @@ fn differ_from_head(root: &Path, paths: &[&Vec<u8>]) -> Option<std::collections:
   use std::os::unix::ffi::OsStrExt;
   let mut differ = std::collections::HashSet::new();
   for some in paths.chunks(2048) {
-    let out = looking(git(root))
+    let (mut command, _copy) = looking_on_a_copy(root).ok()?;
+    let out = command
       .env("GIT_LITERAL_PATHSPECS", "1")
       .args(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"])
       .args(some.iter().map(|path| std::ffi::OsStr::from_bytes(path)))
@@ -463,6 +622,36 @@ pub fn same_as_committed(store: &mut Store, ws: &Workspace, changed: &[(Vec<u8>,
 fn looking(mut command: std::process::Command) -> std::process::Command {
   command.env("GIT_OPTIONAL_LOCKS", "0");
   command
+}
+
+/// A copy of Git's index for a Git that looks to read, and to write if it will: `git diff HEAD`
+/// refreshes the index it reads and writes it back, `GIT_OPTIONAL_LOCKS` or not (seventeenth
+/// round: a look, and a commit a hook refused, rewrote Git's index). Removed when dropped.
+struct IndexCopy(Option<PathBuf>);
+
+impl Drop for IndexCopy {
+  fn drop(&mut self) {
+    if let Some(copy) = &self.0 {
+      let _ = std::fs::remove_file(copy);
+    }
+  }
+}
+
+/// `looking`, on a copy of Git's index: kept for as long as the copy is.
+fn looking_on_a_copy(root: &Path) -> Result<(std::process::Command, IndexCopy)> {
+  let index = root.join(".git").join("index");
+  let mut command = looking(git(root));
+  let Ok(when) = std::fs::metadata(&index).and_then(|meta| meta.modified()) else { return Ok((command, IndexCopy(None))) };
+  // By its whole path, as Git reads a relative one from where it is started; with the index's
+  // own time, as Git takes a file noted in the second the index was written for racily clean.
+  let copy = std::fs::canonicalize(root).map_err(|e| e.to_string())?.join(".nv").join(format!("git-index-looking.{}", std::process::id()));
+  let guard = IndexCopy(Some(copy.clone()));
+  std::fs::copy(&index, &copy)
+    .and_then(|_| std::fs::File::options().write(true).open(&copy))
+    .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)))
+    .map_err(|e| format!("cannot copy Git's index to {}: {e}", copy.display()))?;
+  command.env("GIT_INDEX_FILE", &copy);
+  Ok((command, guard))
 }
 
 /// Say how the two stand. The exit code is 0 only when they are in step.
@@ -516,6 +705,12 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
   if shared(&ws.root) {
     wait_for_step(&ws.root)?;
     keep_from_cleaning(&ws.root);
+    // What a publishing killed part-way left (seventeenth round, C6: kept until the next one, Git's
+    // index lock refused the user's `git add` meanwhile): no step is alive, and the workspace is
+    // this command's.
+    let_go_of_index(&ws.root);
+    clear_index_held(&ws.root);
+    clear_index_copies(&ws.root.join(".nv"));
   }
   repair(&ws.root)?;
   let Some(state) = drift(ws) else { return Ok(None) };
@@ -531,10 +726,12 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
         None => None,
       };
       // A commit a publishing of nv's made, and did not live to take in: the workspace's own, as
-      // it would have been. Made on where the two last agreed, and on the line Git is on now.
-      let point_git = read_point(&root).and_then(|point| point.git);
+      // it would have been, wherever it was made, as long as it is on the line Git is on now. The
+      // note names the very commit, which nothing but that publishing made (model of the commit
+      // beside Git, `follow-line`: made on a commit the user made while nv prepared, it was taken
+      // for one of Git's).
       let mut own = false;
-      if let (Some(made), Some(theirs)) = (published_on(&root, point_git.as_deref()), id)
+      if let (Some(made), Some(theirs)) = (noted_published(&root), id)
         && let Some(made) = unhex(&made).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|b| store.of_git(&b))
         && holds(store, theirs, made)?
       {
@@ -558,11 +755,23 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
+      let root_of = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
       if ws.head != ws.base {
-        let root_of = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
         let (from, to) = (root_of(store, ws.base)?, root_of(store, ws.head)?);
         for (path, _) in crate::manifest::diff(store, from, to)? {
           let _ = ws.record(&path);
+        }
+      }
+      // And the paths where Git's commit is not what nv took the files for: Git may have moved
+      // without writing them (`git reset --soft`), and they then differ from where it is.
+      // Only where the file is still as nv noted it: one Git wrote as it moved is Git's commit's.
+      if ws.head != id {
+        let (from, to) = (root_of(store, ws.head)?, root_of(store, id)?);
+        let index = ws.load_index();
+        for (path, _) in crate::manifest::diff(store, from, to)? {
+          if workspace::still_as_indexed(ws, &index, &path) {
+            let _ = ws.record(&path);
+          }
         }
       }
       // Git wrote the files as it moved, so only what nv believes has to change.
@@ -602,6 +811,30 @@ pub fn reconcile(root: &Path) -> Result<(i32, String)> {
 /// What the user had staged is the user's. If no commit comes of this, Git's
 /// index is put back exactly as it was found.
 pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<String>> {
+  for _ in 0..crate::limits::PREPARE_TRIES {
+    match commit_once(store, ws, author, message, look) {
+      Err(why) if why == STAGING_MOVED => continue,
+      done => return done,
+    }
+  }
+  Err("Git's index changed each time nv prepared its commit: something is staging files all the while. Nothing was touched, and what nv recorded is kept.".into())
+}
+
+/// What `commit_once` says when Git's index was changed between nv reading what is staged and nv
+/// taking Git's lock on it: prepared again, from what is staged now.
+const STAGING_MOVED: &str = "\0Git's index changed while nv prepared";
+
+/// Which index file Git has, and where HEAD is: Git writes a new file each time, so another write
+/// is another file, whenever it came.
+type IndexSeen = (u64, u64, i64, i64, i64, i64, Option<String>);
+
+fn index_seen(root: &Path) -> Option<IndexSeen> {
+  use std::os::unix::fs::MetadataExt;
+  let meta = std::fs::metadata(root.join(".git").join("index")).ok()?;
+  Some((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), git_head(root).1))
+}
+
+fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<String>> {
   // A merge or a rebase that stopped is Git's to conclude: its index says what is settled and what is
   // not, and a commit made around it would lose that.
   if let Some(what) = busy(&ws.root) {
@@ -610,7 +843,25 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     ));
   }
   locked(&ws.root)?;
-  let (staged_said, staged_list) = staged_in_git(&ws.root)?;
+  // What is staged is read before Git's lock is taken, so that the look at the files does not keep
+  // the user's Git out; the index read is checked again under the lock (twentieth round: a `git
+  // add` between the two went into nv's commit, and the user's staging of it was gone).
+  let seen = index_seen(&ws.root);
+  let (staged_said, staged_list) = match gits_index(&ws.root) {
+    Some(index) if nothing_staged_by_index(store, &ws.root, &index) => (true, Vec::new()),
+    _ => staged_in_git(&ws.root)?,
+  };
+  // A file Git left unmerged with nothing stopped (a `git stash pop`, a `git checkout -m`): Git
+  // commits nothing until it is settled, and neither does nv (twentieth round: the agent's other
+  // change was published beside it).
+  let unmerged: Vec<String> =
+    staged_list.iter().filter(|(status, _)| status == b"U").map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect();
+  if !unmerged.is_empty() {
+    return Err(format!(
+      "these hold a conflict Git's index has not settled: {}\nSettle each, mark it settled with `git add` or `git rm`, and `nv commit` again. Nothing was touched, and what nv recorded is kept.",
+      unmerged.join(", ")
+    ));
+  }
   let staged_paths: std::collections::HashSet<Vec<u8>> = staged_list.iter().map(|(_, path)| path.clone()).collect();
   noted_as_tracked(ws, look, &staged_list)?;
   // A file the user took out of Git (`git rm --cached`) and that Git's rules now leave out: its
@@ -622,12 +873,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // One the rules do not leave out, still on disk: its removal stays staged, the user's, and what
   // nv finds in the file is not published over it (fifteenth round: an edit to it was committed,
   // and the file tracked again).
-  let untracked_by_user: std::collections::HashSet<Vec<u8>> = removed
-    .into_iter()
-    .filter(|path| {
-      !dropped.contains(path) && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_ok_and(|meta| !meta.is_dir())
-    })
-    .collect();
+  let untracked_by_user: std::collections::HashSet<Vec<u8>> =
+    removed.into_iter().filter(|path| !dropped.contains(path) && on_disk(&ws.root, path).is_some_and(|meta| !meta.is_dir())).collect();
   workspace::snapshot(store, ws, author, look)?;
   if ws.head == ws.base && dropped.is_empty() {
     return Ok(None);
@@ -639,9 +886,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     let (from, to) = (tree(store, ws.base)?, tree(store, ws.head)?);
     let gone: Vec<Vec<u8>> = crate::manifest::diff(store, from, to)?
       .into_iter()
-      .filter(|(path, entry)| {
-        entry.is_some_and(|e| !e.is_dir()) && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_err()
-      })
+      .filter(|(path, entry)| entry.is_some_and(|e| !e.is_dir()) && on_disk(&ws.root, path).is_none())
       .map(|(path, _)| path)
       .collect();
     if !gone.is_empty() {
@@ -686,20 +931,24 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // a commit has come of this, and then only to be brought up to it. A process killed at any point,
   // and the Git it started going on without it, leave the user's staging exactly the user's.
   // A commit an earlier publishing started, and did not live to see made, is waited for: one at a time.
-  drop(step_lock(&dir, true));
+  // The lock is kept from here and handed to the step: a command killed after the step started
+  // and before it took the lock itself left a step alive with the lock nobody's, and the next
+  // command went on as if none were (seen on macOS in CI: Git's index left at an older commit's).
+  let step_held = step_lock(&dir, true).map(StepHeld::new);
   repair(&dir)?;
   let index = dir.join(".git").join("index");
   // By its whole path: Git is started inside the directory, and would read a relative one from there.
   // Under a name of this command's own: a Git that an earlier, killed publishing started may still
   // be writing the index that one built.
   let nv_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?.join(".nv");
-  for left in std::fs::read_dir(&nv_dir).into_iter().flatten().flatten() {
-    if left.file_name().to_string_lossy().starts_with("git-index-publishing") {
-      let _ = std::fs::remove_file(left.path());
-    }
-  }
+  clear_index_copies(&nv_dir);
   let own = nv_dir.join(format!("git-index-publishing.{}", std::process::id()));
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
+  let mut index_held = hold_index(&dir)?;
+  if index_seen(&dir) != seen {
+    drop(index_held);
+    return Err(STAGING_MOVED.into());
+  }
   match std::fs::copy(&index, &own) {
     // With the index's own time: Git takes a file whose record is as new as the index file for
     // racily clean, and reads it, comparing times to the second. A copy made later is newer than
@@ -720,6 +969,7 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     }
     Err(e) => return Err(fail("write", e)),
   }
+  crate::limits::die_at("publishing-copied");
   let with_own = |args: &[&str], paths: &[u8]| -> Result<std::process::Output> {
     let mut child = git(&dir)
       .env("GIT_INDEX_FILE", &own)
@@ -738,6 +988,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   let only_ours = staged_said && staged_paths.is_empty();
   // A file the user has staged in part is two decisions in one file: which lines go in is theirs
   // to say, and committing the whole file, or only what they staged, would each unsay one of them.
+  // The new name of a rename the user staged (`git mv x x.log`) that nv's rules leave out, where
+  // nv publishes the old name's going: the rename goes whole, as `git commit` makes it, not as a
+  // removal with the content left staged (round 19).
+  let renamed_to = if only_ours { Vec::new() } else { renamed_out_of_sight(&dir, &staged_list, &changed)? };
   if !only_ours {
     // Of nv's paths, those the user has staged: whether each also differs from the staging is
     // asked of `git status`, which, unlike `git diff`, does not write Git's index to note what it
@@ -746,9 +1000,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .iter()
       .map(|(path, _)| git_name(&dir, path))
       .filter(|path| staged_paths.contains(path))
+      .chain(renamed_to.iter().cloned())
       .map(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec)
       .collect();
-    let mut partly: Vec<String> = Vec::new();
+    let (mut partly, mut unsettled): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for some in candidates.chunks(256) {
       let out = looking(git(&dir))
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -759,14 +1014,28 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       if !out.status.success() {
         return Err(format!("Git would not say what is staged:\n{}", said(&out)));
       }
-      // Each `XY path`: Y is how the file differs from what is staged.
-      partly.extend(
-        out
-          .stdout
-          .split(|&b| b == 0)
-          .filter(|line| line.len() > 3 && line[1] != b' ')
-          .map(|line| String::from_utf8_lossy(&line[3..]).into_owned()),
-      );
+      // Each `XY path`: Y is how the file differs from what is staged. A conflict Git has not seen
+      // settled (`UU`, `AA`, `DD`, or a `U` on either side) is no staging of the user's at all
+      // (seventeenth round: one a `git stash pop` left was called staged in part).
+      // Only the paths asked about: a path that is a directory now names the files under it too
+      // (round 19: one the user marked with `git add -N` under it was called staged in part).
+      for line in out.stdout.split(|&b| b == 0).filter(|line| line.len() > 3) {
+        if !some.iter().any(|asked| asked.as_encoded_bytes() == &line[3..]) {
+          continue;
+        }
+        let path = String::from_utf8_lossy(&line[3..]).into_owned();
+        if line[0] == b'U' || line[1] == b'U' || &line[..2] == b"AA" || &line[..2] == b"DD" {
+          unsettled.push(path);
+        } else if line[1] != b' ' {
+          partly.push(path);
+        }
+      }
+    }
+    if !unsettled.is_empty() {
+      return Err(format!(
+        "these hold a conflict Git's index has not settled: {}\nSettle each, mark it settled with `git add`, and `nv commit` again. Nothing was touched.",
+        unsettled.join(", ")
+      ));
     }
     if !partly.is_empty() {
       return Err(format!(
@@ -774,25 +1043,95 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
         partly.join(", ")
       ));
     }
+    // Staged under a directory that is a file now: Git's index cannot have both, and committing the
+    // file would take what is staged out of it, where it may be its only copy (round 18).
+    // A removal staged there is no copy of anything (round 19: `git rm -r d` and `git add d` of
+    // the file was refused).
+    let mut under: Vec<String> = staged_list
+      .iter()
+      .filter(|(status, _)| status != b"D")
+      .map(|(_, path)| path)
+      .filter(|staged| {
+        changed.iter().any(|(path, entry)| {
+          entry.is_some_and(|e| !e.is_dir()) && {
+            let name = git_name(&dir, path);
+            staged.len() > name.len() && staged.starts_with(&name) && staged[name.len()] == b'/'
+          }
+        })
+      })
+      .map(|path| String::from_utf8_lossy(path).into_owned())
+      .collect();
+    if !under.is_empty() {
+      under.sort();
+      return Err(format!(
+        "these are staged in Git's index under a directory that is a file now, and committing the file would take them out of the index: {}\nCommit or unstage them with Git, and `nv commit` again. Nothing was touched.",
+        under.join(", ")
+      ));
+    }
   }
 
   // What Git's index has of the paths that changed. A path gone from the disk that the index does
   // not have either (the user removed it with Git already) is nothing to add.
   let mut in_index = std::collections::HashSet::new();
-  // `ls-files` reads no list of paths from a file: they are given as arguments, some at a time.
+  // And of those, the ones Git is told to leave as they are (`skip-worktree`, `assume-unchanged`):
+  // Git would not commit an edit of one, and nv does not leave it out unsaid.
+  let mut let_be = Vec::new();
+  // Read from Git's index where nv can read it as Git does; else asked of `ls-files`, which reads
+  // no list of paths from a file: they are given as arguments, some at a time.
+  let gits = gits_index(&dir);
   for some in changed.chunks(256) {
+    if let Some(index) = &gits {
+      for (path, entry) in some {
+        let name = git_name(&dir, path);
+        let Some(found) = index.entry_by_path(bstr::ByteSlice::as_bstr(name.as_slice())) else { continue };
+        let how = if found.flags.contains(gix_index::entry::Flags::SKIP_WORKTREE) {
+          Some("skip-worktree")
+        } else if found.flags.contains(gix_index::entry::Flags::ASSUME_VALID) {
+          Some("assume-unchanged")
+        } else {
+          None
+        };
+        if let Some(how) = how
+          && entry.is_some()
+        {
+          let_be.push(format!("{} ({how})", String::from_utf8_lossy(&name)));
+        }
+        in_index.insert(name);
+      }
+      continue;
+    }
     let names: Vec<std::ffi::OsString> =
       some.iter().map(|(path, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(&dir, path))).collect();
     let known = looking(git(&dir))
       .env("GIT_LITERAL_PATHSPECS", "1")
-      .args(["ls-files", "-z", "--"])
+      .args(["ls-files", "-v", "-z", "--"])
       .args(&names)
       .output()
       .map_err(|e| format!("cannot run git: {e}"))?;
     if !known.status.success() {
       return Err(format!("Git would not say what its index has:\n{}", said(&known)));
     }
-    in_index.extend(known.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec));
+    // Each `<tag> <path>`: `S` for skip-worktree, a small letter for assume-unchanged.
+    for line in known.stdout.split(|&b| b == 0).filter(|line| line.len() > 2) {
+      let path = line[2..].to_vec();
+      let how = match line[0] {
+        b'S' | b's' => Some("skip-worktree"),
+        tag if tag.is_ascii_lowercase() => Some("assume-unchanged"),
+        _ => None,
+      };
+      if let Some(how) = how
+        && some.iter().any(|(changed, entry)| entry.is_some() && git_name(&dir, changed) == path)
+      {
+        let_be.push(format!("{} ({how})", String::from_utf8_lossy(&path)));
+      }
+      in_index.insert(path);
+    }
+  }
+  if !let_be.is_empty() {
+    return Err(format!(
+      "Git is told to leave these as they are, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
+      let_be.join(", ")
+    ));
   }
   // A file Git does not track and its rules leave out is not committed, though nv has it recorded:
   // the user took it out of Git and wrote the rule since.
@@ -824,11 +1163,8 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   // A removal nv recorded of a file that is on disk again and not in Git's index (the user
   // removed it from Git with `git rm --cached`): the removal is the user's, staged by them, and
   // naming the path to `git commit --only` would put the file back in.
-  let held: Vec<String> = changed
-    .iter()
-    .filter(|(path, _)| untracked_by_user.contains(path))
-    .map(|(path, _)| String::from_utf8_lossy(&git_name(&dir, path)).into_owned())
-    .collect();
+  let held_back: Vec<Vec<u8>> = changed.iter().filter(|(path, _)| untracked_by_user.contains(path)).map(|(path, _)| path.clone()).collect();
+  let held: Vec<String> = held_back.iter().map(|path| String::from_utf8_lossy(&git_name(&dir, path)).into_owned()).collect();
   let held_said = format!(
     "these are recorded, and Git's index has their removal staged while the file is still on disk, not tracked: whether they are tracked is the user's to say, and nv does not publish over it: {}\n`git add` them and `nv commit` again to publish what nv recorded, or `git commit` to publish their removal",
     held.join(", ")
@@ -840,7 +1176,9 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       entry.is_some()
         || in_index.contains(&git_name(&dir, path))
         || dropped.contains(path)
-        || std::fs::symlink_metadata(dir.join(workspace::to_path(path))).is_err()
+        // A directory where the file was is no file still there: the removal is published, as the
+        // user staged it (round 19: never published, while `nv status` called it unpublished).
+        || on_disk(&dir, path).is_none_or(|meta| meta.is_dir())
     })
     .collect();
   // Not published, and not nothing: `nv status` says they are recorded and not published, and this says why.
@@ -855,14 +1193,28 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   }
   let to_add: Vec<&Vec<u8>> =
     changed.iter().filter(|(path, entry)| entry.is_some() || in_index.contains(&git_name(&dir, path))).map(|(path, _)| path).collect();
-  let all: Vec<&Vec<u8>> = changed.iter().map(|(path, _)| path).collect();
+  let all: Vec<&Vec<u8>> = changed.iter().map(|(path, _)| path).chain(renamed_to.iter()).collect();
   // How much of the index the commit is: all of it (nothing of the user's staged), the paths given
   // (`commit --only`), or, where a removal of a file still on disk goes in, which `--only` would
   // take back from the disk, these paths over the commit Git is on, made in an index of their own.
   let dropping = changed.iter().any(|(path, entry)| entry.is_none() && dropped.contains(path));
+  // A file, a directory and a link swapped for one another: `--only` cannot be given the paths of
+  // either side (a removal where a directory stands is taken for a repository of its own, one
+  // under a link is beyond it, a file made a directory deeper down is both at once), and the
+  // index is made from the commit Git is on, as for a dropping (round 19).
+  let swapping = changed.iter().any(|(path, entry)| {
+    let under_a_link = path
+      .iter()
+      .enumerate()
+      .filter(|(_, b)| **b == b'/')
+      .any(|(at, _)| std::fs::symlink_metadata(dir.join(workspace::to_path(&path[..at]))).is_ok_and(|meta| meta.is_symlink()));
+    under_a_link
+      || (entry.is_none() && on_disk(&dir, path).is_some_and(|meta| meta.is_dir()))
+      || changed.iter().any(|(other, _)| other.len() > path.len() && other.starts_with(path) && other[path.len()] == b'/')
+  });
   let how = if only_ours {
     "all"
-  } else if dropping {
+  } else if dropping || swapping {
     "these"
   } else {
     "some"
@@ -889,6 +1241,31 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       return Err(format!("Git would not read its commit into an index, and its index is as it was:\n{}", said(&fresh)));
     }
   }
+  // Where all of the index is nv's, the paths Git's index has are staged by the commit itself
+  // (`commit --include`), which writes the index once where `git add` and the commit wrote it
+  // twice; only a file new to Git is added first, as the commit takes no path it does not know.
+  let including: Vec<&Vec<u8>> =
+    if how == "all" { to_add.iter().copied().filter(|path| in_index.contains(&git_name(&dir, path))).collect() } else { Vec::new() };
+  let to_add: Vec<&Vec<u8>> = match how {
+    "all" => to_add.into_iter().filter(|path| !in_index.contains(&git_name(&dir, path))).collect(),
+    // Over the commit Git is on, each removal is taken out by name, before what takes its place
+    // goes in, and nothing gone is named to `git add`, which would look beyond a link for it.
+    "these" => changed.iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| path).collect(),
+    _ => to_add,
+  };
+  let gone: Vec<&Vec<u8>> =
+    changed.iter().filter(|(path, entry)| entry.is_none() && (dropped.contains(path) || how == "these")).map(|(path, _)| path).collect();
+  if how == "these" && !gone.is_empty() {
+    let removed = with_own(&["rm", "-q", "--cached", "--ignore-unmatch"], &listed(&gone))?;
+    if !removed.status.success() {
+      let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
+      let _ = std::fs::remove_file(&own);
+      return Err(format!("Git would not take the removals, and its index is as it was:\n{}", said(&removed)));
+    }
+  }
+  if how == "these" && !renamed_to.is_empty() {
+    copy_entries(&dir, &own, &renamed_to)?;
+  }
   if !to_add.is_empty() {
     let added = with_own(&["add", "-A", "--ignore-errors"], &listed(&to_add))?;
     // A path Git ignores is not an error here: it is simply not committed.
@@ -898,19 +1275,10 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       return Err(format!("Git would not add the changes, and its index is as it was:\n{}", said(&added)));
     }
   }
-  let gone: Vec<&Vec<u8>> =
-    changed.iter().filter(|(path, entry)| entry.is_none() && dropped.contains(path)).map(|(path, _)| path).collect();
-  if how == "these" && !gone.is_empty() {
-    let removed = with_own(&["rm", "-q", "--cached", "--ignore-unmatch"], &listed(&gone))?;
-    if !removed.status.success() {
-      let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
-      let _ = std::fs::remove_file(&own);
-      return Err(format!("Git would not take the removals, and its index is as it was:\n{}", said(&removed)));
-    }
-  }
   // The commit, and Git's index brought up to it, are made by a process of their own, in a session
   // of its own: whoever kills this command (a tool's time limit) does not leave a commit made and
   // an index that has not heard of it.
+  let log_from = log_mark(&dir);
   let committed = {
     use std::os::unix::process::CommandExt;
     let mut step = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -918,20 +1286,70 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       .arg("publish-step")
       .arg(std::fs::canonicalize(&dir).map_err(|e| e.to_string())?)
       .arg(&own)
-      .arg(how)
+      .arg(if how == "all" && !including.is_empty() { "include" } else { how })
       .arg(&before_text)
       .arg(message)
       .stdin(std::process::Stdio::piped())
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped());
-    // SAFETY: `setsid` is safe to call between fork and exec.
-    unsafe { step.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let lock_fd = step_held.as_ref().map(StepHeld::fd);
+    match lock_fd {
+      Some(fd) => step.env(STEP_LOCK_FD, fd.to_string()),
+      None => step.env_remove(STEP_LOCK_FD),
+    };
+    // SAFETY: `setsid` and `fcntl` are safe to call between fork and exec; the flag is the
+    // child's descriptor's, not this process's.
+    unsafe {
+      step.pre_exec(move || {
+        if libc::setsid() == -1 || lock_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) == -1) {
+          return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+      })
+    };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
-    feed(&mut child, &literally(&listed(&all)))?;
-    child.wait_with_output().map_err(|e| e.to_string())?
+    crate::limits::trace_step(&format!("command: started step {} ({how}) on {before_text}", child.id()));
+    // Git's index lock is the step's to let go of now, however this command ends.
+    index_held.handed = true;
+    // A file that became a directory is not named: Git takes the name for a repository of its own
+    // there and refuses (round 18), and the files now under it take its place in the commit.
+    let named: Vec<&Vec<u8>> = all
+      .iter()
+      .copied()
+      .filter(|path| {
+        !changed
+          .iter()
+          .any(|(other, entry)| entry.is_some() && other.len() > path.len() && other.starts_with(path) && other[path.len()] == b'/')
+      })
+      .collect();
+    feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })))?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    drop(step_held);
+    out
+  };
+  let said = |out: &std::process::Output| {
+    use std::os::unix::process::ExitStatusExt;
+    match (said(out), out.status.signal()) {
+      (text, Some(signal)) if text.is_empty() => format!("the process making the commit was stopped (signal {signal})"),
+      (text, _) => text,
+    }
   };
   let (branch, after) = git_head(&dir);
-  if after == before {
+  // The commit the step made, as it noted it: not merely where HEAD is now, which a hook may have
+  // moved (twentieth round). A step that ended of itself looked, and noted a commit if it made
+  // one. A step killed before it noted the commit, while its Git went on to make it, noted
+  // nothing: the commit is found as the step finds it, and before Git's index lock is let go of,
+  // since a `git commit` after that writes HEAD's log too (found by the model: a commit the
+  // developer made then was taken for nv's).
+  let killed = committed.status.code().is_none();
+  let made = published_on(&dir, before.as_deref())
+    .or_else(|| killed.then(|| made_by_commit(&dir, &before_text, log_from, 0, after.as_deref(), message)).flatten());
+  // The step has ended, and the Git it started with it (they held its output open): whatever it
+  // held of Git's is nobody's now. Killed, it left Git's index lock, and the commit Git went on to
+  // make was never brought into the index (round 18).
+  let_go_of_index(&dir);
+  crate::limits::trace_step(&format!("command: step ended {:?}, made {made:?}", committed.status));
+  if made.is_none() {
     // No commit came, and the step that could have made one has ended: nothing is half done, and
     // a note left here would be read, after a commit of the user's own, as nv's to finish.
     let _ = std::fs::remove_file(meta(&dir, "git-publishing"));
@@ -945,10 +1363,9 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
       // failed printed (PR 46's review: a hook's "nothing to commit" and exit 1 was taken for it).
       let differ: std::collections::HashSet<Vec<u8>> = match after {
         Some(_) => {
-          let out = looking(git(&dir))
-            .args(["diff", "--name-only", "-z", "--no-renames", "HEAD"])
-            .output()
-            .map_err(|e| format!("cannot run git: {e}"))?;
+          let (mut command, _copy) = looking_on_a_copy(&dir)?;
+          let out =
+            command.args(["diff", "--name-only", "-z", "--no-renames", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
           if !out.status.success() {
             return Err(format!("Git did not make the commit, and cannot say what differs from its commit:\n{}", said(&committed)));
           }
@@ -985,15 +1402,103 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
     }
     return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", said(&committed)));
   }
-  repair(&dir)?;
-  let oid = after.ok_or("Git has no commit after committing")?;
+  let oid = made.ok_or("Git has no commit after committing")?;
+  bring_index_up(&dir, Some(&oid), false)?;
   let id = take_in(store, &dir, &oid)?;
   ws.log_commits(store, &[id])?;
   let _ = std::fs::remove_file(meta(&dir, PUBLISHED));
   move_to(store, ws, Some(id))?;
   store.flush()?;
   write_point(&dir, &Point { git: Some(oid.clone()), branch, nv: Some(id) })?;
+  // What was held back is still what nv recorded and did not publish: reported again, so that a
+  // commit that trusts reported writes names it, and publishes it once the user adds it back.
+  if !held_back.is_empty() {
+    ws.record_all(&held_back.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+  }
   Ok(Some(oid))
+}
+
+/// Of the renames the user staged, as Git pairs them, the new names that nv's rules leave out
+/// (so that nv has no record of them) and whose old name nv publishes as gone.
+fn renamed_out_of_sight(root: &Path, staged: &[Staged], changed: &[(Vec<u8>, Option<Entry>)]) -> Result<Vec<Vec<u8>>> {
+  let added: std::collections::HashSet<&Vec<u8>> = staged
+    .iter()
+    .filter(|(status, path)| status == b"A" && !changed.iter().any(|(known, _)| known == path) && crate::ignore::is_ignored(root, path))
+    .map(|(_, path)| path)
+    .collect();
+  if added.is_empty() {
+    return Ok(Vec::new());
+  }
+  let out =
+    looking(git(root)).args(["diff", "--cached", "--name-status", "-M", "-z"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("Git would not say what is staged:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  let mut words = out.stdout.split(|&b| b == 0).filter(|word| !word.is_empty());
+  let mut found = Vec::new();
+  while let Some(status) = words.next() {
+    if status.starts_with(b"R") || status.starts_with(b"C") {
+      let (Some(old), Some(new)) = (words.next(), words.next()) else { break };
+      let gone = changed.iter().any(|(path, entry)| entry.is_none() && path.as_slice() == old);
+      if status.starts_with(b"R") && gone && added.contains(&new.to_vec()) {
+        found.push(new.to_vec());
+      }
+    } else {
+      words.next();
+    }
+  }
+  Ok(found)
+}
+
+/// Put what Git's index has at these paths into the index nv builds its commit in.
+fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
+  let names: Vec<std::ffi::OsString> =
+    paths.iter().map(|path| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.clone())).collect();
+  let listed = looking(git(root))
+    .env("GIT_LITERAL_PATHSPECS", "1")
+    .args(["ls-files", "-s", "-z", "--"])
+    .args(&names)
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  if !listed.status.success() {
+    return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&listed.stderr).trim()));
+  }
+  let mut child = git(root)
+    .env("GIT_INDEX_FILE", own)
+    .args(["update-index", "-z", "--index-info"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  feed(&mut child, &listed.stdout)?;
+  let out = child.wait_with_output().map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!("Git would not take the renamed files into nv's index:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  Ok(())
+}
+
+/// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part
+/// kept in a file of its own (`link`) and no directory standing for its files (a sparse index).
+/// `None` leaves the question to Git (mizchi/newvcs#56: each question was a Git started, and the
+/// two were a fifth of a commit beside Git). Its checksum is not computed: a damaged index is
+/// Git's to refuse, when it is asked to make the commit.
+fn gits_index(root: &Path) -> Option<gix_index::File> {
+  let index = gix_index::File::at(root.join(".git").join("index"), gix_index::hash::Kind::Sha1, true, Default::default()).ok()?;
+  (index.link().is_none() && !index.is_sparse()).then_some(index)
+}
+
+/// Whether Git's index holds Git's commit and nothing else, as the index's record of its own
+/// trees says where that record is whole: the tree it would commit is the tree of HEAD. A file
+/// Git was told of without its content (`add -N`) is in neither, as `git diff --cached` does not
+/// show it either; a record made stale by any change to the index is not whole.
+fn nothing_staged_by_index(store: &mut Store, root: &Path, index: &gix_index::State) -> bool {
+  let Some(tree) = index.tree().filter(|tree| tree.num_entries.is_some()) else { return false };
+  let (_, Some(head)) = git_head(root) else { return false };
+  let Some(head) = unhex(&head).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|b| store.of_git(&b)) else { return false };
+  let Ok(Some(dir)) = root_of(store, &head) else { return false };
+  store.git_of(&dir).is_some_and(|oid| tree.id.as_slice() == oid.as_slice())
 }
 
 /// A path staged in Git's index: its status letter, then the path.
@@ -1027,6 +1532,59 @@ fn staged_in_git(root: &Path) -> Result<(bool, Vec<Staged>)> {
   Ok((out.status.success(), listed))
 }
 
+/// Beside Git, the paths the user staged in Git's index apart from Git's HEAD. A sync must not
+/// take these over (seventeenth round: the staged copy of a path the ref changed was dropped, in
+/// no file, index or state). Where Git cannot say, nothing is assumed.
+pub fn staged_in_gits_index(root: &Path) -> Result<Vec<Vec<u8>>> {
+  let (said, listed) = staged_in_git(root)?;
+  if !said {
+    return Err("Git could not say what is staged in its index. Nothing was touched".into());
+  }
+  Ok(listed.into_iter().map(|(_, path)| path).collect())
+}
+
+/// What Git's index has for these paths, its contents put in the store: each path with its
+/// entry, `None` where the index has none (a removal staged).
+pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Option<Entry>)>> {
+  use std::os::unix::ffi::OsStrExt;
+  let mut joined = Vec::new();
+  for path in paths {
+    joined.extend_from_slice(path);
+    joined.push(0);
+  }
+  let named: Vec<std::ffi::OsString> =
+    literally(&joined).split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| std::ffi::OsStr::from_bytes(p).to_os_string()).collect();
+  let out = looking(git(root)).args(["ls-files", "-s", "-z", "--"]).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  let mut found: std::collections::HashMap<Vec<u8>, Option<Entry>> = paths.iter().map(|path| (path.clone(), None)).collect();
+  for line in out.stdout.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+    let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+    let (head, path) = (&line[..tab], &line[tab + 1..]);
+    let mut fields = head.split(|&b| b == b' ');
+    let (Some(mode), Some(oid), Some(b"0")) = (fields.next(), fields.next(), fields.next()) else { continue };
+    let Some(mode) = std::str::from_utf8(mode).ok().and_then(|m| u32::from_str_radix(m, 8).ok()) else { continue };
+    if !found.contains_key(path) || mode == crate::manifest::MODE_GITLINK {
+      continue;
+    }
+    let blob = git(root)
+      .args(["cat-file", "blob", std::str::from_utf8(oid).unwrap_or_default()])
+      .output()
+      .map_err(|e| format!("cannot run git: {e}"))?;
+    if !blob.status.success() {
+      return Err(format!(
+        "Git's index names {} for {}, and Git does not have it",
+        String::from_utf8_lossy(oid),
+        String::from_utf8_lossy(path)
+      ));
+    }
+    let id = store.put(crate::store::Kind::Blob, &blob.stdout, None)?;
+    found.insert(path.to_vec(), Some(Entry { mode, id }));
+  }
+  Ok(paths.iter().map(|path| (path.clone(), found.remove(path).flatten())).collect())
+}
+
 /// Git's index file and the commit its HEAD names, as they stand; `None` where either is not to
 /// be relied on (no index, no commit, or an index written within the last tick).
 fn index_stamp(root: &Path) -> Option<String> {
@@ -1055,14 +1613,37 @@ fn index_stamp(root: &Path) -> Option<String> {
 /// nv was not (the new name of a `git mv`, a `git add` of a new file), where `git commit -a`
 /// commits it: those paths are noted to be looked at too. A look at reported writes leaves the
 /// user's staging the user's, and a look at everything finds them anyway.
+/// A file Git was told of without its content (`git add -N`), which `git commit -a` commits, is in
+/// no list of what is staged (twentieth round: `--tracked` left it out): it is noted too.
 fn noted_as_tracked(ws: &Workspace, look: Look, staged: &[Staged]) -> Result<()> {
-  if look != Look::Tracked || staged.is_empty() {
+  if look != Look::Tracked {
     return Ok(());
   }
-  let mut paths: Vec<Vec<u8>> = staged.iter().map(|(_, path)| path.clone()).collect();
+  let mut paths: Vec<Vec<u8>> = staged.iter().map(|(_, path)| path.clone()).chain(marked_in_git(&ws.root)).collect();
+  if paths.is_empty() {
+    return Ok(());
+  }
   paths.sort();
   paths.dedup();
   ws.note(&paths)
+}
+
+/// The paths Git was told of without their content (`git add -N`). Such a mark is a flag an index
+/// of version 2 cannot hold, and Git writes version 2 unless an entry needs more, so an index of
+/// version 2 is not read past its first eight bytes.
+fn marked_in_git(root: &Path) -> Vec<Vec<u8>> {
+  let mut head = [0u8; 8];
+  let Ok(mut file) = std::fs::File::open(root.join(".git").join("index")) else { return Vec::new() };
+  if std::io::Read::read_exact(&mut file, &mut head).is_err() || head[4..] == [0, 0, 0, 2] {
+    return Vec::new();
+  }
+  let Some(index) = gits_index(root) else { return Vec::new() };
+  index
+    .entries()
+    .iter()
+    .filter(|entry| entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD))
+    .map(|entry| entry.path(&index).to_vec())
+    .collect()
 }
 
 /// Before a command records what a look at the tracked files finds (`snapshot`, `mark`, `restore`
@@ -1081,13 +1662,22 @@ pub fn tracked_as_git_tracks(ws: &Workspace, look: Look) -> Result<()> {
   noted_as_tracked(ws, look, &staged)
 }
 
+/// What stands at a path of the tree, as the path of the tree it is: nothing where one of its
+/// directories is a link or not a directory (round 19: a file under a directory made a link was
+/// found through the link, and Git, asked about it, refused).
+fn on_disk(root: &Path, path: &[u8]) -> Option<std::fs::Metadata> {
+  for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+    if !std::fs::symlink_metadata(root.join(workspace::to_path(&path[..at]))).is_ok_and(|meta| meta.is_dir()) {
+      return None;
+    }
+  }
+  std::fs::symlink_metadata(root.join(workspace::to_path(path))).ok()
+}
+
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
 fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
-  let on_disk: Vec<Vec<u8>> = removed
-    .into_iter()
-    .filter(|path| std::fs::symlink_metadata(root.join(workspace::to_path(path))).is_ok_and(|meta| !meta.is_dir()))
-    .collect();
+  let on_disk: Vec<Vec<u8>> = removed.into_iter().filter(|path| on_disk(root, path).is_some_and(|meta| !meta.is_dir())).collect();
   if on_disk.is_empty() {
     return Ok(Vec::new());
   }
@@ -1155,6 +1745,56 @@ fn feed(child: &mut std::process::Child, bytes: &[u8]) -> Result<()> {
   }
 }
 
+/// Where the command tells the step it starts which descriptor is the step's lock, held.
+const STEP_LOCK_FD: &str = "NV_STEP_LOCK_FD";
+
+/// Whether this process holds the step's lock, between a publishing's wait and the end of its step.
+static HOLDS_STEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The step's lock, held by a publishing from its wait for an earlier step until its own step
+/// has ended, and inherited by that step: there is no moment at which a step lives and the lock
+/// is nobody's.
+struct StepHeld(std::fs::File);
+
+impl StepHeld {
+  fn new(file: std::fs::File) -> StepHeld {
+    HOLDS_STEP.store(true, std::sync::atomic::Ordering::SeqCst);
+    StepHeld(file)
+  }
+
+  fn fd(&self) -> i32 {
+    use std::os::fd::AsRawFd;
+    self.0.as_raw_fd()
+  }
+}
+
+impl Drop for StepHeld {
+  fn drop(&mut self) {
+    HOLDS_STEP.store(false, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
+/// The step's lock as the command that started this step handed it over, if it did: the
+/// descriptor it named, if that is this workspace's lock file. Not handed on to what the step
+/// starts (Git, and its hooks): a hook's process left running would hold it.
+fn handed_step_lock(root: &Path) -> Option<std::fs::File> {
+  use std::os::fd::FromRawFd;
+  use std::os::unix::fs::MetadataExt;
+  let fd: i32 = std::env::var(STEP_LOCK_FD).ok()?.parse().ok()?;
+  let file = meta(root, "publishing.lock");
+  let wanted = std::fs::metadata(file).ok()?;
+  // SAFETY: fstat only reads what it is given; a descriptor that is not open is an error.
+  let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+  if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_dev as u64 != wanted.dev() || stat.st_ino as u64 != wanted.ino() {
+    return None;
+  }
+  // SAFETY: the descriptor is open, and is this process's from here: nothing else uses it.
+  unsafe {
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    Some(std::fs::File::from_raw_fd(fd))
+  }
+}
+
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
   use std::os::fd::AsRawFd;
   let file = std::fs::File::options().create(true).append(true).open(meta(root, "publishing.lock")).ok()?;
@@ -1172,19 +1812,25 @@ fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
 pub fn publish_step(args: &[String]) -> i32 {
   let [dir, own, how, before, message] = args else { return 2 };
   let (dir, own) = (Path::new(dir), Path::new(own));
-  // Held for as long as this step lives: the next publishing waits for it.
-  let _held = step_lock(dir, true);
+  crate::limits::pause_at("publish-step-begun");
+  // Held for as long as this step lives: the next publishing waits for it. The command that
+  // started it hands it over held; started otherwise, it is taken here.
+  let handed = handed_step_lock(dir);
+  crate::limits::trace_step(&format!("step {how} on {before}, lock handed: {}", handed.is_some()));
+  let _held = handed.or_else(|| step_lock(dir, true));
   let mut commit = git(dir);
   // A hook of this commit that runs nv on this workspace is told so, instead of waiting for ever
   // for the lock this publishing holds.
-  commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).args(["commit", "-q", "-m", message]);
+  commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).env_remove(STEP_LOCK_FD).args(["commit", "-q", "-m", message]);
   // The hooks run in the environment the user gave, not in the one nv gives the Git it runs to
   // look (`git`): a partial clone's hook may fetch what it lacks.
   match std::env::var_os("GIT_NO_LAZY_FETCH") {
     Some(theirs) => commit.env("GIT_NO_LAZY_FETCH", theirs),
     None => commit.env_remove("GIT_NO_LAZY_FETCH"),
   };
-  if how == "some" {
+  if how == "include" {
+    commit.args(["--include", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+  } else if how == "some" {
     // Each path comes as a pathspec of its own taken literally (`literally`): nothing of nv's is
     // put in the environment the hooks of the commit inherit, where it would change what the
     // Git commands they run do (sixteenth round: `GIT_LITERAL_PATHSPECS` made a hook's `'*.py'`
@@ -1194,7 +1840,13 @@ pub fn publish_step(args: &[String]) -> i32 {
     commit.stdin(std::process::Stdio::null());
   }
   // Git's hooks are the user's programs: one that does not return is stopped, with Git, after a while.
-  let code = match crate::limits::run(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included") {
+  let noted = |pid: u32| {
+    let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
+  };
+  let log_from = log_mark(dir);
+  let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
+  let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
+  let code = match ran {
     Ok(status) => status.code().unwrap_or(2),
     Err(why) => {
       eprintln!("{why}");
@@ -1203,22 +1855,110 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
-  if after.as_deref().unwrap_or("-") != before {
+  let made = made_by_commit(dir, before, log_from, code, after.as_deref(), message);
+  crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
+  if let Some(made) = made {
     // The commit is nv's, whoever lives to take it in.
-    if let Some(after) = &after {
-      note_published(dir, before, after);
-    }
-    // All of the index was nv's to commit: the one the commit was made from is the index now.
-    if how == "all" && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+    note_published(dir, before, &made);
+    // All of the index was nv's to commit: the one the commit was made from is the index now, once
+    // Git has written it. Git stopped after the branch moved and before that (a hook past the time
+    // limit) leaves the index as it was before the paths went in (seventeenth round: renamed into
+    // place, it took the commit back at the user's next `git commit`).
+    let mut lock = own.as_os_str().to_owned();
+    lock.push(".lock");
+    let written = code == 0 && !Path::new(&lock).exists();
+    crate::limits::trace_step(&format!("written {written}, own there {}", own.exists()));
+    if (how == "all" || how == "include") && written && own.exists() && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+      crate::limits::die_at("publish-step-index-written");
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
+      let_go_of_index(dir);
     } else {
-      // This step made the commit (HEAD moved while it ran, from the commit it was told of): it is
-      // nv's, whatever a hook did to its message.
-      let _ = bring_index_up(dir, true);
+      // This step made the commit (Git committed on the commit it was told of): it is nv's,
+      // whatever a hook did to its message, and wherever a hook moved HEAD after it. The index is brought up to it before Git's lock
+      // is let go of: a `git commit` between the two committed the index from before nv's commit,
+      // undoing it (round 19).
+      crate::limits::pause_at("publish-step-index-up");
+      let up = bring_index_up(dir, Some(&made), true);
+      crate::limits::trace_step(&format!("step brought the index up: {up:?}"));
+      let_go_of_index(dir);
       let _ = std::fs::remove_file(own);
+      // Git is gone, by now: what it locked of nv's index is nobody's.
+      let _ = std::fs::remove_file(&lock);
     }
+  } else {
+    let_go_of_index(dir);
   }
   code
+}
+
+/// How long HEAD's log is, and which file it is: the mark from which `made_by_commit` reads.
+#[derive(Clone, Copy)]
+struct LogMark {
+  len: u64,
+  file: Option<u64>,
+}
+
+fn log_mark(dir: &Path) -> LogMark {
+  use std::os::unix::fs::MetadataExt;
+  let meta = std::fs::metadata(dir.join(".git").join("logs").join("HEAD")).ok();
+  LogMark { len: meta.as_ref().map_or(0, |meta| meta.len()), file: meta.map(|meta| meta.ino()) }
+}
+
+/// The commit Git's commit made, if it made one: as HEAD's log has it, the first commit written
+/// since the log was `from` long, which, while nv holds Git's index lock, no `git commit` but the
+/// step's can have written. Not merely where HEAD is now (twentieth round): a hook that moved HEAD
+/// before the commit landed made Git refuse it, and one that moved it after left HEAD on somebody
+/// else's commit, and each was taken for nv's; HEAD reset under the commit (`git reset --soft`
+/// takes no lock) put it on another parent, and it was taken for none.
+///
+/// Where Git keeps no log of HEAD, or the log is no longer the file it was (Git expires old
+/// entries by writing it anew, in the background after a commit or a `gc`, and the commit's own
+/// entry may go with them), a commit a few down HEAD's first parents and not at or below
+/// `before` (`-` for none): one whose message begins with `message` (a hook that committed after
+/// it, HEAD reset under it, a Git killed after it moved the branch), or HEAD made on `before` by
+/// a Git that said it committed (a hook that changed the message).
+fn made_by_commit(dir: &Path, before: &str, from: LogMark, code: i32, after: Option<&str>, message: &str) -> Option<String> {
+  if let Ok(mut log) = std::fs::File::open(dir.join(".git").join("logs").join("HEAD")) {
+    use std::io::{Read, Seek};
+    use std::os::unix::fs::MetadataExt;
+    let same = log.metadata().is_ok_and(|meta| from.file.is_none_or(|file| file == meta.ino()) && meta.len() >= from.len);
+    if same {
+      // Only what was written since: HEAD's log of a long-lived repository is long.
+      let mut new = Vec::new();
+      if log.seek(std::io::SeekFrom::Start(from.len)).and_then(|_| log.read_to_end(&mut new)).is_err() {
+        return None;
+      }
+      for line in new.split(|&b| b == b'\n') {
+        let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+        let (ids, said) = (&line[..tab], &line[tab + 1..]);
+        let mut ids = ids.splitn(3, |&b| b == b' ');
+        let (Some(_), Some(made)) = (ids.next(), ids.next()) else { continue };
+        if said.starts_with(b"commit") {
+          return Some(String::from_utf8_lossy(made).into_owned());
+        }
+      }
+      return None;
+    }
+    crate::limits::trace_step("HEAD's log was written anew under the commit");
+  }
+  let after = after.filter(|after| *after != before)?;
+  let mut log = looking(git(dir));
+  log.args(["log", "--first-parent", "-n", "8", "--format=%H%x00%P%x00%B%x1e", after]);
+  if before != "-" {
+    log.arg(format!("^{before}"));
+  }
+  let out = log.output().ok()?;
+  let text = String::from_utf8_lossy(&out.stdout);
+  for (n, record) in text.split('\x1e').map(|r| r.trim_start_matches('\n')).filter(|r| !r.is_empty()).enumerate() {
+    let mut fields = record.splitn(3, '\0');
+    let (Some(id), Some(parents), Some(said)) = (fields.next(), fields.next(), fields.next()) else { continue };
+    let parent = parents.split(' ').next().unwrap_or_default();
+    let on_before = parent == before || (before == "-" && parent.is_empty());
+    if said.trim().starts_with(message.trim()) || (n == 0 && code == 0 && on_before) {
+      return Some(id.to_string());
+    }
+  }
+  None
 }
 
 /// What a Git stopped part-way leaves: the lock on the index nv built for it, and the index of
@@ -1251,6 +1991,12 @@ fn note_published(root: &Path, before: &str, after: &str) {
   let _ = crate::write_whole(&meta(root, PUBLISHED), format!("{before} {after}\n"));
 }
 
+/// The commit a publishing made, as noted, whatever it was made on.
+fn noted_published(root: &Path) -> Option<String> {
+  let text = std::fs::read_to_string(meta(root, PUBLISHED)).ok()?;
+  text.trim().split_once(' ').map(|(_, after)| after.to_string())
+}
+
 /// The commit a publishing made, as noted, if it was made on `on` (where nv and Git last agreed).
 fn published_on(root: &Path, on: Option<&str>) -> Option<String> {
   let text = std::fs::read_to_string(meta(root, PUBLISHED)).ok()?;
@@ -1262,13 +2008,20 @@ fn published_on(root: &Path, on: Option<&str>) -> Option<String> {
 /// paths that were being committed, the index gets what the commit has. Nothing to do when no
 /// publishing was cut short, or when no commit came of the one that was.
 fn repair(root: &Path) -> Result<()> {
-  bring_index_up(root, false)
+  bring_index_up(root, None, false)
 }
 
-/// `repair`; with `ours`, the caller knows the commit Git is on to be the one nv's publishing made.
-fn bring_index_up(root: &Path, ours: bool) -> Result<()> {
+/// `repair`; with `ours`, the caller knows that commit to be the one nv's publishing made, wherever
+/// Git is now; with `held`, Git's index lock is the caller's, and the index is brought up on a copy
+/// that takes its place before the lock is let go of.
+fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
   let note = meta(root, "git-publishing");
-  let Ok(bytes) = std::fs::read(&note) else { return Ok(()) };
+  let Ok(bytes) = std::fs::read(&note) else {
+    if ours.is_some() {
+      crate::limits::trace_step("index up: no note");
+    }
+    return Ok(());
+  };
   let mut parts = bytes.splitn(2, |&b| b == b'\n');
   let first = parts.next().map(|line| String::from_utf8_lossy(line).into_owned()).unwrap_or_default();
   let mut words = first.split(' ');
@@ -1277,11 +2030,16 @@ fn bring_index_up(root: &Path, ours: bool) -> Result<()> {
   // have added paths of its own to what was committed.
   let paths: &[u8] = if how == "all" { b"" } else { parts.next().unwrap_or_default() };
   let whole = how == "all";
-  let (_, now) = git_head(root);
-  // Whether a committing step is still alive: only one of those can still make the commit.
-  let idle = step_lock(root, false).is_some();
+  let now = match ours {
+    Some(made) => Some(made.to_string()),
+    None => git_head(root).1,
+  };
+  // Whether a committing step is still alive: only one of those can still make the commit. A
+  // publishing that holds the lock itself has no step alive.
+  let idle = HOLDS_STEP.load(std::sync::atomic::Ordering::SeqCst) || step_lock(root, false).is_some();
   // Git's HEAD has not moved: no commit was made. While a step lives the note stays, for the
   // commit that may still come; with none alive there is nothing left to come.
+  crate::limits::trace_step(&format!("index up: note on {before} {how}, ours {ours:?}, HEAD {now:?}, held {held}, idle {idle}"));
   if now.as_deref().unwrap_or("-") == before {
     if idle {
       let _ = std::fs::remove_file(&note);
@@ -1290,53 +2048,101 @@ fn bring_index_up(root: &Path, ours: bool) -> Result<()> {
   }
   // Git's HEAD moved, and not by a commit made on where it was: the user moved it (a reset, a
   // switch). Nothing of nv's is half done, and the index is the user's.
-  let parent = looking(git(root)).args(["rev-parse", "--verify", "-q", "HEAD^"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  // Otherwise nv's commit is known by its message: as nv gave it, or with what a hook added after it.
-  let message = looking(git(root)).args(["log", "-1", "--format=%B"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  let given = unhex(said).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-  let ours =
-    ours || said.is_empty() || given.is_some_and(|given| String::from_utf8_lossy(&message.stdout).trim().starts_with(given.as_str()));
-  if !ours || (String::from_utf8_lossy(&parent.stdout).trim() != before && !(before == "-" && !parent.status.success())) {
-    if idle {
-      let _ = std::fs::remove_file(&note);
+  if ours.is_none() {
+    let parent = looking(git(root)).args(["rev-parse", "--verify", "-q", "HEAD^"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+    // Otherwise nv's commit is known by its message: as nv gave it, or with what a hook added after it.
+    let message = looking(git(root)).args(["log", "-1", "--format=%B"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+    let given = unhex(said).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let by_message =
+      said.is_empty() || given.is_some_and(|given| String::from_utf8_lossy(&message.stdout).trim().starts_with(given.as_str()));
+    if !by_message || (String::from_utf8_lossy(&parent.stdout).trim() != before && !(before == "-" && !parent.status.success())) {
+      crate::limits::trace_step(&format!("index up: not ours (by message {by_message})"));
+      if idle {
+        let _ = std::fs::remove_file(&note);
+      }
+      return Ok(());
     }
-    return Ok(());
   }
+  // What the index is brought up to: the commit made, which Git is on unless a hook moved it.
+  let target = match ours {
+    Some(made) if git_head(root).1.as_deref() != Some(made) => made,
+    _ => "HEAD",
+  };
   // The commit Git is on is the one this publishing made: nv's own, to whoever takes it in.
   if let Some(now) = &now {
     note_published(root, before, now);
   }
-  if root.join(".git").join("index.lock").exists() {
+  if !held && root.join(".git").join("index.lock").exists() {
+    crate::limits::trace_step("index up: Git's index lock is there");
     return Ok(());
   }
-  if whole {
-    let _ = git(root).args(["reset", "-q"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+  // Held, the reset is made on a copy of Git's index, which then takes its place: Git's index is
+  // never the one from before the commit with nobody holding it.
+  let copy = if held { Some(copy_of_index(root)?) } else { None };
+  let reset = || {
+    let mut command = git(root);
+    if let Some(copy) = &copy {
+      command.env("GIT_INDEX_FILE", copy);
+    }
+    command.args(["reset", "-q"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    command
+  };
+  if whole && target == "HEAD" {
+    let done = reset().status();
+    crate::limits::trace_step(&format!("index up: reset {done:?}"));
+  } else if whole {
+    // Not where Git is: HEAD stays where the hook put it, as it does after Git's own commit.
+    let done = reset().args([target, "--", "."]).status();
+    crate::limits::trace_step(&format!("index up: reset to {target} {done:?}"));
   } else {
     // Every path the commit changed, not only those nv gave it: a hook may have added others to
     // it, and Git's index has to know of them too, or the user's next commit takes them back.
-    let changed = match before {
-      "-" => looking(git(root)).args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]).output(),
-      _ => looking(git(root)).args(["diff-tree", "-r", "--no-renames", "--name-only", "-z", before, "HEAD"]).output(),
-    }
-    .map_err(|e| format!("cannot run git: {e}"))?;
+    // Against the commit's own parent, which is not `before` where HEAD was reset under it.
+    let changed = looking(git(root))
+      .args(["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "--name-only", "-z", target])
+      .output()
+      .map_err(|e| format!("cannot run git: {e}"))?;
     let mut paths = paths.to_vec();
     paths.extend_from_slice(&changed.stdout);
     if paths.is_empty() {
       let _ = std::fs::remove_file(note);
       return Ok(());
     }
-    let mut child = git(root)
-      .args(["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"])
+    let mut child = reset()
+      .args([target, "--pathspec-from-file=-", "--pathspec-file-nul"])
       .stdin(std::process::Stdio::piped())
-      .stdout(std::process::Stdio::null())
-      .stderr(std::process::Stdio::null())
       .spawn()
       .map_err(|e| format!("cannot run git: {e}"))?;
     feed(&mut child, &literally(&paths))?;
-    child.wait().map_err(|e| e.to_string())?;
+    let done = child.wait().map_err(|e| e.to_string())?;
+    crate::limits::trace_step(&format!("index up: reset of paths to {target} {done:?}"));
+  }
+  if let Some(copy) = copy {
+    let index = root.join(".git").join("index");
+    if copy.exists() {
+      std::fs::rename(&copy, &index).map_err(|e| format!("cannot put Git's index in place: {e}"))?;
+    }
   }
   let _ = std::fs::remove_file(note);
   Ok(())
+}
+
+/// A copy of Git's index, with its time, under a name `clear_index_copies` knows: for a Git to
+/// write while nv holds the lock on the index itself.
+fn copy_of_index(root: &Path) -> Result<PathBuf> {
+  let index = root.join(".git").join("index");
+  let copy =
+    std::fs::canonicalize(root).map_err(|e| e.to_string())?.join(".nv").join(format!("git-index-publishing-up.{}", std::process::id()));
+  match std::fs::metadata(&index).and_then(|meta| meta.modified()) {
+    Ok(when) => std::fs::copy(&index, &copy)
+      .and_then(|_| std::fs::File::options().write(true).open(&copy))
+      .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)))
+      .map_err(|e| format!("cannot copy Git's index to {}: {e}", copy.display()))?,
+    Err(_) => {
+      let _ = std::fs::remove_file(&copy);
+    }
+  }
+  Ok(copy)
 }
 
 /// A path as Git names it. On macOS Git composes the characters of a name

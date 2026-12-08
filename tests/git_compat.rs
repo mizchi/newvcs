@@ -23,7 +23,9 @@ fn nv_speaks_the_everyday_git_commands_and_refuses_the_rest() {
       .count()
   };
   let reads = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/git-compat/reads")).unwrap().count();
-  assert_eq!(report.lines().filter(|l| l.starts_with("ok ")).count(), listed("git-compat-allowlist.txt") + reads, "{report}");
+  // A case that needs a newer Git than the one here is passed over, and says so.
+  let skipped = report.lines().filter(|l| l.starts_with("skipped ")).count();
+  assert_eq!(report.lines().filter(|l| l.starts_with("ok ")).count() + skipped, listed("git-compat-allowlist.txt") + reads, "{report}");
   assert!(report.contains(&format!("refused  {} commands", listed("git-compat-unsupported.txt"))), "{report}");
 }
 
@@ -281,6 +283,50 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
   assert_eq!(ok("$NV git status --porcelain"), "");
 }
 
+/// A move killed after it removed a file and before it removed the directory that file left
+/// empty: the command that finishes it finds the file gone, and the directory goes too
+/// (seventeenth round, C6: an empty `d2/` stayed, which the move it was meant to be leaves no
+/// trace of).
+#[test]
+fn a_move_finished_after_a_kill_leaves_no_empty_directory() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-move-dir");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  ok(
+    "$NV git init -q -b main && echo 1 > a.txt && mkdir d2 && echo 1 > d2/f && $NV git add -A && $NV git commit -qm one \
+      && $NV git switch -qc other && $NV git rm -q d2/f && echo 2 > a.txt && $NV git commit -qam two && $NV git switch -q main",
+  );
+  assert!(dir.join("d2/f").exists());
+  let (code, ..) = sh("NV_DIE_AT=unplace-file $NV git switch -q other");
+  assert_eq!(code, Some(137), "the switch was killed");
+  assert!(!dir.join("d2/f").exists() && dir.join("d2").is_dir(), "killed between the file and its directory");
+  let (code, _, err) = sh("$NV git reset -q");
+  assert_eq!(code, Some(0), "{err}");
+  assert!(!dir.join("d2").exists(), "the directory the move left empty is gone");
+  assert_eq!(ok("$NV git status --porcelain; cat a.txt"), "2\n");
+}
+
 /// One side of a merge moved a file and the other removed it, or moved it elsewhere: Git stops
 /// with a conflict (`rename/delete`, `rename/rename`) whose index entries nv does not keep. nv
 /// refuses the merge as one it does not speak, with the repository as it was (fifteenth round:
@@ -357,4 +403,258 @@ fn a_file_added_with_nv_git_is_tracked_to_a_look_at_the_tracked_files() {
   let said = sh("$NV snapshot . --tracked && $NV restore . '~0'");
   assert!(said.contains("0 files written, 0 removed"), "{said}");
   assert_eq!(sh("$NV git status --porcelain; cat new.txt"), "A  new.txt\nnew\n");
+}
+
+/// `blame` answers only for a file as committed, and does not follow a file a commit moved,
+/// where Git would: each is refused as not supported, not answered otherwise.
+#[test]
+fn blame_refuses_what_it_does_not_answer_as_git() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("blame-refused");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+  assert!(git(&["add", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+  assert!(git(&["blame", "a.txt"]).status.success());
+  // Changed on disk and not committed: refused, and blamed as committed when asked so.
+  std::fs::write(dir.join("a.txt"), "one\n2\n").unwrap();
+  let out = git(&["blame", "a.txt"]);
+  assert_eq!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stdout));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+  let out = git(&["blame", "HEAD", "--", "a.txt"]);
+  assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).lines().nth(1).is_some_and(|l| l.ends_with(") two")));
+  // Moved by a commit: followed across the move, as Git follows it (case 113).
+  std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+  assert!(git(&["mv", "a.txt", "b.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "moved"]).status.success());
+  let out = git(&["blame", "b.txt"]);
+  assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).lines().all(|l| l.contains(" a.txt ")), "{out:?}");
+}
+
+/// A commit killed once the workspace names it and before the index has its entries: the next
+/// command takes the index to have them, and a `reset --hard` leaves the files the commit's
+/// (seventeenth round: the index's old entries were written back over the committed files, and
+/// the files of the commit before were then taken for HEAD's).
+#[test]
+fn a_commit_killed_before_its_index_leaves_the_files_the_commits() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-index");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh("$NV git init -q -b main && echo 1 > a.txt && echo 1 > b.txt && $NV git add -A && $NV git commit -qm one");
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("echo 2 >> a.txt && echo 2 >> b.txt && NV_DIE_AT=commit-head-saved $NV git commit -qam two");
+  assert_eq!(code, Some(137), "the commit was killed: {said}");
+  let (code, said) = sh(
+    "$NV git status --porcelain && $NV git reset -q --hard && $NV git status --porcelain && cat a.txt b.txt && $NV git show HEAD:a.txt && $NV git show HEAD:b.txt",
+  );
+  assert_eq!((code, said.as_str()), (Some(0), "1\n2\n1\n2\n1\n2\n1\n2\n"));
+}
+
+/// A commit killed once it is the head and before what it staged was let go of: what it staged is
+/// what it committed, and no staging of the next branch switched to (eighteenth round: a `switch`
+/// carried it over as staged, and the next commit put the other branch's edits on this one).
+#[test]
+fn what_a_killed_commit_staged_is_not_carried_to_another_branch() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-staged");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo 1 > a && echo 1 > b && $NV git add -A && $NV git commit -qm one \
+     && $NV git switch -q -c topic && echo 2 >> a && $NV git commit -qam two",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("echo 2 >> b && NV_DIE_AT=commit-head-saved $NV git commit -qam three");
+  assert_eq!(code, Some(137), "the commit was killed: {said}");
+  let (code, said) =
+    sh("$NV git status --porcelain && $NV git switch -q main && $NV git status --porcelain && cat a b && $NV git diff --cached");
+  assert_eq!((code, said.as_str()), (Some(0), "1\n1\n"), "nothing staged on main, nor on topic");
+  let (code, said) = sh("$NV git switch -q topic && $NV git status --porcelain && $NV git log --format=%s && cat b");
+  assert_eq!((code, said.as_str()), (Some(0), "three\ntwo\none\n1\n2\n"));
+}
+
+/// `restore` of several files, one of which has to go under a directory where a file nobody
+/// tracks stands: nothing is written, and the file in the way is named. Git removes that file
+/// to make the directory; nv refuses, as for any other file it cannot give back (eighteenth
+/// round: the first file was written, the second failed with the system's error, and the third
+/// was left as it was).
+#[test]
+fn a_restore_with_an_untracked_file_where_a_directory_goes_writes_nothing() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("restore-under-untracked");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo a > a && echo 0 > 0 && echo zz > zz && $NV git add . && $NV git commit -qm one \
+     && rm a && mkdir a && echo z > a/z && $NV git add -A && rm -r a && echo precious > a && echo mod0 > 0 && echo modzz > zz",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git restore 0 a/z zz");
+  assert_eq!(code, Some(1), "{said}");
+  assert!(said.contains("not tracked") && said.contains('a'), "{said}");
+  assert_eq!(sh("cat 0 zz a").1, "mod0\nmodzz\nprecious\n", "nothing written");
+}
+
+/// A directory that may not be listed holds a file staged with an edit: the staged edit stands,
+/// and is committed, as Git commits it; nothing in the directory is taken for gone (seventeenth
+/// round: `add -A` staged its removal, and the commit removed it). Run as a user the mode binds.
+#[test]
+fn a_staged_file_in_a_directory_that_may_not_be_listed_is_not_taken_for_gone() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unlistable-staged");
+  let _ = std::process::Command::new("chmod").args(["-R", "u+rwx"]).arg(&dir).status();
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo 1 > top && mkdir -p sec/in && echo 1 > sec/in/f && echo 1 > sec/in/new0 && $NV git add top sec/in/f && $NV git commit -qm c \
+     && echo 2 > sec/in/f && echo new > sec/in/new && $NV git add sec && chmod 000 sec/in \
+     && $NV git status --porcelain 2>/dev/null && $NV git add -A 2>/dev/null && $NV git commit -qm x 2>/dev/null; chmod 755 sec/in \
+     && $NV git log --name-status --format=%s -n1 && $NV git status --porcelain",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  // As root the mode binds nothing, and the directory is listed: the same then holds.
+  assert_eq!(said, "M  sec/in/f\nA  sec/in/new\nA  sec/in/new0\nx\n\nM\tsec/in/f\nA\tsec/in/new\nA\tsec/in/new0\n");
+}
+
+fn nv_sh(name: &str) -> impl Fn(&str) -> (Option<i32>, String) {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  move |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  }
+}
+
+/// An untracked link where a tracked directory is to be written: `reset --hard` removes it to put
+/// the directory back, as Git does, and records it first, so that `nv restore` gives it back
+/// (twenty-first round: it was removed, and nothing had recorded it). `switch` refuses (case 121).
+#[test]
+fn a_hard_reset_records_an_untracked_link_where_a_directory_goes() {
+  let sh = nv_sh("reset-over-a-link");
+  let (code, said) = sh(
+    "$NV git init -q -b main && mkdir d && echo a > d/a && $NV git add -A && $NV git commit -qm one \
+     && echo b > b && $NV git add b && $NV git commit -qm two && rm -r d && ln -s nowhere d",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git reset -q --hard HEAD~1");
+  assert_eq!(code, Some(0), "{said}");
+  assert_eq!(sh("cat d/a; $NV git log --format=%s -1").1, "a\none\n");
+  let (_, logged) = sh("$NV log .");
+  let kept = logged.lines().last().unwrap().split_whitespace().last().unwrap().to_string();
+  let (code, said) = sh(&format!("$NV restore . {kept} && readlink d"));
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.ends_with("nowhere\n"), "{said}");
+}
+
+/// What `reset --hard`, `restore` and `checkout --` discard is recorded first, as a state beside
+/// the commit that `nv restore` goes back to (twenty-first round: nothing could give it back).
+/// The files are put back as Git puts them back.
+#[test]
+fn what_nv_git_discards_is_recorded_first() {
+  let sh = nv_sh("discarded-is-kept");
+  let ok = |script: &str| {
+    let (code, said) = sh(script);
+    assert_eq!(code, Some(0), "{script}: {said}");
+    said
+  };
+  ok("$NV git init -q -b main && echo a > a && echo b > b && $NV git add . && $NV git commit -qm one");
+  // The last state `nv log` names.
+  let last = || ok("$NV log .").lines().last().unwrap().split_whitespace().last().unwrap().to_string();
+  for (n, verb) in ["git reset -q --hard", "git restore a", "git restore .", "git checkout -- a", "git checkout -q -- ."].iter().enumerate()
+  {
+    ok(&format!("echo 'edit {n}' > a && echo 'staged {n}' > b && $NV git add b && echo 'on top {n}' > b"));
+    ok(&format!("$NV {verb}"));
+    // Put back as Git puts them back: as committed, or as the index has them.
+    let b = if verb.contains("reset") {
+      "b".to_string()
+    } else if verb.ends_with('.') {
+      format!("staged {n}")
+    } else {
+      format!("on top {n}")
+    };
+    assert_eq!(ok("cat a b"), format!("a\n{b}\n"), "{verb}");
+    let kept = last();
+    ok("$NV git reset -q --hard");
+    ok(&format!("$NV restore . {kept}"));
+    assert_eq!(ok("cat a"), format!("edit {n}\n"), "{verb}: the edit is had back");
+    if verb.contains("reset") || verb.ends_with('.') {
+      assert_eq!(ok("cat b"), format!("on top {n}\n"), "{verb}: and what was on top of the staging");
+    }
+    ok("$NV git reset -q --hard");
+  }
 }
