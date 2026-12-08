@@ -6416,3 +6416,110 @@ fn a_settled_file_is_not_a_change_of_a_commit_whose_parent_has_it_already() {
   let c2 = &pending[pending.find(" C2 ").expect("C2 is pending")..];
   assert!(c2.contains("y.txt") && c2.contains("z.txt") && !c2.contains("x.txt"), "{pending}");
 }
+
+/// Twenty-fourth round: a mark made while a sync's markers were unsettled, restored after the
+/// settling had completed the commit: the workspace went back onto the commit the file was held
+/// out of, with the markers on disk again, and the push went ahead. The ref had the commit without
+/// its change to the file. A file the restore puts back with both versions is unsettled again,
+/// and nothing moves until it is settled.
+#[test]
+fn a_restore_that_puts_both_versions_back_holds_the_push() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-mark-unsettled");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/mark-unsettled-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main a && printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a/s.txt && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
+     && $NV clone $URL main b >/dev/null \
+     && sed -i 's/^2$/A/' a/s.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+     && sed -i 's/^2$/B/' b/s.txt && echo new > b/other.txt && $NV commit b b1 >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync b");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run("$NV mark b m >/dev/null && printf '1\\nA and B\\n3\\n4\\n5\\n6\\n' > b/s.txt && $NV commit b");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV restore b m");
+  assert_eq!(code, 0, "{said}");
+  assert!(run("cat b/s.txt").1.contains("<<<<<<<"), "the mark had the markers");
+  let (code, said) = run("$NV push b");
+  assert_ne!(code, 0, "a push went ahead with both versions on disk: {said}");
+  assert!(said.contains("both versions"), "{said}");
+  // Settled again and committed, the change to the file is published with the rest.
+  let (code, said) = run("printf '1\\nA and B\\n3\\n4\\n5\\n6\\n' > b/s.txt && $NV commit b 'b1 settled' >/dev/null && $NV push b");
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = run("$NV sync a >/dev/null && cat a/s.txt a/other.txt");
+  assert_eq!(said, "1\nA and B\n3\n4\n5\n6\nnew\n");
+}
+
+/// Twenty-fourth round: a push that landed and was killed while it caught up with the ref
+/// (`arrive-head`) left its note of a push not heard back from for good: the next push said there
+/// was nothing to push and kept it, and every push and `restore pushed` after it was refused for
+/// it. Heard back from when it is sent again, it is forgotten.
+#[test]
+fn a_push_killed_while_it_caught_up_is_heard_back_from_by_the_next() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-stale-pushing");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/stale-pushing-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main a && printf '1\\n2\\n3\\n' > a/s.txt && echo t > a/t.txt && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
+     && $NV clone $URL main b >/dev/null && echo A > a/x.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+     && echo B > b/y.txt && $NV commit b b1 >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("NV_DIE_AT=arrive-head $NV push b");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("$NV push b");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("b/.nv/pushing").exists(), "the note of a push heard back from stayed: {said}");
+  let (code, said) = run("echo C > b/z.txt && $NV commit b b2 >/dev/null && $NV restore b pushed");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("b/z.txt").exists(), "b2 is set aside");
+  let (_, said) = run("$NV sync a >/dev/null && ls a");
+  assert_eq!(said, "s.txt\nt.txt\nx.txt\ny.txt\n");
+}

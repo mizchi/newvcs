@@ -544,3 +544,28 @@
   never recorded by nv, comes back CRLF from `nv restore`: nv keeps the
   bytes as they were on disk only for files it recorded, and Git's
   checkout writes CRLF there too.
+
+- What the twenty-fourth round left as it is:
+  - A push that landed and whose catching up was refused (an uncommitted
+    removal of a file the ref had edited) leaves the workspace not
+    knowing its pushed commit as on the ref until the next `nv sync`:
+    `nv pending` still lists it, and following the refusal's first piece
+    of advice ends in a push refused for the workspace's own file. The
+    push exits 2, as a refusal does, although it landed. `nv sync` puts
+    it right.
+  - After settling, `nv commit` with no message can say "nothing to
+    commit: what the sync held out of … was committed apart, as …"
+    naming the commit itself, where nothing was committed; and sync and
+    `nv pending` say a settled file goes into a commit that never
+    changed it, where its conflict came only from an uncommitted edit.
+  - `merge=union` keeps every line of both sides, as
+    `git merge-file --union` does: a line both added comes twice, and
+    a line one writer removed comes back. A log many writers append to
+    grows duplicate lines this way.
+  - After a push not heard back from that turns out to have landed, the
+    next push says "pushed N commits" of that landing, which reads as a
+    push of its own.
+  - A file whose removal the user staged (`git rm --cached`) and that
+    stays on disk, held out of `nv commit`, is listed by
+    `status --unrecorded` right after the commit: it is in no snapshot
+    on top of the new commit until the next one.

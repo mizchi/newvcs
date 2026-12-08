@@ -3522,3 +3522,92 @@ The server:
   be set at all.** The walk that checks a link has every file it names
   took a gitlink for a directory it had not been handed. Found writing the
   test above.
+
+`nv git` against real Git in a twin directory (case 125, and a refusal
+in `tests/git_compat.rs`):
+
+- **A commit message with a NUL byte was committed.** Git refuses it,
+  since its own commit object could not say where the message ends. nv
+  stored a commit Git would read as a shorter message. It is refused,
+  with Git's words, and the staging is left as it was.
+- **A file staged under attributes that changed it was shown as
+  modified.** `status` read what is on disk against what was staged and
+  took the change the attributes made for an edit. A file staged with
+  `add` and not touched since is now taken as what was staged.
+- **A file added on one side to a directory the other side moved was
+  merged under the old name.** Git moves the file with its directory (a
+  directory rename) and stops for it. nv put it where it was added, in a
+  directory that no longer exists on the other side. Such a merge is now
+  refused with "not supported", the repository as it was. A directory
+  only removed, not moved, merges as before.
+- **A file left with both versions lost its mode.** An executable file
+  in conflict was written as 0644. The mode is now kept with the bytes,
+  in the note of what the merge left and on disk.
+- **A switch did not see a file standing where a directory had to go**
+  when the name was not a file of the commit switched to. It wrote
+  around it and failed half-way. It is now named, and nothing written.
+- **`--stat` of an empty binary file left empty** printed a count of
+  lines; Git prints `Bin`.
+- **`log --format=` with an empty format, and `tformat:`,** put the
+  separators where Git does not.
+- **`switch` to a name that is not a branch** printed checkout's message,
+  and an ignored file removed by a switch was named as untracked.
+- **`blame <file> <rev>`** (the file first) was refused; Git reads it.
+- **An alias spelled with capitals** (`alias.Lg`) was not found; Git
+  folds the key.
+- **`pull` that only fast-forwarded** said the message option was
+  ignored, which Git's pull does not say.
+- **`--git-dir`, `--work-tree` or `GIT_DIR` naming no Git repository,**
+  in a workspace with no Git beside it, were handed to Git, which
+  failed with its own words and 128. They are refused with "not
+  supported" (exit 125), as anything else `nv git` does not speak.
+
+Left as they are, and listed in [git](git.md#speaking-git):
+an alias whose value starts with blanks, and the wording of some
+refusals (`rm`, local changes in the way of a switch or merge, a tag
+that exists, blame's quoting of names).
+
+Beside Git (a random tester with oracles of its own: every content nv overwrote or recorded can
+be had again, a look leaves `.nv` and `.git` as they were, a Git command does what it does in a
+twin without `.nv`; about 180 seeds of 250 to 300 steps, a quarter of nv's commands killed at
+random). No content was lost and `git fsck` never failed. What it found:
+
+- **A killed `nv commit`, then `git reset --hard HEAD~1`, and the next command moved Git
+  forward again** to the commit the developer had taken back, with the files as the reset left
+  them, so that the next commit published the reset as a revert. Killed after it had moved to
+  Git's commit and before it wrote down that the two agreed there, nv took its own head for a
+  move from a server. The note of the commit the publishing made now stays until the two agree,
+  and a head that is that commit is Git's: Git moved last, and nv follows.
+- **A command killed while it took in a move of Git's, then another move, and the next command
+  made a branch `nv-kept-<id>` in Git's repository**, speaking of a server where there was none.
+  What nv had came from Git. A commit Git has itself is not given to it again.
+- **A snapshot killed between its head and its index left nv believing in a file that was
+  gone**: listed by `status`, never seen to go, and every later commit failed on its name. A
+  snapshot notes what the index is to say before it moves the head, as a commit does
+  (`index-ahead`).
+- **An interrupted `nv commit` made its commit.** At a terminal's Ctrl-C it went on and
+  committed; given SIGINT alone it ended, and its step committed after it. An interrupted
+  `git commit` makes none. The command now hands the signal to its step, which interrupts Git
+  and its hooks as a terminal would and takes in whatever Git did; the command ends by the
+  signal.
+- **An edit made while a restore was cut short was in no state** once the restore was
+  finished, though the restore said what was on disk was kept, where the edited file was one
+  the restore had nothing to write at. Finishing records it in what is kept, and leaves it on
+  disk, a change on top of the state.
+- **What Git's hooks print was shown only when the commit was refused.** It is shown always.
+
+The many writers (a random tester: three or four writers and an observer on one ref, a model
+of the ref checked at every step, kills at every `NV_DIE_AT` point, bursts of pushes, and a
+proxy that answers 503 or drops the answer; about 210 seeds). No lost update, no committed
+change dropped, no workspace emptied, every push landed once. What it found:
+
+- **A mark made while a sync's markers were unsettled, restored after the settling, and the
+  push went ahead**: the workspace was back on the commit the file had been held out of, the
+  markers on disk again, and the ref took the commit without its change to the file. A file a
+  restore puts back with a sync's markers, apart from the commit it goes to, is unsettled
+  again, and nothing moves until it is settled.
+- **A push that landed and was killed while it caught up kept its note of a push not heard
+  back from for good**: every push said so, and `restore pushed` was refused, with advice that
+  did not help. Sent again and answered as landed, it is heard back from.
+
+What the round left as it is is under ["Not done"](limitations.md).

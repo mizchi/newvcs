@@ -1197,6 +1197,13 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
         landed_unheard(store, ws)?;
       }
     }
+    // Landed, as sent, where the workspace has since made those commits again on top of the ref
+    // (an arrival cut short and finished): heard back from all the same, and the note goes
+    // (twenty-fourth round: it stayed, every push said the last was not heard back from, and
+    // `restore pushed` was refused for good).
+    Some("updated" | "rebased") => {
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+    }
     _ => {}
   }
   Ok(())

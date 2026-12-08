@@ -1210,6 +1210,14 @@ fn run(args: &[String]) -> Result<()> {
           let done = workspace::restore_to(&mut store, &mut ws, target, AUTHOR, look(3))?;
           let mut left = Vec::new();
           if ws.base != base {
+            let again = workspace::unsettled_again(&mut store, &ws)?;
+            if !again.is_empty() {
+              eprintln!(
+                "nv: {} with both versions again, as when the state was recorded: settle {} and commit before anything moves",
+                again.join(", "),
+                if again.len() == 1 { "it" } else { "them" }
+              );
+            }
             let now = workspace::pending(&mut store, &ws)?;
             left = workspace::pending_of(&mut store, base, pushed, start)?
               .into_iter()

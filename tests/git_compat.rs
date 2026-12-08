@@ -376,6 +376,63 @@ fn a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other_is_refus
   }
 }
 
+/// One side of a merge moved a directory whole and the other added a file to it: Git sees the
+/// directory renamed, and stops with a conflict (`file location`) whose entries in the index nv
+/// does not keep. nv refuses the merge, with the repository as it was (twenty-fourth round: the
+/// merge was made, and the file left in a directory the other side no longer had). A directory
+/// removed rather than moved is no rename: the file added to it is merged, as Git merges it.
+#[test]
+fn a_file_added_to_a_directory_the_other_side_moved_is_refused() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("directory-rename");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let ok = |script: &str| {
+    let out = sh(script);
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  let moved = "mkdir new && $NV git mv old/x new/x && $NV git mv old/y new/y";
+  let added = "echo added > old/added && $NV git add old/added";
+  for (name, ours, theirs, refused) in [
+    ("they-add", moved, added, true),
+    ("we-add", added, moved, true),
+    ("deeper", "mkdir -p top/new && $NV git mv old/x top/new/x && $NV git mv old/y top/new/y", added, true),
+    ("removed", "$NV git rm -qr old", added, false),
+  ] {
+    ok(&format!(
+      "mkdir {name} && cd {name} && $NV git init -q -b main && mkdir old && seq 1 9 > old/x && seq 11 19 > old/y && echo k > keep \
+       && $NV git add -A && $NV git commit -qm base && $NV git branch other && {ours} && $NV git commit -qm ours \
+       && $NV git checkout -q other && {theirs} && $NV git commit -qm theirs && $NV git checkout -q main"
+    ));
+    let look = format!(
+      "cd {name} && $NV git status --porcelain && $NV git log --format=%s%n%p && find . -path ./.nv -prune -o -type f -print | sort"
+    );
+    let before = ok(&look);
+    let merged = sh(&format!("cd {name} && $NV git merge -m merged other"));
+    if refused {
+      assert_eq!(merged.status.code(), Some(125), "{name}: {merged:?}");
+      assert!(String::from_utf8_lossy(&merged.stderr).contains("not supported"), "{name}: {merged:?}");
+      assert_eq!(ok(&look), before, "{name}: the repository changed while refusing");
+    } else {
+      assert_eq!(merged.status.code(), Some(0), "{name}: {merged:?}");
+      assert!(dir.join(name).join("old/added").is_file(), "{name}");
+    }
+  }
+}
+
 /// Where `nv git` answers itself, a file it was told to add is tracked to a look at the tracked
 /// files, as it is to `git commit -a`: the state such a look records has it, and going back to
 /// that state removes nothing (fifteenth round, found beside Git and so here too: the state had

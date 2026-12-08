@@ -3001,3 +3001,43 @@ fn names_that_fold_together_are_refused_when_committed_not_when_pushed() {
   std::fs::write(dir.join("Case.txt"), "changed\n").unwrap();
   ok(&dir, "$NV commit . changed");
 }
+
+/// Twenty-fourth round: a snapshot killed once it was the head and before its index was written
+/// left nv believing in a new file the index never learnt of. Removed, it was never seen to go:
+/// `status` listed it, and every commit after it failed on its name.
+#[test]
+fn a_snapshot_killed_before_its_index_leaves_no_file_believed_in() {
+  let dir = workspace("snapshot-killed-index");
+  let (code, said) = code_of(&dir, "mkdir -p d/e && echo f > d/e/f.txt && NV_DIE_AT=snapshot-head-saved $NV snapshot .");
+  assert_ne!(code, 0, "{said}");
+  ok(&dir, "rm -r d/e && echo a2 > a.txt");
+  ok(&dir, "$NV commit . next >/dev/null");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+}
+
+/// Twenty-fourth round: a restore cut short before it wrote anything, a file the state has as it
+/// is edited meanwhile, and the restore finished: the edit was neither restored nor in any state,
+/// though the restore said what was on disk was kept. Finishing records it, as beginning would.
+#[test]
+fn an_edit_made_while_a_restore_was_cut_short_is_kept() {
+  let dir = workspace("restore-cut-edit");
+  ok(&dir, "echo a2 > a.txt && $NV mark . s1 >/dev/null && echo a3 > a.txt && $NV mark . s2 >/dev/null");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . s1");
+  ok(&dir, "echo edited meanwhile > b.txt");
+  ok(&dir, "$NV restore . s1 >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt b.txt"), "a2\nedited meanwhile", "the restore puts back the state's files, and leaves the edit");
+  let named = ok(&dir, "$NV log . | awk '{print $3}' | sort -u");
+  let mut found = false;
+  for id in named.lines() {
+    let back = sh_with(
+      &dir,
+      &format!("$NV checkout .nv/store {id} ../restore-cut-co >/dev/null 2>&1; cat ../restore-cut-co/b.txt; rm -rf ../restore-cut-co"),
+      "",
+    );
+    if String::from_utf8_lossy(&back.stdout) == "edited meanwhile\n" {
+      found = true;
+    }
+  }
+  assert!(found, "the edit is in a state the log names:\n{named}");
+}

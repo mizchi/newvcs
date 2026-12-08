@@ -2047,3 +2047,80 @@ fn a_users_commit_under_nvs_subject_is_not_taken_for_nvs() {
   assert_eq!(ok(&dir, "cat devfile"), "dev", "the developer's committed file was removed");
   assert_eq!(ok(&dir, "git status --porcelain -- devfile"), "");
 }
+
+/// Twenty-fourth round: `nv commit` killed after it had moved to the commit Git made and before it
+/// wrote down that the two agreed there; the developer then took the commit back with
+/// `git reset --hard HEAD~1`. The next command took nv's head for a move from a server and moved
+/// Git's branch forward again, over the reset, with the files as the reset left them. Git moved
+/// last, and nv follows.
+#[test]
+fn a_commit_taken_back_with_git_after_a_killed_commit_stays_taken_back() {
+  let dir = adopted("killed-commit-reset");
+  let out = sh(&dir, "echo agent >> a.txt && NV_DIE_AT=publish-moved $NV commit . agent");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "agent");
+  ok(&dir, "git reset -q --hard HEAD~1");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base", "nv moved Git over the developer's reset");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+  assert_eq!(ok(&dir, "git for-each-ref --format='%(refname)' refs/heads"), "refs/heads/main");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+}
+
+/// Twenty-fourth round: a command killed while it took in a `git reset --hard HEAD~1`, then a
+/// `git checkout --detach HEAD~1`: the next command made a branch `nv-kept-<id>` in Git's
+/// repository and spoke of a server, where there was none. What nv had came from Git, and Git
+/// still has it.
+#[test]
+fn a_killed_follow_of_git_makes_no_branch_of_git_s() {
+  let dir = adopted("killed-follow");
+  ok(&dir, "echo a1 >> a.txt && git commit -qam c1 && echo a2 >> a.txt && git commit -qam c2 && $NV reconcile . >/dev/null");
+  ok(&dir, "echo a3 >> a.txt && $NV commit . agent >/dev/null");
+  ok(&dir, "git reset -q --hard HEAD~1");
+  let out = sh(&dir, "NV_DIE_AT=follow-moved $NV snapshot .");
+  assert!(!out.status.success(), "{}", text(&out));
+  ok(&dir, "git checkout -q --detach HEAD~1");
+  let said = ok(&dir, "$NV snapshot . 2>&1");
+  assert!(!said.contains("server"), "{said}");
+  assert_eq!(ok(&dir, "git for-each-ref --format='%(refname)' refs/heads"), "refs/heads/main");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "c1");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+}
+
+/// Twenty-fourth round: `nv commit` interrupted (a Ctrl-C, `timeout -s INT`) while Git's
+/// pre-commit hook ran went on and committed, or ended and left the commit to be made after it;
+/// an interrupted `git commit` makes none. The signal is handed to Git through the step, and the
+/// command ends by it.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_interrupted_commit_makes_no_commit() {
+  let dir = adopted("interrupted-commit");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  let out = sh(&dir, "echo agent >> a.txt; $NV commit . agent & pid=$!; sleep 0.7; kill -INT $pid; wait $pid; echo \"exit $?\"");
+  assert!(text(&out).contains("exit 130"), "{}", text(&out));
+  // Whatever of it outlives the command has ended well before the hook would have.
+  ok(&dir, "for i in $(seq 1 50); do pgrep -f \"publish-step $(pwd -P)\" >/dev/null || break; sleep 0.1; done");
+  ok(&dir, "sleep 3");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base", "the interrupted commit was made");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt");
+  ok(&dir, "rm .git/hooks/pre-commit && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "agent");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Twenty-fourth round: what Git's hooks print (a pre-commit hook's warning, a post-commit
+/// hook's message) was shown only when the commit was refused. It is shown as `git commit`
+/// shows it.
+#[test]
+fn what_git_s_hooks_say_is_shown() {
+  let dir = adopted("hooks-said");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\necho lint: one warning >&2\\n' > .git/hooks/pre-commit && printf '#!/bin/sh\\necho posted\\n' > .git/hooks/post-commit && chmod +x .git/hooks/*-commit",
+  );
+  let said = ok(&dir, "echo agent >> a.txt && $NV commit . agent 2>&1");
+  assert!(said.contains("lint: one warning") && said.contains("posted"), "{said}");
+}

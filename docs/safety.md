@@ -13,7 +13,7 @@ was meant, as one killed at any moment does.
 | --- | --- | --- | --- |
 | A lock another nv command holds (the workspace, the store, a commit still being made beside Git) | 60 s | `NV_LOCK_TIMEOUT` | exit 2, naming the lock; the command does not go ahead without it |
 | A server: making the connection / a request with no byte moving | 10 s / 60 s | `NV_HTTP_TIMEOUT` | the request fails, and the command with it |
-| A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
+| A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was. nv stopped by SIGTERM, SIGINT or SIGHUP meanwhile interrupts Git, as a Ctrl-C at a terminal does, takes in whatever Git did, and then ends by the signal |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
 | A command handed from `nv git` to Git and back (Git runs a hook, the hook runs `git`, which is nv) | 32 deep | | exit 128, saying that the `git` it hands to is nv itself |

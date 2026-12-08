@@ -146,3 +146,7 @@ log --format=onel
 checkout --
 diff --name-only '*.txt'
 log --oneline '*.txt'
+# A Git directory or work tree named where Git has no repository beside the workspace
+# (twenty-fourth round: handed to Git, which failed with 128).
+--git-dir=.git log
+--work-tree=. log

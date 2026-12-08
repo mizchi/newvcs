@@ -718,12 +718,26 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
     clear_index_copies(&ws.root.join(".nv"));
   }
   repair(&ws.root)?;
-  let Some(state) = drift(ws) else { return Ok(None) };
+  let Some(mut state) = drift(ws) else { return Ok(None) };
   let root = ws.root.clone();
-  let (branch, _) = git_head(&root);
+  let (branch, git_at) = git_head(&root);
   let was = read_point(&root).and_then(|point| point.nv);
+  // nv's head is the commit a publishing made, which did not live to write down that the two
+  // agreed there: it came from Git, not from a server, and Git has moved from it since (a
+  // `git reset`). Git moved last (twenty-fourth round: Git was moved forward again, over the
+  // reset, with the files as the reset left them).
+  if state == Drift::NvMoved
+    && let Some(made) = noted_published(&root).and_then(|made| unhex(&made)).and_then(|b| <[u8; 20]>::try_from(b).ok())
+    && store.of_git(&made).is_some_and(|made| ws.base == Some(made))
+  {
+    state = Drift::GitMoved(git_at);
+  }
   match state {
-    Drift::InStep => Ok(None),
+    Drift::InStep => {
+      // What a publishing noted is done with once the two agree, wherever they agree.
+      let _ = std::fs::remove_file(meta(&root, PUBLISHED));
+      Ok(None)
+    }
     Drift::NvMoved => mirror(store, ws, was).map(|()| Some("Git brought along to where nv is".to_string())),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
       let id = match &oid {
@@ -745,10 +759,14 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       }
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       // What nv has that Git's commit does not hold came from a server. It is given to Git under a name.
+      // One Git has itself (a commit Git made and moved away from, taken in by a command that was
+      // killed before it wrote that down) is Git's, and not given to it again (twenty-fourth round:
+      // a branch `nv-kept-…` was made, and a server spoken of where there was none).
       let mut kept = None;
       if let (Some(mine), Some(theirs)) = (ws.base, id)
         && Some(mine) != was
         && !holds(store, theirs, mine)?
+        && !git_has(store, &root, &mine)
       {
         let name = format!("refs/heads/nv-kept-{}", &hex(&mine)[..8]);
         // Git's id of a commit needs every version of a file the ref went through, where a sync
@@ -782,6 +800,7 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       // Git wrote the files as it moved, so only what nv believes has to change.
       move_to(store, ws, id)?;
       store.flush()?;
+      crate::limits::die_at("follow-moved");
       write_point(&root, &Point { git: oid.clone(), branch, nv: id })?;
       let at = oid.map_or("no commit".to_string(), |oid| oid[..7].to_string());
       Ok(Some(match kept {
@@ -791,6 +810,17 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       }))
     }
   }
+}
+
+/// Whether Git's repository has this commit of nv's, by Git's id for it.
+fn git_has(store: &mut Store, root: &Path, id: &Id) -> bool {
+  store.git_of(id).is_some_and(|oid| {
+    looking(git(root))
+      .args(["cat-file", "-e", &format!("{}^{{commit}}", hex(&oid))])
+      .stderr(std::process::Stdio::null())
+      .status()
+      .is_ok_and(|status| status.success())
+  })
 }
 
 /// `follow`, as a command: the exit code says whether they are in step now.
@@ -1321,6 +1351,9 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       })
     };
     let mut child = step.spawn().map_err(|e| format!("cannot start the commit: {e}"))?;
+    // Interrupted (a Ctrl-C, `timeout`), this command interrupts Git through the step, as Git is
+    // interrupted at a terminal, and the step takes in whatever Git did before it ended.
+    crate::limits::hand_signals_to(child.id());
     crate::limits::trace_step(&format!("command: started step {} ({how}) on {before_text}", child.id()));
     // Git's index lock is the step's to let go of now, however this command ends.
     index_held.handed = true;
@@ -1336,7 +1369,9 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
       })
       .collect();
     feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })))?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string());
+    crate::limits::let_step_go();
+    let out = out?;
     drop(step_held);
     out
   };
@@ -1416,13 +1451,25 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     return Err(format!("Git did not make the commit. Nothing recorded was lost, and Git's index is as it was:\n{}", said(&committed)));
   }
   let oid = made.ok_or("Git has no commit after committing")?;
+  // What Git's hooks said, as `git commit` shows it: Git itself is quiet here (twenty-fourth
+  // round: a pre-commit hook's warning was shown only when the commit was refused).
+  {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(&committed.stdout);
+    let _ = err.write_all(&committed.stderr);
+  }
   bring_index_up(&dir, Some(&oid), false)?;
   let id = take_in(store, &dir, &oid)?;
   ws.log_commits(store, &[id])?;
-  let _ = std::fs::remove_file(meta(&dir, PUBLISHED));
   move_to(store, ws, Some(id))?;
   store.flush()?;
+  crate::limits::die_at("publish-moved");
   write_point(&dir, &Point { git: Some(oid.clone()), branch, nv: Some(id) })?;
+  // Removed once the two agree: until then it says that nv's head is the commit Git made, not one
+  // from a server (twenty-fourth round: a kill between the two, then a `git reset`, and Git was
+  // moved forward again over the reset).
+  let _ = std::fs::remove_file(meta(&dir, PUBLISHED));
   // What was held back is still what nv recorded and did not publish: reported again, so that a
   // commit that trusts reported writes names it, and publishes it once the user adds it back.
   if !held_back.is_empty() {
@@ -1879,6 +1926,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
   };
   let log_from = log_mark(dir);
+  crate::limits::interrupt_children_on_signals();
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
   // Whether Git ended of itself and said it made no commit: then it made none, whatever HEAD's log
@@ -1897,6 +1945,9 @@ pub fn publish_step(args: &[String]) -> i32 {
   let (_, after) = git_head(dir);
   let made = if refused { None } else { made_by_commit(dir, before, log_from, code, after.as_deref(), message) };
   crate::limits::trace_step(&format!("step's git ended {code}, HEAD {after:?}, made {made:?}"));
+  if let (None, Some(signal)) = (&made, crate::limits::signal_came()) {
+    eprintln!("the commit was stopped (signal {signal}) before Git made it");
+  }
   if let Some(made) = made {
     // The commit is nv's, whoever lives to take it in.
     note_published(dir, before, &made);

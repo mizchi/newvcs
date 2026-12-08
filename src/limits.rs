@@ -219,7 +219,9 @@ pub fn run_noting(
   RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _)| *g != group);
   // Stopped meanwhile: nothing goes on from what the child left (a driver killed with the command
   // is no result to merge as text and write), while the thread stopping it ends the process.
-  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 || STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+  // A step that a signal interrupts the children of is not ended by it: it goes on from what Git did.
+  let gentle = GENTLE.load(std::sync::atomic::Ordering::SeqCst);
+  if !gentle && (STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 || STOPPED.load(std::sync::atomic::Ordering::SeqCst)) {
     wait_to_be_stopped();
   }
   done
@@ -229,7 +231,7 @@ pub fn run_noting(
 /// done meanwhile or failed for being interrupted, does not end it first with a code of its own
 /// (the thirteenth round's fourth pass: a sync stopped by SIGHUP exited 2).
 pub fn yield_to_a_signal() {
-  if STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+  if !GENTLE.load(std::sync::atomic::Ordering::SeqCst) && STOPPING.load(std::sync::atomic::Ordering::SeqCst) != 0 {
     wait_to_be_stopped();
   }
 }
@@ -274,6 +276,29 @@ fn stop_with_this_process() {
       // SAFETY: a read of one byte into a byte on this stack, from the pipe made above.
       while unsafe { libc::read(reading, (&mut byte as *mut u8).cast(), 1) } != 1 {}
       let signal = STOPPING.load(std::sync::atomic::Ordering::SeqCst);
+      // The step that makes a commit beside Git: Git and its hooks are interrupted, as a Ctrl-C at
+      // a terminal interrupts them, and the step goes on to take in whatever Git did.
+      if GENTLE.load(std::sync::atomic::Ordering::SeqCst) {
+        loop {
+          for (group, _) in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a signal to a process group `run` made for a child it has not yet reaped.
+            unsafe { libc::kill(-group, libc::SIGINT) };
+          }
+          // SAFETY: as above, for the next signal.
+          while unsafe { libc::read(reading, (&mut byte as *mut u8).cast(), 1) } != 1 {}
+        }
+      }
+      // A command whose step is making a commit hands the signal on, and ends once the step has
+      // (twenty-fourth round: an interrupted `nv commit` went on, or ended, and the commit was made
+      // all the same, where an interrupted `git commit` makes none).
+      let step = HANDED_TO.load(std::sync::atomic::Ordering::SeqCst);
+      if step > 0 {
+        // SAFETY: a signal to the step this process started and has not yet reaped.
+        unsafe { libc::kill(step, signal) };
+        while HANDED_TO.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+          std::thread::sleep(Duration::from_millis(5));
+        }
+      }
       let running = stopping_now();
       for (group, _) in &running {
         // SAFETY: a signal to a process group `run` made for a child it has not yet reaped.
@@ -295,6 +320,41 @@ fn stop_with_this_process() {
       unsafe { libc::signal(signal, on_stop as *const () as libc::sighandler_t) };
     }
   });
+}
+
+/// A signal to this process is handed on to the children `run` started, as SIGINT to their
+/// groups, and this process goes on: for the step that makes a commit beside Git.
+static GENTLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The step a command is waiting for, which a signal to the command is handed to.
+static HANDED_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// This process is a step that a signal interrupts the children of, and does not end.
+pub fn interrupt_children_on_signals() {
+  GENTLE.store(true, std::sync::atomic::Ordering::SeqCst);
+  stop_with_this_process();
+}
+
+/// A signal to this process, from here on, is handed to `step`, and this process ends by it once
+/// `let_step_go` says the step has ended. One that came before is handed on now.
+pub fn hand_signals_to(step: u32) {
+  stop_with_this_process();
+  HANDED_TO.store(step as i32, std::sync::atomic::Ordering::SeqCst);
+  let signal = STOPPING.load(std::sync::atomic::Ordering::SeqCst);
+  if signal != 0 {
+    // SAFETY: a signal to the step this process has just started.
+    unsafe { libc::kill(step as i32, signal) };
+  }
+}
+
+/// The signal that came to this process, if one has.
+pub fn signal_came() -> Option<i32> {
+  Some(STOPPING.load(std::sync::atomic::Ordering::SeqCst)).filter(|signal| *signal != 0)
+}
+
+/// The step has ended: a signal that came while it ran ends this process now.
+pub fn let_step_go() {
+  HANDED_TO.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Have orphans of this process's descendants come back to it (Linux), so that a limit reached can

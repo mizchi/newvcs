@@ -278,6 +278,11 @@ Where it is not Git even inside those commands:
   "No changes"; `init` says it made an nv repository, in `.nv/`; a few
   exit codes differ where a command fails (`switch` during a merge, a
   rejected `push`).
+- Some messages are worded otherwise, with the same exit code: `rm` of a
+  file with changes, local changes in the way of a `switch`, `checkout`
+  or `merge` (Git's advice lines are not printed), a tag that exists,
+  and the quoting of a name in `blame`'s errors. An alias whose value
+  starts with blanks is read without them.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
@@ -295,7 +300,11 @@ all of Git has it by keeping Git in the directory.
   moved a file and the other removed it or moved it elsewhere (Git's
   rename/delete and rename/rename, which leave the path in the index in
   ways nv's index does not keep): the moves are looked for, as Git looks
-  for them, only where both sides removed the same file.
+  for them, only where both sides removed the same file. And it refuses
+  where one side added a file to a directory the other side moved
+  elsewhere whole (Git's directory rename, which stops for the file's
+  location): the moves are looked for only where the other side no longer
+  has the directory.
 - Paths after `--` are names of files and directories, from where the
   command is run. Git's patterns and magic (`'*.txt'`, `:(exclude)...`,
   `:/`) are refused, as are paths given to `show` of a merge or a tag. As

@@ -520,8 +520,10 @@ impl Workspace {
   /// Whether a commit was killed once it was the head and before its index was written: what
   /// was staged for it may still be noted as staged, and is what the head has now.
   pub fn index_ahead(&self) -> bool {
-    std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD))
-      .is_ok_and(|text| self.head.is_some_and(|head| text.lines().next().and_then(unhex).is_some_and(|id| id == head)))
+    // A snapshot notes it too, and stages nothing: what was staged stays staged.
+    self.head == self.base
+      && std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD))
+        .is_ok_and(|text| self.head.is_some_and(|head| text.lines().next().and_then(unhex).is_some_and(|id| id == head)))
   }
 
   pub fn load_index(&self) -> Index {
@@ -3556,6 +3558,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     }
     changes.push((path, entry));
   }
+  let entries = index_ahead_entries(&changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // Named only once the bytes it names are in the store.
@@ -3569,9 +3572,16 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
       .map_err(|e| e.to_string())?;
   }
   ws.log("snapshot", &id)?;
+  // The files do not move with the head: killed between the head and the index, the index would
+  // not know of a file the head has, and its going would never be seen (twenty-fourth round). What
+  // the index is to say is noted first, as a commit notes it (`load_index`).
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  crate::write_whole(&ahead, format!("{}\n{entries}", hex(&id)))?;
   ws.head = Some(id);
   ws.save()?;
+  crate::limits::die_at("snapshot-head-saved");
   index.save()?;
+  let _ = std::fs::remove_file(&ahead);
   forget_reported(ws, seen)?;
   note_rules(ws, rules);
   Ok((Some(id), looked))
@@ -4768,6 +4778,33 @@ fn restore_noted(
         edited.push((path.clone(), Some(Entry { mode, id })));
       }
     }
+    // And a file the restore has nothing to write at, edited since it was cut short: recorded as
+    // well, in what is kept, and left as it is, a change on top of the state (twenty-fourth round:
+    // the edit was left on disk in no state, though the restore said what was on disk was kept).
+    for (path, now, _) in status(ws, look)?.0 {
+      if !in_view(&ws.prefixes, &path, false)
+        || changes.iter().any(|(changed, _)| *changed == path)
+        || link_on_the_way(&ws.root, &path).is_some()
+      {
+        continue;
+      }
+      let had = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?,
+        None => None,
+      };
+      let now = match now {
+        Some((mode, bytes)) => {
+          let id = object_id(Kind::Blob, &bytes);
+          if had.is_some_and(|e| e.mode == mode && e.id == id) {
+            continue;
+          }
+          Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
+        }
+        None if had.is_none() => continue,
+        None => None,
+      };
+      edited.push((path, now));
+    }
     if let (false, Some(went)) = (edited.is_empty(), went_from.or(ws.head)) {
       let rest = rest_of(
         author,
@@ -5810,6 +5847,31 @@ pub fn markers_noted(root: &Path, path: &[u8]) -> Option<usize> {
   listed.lines().any(|line| unnoted(line) == path).then(|| all_markers_noted(root).get(path).copied())?
 }
 
+/// After a restore that moved the commit the workspace stands on: a file the state has, apart from
+/// that commit, with a sync's markers in it is a file left to settle again (twenty-fourth round: a
+/// mark made while a sync's markers were unsettled, restored after the settling, put the markers
+/// back and the commit they were held out of, and the push went ahead). The files named.
+pub fn unsettled_again(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut found = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    if entry.is_none_or(|entry| entry.is_dir()) {
+      continue;
+    }
+    let Ok(text) = String::from_utf8(path.clone()) else { continue };
+    if std::fs::read(ws.root.join(to_path(&path))).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, &path, &bytes)) {
+      found.push(text);
+    }
+  }
+  if !found.is_empty() {
+    let mut all = unsettled(ws);
+    all.extend(found.iter().filter(|path| !all.contains(path)).cloned().collect::<Vec<_>>());
+    set_unsettled(ws, &all, &Default::default())?;
+  }
+  Ok(found)
+}
+
 /// The files a sync left for someone to settle that still hold its markers.
 /// A file that no longer does is settled, and forgotten here.
 pub fn unsettled(ws: &Workspace) -> Vec<String> {
@@ -6248,7 +6310,12 @@ const INDEX_AHEAD: &str = "index-ahead";
 
 /// The commit, then each path with the entry it is to have (`-` for none), all in hex.
 fn index_ahead_note(id: &Id, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
-  let mut text = format!("{}\n", hex(id));
+  format!("{}\n{}", hex(id), index_ahead_entries(changes))
+}
+
+/// The lines of an `index-ahead` note after the commit's.
+fn index_ahead_entries(changes: &[(Vec<u8>, Option<Entry>)]) -> String {
+  let mut text = String::new();
   for (path, entry) in changes {
     match entry {
       Some(entry) => text.push_str(&format!("{} {:o} {}\n", hex(path), entry.mode, hex(&entry.id))),
@@ -6294,9 +6361,10 @@ pub enum Becomes {
   /// Left on disk as it is, whatever it is, and this file of a commit to the index: one that was
   /// staged as the commit gone to has it. Git goes by its index there and writes nothing.
   Kept(Entry),
-  /// These bytes (a blob in the store), as they are, the index left as it was: a file a merge
-  /// left with both versions in it.
-  Bytes(Id),
+  /// These bytes (a blob in the store), as they are, with this mode, the index left as it was: a
+  /// file a merge left with both versions in it, with the mode the merge gives it (twenty-fourth
+  /// round: written with the mode it had here, where the other side had made it executable).
+  Bytes(Entry),
 }
 
 /// A move of the workspace's files that nv's own Git commands make (`switch`, `reset --hard`,
@@ -6362,7 +6430,7 @@ impl Move {
         Becomes::Gone => "-".to_string(),
         Becomes::Untracked => "u".to_string(),
         Becomes::Kept(entry) => format!("k:{}", entry_text(Some((entry.mode, entry.id)))),
-        Becomes::Bytes(id) => format!("b:{}", hex(id)),
+        Becomes::Bytes(entry) => format!("b:{}", entry_text(Some((entry.mode, entry.id)))),
       };
       text.push_str(&format!("file {} {} {after}\n", hex(path), entry_text(*was)));
     }
@@ -6398,7 +6466,12 @@ impl Move {
           let becomes = match after {
             "-" => Becomes::Gone,
             "u" => Becomes::Untracked,
-            _ if after.starts_with("b:") => Becomes::Bytes(id_of(&after[2..])?),
+            // Noted by a build that wrote the bytes with the mode the file had: a file, as most are.
+            _ if after.starts_with("b:") && !after[2..].contains(':') => Becomes::Bytes(Entry { mode: 0o100644, id: id_of(&after[2..])? }),
+            _ if after.starts_with("b:") => {
+              let (mode, id) = entry_of(&after[2..])??;
+              Becomes::Bytes(Entry { mode, id })
+            }
             _ if after.starts_with("k:") => {
               let (mode, id) = entry_of(&after[2..])??;
               Becomes::Kept(Entry { mode, id })
@@ -6494,8 +6567,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         }
         continue;
       }
-      // Written over the file there, which keeps its mode.
-      Becomes::Bytes(id) => Some((was.map_or(0o100644, |(mode, _)| mode), *id)),
+      Becomes::Bytes(entry) => Some((entry.mode, entry.id)),
     };
     // Cut short and taken up again: a file already as it was to become is done, and one that is
     // neither that nor what it was has been changed since, and stays.
@@ -6533,7 +6605,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       // Taken as it is: the index learns its times on the next look.
       Becomes::File(_) if planned.keep_index => {}
       Becomes::File(entry) => index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
-      Becomes::Bytes(id) if write => {
+      Becomes::Bytes(entry) if write => {
         let file = ws.root.join(to_path(path));
         if let Some(parent) = file.parent() {
           std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -6542,7 +6614,10 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
           let _ = std::fs::remove_file(&file);
         }
-        std::fs::write(&file, blob(store, id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        std::fs::write(&file, blob(store, &entry.id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        let mode = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+          .map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
       }
       Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
@@ -6653,9 +6728,13 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
     (Some((mode, bytes)), Some(entry)) => staged.contains(path) && *mode == entry.mode && object_id(Kind::Blob, bytes) == entry.id,
     _ => false,
   };
+  // A file whose directory is a file now is not gone, to Git: its look fails with ENOTDIR, not
+  // ENOENT, and it takes the file for changed here (twenty-fourth round: nv switched over it).
+  let not_a_directory =
+    |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
   let in_the_way: Vec<String> = found
     .iter()
-    .filter(|(path, new, _)| !kept.contains(path) && new.is_some())
+    .filter(|(path, new, _)| !kept.contains(path) && (new.is_some() || not_a_directory(path)))
     .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && !already(path, new, entry)))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())
     .collect();
@@ -6699,6 +6778,10 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
       let becomes = match entry {
         Some(entry) if kept.contains(&path) => Becomes::Kept(entry),
         Some(entry) => Becomes::File(entry),
+        // A removal staged that the commit gone to has too: no file of the index, and nothing
+        // the move removes. Whatever is on disk there stays (twenty-fourth round: an ignored file
+        // there was refused as one the switch would remove; Git leaves it).
+        None if kept.contains(&path) => Becomes::Untracked,
         None => Becomes::Gone,
       };
       (path, was, becomes)

@@ -1052,16 +1052,29 @@ impl Repo {
       }
     }
     found.extend(also);
+    // What `add` read a staged file as, while its size and times are as they were then: the
+    // file is what was staged, as Git takes it from the stat data of its index, whatever the rules
+    // of line endings have become since (twenty-fourth round: read again under rules changed after
+    // the add, it was listed `AM` and `commit -a` stored other bytes).
+    let read_as = if staged.is_empty() { Default::default() } else { self.read_as() };
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
+      let as_added = |entry: Entry| {
+        read_as.get(&path).is_some_and(|k| {
+          k.entry == entry && workspace::still_as(&self.ws.root, &self.ws.root.join(std::ffi::OsStr::from_bytes(&path)), k)
+        })
+      };
       // Taken out of the index (moved, `rm --cached`) and there on disk as something else, where
       // the rules now leave it out: a file Git does not track and ignores, as one the look did not
       // report is below (fifteenth round: listed as untracked, and added by `add -A`). Staged
       // paths are few: the rules are asked of them alone.
       let ignored = matches!((&new, in_index, old), (Some(_), None, Some(_))) && crate::ignore::is_ignored(&self.ws.root, &path);
       let same = match (&new, in_index) {
-        (Some((mode, bytes)), Some(entry)) => *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id,
+        (Some((mode, bytes)), Some(entry)) => {
+          (*mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id)
+            || (staged.get(&path) == Some(&Some(entry)) && as_added(entry))
+        }
         (None, None) => true,
         _ => false,
       };
@@ -1718,8 +1731,11 @@ fn alias_words(value: &str) -> std::result::Result<Vec<String>, &'static str> {
 /// configuration (`nv git config alias.<name> ...`), the last one set, or else in the user's.
 fn alias_of(top: &Path, name: &str) -> Option<String> {
   let own = std::fs::read_to_string(top.join(".nv").join("git-config")).unwrap_or_default();
-  let key = format!("alias.{name}=");
-  crate::git::configured(top, "alias", name, || own.lines().rev().find_map(|line| line.strip_prefix(key.as_str()).map(str::to_string)))
+  // As every key of Git's: `alias.Lg` is the alias `lg` (twenty-fourth round: not found).
+  let key = format!("alias.{name}");
+  crate::git::configured(top, "alias", name, || {
+    own.lines().rev().find_map(|line| line.split_once('=').filter(|(k, _)| same_key(k, &key)).map(|(_, v)| v.to_string()))
+  })
 }
 
 /// What a command line that begins with an alias comes to, as Git expands one: `Ok(Ok(words))`,
@@ -1942,6 +1958,27 @@ fn answered(args: &[String]) -> i32 {
   };
   // Told where a Git repository is, by an option or by the environment: that is a question for Git.
   if command.starts_with("--git-dir") || command.starts_with("--work-tree") || std::env::var_os("GIT_DIR").is_some() {
+    // Unless it names none, in a workspace with no Git beside it: the `.git` a script names there
+    // is not, and Git's "not a git repository" is no refusal (twenty-fourth round). Refused as
+    // what is not spoken, with the repository as it was.
+    let named = args
+      .iter()
+      .take_while(|a| a.starts_with("--git-dir") || a.starts_with("--work-tree"))
+      .enumerate()
+      .find_map(|(i, a)| match a.strip_prefix("--git-dir") {
+        Some("") => args.get(i + 1).map(PathBuf::from),
+        Some(rest) => rest.strip_prefix('=').map(PathBuf::from),
+        None => None,
+      })
+      .or_else(|| std::env::var_os("GIT_DIR").map(PathBuf::from));
+    let is_git = |dir: &Path| at.join(dir).join("HEAD").is_file();
+    let no_git_beside = workspace::top_of(&at).is_some_and(|top| !top.join(".git").exists());
+    if named.as_deref().is_none_or(|dir| !is_git(dir)) && no_git_beside {
+      eprintln!(
+        "nv: `git {command}` is not supported (where Git has no repository beside the workspace, nv answers for it, and takes no Git directory or work tree named)"
+      );
+      return 125;
+    }
     return real_git(&at);
   }
   if !matches!(command.as_str(), "init" | "clone")
@@ -2370,8 +2407,14 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let target = repo.git_oid(&theirs)?;
   let mut forwarded: Vec<&str> = args.iter().copied().filter(|a| *a == "-q" || *a == "--quiet" || *a == "--ff-only").collect();
   forwarded.extend(["-m", &message, &target]);
+  PULLING.store(true, std::sync::atomic::Ordering::Relaxed);
   merge(repo, &forwarded)
 }
+
+/// The merge is a pull's, and the message it is given is the pull's own, not one the user gave:
+/// a pull that only moves the branch forward says nothing of it (twenty-fourth round: it said
+/// the `-m` was ignored).
+static PULLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a name finds more than one ref for `git push`, as Git counts: more than one strong
 /// match (under heads or tags, or by a name from the top of refs), or no strong match and more
@@ -3617,6 +3660,12 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     repo.set_staged(&staged_before)?;
     return fatal(1, "Aborting commit due to empty commit message.");
   }
+  // A NUL ends a message where Git reads one, so Git writes no commit that has one (twenty-fourth
+  // round: nv made one of `-F` a file that held one).
+  if message.contains('\0') {
+    repo.set_staged(&staged_before)?;
+    return fatal(128, "error: a NUL byte in commit log message not allowed.\nfatal: failed to write commit object");
+  }
   // An amended commit keeps who wrote it and when; who commits it is whoever is here now.
   let author = match &previous {
     Some(previous) => told(&previous.rest).author,
@@ -4319,19 +4368,22 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
         continue;
       }
     }
-    if shown > 0 && (format.is_none() || (separates && format != Some(""))) {
+    // As Git's log does it: `format:` puts a newline between commits, empty or not (twenty-fourth
+    // round: none between empty ones, which `log --pretty=format: --name-only` lists by); every
+    // other format ends each commit with one, unless it is empty.
+    let empty = format == Some("");
+    if shown > 0 && (format.is_none() || separates) {
       println!();
     }
     let text = described(&mut repo, &id, format)?;
     out(text.as_bytes());
-    // An empty format prints nothing at all for a commit, not an empty line.
-    if format.is_some() && !separates && !(format == Some("") && text.is_empty()) {
+    if format.is_some() && !separates && !empty {
       println!();
     }
     if showing && !changes.is_empty() {
-      // Before what it changed, an empty line, except after `--oneline` or a format that is
-      // empty; after a format that separates, the newline that ends its line.
-      if format != Some("") && !oneline {
+      // Before what it changed, a newline, except after `--oneline` or a format that is empty:
+      // after a format that separates, the one that ends its line; after any other, an empty line.
+      if !empty && !oneline {
         println!();
       }
       out(&rendered(args, &changes)?);
@@ -4399,6 +4451,9 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   } else {
     match positional("blame", args)[..] {
       [file] => (vec![], Some(vec![repo.inside(file)?])),
+      // `<file> <revision>` too, the order Git still takes where the first is no revision and the
+      // second is one (twenty-fourth round: refused as a bad revision).
+      [file, rev] if repo.resolve(file).is_err() && repo.resolve(rev).is_ok() => (vec![rev], Some(vec![repo.inside(file)?])),
       [rev, file] => (vec![rev], Some(vec![repo.inside(file)?])),
       _ => return unsupported("blame` of other than one file"),
     }
@@ -5229,7 +5284,10 @@ fn diffstat(changes: &[FileChange]) -> String {
         let size = |side: &Option<Side>| side.as_ref().map_or(0, |s| s.bytes.len());
         // Bytes that are as they were (a mode changed, a file moved) are not counted; but Git
         // knows that only of ids it has, and a file of the working tree has none (twentieth round).
-        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid && !new.on_disk) {
+        // Nor are none on either side: an empty file said to be binary is `Bin` (twenty-fourth round).
+        if change.old.as_ref().zip(change.new.as_ref()).is_some_and(|(old, new)| old.oid == new.oid && !new.on_disk)
+          || (size(&change.old) == 0 && size(&change.new) == 0)
+        {
           text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin"));
         } else {
           text.push_str(&format!(" {name:<name_width$} | {:>digits$} {} -> {} bytes\n", "Bin", size(&change.old), size(&change.new)));
@@ -6180,6 +6238,11 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
     {
       continue;
     }
+    // One the rules leave out is Git's to lose, and the switch goes on and leaves it where it is
+    // (twenty-fourth round: refused).
+    if crate::ignore::is_ignored(&repo.ws.root, &path) {
+      continue;
+    }
     let theirs = match to {
       Some(root) => crate::manifest::lookup(&mut repo.store, root, &path)?,
       None => None,
@@ -6480,8 +6543,10 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if repo.resolve(name).is_ok() {
       return unsupported(format_args!("{command} {name}` (a commit, not a branch)"));
     }
+    // A name before `--` is a revision to Git, whatever file there is of that name (twenty-fourth
+    // round: `checkout nosuch --` was taken for a path that matched nothing).
     return match command {
-      "switch" => fatal(128, format!("fatal: invalid reference: {name}")),
+      _ if command == "switch" || said_a_branch => fatal(128, format!("fatal: invalid reference: {name}")),
       _ => fatal(1, format!("error: pathspec '{name}' did not match any file(s) known to git")),
     };
   };
@@ -6656,7 +6721,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     carry(&mut repo, planned)?;
     if !quiet(args) {
       // A message given for a commit that is not made is said to have been ignored.
-      let ignored = if given_message(args).is_some() { " (no commit created; -m option ignored)" } else { "" };
+      let pulled = PULLING.load(std::sync::atomic::Ordering::Relaxed);
+      let ignored = if given_message(args).is_some() && !pulled { " (no commit created; -m option ignored)" } else { "" };
       println!("Updating {}..{}\nFast-forward{ignored}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       brought(&mut repo, ours, theirs)?;
     }
@@ -6691,6 +6757,44 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ));
     }
   }
+  // A file added on one side to a directory the other side no longer has, having moved files of
+  // it elsewhere: Git takes the directory for renamed and stops with a conflict (file location)
+  // whose entries in the index nv does not keep. Refused, before anything is written
+  // (twenty-fourth round: merged, the file left where the other side had no directory). A
+  // directory only removed is no rename, and moves are looked for only where one could be.
+  if let Some(base_root) = from {
+    for (adding, other, other_root) in [(&their_changes, &our_changes, our_root), (&our_changes, &their_changes, their_root)] {
+      let mut moved: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
+      for (path, entry) in adding.iter() {
+        if entry.is_none() || crate::manifest::lookup(&mut repo.store, base_root, path)?.is_some() {
+          continue;
+        }
+        let mut dir = path.as_slice();
+        while let Some(cut) = dir.iter().rposition(|&b| b == b'/') {
+          dir = &dir[..cut];
+          let was_dir = crate::manifest::lookup(&mut repo.store, base_root, dir)?.is_some_and(|e| e.is_dir());
+          let gone = match other_root {
+            Some(root) => crate::manifest::lookup(&mut repo.store, root, dir)?.is_none(),
+            None => true,
+          };
+          let below = |p: &[u8]| p.len() > dir.len() && p.starts_with(dir) && p[dir.len()] == b'/';
+          if !was_dir || !gone || !other.iter().any(|(p, e)| e.is_none() && below(p)) {
+            continue;
+          }
+          if moved.is_none() {
+            moved =
+              Some(between(&mut repo, from, other_root)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect());
+          }
+          if moved.as_ref().is_some_and(|moved| moved.iter().any(|(was, now)| below(was) && !below(now))) {
+            return unsupported(format_args!(
+              "merge {name}` (a file added on one side to a directory the other side moved, a conflict nv does not keep: {})",
+              String::from_utf8_lossy(path)
+            ));
+          }
+        }
+      }
+    }
+  }
   // What both did alike needs doing once.
   their_changes.retain(|change| !our_changes.contains(change));
   let nested = |a: &[u8], b: &[u8]| {
@@ -6703,6 +6807,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // `marked`: files whose changes met, with both sides' lines left in them.
   let (mut conflicts, mut merged_within) = (Vec::new(), Vec::new());
   let mut marked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+  // The mode each of them is written with: the one the merge gives the file, as Git writes it.
+  let mut marked_mode: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
   // Files not merged line by line, changed on both sides: ours stays, and the file is to settle.
   let mut kept_whole: Vec<Vec<u8>> = Vec::new();
   for (path, theirs) in &mut their_changes {
@@ -6734,6 +6840,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           merged_within.push(path.clone());
           kept_whole.push(path.clone());
           marked.push((path.clone(), o.to_vec()));
+          marked_mode.insert(path.clone(), mode);
           continue;
         } else {
           merged_within.push(path.clone());
@@ -6751,6 +6858,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           };
           if !settled {
             marked.push((path.clone(), bytes));
+            marked_mode.insert(path.clone(), mode);
             continue;
           }
           Some(bytes)
@@ -6851,9 +6959,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // What nv does not track, in the way of their files and of the ones with both versions in
     // them alike: found before the first is written.
     let mut writes = their_changes.clone();
-    writes.extend(
-      marked.iter().map(|(path, bytes)| (path.clone(), Some(Entry { mode: 0o100644, id: crate::store::object_id(Kind::Blob, bytes) }))),
-    );
+    writes.extend(marked.iter().map(|(path, bytes)| {
+      let mode = marked_mode.get(path).copied().unwrap_or(0o100644);
+      (path.clone(), Some(Entry { mode, id: crate::store::object_id(Kind::Blob, bytes) }))
+    }));
     let blocking = workspace::blocked(&mut repo.store, &repo.ws, &writes)?;
     if !blocking.is_empty() {
       return untracked_stop_a_merge(&blocking);
@@ -6865,7 +6974,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     for (path, bytes) in &marked {
       let id = repo.store.put(Kind::Blob, bytes, None)?;
       let was = repo.ws.load_index().get(path).map(|known| (known.entry.mode, known.entry.id));
-      planned.files.push((path.clone(), was, workspace::Becomes::Bytes(id)));
+      let mode = marked_mode.get(path).copied().unwrap_or(0o100644);
+      planned.files.push((path.clone(), was, workspace::Becomes::Bytes(Entry { mode, id })));
     }
     repo.store.flush()?;
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
