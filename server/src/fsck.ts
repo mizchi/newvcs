@@ -4,7 +4,7 @@
 // breaks one of these, and a `.gitmodules` that breaks one is how submodules were made to run
 // commands; the refs here are exported to Git.
 
-import { dotName, remembered } from "./commit.ts";
+import { dotName, nameText, remembered } from "./commit.ts";
 
 export type Dotfile = "modules" | "attributes";
 
@@ -76,7 +76,7 @@ function modulesSaid(bytes: Uint8Array): string | null {
     const name = cStr(rest.subarray(0, dot));
     const key = latin(rest.subarray(dot + 1));
     const v = value === null ? null : cStr(value);
-    const shown = JSON.stringify(new TextDecoder().decode(name));
+    const shown = JSON.stringify(nameText.decode(name));
     if (!nameOk(name)) said = `a submodule named ${shown}`;
     else if (key === "url" && v !== null && !urlOk(v)) said = `the url of submodule ${shown}`;
     else if (key === "path" && v !== null && v[0] === 0x2d) said = `the path of submodule ${shown} is an option`;

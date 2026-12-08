@@ -525,10 +525,20 @@
   more than one `nv sync`, and each says where it went. The answer to a
   push from that far behind carries every commit it missed in one answer.
 
-- The twenty-third round's server and many-writers findings were
-  reproduced and fixed against a stand-in that runs the Worker under node
-  and its SQLite (`server/test/node-server.ts`), not against workerd: the
-  local server had stopped. They have not been run against a live server.
+- The twenty-third and twenty-fourth rounds' server and many-writers
+  findings were reproduced and fixed against a stand-in that runs the
+  Worker under node and its SQLite (`server/test/node-server.ts`), not
+  against workerd: the local server had stopped. They have not been run
+  against a live server.
+
+- A directory linked before the twenty-fourth round holds its names
+  below its first level unchecked. A case twin pushed deep inside it,
+  `d/s/R` beside `d/s/r`, is still taken. Linking it again holds it to
+  the ref's spellings from then on. Names
+  that start with U+FEFF and were pushed before that round are kept in
+  the server's tables without it. A repository that has such a name is
+  checked against the name without the mark until the path is pushed
+  again.
 
 - A file whose bytes on disk are LF under `eol=crlf`, committed so and
   never recorded by nv, comes back CRLF from `nv restore`: nv keeps the

@@ -82,7 +82,7 @@
 // of them. What a repository may read is what its table says it was given:
 // knowing an id is not having the content.
 
-import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, refOk, unhex } from "./commit.ts";
+import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex } from "./commit.ts";
 import { allSteps, asFarAsHanded } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
@@ -364,7 +364,7 @@ async function mergeOnServer(
     let refused = false;
     for (const [i, commit] of commits.entries()) {
       const changes = commit.changes.map((c) => {
-        const path = new TextDecoder().decode(c.path);
+        const path = nameText.decode(c.path);
         const p = plan.paths.find((x) => x.path === path);
         if (!p || !c.entry) return c;
         const ours = of(p.chain[i]!);
@@ -620,7 +620,7 @@ export default {
           // line Git ignores): the history is exported to Git, and a remote that checks refuses it.
           const gitReads = decoded.flatMap((commit) =>
             commit.changes.flatMap((c) => {
-              const path = new TextDecoder().decode(c.path);
+              const path = nameText.decode(c.path);
               const kind = c.entry && (c.entry.mode & 0o170000) === 0o100000 ? dotfile(path.split("/").pop()!) : null;
               return kind && c.entry ? [{ path, kind, id: c.entry.id }] : [];
             }),
@@ -776,7 +776,7 @@ export default {
           }
           // Each of them a directory from now on, with what it holds and how deep it goes: in one
           // step with the contents taken over and the trees placed, by a key that still may.
-          const names = new TextDecoder();
+          const names = nameText;
           await repo.adopt(
             bearer,
             theirs,

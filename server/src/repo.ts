@@ -23,9 +23,9 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, hex, idOf, MAX_PATH, pathOk, refBeside } from "./commit.ts";
+import { type Commit, decode, encode, hex, idOf, MAX_PATH, nameText, pathOk, refBeside } from "./commit.ts";
 import { MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
-import { LIVE, refoldLive, spellNames, type Sql, unspell } from "./live.ts";
+import { LIVE, refoldLive, spellChange, type Sql } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX } from "./steps.ts";
 
@@ -63,7 +63,7 @@ export type UnionPlan = {
   contents: Placed[];
 };
 
-const decoder = new TextDecoder();
+const decoder = nameText;
 const encoder = new TextEncoder();
 const REGULAR = [0o100644, 0o100755, 0o100664];
 /// The directories whose `.gitattributes` speak of a path, the top first (`union::attribute_dirs`).
@@ -613,14 +613,12 @@ export class Repo extends DurableObject<Env> {
   /// directories on the way count, and so do the entries of a directory set whole.
   private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null): void {
     const sql = this.ctx.storage.sql as unknown as Sql;
-    unspell(sql, ref, path, !entry);
-    if (!entry) return;
-    const parts = path.split("/");
-    const names = parts.map((_, n) => parts.slice(0, n + 1).join("/"));
-    if (entry.mode === MODE_DIR) {
-      for (const row of sql.exec<{ name: string }>("SELECT name FROM tree_entries WHERE tree = ?", entry.id).toArray()) names.push(`${path}/${row.name}`);
-    }
-    spellNames(sql, ref, names);
+    spellChange(sql, ref, path, entry, (tree) =>
+      sql
+        .exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", tree)
+        .toArray()
+        .map((row) => ({ name: row.name, child: new Uint8Array(row.child), dir: row.dir === 1 })),
+    );
   }
 
   /// Refuse, of directories to be set whole, one with a file below it this repository was not
@@ -640,7 +638,7 @@ export class Repo extends DurableObject<Env> {
       walked.push(dir);
       for (const row of sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ?", dir).toArray()) {
         const child = new Uint8Array(row.child);
-        if (row.dir) {
+        if (row.dir === 1) {
           if (this.trees([child]).size === 0) throw new Error("the commit sets a directory with a directory below it this repository was not handed");
           todo.push(child);
         } else if (row.dir === 0) {

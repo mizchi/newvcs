@@ -3485,3 +3485,40 @@ test that failed first:
   (each keeps its own version), a push killed before it was sent or after
   it landed, and `before-sync` after a commit (refused, with the way to
   set the work aside).
+
+## The twenty-fourth round
+
+Four reviewers who had not written the code were given the binary and a
+server: the Worker under node (`server/test/node-server.ts`), as the
+local workerd server was still not running. One had the server's address
+and nothing else, one worked beside Git, one compared `nv git` with real
+Git in a twin directory, and one ran many writers. Each finding was
+reproduced, and fixed with a test that failed first.
+
+The server:
+
+- **A name that starts with U+FEFF was read as the name without it.**
+  A `TextDecoder` drops a leading byte-order mark unless told not to, and
+  the server read every name from a commit or a tree with one that was
+  not. So `﻿foo` was taken for `foo` itself. It went in beside `foo`
+  as a spelling the ref already held, though macOS takes the two for one
+  file. Removing it forgot `foo`, so that `FOO` was then taken beside
+  `foo`. It was the `.gitattributes` whose rules let a stale writer's
+  push be merged as a union, rules Git never reads. And a push that
+  changed `foo` was rebased onto, or conflicted with, a change to the
+  other file. Every name is now read with one decoder (`nameText` in
+  `server/src/commit.ts`), which keeps every character.
+  `server/test/names.test.ts` drives the Worker in-process.
+- **A directory set whole was held to the ref's spellings one level
+  down and no further.** `d/s/R` was taken beside `d/s/r` where `d` had
+  been linked, and the same went for every deeper level. Spelling every
+  name below a link when it is set would make a link cost what it holds.
+  A link's own entries are spelled when it is set. Each directory among
+  them is kept as one whose entries are not spelled yet
+  (`live_unspelled`). A change below such a directory spells, first, the
+  entries of each directory on its way. Links set before this change
+  have no such rows (see [limitations](limitations.md)).
+- **A linked directory that held another repository's commit could not
+  be set at all.** The walk that checks a link has every file it names
+  took a gitlink for a directory it had not been handed. Found writing the
+  test above.

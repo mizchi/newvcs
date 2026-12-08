@@ -1,7 +1,7 @@
 // A directory as nv stores it: for each name, in order, a mode, the name and the id of
 // what is there (`src/manifest.rs`). The server reads one only to learn what is below it.
 
-import { folded, gitlinkOk, MODES, nameOk } from "./commit.ts";
+import { folded, gitlinkOk, MODES, nameOk, nameText } from "./commit.ts";
 import { entrySaid } from "./fsck.ts";
 
 export const MODE_DIR = 0o40000;
@@ -20,7 +20,7 @@ export function decodeTree(bytes: Uint8Array): TreeEntry[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const entries: TreeEntry[] = [];
   const spelled = new Set<string>();
-  const text = new TextDecoder();
+  const text = nameText;
   for (let at = 0; at < bytes.length; ) {
     if (at + 8 > bytes.length) throw new Error("a tree object is cut short");
     const [mode, length] = [view.getUint32(at, true), view.getUint32(at + 4, true)];

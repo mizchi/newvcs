@@ -11,7 +11,47 @@ export interface Sql {
 /// removing one leaves the other known (a review of mizchi/newvcs#44).
 const TABLE = "CREATE TABLE IF NOT EXISTS live (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded, path)) WITHOUT ROWID";
 const INDEX = "CREATE INDEX IF NOT EXISTS live_by_path ON live (ref, path)";
-export const LIVE = `${TABLE};\n${INDEX};`;
+/// Directories of a ref, below a directory set whole, whose own entries are not spelled yet, and
+/// the tree each holds. A link spells its own entries and no deeper, so that linking costs one
+/// directory, not every file below it; a change below one of these spells, first, the entries of
+/// each directory on its way (twenty-fourth round: `d/s/R` was taken beside a linked `d/s/r`).
+export const UNSPELLED = "CREATE TABLE IF NOT EXISTS live_unspelled (ref TEXT NOT NULL, path TEXT NOT NULL, tree BLOB NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID";
+export const LIVE = `${TABLE};\n${INDEX};\n${UNSPELLED};`;
+
+/// The entries of a tree the repository holds: names, what each is, and whether it is a directory.
+export type Entries = (tree: Uint8Array) => { name: string; child: Uint8Array; dir: boolean }[];
+
+/// Keep the spellings of `ref` up to date with one change (`entry` null for a removal), and refuse
+/// one a file system that folds case would take for a path the ref holds under another spelling.
+/// The directories on the way count, and so do the entries of a directory set whole; those of
+/// directories below it, once something on the way to them changes.
+export function spellChange(sql: Sql, ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, entries: Entries): void {
+  const parts = path.split("/");
+  // Top down: each directory on the way that a link holds, and whose entries are not spelled.
+  for (let n = 1; n < parts.length; n++) {
+    const dir = parts.slice(0, n).join("/");
+    const [unspelled] = sql.exec<{ tree: Uint8Array }>("SELECT tree FROM live_unspelled WHERE ref = ? AND path = ?", ref, dir).toArray();
+    if (unspelled) spellWhole(sql, ref, dir, new Uint8Array(unspelled.tree), entries);
+  }
+  unspell(sql, ref, path, !entry);
+  if (!entry) return;
+  const names = parts.map((_, n) => parts.slice(0, n + 1).join("/"));
+  spellNames(sql, ref, names);
+  if (entry.mode === 0o40000) spellWhole(sql, ref, path, entry.id, entries);
+}
+
+/// The entries of the directory `dir` set whole to `tree`: spelled, and those that are
+/// directories kept to be spelled in their turn.
+function spellWhole(sql: Sql, ref: string, dir: string, tree: Uint8Array, entries: Entries): void {
+  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path = ?", ref, dir);
+  const below = entries(tree);
+  spellNames(
+    sql,
+    ref,
+    below.map((e) => `${dir}/${e.name}`),
+  );
+  for (const e of below) if (e.dir) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${dir}/${e.name}`, e.child);
+}
 
 /// How many rows of `live` are read at once while it is folded again.
 const PAGE = 1000;
@@ -63,6 +103,8 @@ export function refoldLive(sql: Sql): number {
 /// joined by `OR`, the delete read the whole table, once for every path of a push, and a push of
 /// many paths took the square of their number (twelfth round).
 export function unspell(sql: Sql, ref: string, path: string, removed: boolean): void {
+  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path = ?", ref, path);
+  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
   sql.exec("DELETE FROM live WHERE ref = ? AND path = ?", ref, path);
   sql.exec("DELETE FROM live WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
   if (!removed) return;

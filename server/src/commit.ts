@@ -196,6 +196,12 @@ export function gitlinkOk(mode: number, id: Uint8Array): boolean {
 
 export const MODES = [0o100644, 0o100755, 0o100664, 0o120000, 0o40000, 0o160000];
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/// A name as text, every character of it: a `TextDecoder` drops a leading U+FEFF unless told not
+/// to, and `\uFEFFfoo` read as `foo` was taken for `foo` itself, beside it, as what a removal
+/// forgot, and as the `.gitattributes` whose rules merged a file (twenty-fourth round). Every
+/// name the server reads from a commit or a tree is read with this; `pathOk` has made sure it is
+/// text first.
+export const nameText = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /// Whether a path may be in a tree (`manifest::path_ok` on the other side), and is text:
 /// every client that syncs writes the paths a commit names, and the server keeps them as text.
