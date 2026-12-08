@@ -842,7 +842,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
 /// ref's history, which is one line. The commits after it stand on it as it was sent.
 pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool) -> Result<Pushed> {
   let mut finished = None;
-  let mut done = push_on(store, ws, author, flatten, &mut finished)?;
+  let mut done = push_on(store, ws, author, flatten, false, &mut finished)?;
   // What an arrival cut short did when the push finished it is said with what the push did.
   // Where the push landed there is no sync left to take back, of that arrival's either.
   let landed = done.synced.before.is_none();
@@ -891,7 +891,27 @@ fn not_left_empty(store: &mut Store, ws: &Workspace) -> Result<()> {
   ))
 }
 
-fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, finished: &mut Option<Synced>) -> Result<Pushed> {
+/// The push not heard back from, sent again as it was, and nothing after it: where the workspace
+/// stands is found out as a push finds it, and what the push sent is known to have landed or not.
+/// Commits made since it are not sent, so that what is still to be made again before anyone sees
+/// it (a commit under the runner's provisional message) does not keep the workspace from ever
+/// knowing (twenty-eighth round: publish named push, push named rebuild, rebuild named sync or
+/// push, and nothing ever sent the push again).
+pub fn send_again(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushed> {
+  let mut finished = None;
+  let mut done = push_on(store, ws, author, false, true, &mut finished)?;
+  done.synced = std::mem::take(&mut done.synced).after(finished);
+  Ok(done)
+}
+
+fn push_on(
+  store: &mut Store,
+  ws: &mut Workspace,
+  author: &str,
+  flatten: bool,
+  only_unheard: bool,
+  finished: &mut Option<Synced>,
+) -> Result<Pushed> {
   let (url, name) = remote_of(ws)?;
   let (url, name) = (url.to_string(), name.to_string());
   not_undoing(ws)?;
@@ -956,6 +976,14 @@ fn push_on(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool, f
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
     }
+  }
+  if only_unheard {
+    // A ref that is not there yet: the push not heard back from was to start it, and is sent
+    // again as it was sent.
+    if !known && unheard.is_some() {
+      ask_again(store, ws, &url, &name, &mut done)?;
+    }
+    return Ok(done);
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();

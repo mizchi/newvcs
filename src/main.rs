@@ -927,6 +927,21 @@ fn run(args: &[String]) -> Result<()> {
           eprintln!("nv: settle those files, then `nv publish` again");
           exit(1);
         }
+        // Not found on the ref: that push is sent again, by itself, as `nv push` would send it;
+        // what came after it is made at the notes below (twenty-eighth round: a commit since,
+        // under the runner's provisional message, kept `nv push` from ever sending it again).
+        if workspace::unheard_push(&ws).is_some() {
+          let again = remote::send_again(&mut store, &mut ws, AUTHOR)?;
+          if !again.synced.conflicts.is_empty() {
+            println!("{}", describe(&again.synced, &ws.root));
+            eprintln!("nv: settle those files, then `nv publish` again");
+            exit(1);
+          }
+          let sent = again.updated + again.rebased + again.found;
+          if sent > 0 {
+            println!("the last push, not heard back from, is on the ref: {}", counted(sent, "commit"));
+          }
+        }
         if workspace::unheard_push(&ws).is_some() {
           return Err("the last push from this workspace was not heard back from, and the ref does not say whether it landed: `nv push <dir>` sends it again".to_string());
         }
@@ -1456,6 +1471,19 @@ fn run(args: &[String]) -> Result<()> {
           })
           .filter(|subject| subject.starts_with(newvcs::checks::PROVISIONAL))
           .collect();
+        // A push not heard back from is sent again all the same: what it carried had messages of
+        // its own, and until it is known to have landed or not, nothing else can be made again.
+        if !provisional.is_empty() && workspace::unheard_push(&ws).is_some() {
+          let again = remote::send_again(&mut store, &mut ws, AUTHOR)?;
+          if !again.synced.conflicts.is_empty() {
+            println!("{}", describe(&again.synced, &ws.root));
+            exit(1);
+          }
+          let sent = again.updated + again.rebased + again.found;
+          if sent > 0 {
+            println!("the last push, not heard back from, is on the ref: {}", counted(sent, "commit"));
+          }
+        }
         if !provisional.is_empty() {
           return Err(format!(
             "not pushed: {} still under the provisional message the conditions' runner gave {} (\"{}\"). `nv rebuild <dir> <n> <message>` gives {} messages of {}, and `nv publish` makes them at the notes and pushes",

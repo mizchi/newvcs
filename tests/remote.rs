@@ -2327,6 +2327,72 @@ fn a_publish_after_a_push_never_heard_finds_where_it_stands() {
   assert!(code == 0 && said.starts_with("nothing committed here that is not pushed"), "{said}");
 }
 
+/// A publish whose push never reached the server, and a checkpoint after it: the commit the
+/// runner made is under its provisional message, so `nv push` would not send it, and the push
+/// not heard back from was sent again by nothing (twenty-eighth round: publish named push, push
+/// named rebuild, rebuild named sync or push, and sync, restore and remote changed nothing).
+/// Publish and push send that push again by itself, and go on.
+#[test]
+fn a_push_that_never_reached_the_server_is_sent_again_past_a_later_checkpoint() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-unheard-checkpoint");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/unheard-checkpoint-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && echo one > a && printf '[checks.unit]\nrun = "true"\n\n[commit]\neach = true\n' > nv.toml
+      git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ws >/dev/null && {nv} remote ws {url} main
+      (cd ws && {nv} push . >/dev/null)
+      cp -r ws ws2
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let stuck = |dir: &str| {
+    run(dir, "echo two >> a && $NV checkpoint . >/dev/null && NV_DIE_AT=push-noted $NV publish . --message first-step >/dev/null; true");
+    assert!(run(dir, "ls .nv").1.lines().any(|f| f == "pushing"), "killed before the push was sent");
+    run(dir, "echo three >> a && $NV checkpoint . >/dev/null");
+  };
+  stuck("ws");
+  let (code, said) = run("ws", "$NV publish . --message second-step");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("ws", "$NV git log --format=%s -3").1, "second-step\nfirst-step\nseed\n", "{said}");
+  assert!(run("ws", "ls .nv").1.lines().all(|f| f != "pushing"), "{said}");
+  // `nv push` sends what was sent, and still keeps back what is under the provisional message.
+  run("ws2", "$NV sync . >/dev/null");
+  stuck("ws2");
+  let (code, said) = run("ws2", "$NV push .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("provisional message"), "{said}");
+  assert!(run("ws2", "ls .nv").1.lines().all(|f| f != "pushing"), "{said}");
+  let (code, said) = run("ws2", "$NV publish . --message fourth");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("ws2", "$NV git log --format=%s -5").1, "fourth\nfirst-step\nsecond-step\nfirst-step\nseed\n", "{said}");
+}
+
 /// Commits of one's own that a sync makes one, on the ref's newer tip, keep every line they had
 /// (twelfth round: `nv publish` caught up and published two noted steps under the second alone).
 #[test]
