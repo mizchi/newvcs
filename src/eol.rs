@@ -7,8 +7,9 @@
 //!
 //! The attribute files are parsed and their patterns matched by gitoxide
 //! (`gix-attributes`, `gix-glob`). Which rule wins and what it does to the
-//! bytes is here, after Git's `convert.c`, for a repository with
-//! `core.autocrlf` unset on a system whose own line ending is LF.
+//! bytes is here, after Git's `convert.c`, on a system whose own line ending
+//! is LF. For a workspace of Git's, `core.autocrlf` and `core.eol` are read as
+//! Git reads them (`configured`); for one of nv's alone, neither is.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,8 @@ pub struct Eols {
   macros: Option<Macros>,
   /// What a file no rule speaks of is: as it is, unless Git's `core.autocrlf` says otherwise.
   otherwise: How,
+  /// Whether a file the rules call text, and give no `eol`, is written with CRLF (`configured`).
+  text_crlf: bool,
   /// The rules of the files that are not of the tree, where Git shares the directory: Git's own
   /// (`.git/info/attributes`), asked before the tree's with the path from the top, and the
   /// user's (`core.attributesFile`), asked after them. Read when the top file is.
@@ -282,28 +285,37 @@ fn beyond(root: &Path) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-/// What `core.autocrlf` of the Git repository in `root`, if there is one, makes of a file with no rule.
-fn configured(root: &Path) -> How {
-  static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, How>>> = std::sync::OnceLock::new();
+/// What the configuration of the Git repository in `root`, if there is one, makes of line
+/// endings: what `core.autocrlf` makes of a file with no rule, and whether a file the rules call
+/// text (`text`, `text=auto`) and give no `eol` is written with CRLF, as Git's
+/// `text_eol_is_crlf` decides: where `core.autocrlf` is true, or where it is neither true nor
+/// `input` and `core.eol` is `crlf` (twenty-eighth round: such a file was written with LF).
+fn configured(root: &Path) -> (How, bool) {
+  static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (How, bool)>>> = std::sync::OnceLock::new();
   if !crate::colocated::as_git(root) {
-    return How::AsIs;
+    return (How::AsIs, false);
   }
   let mut known = KNOWN.get_or_init(Default::default).lock().expect("not poisoned");
-  *known.entry(root.to_path_buf()).or_insert_with(|| match crate::git::config_value(root, "core", "autocrlf").as_deref() {
-    Some("true") => How::Text { auto: true, crlf: true },
-    Some("input") => How::Text { auto: true, crlf: false },
-    _ => How::AsIs,
+  *known.entry(root.to_path_buf()).or_insert_with(|| {
+    let autocrlf = crate::git::config_value(root, "core", "autocrlf");
+    match autocrlf.as_deref().map(str::trim) {
+      Some(value) if value.eq_ignore_ascii_case("input") => (How::Text { auto: true, crlf: false }, false),
+      Some(value) if crate::git::config_bool(value) == Some(true) => (How::Text { auto: true, crlf: true }, true),
+      _ => (How::AsIs, crate::git::config_value(root, "core", "eol").is_some_and(|eol| eol.trim().eq_ignore_ascii_case("crlf"))),
+    }
   })
 }
 
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {
+    let (otherwise, text_crlf) = configured(root);
     Eols {
       root: Some(root.to_path_buf()),
       dirs: HashMap::new(),
       macros: None,
-      otherwise: configured(root),
+      otherwise,
+      text_crlf,
       above: Vec::new(),
       below: Vec::new(),
       from_index: None,
@@ -340,6 +352,7 @@ impl Eols {
       dirs,
       macros: Some(macros),
       otherwise: How::AsIs,
+      text_crlf: false,
       above: Vec::new(),
       below: Vec::new(),
       from_index: None,
@@ -477,8 +490,8 @@ impl Eols {
     };
     match (filled.text, crlf) {
       (Some(Said::Unset), _) => How::AsIs,
-      (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(false) },
-      (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
+      (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(self.text_crlf) },
+      (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(self.text_crlf) },
       (Some(Said::Input), _) => How::Text { auto: false, crlf: false },
       // `eol` alone makes a file text.
       (_, Some(crlf)) => How::Text { auto: false, crlf },

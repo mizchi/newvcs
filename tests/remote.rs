@@ -1628,7 +1628,8 @@ fn what_a_committer_reads_names_the_ref_and_what_to_do_next() {
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
   };
   // Ann starts the ref: the push says how many commits, which ref, and where it is now.
-  let (_, said) = run("ann", "sed -i 's/one/ann one/' f.txt && $NV commit . 'Ann edits one' >/dev/null && $NV push .");
+  let (_, said) =
+    run("ann", "sed -i.orig 's/one/ann one/' f.txt && rm f.txt.orig && $NV commit . 'Ann edits one' >/dev/null && $NV push .");
   let tip = run("ann", "$NV git log -1 --format=%h").1;
   assert!(
     said.contains("nothing else came from the ref") && !said.contains("0 files written") && !said.contains("linked directories"),
@@ -1644,7 +1645,8 @@ fn what_a_committer_reads_names_the_ref_and_what_to_do_next() {
   let (_, said) = run("ann", "echo four >> f.txt && $NV commit . 'Ann adds four' >/dev/null && $NV git status");
   assert!(said.contains(&format!("Your branch is ahead of 'main' at {url} by 1 commit, as last seen.\n  (use \"nv push\"")), "{said}");
   // Bob changed the same line: refused, with how far the ref went and what to do.
-  let (code, said) = run("bob", "sed -i 's/one/bob one/' f.txt && $NV commit . 'Bob edits one' >/dev/null && $NV push .");
+  let (code, said) =
+    run("bob", "sed -i.orig 's/one/bob one/' f.txt && rm f.txt.orig && $NV commit . 'Bob edits one' >/dev/null && $NV push .");
   assert_eq!(code, 2, "{said}");
   assert!(
     said.contains("the ref took 1 commit since this workspace last saw it") && said.contains("f.txt") && said.contains("`nv sync`"),
@@ -2159,7 +2161,7 @@ fn finishing_an_arrival_keeps_what_was_written_after_the_kill() {
   };
   // Ann changes the first line; Bob's store, which is Ann's, has her commit, and Bob's sync to it is killed after
   // it wrote f.txt. Bob goes on working, in f.txt, before anything finishes the arrival.
-  let (code, said) = run("ann", "sed -i 's/^one$/ONE/' f.txt && $NV commit . 'Ann edits f' >/dev/null && $NV push .");
+  let (code, said) = run("ann", "sed -i.orig 's/^one$/ONE/' f.txt && rm f.txt.orig && $NV commit . 'Ann edits f' >/dev/null && $NV push .");
   assert_eq!(code, 0, "{said}");
   let field = |name: &str| run("ann", &format!("sed -n 's/^{name} //p' .nv/workspace")).1.trim().to_string();
   let (tip, seq) = (field("pushed"), field("seq"));
@@ -3139,6 +3141,38 @@ fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
     assert_eq!(run("w2", "cat a.txt").1, "1\n2\n3\n4\n5\n6\nW2a\n", "{undo}");
     assert_eq!(run("w2", "$NV git commit -qm next").0, 1, "{undo}");
   }
+}
+
+/// Twenty-eighth round (CodeRabbit): a pull that stopped, settled and added, then committed with
+/// a message Git would not take, from a file. A NUL in it, or nothing but blank lines, was made
+/// the message of the settling commit; Git refuses both, and nothing moves.
+#[test]
+fn a_settling_commit_refuses_the_messages_git_refuses() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("settling-message");
+  assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
+  assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
+  assert_eq!(run("w2", "sed -i.orig '/^[<=>]\\{7\\}/d' a.txt && rm a.txt.orig && $NV git add a.txt").0, 0);
+  let head = run("w2", "$NV git rev-parse HEAD").1;
+  for (message, code, says) in [
+    ("printf 'w2a\\0settled\\n'", 128, "a NUL byte in commit log message not allowed"),
+    (":", 1, "Aborting commit due to empty commit message."),
+    ("printf '\\n  \\n\\n'", 1, "Aborting commit due to empty commit message."),
+  ] {
+    let (got, said) = run("w2", &format!("{message} > ../message && $NV git commit -q -F ../message"));
+    assert_eq!(got, code, "{message}: {said}");
+    assert!(said.contains(says), "{message}: {said}");
+    assert_eq!(run("w2", "$NV git rev-parse HEAD").1, head, "{message}");
+    assert_eq!(run("w2", "$NV git status --porcelain").1, "M  a.txt\n", "{message}");
+  }
+  // And one Git takes still finishes it.
+  let (code, said) = run("w2", "printf 'w2a, settled\\n' > ../message && $NV git commit -q -F ../message");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV git log --format=%s").1, "w2a, settled\nw1a\ninit\n");
 }
 
 /// A name with a newline in it is a name like any other to what a sync notes of the files it left
@@ -6327,7 +6361,11 @@ fn two_writers_add_names_that_differ_only_in_case() {
   let synced = bob.sync().unwrap_err();
   assert!(synced.contains("readme") && synced.contains("README") && synced.contains("nv restore <dir> pushed"), "{synced}");
   assert_eq!(bob.read("readme").as_deref(), Some("bob\n"), "nothing was touched");
-  assert_eq!(bob.read("README"), None);
+  // Asked by its name as the directory lists it: on a file system that folds case, reading
+  // `README` would open `readme`.
+  let names: Vec<String> =
+    std::fs::read_dir(&bob.dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+  assert!(names.contains(&"readme".to_string()) && !names.contains(&"README".to_string()), "{names:?}");
   // The way it says: the work set aside, the ref taken in, the change made again under another name.
   workspace::set_aside(&mut bob.store, &mut bob.ws, AUTHOR, Look::Everywhere).unwrap();
   bob.sync().unwrap();
@@ -6821,21 +6859,30 @@ fn a_publish_with_work_not_committed_and_nothing_to_push_does_not_say_it_is_done
   ann.commit("start");
   ann.push().unwrap();
   let nv = env!("CARGO_BIN_EXE_nv");
+  // Signed as someone: the tests read no Git configuration of the user's.
+  let nv = || {
+    let mut command = Command::new(nv);
+    for (name, value) in [("NAME", "ann"), ("EMAIL", "ann@example.com")] {
+      command.env(format!("GIT_AUTHOR_{name}"), value).env(format!("GIT_COMMITTER_{name}"), value);
+    }
+    command
+  };
   let dir = ann.dir.to_str().unwrap().to_string();
   let dir = dir.as_str();
   ann.write("a.txt", "one\nann, edited\n");
   for step in ["edited", "noted"] {
     if step == "noted" {
-      assert!(common::bounded(Command::new(nv).args(["note", dir, "ann: the edit"])).status.success());
+      assert!(common::bounded(nv().args(["note", dir, "ann: the edit"])).status.success());
     }
-    let out = common::bounded(Command::new(nv).args(["publish", dir]));
+    let out = common::bounded(nv().args(["publish", dir]));
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1), "{step}: {said}");
     assert!(said.contains("not committed") && said.contains("nv commit"), "{step}: {said}");
   }
   // Committed, it is published.
-  assert!(common::bounded(Command::new(nv).args(["commit", dir, "ann: the edit"])).status.success());
-  let out = common::bounded(Command::new(nv).args(["publish", dir]));
+  let out = common::bounded(nv().args(["commit", dir, "ann: the edit"]));
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  let out = common::bounded(nv().args(["publish", dir]));
   assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 

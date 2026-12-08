@@ -2196,14 +2196,24 @@ fn unchanged(known: &Indexed, meta: &std::fs::Metadata, ctimes: Ctimes, modes: b
 /// a look of nv's (sixteenth round: a file made executable was a change to nv alone, recorded,
 /// and never published). Read once a look: a watcher, which lives for many, reads it again for
 /// each (`forget_modes`, PR 46's review: it kept the value it first read).
+///
+/// With no Git beside it, a workspace `nv git` made is a repository whose own file `git init` or
+/// `git clone` wrote `core.fileMode` true in: only the environment (`GIT_CONFIG_COUNT`,
+/// `GIT_CONFIG_PARAMETERS`) says over that, and there it is read too (twenty-eighth round: a
+/// `chmod` that Git took for no change was committed).
 pub(crate) fn modes_trusted(root: &Path) -> bool {
-  if !crate::colocated::shared(root) {
+  let shared = crate::colocated::shared(root);
+  if !shared && !crate::colocated::as_git(root) {
     return true;
   }
   let mut known = MODES_KNOWN.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
   *known.entry(root.to_path_buf()).or_insert_with(|| {
-    !crate::git::config_value(root, "core", "filemode")
-      .is_some_and(|value| ["false", "no", "off", "0"].contains(&value.trim().to_ascii_lowercase().as_str()))
+    let value = if shared {
+      crate::git::config_value(root, "core", "filemode")
+    } else {
+      crate::git::configured(root, "core", "filemode", || Some("true".to_string()))
+    };
+    value.and_then(|value| crate::git::config_bool(&value)) != Some(false)
   })
 }
 
@@ -3869,7 +3879,11 @@ pub fn signature(ws: &Workspace, role: &str) -> Result<String> {
   let own =
     |key: &str| config.lines().rev().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).map(str::to_string);
   let from_env = |key: &str| crate::git::ident_env(role, key);
-  let set = |key: &str| crate::git::configured(&ws.root, "user", key, || own(&format!("user.{key}")));
+  // `author.<key>` and `committer.<key>` say over `user.<key>`, as in Git.
+  let set = |key: &str| {
+    crate::git::config_value(&ws.root, &role.to_ascii_lowercase(), key)
+      .or_else(|| crate::git::configured(&ws.root, "user", key, || own(&format!("user.{key}"))))
+  };
   let name = from_env("NAME").or_else(|| set("name"));
   let email = from_env("EMAIL").or_else(|| set("email"));
   // A commit is published under somebody's name. Git refuses to make one up, and so does this.

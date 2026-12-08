@@ -461,6 +461,16 @@ fn publishing_keeps_out_of_what_git_is_in_the_middle_of() {
   let refused = sh(&dir, "$NV commit . oops");
   assert!(!refused.status.success() && text(&refused).contains("in the middle of a rebase"), "{}", text(&refused));
   ok(&dir, "git rebase --abort && $NV commit . 'nothing to say' && git fsck --strict");
+  // And during a `git am` that stopped, said as what it is (twenty-eighth round: "a rebase").
+  ok(
+    &dir,
+    "git checkout -q -b am1 main && printf 'one\\nAM1\\nthree\\n' > a.txt && git commit -q -am am1 \
+     && git format-patch -q -1 -o ../am-patches && git checkout -q -b am2 main && printf 'one\\nAM2\\nthree\\n' > a.txt && git commit -q -am am2",
+  );
+  assert!(!sh(&dir, "git am -q ../am-patches/*.patch").status.success());
+  let refused = sh(&dir, "$NV commit . oops");
+  assert!(!refused.status.success() && text(&refused).contains("in the middle of an am session"), "{}", text(&refused));
+  ok(&dir, "git am --abort && rm -r ../am-patches && $NV commit . 'nothing to say'");
 }
 
 #[test]

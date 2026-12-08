@@ -43,7 +43,8 @@ pub fn git(repo: &Path) -> Command {
 }
 
 /// A value of Git's configuration for the repository in `root`, from where Git takes one and in
-/// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values), the repository's
+/// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values, then
+/// `GIT_CONFIG_PARAMETERS`), the repository's
 /// `.git/config`, then the user's. Read from the files; no process is started. A file one of
 /// them includes (`include.path`, or `includeIf` where its condition holds) is read where it is
 /// named. The system's file is read last (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig`, as the Git
@@ -90,6 +91,19 @@ pub fn config_key(dotted: &str) -> Option<(String, &str)> {
   })
 }
 
+/// A value as Git reads a boolean (`git_parse_maybe_bool`): `true`, `yes`, `on` or a number other
+/// than nought is true; `false`, `no`, `off`, nought or nothing is false; anything else is none.
+pub fn config_bool(value: &str) -> Option<bool> {
+  let value = value.trim();
+  if ["true", "yes", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
+    return Some(true);
+  }
+  if value.is_empty() || ["false", "no", "off"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
+    return Some(false);
+  }
+  value.parse::<i64>().ok().map(|n| n != 0)
+}
+
 fn home() -> Option<std::path::PathBuf> {
   std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
@@ -105,21 +119,88 @@ fn config_path(named: &str, beside: Option<&Path>) -> Option<std::path::PathBuf>
   }
 }
 
-/// What the environment sets: pair `n` of `GIT_CONFIG_COUNT` is `GIT_CONFIG_KEY_<n>` and
-/// `GIT_CONFIG_VALUE_<n>`, a later pair is said after an earlier one, and a pair that includes a
-/// file says what the file says.
+/// What the environment sets, in the order Git reads it, a later pair said after an earlier one:
+/// pair `n` of `GIT_CONFIG_COUNT` is `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`; then what
+/// `GIT_CONFIG_PARAMETERS` holds, which is how `git -c <key>=<value>` hands configuration to the
+/// commands it starts (twenty-eighth round: it was not read, and a commit failed for want of an
+/// identity Git had).
+fn env_pairs() -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  if let Some(count) = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|count| count.trim().parse::<u64>().ok()) {
+    // One look over the environment, however many pairs the count claims.
+    let mut pairs: Vec<(u64, String)> = std::env::vars_os()
+      .filter_map(|(name, value)| {
+        let n: u64 = name.to_str()?.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok()?;
+        (n < count).then_some((n, value.into_string().ok()?))
+      })
+      .collect();
+    pairs.sort();
+    out.extend(pairs.into_iter().filter_map(|(n, named)| Some((named, std::env::var(format!("GIT_CONFIG_VALUE_{n}")).ok()?))));
+  }
+  if let Ok(text) = std::env::var("GIT_CONFIG_PARAMETERS") {
+    out.extend(parameters(&text));
+  }
+  out
+}
+
+/// The pairs of `GIT_CONFIG_PARAMETERS`, as Git's `git_config_from_parameters` reads them: each
+/// quoted as the shell quotes, `'<key>'='<value>'`, or in the older form `'<key>=<value>'`; a key
+/// with no value is a switch that is on. Where Git would find the text bogus, and stop, what is
+/// read of it ends.
+fn parameters(text: &str) -> Vec<(String, String)> {
+  // One word as `sq_quote` writes it: between single quotes, with `'\''` and `'\!'` for a quote
+  // and a bang; and what follows the closing quote.
+  fn word(text: &str) -> Option<(String, &str)> {
+    let mut rest = text.strip_prefix('\'')?;
+    let mut out = String::new();
+    loop {
+      let end = rest.find('\'')?;
+      out.push_str(&rest[..end]);
+      rest = &rest[end + 1..];
+      match rest.as_bytes() {
+        [b'\\', escaped @ (b'\'' | b'!'), b'\'', ..] => {
+          out.push(*escaped as char);
+          rest = &rest[3..];
+        }
+        _ => return Some((out, rest)),
+      }
+    }
+  }
+  let mut out = Vec::new();
+  let mut rest = text.trim_start();
+  while !rest.is_empty() {
+    let Some((key, after)) = word(rest) else { break };
+    let pair = match after.strip_prefix('=') {
+      Some(after) if after.starts_with('\'') => {
+        let Some((value, after)) = word(after) else { break };
+        rest = after;
+        (key, value)
+      }
+      Some(after) => {
+        rest = after;
+        (key, "true".to_string())
+      }
+      None => {
+        rest = after;
+        match key.split_once('=') {
+          Some((key, value)) => (key.to_string(), value.to_string()),
+          None => (key, "true".to_string()),
+        }
+      }
+    };
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+      break;
+    }
+    out.push(pair);
+    rest = rest.trim_start();
+  }
+  out
+}
+
+/// What the environment sets for a key: the pair said last, and a pair that includes a file says
+/// what the file says.
 fn config_env(root: &Path, section: &str, key: &str) -> Option<String> {
-  let count: u64 = std::env::var("GIT_CONFIG_COUNT").ok()?.trim().parse().ok()?;
-  // One look over the environment, however many pairs the count claims.
-  let mut pairs: Vec<(u64, String)> = std::env::vars_os()
-    .filter_map(|(name, value)| {
-      let n: u64 = name.to_str()?.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok()?;
-      (n < count).then_some((n, value.into_string().ok()?))
-    })
-    .collect();
-  pairs.sort();
-  pairs.into_iter().rev().find_map(|(n, named)| {
-    let value = std::env::var(format!("GIT_CONFIG_VALUE_{n}")).ok()?;
+  env_pairs().into_iter().rev().find_map(|(named, value)| {
     let (in_section, name) = config_key(&named)?;
     if let Some(condition) = includes(&in_section).filter(|_| name.eq_ignore_ascii_case("path")) {
       let applies = condition.is_none_or(|condition| include_applies(&condition, root, None));
@@ -245,26 +326,18 @@ fn remote_urls(root: &Path) -> Vec<String> {
   for file in config_sources(root) {
     urls_in(&file, root, &mut Vec::new(), &mut urls);
   }
-  if let Some(count) = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|count| count.trim().parse::<u64>().ok()) {
-    for (name, value) in std::env::vars_os() {
-      let Some(n) = name.to_str().and_then(|name| name.strip_prefix("GIT_CONFIG_KEY_")).and_then(|n| n.parse::<u64>().ok()) else {
-        continue;
-      };
-      let (Some(named), Ok(value)) = (value.to_str().filter(|_| n < count), std::env::var(format!("GIT_CONFIG_VALUE_{n}"))) else {
-        continue;
-      };
-      match config_key(named) {
-        Some((section, key)) if remote_section(&section) && key.eq_ignore_ascii_case("url") => urls.push(value),
-        Some((section, key)) if key.eq_ignore_ascii_case("path") => {
-          let holds = includes(&section).is_some_and(|condition| {
-            condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(&condition, root, None))
-          });
-          if let Some(file) = config_path(&value, None).filter(|_| holds) {
-            urls_in(&file, root, &mut Vec::new(), &mut urls);
-          }
+  for (named, value) in env_pairs() {
+    match config_key(&named) {
+      Some((section, key)) if remote_section(&section) && key.eq_ignore_ascii_case("url") => urls.push(value),
+      Some((section, key)) if key.eq_ignore_ascii_case("path") => {
+        let holds = includes(&section).is_some_and(|condition| {
+          condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(&condition, root, None))
+        });
+        if let Some(file) = config_path(&value, None).filter(|_| holds) {
+          urls_in(&file, root, &mut Vec::new(), &mut urls);
         }
-        _ => {}
       }
+      _ => {}
     }
   }
   urls

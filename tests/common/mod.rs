@@ -13,6 +13,12 @@ pub const LIMIT: Duration = Duration::from_secs(300);
 /// Run a command to its end within `LIMIT`, its output captured.
 pub fn bounded(command: &mut Command) -> Output {
   use std::os::unix::process::CommandExt;
+  // Nor may it depend on the Git configuration of whoever runs the tests: one that has Git sign
+  // every commit has `nv git commit` refused, as nv signs nothing (twenty-eighth round). A test
+  // that gives its own keeps it.
+  if !command.get_envs().any(|(name, _)| name == "GIT_CONFIG_GLOBAL") {
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+  }
   command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped());
   command.stdin(Stdio::null());
   finish(command.spawn().expect("the command starts"))

@@ -370,9 +370,22 @@
   Git's rules leave out is the exception: its removal is published with
   the rest, also when it is all there is, and the file stays on disk.
 - In a workspace with no Git beside it, `nv git` reads the user's Git
-  configuration for who they are, what to leave out (`core.excludesFile`),
-  line endings (`core.autocrlf`), the first branch's name, aliases and
-  `core.hooksPath`. An alias is expanded as Git expands one (its words,
+  configuration for who they are (`author.*` and `committer.*` over
+  `user.*`), what to leave out (`core.excludesFile`), line endings
+  (`core.autocrlf`, `core.eol`), the first branch's name, aliases,
+  `core.hooksPath`, `commit.cleanup`, `merge.ff`, `pull.ff` and
+  `pull.rebase` set false; `core.fileMode` only from the environment, as
+  the repository's own file, where Git writes it true, says over the
+  user's. Configuration that changes what Git commits, or whether it
+  does, and that nv does not speak, refuses a command it bears on (exit
+  125, nothing changed): `commit.gpgSign` (a commit, a merge that makes
+  one), `tag.gpgSign` (a tag made), `i18n.commitEncoding` other than
+  UTF-8, `merge.log` or `merge.summary` and `merge.conflictStyle` other
+  than `merge` (a merge that makes a commit or stops), `merge.verifySignatures`
+  (a merge or pull), `commit.cleanup=verbatim` or `strip` with a comment
+  character Git chooses (`auto`), `pull.rebase` or `branch.<name>.rebase`
+  set to rebase (a pull without `--no-rebase`), and `core.symlinks` false
+  (any command that looks at or writes the files). An alias is expanded as Git expands one (its words,
   another alias, a line for the shell after `!`), from what `nv git config
   alias.<name>` set or else from the user's configuration, and never in
   place of a command of Git's own (#37). It runs no hooks: where
@@ -630,3 +643,16 @@
     second `nv fork` to it says only that it exists. On Linux a killed
     fork stops copying and leaves a directory that says it is no
     workspace.
+
+- What the twenty-eighth round left as it is:
+  - `nv git add` refuses a directory named `.gitattributes` or
+    `.gitmodules` (`.gitattributes/in.txt`, `lib/.gitmodules/m`), with
+    Git's "invalid path", and adds nothing of what it was asked to. Git
+    adds the files and makes a tree its own `fsck --strict` refuses, and
+    that a server checking as strictly would refuse: nv does not record a
+    commit that nothing past it would take.
+  - `nv git add` does not warn of a `.gitattributes` line that names no
+    valid attribute (`x = 1`), as Git does on its errors.
+  - What is said on the errors is not compared by `tools/git-compat.sh`
+    unless a case sends it to the output: wording may still differ where
+    no case looked.

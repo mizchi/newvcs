@@ -3902,3 +3902,57 @@ whose index is a copy's. Cases 123 to 125 set a file's time with GNU `touch -d` 
 GNU `sed -i`, which macOS refuses: there they did not make the files they meant to, and case 124
 then depended on whether Git took a file of this second for one to read again. They now use
 `touch -t` and `sed -i.bak`, as the older cases do.
+
+## The twenty-eighth round
+
+A reviewer ran `nv git` against real Git in a twin directory with the configuration Git reads,
+and a review of the pull request (CodeRabbit) read the code. What they found, each with a case or
+a test that failed first, or written down where it is not fixed.
+
+Configuration that changes what Git commits, or whether it commits (case 130):
+
+- `nv git` in a workspace with no Git beside it read none of it: `author.*` and `committer.*`
+  over `user.*`, `GIT_CONFIG_PARAMETERS` (`git -c`), `core.fileMode=false`, `merge.ff`,
+  `core.autocrlf` and `core.eol`, `commit.cleanup`, `pull.ff`, and `pull.rebase` or
+  `branch.<name>.rebase`, under which `pull` merged where Git would rebase. Each is now read as
+  Git reads it, or the command is refused with exit 125 before anything changes: signing
+  (`commit.gpgSign`, `tag.gpgSign`, `merge.verifySignatures`), `i18n.commitEncoding`,
+  `core.symlinks=false`, `merge.log`, a `merge.conflictStyle` other than `merge` in a merge that
+  makes a commit, `commit.cleanup=verbatim`, a `rebase` other than false without `--no-rebase`
+  (`configuration_nv_does_not_speak_is_refused_with_nothing_changed`). `docs/limitations.md`
+  and `docs/git.md` now say the same of it.
+- The tests read the user's Git configuration, and with `commit.gpgSign` set there one failed:
+  `tests/common` now gives each command `GIT_CONFIG_GLOBAL=/dev/null` unless it sets its own.
+
+The review of the pull request:
+
+- A settling commit given a message from a file with a NUL in it, or only blank lines, was made
+  with it; Git refuses both, and so does nv now, after it has found there is something to commit,
+  as Git does (`a_settling_commit_refuses_the_messages_git_refuses`).
+- What `git add` read a file as was believed after a reboot, when a time the file system gives
+  may be the same for another write; it is now kept with the boot it was read in
+  (`what_add_read_a_file_as_is_not_believed_in_another_boot`).
+- `log` and `show` took names after `--` that look like options for options; `show` checked its
+  format only for what it showed; `add` under an ignored directory named the paths from where it
+  was run, and once for each file; `add d d/` took `d/` for both; `add -A` where the last tracked
+  file became a directory refused; `--work-tree` before `--git-dir` was not read (case 131).
+- A test in `tests/remote.rs` assumed a file system that tells `README` from `readme`, and
+  three of its lines new in this pull request used GNU `sed -i`. More than a hundred older ones
+  still do: the file runs only against a server, on Linux.
+
+Also from the twin directory (case 131):
+
+- A path written with a slash at its end is a directory's to `log`, `show` and `diff`, as to
+  Git: a file of that name in a commit is not under it. They had refused it where the name was a
+  file on disk, and taken a file's history for it where it was a directory.
+- A file the attributes say is not diffed is scored for renames as Git scores bytes, carriage
+  returns and all: a rename Git does not see was made of it in `status`, `diff` and a commit's
+  summary.
+- What is said on the errors: every path `checkout` and `restore` did not match, the file of
+  `commit -F` named from the top, a bad start point of `switch -c` and `checkout -b` before the
+  name, and Git's hint when a merge is refused over unmerged files.
+- Beside Git, a stopped `git am` was called a rebase in nv's refusal to publish; it is now
+  called an am session.
+- Written down (`docs/limitations.md`): a directory named `.gitattributes` or `.gitmodules` is
+  refused by `add`, as Git's `fsck --strict` refuses the tree Git would make; a merge does not
+  write over an ignored file to make way (already there).
