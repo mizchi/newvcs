@@ -575,6 +575,31 @@ What the fifteenth round's server reviewer asked to have written down:
   after in turn on one local `cf dev` (a 4-core Linux VM, medians of 15,
   three rounds each), one path 29–35 ms before and 29–34 after, a
   thousand paths 504–537 ms before and 491–565 after.
+- **What one request that reads may name.** `locate`, `fetch/objects`
+  and `fetch/trees` name 4,096 ids at most. A body that would hold more
+  is refused (413) before it is read through, and the repository is not
+  asked: each id is a lookup in the repository's own table while every
+  other request of the repository waits. Before the bound, 400,000 ids
+  sent by a key that may only read held reads of the repository for
+  14.5 s (`fetch/objects`) and 9 s (`locate`) on `cf dev` (a 4-core
+  Linux VM, twenty-eighth round); now they are refused in 0.1 s, and
+  4,096 take 0.5 s there, as many lookups as a request can make. The
+  client asks for 4,096 at most at once, and for the rest in turn.
+- **An answer of contents is made as it is read.** A fetch reads the
+  bucket a span of a pack at a time, at most 16 MiB and eight reads ahead
+  of what it has handed over, and unpacks a content kept compressed only
+  when its turn comes: it holds about that and one content, however many
+  it names. Before, it unpacked every content named and held the whole
+  answer before a byte of it went: sixteen contents of 16 MiB, pushed as
+  550 bytes each, took 977 MB more of `workerd`'s memory while the asker
+  had read nothing, where a deployed Worker has 128 MB; now 32 MB.
+- **The answer to a push from far behind** carries every commit the
+  pusher missed. Where they are more than one answer from the repository
+  holds (16 MiB), it is JSON without contents, made a page of commits at
+  a time as it is read, and the client fetches the contents it wants
+  after it, as it does those it was not handed (a review of
+  mizchi/newvcs#49: the Worker held all of them at once, more than it
+  has, after the push had landed).
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
   where no key has that label. A request it began whose body was still

@@ -291,6 +291,47 @@ fn what_a_push_holds_goes_compressed_and_comes_back_whole() {
 }
 
 #[test]
+fn a_sync_of_more_files_than_one_request_names_brings_them_all() {
+  // Round 28: the server takes 4,096 ids in one request that reads, so that no reader holds a
+  // repository for seconds; a workspace that wants more asks in parts.
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-many-ids");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/many-ids-{}-{unique}", std::process::id());
+  let (mut writer, mut reader) = (Peer::new(&root, "writer", &[], &url), Peer::new(&root, "reader", &[], &url));
+  writer.commit_empty_is_none();
+  // A megabyte of them comes with the answer to the sync (some 500), and more than 4,096 are left.
+  let mut state = 0x2545_F491_4F6C_DD1Du64;
+  let file = |i: usize, state: &mut u64| -> String {
+    (0..160)
+      .map(|_| {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        format!("{i} {:016x}\n", *state)
+      })
+      .collect()
+  };
+  let files: Vec<String> = (0..5_000).map(|i| file(i, &mut state)).collect();
+  for (i, text) in files.iter().enumerate() {
+    writer.write(&format!("d{}/f{i}", i % 50), text);
+  }
+  writer.commit("five thousand files");
+  writer.push().unwrap();
+  let synced = reader.sync().unwrap();
+  assert!(synced.contents_fetched >= 5_000, "{synced:?}");
+  for (i, text) in files.iter().enumerate() {
+    assert_eq!(reader.read(&format!("d{}/f{i}", i % 50)).as_deref(), Some(text.as_str()), "d{}/f{i}", i % 50);
+  }
+}
+
+#[test]
 fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let Ok(server) = std::env::var("NV_SERVER") else {
     eprintln!("NV_SERVER is not set: skipping the test against a server");

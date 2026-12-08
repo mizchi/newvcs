@@ -3918,3 +3918,22 @@ The server:
   push the server merges in a moment was refused for its writer to sync. Only the commits that
   change a path count now, in lines and in bytes, as `docs/server.md` says
   (`server/test/merger.test.ts`).
+- **A key that may only read held a repository for 10 to 25 s with one request.** A
+  `fetch/objects` or a `locate` naming 400,000 ids (26 MB) was a lookup for each while every
+  other request of the repository, and on `cf dev` of every other, waited: 14.5 s and 9 s on
+  the VM. A request that reads names 4,096 ids at most now, refused (413) before its body is
+  read through; 4,096 take 0.5 s there. The client asks in parts of 4,096
+  (`a read names at most 4,096 ids, and more is refused before the repository is asked` in
+  `server/test/worker.test.ts`; `a_sync_of_more_files_than_one_request_names_brings_them_all`).
+- **A fetch unpacked every content it named and held the whole answer.** Sixteen contents of
+  16 MiB each, pushed one at a time as zstd frames of 550 bytes, cost `workerd` 977 MB while
+  the asker read nothing; a deployed Worker has 128 MB. The answer is now made as it is read,
+  a span of a pack at a time and a content unpacked in its turn: 32 MB
+  (`a fetch hands contents over as they are read, not all of them at once`).
+- **The answer to a push from far behind was held whole.** A push from behind forty commits of
+  4 MiB had the Worker keep all of them before it answered, after the push had landed. Where
+  the commits it missed are more than one answer from the repository holds, the answer is now
+  made a page at a time as it is read, in JSON without contents, which the client fetches after
+  (`the answer to a push from far behind carries every commit, and is not held whole`). Cutting
+  it short at the first page, as `since` is, was not taken: the client checks that what landed
+  stands on what it last saw, which takes every commit between.

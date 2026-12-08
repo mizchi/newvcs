@@ -538,7 +538,9 @@
   far as the answer goes, to a commit the ref was at, and the next sync
   goes on from there: catching up on more than 16 MiB of commits takes
   more than one `nv sync`, and each says where it went. The answer to a
-  push from that far behind carries every commit it missed in one answer.
+  push from that far behind carries every commit it missed, made a part
+  at a time as it is read, and without the contents they name, which the
+  client then fetches.
 
 - The twenty-third and twenty-fourth rounds' server and many-writers
   findings were reproduced and fixed against a stand-in that runs the

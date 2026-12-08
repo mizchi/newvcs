@@ -525,15 +525,17 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
   // A commit that sets a whole directory does not list its files: the directories come
   // by themselves, in one answer. The files are fetched like any others, if they are in view.
   if !dirs.is_empty() {
-    let asked: String = dirs.iter().map(|id| hex(id) + "\n").collect();
-    let (status, answer) = send(("POST", &format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
-    if status != 200 {
-      return Err(format!("the server did not hand over a directory a commit names ({status})"));
-    }
-    for bytes in frames(&answer)? {
-      // Read before it is kept: its names are where its files will be written.
-      crate::manifest::decode(bytes)?;
-      store.put(Kind::Tree, bytes, None)?;
+    for some in dirs.chunks(IDS_MAX) {
+      let asked: String = some.iter().map(|id| hex(id) + "\n").collect();
+      let (status, answer) = send(("POST", &format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
+      if status != 200 {
+        return Err(format!("the server did not hand over a directory a commit names ({status})"));
+      }
+      for bytes in frames(&answer)? {
+        // Read before it is kept: its names are where its files will be written.
+        crate::manifest::decode(bytes)?;
+        store.put(Kind::Tree, bytes, None)?;
+      }
     }
     if let Some(lost) = dirs.iter().find(|id| !store.contains(id)) {
       return Err(format!("the server did not hand over the directory {}", hex(lost)));
@@ -680,7 +682,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     if status != 404 {
       return Err(not_answered("where this workspace stands on the ref", status, &answer));
     }
-    batch = 4096;
+    batch = IDS_MAX;
   }
   Err(format!(
     "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
@@ -1829,10 +1831,23 @@ fn fetch_contents(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> 
     }
     rest.push((*id, *base));
   }
-  if rest.is_empty() {
-    return Ok((fetched, large));
+  // As many at once as a server takes in one request (`IDS_MAX`).
+  for wanted in rest.chunks(IDS_MAX) {
+    let (some, some_large) = fetch_some(store, url, wanted)?;
+    fetched += some;
+    large += some_large;
   }
-  let wanted = &rest[..];
+  Ok((fetched, large))
+}
+
+/// How many ids one request that reads names at most: what the server takes (`IDS_MAX` in
+/// `server/src/index.ts`, round 28: a request of 400,000 held the repository for seconds).
+/// `locate` asks for 4,096 at most, too.
+const IDS_MAX: usize = 4096;
+
+/// One request of `fetch_contents`: these contents, and the large ones it names, each by itself.
+fn fetch_some(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> Result<(usize, usize)> {
+  let (mut fetched, mut large) = (0, 0);
   let asked: String = wanted.iter().map(|(id, _)| hex(id) + "\n").collect();
   // `z`: this client takes a content as the zstd frame the server keeps it as.
   let (status, answer) = send(("POST", &format!("{url}/fetch/objects?z=1")), Some(asked.as_bytes()))?;
