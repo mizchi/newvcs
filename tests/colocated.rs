@@ -2033,12 +2033,12 @@ fn a_file_named_like_pathspec_magic_is_a_file() {
 #[cfg(target_os = "linux")]
 fn a_users_commit_under_nvs_subject_is_not_taken_for_nvs() {
   let dir = adopted("same-subject");
-  ok(&dir, "printf '#!/bin/sh\\nsleep 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 1.0731\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
   ok(&dir, "echo agent >> a.txt && $NV mark . before >/dev/null");
   ok(
     &dir,
     "setsid $NV commit . update >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 -$pid; wait $pid 2>/dev/null; \
-     pkill -9 -f 'sleep 1$'; while pgrep -f \"publish-step $(pwd -P)\" >/dev/null; do sleep 0.1; done; rm -f .git/hooks/pre-commit",
+     pkill -9 -x -f 'sleep 1.0731'; while pgrep -f \"publish-step $(pwd -P)\" >/dev/null; do sleep 0.1; done; rm -f .git/hooks/pre-commit",
   );
   // The hook killed, Git made no commit: the developer's is the next.
   assert_eq!(ok(&dir, "git log --format=%s -1"), "base");
