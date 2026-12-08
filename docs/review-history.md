@@ -3074,3 +3074,47 @@ of a merge; a file staged with CRLF under `text=auto`; and smaller
 differences in output. The merge of a file is Myers where ort's is
 histogram, and differs from Git in 10 of 200 random merges: written down,
 not changed, as gix-merge's histogram differs in 9.
+
+## The twenty-first round
+
+One reviewer, who wrote two random testers: `nv git` in a workspace with
+no Git beside it against real Git in a twin directory (about 3,500
+sequences, 200,000 steps; exit code, `status --porcelain`, `diff`, the
+index, `rev-parse HEAD` and the bytes, modes and links on disk compared
+after every step), and nv's own commands against an oracle of no loss
+(about 1,160 sequences, 87,000 steps, 6,400 restores: every id printed is
+the files of that moment, every content ever recorded is in some state at
+the end). The second found no recorded content lost and no restore that
+wrote wrong files. Between them, eight differences, each now a line of
+case 121 or a test:
+
+- **A merge that met an untracked file where a directory had to be**
+  (a tracked directory replaced by a file, then a merge that stops for
+  conflicts under it) wrote, failed at the file with exit 128, and left
+  a merge half done; the next command finished it, and `commit -a` made
+  a merge commit Git never started. Git refuses before it writes: a
+  tracked file is let by as gone only when the file system says "no such
+  file", not when a file stands where its directory was. The files the
+  merge marks with both versions are now asked about with the rest.
+- **An untracked link where a tracked directory was to be written** was
+  removed without a word by `switch` and `reset --hard`, taken for the
+  directory making way. Nothing had recorded it. To `switch` and `merge`
+  it is in the way now, as to Git; `reset --hard` still puts the
+  directory back over it, as Git does (case 28), and records it first.
+- **`reset --hard`, `restore` and `checkout --` discarded edits nothing
+  had recorded.** Git does too, but nv's rule is that a file it tracks is
+  recorded before it is written over: what they discard is now a state of
+  its own on the commit, which `nv restore` goes back to.
+- **`nv record` refused a path whose directory was gone** ("not a path
+  inside the workspace"), and dropped the other paths of the same report,
+  so a write to another file was missed by `--recorded`.
+- A fast-forward merge over a file staged as the commit has it, with an
+  edit on top, was refused (Git goes, and keeps the edit, as `switch`
+  does here). `switch` refused over a directory holding only an ignored
+  file where a file's removal was staged, and went over one holding an
+  untracked file where Git refuses ("would lose untracked files"). `add`
+  of an ignored path below a directory that had been a tracked file
+  staged the file's removal.
+
+Case 120, written for the twentieth round, had not been put in the list
+of cases run (`tools/git-compat-allowlist.txt`); it is now.

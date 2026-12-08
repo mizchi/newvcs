@@ -228,7 +228,18 @@ Where it is not Git even inside those commands:
   object name", with the same exit code.
 - `reset --hard`, `restore .`, `checkout -- .` and `switch` refuse, naming
   it, an untracked file where they would write a tracked one, and change
-  nothing; Git writes over it. nv removes only what it can give back.
+  nothing; Git writes over it. nv removes only what it can give back. An
+  untracked link standing where a tracked directory was is in the way of
+  `switch` and `merge`, as to Git; `reset --hard` removes it to put the
+  directory back, as Git does, and records it first.
+- What `reset --hard`, `restore <path>` and `checkout -- <path>` discard
+  (an edit, what was staged and is in no commit, a link a hard reset
+  removes) is recorded first, as
+  a state on the commit named "what was on disk before `git reset
+  --hard`" (or the command's name). The files are put back as Git puts
+  them back, and the workspace stays on its commit; the state is the last
+  one `nv log` names, and `nv restore <dir> <id>` goes to it. Git keeps
+  nothing of them.
 - `restore --staged .` or `rm -r --cached .`, run in a directory that took
   the place of a tracked file, takes `.` for that file and exits 0, where
   Git finds nothing under the directory and fails. `add` of a path under a

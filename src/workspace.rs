@@ -615,10 +615,22 @@ impl Workspace {
     if path.first() == Some(&b'/') {
       let root = std::fs::canonicalize(&self.root).map_err(|e| e.to_string())?;
       let root = root.as_os_str().as_encoded_bytes();
-      // The directory may be reached through a link; the file may not exist any more.
+      // The directory may be reached through a link; the file may not exist any more, nor the
+      // directories it was in (twenty-first round: a file removed with its directory was not a
+      // path inside the workspace, and the whole report was dropped with it). What is gone is
+      // no link: the nearest directory that is there is asked where it is, and the rest named.
       let given = to_path(path);
-      let parent = given.parent().and_then(|p| std::fs::canonicalize(p).ok()).ok_or_else(refused)?;
-      let full = parent.join(given.file_name().ok_or_else(refused)?);
+      given.file_name().ok_or_else(refused)?;
+      let mut gone: Vec<&std::ffi::OsStr> = Vec::new();
+      let mut at = given.as_path();
+      let found = loop {
+        gone.push(at.file_name().ok_or_else(refused)?);
+        at = at.parent().ok_or_else(refused)?;
+        if let Ok(found) = std::fs::canonicalize(at) {
+          break found;
+        }
+      };
+      let full = gone.iter().rev().fold(found, |dir, name| dir.join(name));
       let full = full.as_os_str().as_encoded_bytes();
       relative = full.strip_prefix(root).and_then(|rest| rest.strip_prefix(b"/")).ok_or_else(refused)?.to_vec();
     }
@@ -1211,7 +1223,7 @@ fn place_all(files_dir: &Path, root: &Path, jobs: &[Job]) -> Result<Vec<(u64, u1
 /// written (to the file system's mind: on one that folds case, `WAY` is where `way` goes), or a
 /// file where a directory has to be made. A link where a directory has to be is counted too,
 /// unless the commit left tracks a file at that very path.
-fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, changes: &[Change]) -> Result<Vec<String>> {
+fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, changes: &[Change], links_make_way: bool) -> Result<Vec<String>> {
   let leaving: std::collections::HashSet<Vec<u8>> =
     changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| Names::fold(path)).collect();
   let tracked = |store: &mut Store, path: &[u8]| -> Result<bool> {
@@ -1245,13 +1257,15 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
       if leaving.contains(&Names::fold(parent)) || tracked(store, parent)? {
         continue;
       }
-      // A link standing where the commit left has a directory is that directory replaced: it
-      // makes way. A file there, or a link where the commit has nothing, is somebody's.
+      // A link standing where the commit left has a directory is that directory replaced: to a
+      // hard reset, which puts the directory back as Git does, it makes way (and is recorded
+      // first, by the reset). To anything else it is somebody's, as a file there is: Git's
+      // switch and merge refuse (twenty-first round: it was removed without a word).
       let was_dir = match from {
         Some(root) => crate::manifest::lookup(store, root, parent)?.is_some_and(|entry| entry.is_dir()),
         None => false,
       };
-      if !(meta.file_type().is_symlink() && was_dir) {
+      if !(links_make_way && meta.file_type().is_symlink() && was_dir) {
         found.insert(String::from_utf8_lossy(parent).into_owned());
       }
     }
@@ -3198,6 +3212,38 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
   Ok((out, looked))
 }
 
+/// What a command that discards is about to write over or remove, recorded first as a state of
+/// its own on the workspace's commit: nv removes only what it can give back (twenty-first round:
+/// `nv git reset --hard` and `restore .` discarded edits that nothing had recorded, as Git does).
+/// The workspace does not move there; the state is in `nv log`, and `nv restore` goes to it.
+/// `files` are each file's path and what it holds (mode and bytes), or an entry already stored.
+pub fn keep_aside(store: &mut Store, ws: &Workspace, files: Vec<(Vec<u8>, Kept)>, author: &str, message: &str) -> Result<Option<Id>> {
+  if files.is_empty() {
+    return Ok(None);
+  }
+  let mut changes: Vec<Change> = Vec::with_capacity(files.len());
+  for (path, kept) in files {
+    let entry = match kept {
+      Kept::Bytes(mode, bytes) => Entry { mode, id: store.put(Kind::Blob, &bytes, None)? },
+      Kept::Stored(entry) => entry,
+    };
+    changes.push((path, Some(entry)));
+  }
+  changes.sort_by(|a, b| a.0.cmp(&b.0));
+  let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, message), changes }.store(store)?;
+  root_of(store, &id)?;
+  store.durable()?;
+  ws.log("snapshot", &id)?;
+  ws.sync_log()?;
+  Ok(Some(id))
+}
+
+/// What `keep_aside` keeps of a file: its bytes as on disk, or what the store has already.
+pub enum Kept {
+  Bytes(u32, std::sync::Arc<Vec<u8>>),
+  Stored(Entry),
+}
+
 fn rest_of(author: &str, message: &str) -> Vec<u8> {
   let now = now_nanos() / 1_000_000_000;
   format!("author {author} {now} +0000\ncommitter {author} {now} +0000\n\n{message}\n").into_bytes()
@@ -4475,7 +4521,7 @@ fn restore_noted(
   }
   // And a file where a directory has to be made for one of them.
   blocking.extend(
-    untracked_in_the_way(store, &ws.root, from, &changes)?
+    untracked_in_the_way(store, &ws.root, from, &changes, true)?
       .into_iter()
       .filter(|path| !changes.iter().any(|(changed, _)| changed.as_slice() == path.as_bytes())),
   );
@@ -6385,11 +6431,23 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   if !in_the_way.is_empty() {
     return Err(format!("Your local changes to the following files would be overwritten by checkout:\n\t{}", in_the_way.join("\n\t")));
   }
-  let blocking = self::in_the_way(&ws.root, &changes);
-  if !blocking.is_empty() {
-    return Err(format!("Updating the following directories would lose untracked files in them:\n\t{}", blocking.join("\n\t")));
+  let mut blocking = self::in_the_way(&ws.root, &changes);
+  // A file leaving that is a directory on disk now is not removed, and neither is anything in
+  // it; Git goes unless the directory holds what is neither tracked nor left out by the rules,
+  // and refuses where it does, as it would lose it (twenty-first round: nv refused a directory
+  // holding only an ignored file, and went over one holding an untracked one).
+  for (path, _) in changes.iter().filter(|(_, entry)| entry.is_none()) {
+    let below = |found: &[u8]| found.len() > path.len() && found.starts_with(path) && found[path.len()] == b'/';
+    if std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir())
+      && found.iter().any(|(at, new, old)| old.is_none() && new.is_some() && below(at))
+    {
+      blocking.push(String::from_utf8_lossy(path).into_owned());
+    }
   }
-  let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes)?;
+  if !blocking.is_empty() {
+    return Err(format!("Updating the following directories would lose untracked files in them:\n\t{}\n", blocking.join("\n\t")));
+  }
+  let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes, false)?;
   untracked.retain(|path| {
     !kept.iter().any(|k| k.as_slice() == path.as_bytes())
       && !found
@@ -6427,7 +6485,7 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
     None => None,
   };
   let mut blocking = in_the_way(&ws.root, changes);
-  blocking.extend(untracked_in_the_way(store, &ws.root, from, changes)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, from, changes, false)?);
   blocking.sort();
   blocking.dedup();
   Ok(blocking)
@@ -6448,12 +6506,12 @@ pub fn hard_reset_blocked(
   let (from, to) = (tree(store, ws.head)?, tree(store, target.or(ws.head))?);
   // The tracked files that are not as committed: each is written again.
   let mut changes: Vec<Change> = found.iter().filter_map(|(path, _, old)| old.map(|old| (path.clone(), Some(old)))).collect();
-  let mut blocking = untracked_in_the_way(store, &ws.root, from, &changes)?;
+  let mut blocking = untracked_in_the_way(store, &ws.root, from, &changes, true)?;
   blocking.extend(in_the_way(&ws.root, &changes));
   // And what going to the target writes.
   changes = crate::manifest::diff(store, from, to)?;
   blocking.extend(in_the_way(&ws.root, &changes));
-  blocking.extend(untracked_in_the_way(store, &ws.root, from, &changes)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, from, &changes, true)?);
   // Less what the reset removes itself before it writes: files added and in no commit.
   blocking.retain(|path| !going.iter().any(|gone| gone.as_slice() == path.as_bytes()));
   blocking.sort();
@@ -6527,7 +6585,7 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
   }
   // And what nv does not track, standing where something has to be written: found before the first write.
   let mut blocking = self::in_the_way(&ws.root, changes);
-  blocking.extend(untracked_in_the_way(store, &ws.root, root, changes)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, root, changes, false)?);
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();

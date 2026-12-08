@@ -34,6 +34,9 @@ pub mod union;
 pub mod watch;
 pub mod workspace;
 
+/// Who nv's own records (snapshots, states kept aside) say made them.
+pub const AUTHOR: &str = "nv <nv@localhost>";
+
 /// An object id: BLAKE3 over the object's kind and bytes.
 pub type Id = [u8; 32];
 

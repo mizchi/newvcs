@@ -140,6 +140,17 @@ fn overwrites(states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]) 
   states.get(path).is_some_and(|s| s.unmerged || s.head != s.index || s.disk.is_some())
 }
 
+/// `overwrites`, for a merge, which takes a tracked file gone from the disk for one it may write
+/// back, but not where a file stands where one of its directories was: Git asks the file system
+/// for the file, and only "no such file" lets it by (twenty-first round: nv went on, wrote, met
+/// the file in its way, and left a merge half done).
+fn overwrites_in(root: &Path, states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]) -> bool {
+  overwrites(states, path)
+    || states.get(path).is_some_and(|s| s.index.is_some() && s.disk.is_none() && !s.disk_is_index)
+      && std::fs::symlink_metadata(root.join(std::ffi::OsStr::from_bytes(path)))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+}
+
 /// A merge that is not a fast-forward, stopped before it began by what Git does not track: the
 /// strategy failed, and Git exits 2 (seventeenth round: nv exited 1).
 fn untracked_stop_a_merge(blocking: &[String]) -> Res<i32> {
@@ -2595,6 +2606,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A name at or below a directory the rules leave out is said too, tracked or not, as Git's walk
   // comes across the directory before it asks the index (sixteenth round: a tracked file there was
   // added and nothing said); a tracked file left out by its own name is not.
+  let mut refused: Vec<Vec<u8>> = Vec::new();
   let ignored: Vec<&str> = paths
     .iter()
     .zip(&given)
@@ -2620,13 +2632,16 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
         }
         None => return None,
       };
-      Some((arg, below))
+      Some((path, arg, below))
     })
-    .map(|(arg, below)| {
+    .collect::<Vec<_>>()
+    .into_iter()
+    .map(|(path, arg, below)| {
       let mut said = arg.trim_end_matches('/');
       for _ in 0..below {
         said = said.rfind('/').map_or(said, |at| said[..at].trim_end_matches('/'));
       }
+      refused.push(path.clone());
       said
     })
     .fold(Vec::new(), |mut said, one| {
@@ -2639,11 +2654,12 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
   })?;
   // A path inside what was a tracked file and is now a directory: the file is gone, and Git
-  // stages that with the first thing added below it.
+  // stages that with the first thing added below it, and not for a path the rules leave out,
+  // as nothing is added there (twenty-first round: the removal was staged all the same).
   let index = repo.ws.load_index();
   let mut staged = repo.staged();
   let before = staged.len();
-  for path in &paths {
+  for path in paths.iter().filter(|path| !refused.contains(path)) {
     let mut upto = 0;
     while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
       let parent = &path[..upto + slash];
@@ -2972,7 +2988,7 @@ fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
     unstage(&repo, &paths)?;
     return Ok(0);
   }
-  put_back(&mut repo, &given, &paths).map(|_| 0)
+  put_back(&mut repo, &given, &paths, "restore").map(|_| 0)
 }
 
 /// The paths the index has now: HEAD's files and what was added, less what was taken out. A path
@@ -2987,7 +3003,7 @@ fn in_index(repo: &Repo) -> Vec<Vec<u8>> {
 
 /// Files back to what the index has for them: what was added, or else what HEAD has. Says how
 /// many there were to write: the tree is looked over once, for the count and for the writing.
-fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
+fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> Res<usize> {
   let known = in_index(repo);
   for (path, arg) in paths.iter().zip(given) {
     if !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
@@ -3026,8 +3042,31 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>]) -> Res<usize> {
   if !blocking.is_empty() {
     return fatal(1, format!("error: these are not tracked, and stand where a tracked file has to be written: {}", blocking.join(", ")));
   }
+  // What is on disk and goes, recorded first as a state beside the commit (twenty-first round:
+  // an edit put back was had back from nowhere).
+  let edited: Vec<(Vec<u8>, workspace::Kept)> = wanted
+    .iter()
+    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
+    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
+    .collect();
+  workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
   workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
   Ok(wanted.len())
+}
+
+/// Of the tracked files, what is on disk and is not what the index has, and what the index has
+/// and the last commit does not: what a command that puts files back as committed discards. A
+/// file the index let go of is not among them, nor one gone from the disk.
+fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8>, workspace::Kept)> {
+  states
+    .iter()
+    .filter(|(_, state)| state.index.is_some())
+    .filter_map(|(path, state)| match (&state.disk, state.index) {
+      (Some((mode, bytes)), _) => Some((path.clone(), workspace::Kept::Bytes(*mode, bytes.clone()))),
+      (None, Some(index)) if state.disk_is_index && state.head != Some(index) => Some((path.clone(), workspace::Kept::Stored(index))),
+      _ => None,
+    })
+    .collect()
 }
 
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -3117,6 +3156,18 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
+      // What the reset discards, recorded first as a state beside the commit: an edit, and what
+      // was staged and is in no commit (twenty-first round: nothing could give them back).
+      let mut discarded = discarded(&states);
+      // And a link that took the place of a tracked directory, which the reset removes to put
+      // the directory back, as Git does: nothing else has recorded it.
+      for (path, new, old) in &found {
+        let (Some((mode, bytes)), None) = (new, old) else { continue };
+        let below = |k: &Vec<u8>| k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/';
+        if *mode == MODE_LINK && states.iter().any(|(k, state)| state.index.is_some() && below(k)) {
+          discarded.push((path.clone(), workspace::Kept::Bytes(*mode, std::sync::Arc::new(bytes.clone()))));
+        }
+      }
       // The index and the files both become the commit, as one move noted before it starts. What
       // was added and is in no commit goes, with the directories it leaves empty, as Git removes
       // them; what was never added stays where it is; a file the index let go of stays as it is.
@@ -3143,6 +3194,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           ),
         );
       }
+      workspace::keep_aside(&mut repo.store, &repo.ws, discarded, crate::AUTHOR, "what was on disk before `git reset --hard`")?;
       planned.meta =
         vec![("git-staged".to_string(), Some(Vec::new())), ("git-merge".to_string(), None), ("git-unmerged".to_string(), None)];
       if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -5928,7 +5980,11 @@ fn untracked_removed(repo: &mut Repo, target: Id) -> Res<Vec<String>> {
   let to = root_of(&mut repo.store, &target)?;
   let mut removed = Vec::new();
   for (path, entry) in repo.staged() {
-    if entry.is_some() || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_err() {
+    // A directory there now is not removed by going where the file is not: whether it holds
+    // something to lose is the move's to say.
+    if entry.is_some()
+      || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&path))).map_or(true, |meta| meta.is_dir())
+    {
       continue;
     }
     let theirs = match to {
@@ -6076,7 +6132,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   }
   if paths_meant {
     let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
-    let before = put_back(&mut repo, &plain, &paths)?;
+    let before = put_back(&mut repo, &plain, &paths, "checkout --")?;
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));
     }
@@ -6363,8 +6419,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   if ahead.contains(&ours) && !has(args, "--no-ff") {
     // Nothing of ours that they lack: the branch just moves to where they are. What was staged
-    // as they have it is, once there, no longer a difference from HEAD.
-    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &brought_as_staged, &[], "merge") {
+    // as they have it is, once there, no longer a difference from HEAD, and is left on disk as
+    // it is, edited or not, as by a switch (twenty-first round: an edit on top was refused as a
+    // change in the way).
+    let mut planned = match workspace::switch_plan(&mut repo.store, &repo.ws, theirs, &[], &brought_as_staged, "merge") {
       Ok(planned) => planned,
       Err(refusal) => {
         // Git says where it is going before it finds what is in the way.
@@ -6543,7 +6601,8 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     their_changes.retain(|(path, _)| !marked.iter().any(|(p, _)| p == path));
     let states = repo.states_of_tracked()?;
     let touched = their_changes.iter().map(|(p, _)| p).chain(marked.iter().map(|(p, _)| p));
-    let in_the_way: Vec<String> = touched.filter(|p| overwrites(&states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    let in_the_way: Vec<String> =
+      touched.filter(|p| overwrites_in(&repo.ws.root, &states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     if !in_the_way.is_empty() {
       return fatal(
         2,
@@ -6553,7 +6612,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         ),
       );
     }
-    let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
+    // What nv does not track, in the way of their files and of the ones with both versions in
+    // them alike: found before the first is written.
+    let mut writes = their_changes.clone();
+    writes.extend(
+      marked.iter().map(|(path, bytes)| (path.clone(), Some(Entry { mode: 0o100644, id: crate::store::object_id(Kind::Blob, bytes) }))),
+    );
+    let blocking = workspace::blocked(&mut repo.store, &repo.ws, &writes)?;
     if !blocking.is_empty() {
       return untracked_stop_a_merge(&blocking);
     }
@@ -6579,8 +6644,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A tracked file the merge has to write that was changed here and not committed: Git will not
   // start. An untracked one in the way is the next check's.
   let states = repo.states_of_tracked()?;
-  let in_the_way: Vec<String> =
-    their_changes.iter().map(|(p, _)| p).filter(|p| overwrites(&states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+  let in_the_way: Vec<String> = their_changes
+    .iter()
+    .map(|(p, _)| p)
+    .filter(|p| overwrites_in(&repo.ws.root, &states, p))
+    .map(|p| String::from_utf8_lossy(p).into_owned())
+    .collect();
   if !in_the_way.is_empty() {
     return fatal(
       2,

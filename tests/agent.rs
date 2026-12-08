@@ -2826,3 +2826,19 @@ fn a_restore_that_takes_the_workspace_off_its_own_commits_says_which_and_how_bac
   assert!(pending.contains("commit B") && pending.contains("commit C"), "{pending}");
   assert_eq!(files(&dir), "./a.txt=a1 ./b.txt=B ./c.txt=C ./d/x.txt=x1");
 }
+
+/// A path reported whose directory is gone (a tool removed both) is a path inside the workspace,
+/// and the paths reported with it are taken (twenty-first round: the whole report was refused,
+/// and the write to the other file was missed by `--recorded`).
+#[test]
+fn a_reported_path_whose_directory_is_gone_is_taken_with_the_rest() {
+  let dir = workspace("record-gone-dir");
+  ok(&dir, "echo one > a.txt && $NV snapshot .");
+  ok(&dir, "echo two > a.txt && $NV record . \"$PWD/a.txt\" \"$PWD/zz/gone\" && $NV record . zz2/gone2");
+  let said = ok(&dir, "$NV snapshot . --recorded");
+  assert!(!said.contains("nothing changed"), "{said}");
+  assert_eq!(ok(&dir, "$NV since . '~1' --recorded"), "M a.txt");
+  // Still refused: a path that goes out of the workspace through what is gone.
+  let (code, said) = code_of(&dir, "$NV record . \"$PWD/zz/../../elsewhere\"");
+  assert_ne!(code, 0, "{said}");
+}

@@ -577,3 +577,82 @@ fn a_staged_file_in_a_directory_that_may_not_be_listed_is_not_taken_for_gone() {
   // As root the mode binds nothing, and the directory is listed: the same then holds.
   assert_eq!(said, "M  sec/in/f\nA  sec/in/new\nA  sec/in/new0\nx\n\nM\tsec/in/f\nA\tsec/in/new\nA\tsec/in/new0\n");
 }
+
+fn nv_sh(name: &str) -> impl Fn(&str) -> (Option<i32>, String) {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  move |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  }
+}
+
+/// An untracked link where a tracked directory is to be written: `reset --hard` removes it to put
+/// the directory back, as Git does, and records it first, so that `nv restore` gives it back
+/// (twenty-first round: it was removed, and nothing had recorded it). `switch` refuses (case 121).
+#[test]
+fn a_hard_reset_records_an_untracked_link_where_a_directory_goes() {
+  let sh = nv_sh("reset-over-a-link");
+  let (code, said) = sh(
+    "$NV git init -q -b main && mkdir d && echo a > d/a && $NV git add -A && $NV git commit -qm one \
+     && echo b > b && $NV git add b && $NV git commit -qm two && rm -r d && ln -s nowhere d",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git reset -q --hard HEAD~1");
+  assert_eq!(code, Some(0), "{said}");
+  assert_eq!(sh("cat d/a; $NV git log --format=%s -1").1, "a\none\n");
+  let (_, logged) = sh("$NV log .");
+  let kept = logged.lines().last().unwrap().split_whitespace().last().unwrap().to_string();
+  let (code, said) = sh(&format!("$NV restore . {kept} && readlink d"));
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.ends_with("nowhere\n"), "{said}");
+}
+
+/// What `reset --hard`, `restore` and `checkout --` discard is recorded first, as a state beside
+/// the commit that `nv restore` goes back to (twenty-first round: nothing could give it back).
+/// The files are put back as Git puts them back.
+#[test]
+fn what_nv_git_discards_is_recorded_first() {
+  let sh = nv_sh("discarded-is-kept");
+  let ok = |script: &str| {
+    let (code, said) = sh(script);
+    assert_eq!(code, Some(0), "{script}: {said}");
+    said
+  };
+  ok("$NV git init -q -b main && echo a > a && echo b > b && $NV git add . && $NV git commit -qm one");
+  // The last state `nv log` names.
+  let last = || ok("$NV log .").lines().last().unwrap().split_whitespace().last().unwrap().to_string();
+  for (n, verb) in ["git reset -q --hard", "git restore a", "git restore .", "git checkout -- a", "git checkout -q -- ."].iter().enumerate()
+  {
+    ok(&format!("echo 'edit {n}' > a && echo 'staged {n}' > b && $NV git add b && echo 'on top {n}' > b"));
+    ok(&format!("$NV {verb}"));
+    // Put back as Git puts them back: as committed, or as the index has them.
+    let b = if verb.contains("reset") {
+      "b".to_string()
+    } else if verb.ends_with('.') {
+      format!("staged {n}")
+    } else {
+      format!("on top {n}")
+    };
+    assert_eq!(ok("cat a b"), format!("a\n{b}\n"), "{verb}");
+    let kept = last();
+    ok("$NV git reset -q --hard");
+    ok(&format!("$NV restore . {kept}"));
+    assert_eq!(ok("cat a"), format!("edit {n}\n"), "{verb}: the edit is had back");
+    if verb.contains("reset") || verb.ends_with('.') {
+      assert_eq!(ok("cat b"), format!("on top {n}\n"), "{verb}: and what was on top of the staging");
+    }
+    ok("$NV git reset -q --hard");
+  }
+}

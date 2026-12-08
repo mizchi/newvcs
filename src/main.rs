@@ -213,7 +213,7 @@ push the ref refused because it took changes to the same files: `nv sync`,
 then push again); 125 `nv git` does not speak what it was given.
 ";
 
-const AUTHOR: &str = "nv <nv@localhost>";
+use newvcs::AUTHOR;
 
 /// The state the conditions passed on, when `nv commit` ran them before taking the workspace.
 static GATED: std::sync::OnceLock<newvcs::Id> = std::sync::OnceLock::new();
