@@ -89,6 +89,12 @@ fn unknown_revision(name: &str) -> String {
   )
 }
 
+/// Whether Git, given a name with no `--` that is no revision, takes it for a path without
+/// looking for it on disk: a pattern, or magic.
+fn looks_like_pathspec(name: &str) -> bool {
+  name.starts_with(':') || name.contains(['*', '?', '['])
+}
+
 /// A revision named before `--` that is none: Git's words there, which are not the ones above.
 fn bad_revision(name: &str, failed: Fail) -> Fail {
   if failed.code == 128 && failed.message.starts_with(&format!("fatal: ambiguous argument '{name}': unknown revision")) {
@@ -370,6 +376,12 @@ impl Repo {
       return unsupported(format_args!("{arg}` (an absolute path)"));
     }
     Ok(self.rooted(arg))
+  }
+
+  /// `inside`, for the commands whose refusal Git words without the argument in front (`blame`,
+  /// `mv`).
+  fn inside_unnamed(&self, arg: &str) -> Res<Vec<u8>> {
+    self.inside(arg).map_err(|f| if f.code == 128 { self.outside(arg, false) } else { f })
   }
 
   fn open(start: &Path) -> Res<Repo> {
@@ -3023,7 +3035,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
 
 fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   let [from_arg, to_arg] = positional("mv", args)[..] else { return unsupported("mv` without exactly a source and a destination") };
-  let (from, mut to) = (repo.inside(from_arg)?, repo.inside(to_arg)?);
+  let (from, mut to) = (repo.inside_unnamed(from_arg)?, repo.inside_unnamed(to_arg)?);
   let shown = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
   // The top of the tree is no source; nor, to Git, the directory the command is run from.
   if from.is_empty() {
@@ -3297,13 +3309,18 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return both_revision_and_file(spec);
     }
     Some(spec) if repo.resolve(spec).is_ok() => Some(repo.resolve(given.remove(0))?),
+    // A name that looks like a pattern is one to Git, and patterns are not spoken (twenty-fifth
+    // round: `reset '*gone'` was an ambiguous argument).
+    Some(spec) if explicit.is_none() && mode == "--mixed" && looks_like_pathspec(spec) => {
+      return unsupported(format_args!("reset {spec}` (a pattern: paths here are names of files and directories"));
+    }
     Some(spec) if explicit.is_some() || mode != "--mixed" || !repo.names_on_disk(spec) => {
       return fatal(128, unknown_revision(spec));
     }
     _ => None,
   };
   paths_as_written("reset", &given)?;
-  let paths: Vec<Vec<u8>> = given.iter().map(|a| repo.rooted(a)).collect();
+  let paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
   if !paths.is_empty() {
     if mode != "--mixed" || target.is_some_and(|t| Some(t) != repo.ws.head) {
       return unsupported("reset` of paths to another commit, or with --hard or --soft");
@@ -4101,13 +4118,15 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       for spec in specs {
         if files {
           println!("{spec}");
-          if !repo.names_on_disk(spec) {
+          if !repo.names_on_disk(spec) && !looks_like_pathspec(spec) {
             return fatal(128, unknown_revision(spec));
           }
           continue;
         }
+        // A name that looks like a pattern is a path to Git whether or not anything is there
+        // (twenty-fifth round: `nope:*star` was an ambiguous argument).
         match rev_parse_one(&mut repo, spec) {
-          Err(refusal) if refusal.code == 128 && repo.names_on_disk(spec) => files = true,
+          Err(refusal) if refusal.code == 128 && (repo.names_on_disk(spec) || looks_like_pathspec(spec)) => files = true,
           other => other?,
         }
       }
@@ -4507,11 +4526,11 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     revisions_and_paths(&repo, "blame", args)?
   } else {
     match positional("blame", args)[..] {
-      [file] => (vec![], Some(vec![repo.inside(file)?])),
+      [file] => (vec![], Some(vec![repo.inside_unnamed(file)?])),
       // `<file> <revision>` too, the order Git still takes where the first is no revision and the
       // second is one (twenty-fourth round: refused as a bad revision).
-      [file, rev] if repo.resolve(file).is_err() && repo.resolve(rev).is_ok() => (vec![rev], Some(vec![repo.inside(file)?])),
-      [rev, file] => (vec![rev], Some(vec![repo.inside(file)?])),
+      [file, rev] if repo.resolve(file).is_err() && repo.resolve(rev).is_ok() => (vec![rev], Some(vec![repo.inside_unnamed(file)?])),
+      [rev, file] => (vec![rev], Some(vec![repo.inside_unnamed(file)?])),
       _ => return unsupported("blame` of other than one file"),
     }
   };
@@ -5488,7 +5507,7 @@ fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'
       revisions.push(name);
     } else if file {
       paths.push(repo.rooted(name));
-    } else if name.starts_with(':') || name.contains(['*', '?', '[']) {
+    } else if looks_like_pathspec(name) {
       // Git takes a name that looks like a pattern for a path, with no `--`: a pattern, which is not
       // spoken, rather than Git's error for a name that is nothing (twenty-second round).
       return unsupported(format_args!("{name}` (a pattern: paths here are names of files and directories"));
@@ -5573,7 +5592,8 @@ fn show(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // With no `--`, a name that is no revision but a file is a path (twentieth round: `show a`).
   // Otherwise a name is taken for a revision, so that what is wrong with it is said as it is.
   let names = positional("show", args);
-  let a_file = |repo: &mut Repo, name: &str| repo.names_on_disk(name) && repo.resolve_any(name).is_err();
+  // A name that looks like a pattern is a path to Git, there or not (twenty-fifth round).
+  let a_file = |repo: &mut Repo, name: &str| (repo.names_on_disk(name) || looks_like_pathspec(name)) && repo.resolve_any(name).is_err();
   let (revisions, within) = match !has(args, "--") && names.iter().any(|name| a_file(&mut repo, name)) {
     true => revisions_then_paths(&mut repo, names)?,
     false => revisions_and_paths(&repo, "show", args)?,
@@ -5834,7 +5854,7 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let plain = positional("ls-tree", args);
   let (spec, only) = match plain[..] {
     [spec] => (spec, None),
-    [spec, path] => (spec, Some(repo.rooted(path))),
+    [spec, path] => (spec, Some(repo.inside(path)?)),
     _ => return unsupported("ls-tree` without exactly one revision and at most one path"),
   };
   // What is listed is a commit's tree, or the directory `<rev>:<path>` names.
@@ -6450,7 +6470,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       return unsupported(format_args!("{command} --` with no paths"));
     }
     paths_as_written(command, &plain)?;
-    let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.rooted(a)).collect();
+    let paths: Vec<Vec<u8>> = plain.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
     let before = put_back(&mut repo, &plain, &paths, "checkout --")?;
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));

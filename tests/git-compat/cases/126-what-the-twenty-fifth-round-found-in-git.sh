@@ -30,3 +30,21 @@ echo x > d; echo e > e; git add -A; git commit -q -m one
 rm d; mkdir -p d/sub; echo y > d/sub/h.txt; git add d/sub/h.txt; git status --porcelain
 git commit -q -m two; git log -1 --format=%H
 cd ..
+
+# A path above the top of the tree is refused by every command that takes one, and in Git's
+# words: `checkout --`, `reset --` and `ls-tree` took it for nothing, or for the top.
+git init -q -b main above && cd above
+echo a > a; git add a; git commit -q -m one
+for c in "checkout --" "reset --" "ls-tree HEAD" "blame" "mv a"; do
+  git $c ../x; echo "$c: $?"
+done
+git reset -q -- ../above/a; echo "reset inside: $?"
+cd ..
+
+# A name that looks like a pattern is a path to Git, with no `--`, even where it begins as a
+# revision that is nothing: `rev-parse` says it again, as it says a file's name.
+git init -q -b main pattern && cd pattern
+echo b > '[br]'; git add -A; git commit -q -m one
+git rev-parse 'nope:*star'; echo "rev-parse: $?"
+git rev-parse HEAD 'HEAD~5:[br]' >/dev/null; echo "rev-parse two: $?"
+cd ..
