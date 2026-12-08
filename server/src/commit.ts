@@ -92,7 +92,6 @@ export function decode(bytes: Uint8Array): Commit {
   // of 1,024 bytes took 22 ms a path, two minutes of the server's time for a megabyte).
   const exact = new Map<string, number>();
   const prefixes = changes.map((c) => {
-    if (!c.entry) return [];
     const ids: number[] = [];
     let at = 0;
     for (const part of utf8.decode(c.path).split("/")) {
@@ -103,12 +102,17 @@ export function decode(bytes: Uint8Array): Commit {
     }
     return ids;
   });
+  // A directory set whole is everything below it, as a file is: nothing else in the commit says
+  // what is below it, set or removed (twenty-sixth round: files set beside the directory they
+  // were in, set whole, were on a client's tree and not on the server's).
   const leaves = new Set(changes.flatMap((c, i) => (c.entry && c.entry.mode !== 0o40000 ? [prefixes[i]!.at(-1)!] : [])));
-  for (const ids of prefixes) {
+  const wholes = new Set(changes.flatMap((c, i) => (c.entry?.mode === 0o40000 ? [prefixes[i]!.at(-1)!] : [])));
+  changes.forEach((c, i) => {
+    const ids = prefixes[i]!;
     for (let n = 0; n < ids.length - 1; n++) {
-      if (leaves.has(ids[n]!)) throw new Error("a commit sets a path and something below it");
+      if (wholes.has(ids[n]!) || (c.entry && leaves.has(ids[n]!))) throw new Error("a commit sets a path and something below it");
     }
-  }
+  });
   // Nor two paths that macOS and Windows take for one: one would be written on, or through, the other.
   // The directories on the way count as well: `Link` and `link/x` are a link and something through it.
   // What the commit removes is not a name it holds: `README` removed and `readme` set is a rename

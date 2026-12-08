@@ -37,6 +37,16 @@ test("a commit that sets a file and something below it, or spells a change two w
   for (const [first, mode] of [["l", 0o120000], ["a", 0o100644], ["s", 0o160000]] as const) {
     assert.throws(() => decode(encode(commit([set(first, mode), set(`${first}/x`, 0o100644)]))), /below/);
   }
+  // Twenty-sixth round: a directory set whole is everything below it. `vend/A` and `vend/zz` set
+  // and `vend` set whole in one commit were taken: the server's tree had `vend` alone and a
+  // client's the files on top of it, and no removal the client made of what it saw was taken.
+  for (const below of [set("d/A", 0o100644), set("d/e/f", 0o120000), { path: text("d/x"), entry: null }]) {
+    for (const changes of [[set("d", 0o40000), below], [below, set("d", 0o40000)]]) {
+      assert.throws(() => decode(encode(commit(changes))), /below/, hex(changes[0]!.path));
+    }
+  }
+  assert.throws(() => decode(encode(commit([set("d", 0o40000), set("d/e", 0o40000)]))), /below/);
+  assert.doesNotThrow(() => decode(encode(commit([set("d", 0o40000), set("dd/x", 0o100644), set("e", 0o40000)]))));
   assert.doesNotThrow(() => decode(encode(commit([set("a", 0o100644), { path: text("a/x"), entry: null }]))));
   assert.doesNotThrow(() => decode(encode(commit([{ path: text("a"), entry: null }, set("a/x", 0o100644)]))));
   assert.doesNotThrow(() => decode(encode(commit([set("a", 0o100644), set("ab/x", 0o100644)]))));

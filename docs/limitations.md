@@ -571,7 +571,14 @@
     4-core Linux VM). A body may be 32 MiB.
   - A ref started on a parent the server never held, or before the
     server kept every spelling of a ref, takes a removal of a path it
-    does not hold, as before.
+    does not hold, as before. So does one started on a commit another
+    ref of the repository holds (twenty-sixth round), and its first
+    push may set a name beside one the parent has that a case-folding
+    file system takes for it: what the new ref holds is spelled from its
+    first push on, not from the parent's tree, which the server would
+    have to walk whole to learn. nv starts a ref from its root, or on a
+    commit Git made; a key that may write can start one anywhere, and
+    what it starts is its own ref, not one another writer is on.
   - `nv git` writes nothing over an ignored file to make way, where Git
     takes ignored files as expendable: `switch`, `merge` and
     `reset --hard` to a commit that tracks a file where an ignored one
