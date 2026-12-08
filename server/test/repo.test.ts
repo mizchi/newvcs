@@ -4,81 +4,20 @@
 // Twenty-third round: commits of 4 MB were refused only where SQLite refused them, and a history
 // they made larger than 32 MiB could no longer be read by anyone behind it.
 import assert from "node:assert/strict";
-import { register } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { encode, idOf, type Commit } from "../src/commit.ts";
+import { crossing, DO_ROW, registerWorkerd, storage } from "./durable.ts";
 
-// `cloudflare:workers` is the Workers runtime's; all `Repo` takes from it is its base class.
-register(
-  "data:text/javascript," +
-    encodeURIComponent(`
-      export async function resolve(specifier, context, next) {
-        if (specifier === "cloudflare:workers") return { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
-        return next(specifier, context);
-      }`),
-);
+registerWorkerd();
 const { Repo, ROW_MAX } = await import("../src/repo.ts");
 const { allSteps, asFarAsHanded, RPC_MAX } = await import("../src/steps.ts");
-
-/// The most a row may hold in a Durable Object's SQLite.
-const DO_ROW = 2 * 1000 * 1000;
-
-function storage() {
-  const db = new DatabaseSync(":memory:");
-  const arg = (v: unknown) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v);
-  const size = (v: unknown) => (v instanceof Uint8Array ? v.length : typeof v === "string" ? new TextEncoder().encode(v).length : 8);
-  const sql = {
-    exec<T>(query: string, ...args: unknown[]) {
-      const values = args.map(arg);
-      if (values.reduce<number>((n, v) => n + size(v), 0) > DO_ROW) throw new Error("string or blob too big: SQLITE_TOOBIG");
-      if (values.length === 0 && query.includes(";")) {
-        db.exec(query);
-        return { toArray: () => [] as T[], rowsWritten: 0 };
-      }
-      const rows = db.prepare(query).all(...(values as never[])) as Record<string, unknown>[];
-      const written = Number((db.prepare("SELECT changes() AS n").get() as { n: number }).n);
-      // A Durable Object hands a blob over as an ArrayBuffer.
-      for (const row of rows) for (const k in row) if (row[k] instanceof Uint8Array) row[k] = (row[k] as Uint8Array).slice().buffer;
-      return { toArray: () => rows as T[], rowsWritten: written };
-    },
-  };
-  let depth = 0;
-  return {
-    db,
-    sql,
-    transactionSync<T>(fn: () => T): T {
-      const name = `t${depth++}`;
-      db.exec(`SAVEPOINT ${name}`);
-      try {
-        const out = fn();
-        db.exec(`RELEASE ${name}`);
-        return out;
-      } catch (e) {
-        db.exec(`ROLLBACK TO ${name}`);
-        db.exec(`RELEASE ${name}`);
-        throw e;
-      } finally {
-        depth--;
-      }
-    },
-  };
-}
-
-/// What crosses from the object to the Worker, as large as it is when it crosses.
-function crossing(value: unknown): number {
-  if (value instanceof Uint8Array) return value.length;
-  if (typeof value === "string") return value.length;
-  if (Array.isArray(value)) return value.reduce<number>((n, v) => n + crossing(v), 0);
-  if (value && typeof value === "object") return Object.values(value).reduce<number>((n, v) => n + crossing(v), 0);
-  return 8;
-}
 
 const dbs = new WeakMap<object, DatabaseSync>();
 /// How many rows of a repository's tables hold parts of commits.
 const parts = (r: object) => Number((dbs.get(r)!.prepare("SELECT count(*) AS n FROM commit_parts").get() as { n: number }).n);
 
-/// A Repo as the Worker sees it: every call's answer held to what may cross.
+/// A Repo as the Worker sees it: every call's answer held to what may cross, and answered at once.
 function repo() {
   const held = storage();
   const inner = new Repo({ storage: held } as never, {} as never);
