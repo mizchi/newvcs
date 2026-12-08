@@ -377,6 +377,36 @@ fn a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other_is_refus
 }
 
 /// One side of a merge moved a directory whole and the other added a file to it: Git sees the
+/// A path added well below a tracked file that is now a directory, the file being the last the
+/// index has: Git keeps the file in the index beside what was added, and refuses the commit for
+/// it. nv refuses the `add`, with the index as it was (twenty-fifth round: nv staged the file's
+/// removal and made a commit Git does not make).
+#[test]
+fn an_add_below_the_last_tracked_file_made_a_directory_is_refused() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("add-below-last-file");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let out = sh(
+    "$NV git init -q -b main . && echo x > d && $NV git add d && $NV git commit -qm one && rm d && mkdir -p d/sub && echo y > d/sub/h.txt && $NV git add d/sub/h.txt",
+  );
+  assert_eq!(out.status.code(), Some(125), "{out:?}");
+  assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"), "{out:?}");
+  let status = sh("$NV git status --porcelain");
+  assert_eq!(String::from_utf8_lossy(&status.stdout), " D d\n", "the index is as it was, as Git shows it");
+}
 /// directory renamed, and stops with a conflict (`file location`) whose entries in the index nv
 /// does not keep. nv refuses the merge, with the repository as it was (twenty-fourth round: the
 /// merge was made, and the file left in a directory the other side no longer had). A directory

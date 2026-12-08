@@ -124,7 +124,6 @@ rm -f a.txt/
 rm --cached a.txt/
 checkout -- a.txt/
 restore a.txt/
-add a.txt/
 reset -- a.txt/
 blame a.txt/
 diff a.txt/

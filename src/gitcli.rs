@@ -2066,7 +2066,10 @@ fn answered(args: &[String]) -> i32 {
       }
       eprintln!("nv: {CUT_SHORT}; what is shown is half of it");
     }
-    slash_on_a_file(&repo, command, &rest)?;
+    // `add` reads such a path as Git does, a directory's only (twenty-fifth round).
+    if command != "add" {
+      slash_on_a_file(&repo, command, &rest)?;
+    }
     Ok(repo)
   };
   // One that only looks holds the workspace while it reads, not while somebody reads what it
@@ -2131,9 +2134,14 @@ fn abbrev_for(objects: usize) -> usize {
 
 /// A message as Git keeps one given on the command line (`git stripspace`): no blank lines
 /// before it or after it, no run of blank lines inside it, no spaces at the end of a line.
+/// What Git takes for blank space in a message (its own `isspace`): not a form feed, a vertical
+/// tab, or any space beyond ASCII (twenty-fifth round: they were stripped, and the commit had
+/// another id).
+const GIT_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
+
 fn cleaned(message: &str) -> String {
   let mut out: Vec<&str> = Vec::new();
-  for line in message.lines().map(str::trim_end) {
+  for line in message.split('\n').map(|line| line.trim_end_matches(GIT_BLANK)) {
     if line.is_empty() && out.last().is_none_or(|last| last.is_empty()) {
       continue;
     }
@@ -2669,6 +2677,12 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // What is nv's own is not a file of the tree, as `.git` is not to Git: named, it is passed over.
   let given: Vec<&str> = plain.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
   let mut paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
+  // A name written with a slash at its end is a directory's to Git: it takes what is below it,
+  // and never the file of that name (twenty-fifth round: `add d/`, with `d` a tracked file made
+  // an empty directory, staged the file's removal, and Git stages nothing).
+  let below_only: Vec<Vec<u8>> =
+    paths.iter().zip(&given).filter(|(path, arg)| !path.is_empty() && arg.ends_with('/')).map(|(path, _)| path.clone()).collect();
+
   for (path, arg) in paths.iter().zip(&given) {
     if workspace::link_on_the_way(&repo.ws.root, path).is_some() {
       return fatal(128, format!("fatal: pathspec '{arg}' is beyond a symbolic link"));
@@ -2696,8 +2710,16 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A path has to be something: on disk, or in the index and now gone.
   let known = in_index(&repo);
   for (path, arg) in paths.iter().zip(&given) {
-    let on_disk = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok();
-    if !path.is_empty() && !on_disk && !known.iter().any(|k| under(std::slice::from_ref(path), k)) {
+    let meta = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
+    let on_disk = if below_only.contains(path) { meta.is_ok_and(|meta| meta.is_dir()) } else { meta.is_ok() };
+    let in_it = |k: &Vec<u8>| {
+      if below_only.contains(path) {
+        k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/'
+      } else {
+        under(std::slice::from_ref(path), k)
+      }
+    };
+    if !path.is_empty() && !on_disk && !known.iter().any(in_it) {
       return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
     }
   }
@@ -2790,24 +2812,59 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ignored.push(said);
     }
   }
-  stage(&mut repo, &states, &|path, state| {
-    under(&paths, path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
-  })?;
+  let named = |path: &[u8]| {
+    paths.iter().any(|p| {
+      if below_only.contains(p) {
+        path.len() > p.len() && path.starts_with(p) && path[p.len()] == b'/'
+      } else {
+        under(std::slice::from_ref(p), path)
+      }
+    })
+  };
+  let pick = |path: &[u8], state: &State| {
+    named(path) || taken.contains(&path.to_vec()) || (state.index.is_some() && patterns.iter().any(|pattern| pattern.matches(path)))
+  };
   // A path inside what was a tracked file and is now a directory: the file is gone, and Git
   // stages that with the first thing added below it, and not for a path the rules leave out,
   // as nothing is added there (twenty-first round: the removal was staged all the same).
-  let index = repo.ws.load_index();
-  let mut staged = repo.staged();
-  let before = staged.len();
-  for path in paths.iter().filter(|path| !refused.contains(path)) {
+  // Except where that file is the last the index has and what is added is not right below it:
+  // Git then keeps both, and refuses the commit for them; what nv would make of that is not
+  // Git's, and is refused before anything is staged (twenty-fifth round).
+  let added: Vec<Vec<u8>> = states
+    .iter()
+    .filter(|(path, state)| !state.ignored && state.index.is_none() && state.disk.is_some() && pick(path, state))
+    .map(|(path, _)| path.clone())
+    .collect();
+  let last = known.iter().max();
+  let mut gone: Vec<Vec<u8>> = Vec::new();
+  for path in added.iter().chain(paths.iter().filter(|path| !refused.contains(path))) {
     let mut upto = 0;
     while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
       let parent = &path[..upto + slash];
       upto += slash + 1;
-      let is_dir = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(parent))).is_ok_and(|meta| meta.is_dir());
-      if is_dir && index.get(parent).is_some() && staged.get(parent) != Some(&None) {
-        staged.insert(parent.to_vec(), None);
+      if !known.iter().any(|k| k.as_slice() == parent) || gone.iter().any(|g| g.as_slice() == parent) {
+        continue;
       }
+      let is_dir = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(parent))).is_ok_and(|meta| meta.is_dir());
+      if !is_dir {
+        continue;
+      }
+      if upto < path.len() && path[upto..].contains(&b'/') && last.is_some_and(|last| last.as_slice() == parent) && added.contains(path) {
+        return unsupported(format_args!(
+          "add {}` (a path below the tracked file `{}`, made a directory, which Git would keep in the index beside it)",
+          String::from_utf8_lossy(path),
+          String::from_utf8_lossy(parent)
+        ));
+      }
+      gone.push(parent.to_vec());
+    }
+  }
+  stage(&mut repo, &states, &pick)?;
+  let mut staged = repo.staged();
+  let before = staged.len();
+  for parent in &gone {
+    if staged.get(parent) != Some(&None) {
+      staged.insert(parent.clone(), None);
     }
   }
   if staged.len() != before {
@@ -3483,7 +3540,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => None,
   };
   // Each -m a paragraph of its own, as Git puts them.
-  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end()).collect::<Vec<_>>().join("\n\n"));
+  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
   let messages: Vec<&str> = match (&file_message, &joined) {
     (Some(text), _) => vec![text.as_str()],
     (None, Some(joined)) => vec![joined.as_str()],
@@ -3611,9 +3668,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let message = match (messages.first(), &previous) {
     (Some(message), _) => cleaned(message),
-    (None, Some(previous)) if has(args, "--no-edit") => told(&previous.rest).message.trim_end().to_string(),
+    (None, Some(previous)) if has(args, "--no-edit") => told(&previous.rest).message.trim_end_matches(GIT_BLANK).to_string(),
     (None, None) if has(args, "--no-edit") && merging.is_some() => {
-      merging.as_ref().map(|(_, message)| message.trim_end().to_string()).unwrap_or_default()
+      merging.as_ref().map(|(_, message)| message.trim_end_matches(GIT_BLANK).to_string()).unwrap_or_default()
     }
     _ => return unsupported("commit` without -m (there is no editor)"),
   };
@@ -4109,7 +4166,7 @@ fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
     text.push_str(&format!("Author: {} <{}>\nDate:   {}\n\n", author.0, author.1, date(author.2, author.3)));
     // Each line of the message indented, with its tabs to every eighth column of it, as Git's
     // default format shows them (sixteenth round: printed as they were).
-    for line in said.message.trim_end().lines() {
+    for line in said.message.trim_end_matches(GIT_BLANK).lines() {
       text.push_str(&format!("    {}\n", tabs_expanded(line)));
     }
     return Ok(text);
@@ -4131,11 +4188,11 @@ fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
       Some('p') => line.push_str(&short(&parents)),
       // The subject is the first paragraph, on one line; the body is what follows it.
       Some('s') => line.push_str(&said.message.lines().take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")),
-      Some('B') => line.push_str(&(said.message.trim_end().to_string() + "\n")),
+      Some('B') => line.push_str(&(said.message.trim_end_matches(GIT_BLANK).to_string() + "\n")),
       Some('b') => {
         let body: Vec<&str> = said.message.lines().skip_while(|l| !l.trim().is_empty()).skip_while(|l| l.trim().is_empty()).collect();
         if !body.is_empty() {
-          line.push_str(&(body.join("\n").trim_end().to_string() + "\n"));
+          line.push_str(&(body.join("\n").trim_end_matches(GIT_BLANK).to_string() + "\n"));
         }
       }
       Some('n') => line.push('\n'),
@@ -6163,7 +6220,7 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // Every -m, a paragraph each, as Git joins them; and Git's `strip` clean-up of a tag's
       // message, which takes out lines that begin with `#` (second pass of the thirteenth round).
       let given: Vec<&str> = args.iter().enumerate().filter(|(_, a)| **a == "-m").filter_map(|(i, _)| args.get(i + 1).copied()).collect();
-      let joined = (!given.is_empty()).then(|| given.iter().map(|m| m.trim_end()).collect::<Vec<_>>().join("\n\n"));
+      let joined = (!given.is_empty()).then(|| given.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
       // Only a commit is tagged here: a tag says what it tags, and this one would say it wrongly.
       if joined.is_some() && !matches!(repo.store.kind_of(&at)?, Some(Kind::Commit)) {
         return unsupported(format_args!("tag -a {name} <a tree or a file>` (a tag of what is not a commit)"));
@@ -6905,7 +6962,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       tag if repo.store.kind_of(&tag)? == Some(Kind::Tag) => {
         let bytes = repo.store.get(&tag)?.ok_or_else(|| "a tag is missing from the store".to_string())?;
         let text = String::from_utf8_lossy(crate::git::tag_parts(&bytes)?.1).into_owned();
-        let said = text.split_once("\n\n").map_or("", |(_, message)| message).trim_end().to_string();
+        let said = text.split_once("\n\n").map_or("", |(_, message)| message).trim_end_matches(GIT_BLANK).to_string();
         Some(if said.is_empty() { format!("Merge tag '{name}'{into}") } else { format!("Merge tag '{name}'{into}\n\n{said}") })
       }
       _ => Some(format!("Merge tag '{name}'{into}")),
@@ -6980,7 +7037,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     repo.store.flush()?;
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
     let noted: String = marked.iter().map(|(path, _)| format!("#\t{}\n", String::from_utf8_lossy(path))).collect();
-    let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end()) };
+    let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end_matches(GIT_BLANK)) };
     planned.meta.push(("git-merge".to_string(), Some(format!("{}\n{said}# Conflicts:\n{noted}", hex(&theirs)).into_bytes())));
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
     carry(&mut repo, planned)?;
@@ -7027,8 +7084,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
   };
   say_merged();
-  let rest =
-    format!("author {}\ncommitter {}\n\n{}\n", identity(&repo, "AUTHOR")?, identity(&repo, "COMMITTER")?, message.trim_end()).into_bytes();
+  let rest = format!(
+    "author {}\ncommitter {}\n\n{}\n",
+    identity(&repo, "AUTHOR")?,
+    identity(&repo, "COMMITTER")?,
+    message.trim_end_matches(GIT_BLANK)
+  )
+  .into_bytes();
   let id = Commit { parents: vec![ours, theirs], rest, changes: their_changes }.store(&mut repo.store)?;
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
