@@ -84,14 +84,17 @@ fn mtime_of(meta: &std::fs::Metadata) -> u128 {
   meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
-fn now_nanos() -> u128 {
+pub(crate) fn now_nanos() -> u128 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
 /// `indexed`, for a command of Git's that read the file and staged it as `entry`: noted then, and
-/// believed at the commit only where the file is still as noted (`still_as`).
-pub(crate) fn noted_as_read(path: &Path, entry: Entry) -> Indexed {
-  indexed(path, entry)
+/// believed at the commit only where the file is still as noted (`still_as`). Read in a look that
+/// began at `began`: a file changed since then may not be what was read, and is looked at again
+/// (a reviewer of the pull request: an edit made while `git add` ran was taken as staged, and lost
+/// at the commit). No look known (`0`): always in doubt.
+pub(crate) fn noted_as_read(path: &Path, entry: Entry, began: u128) -> Indexed {
+  indexed_after(path, entry, began)
 }
 
 /// Whether the file at `path` of the workspace at `root` is, by its size and times, as `known`
@@ -7388,6 +7391,24 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A reviewer of the pull request: a file `git add` read, then changed before it was staged, was
+  /// noted as read by the times it had when staged, and the commit took the old bytes for it.
+  #[test]
+  fn a_file_changed_after_the_look_began_is_noted_in_doubt() {
+    let dir = std::env::temp_dir().join(format!("nv-noted-as-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::write(&old, b"old").unwrap();
+    let entry = Entry { mode: 0o100644, id: [0; 32] };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let began = now_nanos();
+    std::fs::write(&new, b"changed after the look began").unwrap();
+    assert_eq!(noted_as_read(&new, entry, began).mtime, 0, "a file changed after the look is in doubt");
+    assert_ne!(noted_as_read(&old, entry, began).mtime, 0, "a file settled before the look is believed");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   /// Dogfooding: a `Settled:` line after a message's own trailers (`Co-Authored-By:`) went into
   /// a paragraph of its own, and Git reads only the last paragraph as trailers. It joins them; a

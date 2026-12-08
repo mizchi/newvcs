@@ -298,6 +298,9 @@ struct Repo {
   _lock: Option<std::fs::File>,
   /// What the looks at the files so far found of line endings to warn of (`Looked::line_endings`).
   line_endings: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, &'static str>>,
+  /// When the first look at the files began: what a command stages was read then, and a file
+  /// changed since is not taken as what was read (`noted_as_read`).
+  looked_from: std::cell::Cell<u128>,
 }
 
 fn out(bytes: &[u8]) {
@@ -411,7 +414,7 @@ impl Repo {
         // Git counts its own objects. Those are the ones here that have a Git id, when the history came from Git.
         let objects = store.git_count().max(store.stats.objects);
         ABBREV.store(abbrev_for(objects), std::sync::atomic::Ordering::Relaxed);
-        return Ok(Repo { ws, store, prefix, _lock: Some(_lock), line_endings: Default::default() });
+        return Ok(Repo { ws, store, prefix, _lock: Some(_lock), line_endings: Default::default(), looked_from: Default::default() });
       }
       match dir.parent() {
         Some(parent) => dir = parent,
@@ -1024,6 +1027,9 @@ impl Repo {
   /// `states`, looking on disk only at the files the index knows (`tracked`) and at
   /// what is at or below `under`. What the index itself says is always all there.
   fn states_at(&self, tracked: bool, under_: &[Vec<u8>]) -> Res<std::collections::BTreeMap<Vec<u8>, State>> {
+    if self.looked_from.get() == 0 {
+      self.looked_from.set(workspace::now_nanos());
+    }
     let (found, looked) = workspace::status_at(&self.ws, tracked, under_)?;
     self.line_endings.borrow_mut().extend(looked.line_endings);
     self.states_of(found, under_)
@@ -2630,7 +2636,10 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
     let entry = match &state.disk {
       Some((mode, bytes)) => {
         let entry = Entry { mode: *mode, id: repo.store.put(Kind::Blob, bytes, state.index.or(state.head).map(|e| e.id))? };
-        read_as.insert(path.clone(), workspace::noted_as_read(&repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), entry));
+        read_as.insert(
+          path.clone(),
+          workspace::noted_as_read(&repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), entry, repo.looked_from.get()),
+        );
         Some(entry)
       }
       None if state.disk_is_index => state.index,
