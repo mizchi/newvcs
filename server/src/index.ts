@@ -132,6 +132,16 @@ const INLINE_FILE_MAX = 1 << 20;
 /// repository for 10 to 25 s on `cf dev`). The client asks for 4,096 at most at once.
 const IDS_MAX = 4096;
 
+/// A list asked of the repository a part at a time, each part a step of its own, between which its
+/// other requests go: a read names `IDS_MAX` ids, and a level of the directories below them can be
+/// any number.
+async function inParts<T>(ids: Uint8Array[], ask: (part: Uint8Array[]) => Promise<T[]>): Promise<T[]> {
+  const out: T[] = [];
+  for (let at = 0; at < ids.length; at += IDS_MAX) out.push(...(await ask(ids.slice(at, at + IDS_MAX))));
+  return out;
+}
+const treesIn = async (repo: DurableObjectStub<Repo>, ids: Uint8Array[]) => new Set(await inParts(ids, async (part) => [...(await repo.trees(part))]));
+
 /// How many directories a client that sees part of the tree may name for what it sees (`under`),
 /// and how long the list may be, in hex. A view of more asks without contents, as before `under`.
 const UNDER_MAX = 64;
@@ -954,8 +964,8 @@ export default {
           const seen = new Set<string>();
           let level = await hexIds();
           while (level.length > 0) {
-            const found = await repo.where(level);
-            const asTrees = await repo.trees(level);
+            const found = await inParts(level, (part) => repo.where(part));
+            const asTrees = await treesIn(repo, level);
             if (found.length !== level.length || asTrees.size !== new Set(level.map(hex)).size) return json({ error: "no such directory" }, 404);
             const next = new Map<string, Uint8Array>();
             for (const c of found) {

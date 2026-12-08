@@ -3937,3 +3937,13 @@ The server:
   (`the answer to a push from far behind carries every commit, and is not held whole`). Cutting
   it short at the first page, as `since` is, was not taken: the client checks that what landed
   stands on what it last saw, which takes every commit between.
+- Written down (`docs/limitations.md`): a push of one path below a directory set whole spells
+  every entry of each directory on its way while reads wait (300,000 entries: 7.4 s on the VM
+  that day, 13 s in the reviewer's run), again for each name the same directory object is set
+  under; and one `adopt/trees` of 100,000 trees held reads for 12.2 s (20 s in the reviewer's
+  run). Both were tried in parts, other requests going between. On `cf dev` the parts made the
+  push take 16 to 19 s and the adoption 49 s, and reads still waited 4 to 8 s, longer than any
+  part took, for a reason not found; neither was kept. The directories
+  below those a `fetch/trees` names are now asked of the repository 4,096 at a time, which
+  writes nothing (`the directories below those a read names are asked of the repository in
+  parts`).

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
@@ -18,6 +19,8 @@ const ADMIN = "a-key-of-the-tests-own-not-a-secret";
 function server() {
   const objects = new Map<string, object>();
   const calls = new Map<string, number>();
+  // The longest list each method of an object was handed in one call.
+  const largest = new Map<string, number>();
   const OBJECTS = bucket();
   let reads = 0;
   const env = {
@@ -35,6 +38,8 @@ function server() {
               if (typeof value !== "function") return value;
               return (...args: unknown[]) => {
                 calls.set(String(key), (calls.get(String(key)) ?? 0) + 1);
+                const longest = Math.max(0, ...args.map((a) => (Array.isArray(a) ? a.length : 0)));
+                largest.set(String(key), Math.max(largest.get(String(key)) ?? 0, longest));
                 return value.apply(target, args);
               };
             },
@@ -47,7 +52,7 @@ function server() {
   };
   const ask = (path: string, init: RequestInit & { key?: string } = {}) =>
     worker.fetch(new Request(`http://server${path}`, { ...init, headers: { authorization: `Bearer ${init.key ?? ADMIN}` } }) as never, env as never) as Promise<Response>;
-  return { ask, calls, reads: () => reads };
+  return { ask, calls, largest, reads: () => reads };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -71,6 +76,10 @@ const frames = (bytes: Uint8Array) => {
 const said = (message: string) => text(`author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\n${message}\n`);
 const commit = (parent: Uint8Array | null, files: [string, Uint8Array][], message = "m") =>
   encode({ parents: parent ? [parent] : [], rest: said(message), changes: files.map(([path, bytes]) => ({ path: text(path), entry: { mode: 0o100644, id: blobIdOf(bytes) } })) } satisfies Commit);
+/// A tree object as `src/manifest.rs` writes it, names in order, and its id.
+const tree = (entries: [string, number, Uint8Array][]) =>
+  cat(...[...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));
+const treeId = (bytes: Uint8Array) => blake3(cat(Uint8Array.of(2), bytes));
 const random = (n: number) => {
   const out = new Uint8Array(n);
   for (let at = 0; at < n; at += 65536) crypto.getRandomValues(out.subarray(at, Math.min(n, at + 65536)));
@@ -164,4 +173,21 @@ test("the answer to a push from far behind carries every commit, and is not held
     assert.equal(result.since[result.since.length - 1]!.seq, result.seq);
     assert.ok((calls.get("stepsAfter") ?? 0) >= 1);
   }
+});
+
+test("the directories below those a read names are asked of the repository in parts", async () => {
+  // Round 28: a read names 4,096 ids at most, and each level below them is asked for as many.
+  const { ask, largest } = server();
+  const file = text("f\n");
+  const first = commit(null, [["readme", file]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, file) })).status, 200);
+  const leaves = Array.from({ length: 9000 }, (_, i) => tree([[`f${i}`, 0o100644, blobIdOf(file)]]));
+  const middles = Array.from({ length: 90 }, (_, m) => tree(leaves.slice(m * 100, m * 100 + 100).map((l, i) => [`l${m * 100 + i}`, 0o40000, treeId(l)] as [string, number, Uint8Array])));
+  const top = tree(middles.map((m, i) => [`m${i}`, 0o40000, treeId(m)] as [string, number, Uint8Array]));
+  const adopted = await ask("/o/r/adopt/trees", { method: "POST", body: frame(top, ...middles, ...leaves) });
+  assert.deepEqual(await adopted.json(), { adopted: 0, missing: [] });
+  largest.clear();
+  const back = frames(new Uint8Array(await (await ask("/o/r/fetch/trees", { method: "POST", body: hex(treeId(top)) })).arrayBuffer()));
+  assert.equal(back.length, 1 + middles.length + leaves.length);
+  for (const method of ["where", "trees"]) assert.ok((largest.get(method) ?? 0) <= 4096, `${method} was handed ${largest.get(method)} at once`);
 });
