@@ -425,6 +425,13 @@ pub fn config_values(root: &Path, section: &str, key: &str) -> Vec<Option<String
   files.iter().chain(&env).filter(|entry| entry.key == wanted).map(|entry| entry.value.as_deref().map(|v| value_text(Some(v)))).collect()
 }
 
+/// The value Git's configuration gives the last of these keys it sets (each in Git's form, the
+/// section and the variable in lower case), as a key with two names is read.
+pub fn config_last(root: &Path, keys: &[&str]) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  files.iter().chain(&env).rev().find(|entry| keys.contains(&entry.key.as_str())).map(|entry| value_text(entry.value.as_deref()))
+}
+
 /// The value of a key as Git's configuration gives it, bytes as they are: the environment's,
 /// then what nv keeps of its own (`own`), then the files'; `Some(None)` for a key given without
 /// `=`.

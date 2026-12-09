@@ -828,6 +828,7 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("merge.summary", "3"), "merge -q --no-edit side"),
     (("merge.conflictStyle", "diff3"), "merge -q --no-edit side"),
     (("merge.verifySignatures", "true"), "merge -q --no-edit side"),
+    (("merge.autoStash", "true"), "merge -q --no-edit side"),
     (("core.symlinks", "false"), "status"),
     (("core.symlinks", "false"), "switch -q side"),
     (("commit.cleanup", "verbatim"), "commit -q -a -m x"),

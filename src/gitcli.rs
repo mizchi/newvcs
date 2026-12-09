@@ -7585,6 +7585,17 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if has(args, "--ff-only") && !ahead.contains(&ours) {
     return fatal(128, "fatal: Not possible to fast-forward, aborting.");
   }
+  // `merge.autoStash` has Git set aside what is not committed, merge, and put it back, which nv
+  // does not speak: refused where there is anything to set aside, before anything is written
+  // (thirtieth round: refused as Git's own refusal of local changes, with exit 2).
+  if switched_on(&repo.ws.root, "merge", "autostash") {
+    let states = repo.states_of_tracked()?;
+    if states.values().any(|state| state.staged().is_some() || state.unstaged().is_some()) {
+      return unsupported(format_args!(
+        "merge {name}` (merge.autoStash is set and there are changes not committed: Git would set them aside and put them back)"
+      ));
+    }
+  }
   // A fast-forward is a checkout: what is staged stays staged, unless the move has to write it.
   // There, what is staged has to be what the move brings, or Git will not move.
   let mut brought_as_staged: Vec<Vec<u8>> = Vec::new();
@@ -8141,6 +8152,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
 
 /// What a merge brought into the branch: the files that changed between where it was and where it is.
 fn brought(repo: &mut Repo, was: Id, now: Id) -> Res<()> {
+  // Not with `merge.stat` (or its older name `merge.diffstat`) false (thirtieth round: printed).
+  let stat = crate::git::config_last(&repo.ws.root, &["merge.stat", "merge.diffstat"]);
+  if stat.is_some_and(|value| crate::git::config_bool(&value) == Some(false)) {
+    return Ok(());
+  }
   let (from, to) = (root_of(&mut repo.store, &was)?, root_of(&mut repo.store, &now)?);
   let changed = between(repo, from, to)?;
   out(diffstat(&changed).as_bytes());
