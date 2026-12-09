@@ -811,9 +811,15 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     && $NV git switch -q main && echo 4 > i && $NV git add i && $NV git commit -q -m four && ln -s f lnk && echo 5 >> f";
   let made = sh(setup, &[]);
   assert!(made.status.success(), "{made:?}");
+  // Each branch by itself, as nv's `log` takes one (a review of the thirty-first round's pull
+  // request: `log --all` was refused, and nothing after the status was compared).
   let state = || {
-    let out =
-      sh("cd w && $NV git status --porcelain && $NV git log --all --format='%H %s' && $NV git tag && $NV git rev-parse origin/main", &[]);
+    let out = sh(
+      "cd w && $NV git status --porcelain && for b in main side ahead origin/main; do $NV git log --format='%H %s' $b || exit 1; done \
+       && $NV git tag && $NV git rev-parse origin/main",
+      &[],
+    );
+    assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
   };
   let before = state();
@@ -861,6 +867,10 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("color.status", "always"), "status"),
     // Thirty-first round: each was read as though it were not set.
     (("merge.renormalize", "true"), "merge -q --no-edit side"),
+    // A pull whose merge is refused leaves origin's branches where they were (a review of the
+    // thirty-first round's pull request: `origin/main` had moved).
+    (("merge.renormalize", "true"), "pull -q --no-rebase"),
+    (("commit.gpgSign", "true"), "pull --no-rebase"),
     (("core.ignoreStat", "true"), "add f"),
     (("core.ignoreStat", "true"), "status"),
     (("attr.tree", "HEAD"), "add f"),
@@ -883,6 +893,12 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   }
   // Below the top, diff.relative has Git show only what is below (thirty-first round).
   let below = sh("cd w && mkdir -p below && cd below && $NV git diff --stat", &[("diff.relative", "true")]);
+  let said = String::from_utf8_lossy(&below.stderr);
+  assert!(below.status.code() == Some(125) && said.contains("diff.relative"), "{said}");
+  assert_eq!(state(), before, "diff.relative changed something");
+  // A message that reads as an option is a message, and quiets nothing (a review of the
+  // thirty-first round's pull request: `commit -m -q` was taken for a quiet commit).
+  let below = sh("cd w/below && $NV git commit -a -m -q", &[("diff.relative", "true")]);
   let said = String::from_utf8_lossy(&below.stderr);
   assert!(below.status.code() == Some(125) && said.contains("diff.relative"), "{said}");
   assert_eq!(state(), before, "diff.relative changed something");
@@ -925,6 +941,9 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.
   let annotated = sh("cd w && $NV git tag -a -m x v2 && $NV git cat-file -t v2", &[("tag.forceSignAnnotated", "true")]);
   assert_eq!(String::from_utf8_lossy(&annotated.stdout), "tag\n", "{annotated:?}");
+  // A quiet commit below the top says nothing of what it changed, whatever diff.relative says.
+  let quiet = sh("cd w/below && $NV git commit -qam quiet && $NV git log -1 --format=%s", &[("diff.relative", "true")]);
+  assert_eq!(String::from_utf8_lossy(&quiet.stdout), "quiet\n", "{quiet:?}");
 }
 
 /// Variables of Git's that change which index or which files a command takes, refused where they
@@ -975,7 +994,8 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("GIT_EXTERNAL_DIFF", "echo"), "diff"),
     (("GIT_ATTR_SOURCE", "HEAD"), "add f"),
     (("GIT_ATTR_SOURCE", "HEAD"), "status"),
-    (("GIT_TEMPLATE_DIR", "."), "init -q ../made"),
+    // From the repository being made, as Git looks: `../made/../w` is `w`.
+    (("GIT_TEMPLATE_DIR", "../w"), "init -q ../made"),
   ] {
     let out = sh(&format!("cd w && $NV git {command}"), &[var]);
     let said = String::from_utf8_lossy(&out.stderr);
@@ -984,19 +1004,41 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert_eq!(state(), before, "{var:?} {command} changed something");
   }
   assert!(!dir.join("made").exists(), "a refused init made the repository");
+  // A relative template is looked for from the repository `init` makes, and from where `clone`
+  // is run, as Git 2.43 looks (a review of the thirty-first round's pull request: `init` looked
+  // from where it was run).
+  let inside = sh(
+    "mkdir -p made/templates/hooks && echo x > made/templates/hooks/pre-commit && $NV git init -q made",
+    &[("GIT_TEMPLATE_DIR", "templates")],
+  );
+  let said = String::from_utf8_lossy(&inside.stderr);
+  assert_eq!(inside.status.code(), Some(125), "{said}");
+  assert!(said.contains("GIT_TEMPLATE_DIR") && !dir.join("made/.nv").exists(), "{said}");
+  let outside =
+    sh("mkdir -p templates/hooks && echo x > templates/hooks/pre-commit && $NV git init -q other", &[("GIT_TEMPLATE_DIR", "templates")]);
+  let said = String::from_utf8_lossy(&outside.stderr);
+  assert!(outside.status.success() && said.contains("warning: templates not found in templates"), "{said}");
+  // The repository made is empty when Git copies from it.
+  let itself = sh("cd w && $NV git init -q ../itself", &[("GIT_TEMPLATE_DIR", ".")]);
+  assert!(itself.status.success() && itself.stderr.is_empty(), "{itself:?}");
+  let cloned = sh("$NV git clone -q w copied", &[("GIT_TEMPLATE_DIR", "templates")]);
+  let said = String::from_utf8_lossy(&cloned.stderr);
+  assert!(cloned.status.code() == Some(125) && said.contains("GIT_TEMPLATE_DIR"), "{said}");
   // A path with nothing a pattern has means the same to every reading of it.
   let literal = sh("cd w && $NV git add g.c && $NV git status --porcelain", &[("GIT_LITERAL_PATHSPECS", "1")]);
   assert_eq!(String::from_utf8_lossy(&literal.stdout), " M f\nA  g.c\n", "{literal:?}");
 }
 
 /// A command refused writes nothing first: not the merged files of a merge refused for a
-/// conflict nv does not settle as Git, or because Git would record the conflict (`rerere`), and
-/// not the note of which directory the index is about (thirty-first round: the store grew, and
-/// `.nv/index.root` appeared, under refusals).
+/// conflict nv does not settle as Git, or because Git would record the conflict (`rerere`), or
+/// for a change here in the way of a file it merged cleanly (a review of the thirty-first round's
+/// pull request), and not the note of which directory the index is about (thirty-first round:
+/// the store grew, and `.nv/index.root` appeared, under refusals).
 #[test]
 fn a_refused_merge_or_removal_writes_nothing() {
   let sh = nv_sh("refused-writes-nothing");
-  let snap = "find .nv -type f ! -name lock | LC_ALL=C sort | xargs sha1sum";
+  // `shasum`, which macOS has as Linux does, where it may have no `sha1sum`.
+  let snap = "find .nv -type f ! -name lock | LC_ALL=C sort | xargs shasum";
   let (code, said) = sh(&format!(
     r#"set -e
 $NV git init -q -b main w && cd w
@@ -1009,13 +1051,21 @@ set +e
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=rerere.enabled GIT_CONFIG_VALUE_0=true $NV git merge g; echo "rerere $?"
 $NV git merge h; echo "add/add $?"
 {snap} > ../after && cmp ../before ../after && echo "store as it was"
+cd .. && $NV git init -q -b main k && cd k
+printf '1\n2\n3\n4\n5\n' > a && echo s > x && $NV git add a x && $NV git commit -q -m base
+$NV git checkout -q -b k && printf '1\n2\n3\n4\nK\n' > a && echo k > x && $NV git commit -q -a -m k
+$NV git checkout -q main && printf 'M\n2\n3\n4\n5\n' > a && $NV git commit -q -a -m m && echo here > x
+{snap} > ../before
+$NV git merge k; echo "in the way $?"
+{snap} > ../after && cmp ../before ../after && echo "store as it was, merged or not"
 cd .. && $NV git init -q -b main e && cd e && echo a > a && ls -a .nv > ../listed
 $NV git rm --cached -r a '*star'; echo "rm $?"
 ls -a .nv | grep -vx lock | cmp - ../listed && echo "nothing noted"
 "#
   ));
   assert_eq!(code, Some(0), "{said}");
-  for line in ["rerere 125", "add/add 125", "store as it was", "rm 125", "nothing noted"] {
+  for line in ["rerere 125", "add/add 125", "store as it was", "in the way 2", "store as it was, merged or not", "rm 125", "nothing noted"]
+  {
     assert!(said.lines().any(|l| l == line), "{line}: {said}");
   }
 }

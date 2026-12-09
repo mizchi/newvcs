@@ -757,13 +757,20 @@ impl Repo {
     })
   }
 
-  /// Whether the file at `path`, read as its rules of line endings store it now, is `entry`.
-  fn reads_as(&self, path: &[u8], entry: Entry) -> bool {
+  /// Whether the file at `path`, read as its rules of line endings store it now, is `entry`. The
+  /// rules are read once for all the files a command reads so, while what is staged stays as it
+  /// is (a review of the thirty-first round's pull request: each file read every staged entry
+  /// again for its first CRLF).
+  fn reads_as(&self, path: &[u8], entry: Entry, eols: &mut Option<crate::eol::Eols>) -> bool {
     match on_disk_as_is(&self.ws.root, path) {
       Some((mode, bytes)) if mode == entry.mode => {
         let stored = match mode {
           MODE_LINK => None,
-          _ => crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir).to_store_at(path, &bytes, Some(entry.id)),
+          _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir)).to_store_at(
+            path,
+            &bytes,
+            Some(entry.id),
+          ),
         };
         crate::store::object_id(Kind::Blob, stored.as_deref().unwrap_or(&bytes)) == entry.id
       }
@@ -794,6 +801,7 @@ impl Repo {
     }
     let now = seconds(workspace::now_nanos());
     let full = |path: &[u8]| self.ws.root.join(std::ffi::OsStr::from_bytes(path));
+    let mut eols = None;
     for (path, known) in notes.iter_mut() {
       if noted_now.contains(path) || refreshed.contains_key(path) || (known.mtime != 0 && seconds(known.mtime) < written) {
         continue;
@@ -802,10 +810,10 @@ impl Repo {
       // what was noted, as Git takes a racily clean file that is.
       if known.mtime == 0 {
         let began = workspace::now_nanos();
-        if self.reads_as(path, known.entry) {
+        if self.reads_as(path, known.entry, &mut eols) {
           *known = workspace::noted_as_read(&full(path), known.entry, began);
         }
-      } else if workspace::still_as(&self.ws.root, &full(path), known) && !self.reads_as(path, known.entry) {
+      } else if workspace::still_as(&self.ws.root, &full(path), known) && !self.reads_as(path, known.entry, &mut eols) {
         known.mtime = 0;
       }
     }
@@ -2564,7 +2572,12 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   let below_top = std::fs::canonicalize(at).is_ok_and(|here| here != root);
   let shows_changes = match command {
     "diff" | "show" => true,
-    "commit" | "merge" | "pull" => !has(args, "-q") && !has(args, "--quiet"),
+    // Asked as options, not as words: `-m -q` is a message (a review of the thirty-first round's
+    // pull request).
+    "commit" | "merge" | "pull" => !options_given(command, args).iter().any(|(option, _)| {
+      matches!(*option, "-q" | "--quiet")
+        || (option.len() > 2 && !option.starts_with("--") && option.ends_with('m') && option.contains('q'))
+    }),
     "log" => {
       args.iter().any(|a| matches!(*a, "-p" | "-u" | "--patch" | "--stat" | "--numstat" | "--shortstat" | "--name-only" | "--name-status"))
     }
@@ -3208,7 +3221,7 @@ fn init(at: &Path, args: &[&str]) -> Res<i32> {
   if !ref_name_ok(branch) || branch == "HEAD" {
     return fatal(128, format!("fatal: invalid initial branch name: '{branch}'"));
   }
-  templated(&root, "init")?;
+  templated(&root, &root, "init")?;
   std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
   if root.join(".nv").join("workspace").exists() {
     return unsupported("init` in a directory that already has a repository");
@@ -3226,8 +3239,11 @@ fn init(at: &Path, args: &[&str]) -> Res<i32> {
 /// hooks that run at a commit, rules of what is left out, configuration. nv makes no such files,
 /// and a repository made from a template that has any is refused before anything is made
 /// (thirty-first round: the template's `pre-commit` refused Git's commit and nv committed, and
-/// its `info/exclude` left out a file nv added).
-fn templated(root: &Path, command: &str) -> Res<()> {
+/// its `info/exclude` left out a file nv added). A template named by a relative path is looked for
+/// from `from`: `init` looks from the repository it makes, as Git copies the template once it is
+/// there, and `clone` from where it is run (a review of the thirty-first round's pull request:
+/// `init` looked from where it was run).
+fn templated(root: &Path, from: &Path, command: &str) -> Res<()> {
   let named = match std::env::var_os("GIT_TEMPLATE_DIR") {
     Some(dir) => Some(("GIT_TEMPLATE_DIR", dir.to_string_lossy().into_owned())),
     None => crate::git::config_value(root, "init", "templatedir")
@@ -3235,7 +3251,13 @@ fn templated(root: &Path, command: &str) -> Res<()> {
       .map(|dir| ("init.templateDir", dir)),
   };
   let Some((by, dir)) = named.filter(|(_, dir)| !dir.is_empty()) else { return Ok(()) };
-  match std::fs::read_dir(&dir).map(|mut listed| listed.next().is_some()) {
+  // A repository not yet made is a directory not yet there: what is named through it is named
+  // as the words say, and it is itself empty when Git copies from it.
+  let at = if from.exists() { from.join(&dir) } else { lexically(&from.join(&dir)) };
+  if !root.exists() && at == lexically(root) {
+    return Ok(());
+  }
+  match std::fs::read_dir(&at).map(|mut listed| listed.next().is_some()) {
     Ok(true) => {
       return unsupported(format_args!(
         "{command}` with a template ({by} names {dir}, and nv makes the repository without what Git would copy from it)"
@@ -3248,9 +3270,63 @@ fn templated(root: &Path, command: &str) -> Res<()> {
   Ok(())
 }
 
+/// `path` with its `.` and `..` taken as the words say, for a path not all of which is there yet.
+fn lexically(path: &Path) -> PathBuf {
+  use std::path::Component;
+  let mut out = PathBuf::new();
+  for part in path.components() {
+    match part {
+      Component::CurDir => {}
+      Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+        out.pop();
+      }
+      other => out.push(other),
+    }
+  }
+  out
+}
+
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.
 /// Tags become this repository's tags too, as Git has it.
 fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
+  let fetched = fetched(repo, say)?;
+  fetched.write(&repo.store)?;
+  Ok(fetched.refs)
+}
+
+/// What a fetch brought, with the refs it moves not yet moved: `pull` moves them once it knows
+/// its merge is not refused, so that a refusal leaves them as they were (a review of the
+/// thirty-first round's pull request: `origin/main` had moved under a merge nv refused).
+struct Fetched {
+  refs: crate::git::Refs,
+  /// The branches of origin's here that move, and to what.
+  moved: Vec<(String, Id)>,
+  /// The tags new here.
+  tagged: Vec<(String, Id)>,
+}
+
+impl Fetched {
+  /// Where a branch of origin's is once the fetch is written.
+  fn branch(&self, store: &Store, name: &str) -> Option<Id> {
+    let here = format!("remotes/origin/{name}");
+    self.moved.iter().find(|(moved, _)| *moved == here).map(|(_, id)| *id).or_else(|| store.read_ref(&here))
+  }
+
+  fn write(&self, store: &Store) -> Res<()> {
+    for (here, id) in &self.moved {
+      store.set_ref(here, *id)?;
+    }
+    // A tag made here since it was looked for is the one that stays: a fetch never moves a tag.
+    for (name, id) in &self.tagged {
+      store.compare_and_set_ref(&format!("tags/{name}"), None, *id)?;
+    }
+    Ok(())
+  }
+}
+
+/// The objects of a Git repository's branches and tags in the store, and what the fetch is to
+/// move here; said where `say` says so.
+fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
   let Ok(origin) = std::fs::read_to_string(repo.meta("git-origin")) else {
     return fatal(128, "fatal: 'origin' does not appear to be a git repository");
   };
@@ -3258,41 +3334,73 @@ fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
   // What each line Git writes of a ref it updates says: its mark, what became of it, the ref
   // there and here, and why, where it says why.
   let mut said: Vec<(char, String, String, String, Option<&str>)> = Vec::new();
+  let (mut moved, mut tagged) = (Vec::new(), Vec::new());
   // In the order of their names, as Git is told of them, after the one the branch here follows,
   // which Git takes first as the one to merge.
   let merged = repo.branch().and_then(|branch| repo.followed(&branch));
   let mut heads: Vec<&(String, Id)> = refs.heads.iter().collect();
   heads.sort_by_key(|(name, _)| (Some(name) != merged.as_ref(), name.clone()));
+  // Whether a branch moved forward is asked only to say so, by a walk back from where it is now
+  // that stops at where it was, once for each two commits (a review of the thirty-first round's
+  // pull request: each branch walked the whole history, said or not).
+  let mut forward: std::collections::HashMap<(Id, Id), bool> = std::collections::HashMap::new();
   for (name, id) in heads {
     let here = format!("remotes/origin/{name}");
     match repo.store.read_ref(&here) {
       Some(was) if was == *id => continue,
-      Some(was) => {
+      Some(was) if say => {
         let (from, to) = (repo.git_oid(&was)?, repo.git_oid(id)?);
         let (from, to) = (&from[..abbrev()], &to[..abbrev()]);
-        if ancestors(&mut repo.store, *id)?.contains(&was) {
+        let ahead = match forward.get(&(was, *id)) {
+          Some(ahead) => *ahead,
+          None => {
+            let ahead = reaches(&mut repo.store, *id, was)?;
+            forward.insert((was, *id), ahead);
+            ahead
+          }
+        };
+        if ahead {
           said.push((' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
         } else {
           said.push(('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
         }
       }
+      Some(_) => {}
       None => said.push(('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None)),
     }
-    repo.store.set_ref(&here, *id)?;
+    moved.push((here, *id));
   }
   // A tag is followed only where there is none of its name here: Git never moves a tag it has on
   // a fetch that names no tags (thirty-first round: nv took origin's tag of the same name in place
   // of the user's own, and in place of one origin had since moved).
   for (name, id) in &refs.tags {
     if repo.store.read_ref(&format!("tags/{name}")).is_none() {
-      repo.store.set_ref(&format!("tags/{name}"), *id)?;
+      tagged.push((name.clone(), *id));
       said.push(('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
     }
   }
   if say && !said.is_empty() {
     eprint!("{}", fetch_said(origin.trim(), &said));
   }
-  Ok(refs)
+  Ok(Fetched { refs, moved, tagged })
+}
+
+/// Whether `ancestor` is `from` or one of its ancestors: a walk back from `from` that stops once
+/// it is found.
+fn reaches(store: &mut Store, from: Id, ancestor: Id) -> crate::Result<bool> {
+  let mut seen = std::collections::HashSet::from([from]);
+  let mut todo = vec![from];
+  while let Some(at) = todo.pop() {
+    if at == ancestor {
+      return Ok(true);
+    }
+    for parent in Commit::parents_of(store, &at)? {
+      if seen.insert(parent) {
+        todo.push(parent);
+      }
+    }
+  }
+  Ok(false)
 }
 
 /// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, then a
@@ -3386,7 +3494,7 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
-  templated(&root, "clone")?;
+  templated(&root, at, "clone")?;
   let was_there = root.exists();
   if !quiet(args) {
     eprintln!("Cloning into '{}'...", dir.display());
@@ -3461,9 +3569,21 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => None,
   };
   let ff_only = has(args, "--ff-only") || ff == Some("--ff-only");
+  let fetched = fetched(&mut repo, !quiet(args))?;
+  let done = merged_by_pull(&mut repo, args, &fetched, rebase.is_some(), ff, ff_only);
+  // Origin's branches move as Git moves them, whatever came of the merge, unless it is a merge nv
+  // refuses: a refusal leaves everything as it was.
+  if !matches!(&done, Err(fail) if fail.code == UNSUPPORTED) {
+    fetched.write(&repo.store)?;
+  }
+  done
+}
+
+/// What a pull does once it has fetched: the merge of the branch of origin's that the branch here
+/// follows, as it is in what was fetched.
+fn merged_by_pull(repo: &mut Repo, args: &[&str], fetched: &Fetched, rebase: bool, ff: Option<&str>, ff_only: bool) -> Res<i32> {
   // A branch that follows nothing is not pulled into (thirteenth round: it was merged with the
   // branch of its name on origin, a commit Git would not make).
-  fetch(&mut repo, !quiet(args))?;
   if let Some(branch) = repo.branch().filter(|b| !repo.follows(b)) {
     return fatal(
       1,
@@ -3475,7 +3595,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let Some(branch) = repo.branch() else { return fatal(1, "You are not currently on a branch.") };
   // The branch of origin's this one follows: its own name, or the one it was made from.
   let followed = repo.followed(&branch).unwrap_or_else(|| branch.clone());
-  let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{followed}")) else {
+  let Some(theirs) = fetched.branch(&repo.store, &followed) else {
     return fatal(
       1,
       format!("Your configuration specifies to merge with the ref 'refs/heads/{followed}'\nfrom the remote, but no such ref was fetched."),
@@ -3489,7 +3609,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if diverged && ff_only {
       return fatal(128, "fatal: Not possible to fast-forward, aborting.");
     }
-    if diverged && !has(args, "--no-rebase") && rebase.is_none() && ff.is_none() {
+    if diverged && !has(args, "--no-rebase") && !rebase && ff.is_none() {
       return fatal(128, "fatal: Need to specify how to reconcile divergent branches.");
     }
   }
@@ -3509,7 +3629,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   forwarded.extend(["-m", &message, &target]);
   PULLING.store(true, std::sync::atomic::Ordering::Relaxed);
-  merge(repo, &forwarded)
+  merge_in(repo, &forwarded)
 }
 
 /// The merge is a pull's, and the message it is given is the pull's own, not one the user gave:
@@ -4964,18 +5084,25 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // where Git had it as committed).
   let began = workspace::now_nanos();
   let notes = repo.notes();
+  let mut eols = None;
   for (path, entry) in &changes {
     if let Some(entry) = *entry
       && notes.0.get(path).is_some_and(|k| k.entry == entry)
       && !repo.believes(&notes, path, entry)
-      && repo.reads_as(path, entry)
+      && repo.reads_as(path, entry, &mut eols)
     {
       let full = repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
       repo.refreshed.borrow_mut().insert(path.clone(), workspace::noted_as_read(&full, entry, began));
     }
   }
   let id = {
+    // Of the notes, those Git's index believed as it was written, and those read again now and
+    // found as staged: a note read again and found otherwise is not believed for being older
+    // than now (a review of the thirty-first round's pull request: it went to the workspace's
+    // index, and a file Git called modified was clean to nv).
+    let written = notes.1;
     let mut read_as = notes.0;
+    read_as.retain(|_, known| settled_by(known, written));
     read_as.extend(repo.refreshed.borrow().iter().map(|(path, known)| (path.clone(), *known)));
     let root = repo.ws.root.clone();
     let now = seconds(workspace::now_nanos());
@@ -8357,7 +8484,7 @@ fn given_message(args: &[&str]) -> Option<String> {
   (!given.is_empty()).then(|| cleaned_message(&given.join("\n\n")))
 }
 
-fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
+fn merge(repo: Repo, args: &[&str]) -> Res<i32> {
   if has(args, "--abort") {
     // Alone or not at all: Git refuses anything beside it with its usage, and aborts nothing.
     if args.len() != 1 {
@@ -8368,6 +8495,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     return abort_merge(repo);
   }
+  let mut repo = repo;
+  merge_in(&mut repo, args)
+}
+
+/// `merge`, but for `--abort`: on a repository its caller keeps, as `pull` keeps it to say where
+/// origin's branches are once it knows whether the merge was refused.
+fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   if repo.merging().is_some() {
     // Settled or not, in Git's words for each (twenty-seventh round).
     if repo.unmerged().is_empty() {
@@ -8378,7 +8512,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       "error: Merging is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.",
     );
   }
-  read_cleanup(&repo, "merge")?;
+  read_cleanup(repo, "merge")?;
   // `merge.ff` as Git reads it, unless `--no-ff` or `--ff-only` is given: false is `--no-ff`,
   // `only` is `--ff-only`, true and a value Git does not know change nothing (twenty-eighth
   // round: it was not read, and the branch moved where Git made a merge commit).
@@ -8533,7 +8667,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       }
     };
     // Nor does it take away the directory it was run in (twenty-seventh round).
-    if let Some(here) = written_where_run(&repo, &planned) {
+    if let Some(here) = written_where_run(repo, &planned) {
       if !quiet(args) {
         println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       }
@@ -8545,13 +8679,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       planned.meta.push(Repo::staged_noted(&staged));
     }
     planned.refs.extend(repo.advance_noted(Some(ours), theirs)?);
-    carry(&mut repo, planned)?;
+    carry(repo, planned)?;
     if !quiet(args) {
       // A message given for a commit that is not made is said to have been ignored.
       let pulled = PULLING.load(std::sync::atomic::Ordering::Relaxed);
       let ignored = if given_message(args).is_some() && !pulled { " (no commit created; -m option ignored)" } else { "" };
       println!("Updating {}..{}\nFast-forward{ignored}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
-      brought(&mut repo, ours, theirs)?;
+      brought(repo, ours, theirs)?;
     }
     repo.index_written(false)?;
     return Ok(0);
@@ -8564,7 +8698,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if let Some(message) = crate::git::merge_options_failure(&repo.ws.root) {
     return Err(Fail { code: 128, message });
   }
-  unspoken_in_a_merge(&repo, name)?;
+  unspoken_in_a_merge(repo, name)?;
   let (from, our_root, their_root) =
     (root(&mut repo.store, base)?, root(&mut repo.store, Some(ours))?, root(&mut repo.store, Some(theirs))?);
   let our_changes = diff(&mut repo.store, from, our_root)?;
@@ -8579,7 +8713,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let moves = |repo: &mut Repo, to: Option<Id>| -> Res<std::collections::HashMap<Vec<u8>, Vec<u8>>> {
       Ok(between(repo, from, to)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect())
     };
-    let (ours_moved, theirs_moved) = (moves(&mut repo, our_root)?, moves(&mut repo, their_root)?);
+    let (ours_moved, theirs_moved) = (moves(repo, our_root)?, moves(repo, their_root)?);
     let conflicting = gone_on_both.iter().find(|path| {
       let (ours, theirs) = (ours_moved.get(**path), theirs_moved.get(**path));
       (ours.is_some() || theirs.is_some()) && ours != theirs
@@ -8616,8 +8750,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
             continue;
           }
           if moved.is_none() {
-            moved =
-              Some(between(&mut repo, from, other_root)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect());
+            moved = Some(between(repo, from, other_root)?.into_iter().filter_map(|change| Some((change.from?, change.path))).collect());
           }
           if moved.as_ref().is_some_and(|moved| moved.iter().any(|(was, now)| below(was) && !below(now))) {
             return unsupported(format_args!(
@@ -8730,9 +8863,16 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if !marked.is_empty() && rerere_enabled(&repo.ws.root) {
     return unsupported(format_args!("merge {name}` (rerere.enabled is set: Git would record the conflict, or settle it as before)"));
   }
-  for (bytes, like) in merged_bytes {
-    repo.store.put(Kind::Blob, &bytes, Some(like))?;
-  }
+  // Stored where the merge writes its first file, past the last refusal: a merge refused for a
+  // change here in the way stored them all the same (a review of the thirty-first round's pull
+  // request), and a store keeps what it was handed once it is let go.
+  let mut merged_bytes = Some(merged_bytes);
+  let mut store_merged = |store: &mut Store| -> Res<()> {
+    for (bytes, like) in merged_bytes.take().unwrap_or_default() {
+      store.put(Kind::Blob, &bytes, Some(like))?;
+    }
+    Ok(())
+  };
   // Git says so for each file it had to merge, whether or not it was asked to be quiet; once it
   // knows the merge can be made, and not when it refuses to start.
   let say_merged = || {
@@ -8822,9 +8962,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return untracked_stop_a_merge(&blocking);
     }
     say_merged();
+    store_merged(&mut repo.store)?;
     // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
     // one move, the workspace's commit and its index left where they are.
-    let mut planned = stopped_merge(&mut repo, &their_changes)?;
+    let mut planned = stopped_merge(repo, &their_changes)?;
     for (path, bytes) in &marked {
       let id = repo.store.put(Kind::Blob, bytes, None)?;
       let was = repo.ws.load_index().get(path).map(|known| (known.entry.mode, known.entry.id));
@@ -8868,7 +9009,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     merging.extend_from_slice(&noted);
     planned.meta.push(("git-merge".to_string(), Some(merging)));
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
-    carry(&mut repo, planned)?;
+    carry(repo, planned)?;
     println!("Automatic merge failed; fix conflicts and then commit the result.");
     repo.index_written(false)?;
     return Ok(1);
@@ -8899,9 +9040,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return untracked_stop_a_merge(&blocking);
     }
     say_merged();
-    let mut planned = stopped_merge(&mut repo, &their_changes)?;
+    store_merged(&mut repo.store)?;
+    let mut planned = stopped_merge(repo, &their_changes)?;
     planned.meta.push(("git-merge".to_string(), Some(format!("{}\n\n", hex(&theirs)).into_bytes())));
-    carry(&mut repo, planned)?;
+    carry(repo, planned)?;
     return fatal(1, "error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.");
   }
   let blocking = workspace::blocked(&mut repo.store, &repo.ws, &their_changes)?;
@@ -8912,7 +9054,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Ok(planned) => planned,
     Err(refusal) => return fatal(1, format!("error: {refusal}\nAborting")),
   };
-  if let Some(here) = written_where_run(&repo, &planned) {
+  if let Some(here) = written_where_run(repo, &planned) {
     return fatal(
       2,
       format!("error: Refusing to remove the current working directory:\n\t{here}\n\nAborting\nMerge with strategy ort failed."),
@@ -8921,11 +9063,12 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   say_merged();
   let rest = format!(
     "author {}\ncommitter {}\n\n{}\n",
-    identity(&repo, "AUTHOR")?,
-    identity(&repo, "COMMITTER")?,
+    identity(repo, "AUTHOR")?,
+    identity(repo, "COMMITTER")?,
     message.trim_end_matches(GIT_BLANK)
   )
   .into_bytes();
+  store_merged(&mut repo.store)?;
   let id = Commit { parents: vec![ours, theirs], rest, changes: their_changes }.store(&mut repo.store)?;
   utf8_warning(false);
   root_of(&mut repo.store, &id)?;
@@ -8933,10 +9076,10 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // The commit is stored before the move that names it is noted.
   planned.head = Some(id);
   planned.refs.extend(repo.advance_noted(Some(ours), id)?);
-  carry(&mut repo, planned)?;
+  carry(repo, planned)?;
   if !quiet(args) {
     println!("Merge made by the 'ort' strategy.");
-    brought(&mut repo, ours, id)?;
+    brought(repo, ours, id)?;
   }
   repo.index_written(false)?;
   Ok(0)

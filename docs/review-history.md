@@ -4928,7 +4928,7 @@ The index (case 153):
   by them, settled. What a look finds is now noted only where Git writes its index
   (`index_written`), and believed as Git believes it, by the second: a file that changed in the
   second the index was written, or later, is read, and an index written while it differs from
-  what was staged notes it as changed until it is added (`docs/git.md`).
+  what was staged notes it as changed, after which it is read at every look (`docs/git.md`).
 
 Fetching (case 154):
 
@@ -5001,3 +5001,46 @@ Not changed:
   file's bytes on disk. One `add '[ab]'` was 2.43's literal name. The reviewer's run of the same
   seeds before the fixes had 15 differences in what `add` said and two in what it staged; none of
   the first are left.
+
+The review of the pull request (CodeRabbit), on what the twin's fixes changed; each finding was
+reproduced with a case or a test that failed first and fixed, unless it says otherwise:
+
+- **A look wrote down what Git does not.** A `status` under `GIT_OPTIONAL_LOCKS=0` that read a
+  file whose time of last change alone had moved (`chmod` to the mode it had) took it for a file
+  believed by its times and noted the new time; and a commit that read again a file staged in the
+  second Git's index was written, and found it otherwise under a rule of line endings changed
+  since, put the old note in the workspace's index all the same. Either way a file Git called
+  modified was clean to nv (case 158). A file read is noted only where the command writes Git's
+  index, and a commit keeps only the notes Git's index believed or that it read and found as
+  staged.
+- **A refusal wrote.** A merge refused for a change here in the way of a file it had merged
+  cleanly still stored the merged file, which the store wrote as it was let go; it stores the
+  merged files where it writes the first, past its last refusal
+  (`a_refused_merge_or_removal_writes_nothing`). A `pull --no-rebase` whose merge nv refuses
+  (`merge.renormalize`, `commit.gpgSign`) had moved `origin/main` first; origin's branches and
+  the tags fetched are written once the merge is not refused, and the commits fetched stay in the
+  store, named by nothing (`docs/limitations.md`). The test's own look at what changed had
+  stopped at a `log --all` nv refuses, and compared only the status.
+- `commit -m -q` below the top under `diff.relative` was taken for a quiet commit and went ahead;
+  the options are read as options. `GIT_TEMPLATE_DIR` and `init.templateDir`, relative, are
+  looked for from the repository `init` makes, as Git 2.43 looks (`clone` looks from where it is
+  run, as Git does).
+- A commit that read again many racy files with CRLF under `text=auto` read every staged entry
+  again for each: the commit took 0.60 s for 1,000 files and 2.7 s for 2,000 before, 0.05 s and
+  0.09 s after (`nv git commit` of files staged in the second before, on a 4-core Linux VM,
+  release build). The rules are read once a command. A fetch walked the whole
+  history of each branch that moved to say whether it moved forward, said or not; it asks only
+  to say so, and stops at where the branch was. A tag a fetch takes is written only where there
+  is still none: a tag made since in another workspace stays.
+- Case 153 checks that its times were set and stops where its setup failed, and has `restore`
+  and `rm` be the first to write the index after the `sleep`; the test of a refused merge hashes
+  with `shasum`, which macOS has.
+- `docs/git.md` said a file noted as changed stays modified until it is added; it is read at
+  every look and is clean once it holds what was staged. `docs/limitations.md` said a key may
+  start a ref anywhere, where a commit the repository has on none of its refs is refused, and
+  that a new clone never holds an older commit's files, where one whose ref is still on it does.
+
+Not changed: an empty `blame.ignoreRevsFile` after one that names commits clears nothing in Git
+2.43, which keeps the files in the order of their names, so that the empty one comes first
+(`git -c blame.ignoreRevsFile=revs -c blame.ignoreRevsFile= blame` passes over the commits
+`revs` names); nv refuses there, as for any list that names commits.

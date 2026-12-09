@@ -2315,8 +2315,10 @@ fn as_git_mode(mode: u32, known: Option<u32>, modes: bool) -> u32 {
 }
 
 /// Files that were read and found to be what the index says, with the size
-/// and time they have now: the index can vouch for them from here on.
-type Refreshed = Vec<(Vec<u8>, Indexed)>;
+/// and time they have now: the index can vouch for them from here on. With each, whether it
+/// was read: a file believed by its times, whose time of last change the index knew only a
+/// bound of, was not.
+type Refreshed = Vec<(Vec<u8>, Indexed, bool)>;
 
 /// Compare one path on disk with what the index has for it.
 /// What comparing files with the index comes to: how many were looked at and read, the
@@ -2404,7 +2406,7 @@ fn compare_at(
   if let Some(k) = known.filter(|k| unchanged(k, &meta, ctimes, found.modes)) {
     // When it last changed, by the file system's account, is noted now if only a bound was known.
     if k.ctime != ctime_of(&meta) {
-      found.refreshed.push((path.to_vec(), Indexed { ctime: ctime_of(&meta), ..*k }));
+      found.refreshed.push((path.to_vec(), Indexed { ctime: ctime_of(&meta), ..*k }, false));
     }
     return Ok(());
   }
@@ -2441,7 +2443,7 @@ fn compare_at(
     // Read and found the same, whether or not its times can be trusted yet (one of no time is
     // not put in the index): a note of other bytes it was recorded from is of another moment.
     // Its size and times as they were before it was read: a write since is a change to the next look.
-    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry)));
+    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry), true));
     return Ok(());
   }
   found.out.push((path.to_vec(), Some((mode, bytes)), known.map(|k| k.entry)));
@@ -3386,25 +3388,25 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, 
     out.retain(|(path, _, _)| !left_out.contains(path));
   }
   if !refreshed.is_empty() {
-    outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
+    outlived_notes(ws, refreshed.iter().map(|(path, now, _)| (path.as_slice(), now.entry.id)));
     if !save {
-      // Kept: a note of when a believed file last changed. Left to the caller: a file read.
-      let (kept, read): (Refreshed, Refreshed) = refreshed
-        .into_iter()
-        .partition(|(path, now)| index.get(path).is_some_and(|was| was.mtime != 0 && was.mtime == now.mtime && was.size == now.size));
+      // Kept: a note of when a believed file last changed. Left to the caller: a file read, even
+      // where only the time it last changed moved (a review of the thirty-first round's pull
+      // request: such a file was taken for a believed one, and noted where Git notes nothing).
+      let (kept, read): (Refreshed, Refreshed) = refreshed.into_iter().partition(|(_, _, read)| !read);
       looked.unsaved = read
         .into_iter()
-        .map(|(path, now)| {
+        .map(|(path, now, _)| {
           let stale = index.get(&path).is_some_and(|was| was.mtime != 0);
           (path, now, stale)
         })
         .collect();
       refreshed = kept;
     }
-    refreshed.retain(|(_, now)| now.mtime != 0);
+    refreshed.retain(|(_, now, _)| now.mtime != 0);
   }
   if !refreshed.is_empty() {
-    for (path, now) in refreshed {
+    for (path, now, _) in refreshed {
       index.insert(path, now);
     }
     index.save()?;

@@ -311,7 +311,10 @@
   a cache of the index (`.nv/index.root`, `.nv/index.log`), contents a
   merge stored before it found the conflict it does not keep, the lock
   file. The files, the index Git would see, the refs and the log are as
-  they were (twentieth round).
+  they were (twentieth round). A merge stores nothing before its last
+  refusal since the thirty-first round; a `pull` whose merge is refused
+  keeps the commits and contents it fetched in the store, named by no
+  ref (a review of the thirty-first round's pull request).
 - `nv git merge` merges a file by Myers' diff, as `git merge-file` does;
   `git merge` takes the histogram diff, and between one random merge of
   short files in twenty and one in a hundred comes out otherwise
@@ -733,8 +736,13 @@
     name beside one the parent has that a case-folding file system
     takes for it: what it holds is spelled from its first push on. nv
     starts a ref from its root, or on a commit Git made; a key that may
-    write can start one anywhere, and what it starts is its own ref, not
-    one another writer is on. One started on a commit another ref of the
+    write can start one from its root, on a commit a ref of the
+    repository holds, or on one the repository was never given, and what
+    it starts is its own ref, not one another writer is on. On a commit
+    the repository has on none of its refs (a push kept aside as a
+    conflict) it cannot: that push is refused (400), and the commit
+    itself may start the ref (a review of the thirty-first round's pull
+    request: this said "anywhere"). One started on a commit another ref of the
     repository holds (twenty-sixth round) is checked against that
     commit's tree since the thirty-first round (`docs/server.md`).
   - `nv git` writes nothing over an ignored file to make way, where Git
@@ -916,7 +924,8 @@
   another repository) cannot be taken from the server alone. The way on
   is a store that has that commit's files: one made by `nv import`, or
   the store of a workspace that stood on the commit. A new `nv clone` of
-  the other repository is not one: a clone holds its ref's files as they
+  the other repository is one where the commit is still that ref's tip,
+  and may not be where it is older: a clone holds its ref's files as they
   are at the tip, and the contents of a file the ref removed since, of
   1 MiB or more, never come with its commits, so its checkout of that
   commit is refused for the content (a review of the thirty-first round's

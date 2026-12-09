@@ -294,6 +294,11 @@ Where it is not Git even inside those commands:
   round: nv took `origin`'s in place of the user's own). What `fetch`,
   `pull` and `clone` say on their way is Git's: where from, and a line for
   each ref they took (a branch made, moved forward or forced, a tag made).
+  A `pull` whose merge nv refuses (exit 125) leaves `origin`'s branches
+  and the tags where they were, as a refusal leaves everything; it has
+  said what it fetched, and the commits it fetched are in the store,
+  named by nothing (a review of the thirty-first round's pull request:
+  `origin/main` had moved).
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
@@ -433,8 +438,14 @@ all of Git has it by keeping Git in the directory.
   whose last change is in the second the index was written, or later, is
   racily clean and is read, not believed; an index written while such a
   file differs from what was staged notes it as changed, as Git's
-  `ce_smudge_racily_clean_entry` does, and it stays modified until it is
-  added.
+  `ce_smudge_racily_clean_entry` does. Its times are then never believed:
+  each look reads it, and finds it clean once it holds again what was
+  staged (or once it is added); an index written while it does notes its
+  times anew. Only what a command that writes the index read and found as
+  staged is noted: not a file a `status` under `GIT_OPTIONAL_LOCKS=0` read
+  because only its time of last change moved, and not a note a commit read
+  again and found otherwise (case 158, a review of the thirty-first
+  round's pull request).
 - `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
   where `git merge` (its `ort` strategy) finds each side's lines by the
   histogram diff. Where the two diffs part, so do the merges: on 200

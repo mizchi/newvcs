@@ -10,10 +10,14 @@
 # `restore --staged` and `rm --cached` leave it unsettled where Git settled it: other blobs, and
 # other commit ids. Each file's time is set a second ahead, so that every write of the index made
 # before the `sleep` is in that second or before it.
-ahead() { perl -e '$t = time + 1; utime $t, $t, @ARGV' "$@"; }
+# `restore` and `rm` have `other` staged before `f`, so that they are the first to write the index
+# after the `sleep`.
+ahead() { perl -e '$t = time + 1; utime($t, $t, @ARGV) == @ARGV or exit 1' "$@"; }
 for step in diff locks status add commit checkout restore rm; do
-  git init -q -b main $step
-  (cd $step && git commit -q --allow-empty -m base && printf 'one\r\ntwo\r\n' > f && printf 'x\n' > other && ahead f && git add f)
+  git init -q -b main $step || exit 99
+  (cd $step && git commit -q --allow-empty -m base && printf 'one\r\ntwo\r\n' > f && printf 'x\n' > other) || exit 99
+  case $step in restore | rm) (cd $step && git add other) || exit 99 ;; esac
+  (cd $step && ahead f && git add f) || exit 99
 done
 sleep 2
 (cd diff && git diff --stat)
@@ -22,15 +26,15 @@ sleep 2
 (cd add && git add other)
 (cd commit && git commit -q -m f)
 (cd checkout && git checkout -q -b side)
-(cd restore && git add other && git restore --staged other)
-(cd rm && git add other && git rm -q --cached other)
+(cd restore && git restore --staged other)
+(cd rm && git rm -q --cached other)
 for step in diff locks status add commit checkout restore rm; do
   echo "-- $step"
   (cd $step && printf 'f text\n' > .gitattributes && git status --porcelain && git commit -q -a -m done && git ls-tree HEAD f)
 done
 # A file still racy at the write is not settled by it, and is read under the new rule.
-git init -q -b main racy && cd racy
-printf 'one\r\ntwo\r\n' > f && perl -e '$t = time + 100; utime $t, $t, @ARGV' f
+git init -q -b main racy && cd racy || exit 99
+printf 'one\r\ntwo\r\n' > f && perl -e '$t = time + 100; utime($t, $t, @ARGV) == @ARGV or exit 1' f || exit 99
 git add f && git status --porcelain && git commit -q -m one
 printf 'f text\n' > .gitattributes
 git status --porcelain
