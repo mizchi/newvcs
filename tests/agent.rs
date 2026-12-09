@@ -3336,8 +3336,13 @@ fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
   }
   // Ended, as far as the file system of processes says.
   for _ in 0..1000 {
-    let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    if !cfg!(target_os = "linux") || state.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')) {
+    let state = if cfg!(target_os = "linux") {
+      std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().rsplit(") ").next().unwrap_or("").to_string()
+    } else {
+      let ps = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+      String::from_utf8_lossy(&ps.stdout).trim().to_string()
+    };
+    if state.starts_with('Z') {
       break;
     }
     std::thread::sleep(std::time::Duration::from_millis(5));

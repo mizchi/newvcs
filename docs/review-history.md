@@ -4484,8 +4484,8 @@ or written down where it is not fixed.
   (`a_fork_knows_the_commit_its_parent_settled_and_pushed_for_its_own`).
 - **Killed forks left `.<name>.nv-fork-<pid>` beside the target.** Killed with their parent,
   forks became orphans that nothing in the container reaped, and `kill(pid, 0)` still found them,
-  so the next fork took each for running and left its partial copy. A process `/proc` says is a
-  zombie is gone (`a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it`). The refusal
+  so the next fork took each for running and left its partial copy. A process the kernel says is a
+  zombie (`/proc` on Linux, `proc_pidinfo` on macOS) is gone (`a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it`). The refusal
   of a fork to a name that exists no longer says it is what a killed fork leaves, which no fork
   leaves since the twenty-ninth round.
 - **`nv pending` and `nv push` after `nv remote` to a ref that did not exist yet** listed and

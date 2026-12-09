@@ -266,7 +266,10 @@ fn link_and_unlink_refuse_in_nvs_words() {
   assert!(said.contains("nv unlink") && said.contains("nv.links") && said.contains("Nothing was touched"), "{said}");
   assert!(!said.contains("Your local changes") && !said.contains("would be overwritten"), "{said}");
   assert_eq!(ok(&dir, "tail -1 work/nv.links"), "# mine");
-  ok(&dir, "sed -i '$d' work/nv.links && mkdir -p work/vendor/other && echo stray > work/vendor/other/a.rs");
+  ok(
+    &dir,
+    "sed '$d' work/nv.links > work/nv.links.new && mv work/nv.links.new work/nv.links && mkdir -p work/vendor/other && echo stray > work/vendor/other/a.rs",
+  );
   let out = sh(&dir, "$NV link work vendor/other /mizchi/lib src");
   let said = String::from_utf8_lossy(&out.stderr).into_owned();
   assert!(!out.status.success(), "{said}");

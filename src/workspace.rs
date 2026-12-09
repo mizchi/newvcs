@@ -1072,7 +1072,18 @@ fn process_gone(pid: u32) -> bool {
 /// Whether a process that is still there has ended, and waits only to be reaped: a zombie holds
 /// nothing and does nothing more (thirtieth round: forks killed with their parent, orphans nothing
 /// on the machine reaped, kept what they left beside their target for ever). Read from `/proc`
-/// where there is one; elsewhere a process that is there is taken to be running.
+/// on Linux, and from the kernel's word on the process on macOS; elsewhere a process that is
+/// there is taken to be running.
+#[cfg(target_os = "macos")]
+fn process_ended(pid: i32) -> bool {
+  // SAFETY: a zeroed `proc_bsdinfo` is a valid one, and the kernel writes at most its size.
+  let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+  let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+  let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+  got == size && info.pbi_status == libc::SZOMB
+}
+
+#[cfg(not(target_os = "macos"))]
 fn process_ended(pid: i32) -> bool {
   let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
   // The state follows the name, which is in parentheses and may hold anything, the last `)` ends it.
