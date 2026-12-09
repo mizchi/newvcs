@@ -5915,7 +5915,7 @@ fn a_stop_whose_file_has_no_markers_does_not_say_it_has() {
   // What is on disk is the ref's line, the edit having put back what the commit changed, and is
   // said as that, not as what was left there (thirty-second round).
   assert_eq!(text, "1\n2 by w1\n3\n4\n5\n6\n");
-  assert!(!said.contains("what you left there") && said.contains("it has the ref's lines"), "{said}");
+  assert!(!said.contains("what you left there") && said.contains("has the ref's lines where your edit put back"), "{said}");
   ok("w2", "$NV commit . && $NV push .");
 }
 

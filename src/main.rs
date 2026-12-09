@@ -1986,7 +1986,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   let holding = match (marked.is_empty(), unmarked.is_empty()) {
     (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
     (true, _) => format!(
-      "{} no markers: the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed. What is on disk is that merge, not always what you left there: where your edit put back what your commit had changed, it has the ref's lines. Look at it before you commit",
+      "{} no markers: the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed; what is on disk is that merge, which has the ref's lines where your edit put back what your commit had changed",
       if unmarked.len() == 1 { "It has" } else { "They have" }
     ),
     (false, false) => format!(

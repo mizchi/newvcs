@@ -1126,7 +1126,7 @@ fn push_on(
     // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
     if heard_landed {
       eprintln!(
-        "nv: the last push from here, not heard back from, was sent again and is on the ref, under ids of the server's making: catching up with the ref (a sync), then pushing what is left"
+        "nv: the last push from here, not heard back from, was sent again and is on the ref, under ids of the server's making: catching up with the ref first (a sync), then pushing what is left"
       );
     } else {
       eprintln!(
@@ -3343,11 +3343,13 @@ fn arrive_from(
     // the sync that finishes this one. Recorded on what the workspace had, so that undoing the
     // sync keeps it, as undoing one not cut short keeps what was there before it (thirty-second
     // round: left out, `before-sync` removed it, and the state it was kept as was refused).
+    // Not one at, above or below a path the arrival touches: that one stands on its own, as the
+    // writer's on top of what arrives (a file made a directory, its files with it).
     for (path, now, _) in workspace::status(ws, Look::Everywhere)?.0 {
       if !in_view(&ws.prefixes, &path, false)
-        || wrote.contains_key(&path)
-        || paths.iter().any(|(other, _)| *other == path)
-        || edited.iter().any(|(other, _)| *other == path)
+        || wrote.keys().any(|other| paths_conflict(other, &path))
+        || paths.iter().any(|(other, _)| paths_conflict(other, &path))
+        || edited.iter().any(|(other, _)| paths_conflict(other, &path))
       {
         continue;
       }

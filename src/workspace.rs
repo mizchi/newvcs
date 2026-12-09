@@ -5493,6 +5493,15 @@ fn restore_noted(
 /// or was made at, and is not that commit, is one `target` stands on instead.
 fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &str) -> Result<Id> {
   let Some(base) = ws.base.filter(|base| *base != target) else { return Ok(target) };
+  // Usually a few snapshots on it: found so without reading the log.
+  let mut at = Some(target);
+  for _ in 0..64 {
+    let Some(id) = at.filter(|id| Some(*id) != ws.pushed && Some(*id) != ws.start) else { break };
+    if id == base {
+      return Ok(target);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
   let logged = ws.operations();
   let published: std::collections::HashSet<&str> =
     logged.iter().filter(|(_, what, _)| what == "commit" || what == "sync").map(|(_, _, id)| id.as_str()).collect();
@@ -5518,7 +5527,9 @@ fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &st
   let id = Commit { parents: vec![base], rest: rest_of(author, &said), changes }.store(store)?;
   root_of(store, &id)?;
   store.durable()?;
-  ws.log("snapshot", &id)?;
+  // Logged as where a restore went, not as a state recorded: `~N` counts what was recorded, and
+  // `~0` after a restore is still what was on disk when it ran.
+  ws.log("restore", &id)?;
   Ok(id)
 }
 
