@@ -3157,6 +3157,10 @@ fn a_fork_killed_while_it_copies_stops_copying() {
   if cfg!(target_os = "linux") {
     assert!(counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
     assert!(!dir.join("copy").exists(), "a fork killed is not at its name");
+  } else if dir.join("copy").exists() {
+    // The one call can be done, and the fork put at its name, before the kill reaches it: then
+    // it is a whole workspace, and is taken away to fork there again.
+    ok(&dir, "$NV status copy >/dev/null && rm -rf copy");
   }
   // Forking there again clears what was left, and makes the fork.
   ok(&dir, "rm -f pid && $NV fork main copy >/dev/null && $NV status copy >/dev/null");
