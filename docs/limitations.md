@@ -790,3 +790,29 @@
   - A `fetch/trees` answers with 4,096 directories or 8 MiB at most, and
     a client that wants a directory of more asks again for what it
     lacks: a linked directory of 5,000 directories is two requests.
+
+- What the thirtieth round left as it is, on the server (measured on
+  `cf dev`, a 4-core Linux VM):
+  - An adoption of one large directory still costs `workerd` about eleven
+    times the directory: 520,000 entries (23.8 MiB) took 265 MB more,
+    where a deployed Worker has 128 MB. The body, the bucket's write and
+    the parts each hold a copy of it; they were 1,329 MB.
+  - Contents kept as frames and asked for unpacked (`GET objects/<id>`,
+    or `fetch/objects` without `z`) are handed over two of 16 MiB at a
+    time in each isolate. Readers that stop hold their turn for 20 s, and
+    one that waits more than 30 s is refused (503): a key that may only
+    read can keep others waiting that long, as twenty stalled readers did.
+    nv's client takes frames and is not held.
+  - A refused push keeps the first of the paths it clashed on that fit in
+    64 KiB of JSON, and how many there were; the rest are not kept.
+  - Making several answers to `since` at once costs `workerd` what
+    reading the commits twice costs each, whether their askers read or
+    not: eight of 16.8 MB of commits took 136–219 MB more.
+  - A key taken back while the last parts of an adoption are written
+    reaches the Worker on `cf dev` only once the adoption has answered,
+    and the parts land under it; why the runtime holds the request is not
+    found. Deployed, the object is not in the Worker's process and should
+    take it between parts; that was not measured.
+  - A repository's name is lowercase, and one made before under letters
+    of either case is reached only by that spelling: its other spellings
+    are new names, and refused.
