@@ -454,7 +454,11 @@ nv restore <dir> before-sync
 restored to 41afbc0314d2: 1 files written, 0 removed, in 88.8 ms; what was on disk is kept as 9dafed20d1dfadc4771f84f23726b34b0723e31b1775727bc0eca1fd1d5d5525 (`before-undo`)
 ```
 
-The next `nv sync` brings the same clash back.
+The next `nv sync` brings the same clash back. `before-undo`, like any
+state taken after the sync, stands on what the sync brought: `nv restore`
+goes back to it only once `nv sync` has taken that in again, since its
+files on the commits from before would be the other writers' work made
+again as yours.
 
 ### Two pushes to different files both land
 

@@ -183,6 +183,21 @@ And from the top of the repository, the client's tests against it:
 NV_SERVER=http://localhost:8799 NV_TOKEN=local-dev-key-not-a-secret cargo test --profile fast --test remote --test lying_server
 ```
 
+Where workerd is not at hand, the same server runs on node 22 in its
+place, from `server/`, with each repository's Durable Object on node's
+SQLite and the bucket in memory (`test/durable.ts`):
+
+```bash
+NV_ADMIN=local-dev-key-not-a-secret PORT=8799 node test/node-server.ts
+```
+
+It holds a row to 2 MB and a value between the object and the Worker to
+32 MiB, as a Durable Object does. It is not workerd: CPU and memory
+limits, isolates, and how calls to an object queue are not there, so a
+change to the server is tried against workerd too before it is called
+done. `test/repo.test.ts` runs the repository's object on the same
+stand-in, without a server.
+
 The WebAssembly the server runs is built from Rust beside it, with
 `pnpm build:hasher`, `pnpm build:merger` and `pnpm build:unpacker`.
 

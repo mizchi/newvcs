@@ -262,7 +262,11 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
   // SAFETY: set once, before anything is written.
   unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
   let (sender, events) = channel();
-  let mut watcher = notify::recommended_watcher(sender).map_err(|e| format!("cannot watch: {e}"))?;
+  // A link is watched as a link, never followed: followed, the directory it leads to was watched
+  // under a second name, and the link's removal took the directory's watch with it (twenty-third
+  // round); and what is beyond a link is not the workspace's.
+  let mut watcher = notify::RecommendedWatcher::new(sender, notify::Config::default().with_follow_symlinks(false))
+    .map_err(|e| format!("cannot watch: {e}"))?;
   watcher.watch(&root, RecursiveMode::Recursive).map_err(|e| format!("cannot watch {}: {e}", root.display()))?;
   // What was written while nobody watched: one look at every file. Events are already being
   // received, so nothing falls between this look and the first of them.
@@ -404,8 +408,17 @@ mod tests {
       asking.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     assert_eq!(found.iter().sum::<usize>(), 0, "{found:?}");
-    // And a watcher that lives is found by all of them.
-    let held = watch_lock(&root, false).expect("nobody holds it");
+    // And a watcher that lives is found by all of them. A process another test forks in the
+    // meantime holds the asking locks it was handed until it runs what it was forked for: tried
+    // again for a while, not taken for one that stays.
+    let started = std::time::Instant::now();
+    let held = loop {
+      match watch_lock(&root, false) {
+        Some(held) => break held,
+        None if started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        None => panic!("nobody holds it, and it cannot be had"),
+      }
+    };
     assert!(alive(&root));
     drop(held);
     assert!(!alive(&root));

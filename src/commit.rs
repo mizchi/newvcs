@@ -209,15 +209,20 @@ impl Commit {
     }
     // Nor sets a path as something that is not a directory and sets something below it: no tree
     // holds both, and taking the changes in order would write through a link.
+    // A directory set whole is everything below it, as a file is: nothing else in the commit says
+    // what is below it, set or removed (twenty-sixth round: files set beside the directory they
+    // were in, set whole, were on a client's tree and not on the server's).
     let leaves: std::collections::HashSet<&[u8]> =
       changes.iter().filter(|(_, e)| e.is_some_and(|e| !e.is_dir())).map(|(path, _)| path.as_slice()).collect();
+    let wholes: std::collections::HashSet<&[u8]> =
+      changes.iter().filter(|(_, e)| e.is_some_and(|e| e.is_dir())).map(|(path, _)| path.as_slice()).collect();
     for (path, entry) in &changes {
-      if entry.is_none() {
+      if entry.is_none() && wholes.is_empty() {
         continue;
       }
       let mut at = path.len();
       while let Some(slash) = path[..at].iter().rposition(|&b| b == b'/') {
-        if leaves.contains(&path[..slash]) {
+        if wholes.contains(&path[..slash]) || (entry.is_some() && leaves.contains(&path[..slash])) {
           return Err(format!(
             "a commit sets `{}` and something below it, `{}`",
             String::from_utf8_lossy(&path[..slash]),
@@ -512,6 +517,19 @@ mod tests {
       let below = [first, b"/x"].concat();
       assert!(Commit::decode(&commit(vec![set(first, mode), set(&below, 0o100644)])).is_err(), "{:?}", String::from_utf8_lossy(first));
     }
+    // Twenty-sixth round: a directory set whole is everything below it, in either order, and
+    // nothing else in the commit may say what is below it.
+    let removed = |path: &[u8]| (path.to_vec(), None);
+    for below in [set(b"d/A", 0o100644), set(b"d/e/f", 0o120000), removed(b"d/x"), set(b"d/e", crate::manifest::MODE_DIR)] {
+      for changes in [vec![set(b"d", crate::manifest::MODE_DIR), below.clone()], vec![below.clone(), set(b"d", crate::manifest::MODE_DIR)]]
+      {
+        assert!(Commit::decode(&commit(changes)).is_err(), "{:?}", String::from_utf8_lossy(&below.0));
+      }
+    }
+    assert!(
+      Commit::decode(&commit(vec![set(b"d", crate::manifest::MODE_DIR), set(b"dd/x", 0o100644), set(b"e", crate::manifest::MODE_DIR)]))
+        .is_ok()
+    );
     // A file put where a directory was, and the other way round, are one change each and fine.
     assert!(Commit::decode(&commit(vec![set(b"a", 0o100644), (b"a/x".to_vec(), None)])).is_ok());
     assert!(Commit::decode(&commit(vec![(b"a".to_vec(), None), set(b"a/x", 0o100644)])).is_ok());

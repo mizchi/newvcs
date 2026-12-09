@@ -6,12 +6,13 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { folded } from "../src/commit.ts";
-import { refoldLive, spellNames, unspell, type Sql } from "../src/live.ts";
+import { refoldLive, spellChange, spellNames, UNSPELLED, unspell, type Entries, type Sql } from "../src/live.ts";
 
 /// The few calls of a Durable Object's `storage.sql` that `refoldLive` makes, on node's SQLite.
 function sqlite(): Sql & { db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE live (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ref, folded)) WITHOUT ROWID");
+  db.exec(UNSPELLED);
   return {
     db,
     exec<T>(query: string, ...args: unknown[]) {
@@ -109,4 +110,41 @@ test("a table of many names is folded again a page at a time", () => {
   const all = sql.db.prepare("SELECT folded, path FROM live ORDER BY path").all();
   assert.equal(all.length, 2502);
   assert.ok(all.every((r) => r.folded === folded(String(r.path))));
+});
+
+/// Twenty-fourth round: a directory set whole (a link) had its own entries spelled and nothing
+/// deeper, so `d/s/R` was taken beside the linked `d/s/r`, and removing `d/s/r` forgot `d/s`,
+/// which still held `d/s/t/q`. The directories on the way to a change are spelled as it comes.
+test("names deep in a directory set whole are held to the ref's spellings, as they come", () => {
+  const sql = sqlite();
+  refoldLive(sql);
+  const id = (s: string) => new TextEncoder().encode(s.padEnd(32, "."));
+  // d = { s/ = { r, t/ = { q } }, x }
+  const trees: Record<string, { name: string; child: Uint8Array; dir: boolean }[]> = {
+    D: [{ name: "s", child: id("S"), dir: true }, { name: "x", child: id("x"), dir: false }],
+    S: [{ name: "r", child: id("r"), dir: false }, { name: "t", child: id("T"), dir: true }],
+    T: [{ name: "q", child: id("q"), dir: false }],
+  };
+  let read = 0;
+  const entries: Entries = (tree) => {
+    read++;
+    return trees[new TextDecoder().decode(tree).replace(/\.+$/, "")] ?? [];
+  };
+  const link = { mode: 0o40000, id: id("D") };
+  const file = { mode: 0o100644, id: id("f") };
+  // Linking reads one directory, whatever is below it.
+  spellChange(sql, "main", "d", link, true, entries);
+  assert.equal(read, 1);
+  for (const twin of ["d/X", "d/S/new", "d/s/R", "d/s/t/Q", "d/s/T/new", "d/s/t/q."]) {
+    assert.throws(() => spellChange(sql, "main", twin, file, true, entries), /macOS and Windows take/, twin);
+  }
+  spellChange(sql, "main", "d/s/new", file, true, entries);
+  // A file of the link removed: the directory holding it, which holds more, is still known.
+  spellChange(sql, "main", "d/s/r", null, true, entries);
+  assert.throws(() => spellChange(sql, "main", "d/S/other", file, true, entries), /`d\/s`/);
+  // The link set again from nothing: what was spelled below it goes, and its own entries come.
+  spellChange(sql, "main", "d", null, true, entries);
+  spellChange(sql, "main", "D", link, true, entries);
+  assert.throws(() => spellChange(sql, "main", "D/s/t/Q", file, true, entries), /macOS and Windows take/);
+  spellChange(sql, "main", "D/s/t/z", file, true, entries);
 });

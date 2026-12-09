@@ -84,24 +84,57 @@ fn mtime_of(meta: &std::fs::Metadata) -> u128 {
   meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
-fn now_nanos() -> u128 {
+pub(crate) fn now_nanos() -> u128 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+}
+
+/// `indexed`, for a command of Git's that read the file and staged it as `entry`: noted then, and
+/// believed at the commit only where the file is still as noted (`still_as`). Read in a look that
+/// began at `began`: a file changed since then may not be what was read, and is looked at again
+/// (a reviewer of the pull request: an edit made while `git add` ran was taken as staged, and lost
+/// at the commit). No look known (`0`): always in doubt.
+pub(crate) fn noted_as_read(path: &Path, entry: Entry, began: u128) -> Indexed {
+  let mut known = indexed(path, entry);
+  let ctime = u128::from(known.ctime);
+  // Changed once the look began; or, on a file system that keeps whole seconds only, in the second
+  // it began, which is all such a time can say. A file written just before is what was read.
+  let coarse = ctime % 1_000_000_000 == 0;
+  if ctime >= began || (coarse && ctime + 1_000_000_000 >= began) {
+    known.mtime = 0;
+  }
+  known
+}
+
+/// Whether the file at `path` of the workspace at `root` is, by its size and times, as `known`
+/// notes it.
+pub(crate) fn still_as(root: &Path, path: &Path, known: &Indexed) -> bool {
+  std::fs::symlink_metadata(path).is_ok_and(|meta| unchanged(known, &meta, Ctimes::Noted, modes_trusted(root)))
 }
 
 /// The index entry for a file as it is on disk now, known to have this entry.
 fn indexed(path: &Path, entry: Entry) -> Indexed {
   match std::fs::symlink_metadata(path) {
-    Ok(meta) => {
-      let mtime = mtime_of(&meta);
-      Indexed {
-        entry,
-        size: meta.len(),
-        mtime: if now_nanos().saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime },
-        ctime: ctime_of(&meta),
-      }
-    }
+    Ok(meta) => indexed_as(&meta, entry),
     Err(_) => Indexed { entry, size: 0, mtime: 0, ctime: 0 },
   }
+}
+
+/// `indexed`, from what the file system said of the file at some moment.
+fn indexed_as(meta: &std::fs::Metadata, entry: Entry) -> Indexed {
+  let mtime = mtime_of(meta);
+  Indexed { entry, size: meta.len(), mtime: if now_nanos().saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime }, ctime: ctime_of(meta) }
+}
+
+/// `indexed`, for a file read at or after `began` (nanoseconds since 1970): one the file system says
+/// changed since then may have changed after it was read, so its time is not believed and the next
+/// look reads it again (twenty-third round: a file saved while a snapshot looked was noted with the
+/// time of the save and the bytes from before it, and taken as unchanged from then on).
+fn indexed_after(path: &Path, entry: Entry, began: u128) -> Indexed {
+  let mut known = indexed(path, entry);
+  if u128::from(known.ctime) + RACY_NANOS >= began {
+    known.mtime = 0;
+  }
+  known
 }
 
 /// A name with its characters composed (NFC): how Git spells a name on a
@@ -209,26 +242,10 @@ fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// writes. On APFS this is one call whatever the size of the tree, and far
 /// cheaper per file than cloning files one at a time: those calls take
 /// turns inside the kernel, about 75 microseconds each.
-fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-  #[cfg(target_os = "macos")]
-  {
-    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("a path with a NUL byte"));
-    // SAFETY: both arguments are NUL-terminated paths that outlive the call.
-    if unsafe { libc::clonefile(c(from)?.as_ptr(), c(to)?.as_ptr(), 0) } == 0 {
-      return Ok(());
-    }
-  }
-  // Elsewhere a copy, keeping the times the files were written: the index that comes with the
-  // tree knows each file by them, and a copy that changed them would have every file read again.
-  // Sharing blocks where the file system can (Btrfs, XFS), as APFS does.
-  let mut cp = std::process::Command::new("cp");
-  if cfg!(target_os = "linux") {
-    cp.args(["-R", "--preserve=mode,timestamps", "--reflink=auto"]);
-  } else {
-    cp.arg("-Rp");
-  }
-  // The copy ends with the command that asked for it: one that went on after a kill wrote into
-  // a directory the next command was removing, or had taken for its own.
+/// A copy ends with the command that asked for it: one that went on after a kill wrote into a
+/// directory the next command was removing, or had taken for its own (twenty-seventh round: the
+/// copy of a workspace with its store inside it was not told, and filled the fork to its end).
+fn ends_with_us(cp: &mut std::process::Command) {
   #[cfg(target_os = "linux")]
   {
     use std::os::unix::process::CommandExt;
@@ -247,6 +264,29 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
       })
     };
   }
+  #[cfg(not(target_os = "linux"))]
+  let _ = cp;
+}
+
+fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+  #[cfg(target_os = "macos")]
+  {
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("a path with a NUL byte"));
+    // SAFETY: both arguments are NUL-terminated paths that outlive the call.
+    if unsafe { libc::clonefile(c(from)?.as_ptr(), c(to)?.as_ptr(), 0) } == 0 {
+      return Ok(());
+    }
+  }
+  // Elsewhere a copy, keeping the times the files were written: the index that comes with the
+  // tree knows each file by them, and a copy that changed them would have every file read again.
+  // Sharing blocks where the file system can (Btrfs, XFS), as APFS does.
+  let mut cp = std::process::Command::new("cp");
+  if cfg!(target_os = "linux") {
+    cp.args(["-R", "--preserve=mode,timestamps", "--reflink=auto"]);
+  } else {
+    cp.arg("-Rp");
+  }
+  ends_with_us(&mut cp);
   let status = cp.arg(from).arg(to).status()?;
   if status.success() { Ok(()) } else { Err(std::io::Error::other("cp failed")) }
 }
@@ -312,6 +352,7 @@ fn clone_around_store(from: &Path, to: &Path) -> std::io::Result<()> {
     for some in names.chunks(256) {
       let mut cp = std::process::Command::new("cp");
       cp.args(["-R", "-P", "--preserve=mode,timestamps", "--reflink=auto", "--"]).args(some).arg(to);
+      ends_with_us(&mut cp);
       if !cp.status()?.success() {
         return Err(std::io::Error::other("cp failed"));
       }
@@ -418,8 +459,42 @@ impl Workspace {
 
   /// Point the workspace at a server's repository and ref.
   pub fn set_remote(&mut self, url: &str, name: &str) -> Result<()> {
-    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), None, 0);
-    self.save()
+    let elsewhere = self.remote.as_deref() != Some(url) || self.remote_ref.as_deref() != Some(name);
+    // What a push landed on the ref this workspace followed is nothing of another's: taken for the
+    // new ref's, it would hide the commit from `pending` and stand for where the workspace is
+    // there (a review of the pull request). The note names the ref it is of, and is read only
+    // while that is the workspace's; one from before notes named it is made to name it before
+    // the workspace moves, so that a kill between leaves a note of the ref it was on.
+    if elsewhere && let Some(id) = landed_apart_commit(self) {
+      note_landed_apart(self, &id)?;
+    }
+    // Where it stood on the ref it leaves is kept, and where it last stood on the ref it goes to
+    // is where it stands there again, if its commit still stands on that (`remote::find_place`
+    // asks anew where it does not). Twenty-ninth round: back from another ref, the workspace
+    // asked where it stood as if it had never seen the ref, and took what it had fetched from
+    // either ref for commits made here.
+    let mut seen = refs_seen(self);
+    let mut back = (None, 0);
+    if elsewhere {
+      if let (Some(old_url), Some(old_name), Some(pushed)) = (&self.remote, &self.remote_ref, self.pushed) {
+        seen.retain(|(u, n, _, _)| (u, n) != (old_url, old_name));
+        seen.push((old_url.clone(), old_name.clone(), pushed, self.seq));
+      }
+      if let Some((_, _, pushed, seq)) = seen.iter().find(|(u, n, _, _)| (u.as_str(), n.as_str()) == (url, name)) {
+        back = (Some(*pushed), *seq);
+      }
+      if seen.iter().all(|(u, n, _, _)| !u.contains(char::is_whitespace) && !n.contains(char::is_whitespace)) {
+        let text: String = seen.iter().map(|(u, n, id, seq)| format!("{} {seq} {u} {n}\n", hex(id))).collect();
+        crate::write_whole(&self.root.join(META).join(REFS_SEEN), text)?;
+      }
+    }
+    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), back.0, back.1);
+    self.save()?;
+    crate::limits::die_at("remote-set");
+    if elsewhere {
+      let _ = std::fs::remove_file(landed_apart(self));
+    }
+    Ok(())
   }
 
   /// Take a new state arrived at by `remote::sync`.
@@ -498,8 +573,13 @@ impl Workspace {
   /// Whether a commit was killed once it was the head and before its index was written: what
   /// was staged for it may still be noted as staged, and is what the head has now.
   pub fn index_ahead(&self) -> bool {
-    std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD))
-      .is_ok_and(|text| self.head.is_some_and(|head| text.lines().next().and_then(unhex).is_some_and(|id| id == head)))
+    // A snapshot notes it too, and stages nothing: what was staged stays staged.
+    self.head == self.base
+      && std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD)).is_ok_and(|text| {
+        self
+          .head
+          .is_some_and(|head| text.lines().next().and_then(|line| line.split(' ').next()).and_then(unhex).is_some_and(|id| id == head))
+      })
   }
 
   pub fn load_index(&self) -> Index {
@@ -510,23 +590,20 @@ impl Workspace {
     // A commit killed after the head and before the index noted what the index is to say: taken
     // as said while the head is that commit. The entries are the commit's, whenever it is the head.
     if let Ok(text) = std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD)) {
-      let mut lines = text.lines();
-      if self.head.is_some_and(|head| lines.next().and_then(unhex).is_some_and(|id| id == head)) {
-        for line in lines {
-          let mut fields = line.split(' ');
-          let Some(path) = fields.next().and_then(unhex) else { continue };
-          let entry = match (fields.next().and_then(|m| u32::from_str_radix(m, 8).ok()), fields.next().and_then(unhex)) {
-            (Some(mode), Some(id)) => Id::try_from(id).ok().map(|id| Entry { mode, id }),
-            _ => None,
-          };
-          match entry {
-            Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
-              index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
-            }
-            Some(_) => {}
-            None if index.get(&path).is_some() => index.remove(&path),
-            None => {}
+      for line in ahead_lines(&text, self.head) {
+        let mut fields = line.split(' ');
+        let Some(path) = fields.next().and_then(unhex) else { continue };
+        let entry = match (fields.next().and_then(|m| u32::from_str_radix(m, 8).ok()), fields.next().and_then(unhex)) {
+          (Some(mode), Some(id)) => Id::try_from(id).ok().map(|id| Entry { mode, id }),
+          _ => None,
+        };
+        match entry {
+          Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
+            index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
           }
+          Some(_) => {}
+          None if index.get(&path).is_some() => index.remove(&path),
+          None => {}
         }
       }
     }
@@ -538,7 +615,7 @@ impl Workspace {
   /// nothing names. A record is one write; a kill can still tear the last one, and the next
   /// record then starts on a line of its own, leaving the torn one to name nothing.
   pub(crate) fn log(&self, what: &str, id: &Id) -> Result<()> {
-    use std::io::{Read, Seek, Write};
+    use std::io::{Read, Seek};
     let path = self.root.join(META).join("oplog");
     let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
     let mut record = format!("{} {what} {}\n", now_nanos() / 1_000_000, hex(id));
@@ -546,7 +623,7 @@ impl Workspace {
     if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
       record.insert(0, '\n');
     }
-    file.write_all(record.as_bytes()).map_err(|e| e.to_string())
+    crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
   }
 
   /// The log on the disk, what was appended to it so far: before a file that is about to name
@@ -689,7 +766,6 @@ impl Workspace {
   /// Note paths to be looked at by the next command that trusts reported writes: ones nv knows of
   /// itself (they were recorded and are no longer), which need not be paths a writer may report.
   pub(crate) fn note(&self, paths: &[Vec<u8>]) -> Result<()> {
-    use std::io::Write;
     if paths.is_empty() {
       return Ok(());
     }
@@ -704,7 +780,7 @@ impl Workspace {
       if !same_file(&file, &journal) {
         continue;
       }
-      return file.write_all(&all).map_err(|e| e.to_string());
+      return crate::append_whole(&mut file, &all).map_err(|e| e.to_string());
     }
   }
 
@@ -987,8 +1063,33 @@ fn process_gone(pid: u32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
   pid != std::process::id()
     && i32::try_from(pid).is_ok_and(|pid| {
-      pid > 0 && unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+      pid > 0
+        && ((unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+          || process_ended(pid))
     })
+}
+
+/// Whether a process that is still there has ended, and waits only to be reaped: a zombie holds
+/// nothing and does nothing more (thirtieth round: forks killed with their parent, orphans nothing
+/// on the machine reaped, kept what they left beside their target for ever). Read from `/proc`
+/// on Linux, and from the kernel's word on the process on macOS; elsewhere a process that is
+/// there is taken to be running.
+#[cfg(target_os = "macos")]
+fn process_ended(pid: i32) -> bool {
+  // SAFETY: a zeroed `proc_bsdinfo` is a valid one, and the kernel writes at most its size. The
+  // kernel looks among processes that have ended only when asked to (`arg` 1); without it a
+  // zombie is not found at all.
+  let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+  let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+  let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
+  got == size && info.pbi_status == libc::SZOMB
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_ended(pid: i32) -> bool {
+  let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+  // The state follows the name, which is in parentheses and may hold anything, the last `)` ends it.
+  stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with(['Z', 'X']))
 }
 
 fn shared_dirs(files_dir: &Path) -> Result<()> {
@@ -2164,14 +2265,24 @@ fn unchanged(known: &Indexed, meta: &std::fs::Metadata, ctimes: Ctimes, modes: b
 /// a look of nv's (sixteenth round: a file made executable was a change to nv alone, recorded,
 /// and never published). Read once a look: a watcher, which lives for many, reads it again for
 /// each (`forget_modes`, PR 46's review: it kept the value it first read).
+///
+/// With no Git beside it, a workspace `nv git` made is a repository whose own file `git init` or
+/// `git clone` wrote `core.fileMode` true in: only the environment (`GIT_CONFIG_COUNT`,
+/// `GIT_CONFIG_PARAMETERS`) says over that, and there it is read too (twenty-eighth round: a
+/// `chmod` that Git took for no change was committed).
 pub(crate) fn modes_trusted(root: &Path) -> bool {
-  if !crate::colocated::shared(root) {
+  let shared = crate::colocated::shared(root);
+  if !shared && !crate::colocated::as_git(root) {
     return true;
   }
   let mut known = MODES_KNOWN.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
   *known.entry(root.to_path_buf()).or_insert_with(|| {
-    !crate::git::config_value(root, "core", "filemode")
-      .is_some_and(|value| ["false", "no", "off", "0"].contains(&value.trim().to_ascii_lowercase().as_str()))
+    let value = if shared {
+      crate::git::config_value(root, "core", "filemode")
+    } else {
+      crate::git::configured(root, "core", "filemode", || Some("true".to_string()))
+    };
+    value.and_then(|value| crate::git::config_bool(&value)) != Some(false)
   })
 }
 
@@ -2301,9 +2412,12 @@ fn compare_at(
     _ => read_content(full, &meta)?,
   };
   let mode = as_git_mode(mode, known.map(|k| k.entry.mode), found.modes);
-  // As it is first: most files are stored as they are on disk. Then as its rules say it is stored.
+  // As it is first: most files are stored as they are on disk. Then as its rules say it is stored,
+  // even where the bytes are the very ones stored: rules that came since may store them otherwise,
+  // and then the file is changed, as Git has it once it reads the file again (twenty-second round:
+  // a file stored with CRLF and since said to be `text` was taken as clean, and committed so).
   let mut same = known.is_some_and(|k| k.entry.mode == mode && k.entry.id == object_id(Kind::Blob, &bytes));
-  if !same && mode != MODE_LINK {
+  if (!same || !eols.none()) && mode != MODE_LINK {
     let how = eols.how(path);
     let stored = eols.to_store_at(path, &bytes, known.map(|k| k.entry.id));
     if let Some(warning) = crate::eol::round_trip_warning(how, &bytes, stored.as_deref()) {
@@ -2317,7 +2431,8 @@ fn compare_at(
   if let Some(k) = known.filter(|_| same) {
     // Read and found the same, whether or not its times can be trusted yet (one of no time is
     // not put in the index): a note of other bytes it was recorded from is of another moment.
-    found.refreshed.push((path.to_vec(), indexed(full, k.entry)));
+    // Its size and times as they were before it was read: a write since is a change to the next look.
+    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry)));
     return Ok(());
   }
   found.out.push((path.to_vec(), Some((mode, bytes)), known.map(|k| k.entry)));
@@ -3055,56 +3170,62 @@ fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ct
     found.0.merge(seen);
     found.1.extend(todo);
   };
-  let mut second = Vec::new();
-  for below in first {
-    let (part, later, _) = walk_one(below, true, &mut inline)?;
-    take(&mut found, part);
-    second.extend(later);
-  }
   let mut compared: Vec<Part> = Vec::new();
-  let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(second.len());
-  if threads <= 1 {
-    for below in second {
-      take(&mut found, walk_one(below, false, &mut inline)?.0);
+  // The directories of one level, walked several at a time where there are several: each taken
+  // by the next number, with no lock shared by every thread. Walking a directory can take less
+  // time than a lock shared by four threads costs (#55: one held for a pop made 750 of the
+  // threads' waits in a walk of 850 directories). With `split`, what is below each is kept for
+  // the next level. The first level is walked so too: a tree of many directories at its top and
+  // none below them was walked on one thread (twenty-fifth round: 20,000 files in 200 such
+  // directories took 1.5 times what `git status` takes).
+  type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>, Vec<Below>)>;
+  let mut level = |items: Vec<Below>, split: bool, inline: &mut Option<Inline>| -> Result<Vec<Below>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+    let mut deeper = Vec::new();
+    if threads <= 1 {
+      for below in items {
+        let (part, later, _) = walk_one(below, split, inline)?;
+        take(&mut found, part);
+        deeper.extend(later);
+      }
+      return Ok(deeper);
     }
-    compared.extend(inline.map(Inline::part));
-    return Ok((found, compared));
-  }
-  compared.extend(inline.map(Inline::part));
-  // Each directory is taken by the next number: no lock shared by every thread. Walking a
-  // directory can take less time than a lock shared by four threads costs (#55: one held for a
-  // pop made 750 of the threads' waits in a walk of 850 directories).
-  let queue: Vec<std::sync::Mutex<Option<Below>>> = second.into_iter().map(|below| std::sync::Mutex::new(Some(below))).collect();
-  let next = std::sync::atomic::AtomicUsize::new(0);
-  type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>)>;
-  let parts: Vec<Walked> = std::thread::scope(|scope| {
-    let running: Vec<_> = (0..threads)
-      .map(|_| {
-        scope.spawn(|| {
-          let mut mine = Vec::new();
-          let mut spent = Vec::new();
-          let mut inline = new_inline();
-          loop {
-            let Some(slot) = queue.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
-              return Ok((mine, inline, spent));
-            };
-            let Some(below) = slot.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.take() else { continue };
-            let (found, _, used) = walk_one(below, false, &mut inline)?;
-            mine.push(found);
-            spent.push(used);
-          }
+    let queue: Vec<std::sync::Mutex<Option<Below>>> = items.into_iter().map(|below| std::sync::Mutex::new(Some(below))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Walked> = std::thread::scope(|scope| {
+      let running: Vec<_> = (0..threads)
+        .map(|_| {
+          scope.spawn(|| {
+            let (mut mine, mut spent, mut later) = (Vec::new(), Vec::new(), Vec::new());
+            let mut inline = new_inline();
+            loop {
+              let Some(slot) = queue.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
+                return Ok((mine, inline, spent, later));
+              };
+              let Some(below) = slot.lock().map_err(|_| "a thread walking the tree stopped".to_string())?.take() else { continue };
+              let (found, below_it, used) = walk_one(below, split, &mut inline)?;
+              mine.push(found);
+              spent.push(used);
+              later.extend(below_it);
+            }
+          })
         })
-      })
-      .collect();
-    running.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("a thread walking the tree stopped".to_string()))).collect()
-  });
-  for part in parts {
-    let (walked, inline, _spent) = part?;
-    for one in walked {
-      take(&mut found, one);
+        .collect();
+      running.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("a thread walking the tree stopped".to_string()))).collect()
+    });
+    for part in parts {
+      let (walked, inline, _spent, later) = part?;
+      for one in walked {
+        take(&mut found, one);
+      }
+      compared.extend(inline.map(Inline::part));
+      deeper.extend(later);
     }
-    compared.extend(inline.map(Inline::part));
-  }
+    Ok(deeper)
+  };
+  let second = level(first, true, &mut inline)?;
+  level(second, false, &mut inline)?;
+  compared.extend(inline.map(Inline::part));
   Ok((found, compared))
 }
 
@@ -3294,6 +3415,100 @@ pub(crate) fn unheard(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("pushing")
 }
 
+/// The note a push leaves that landed and whose catching up was refused: the last of the
+/// workspace's commits that it carried. Those commits are on the ref, under the ids the ref gave
+/// them, while the workspace still stands where it last saw the ref: they are not unpushed, and
+/// the next push catches up first. A sync that catches up removes it.
+pub(crate) fn landed_apart(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("landed-apart")
+}
+
+/// The commit `landed_apart` names, where there is a note of the ref the workspace follows. A note
+/// of another names nothing here; one from before notes named their ref is of the workspace's.
+pub fn landed_apart_commit(ws: &Workspace) -> Option<Id> {
+  let text = std::fs::read_to_string(landed_apart(ws)).ok()?;
+  let mut fields = text.split_whitespace();
+  let id = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())?;
+  match (fields.next(), fields.next()) {
+    (Some(url), Some(name)) if (url, name) != followed(ws) => None,
+    _ => Some(id),
+  }
+}
+
+/// Note that a push landed `id`, the last of the workspace's commits it carried, on the ref the
+/// workspace follows, and that the workspace has not caught up with it (`landed_apart`).
+pub(crate) fn note_landed_apart(ws: &Workspace, id: &Id) -> Result<()> {
+  let (url, name) = followed(ws);
+  crate::write_durable(&landed_apart(ws), format!("{} {url} {name}\n", hex(id)))
+}
+
+/// Where the workspace last stood on each ref it has left: its tip as last seen there, and its
+/// position (`<id> <seq> <url> <ref>` a line).
+const REFS_SEEN: &str = "refs-seen";
+
+/// The refs the workspace has left, each with where it last stood on it.
+pub fn refs_seen(ws: &Workspace) -> Vec<(String, String, Id, u64)> {
+  let text = std::fs::read_to_string(ws.root.join(META).join(REFS_SEEN)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| {
+      let mut words = line.split(' ');
+      let id = words.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())?;
+      let seq = words.next()?.parse().ok()?;
+      let (url, name) = (words.next()?.to_string(), words.next()?.to_string());
+      words.next().is_none().then_some((url, name, id, seq))
+    })
+    .collect()
+}
+
+/// Of `chain`, commits of the workspace's line oldest first, the newest that is in the history of
+/// a ref the workspace followed before, as it last saw that ref, and that it did not commit
+/// itself: it, and all below it, came from there and were not made here. For a workspace not yet placed on the ref it follows, which
+/// otherwise takes everything since it was made for its own (thirtieth round: pointed at a ref
+/// that did not exist yet, a workspace that had made nothing listed another writer's commit,
+/// synced from `main`, as pending, and its push carried it to the new ref).
+pub fn from_another_ref(store: &mut Store, ws: &Workspace, chain: &[Id]) -> Result<Option<usize>> {
+  if chain.is_empty() {
+    return Ok(None);
+  }
+  // What the workspace committed itself is its own wherever it was pushed before.
+  let made: std::collections::HashSet<String> =
+    ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+  let place: std::collections::HashMap<Id, usize> =
+    chain.iter().enumerate().filter(|(_, id)| !made.contains(&hex(*id))).map(|(at, id)| (*id, at)).collect();
+  let current = followed(ws);
+  let mut newest: Option<usize> = None;
+  for (url, name, tip, _) in refs_seen(ws) {
+    if (url.as_str(), name.as_str()) == current {
+      continue;
+    }
+    // Down that ref's history, as far as the store has it, to the first commit of the line: the
+    // newest the two share.
+    let (mut at, mut walked) = (Some(tip), 0);
+    while let Some(id) = at.filter(|_| walked < 100_000) {
+      if let Some(found) = place.get(&id) {
+        newest = newest.max(Some(*found));
+        break;
+      }
+      at = if store.contains(&id) { Commit::parents_of(store, &id)?.first().copied() } else { None };
+      walked += 1;
+    }
+  }
+  Ok(newest)
+}
+
+/// The server and the ref the workspace follows, as `landed_apart` names them.
+fn followed(ws: &Workspace) -> (&str, &str) {
+  (ws.remote.as_deref().unwrap_or("-"), ws.remote_ref.as_deref().unwrap_or("-"))
+}
+
+/// The last commit a push landed that the workspace has not caught up with, while it is among
+/// the workspace's commits since it last saw the ref.
+pub fn landed_unseen(store: &mut Store, ws: &Workspace) -> Result<Option<Id>> {
+  let Some(landed) = landed_apart_commit(ws) else { return Ok(None) };
+  Ok(pending_of(store, ws.base, ws.pushed, ws.start)?.iter().any(|(id, _)| *id == landed).then_some(landed))
+}
+
 /// Where a fetch last found the ref: its tip and its position in the ref's history. It is only
 /// something to look at (`origin/<ref>` in `nv git`); what the workspace stands on is `pushed`.
 fn fetched_note(ws: &Workspace) -> PathBuf {
@@ -3334,6 +3549,13 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
   Some((count, last, text.split_whitespace().nth(2).and_then(|seq| seq.parse().ok())))
 }
 
+/// The workspace's own last commit a push not heard back from carried: the one it sent, unless a
+/// merge was sent flattened. Notes from before it was noted have none.
+pub fn unheard_own(ws: &Workspace) -> Option<Id> {
+  let text = std::fs::read_to_string(unheard(ws)).ok()?;
+  text.split_whitespace().nth(3).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())
+}
+
 /// Refused while a push of this workspace's may have landed unheard.
 pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
   match unheard_push(ws) {
@@ -3357,6 +3579,11 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
   }
   if let Some(cut) = cut_short(ws) {
     return Err(cut_short_said(&cut));
+  }
+  if let Some(command) = taken_half(ws) {
+    return Err(format!(
+      "a `nv {command}` was cut short while it was writing files here: `nv {command}` again (or any `nv link`, `nv unlink` or `nv links <dir> --update`) finishes it, and nothing is recorded until then"
+    ));
   }
   if let Some(command) = moved_half(ws) {
     return Err(format!(
@@ -3390,20 +3617,33 @@ pub fn restoring(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("restoring")
 }
 
-/// A restore cut short: what it went to, the commit it was to stand on, what it went from, and
-/// whether it was `restore pushed` (`aside`) or of a state.
+/// A restore cut short: what it went to, the commit it was to stand on, what it went from,
+/// whether it was `restore pushed` (`aside`) or of a state, and the commit the workspace stood on
+/// when it began (`began_on`; a note written before it was kept has none).
 pub struct CutShort {
   pub target: Id,
   pub stand_on: Option<Id>,
   pub from: Option<Id>,
   pub aside: bool,
+  pub began_on: Option<Option<Id>>,
 }
 
 pub fn cut_short(ws: &Workspace) -> Option<CutShort> {
   let text = std::fs::read_to_string(restoring(ws)).ok()?;
   let fields: Vec<&str> = text.split_whitespace().collect();
   let id = |i: usize| fields.get(i).and_then(|f| unhex(f)).and_then(|b| Id::try_from(b).ok());
-  Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside") })
+  let began_on = fields.get(4).map(|_| id(4));
+  Some(CutShort { target: id(0)?, stand_on: id(1), from: id(2), aside: fields.get(3) == Some(&"aside"), began_on })
+}
+
+/// Give up a restore cut short: its note goes, and what it wrote stays as files on disk, to be
+/// recorded as any edit is. Only where finishing it would undo what came since.
+fn give_up_restore(ws: &Workspace) -> Result<()> {
+  match std::fs::remove_file(restoring(ws)) {
+    Ok(()) => crate::sync_dir(&ws.root.join(META)).map_err(|e| format!("{}: {e}", ws.root.join(META).display())),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(format!("{}: {e}", restoring(ws).display())),
+  }
 }
 
 pub fn cut_short_said(cut: &CutShort) -> String {
@@ -3454,6 +3694,29 @@ fn rules_outside_changed(ws: &Workspace) -> bool {
   std::fs::read_to_string(rules_seen(ws)).map_or(true, |seen| !seen.trim().is_empty() && seen.trim() != rules_outside(ws))
 }
 
+/// The note that the state may hold what the rules leave out and Git does not track, beside the
+/// rules not having changed: the state was moved by a restore. The next snapshot looks, and takes
+/// the note away (`left_out_untracked`).
+fn rules_doubt(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("rules-doubt")
+}
+
+fn doubt_rules(ws: &Workspace) {
+  if crate::colocated::shared(&ws.root) {
+    let _ = crate::write_whole(&rules_doubt(ws), String::new());
+  }
+}
+
+/// Whether the state may hold files the rules leave out that Git does not track: the rules outside
+/// the tree changed, a `.gitignore` is among what was found, or a restore moved the state. Only
+/// then is each path recorded since the last commit held to the rules, which a look at what was
+/// reported, or at every tracked file, does not do otherwise.
+pub fn rules_may_have_moved(ws: &Workspace, found: &[Difference]) -> bool {
+  rules_outside_changed(ws)
+    || rules_doubt(ws).exists()
+    || found.iter().any(|(path, _, _)| path.rsplit(|&b| b == b'/').next() == Some(b".gitignore".as_slice()))
+}
+
 /// Say, of a workspace just made, that no snapshot was taken in it yet.
 fn rules_unnoted(ws: &Workspace) {
   let _ = crate::write_whole(&rules_seen(ws), String::new());
@@ -3477,13 +3740,28 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
   // What was reported up to here is what this look takes in; what is reported after it stays.
   let seen = reported_so_far(ws)?;
-  let (found, looked) = status(ws, look)?;
+  let began = now_nanos();
+  let (mut found, looked) = status(ws, look)?;
+  found.extend(tracked_though_left_out(store, ws, &found)?);
+  // Only where the rules may have changed since what was recorded: a look at everything, rules
+  // outside the tree that changed, or a `.gitignore` among what was found. A file the rules left
+  // out when it was written was never recorded.
+  let rules_moved = unnoted || rules_may_have_moved(ws, &found);
+  let untracked = if rules_moved { left_out_untracked(store, ws)? } else { Vec::new() };
+  if !untracked.is_empty() {
+    found.retain(|(path, _, _)| !untracked.iter().any(|(gone, _)| gone == path));
+    found.extend(untracked.into_iter().map(|(path, entry)| (path, None, Some(entry))));
+  }
   crate::limits::pause_at("snapshot-looked");
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
   if found.is_empty() {
+    keep_what_is_noted_ahead(ws)?;
     forget_reported(ws, seen)?;
     note_rules(ws, rules);
+    if rules_moved {
+      let _ = std::fs::remove_file(rules_doubt(ws));
+    }
     return Ok((None, looked));
   }
   // A file whose name no tree may have is refused before anything is recorded: recorded, it
@@ -3514,30 +3792,106 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
       None => None,
     };
     match entry {
-      Some(e) => index.insert(path.clone(), indexed(&ws.root.join(to_path(&path)), e)),
+      Some(e) => index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), e, began)),
       None => index.remove(&path),
     }
     changes.push((path, entry));
   }
+  let carried = carried_ahead(ws);
+  let entries = carried.clone() + &index_ahead_entries(&changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // Named only once the bytes it names are in the store.
   if !as_written.is_empty() {
-    use std::io::Write;
     std::fs::File::options()
       .append(true)
       .create(true)
       .open(as_written_note(ws))
-      .and_then(|mut file| file.write_all(&as_written))
+      .and_then(|mut file| crate::append_whole(&mut file, &as_written))
       .map_err(|e| e.to_string())?;
   }
   ws.log("snapshot", &id)?;
+  // The files do not move with the head: killed between the head and the index, the index would
+  // not know of a file the head has, and its going would never be seen (twenty-fourth round). What
+  // the index is to say is noted first, as a commit notes it (`load_index`).
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  crate::write_whole(&ahead, format!("{}{entries}", ahead_head(ws, &id, &carried)))?;
+  crate::limits::die_at("snapshot-ahead-noted");
   ws.head = Some(id);
   ws.save()?;
+  crate::limits::die_at("snapshot-head-saved");
   index.save()?;
+  let _ = std::fs::remove_file(&ahead);
   forget_reported(ws, seen)?;
   note_rules(ws, rules);
+  if rules_moved {
+    let _ = std::fs::remove_file(rules_doubt(ws));
+  }
   Ok((Some(id), looked))
+}
+
+/// Files the last published commit has, that a snapshot since recorded as gone, and that are on
+/// disk again where the rules leave them out: to Git they are tracked all along (its index has
+/// them), and the rules do not apply to them. A look leaves them out as ignored and unknown to the
+/// index; here they are taken in as written again (a reviewer of the twenty-eighth round: a file
+/// `git add -f` had tracked, removed and written again, was in no state, and a restore did not
+/// give it back). Only what changed since the commit is looked at.
+fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
+  if ws.head == ws.base {
+    return Ok(Vec::new());
+  }
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut back = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    if entry.is_some() || found.iter().any(|(found, _, _)| *found == path) || link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    let full = ws.root.join(to_path(&path));
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+    if meta.is_dir() || !crate::ignore::is_ignored(&ws.root, &path) {
+      continue;
+    }
+    if let Ok(content) = read_content(&full, &meta) {
+      back.push((path, Some(content), None));
+    }
+  }
+  Ok(back)
+}
+
+/// Beside Git, the paths a snapshot added that were never committed, that the rules leave out
+/// now, and that Git's index does not have: files Git does not track, which no commit made there
+/// will take. They are not waiting to be published, and the state lets go of them, leaving the
+/// files where they are (twenty-eighth round: `nv status` said `nv commit` published one, and
+/// `nv commit` said there was nothing to commit). Each with what the state has for it.
+pub fn left_out_untracked(store: &mut Store, ws: &Workspace) -> Result<Vec<(Vec<u8>, Entry)>> {
+  if ws.head == ws.base || !crate::colocated::shared(&ws.root) {
+    return Ok(Vec::new());
+  }
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut added = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    let Some(entry) = entry.filter(|e| !e.is_dir()) else { continue };
+    if let Some(from) = from
+      && crate::manifest::lookup(store, from, &path)?.is_some()
+    {
+      continue;
+    }
+    if link_on_the_way(&ws.root, &path).is_none() {
+      added.push((path, entry));
+    }
+  }
+  let paths: Vec<Vec<u8>> = added.iter().map(|(path, _)| path.clone()).collect();
+  let ignored = crate::ignore::are_ignored(&ws.root, &paths);
+  let mut doubted: Vec<(Vec<u8>, Entry)> = added.into_iter().zip(ignored).filter(|(_, ignored)| *ignored).map(|(added, _)| added).collect();
+  if doubted.is_empty() {
+    return Ok(doubted);
+  }
+  let paths: Vec<Vec<u8>> = doubted.iter().map(|(path, _)| path.clone()).collect();
+  let tracked = crate::colocated::in_gits_index(&ws.root, &paths)?;
+  doubted.retain(|(path, _)| !tracked.contains(path));
+  Ok(doubted)
 }
 
 /// Whether `file` is the one at `path` now.
@@ -3679,8 +4033,7 @@ fn outlived_notes<'a>(ws: &Workspace, found: impl IntoIterator<Item = (&'a [u8],
     }
   }
   if !back.is_empty() {
-    use std::io::Write;
-    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| file.write_all(&back));
+    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| crate::append_whole(&mut file, &back));
   }
 }
 
@@ -3716,6 +4069,7 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
     return Ok(None);
   }
   refuse_filtered(ws, &changes)?;
+  refuse_folded_twins(store, from, to, &changes)?;
   let (rest, settling_left) = with_settled(store, ws, rest, &changes)?;
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
@@ -3728,6 +4082,76 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
   Ok(Some(id))
 }
 
+/// Names a file system that does not tell case or composed characters apart takes for one are
+/// not committed side by side: the server refuses a commit that has both, and such a tree cannot
+/// be checked out on macOS or Windows (twenty-third round: committed, the commit was refused by
+/// every push until it was undone by hand). Only the directories a change gives a new name are
+/// looked in: a commit that changes files already there looks in none.
+fn refuse_folded_twins(store: &mut Store, from: Option<Id>, to: Option<Id>, changes: &[Change]) -> Result<()> {
+  let mut dirs: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+  for (path, entry) in changes {
+    if entry.is_none() {
+      continue;
+    }
+    // The directory a new name is in, and each above it the name is new to as well.
+    let mut at = path.as_slice();
+    loop {
+      let there = match from {
+        Some(root) => crate::manifest::lookup(store, root, at)?.is_some(),
+        None => false,
+      };
+      if there {
+        break;
+      }
+      let parent = at.iter().rposition(|&b| b == b'/').map_or(&at[..0], |slash| &at[..slash]);
+      dirs.insert(parent.to_vec());
+      if parent.is_empty() {
+        break;
+      }
+      at = parent;
+    }
+  }
+  for dir in dirs {
+    if let Some((a, b)) = crate::manifest::dir_twins(store, to, &dir)? {
+      return Err(folded_refusal(&a, &b, "commit"));
+    }
+  }
+  // A directory set whole is looked in all the way down, wherever it stands: its names are
+  // committed as much as a file's (a review of the pull request: a link to a directory with
+  // `Case` and `case` in it was committed, and every push of it refused).
+  for (path, entry) in changes {
+    if let Some(entry) = entry.filter(|e| e.is_dir()) {
+      refuse_folded_in_set(store, path, entry.id, "commit")?;
+    }
+  }
+  Ok(())
+}
+
+fn folded_refusal(a: &[u8], b: &[u8], what: &str) -> String {
+  format!(
+    "`{}` and `{}` are names a file system that does not tell case or composed characters apart (macOS, Windows) takes for one: a commit that has both cannot be checked out there, and the server refuses it. Rename or remove one of them, then {what}. Nothing was committed.",
+    String::from_utf8_lossy(a),
+    String::from_utf8_lossy(b)
+  )
+}
+
+/// No two names below a directory set whole at `path` that a file system which does not tell
+/// case or composed characters apart takes for one. A tree is looked over once: that it has no
+/// such names is noted beside the store's copy of it, as a checkout notes it.
+pub fn refuse_folded_in_set(store: &mut Store, path: &[u8], id: Id, what: &str) -> Result<()> {
+  let noted = store.dir.join("trees").join(format!("{}.names-checked", hex(&id)));
+  if noted.exists() {
+    return Ok(());
+  }
+  if let Some((a, b)) = crate::manifest::folded_twins(store, id, path)? {
+    return Err(folded_refusal(&a, &b, what));
+  }
+  if std::fs::create_dir_all(store.dir.join("trees")).is_ok() {
+    let _ = std::fs::write(&noted, b"");
+  }
+  Ok(())
+}
+
 /// Who a commit made here is by, and when, as Git would say it: the
 /// environment first, then the workspace's own `user.name` and `user.email`,
 /// then the user's Git configuration; the time now, in the zone this
@@ -3737,7 +4161,11 @@ pub fn signature(ws: &Workspace, role: &str) -> Result<String> {
   let own =
     |key: &str| config.lines().rev().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).map(str::to_string);
   let from_env = |key: &str| crate::git::ident_env(role, key);
-  let set = |key: &str| crate::git::configured(&ws.root, "user", key, || own(&format!("user.{key}")));
+  // `author.<key>` and `committer.<key>` say over `user.<key>`, as in Git.
+  let set = |key: &str| {
+    crate::git::config_value(&ws.root, &role.to_ascii_lowercase(), key)
+      .or_else(|| crate::git::configured(&ws.root, "user", key, || own(&format!("user.{key}"))))
+  };
   let name = from_env("NAME").or_else(|| set("name"));
   let email = from_env("EMAIL").or_else(|| set("email"));
   // A commit is published under somebody's name. Git refuses to make one up, and so does this.
@@ -3831,6 +4259,7 @@ fn commit_state_with(
     return Ok(None);
   }
   refuse_filtered(ws, &changes)?;
+  refuse_folded_twins(store, from, to, &changes)?;
   // The settling of files a sync left out of this workspace's own commit completes that commit,
   // under its message: not a commit of its own after one that falls short of what it says.
   let mut spent = Spent::default();
@@ -3870,6 +4299,7 @@ fn commit_state_with(
         {
           continue;
         }
+        let joined = carried.is_some();
         let rest = match carried.take() {
           Some(before) => joined_rest(&before, &c.rest),
           None => c.rest.clone(),
@@ -3890,13 +4320,35 @@ fn commit_state_with(
           changes.iter().filter(|(path, _)| (j == at_short && paths.contains(path)) || (last && !paths.contains(path))).cloned().collect()
         };
         let mut whole = c.changes.clone();
+        // A path the commit did not change, whose parent has it as settled already, is not a
+        // change of this commit (twenty-third round: C2 said it changed x.txt, which C1 had
+        // settled, and the server would take C2 for a writer of it).
+        let parent_root = match parents.first() {
+          Some(parent) => root_of(store, parent)?,
+          None => None,
+        };
         for (path, entry) in &add {
           match whole.iter_mut().find(|(p, _)| p == path) {
             Some(change) => change.1 = *entry,
-            None => whole.push((path.clone(), *entry)),
+            None => {
+              let had = match parent_root {
+                Some(root) => crate::manifest::lookup(store, root, path)?,
+                None => None,
+              };
+              if had != *entry {
+                whole.push((path.clone(), *entry));
+              }
+            }
           }
         }
         whole.sort_by(|a, b| a.0.cmp(&b.0));
+        // Its own version of the settled files being what the commit below has already, and
+        // nothing else in it, the commit holds nothing: it goes, as Git's rebase drops a commit
+        // its settling left empty (twenty-eighth round: a copy's commit that another workspace
+        // had settled and pushed was pushed again, empty, under the same message).
+        if j < at_short && whole.is_empty() && !joined {
+          continue;
+        }
         let rest = if add.is_empty() {
           c.rest.clone()
         } else {
@@ -3979,7 +4431,21 @@ struct Spent {
 /// The commits published here and not pushed, oldest first: since the ref's tip as this workspace
 /// last saw it, or, for one that never saw it, since the commit it was made at.
 pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
-  pending_of(store, ws.base, ws.pushed, ws.start)
+  let mut chain = pending_of(store, ws.base, ws.pushed, ws.start)?;
+  // Not yet placed on its ref: what came from a ref it followed before is not made here.
+  if ws.pushed.is_none() {
+    let ids: Vec<Id> = chain.iter().map(|(id, _)| *id).collect();
+    if let Some(at) = from_another_ref(store, ws, &ids)? {
+      chain.drain(..=at);
+    }
+  }
+  // What a push landed, and the workspace has not caught up with, is pushed all the same.
+  if let Some(landed) = landed_apart_commit(ws)
+    && let Some(at) = chain.iter().position(|(id, _)| *id == landed)
+  {
+    chain.drain(..=at);
+  }
+  Ok(chain)
 }
 
 /// `pending` of a workspace whose last published commit, ref as last seen and commit it was made
@@ -4042,12 +4508,30 @@ pub fn rebuild(store: &mut Store, ws: &mut Workspace, plan: &[(Id, Vec<u8>)], au
   if crate::colocated::shared(&ws.root) {
     return Err("rebuilding commits is not done beside Git: there, Git's own commands do it".to_string());
   }
+  // What a sync held out of a commit goes back into that commit when it is settled: made again
+  // before then, the commit is another, the note of what it was held out of names none, and a
+  // push would carry it without the files (twenty-sixth round).
+  let unsettled = unsettled(ws);
+  let waiting = if unsettled.is_empty() { settled_uncommitted(store, ws)? } else { Vec::new() };
+  if !unsettled.is_empty() || !waiting.is_empty() {
+    return Err(format!(
+      "{}: {}. Nothing was changed. `nv commit <dir>` with no message puts them back into the commits the sync held them out of; then the commits can be rebuilt",
+      if unsettled.is_empty() {
+        "these were settled and are not yet in the commit the last sync held them out of"
+      } else {
+        "these still hold both versions between markers, from the last sync, and are in none of the commits not pushed"
+      },
+      if unsettled.is_empty() { waiting.join(", ") } else { unsettled.join(", ") }
+    ));
+  }
   // What is not pushed has to have an end: the ref as last seen, or the commit the workspace was
   // made at. Without either it is the whole history, and nothing is made again of that.
   if ws.pushed.or(ws.start).is_none() {
-    return Err(
-      "this workspace has no ref it pushes to (`nv remote`), nor a commit it was made at: every commit it has would be made again. Nothing was changed".to_string(),
-    );
+    return Err(if ws.remote.is_some() {
+      "this workspace has not yet asked where it stands on its ref, and was not made at a commit: every commit it has would be made again. Nothing was changed; `nv sync <dir>` asks, and then what is not pushed can be rebuilt".to_string()
+    } else {
+      "this workspace has no ref it pushes to (`nv remote`), nor a commit it was made at: every commit it has would be made again. Nothing was changed".to_string()
+    });
   }
   let chain = pending(store, ws)?;
   if chain.is_empty() {
@@ -4276,13 +4760,30 @@ pub struct Restored {
 /// about to be overwritten are looked at. A change nobody reported, to a
 /// file the two states agree on, then stays as it is on disk.
 pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
+  let done = restore_to_now(store, ws, target, author, look)?;
+  // The state it went to may hold what the rules leave out now and Git does not track.
+  doubt_rules(ws);
+  Ok(done)
+}
+
+fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
   // A restore cut short is finished first, from its note, and asked whether it may go there
-  // when it began; another is not begun over it.
-  if let Some(cut) = cut_short(ws) {
+  // when it began; another is not begun over it. Beside Git, Git may have moved since: asked
+  // again, below, as a restore begun now would be.
+  let cut = cut_short(ws);
+  if let Some(cut) = &cut {
     if cut.aside || cut.target != target {
-      return Err(cut_short_said(&cut));
+      return Err(cut_short_said(cut));
     }
-    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+    if !crate::colocated::shared(&ws.root) {
+      return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+    }
+    // Git moved back, or to a commit the state stands on as well: finished from the files as they
+    // were when it began, it would write nothing for a file Git took away or changed since, and nv
+    // would believe in a file that is not there (twenty-sixth round: every `nv commit` failed on it).
+    if cut.began_on.is_some_and(|began| began != ws.base) {
+      return Err(given_up_after_git(store, ws, cut)?);
+    }
   }
   // A state is somewhere to go back to when it stands on where the workspace is, or on a commit
   // this workspace made itself and has since built on. A state that stands on anything else (what
@@ -4350,15 +4851,60 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         store.dir.display(),
         hex(&target)
       );
+      // A restore to it, cut short, and Git moved before it was finished: given up, its files
+      // as the restore and Git left them, and nothing waits on it any more (twenty-second round:
+      // finished, it wrote the state over what Git had committed, and the next commit undid it).
+      if let Some(cut) = &cut {
+        return Err(given_up_after_git(store, ws, cut)?);
+      }
       return Err(if crate::colocated::shared(&ws.root) {
         format!(
           "that state is from before Git moved this directory to other commits (a pull, a merge, another branch, a commit made with Git). Going back to its files would undo, in the next commit, what those commits did.\nTo see what that state had: nv since <dir> <state>\n{beside}\nTo go back to it and what it stood on, move Git there first (git switch, git reset), then restore."
         )
       } else {
+        // Offered only where there is one to undo: a push's catching-up keeps none (twenty-third
+        // round: the advice was refused by the command it named).
+        let undo = if Standing::kept(ws).is_some() {
+          "To undo the last catching-up itself, files and all: nv restore <dir> before-sync\n"
+        } else {
+          ""
+        };
         format!(
-          "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\nTo undo the last catching-up itself, files and all: nv restore <dir> before-sync\nTo see what that state had: nv since <dir> <state>\n{beside}"
+          "that state is from before this workspace last caught up with its ref, or stands on commits the workspace is no longer on. Going back to its files would undo, in the next commit, what others pushed since.\n{undo}To see what that state had: nv since <dir> <state>\n{beside}"
         )
       });
+    }
+    // A state on what a sync brought, that sync since undone, stands on commits the workspace is
+    // no longer on: the ref's, and its own made again on them. Its files here would be those
+    // commits' changes made again as this workspace's own, and the next commit would publish
+    // another writer's work under this one's name (thirtieth round: a mark taken after the sync,
+    // and `before-undo`, which the undo itself names, were both gone back to).
+    if !passed.is_empty()
+      && let (Some(left), Some(was)) = (Standing::left_at(ws), Standing::kept(ws))
+      && ws.base != Some(left)
+    {
+      let mut brought: std::collections::HashSet<Id> = Default::default();
+      let mut at = Some(left);
+      for _ in 0..65536 {
+        let Some(id) =
+          at.filter(|id| Some(*id) != was.pushed && Some(*id) != was.base && Some(*id) != ws.pushed && !stands_on.contains(id))
+        else {
+          break;
+        };
+        brought.insert(id);
+        at = Commit::parents_of(store, &id)?.first().copied();
+      }
+      // A commit of this workspace's own that the sync made again on the tip, and that a settling
+      // made again in turn, is still its own: a state on it is somewhere to go.
+      let committed: std::collections::HashSet<&str> =
+        logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
+      if passed.iter().any(|id| brought.contains(id) && !committed.contains(hex(id).as_str())) {
+        return Err(format!(
+          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+          store.dir.display(),
+          hex(&target)
+        ));
+      }
     }
     // The commit the state stood on, of those the walk went past: the first that is published,
     // one this workspace committed or one of the ref's as the workspace last saw it. What lies
@@ -4378,7 +4924,23 @@ pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       }
     }
   }
+  if let Some(cut) = cut {
+    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+  }
   restore_across(store, ws, target, author, look)
+}
+
+/// Give up a restore cut short beside Git, Git having moved since it began, and say so.
+fn given_up_after_git(store: &Store, ws: &Workspace, cut: &CutShort) -> Result<String> {
+  give_up_restore(ws)?;
+  let kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
+  // Its files are still to be had, in a directory of their own (thirteenth round, third pass).
+  Ok(format!(
+    "a restore to {} was cut short, and Git has moved since (a commit, a reset, a pull, a merge, another branch): finishing it would write the state's files over what Git's move did. It is given up, and the files are as it and Git left them.{kept}\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+    &hex(&cut.target)[..12],
+    store.dir.display(),
+    hex(&cut.target)
+  ))
 }
 
 /// `restore_to` without asking whether the state knows of what the ref has.
@@ -4426,6 +4988,10 @@ fn restore_noted(
     let differing: Vec<Vec<u8>> = crate::manifest::diff(store, from, to)?.into_iter().map(|(path, _)| path).collect();
     ws.note(&differing)?;
   }
+  // Where Git is when the files are looked at: a move of Git's after that, and before the first
+  // file is written, would have the state's files put over Git's (twenty-third round: a branch
+  // switched while a restore ran was undone by it, and the undoing published by the next commit).
+  let git_was = crate::colocated::where_git_is(&ws.root);
   let looked = if resuming { Looked::default() } else { snapshot_looking(store, ws, author, look)?.1 };
   let went_from = if resuming {
     std::fs::read_to_string(&note_file)
@@ -4585,6 +5151,11 @@ fn restore_noted(
   // state the undo goes from, in the note: resumed, it writes all of what differs from there
   // again, and puts it in the index, wherever the kill came (the workspace may already say it is
   // at the state gone back to, with the index not yet).
+  if !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
+    return Err(
+      "Git moved (a commit, a reset, a switch of branch) while this restore looked at the files. Nothing was written; what was on disk is recorded. Restore again: it starts from where Git is now.".to_string()
+    );
+  }
   if !resuming {
     // What was on disk, recorded, and the note, both on the disk before the first file is written
     // over: a machine that goes down otherwise keeps the files written and loses what they were,
@@ -4596,17 +5167,21 @@ fn restore_noted(
       Some(note) => note.trim_end().to_string(),
       None => format!("{} {}", hex(&target), stand_on.map_or("-".to_string(), |id| hex(&id))),
     };
+    // And where the workspace stood: beside Git, a move of Git's before the restore is finished,
+    // back as well as forward, means the files are not those the restore began from.
+    let began_on = ws.base.map_or("-".to_string(), |id| hex(&id));
     let what = if undo.is_some() {
-      ""
+      String::new()
     } else if aside {
-      " aside"
+      format!(" aside {began_on}")
     } else {
-      " state"
+      format!(" state {began_on}")
     };
     crate::write_durable(&note_file, format!("{note} {from}{what}\n"))?;
   }
   // The note there and nothing written yet, whether this restore wrote it or is finishing from it.
   crate::limits::die_at(if undo.is_some() { "undo-noted" } else { "restore-noted" });
+  crate::limits::pause_at(if undo.is_some() { "undo-noted" } else { "restore-noted" });
   // An undo finished from what was recorded writes over what is on disk without looking at it
   // first. A file there that is neither what the undo went from nor what it goes to was edited
   // after the undo was cut short: recorded first, on what it went from, and named as kept (fourth
@@ -4614,6 +5189,12 @@ fn restore_noted(
   if resuming {
     let mut edited: Vec<(Vec<u8>, Option<Entry>)> = Vec::new();
     for (path, entry) in &changes {
+      // Beyond a link is not the workspace's: the link itself is a change of its own here, and
+      // what it leads to is nobody's edit (twenty-second round: a file outside the workspace was
+      // read through a directory made a link, and kept as what was on disk).
+      if link_on_the_way(&ws.root, path).is_some() {
+        continue;
+      }
       let full = ws.root.join(to_path(path));
       let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
       if !meta.is_file() && !meta.file_type().is_symlink() {
@@ -4631,6 +5212,31 @@ fn restore_noted(
         edited.push((path.clone(), Some(Entry { mode, id })));
       }
     }
+    // And a file the restore has nothing to write at, edited since it was cut short: recorded as
+    // well, in what is kept, and left as it is, a change on top of the state (twenty-fourth round:
+    // the edit was left on disk in no state, though the restore said what was on disk was kept).
+    let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(changed, _)| changed.as_slice()).collect();
+    for (path, now, _) in status(ws, look)?.0 {
+      if !in_view(&ws.prefixes, &path, false) || changing.contains(path.as_slice()) || link_on_the_way(&ws.root, &path).is_some() {
+        continue;
+      }
+      let had = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?,
+        None => None,
+      };
+      let now = match now {
+        Some((mode, bytes)) => {
+          let id = object_id(Kind::Blob, &bytes);
+          if had.is_some_and(|e| e.mode == mode && e.id == id) {
+            continue;
+          }
+          Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
+        }
+        None if had.is_none() => continue,
+        None => None,
+      };
+      edited.push((path, now));
+    }
     if let (false, Some(went)) = (edited.is_empty(), went_from.or(ws.head)) {
       let rest = rest_of(
         author,
@@ -4646,13 +5252,7 @@ fn restore_noted(
       ws.log("snapshot", &id)?;
       // The undo goes on from that state now: killed again, the next run starts from it, and
       // names it (fifth pass: it named the first run's, which did not have the edit).
-      if let Ok(text) = std::fs::read_to_string(&note_file) {
-        let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-        if fields.len() >= 3 {
-          fields[2] = hex(&id);
-          crate::write_durable(&note_file, format!("{}\n", fields.join(" ")))?;
-        }
-      }
+      name_kept_in_note(&note_file, &id)?;
       done.kept = Some(id);
     }
     // The state kept was named in the log by the first run, and the note made durable after it;
@@ -4677,7 +5277,25 @@ fn restore_noted(
   // What goes, goes first: after that no directory is taken away under the files written.
   let mut ways = Ways::default();
   let written: Vec<Vec<u8>> = changes.iter().map(|(path, _)| path.clone()).collect();
+  // Each file is looked at once more just before it is written over or removed: one saved since the
+  // files were recorded is kept, on top of what was kept, before it goes (twenty-third round: an
+  // edit made while a restore ran was written over, and was in no state).
   for (path, entry) in removals_first(changes) {
+    if !resuming && let Some(saved) = saved_since_looked(store, ws, &index, &path, &mut eols)? {
+      // Named before it is written over: a kill after leaves it kept, and said.
+      let on = done.kept.or(went_from).or(ws.head);
+      let rest = rest_of(author, "what was on disk, saved while a restore was writing, before the restore wrote over it");
+      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.clone(), Some(saved))] }.store(store)?;
+      root_of(store, &id)?;
+      store.durable()?;
+      ws.log("snapshot", &id)?;
+      ws.sync_log()?;
+      // And the note names it, before the file is written over: killed after, the restore
+      // finished from the note says this state is what was kept, not the one before the edit (a
+      // review of the pull request), as a run that finds an edit made after a kill does.
+      name_kept_in_note(&note_file, &id)?;
+      done.kept = Some(id);
+    }
     match entry {
       Some(entry) => {
         // As the file was when it was recorded, where the rules of line endings would write it otherwise.
@@ -4725,11 +5343,18 @@ fn restore_noted(
   // the state it stood on (`formal/crash`, the weak file system).
   ws.save_durable()?;
   index.save()?;
+  // A state that stands on another commit may have files with both versions in them, as when it
+  // was recorded: noted as to be settled before the note goes, so that a kill between leaves them
+  // held (a review of the pull request: noted only after, a push could go out without them).
+  if undo.is_none() && stand_on.is_some() {
+    unsettled_again(store, ws)?;
+  }
   // Where the workspace is, said: an undo of a catching-up takes its note away once the rest of
   // it is done too.
   if undo.is_none() {
     let _ = std::fs::remove_file(&note_file);
   }
+  crate::limits::die_at("restore-done");
   if !stuck.is_empty() {
     return Err(format!(
       "restored, except that these could not be removed and are still there: {}\n{} files written, {} removed",
@@ -4778,6 +5403,7 @@ impl Standing {
       }
     }
     let _ = std::fs::remove_file(Self::pushing(ws));
+    let _ = std::fs::remove_file(Self::gone(ws));
     let id = |id: Option<Id>| id.map_or("-".to_string(), |id| hex(&id));
     crate::write_whole(&Self::file(ws), format!("{} {} {} {}\n", id(self.head), id(self.base), id(self.pushed), self.seq))
   }
@@ -4817,10 +5443,23 @@ impl Standing {
     text.split_whitespace().nth(4).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())
   }
 
-  pub(crate) fn forget(ws: &Workspace) {
+  /// No sync left to undo, and why, for the refusal to say (thirtieth round: after a sync that
+  /// brought nothing it said "has not synced since it was made, or has pushed since it last did").
+  pub(crate) fn forget(ws: &Workspace, why: &str) {
     let _ = std::fs::remove_file(Self::file(ws));
     let _ = std::fs::remove_file(ws.root.join(META).join("before-sync-staged"));
     let _ = std::fs::remove_file(Self::pushing(ws));
+    let _ = crate::write_whole(&Self::gone(ws), format!("{why}\n"));
+  }
+
+  fn gone(ws: &Workspace) -> PathBuf {
+    ws.root.join(META).join("before-sync-gone")
+  }
+
+  /// Why there is no catching-up to undo.
+  pub fn none_to_undo(ws: &Workspace) -> String {
+    let why = std::fs::read_to_string(Self::gone(ws)).ok().map(|why| why.trim().to_string()).filter(|why| !why.is_empty());
+    format!("there is no catching-up to undo: {}", why.unwrap_or_else(|| "this workspace has not synced since it was made".to_string()))
   }
 
   pub fn kept(ws: &Workspace) -> Option<Standing> {
@@ -4837,15 +5476,20 @@ impl Standing {
 /// since is again something the workspace has not seen. A push will be
 /// refused as it was before, and a sync will merge again.
 pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Restored> {
+  let done = restore_before_sync_now(store, ws, author, look)?;
+  // The state it went to may hold what the rules leave out now and Git does not track.
+  doubt_rules(ws);
+  Ok(done)
+}
+
+fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Restored> {
   // A push of what the sync made may have landed: undoing the sync would make its commits again.
   // An undo cut short after it put back the note of a push from before the sync is finished.
   if !undoing(ws).exists() {
     not_unheard(ws, "undoing the last sync")?;
   }
   let Some(was) = Standing::kept(ws) else {
-    return Err(
-      "there is no catching-up to undo: this workspace has not synced since it was made, has pushed since it last did, or its last sync brought nothing".to_string(),
-    );
+    return Err(Standing::none_to_undo(ws));
   };
   let head = was.head.ok_or("before it caught up, this workspace had no commit to go back to")?;
   // Commits made since, or another branch gone to, are not part of that catching-up, and undoing
@@ -4861,7 +5505,7 @@ pub fn restore_before_sync(store: &mut Store, ws: &mut Workspace, author: &str, 
       std::fs::read_to_string(mark_file(ws, BEFORE_UNDO)).ok().and_then(|text| unhex(text.trim())).and_then(|b| Id::try_from(b).ok());
     let kept = kept.map_or(String::new(), |id| {
       format!(
-        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): `nv restore <dir> {BEFORE_UNDO}` goes back to it",
+        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it",
         hex(&id)
       )
     });
@@ -4945,7 +5589,11 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   // What is set aside is what the ref does not have: not known while a push may have landed.
   not_unheard(ws, "setting aside what was not pushed")?;
   // The ref as last seen; for a workspace that never saw it, the commit the workspace was made at.
-  let pushed = ws.pushed.or(ws.start).ok_or("this workspace has not pushed to or synced with a server, and was not made at a commit")?;
+  // What a push landed, though the workspace has not caught up with it, the ref has.
+  let pushed = match landed_unseen(store, ws)? {
+    Some(landed) => landed,
+    None => ws.pushed.or(ws.start).ok_or("this workspace has not pushed to or synced with a server, and was not made at a commit")?,
+  };
   // A setting aside cut short is finished from its note: what was on disk was recorded when it
   // began, and named there. A restore of a state cut short is finished first.
   let cut = cut_short(ws);
@@ -5659,12 +6307,42 @@ pub fn markers_noted(root: &Path, path: &[u8]) -> Option<usize> {
   listed.lines().any(|line| unnoted(line) == path).then(|| all_markers_noted(root).get(path).copied())?
 }
 
+/// After a restore that moved the commit the workspace stands on: a file the state has, apart from
+/// that commit, with a sync's markers in it is a file left to settle again (twenty-fourth round: a
+/// mark made while a sync's markers were unsettled, restored after the settling, put the markers
+/// back and the commit they were held out of, and the push went ahead). The files named.
+pub fn unsettled_again(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let mut found = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    // A link holds no marker, and is not followed: what it points at may be endless, or never
+    // answer (a reviewer of the pull request: a link to `/dev/zero` grew without bound, one to a
+    // FIFO waited for ever). Nor is a file beyond one.
+    if entry.is_none_or(|entry| entry.is_dir() || entry.mode == crate::manifest::MODE_LINK) || link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    let Ok(text) = String::from_utf8(path.clone()) else { continue };
+    if read_regular(&ws.root.join(to_path(&path))).is_some_and(|bytes| crate::drivers::holds_a_marker(&ws.root, &path, &bytes)) {
+      found.push(text);
+    }
+  }
+  if !found.is_empty() {
+    let mut all = unsettled(ws);
+    all.extend(found.iter().filter(|path| !all.contains(path)).cloned().collect::<Vec<_>>());
+    set_unsettled(ws, &all, &Default::default())?;
+  }
+  Ok(found)
+}
+
 /// The files a sync left for someone to settle that still hold its markers.
 /// A file that no longer does is settled, and forgotten here.
 pub fn unsettled(ws: &Workspace) -> Vec<String> {
   let listed = std::fs::read_to_string(unsettled_file(ws)).unwrap_or_default();
-  let marked =
-    |path: &&str| std::fs::read(ws.root.join(path)).is_ok_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes));
+  let marked = |path: &&str| {
+    link_on_the_way(&ws.root, path.as_bytes()).is_none()
+      && read_regular(&ws.root.join(path)).is_some_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes))
+  };
   let left: Vec<String> = listed.lines().map(unnoted).filter(|p| marked(&p.as_str())).collect();
   let _ = set_unsettled(ws, &left, &Default::default());
   left
@@ -5724,11 +6402,14 @@ pub fn state_named(store: &mut Store, ws: &Workspace, spec: &str) -> Result<Id> 
     return ws.base.ok_or_else(|| "nothing has been published yet".to_string());
   }
   if spec == "before-sync" {
-    return Standing::kept(ws).and_then(|was| was.head).ok_or_else(|| {
-      "there is no catching-up to undo: this workspace has not synced since it was made, or has pushed since it last did".to_string()
-    });
+    return Standing::kept(ws).and_then(|was| was.head).ok_or_else(|| Standing::none_to_undo(ws));
   }
   if spec == "pushed" {
+    // What a push landed is pushed, though the workspace has not caught up with it: setting the
+    // work aside keeps it.
+    if let Some(landed) = landed_unseen(store, ws)? {
+      return Ok(landed);
+    }
     // For a workspace that has not seen the ref, the commit it was made at: where it goes to set its work aside.
     return ws
       .pushed
@@ -5978,6 +6659,7 @@ pub fn commit_selected(
   select: &dyn Fn(&Difference) -> bool,
   allow_empty: bool,
 ) -> Result<Option<Id>> {
+  let began = now_nanos();
   let (found, _) = status(ws, Look::Everywhere)?;
   let chosen: Vec<Difference> = found.into_iter().filter(|d| select(d)).collect();
   if chosen.is_empty() && !allow_empty {
@@ -5989,7 +6671,7 @@ pub fn commit_selected(
     match new {
       Some((mode, bytes)) => {
         let entry = Entry { mode, id: store.put(Kind::Blob, &bytes, old.map(|o| o.id))? };
-        index.insert(path.clone(), indexed(&ws.root.join(to_path(&path)), entry));
+        index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), entry, began));
         changes.push((path, Some(entry)));
       }
       None => {
@@ -6011,7 +6693,7 @@ pub fn commit_selected(
 /// are, so a file that differs from what was committed shows as a
 /// difference afterwards. This is what committing from an index is.
 pub fn commit_entries(store: &mut Store, ws: &mut Workspace, rest: Vec<u8>, changes: Vec<Change>, merged: Option<Id>) -> Result<Id> {
-  commit_entries_as(store, ws, rest, changes, merged, None)
+  commit_entries_as(store, ws, rest, changes, merged, None, &|_, _| None)
 }
 
 /// As `commit_entries`; with `replacing`, the commit made takes the place of the workspace's
@@ -6025,13 +6707,17 @@ pub fn commit_entries_as(
   changes: Vec<Change>,
   merged: Option<Id>,
   replacing: Option<&Commit>,
+  read_as: &dyn Fn(&[u8], Entry) -> Option<Indexed>,
 ) -> Result<Id> {
   let mut index = ws.load_index();
   let index_changes: Vec<(Vec<u8>, Option<Entry>)> = changes.iter().map(|(path, entry)| (path.clone(), *entry)).collect();
   for (path, entry) in &changes {
     match entry {
-      // Known to be this entry in the commit; whether the file is, the next look will say.
-      Some(entry) => index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
+      // Known to be this entry in the commit; whether the file is, the next look will say, unless
+      // what staged it read the file as this entry and the file is still as it was then
+      // (twenty-third round: every file committed was read again by the next look, and by rules
+      // that came after it was added).
+      Some(entry) => index.insert(path.clone(), read_as(path, *entry).unwrap_or(Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 })),
       None => index.remove(path),
     }
   }
@@ -6051,7 +6737,8 @@ pub fn commit_entries_as(
   // back as that commit's (seventeenth round). What the index is to say is noted first, and taken
   // as said by whoever opens the index while the head is this commit (`load_index`).
   let ahead = ws.root.join(META).join(INDEX_AHEAD);
-  crate::write_whole(&ahead, index_ahead_note(&id, &index_changes))?;
+  let carried = carried_ahead(ws);
+  crate::write_whole(&ahead, format!("{}{carried}{}", ahead_head(ws, &id, &carried), index_ahead_entries(&index_changes)))?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   crate::limits::die_at("commit-head-saved");
@@ -6060,12 +6747,113 @@ pub fn commit_entries_as(
   Ok(id)
 }
 
+/// The file at `path` as it is now, stored, where it is not what the index said of it when the
+/// files were recorded: saved since by someone else. A file the index did not have and that is
+/// there now was made since. `None` where it is as recorded, or gone.
+fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[u8], eols: &mut Eols) -> Result<Option<Entry>> {
+  if link_on_the_way(&ws.root, path).is_some() {
+    return Ok(None);
+  }
+  let full = ws.root.join(to_path(path));
+  let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(None) };
+  if !meta.is_file() && !meta.file_type().is_symlink() {
+    return Ok(None);
+  }
+  let known = index.get(path);
+  let modes = modes_trusted(&ws.root);
+  if known.is_some_and(|k| unchanged(&k, &meta, Ctimes::Noted, modes)) {
+    return Ok(None);
+  }
+  let Some(found) = recorded_as(&full, path, known.map(|k| k.entry), eols, modes) else { return Ok(None) };
+  if known.is_some_and(|k| k.entry == found) {
+    return Ok(None);
+  }
+  // As it is on disk, so that going back to it writes what was there.
+  let Ok((mode, bytes)) = read_content(&full, &meta) else { return Ok(None) };
+  let id = store.put(Kind::Blob, &bytes, known.map(|k| k.entry.id))?;
+  Ok(Some(Entry { mode, id }))
+}
+
+/// The state a restore or an undo has kept of what was on disk, named in its note in place of the
+/// one named there, so that a run that finishes from the note names it too.
+fn name_kept_in_note(note_file: &Path, id: &Id) -> Result<()> {
+  if let Ok(text) = std::fs::read_to_string(note_file) {
+    let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if fields.len() >= 3 {
+      fields[2] = hex(id);
+      crate::write_durable(note_file, format!("{}\n", fields.join(" ")))?;
+    }
+  }
+  Ok(())
+}
+
 /// Where a commit notes the entries the index is to have once the head is the commit.
 const INDEX_AHEAD: &str = "index-ahead";
 
-/// The commit, then each path with the entry it is to have (`-` for none), all in hex.
-fn index_ahead_note(id: &Id, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
-  let mut text = format!("{}\n", hex(id));
+/// The lines of an `index-ahead` note that stand while `head` is the head. The first line names
+/// the commit the note is for; where the note carried lines of one that was the head's, it names
+/// that head too and how many of its lines come first, which stand while the head is still that
+/// one (a reviewer of the pull request: killed after the note and before the head moved, the
+/// note of the head before was gone, and a file only it had was forgotten).
+fn ahead_lines(text: &str, head: Option<Id>) -> Vec<&str> {
+  let Some(head) = head else { return Vec::new() };
+  let mut lines = text.lines();
+  let first = lines.next().unwrap_or("");
+  let mut fields = first.split(' ');
+  if fields.next().and_then(unhex).is_some_and(|id| id == head) {
+    return lines.collect();
+  }
+  match (fields.next().and_then(unhex), fields.next().and_then(|n| n.parse::<usize>().ok())) {
+    (Some(was), Some(carried)) if was == head => lines.take(carried).collect(),
+    _ => Vec::new(),
+  }
+}
+
+/// A snapshot that finds nothing new, where a snapshot killed after its head and before its index
+/// left a note of what the index is to say: the index is saved with it and the note goes, so that
+/// a head that moves on (a commit) does not leave the index from before the killed snapshot.
+/// Entries the look left in doubt are part of that: they stand only in the note until now (found
+/// hunting `a_command_killed_at_any_moment_leaves_a_workspace_that_works`). A commit's note,
+/// which also says what was staged, is left to what reads it as that (`index_ahead`).
+fn keep_what_is_noted_ahead(ws: &Workspace) -> Result<()> {
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  let Ok(text) = std::fs::read_to_string(&ahead) else { return Ok(()) };
+  if ws.index_ahead() || ahead_lines(&text, ws.head).is_empty() {
+    return Ok(());
+  }
+  ws.load_index().save()?;
+  let _ = std::fs::remove_file(&ahead);
+  Ok(())
+}
+
+/// The first line of an `index-ahead` note for `id`, with what it carried of the head's.
+fn ahead_head(ws: &Workspace, id: &Id, carried: &str) -> String {
+  match ws.head {
+    Some(was) if !carried.is_empty() => format!("{} {} {}\n", hex(id), hex(&was), carried.lines().count()),
+    _ => format!("{}\n", hex(id)),
+  }
+}
+
+/// The lines a new `index-ahead` note keeps of the one there, while that one is still the head's
+/// and so taken as said by the index (`load_index`): its entries no look has saved to the index
+/// yet (a reviewer of the pull request: a second snapshot killed as the first was noted only its
+/// own, and the first's new file was forgotten). All of them, those of the paths that change now
+/// too: they are what the index is to say while the head has not moved (a reviewer of the pull
+/// request: the second snapshot's removal of the first's new file left the head before with no
+/// note of it), and the lines after them, which say what changes now, are read after them.
+fn carried_ahead(ws: &Workspace) -> String {
+  let Ok(text) = std::fs::read_to_string(ws.root.join(META).join(INDEX_AHEAD)) else { return String::new() };
+  let mut kept = String::new();
+  for line in ahead_lines(&text, ws.head) {
+    kept.push_str(line);
+    kept.push('\n');
+  }
+  kept
+}
+
+/// The lines of an `index-ahead` note after the commit's.
+fn index_ahead_entries(changes: &[(Vec<u8>, Option<Entry>)]) -> String {
+  let mut text = String::new();
   for (path, entry) in changes {
     match entry {
       Some(entry) => text.push_str(&format!("{} {:o} {}\n", hex(path), entry.mode, hex(&entry.id))),
@@ -6111,9 +6899,10 @@ pub enum Becomes {
   /// Left on disk as it is, whatever it is, and this file of a commit to the index: one that was
   /// staged as the commit gone to has it. Git goes by its index there and writes nothing.
   Kept(Entry),
-  /// These bytes (a blob in the store), as they are, the index left as it was: a file a merge
-  /// left with both versions in it.
-  Bytes(Id),
+  /// These bytes (a blob in the store), as they are, with this mode, the index left as it was: a
+  /// file a merge left with both versions in it, with the mode the merge gives it (twenty-fourth
+  /// round: written with the mode it had here, where the other side had made it executable).
+  Bytes(Entry),
 }
 
 /// A move of the workspace's files that nv's own Git commands make (`switch`, `reset --hard`,
@@ -6179,7 +6968,7 @@ impl Move {
         Becomes::Gone => "-".to_string(),
         Becomes::Untracked => "u".to_string(),
         Becomes::Kept(entry) => format!("k:{}", entry_text(Some((entry.mode, entry.id)))),
-        Becomes::Bytes(id) => format!("b:{}", hex(id)),
+        Becomes::Bytes(entry) => format!("b:{}", entry_text(Some((entry.mode, entry.id)))),
       };
       text.push_str(&format!("file {} {} {after}\n", hex(path), entry_text(*was)));
     }
@@ -6212,10 +7001,19 @@ impl Move {
         ["head", "-"] => planned.head = None,
         ["head", id] => planned.head = Some(id_of(id)?),
         ["file", path, was, after] => {
+          let was = entry_of(was)?;
           let becomes = match after {
             "-" => Becomes::Gone,
             "u" => Becomes::Untracked,
-            _ if after.starts_with("b:") => Becomes::Bytes(id_of(&after[2..])?),
+            // Noted by a build that wrote the bytes with the mode the file had: that mode, or a
+            // file's where there was none (a review of the pull request: an executable lost its bit).
+            _ if after.starts_with("b:") && !after[2..].contains(':') => {
+              Becomes::Bytes(Entry { mode: was.map_or(0o100644, |(mode, _)| mode), id: id_of(&after[2..])? })
+            }
+            _ if after.starts_with("b:") => {
+              let (mode, id) = entry_of(&after[2..])??;
+              Becomes::Bytes(Entry { mode, id })
+            }
             _ if after.starts_with("k:") => {
               let (mode, id) = entry_of(&after[2..])??;
               Becomes::Kept(Entry { mode, id })
@@ -6225,7 +7023,7 @@ impl Move {
               Becomes::File(Entry { mode, id })
             }
           };
-          planned.files.push((unhex(path)?, entry_of(was)?, becomes));
+          planned.files.push((unhex(path)?, was, becomes));
         }
         ["meta", name, bytes] => {
           let bytes = match bytes {
@@ -6287,7 +7085,21 @@ fn on_disk_is(store: &mut Store, ws: &Workspace, eols: &mut Eols, path: &[u8], e
 fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bool) -> Result<()> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
-  let mut eols = Eols::of_worktree(&ws.root);
+  // The rules the files are written by are those of the index the move leaves, as Git's.
+  let attributes = planned
+    .files
+    .iter()
+    .filter(|(path, ..)| is_attributes(path))
+    .map(|(path, _, becomes)| {
+      let dir = path[..path.len() - ".gitattributes".len()].strip_suffix(b"/").unwrap_or(&[]).to_vec();
+      let entry = match becomes {
+        Becomes::File(entry) | Becomes::Bytes(entry) | Becomes::Kept(entry) => Some(*entry),
+        Becomes::Gone | Becomes::Untracked => None,
+      };
+      (dir, entry.filter(|entry| entry.mode & 0o170000 == 0o100000).map(|entry| entry.id))
+    })
+    .collect();
+  let mut eols = if planned.keep_index { Eols::of_worktree(&ws.root) } else { Eols::of_checkout(&ws.root, &ws.store, attributes) };
   // What goes, first: a file may be written where a directory of files that go stood.
   let mut order: Vec<&Moved> = planned.files.iter().collect();
   order.sort_by_key(|(_, _, becomes)| matches!(becomes, Becomes::File(_) | Becomes::Bytes(_)));
@@ -6311,8 +7123,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         }
         continue;
       }
-      // Written over the file there, which keeps its mode.
-      Becomes::Bytes(id) => Some((was.map_or(0o100644, |(mode, _)| mode), *id)),
+      Becomes::Bytes(entry) => Some((entry.mode, entry.id)),
     };
     // Cut short and taken up again: a file already as it was to become is done, and one that is
     // neither that nor what it was has been changed since, and stays.
@@ -6350,7 +7161,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       // Taken as it is: the index learns its times on the next look.
       Becomes::File(_) if planned.keep_index => {}
       Becomes::File(entry) => index.insert(path.clone(), Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
-      Becomes::Bytes(id) if write => {
+      Becomes::Bytes(entry) if write => {
         let file = ws.root.join(to_path(path));
         if let Some(parent) = file.parent() {
           std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -6359,7 +7170,16 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
           let _ = std::fs::remove_file(&file);
         }
-        std::fs::write(&file, blob(store, id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        // With the line endings a checkout of the file has, as Git writes the file it leaves with
+        // both versions (twenty-ninth round: under `eol=crlf` it was written with LF).
+        let bytes = match converted(store, &mut eols, path, *entry)? {
+          Some(bytes) => bytes,
+          None => blob(store, &entry.id)?,
+        };
+        std::fs::write(&file, bytes.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        let mode = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+          .map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
       }
       Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
@@ -6470,9 +7290,25 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
     (Some((mode, bytes)), Some(entry)) => staged.contains(path) && *mode == entry.mode && object_id(Kind::Blob, bytes) == entry.id,
     _ => false,
   };
+  // A file whose directory is a file now is not gone, to Git: its look fails with ENOTDIR, not
+  // ENOENT, and it takes the file for changed here (twenty-fourth round: nv switched over it).
+  let not_a_directory =
+    |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
+  // Nor is a tracked file that is a directory now, its removal not staged: Git takes it for
+  // changed, empty or holding only what the rules leave out (twenty-sixth round: nv switched
+  // over it). One holding untracked files is refused below, in Git's other words.
+  let holds_untracked = |path: &[u8]| {
+    found
+      .iter()
+      .any(|(at, new, old)| old.is_none() && new.is_some() && at.len() > path.len() && at.starts_with(path) && at[path.len()] == b'/')
+  };
+  let made_a_directory =
+    |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir()) && !holds_untracked(path);
   let in_the_way: Vec<String> = found
     .iter()
-    .filter(|(path, new, _)| !kept.contains(path) && new.is_some())
+    .filter(|(path, new, old)| {
+      !kept.contains(path) && (new.is_some() || not_a_directory(path) || (old.is_some_and(|e| !e.is_dir()) && made_a_directory(path)))
+    })
     .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && !already(path, new, entry)))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())
     .collect();
@@ -6516,6 +7352,10 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
       let becomes = match entry {
         Some(entry) if kept.contains(&path) => Becomes::Kept(entry),
         Some(entry) => Becomes::File(entry),
+        // A removal staged that the commit gone to has too: no file of the index, and nothing
+        // the move removes. Whatever is on disk there stays (twenty-fourth round: an ignored file
+        // there was refused as one the switch would remove; Git leaves it).
+        None if kept.contains(&path) => Becomes::Untracked,
         None => Becomes::Gone,
       };
       (path, was, becomes)
@@ -6593,11 +7433,20 @@ pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command
 /// `apply_changes`, with the index left for the caller to save.
 fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
   let changes = &applied(store, ws, changes, false)?;
+  write_changes(store, ws, changes)
+}
+
+/// Write the files of changes found to be writable (`applied`), and the index that knows them.
+fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
   let mut eols = Eols::of_worktree(&ws.root);
   let mut ways = Ways::default();
   for (path, entry) in changes {
+    // What is outside the view is the commit's, not the disk's: nothing there is written.
+    if !in_view(&ws.prefixes, path, false) {
+      continue;
+    }
     match entry {
       Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?),
       None => {
@@ -6606,6 +7455,7 @@ fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<I
         index.remove(path);
       }
     }
+    crate::limits::die_at("take-file");
   }
   placed.into_index(&mut index);
   Ok(index)
@@ -6645,15 +7495,139 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
 /// Take changes that did not come from the files: write them into the
 /// workspace and record them as a snapshot, as if they had been made here.
 /// Refused, with nothing touched, if one of those files was changed here.
-pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>, author: &str) -> Result<Id> {
-  let mut index = apply_into(store, ws, &changes)?;
+pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>, author: &str, command: &str) -> Result<Id> {
+  // In nv's words: Git's are for what `nv git` answers as Git (thirtieth round: `nv unlink` was
+  // refused with "Your local changes to the following files would be overwritten").
+  let verb = command.split_whitespace().next().unwrap_or("link");
+  let written = applied(store, ws, &changes, false).map_err(|why| {
+    let listed = |said: &str| said.split_once(":\n\t").map(|(_, list)| list.split("\n\t").collect::<Vec<_>>().join(", "));
+    if why.starts_with("Your local changes") {
+      format!(
+        "`nv {verb}` would write over changes made here to: {}. Nothing was touched: commit them, or put them back, first",
+        listed(&why).unwrap_or_default()
+      )
+    } else if why.starts_with("The following untracked") {
+      format!("these are not tracked, and stand where `nv {verb}` has to write: {}. Nothing was touched", listed(&why).unwrap_or_default())
+    } else {
+      why
+    }
+  })?;
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
+  // The state the files are going to before the first of them is written: killed in between,
+  // they are half the one and half the other, and recorded as they are they would be a change
+  // nobody made (twenty-seventh round: a killed `nv link` left part of the directory, which the
+  // next commit published as ordinary files, the link not written down).
+  let before = ws.head.map_or("-".to_string(), |head| hex(&head));
+  crate::write_durable(&taking(ws), format!("{} {before} {}\n", hex(&id), hex(command.as_bytes())))?;
+  let mut index = write_changes(store, ws, &written)?;
   ws.log("snapshot", &id)?;
   ws.head = Some(id);
   ws.save()?;
+  crate::limits::die_at("take-head");
   index.save()?;
+  std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
   Ok(id)
+}
+
+/// The note `take_changes` leaves from before it writes the first file until the workspace says
+/// it is at what they make: `<snapshot> <commit it was on, or -> <command>`.
+pub fn taking(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("taking")
+}
+
+/// The command of a `take_changes` cut short, if one was.
+pub fn taken_half(ws: &Workspace) -> Option<String> {
+  let text = std::fs::read_to_string(taking(ws)).ok()?;
+  let command = text.split_whitespace().nth(2).and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+  Some(command.unwrap_or_else(|| "link".to_string()))
+}
+
+/// Finish a `take_changes` cut short, from its note: each file not yet what it was to become is
+/// written, except one that is neither that nor what it was, which someone changed since and
+/// which stays as it is, a change on top. Says whether there was one.
+pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
+  let Ok(text) = std::fs::read_to_string(taking(ws)) else { return Ok(false) };
+  let fields: Vec<&str> = text.split_whitespace().collect();
+  let id = |field: Option<&&str>| field.and_then(|f| unhex(f)).and_then(|b| Id::try_from(b).ok());
+  let not_ours = || format!("{} is not a note nv wrote: look at it, and remove it if it is nothing", taking(ws).display());
+  let Some(target) = id(fields.first()).filter(|target| store.get(target).is_ok_and(|bytes| bytes.is_some())) else {
+    return Err(not_ours());
+  };
+  let was = match fields.get(1) {
+    Some(&"-") => None,
+    field => Some(id(field).ok_or_else(not_ours)?),
+  };
+  // Killed once it said where the workspace is and before its index was written, the files are
+  // what the change makes and the index does not know them: they are looked at again, not taken
+  // for changes made here (thirtieth round: `nv link` again, as the note advised, was refused for
+  // "changes made here that linking would write over", the link's own files).
+  {
+    if ws.head != Some(target) && ws.head != was {
+      return Err(format!(
+        "{} says a change was being written onto {}, and the workspace is on {}: look at it, and remove it to go on from the files as they are",
+        taking(ws).display(),
+        was.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string()),
+        ws.head.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string())
+      ));
+    }
+    let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+    let (from, to) = (root(store, was)?, root(store, Some(target))?);
+    let changes: Vec<Change> =
+      crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
+    let mut index = ws.load_index();
+    let mut placed = Placed::default();
+    let mut eols = Eols::of_worktree(&ws.root);
+    let mut ways = Ways::default();
+    let mut kept = Vec::new();
+    for (path, entry) in removals_first(changes) {
+      let after = entry.map(|entry| (entry.mode, entry.id));
+      if on_disk_is(store, ws, &mut eols, &path, after)? {
+        match entry {
+          // Written before the kill: what it is, the next look says.
+          Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+          None => {
+            unplace(&ws.root, &path);
+            ways.forget();
+            index.remove(&path);
+          }
+        }
+        continue;
+      }
+      let before = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.map(|entry| (entry.mode, entry.id)),
+        None => None,
+      };
+      if !on_disk_is(store, ws, &mut eols, &path, before)? {
+        kept.push(String::from_utf8_lossy(&path).into_owned());
+        continue;
+      }
+      match entry {
+        Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, None, &mut ways)?),
+        None => {
+          ways.forget();
+          unplace(&ws.root, &path);
+          index.remove(&path);
+        }
+      }
+    }
+    if !kept.is_empty() {
+      eprintln!(
+        "nv: changed since the `nv {}` was cut short, and left as they are: {}",
+        taken_half(ws).unwrap_or_default(),
+        kept.join(", ")
+      );
+    }
+    if ws.head != Some(target) {
+      ws.log("snapshot", &target)?;
+      ws.head = Some(target);
+      ws.save()?;
+    }
+    placed.into_index(&mut index);
+    index.save()?;
+  }
+  std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
+  Ok(true)
 }
 
 /// Put back, from the commit the workspace is on, the files among `paths`
@@ -6758,7 +7732,8 @@ fn recorded_as(full: &Path, path: &[u8], known: Option<Entry>, eols: &mut Eols, 
   let (mode, bytes) = read_content(full, &meta).ok()?;
   let mode = as_git_mode(mode, known.map(|k| k.mode), modes);
   let as_is = Entry { mode, id: object_id(Kind::Blob, &bytes) };
-  if known == Some(as_is) || mode == MODE_LINK {
+  // The bytes stored are what the rules store now, or the file is not what was stored (as `compare_at`).
+  if (known == Some(as_is) && eols.none()) || mode == MODE_LINK {
     return Some(as_is);
   }
   Some(eols.to_store_at(path, &bytes, known.map(|k| k.id)).map_or(as_is, |stored| Entry { mode, id: object_id(Kind::Blob, &stored) }))
@@ -6800,7 +7775,14 @@ fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
-    return Err(format!("{} already exists", to.display()));
+    // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
+    // something else, and is said as that (thirtieth round: it was said to be what a killed fork
+    // leaves, which no fork leaves since the twenty-ninth).
+    let workspace = to.join(META).join("index.root").is_file();
+    return Err(match workspace {
+      true => format!("{} already exists, and is a workspace. Nothing was touched; fork to a name nothing has", to.display()),
+      false => format!("{} already exists. Nothing was touched; fork to a name nothing has", to.display()),
+    });
   }
   // A copy inside what it is a copy of would be files of the original, and copied into itself.
   let inside = |dir: &Path| std::fs::canonicalize(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))).ok();
@@ -6809,6 +7791,65 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   {
     return Err(format!("{} is inside {}: a fork goes beside the workspace, not in it", to.display(), from.display()));
   }
+  // The copy is made in a directory of this process's own beside the target, which says what it
+  // is before anything is copied into it, and is put in the target's place whole once it is a
+  // workspace: a kill leaves no target, and what it left beside it is removed by the next fork
+  // made there (twenty-ninth round: killed while it linked the store's files, a fork left a
+  // workspace whose store was not one, and the next fork said only that it existed).
+  let (parent, name) = match (to.parent(), to.file_name()) {
+    (Some(parent), Some(name)) => (if parent.as_os_str().is_empty() { Path::new(".") } else { parent }.to_path_buf(), name.to_os_string()),
+    _ => return Err(format!("{} is no directory a fork can be made in", to.display())),
+  };
+  let own = match name.to_str() {
+    Some(text) if text.len() <= 200 => format!(".{text}.nv-fork-"),
+    _ => format!(".nv-fork-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16]),
+  };
+  let clear = |beside: &Path| {
+    let says = beside.join(FORKING);
+    if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
+      && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file())
+    {
+      let files = beside.join("files");
+      // Its modes were copied with it, and may not let it be removed.
+      if std::fs::symlink_metadata(&files).is_ok() {
+        let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(&files).status();
+        let _ = std::fs::remove_dir_all(&files);
+      }
+      // The note last: killed here, what is left still says what it is.
+      let _ = std::fs::remove_file(&says);
+    }
+    // Only where nothing is in it, which is all `remove_dir` removes.
+    let _ = std::fs::remove_dir(beside);
+  };
+  let me = std::process::id();
+  for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+    let left = entry.file_name();
+    let whose = left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok());
+    if whose.is_some_and(|pid| pid == me || process_gone(pid)) {
+      clear(&entry.path());
+    }
+  }
+  let beside = parent.join(format!("{own}{me}"));
+  std::fs::create_dir(&beside).map_err(|e| format!("cannot create {}: {e}", beside.display()))?;
+  let made = std::fs::write(beside.join(FORKING), format!("a fork of {}\n", from.display()))
+    .map_err(|e| format!("cannot write {}: {e}", beside.join(FORKING).display()))
+    .and_then(|()| fork_into(from, &opened, &beside.join("files")))
+    .and_then(|()| {
+      crate::limits::die_at("fork-made");
+      if std::fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{} already exists", to.display()));
+      }
+      std::fs::rename(beside.join("files"), to).map_err(|e| format!("cannot put the fork at {}: {e}", to.display()))
+    });
+  clear(&beside);
+  made
+}
+
+/// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
+const FORKING: &str = "forking";
+
+/// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
+fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
   // The index goes along with the files. It is brought up to date first, with nobody else at the
   // workspace: an edit the index has not seen would otherwise be, in the fork, an edit nobody can see.
   let differing = {
@@ -6826,15 +7867,12 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let cloned = {
-      let _ = &opened;
+      let _ = opened;
       clone_tree(from, to)
     };
+    // Half a copy is taken away with the directory it was made in.
     if let Err(e) = cloned {
-      // Half a copy with nv's directory in it would pass for a workspace: taken away, its modes
-      // first, which were copied with it and may not let it be.
-      let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(to).status();
-      let _ = std::fs::remove_dir_all(to);
-      return Err(format!("cannot copy {} to {}: {e}", from.display(), to.display()));
+      return Err(format!("cannot copy {}: {e}", from.display()));
     }
     // A file changed in the original after that look, while the copy was being made, by a writer
     // that does not wait for nv's lock, may have been given back its size and its time: in the
@@ -6867,6 +7905,36 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A review of the pull request: a note of a move written by a build that noted bytes to write
+  /// without their mode (`b:<id>`) was read back with a plain file's mode, and the finishing of the
+  /// move took away an executable's bit. The mode is the one the file had.
+  #[test]
+  fn a_note_of_bytes_without_a_mode_keeps_the_mode_the_file_had() {
+    let id = hex(&[7u8; 32]);
+    let text = format!("{}\nfile {} 100755:{id} b:{id}\nfile {} - b:{id}\nend\n", hex(b"merge"), hex(b"run.sh"), hex(b"new.txt"));
+    let planned = Move::read(&text).expect("a whole note");
+    let modes: Vec<Becomes> = planned.files.iter().map(|(_, _, becomes)| *becomes).collect();
+    assert_eq!(modes, [Becomes::Bytes(Entry { mode: 0o100755, id: [7; 32] }), Becomes::Bytes(Entry { mode: 0o100644, id: [7; 32] })]);
+  }
+
+  /// A reviewer of the pull request: a file `git add` read, then changed before it was staged, was
+  /// noted as read by the times it had when staged, and the commit took the old bytes for it.
+  #[test]
+  fn a_file_changed_after_the_look_began_is_noted_in_doubt() {
+    let dir = std::env::temp_dir().join(format!("nv-noted-as-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::write(&old, b"old").unwrap();
+    let entry = Entry { mode: 0o100644, id: [0; 32] };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let began = now_nanos();
+    std::fs::write(&new, b"changed after the look began").unwrap();
+    assert_eq!(noted_as_read(&new, entry, began).mtime, 0, "a file changed after the look is in doubt");
+    assert_ne!(noted_as_read(&old, entry, began).mtime, 0, "a file settled before the look is believed");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   /// Dogfooding: a `Settled:` line after a message's own trailers (`Co-Authored-By:`) went into
   /// a paragraph of its own, and Git reads only the last paragraph as trailers. It joins them; a

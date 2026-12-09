@@ -43,6 +43,24 @@ fn code_of(dir: &Path, script: &str) -> (i32, String) {
   (out.status.code().unwrap_or(-1), text(&out))
 }
 
+/// Whether a file made unreadable is unreadable to whoever runs the tests. As root it is not,
+/// and what nv does with a file it may not read cannot be seen: those parts say so and are left
+/// out, rather than failing for the user and not for nv (run them as another user to see them).
+fn permissions_bind() -> bool {
+  static BIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *BIND.get_or_init(|| {
+    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("agent-permission-probe-{}", std::process::id()));
+    let _ = std::fs::write(&probe, "x");
+    let _ = Command::new("chmod").arg("000").arg(&probe).status();
+    let bind = std::fs::read(&probe).is_err();
+    let _ = std::fs::remove_file(&probe);
+    if !bind {
+      eprintln!("a file made unreadable can be read here (root): the parts about files nv may not read are left out");
+    }
+    bind
+  })
+}
+
 fn fresh(name: &str) -> PathBuf {
   let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("agent-{name}"));
   let _ = std::fs::remove_dir_all(&dir);
@@ -348,7 +366,10 @@ fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
   ok(&dir, "mkdir main && cd main && $NV git init -q -b main . && echo a > a.txt && $NV git add -A && $NV git commit -q -m base");
   let main = dir.join("main");
   ok(&main, "$NV watch . --start");
-  ok(&dir, "$NV fork main copy >/dev/null");
+  // Said, where the one forked from is watched: with no watcher, `--recorded` takes only what
+  // was reported (twenty-seventh round: a fork's commit given it missed the fork's edits).
+  let forked = ok(&dir, "$NV fork main copy");
+  assert!(forked.contains("not watched") && forked.contains("nv watch copy --start"), "{forked}");
   let copy = dir.join("copy");
   assert!(ok(&copy, "$NV watch . --status").contains("not watched"));
   let said = text(&sh_with(&copy, "echo c >> a.txt && $NV status .", ""));
@@ -1133,6 +1154,9 @@ fn files_written_outside_a_view_are_pointed_out() {
     let said = text(&sh_with(&dir, command, ""));
     assert!(said.contains("not recorded: README.md, docs/, pkg/ui/") && said.contains("the view is pkg/core"), "`{command}`: {said}");
   }
+  // And `nv git status`, which said the tree was clean (twenty-seventh round).
+  let said = text(&sh_with(&dir, "cd ws && $NV git status --short", ""));
+  assert!(said.contains("not recorded: README.md, docs/, pkg/ui/"), "{said}");
 }
 
 #[test]
@@ -1387,10 +1411,12 @@ fn what_a_reviewer_broke_in_a_fourth_round_stays_fixed() {
   // A pipe in the tree is not a file: nothing waits on it.
   ok(&dir, "mkfifo pipe && $NV status . --unrecorded >/dev/null 2>&1 && $NV snapshot . >/dev/null; rm pipe");
   // A file that may not be read does not stop the others from being recorded.
-  ok(&dir, "echo s > secret.txt && $NV snapshot . >/dev/null && chmod 000 secret.txt && echo more >> a.txt");
-  let said = ok(&dir, "$NV snapshot . 2>&1; chmod 644 secret.txt");
-  assert!(said.contains("may not be read"), "{said}");
-  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  if permissions_bind() {
+    ok(&dir, "echo s > secret.txt && $NV snapshot . >/dev/null && chmod 000 secret.txt && echo more >> a.txt");
+    let said = ok(&dir, "$NV snapshot . 2>&1; chmod 644 secret.txt");
+    assert!(said.contains("may not be read"), "{said}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  }
   // Two ways of looking at once is a command given wrongly.
   assert_eq!(code_of(&dir, "$NV snapshot . --recorded --tracked 2>/dev/null").0, 2);
   // One bit of the store flipped: nothing is restored from it, and verify says so.
@@ -1459,13 +1485,15 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   let store = String::from_utf8(std::fs::read(dir.join(".nv/workspace")).unwrap()).unwrap();
   let store = store.lines().find_map(|line| line.strip_prefix("store ")).map(|at| dir.join(at)).expect("a store");
   // A file that may not be read, and was never recorded as it is: a restore that would remove it is refused.
-  ok(&dir, "$NV mark . clean >/dev/null && rm b.txt && $NV mark . no-b >/dev/null && $NV restore . clean >/dev/null");
-  ok(&dir, "echo 'an edit nobody recorded' > b.txt && chmod 000 b.txt");
-  let (code, said) = code_of(&dir, "$NV restore . no-b 2>&1");
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("b.txt"), "{said}");
-  assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "an edit nobody recorded");
-  ok(&dir, "$NV restore . clean >/dev/null");
+  if permissions_bind() {
+    ok(&dir, "$NV mark . clean >/dev/null && rm b.txt && $NV mark . no-b >/dev/null && $NV restore . clean >/dev/null");
+    ok(&dir, "echo 'an edit nobody recorded' > b.txt && chmod 000 b.txt");
+    let (code, said) = code_of(&dir, "$NV restore . no-b 2>&1");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("b.txt"), "{said}");
+    assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "an edit nobody recorded");
+    ok(&dir, "$NV restore . clean >/dev/null");
+  }
   // A file the rules leave out, where a tracked file has to be written: refused, and the file stays.
   ok(
     &dir,
@@ -1477,10 +1505,12 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   assert!(said.contains(".env"), "{said}");
   assert_eq!(ok(&dir, "cat .env && rm .env .gitignore && $NV snapshot . >/dev/null; true"), "KEY=local-secret");
   // A directory that may not be listed is left out; the rest is looked at and recorded.
-  ok(&dir, "mkdir locked && echo l > locked/l.txt && $NV snapshot . >/dev/null && chmod 000 locked && echo more >> a.txt");
-  let said = ok(&dir, "$NV snapshot . 2>&1; $NV status . --unrecorded 2>/dev/null; chmod 755 locked");
-  assert!(said.contains("may not be listed") && !said.contains("D locked"), "{said}");
-  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  if permissions_bind() {
+    ok(&dir, "mkdir locked && echo l > locked/l.txt && $NV snapshot . >/dev/null && chmod 000 locked && echo more >> a.txt");
+    let said = ok(&dir, "$NV snapshot . 2>&1; $NV status . --unrecorded 2>/dev/null; chmod 755 locked");
+    assert!(said.contains("may not be listed") && !said.contains("D locked"), "{said}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  }
   // The store's ready copy of a file, with a byte changed: not what a restore writes, and verify says so.
   ok(
     &dir,
@@ -1727,27 +1757,29 @@ fn nothing_waits_for_ever() {
 #[test]
 fn what_a_ninth_reviewer_found_in_recording_stays_fixed() {
   let dir = workspace("ninth");
-  // A tracked directory that cannot be gone into: refused before anything is written.
-  ok(
-    &dir,
-    "mkdir -p e/d && echo v1 > e/d/a && $NV mark . x >/dev/null && echo v2 > e/d/a && echo v2 > a.txt && $NV mark . y >/dev/null && chmod 000 e && echo v3 > a.txt",
-  );
-  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
-  ok(&dir, "chmod 755 e");
-  assert_eq!(code, 2, "{said}");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
-  ok(&dir, "$NV restore . x >/dev/null");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
-  // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
-  // wrote what came before it, then stopped half-way.
-  ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
-  let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
-  ok(&dir, "chmod 755 e/d");
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("e/d"), "{said}");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
-  ok(&dir, "$NV restore . x >/dev/null");
-  assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  if permissions_bind() {
+    // A tracked directory that cannot be gone into: refused before anything is written.
+    ok(
+      &dir,
+      "mkdir -p e/d && echo v1 > e/d/a && $NV mark . x >/dev/null && echo v2 > e/d/a && echo v2 > a.txt && $NV mark . y >/dev/null && chmod 000 e && echo v3 > a.txt",
+    );
+    let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+    ok(&dir, "chmod 755 e");
+    assert_eq!(code, 2, "{said}");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v3\nv2", "nothing was written: {said}");
+    ok(&dir, "$NV restore . x >/dev/null");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+    // Fifteenth round: one that can be listed and not gone into (mode 644) as well: the restore
+    // wrote what came before it, then stopped half-way.
+    ok(&dir, "echo v4 > e/d/a && echo v4 > a.txt && $NV snapshot . >/dev/null && chmod 644 e/d");
+    let (code, said) = code_of(&dir, "$NV restore . x 2>&1");
+    ok(&dir, "chmod 755 e/d");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("e/d"), "{said}");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "v4\nv4", "nothing was written: {said}");
+    ok(&dir, "$NV restore . x >/dev/null");
+    assert_eq!(ok(&dir, "cat a.txt e/d/a"), "a1\nv1");
+  }
   // A file put back with a sync's markers in it is not committed.
   ok(&dir, "printf 'x\\n<<<<<<< yours\\nmine\\n=======\\ntheirs\\n>>>>>>> theirs\\n' > b.txt");
   let (code, said) = code_of(&dir, "$NV commit . 'with markers' 2>&1");
@@ -1926,13 +1958,15 @@ fn what_an_eleventh_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "test -s .nv/journal && tr '\\0' ' ' < .nv/journal; true"), "");
   // A file that may not be read, changed since the state gone back to: not recorded, so not
   // restored, and the restore says so instead of saying it is done. Reported, the same.
-  ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
-  for look in ["", "--recorded"] {
-    let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
-    assert_eq!(code, 2, "{look}: {said}");
-    assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
+  if permissions_bind() {
+    ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
+    for look in ["", "--recorded"] {
+      let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
+      assert_eq!(code, 2, "{look}: {said}");
+      assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
+    }
+    assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
   }
-  assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
   // The rules of what is left out that are not in the tree: a change to them is seen without a
   // report, and reporting one is not refused.
   ok(&dir, "$NV snapshot . >/dev/null; echo '*.log' > .nv/exclude && echo l > x.log && $NV snapshot . >/dev/null");
@@ -2858,4 +2892,477 @@ fn a_reported_path_beyond_a_link_answers_for_the_link() {
   ok(&dir, "mkdir real && echo r > real/f && $NV commit . 'real' >/dev/null && ln -s real via && echo r2 > real/f");
   ok(&dir, "$NV record . via/f && $NV snapshot . --recorded >/dev/null");
   assert_eq!(ok(&dir, "$NV since . '~1' --recorded"), "M real/f\nA via");
+}
+
+/// A restore cut short after a directory became a link to one outside the workspace: finished, it
+/// looks at the link and not at what it leads to (twenty-second round: the file beyond the link was
+/// read into the state said to keep what was on disk, and a restore and a commit published it).
+#[test]
+fn a_restore_finished_does_not_read_beyond_a_link() {
+  let root = fresh("restore-finish-link");
+  ok(&root, "mkdir elsewhere && echo outside > elsewhere/x.txt");
+  let dir = root.join("ws");
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "$NV git init -q -b main . && echo a1 > a.txt && mkdir d && echo x1 > d/x.txt && $NV git add -A && $NV git commit -q -m base");
+  let state = id_of(&ok(&dir, "echo a2 > a.txt && $NV snapshot ."));
+  ok(&dir, "rm -r d && ln -s ../elsewhere d");
+  let out = sh_with(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"), "");
+  assert!(common::killed(&out), "killed where the note is written: {:?} {}", out.status, text(&out));
+  let finished = ok(&dir, &format!("$NV restore . {state}"));
+  assert_eq!(ok(&dir, "cat d/x.txt"), "x1");
+  assert_eq!(ok(&root, "cat elsewhere/x.txt"), "outside", "nothing beyond the link was written");
+  // What was kept is the link, and nothing that was read through it.
+  let kept =
+    finished.split("kept as ").nth(1).map(|rest| rest.split_whitespace().next().unwrap().trim_end_matches(['.', ',', ')']).to_string());
+  for id in kept.into_iter().chain(ok(&dir, "$NV log . | awk '{print $3}'").lines().map(str::to_string)) {
+    let listed = sh_with(&dir, &format!("$NV since . {id} 2>&1; $NV git show {id}:d/x.txt 2>&1"), "");
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("outside"), "{id}: {}", text(&listed));
+    let back = sh_with(
+      &root,
+      &format!(
+        "rm -rf kept && $NV checkout ws/.nv/store {id} kept >/dev/null 2>&1 && {{ [ -L kept/d ] || cat kept/d/x.txt 2>/dev/null; }}"
+      ),
+      "",
+    );
+    assert_ne!(String::from_utf8_lossy(&back.stdout), "outside\n", "the state {id} holds what was beyond the link");
+  }
+}
+
+/// A command that only looks leaves a torn end of the store as it found it: only a command that
+/// appends may cut one (twenty-third round: `status` and `since` cut it as they wrote a tree).
+#[test]
+fn a_look_leaves_a_torn_end_of_the_store_as_it_was() {
+  let dir = workspace("look-torn");
+  ok(&dir, "$NV mark . m >/dev/null && mkdir -p e/f && echo new > e/f/g && $NV snapshot . >/dev/null");
+  let seg = dir.join(".nv/store/objects.seg");
+  let mut torn = std::fs::read(&seg).unwrap();
+  torn.extend_from_slice(b"TORN");
+  std::fs::write(&seg, &torn).unwrap();
+  for look in ["$NV status .", "$NV since . m", "$NV pending .", "$NV log ."] {
+    let _ = sh_with(&dir, &format!("{look} >/dev/null 2>&1"), "");
+    assert!(std::fs::read(&seg).unwrap() == torn, "`{look}` changed the store's segment");
+  }
+  // What it said is still what it says, and a command that records cuts the end.
+  assert!(ok(&dir, "$NV since . m").contains("e/f/g"));
+  ok(&dir, "echo more > a.txt && $NV snapshot . >/dev/null && $NV verify .nv/store");
+}
+
+/// A file saved while a snapshot looked (after it read the file, before it noted its times) was
+/// noted with the save's times and the bytes from before: taken as unchanged from then on, the
+/// edit was in no state and in no commit (twenty-third round).
+#[test]
+fn a_file_saved_while_a_snapshot_looks_is_seen_by_the_next() {
+  let dir = workspace("saved-while-looking");
+  ok(&dir, "echo first > a.txt && (NV_PAUSE_AT=snapshot-looked $NV snapshot . >/dev/null 2>&1 & sleep 1; echo second > a.txt; wait)");
+  ok(&dir, "$NV snapshot . >/dev/null 2>&1; true");
+  ok(&dir, "$NV commit . saved >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show HEAD:a.txt"), "second");
+}
+
+/// A link to a directory of the tree, there when the watcher started, was followed: the watcher
+/// watched the directory under the link's name too, and when the link went it stopped watching
+/// the directory. A file written there afterwards was reported by nobody, and `commit --recorded`
+/// left it out (twenty-third round). Links are watched as links.
+#[test]
+fn a_link_removed_does_not_blind_the_watcher_to_its_directory() {
+  let dir = workspace("watch-link-gone");
+  ok(&dir, "ln -s d l && $NV git add -A && $NV git commit -q -m link && $NV watch . --start >/dev/null");
+  ok(&dir, "sleep 0.3; rm l; sleep 0.3; echo new > d/new; sleep 0.3; $NV commit . w --recorded >/dev/null");
+  let _ = sh_with(&dir, "$NV watch . --stop", "");
+  assert_eq!(ok(&dir, "$NV git show --name-only --format= HEAD"), "d/new\nl");
+}
+
+/// Two names a file system that does not tell case apart takes for one are not committed side
+/// by side: the server refuses such a commit, and the workspace could push nothing after it
+/// (twenty-third round: `Case.txt` and `case.txt` in one commit, or `case.txt` beside a
+/// `Case.txt` committed before, were refused by every push until the commit was undone by hand).
+#[test]
+fn names_that_fold_together_are_refused_when_committed_not_when_pushed() {
+  let dir = workspace("fold-at-commit");
+  std::fs::write(dir.join("Case.txt"), "upper\n").unwrap();
+  if dir.join("case.txt").exists() {
+    eprintln!("this file system takes Case.txt and case.txt for one name: nothing to test");
+    return;
+  }
+  std::fs::write(dir.join("case.txt"), "lower\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . both");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("Case.txt") && said.contains("case.txt"), "{said}");
+  assert!(said.contains("Nothing was committed"), "{said}");
+  // One of them, and it is committed; then the other beside it is refused in turn.
+  std::fs::remove_file(dir.join("case.txt")).unwrap();
+  ok(&dir, "$NV commit . upper");
+  std::fs::write(dir.join("case.txt"), "lower\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . lower");
+  assert_ne!(code, 0, "{said}");
+  // And a directory beside one spelled otherwise.
+  std::fs::remove_file(dir.join("case.txt")).unwrap();
+  std::fs::create_dir(dir.join("D")).unwrap();
+  std::fs::write(dir.join("D/y.txt"), "y\n").unwrap();
+  let (code, said) = code_of(&dir, "$NV commit . dir");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("`D`") && said.contains("`d`"), "{said}");
+  // A change to a file that is already there is no new name, and is committed as before.
+  std::fs::remove_dir_all(dir.join("D")).unwrap();
+  std::fs::write(dir.join("Case.txt"), "changed\n").unwrap();
+  ok(&dir, "$NV commit . changed");
+}
+
+/// Twenty-fourth round: a snapshot killed once it was the head and before its index was written
+/// left nv believing in a new file the index never learnt of. Removed, it was never seen to go:
+/// `status` listed it, and every commit after it failed on its name.
+#[test]
+fn a_snapshot_killed_before_its_index_leaves_no_file_believed_in() {
+  let dir = workspace("snapshot-killed-index");
+  let (code, said) = code_of(&dir, "mkdir -p d/e && echo f > d/e/f.txt && NV_DIE_AT=snapshot-head-saved $NV snapshot .");
+  assert_ne!(code, 0, "{said}");
+  ok(&dir, "rm -r d/e && echo a2 > a.txt");
+  ok(&dir, "$NV commit . next >/dev/null");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+}
+
+/// A reviewer of the pull request: two snapshots killed one after the other before their index was
+/// written. The second noted only its own entries for the index to take, and the first's new file,
+/// which no look had saved to the index, was forgotten: removed, its going was never seen, and the
+/// commit after published it.
+#[test]
+fn two_snapshots_killed_before_their_index_forget_no_file() {
+  let dir = workspace("snapshots-killed-twice");
+  for name in ["xxxx", "yyyy"] {
+    let (code, said) =
+      code_of(&dir, &format!("echo {name} > {name} && $NV record . {name} && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded"));
+    assert_ne!(code, 0, "{said}");
+  }
+  ok(&dir, "rm xxxx && $NV commit . two >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt\nyyyy");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
+/// A reviewer of the pull request: a second snapshot killed after it noted what the index is to
+/// say and before the head moved left a note that names the snapshot the head did not become; the
+/// note of the first, which the head still is, was gone, and the first's new file was forgotten,
+/// its going never seen.
+#[test]
+fn a_second_snapshot_killed_before_the_head_moved_forgets_no_file() {
+  let dir = workspace("killed-before-head");
+  let (code, said) = code_of(&dir, "echo xxxx > xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  let (code, said) = code_of(&dir, "echo yyyy > yyyy && $NV record . yyyy && NV_DIE_AT=snapshot-ahead-noted $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "rm xxxx && $NV commit . three >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt\nyyyy");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
+/// A reviewer of the pull request, after the test above: the second snapshot changed the file the
+/// first had added (its removal), and the note it wrote kept nothing of the first's for that path.
+/// Killed before the head moved, the head was still the first snapshot, which has the file, and
+/// the index knew nothing of it: its removal was never seen, and the commit published it.
+#[test]
+fn a_second_snapshot_of_the_same_file_killed_before_the_head_moved_forgets_nothing() {
+  let dir = workspace("killed-before-head-same");
+  let (code, said) = code_of(&dir, "echo xxxx > xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  let (code, said) = code_of(&dir, "rm xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-ahead-noted $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "$NV commit . three >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
+/// Found hunting `a_command_killed_at_any_moment_leaves_a_workspace_that_works`: a snapshot killed
+/// after its head and before its index left the note of what the index is to say; the next
+/// snapshot found nothing new and kept the note, and the commit then moved the head off the
+/// commit the note is for. The index was the one from before the killed snapshot, and `status`
+/// called the files it had recorded changed.
+#[test]
+fn a_commit_after_a_killed_snapshot_and_nothing_new_leaves_nothing_changed() {
+  let dir = workspace("killed-then-nothing");
+  let (code, said) = code_of(&dir, "echo a2 >> a.txt && NV_DIE_AT=snapshot-head-saved $NV snapshot .");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "$NV snapshot . && $NV commit . after >/dev/null");
+  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert!(!dir.join(".nv/index-ahead").exists(), "the note outlived the head it was for");
+}
+
+/// A reviewer of the pull request: what a restore checks for conflict markers was read through a
+/// link. One to a FIFO waited for ever; one to `/dev/zero` grew until memory ran out. A link is
+/// looked at as a link.
+#[test]
+fn a_restore_does_not_read_through_a_link_for_markers() {
+  let dir = fresh("restore-link-fifo");
+  ok(&dir, "git init -q -b main seed && (cd seed && echo a > a && git add -A && git commit -q -m C) && $NV git clone -q seed ws");
+  let ws = dir.join("ws");
+  ok(&ws, "echo d > dfile && $NV commit . D >/dev/null && mkfifo ../fifo && ln -s \"$PWD/../fifo\" x && $NV mark . S >/dev/null");
+  let _ = code_of(&ws, "$NV restore . pushed");
+  // Stopped after 20 seconds by an alarm (`timeout` is not on macOS): 142 is a process SIGALRM ended.
+  let (code, said) = code_of(&ws, "perl -e 'alarm shift; exec @ARGV' 20 $NV restore . S");
+  assert_ne!(code, 142, "the restore waited on what the link points at: {said}");
+  assert_eq!(code, 0, "{said}");
+  assert!(ok(&ws, "ls -l x").contains("->"), "the link is back as a link");
+}
+
+/// Twenty-fourth round: a restore cut short before it wrote anything, a file the state has as it
+/// is edited meanwhile, and the restore finished: the edit was neither restored nor in any state,
+/// though the restore said what was on disk was kept. Finishing records it, as beginning would.
+#[test]
+fn an_edit_made_while_a_restore_was_cut_short_is_kept() {
+  let dir = workspace("restore-cut-edit");
+  ok(&dir, "echo a2 > a.txt && $NV mark . s1 >/dev/null && echo a3 > a.txt && $NV mark . s2 >/dev/null");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . s1");
+  ok(&dir, "echo edited meanwhile > b.txt");
+  ok(&dir, "$NV restore . s1 >/dev/null");
+  assert_eq!(ok(&dir, "cat a.txt b.txt"), "a2\nedited meanwhile", "the restore puts back the state's files, and leaves the edit");
+  let named = ok(&dir, "$NV log . | awk '{print $3}' | sort -u");
+  let mut found = false;
+  for (n, id) in named.lines().enumerate() {
+    // A destination of this run's own, and the checkout's word that it made it, before what is in
+    // it counts (a review of the pull request: a directory left by an earlier run was refused,
+    // and its stale file read as found).
+    let to = format!("../restore-cut-co-{}-{n}", std::process::id());
+    let back = sh_with(
+      &dir,
+      &format!("rm -rf {to} && $NV checkout .nv/store {id} {to} >/dev/null 2>&1 && cat {to}/b.txt; s=$?; rm -rf {to}; exit $s"),
+      "",
+    );
+    if back.status.success() && String::from_utf8_lossy(&back.stdout) == "edited meanwhile\n" {
+      found = true;
+    }
+  }
+  assert!(found, "the edit is in a state the log names:\n{named}");
+}
+
+/// The twenty-seventh round: `nv fork` of a workspace whose store is inside it, killed while it
+/// copied, left its copy going on: files kept coming into the fork after the command was gone.
+/// Since the twenty-ninth, the copy is made beside the target and put there whole: killed, the
+/// target is not there, and the next fork clears what was left and is made.
+#[test]
+fn a_fork_killed_while_it_copies_stops_copying() {
+  let dir = fresh("fork-killed");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && for d in $(seq 0 39); do mkdir d$d && for f in $(seq 0 249); do echo $f > d$d/f$f; done; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  let said = ok(
+    &dir,
+    "($NV fork main copy >/dev/null 2>&1 & echo $! > pid; wait) & n=0; while [ ! -s pid ] || [ $(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l) -lt 200 ]; do n=$((n+1)); [ $n -gt 200000 ] && break; done; kill -9 $(cat pid); sleep 0.5; a=$(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l); sleep 1; b=$(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l); echo $a $b",
+  );
+  let counts: Vec<usize> = said.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+  assert_eq!(counts.len(), 2, "{said}");
+  assert_eq!(counts[0], counts[1], "files kept coming after the kill");
+  // On macOS the copy is one call (`clonefile`), made whole or not at all. Elsewhere it is copied
+  // file by file, and stops half way, beside the target.
+  if cfg!(target_os = "linux") {
+    assert!(counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
+    assert!(!dir.join("copy").exists(), "a fork killed is not at its name");
+  } else if dir.join("copy").exists() {
+    // The one call can be done, and the fork put at its name, before the kill reaches it: then
+    // it is a whole workspace, and is taken away to fork there again.
+    ok(&dir, "$NV status copy >/dev/null && rm -rf copy");
+  }
+  // Forking there again clears what was left, and makes the fork.
+  ok(&dir, "rm -f pid && $NV fork main copy >/dev/null && $NV status copy >/dev/null");
+  assert_eq!(ok(&dir, "ls -a | grep -c nv-fork || true"), "0");
+}
+
+/// A review of the pull request: the note of a push that landed, kept after its catching up was
+/// refused, outlived `nv remote` to another ref. There it hid the commit from `nv pending`, though
+/// the new ref had never seen it. A ref of its own is asked about afresh.
+#[test]
+fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another() {
+  let dir = workspace("landed-other-ref");
+  ok(&dir, "echo c > c.txt && $NV commit . c >/dev/null");
+  ok(&dir, "awk '/^base /{print $2}' .nv/workspace > .nv/landed-apart");
+  assert!(ok(&dir, "$NV pending .").contains("nothing committed here"), "the note stands for what landed");
+  ok(&dir, "$NV remote . http://127.0.0.1:9/o/elsewhere main >/dev/null");
+  let pending = ok(&dir, "$NV pending .");
+  assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
+  assert!(!dir.join(".nv/landed-apart").exists());
+}
+
+/// A review of the pull request, after the test above: killed once the workspace followed the new
+/// ref and before the note went, the note of what landed on the old one hid the commit from
+/// `pending` on the new one. The note names the ref it is of.
+#[test]
+fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another_after_a_kill() {
+  let dir = workspace("landed-other-ref-killed");
+  ok(&dir, "echo c > c.txt && $NV commit . c >/dev/null");
+  ok(&dir, "awk '/^base /{print $2}' .nv/workspace > .nv/landed-apart");
+  assert!(ok(&dir, "$NV pending .").contains("nothing committed here"), "the note stands for what landed");
+  // Its code said by the shell, which waits for it (one that runs it in its own place is killed with it).
+  let (_, said) = code_of(&dir, "NV_DIE_AT=remote-set $NV remote . http://127.0.0.1:9/o/elsewhere main; echo \"exit $?\"");
+  assert!(said.contains("exit 137"), "killed where it was meant to be: {said}");
+  let pending = ok(&dir, "$NV pending .");
+  assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
+}
+
+/// A review of the pull request: a file saved while a restore was writing was kept before it was
+/// written over, but the restore's note still named the state from before; killed after, the
+/// restore finished from the note said that older state was what it kept, and the edit was in
+/// none it named. The note names the state that has the edit.
+#[test]
+fn a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept() {
+  let dir = workspace("restore-late-edit-killed");
+  ok(&dir, "echo a2 > a.txt && $NV mark . s1 >/dev/null && echo a3 > a.txt && $NV mark . s2 >/dev/null");
+  let _ = code_of(
+    &dir,
+    "(NV_PAUSE_AT=restore-noted NV_DIE_AT=restore-written $NV restore . s1 >/dev/null 2>&1 & sleep 1; echo late > a.txt; wait)",
+  );
+  assert_eq!(ok(&dir, "cat a.txt"), "a2", "the restore wrote over the edit, and was killed after");
+  let said = ok(&dir, "$NV restore . s1 2>&1");
+  let kept = said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect(&said).to_string();
+  let to = format!("../late-edit-kept-{}", std::process::id());
+  let shown = ok(&dir, &format!("rm -rf {to} && $NV checkout .nv/store {kept} {to} >/dev/null && cat {to}/a.txt; rm -rf {to}"));
+  assert_eq!(shown, "late", "the state the restore says it kept has the edit: {said}");
+}
+
+/// Twenty-ninth round: a commit whose write of the index's log failed part-way (a full disk,
+/// here a limit on how long a file may grow) left the part it wrote, and the next command
+/// appended after it. Torn after five bytes, the record after it was read as a path nobody had
+/// (`D "\002\010\000\000\000d/f"`) and every later commit refused it; torn after three, the
+/// records after it were not read and a committed file was called changed. A write that fails
+/// leaves the log as it was, and one torn by a kill is cut by the next that appends.
+#[test]
+fn an_index_write_that_fails_part_way_leaves_the_log_as_it_was() {
+  if code_of(Path::new("."), "python3 -c 'import resource'").0 != 0 {
+    return;
+  }
+  for torn in [3, 5, 40] {
+    let dir = workspace(&format!("index-torn-{torn}"));
+    // Each edit older than 20 ms when it is committed, as on a slower machine (macOS in CI): then
+    // nothing is left in doubt for the next look to note, and the first write of the commit below
+    // would be its new content's, to the store, not the index's.
+    ok(&dir, "for k in 1 2 3 4 5 6; do echo v$k >> a.txt; sleep 0.05; $NV commit . c$k > /dev/null; done");
+    let limited = format!(
+      "n=$(wc -c < .nv/index.log) && python3 -c 'import resource, os, signal, sys; L = int(sys.argv[1]); \
+       signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (L, L)); \
+       os.execv(sys.argv[2], sys.argv[2:])' $((n + {torn})) $NV commit . torn"
+    );
+    // A file whose time alone changed is read by the commit's look and noted as it is, and that
+    // note is the first thing the commit writes, wherever the machine's timing left the last one.
+    let (code, said) = code_of(&dir, &format!("touch -t 200101010000 a.txt && echo again >> b.txt && {limited}"));
+    assert_ne!(code, 0, "the limit was meant to stop the write ({torn}): {said}");
+    assert!(said.contains("cannot write the workspace index"), "{said}");
+    ok(&dir, "echo more >> d/x.txt && $NV commit . next");
+    assert_eq!(ok(&dir, "$NV status . | { grep -v '^looked' || true; }"), "", "torn after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git diff --stat"), "", "torn after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git show --stat --format=%s HEAD | grep -v '^ [0-9]* file'"), "next\n\n b.txt   | 1 +\n d/x.txt | 1 +");
+    // Torn by a kill, which nothing cuts back: the next command that appends cuts it.
+    let log = std::fs::read(dir.join(".nv/index.log")).unwrap();
+    let mut torn_log = log.clone();
+    torn_log.extend_from_slice(&[2, 8, 0, 0, 0, b'd', b'/', b'f'][..torn.min(8)]);
+    std::fs::write(dir.join(".nv/index.log"), &torn_log).unwrap();
+    ok(&dir, "echo last >> a.txt && $NV commit . last && echo later >> b.txt && $NV commit . later");
+    assert_eq!(ok(&dir, "$NV status . | { grep -v '^looked' || true; }"), "", "torn by a kill after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git diff --stat"), "", "torn by a kill after {torn} bytes");
+  }
+}
+
+/// Twenty-ninth round: a fork killed while it linked the store's files left a workspace whose
+/// store was not one, and `nv fork` again said only that the directory existed. A fork is made
+/// beside its target and put there whole: killed, it leaves no target, and the next fork there
+/// clears what it left and is made.
+#[test]
+fn a_fork_killed_before_it_is_done_leaves_nothing_at_its_name() {
+  let dir = workspace("fork-killed-whole");
+  let _ = std::fs::remove_dir_all(dir.parent().unwrap().join("fork-killed-whole-copy"));
+  ok(&dir, "echo edit >> a.txt");
+  let (code, said) = code_of(&dir, "NV_DIE_AT=fork-made $NV fork . ../fork-killed-whole-copy");
+  assert_ne!(code, 0, "{said}");
+  let copy = dir.parent().unwrap().join("fork-killed-whole-copy");
+  assert!(!copy.exists(), "nothing at the name of a fork that was killed");
+  let left: Vec<String> = std::fs::read_dir(dir.parent().unwrap())
+    .unwrap()
+    .flatten()
+    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+    .filter(|name| name.starts_with(".fork-killed-whole-copy.nv-fork-"))
+    .collect();
+  assert!(!left.is_empty(), "what it was making is beside, under a name that says what it is: {left:?}");
+  ok(&dir, "$NV fork . ../fork-killed-whole-copy");
+  assert_eq!(ok(&copy, "cat a.txt && $NV status . | head -1"), "a1\nedit\nM a.txt");
+  assert!(
+    !std::fs::read_dir(dir.parent().unwrap())
+      .unwrap()
+      .flatten()
+      .any(|e| e.file_name().to_string_lossy().starts_with(".fork-killed-whole-copy.nv-fork-")),
+    "what the killed fork left is cleared by the next"
+  );
+  let _ = std::fs::remove_dir_all(&copy);
+}
+
+/// Twenty-ninth round: with nothing watching the workspace, `nv pending --wait` said "settled:
+/// what is recorded is committed" of a workspace with an edit on disk that was neither recorded
+/// nor committed; docs/agents.md says it says whether what is on disk is committed. Unwatched,
+/// it looks at the disk, and says what is there that is not recorded.
+#[test]
+fn waiting_unwatched_says_what_on_disk_is_not_recorded() {
+  let dir = workspace("wait-unwatched");
+  ok(
+    &dir,
+    "printf '[checks.unit]\\nrun = \"true\"\\ntimeout = 30\\n\\n[commit]\\neach = true\\n' > nv.toml && $NV commit . conditions >/dev/null && $NV trust . >/dev/null",
+  );
+  let waited = ok(&dir, "$NV pending . --wait");
+  assert!(waited.ends_with("settled: what is recorded is committed"), "{waited}");
+  ok(&dir, "echo 2 >> a.txt");
+  let waited = ok(&dir, "$NV pending . --wait");
+  assert!(!waited.contains("is committed"), "{waited}");
+  assert!(waited.contains("not recorded") && waited.contains("M a.txt") && waited.contains("nv snapshot"), "{waited}");
+}
+
+/// Thirtieth round: forks killed while they copied left `.<name>.nv-fork-<pid>` beside the target,
+/// and the next fork there, to the same name, left them all, a partial copy of the build output in
+/// each. Their processes were dead, but not yet reaped (a parent killed with them, and nothing at
+/// the top of the machine to reap orphans): a process that has ended is gone, whoever has yet to
+/// hear of it. One that is running keeps what it is making.
+#[test]
+fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
+  let dir = workspace("fork-zombie");
+  let parent = dir.parent().unwrap().to_path_buf();
+  let copy = parent.join("fork-zombie-copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  // A process that has ended and that this test does not reap yet.
+  let mut ended = std::process::Command::new("true").spawn().unwrap();
+  let pid = ended.id();
+  let dead = parent.join(format!(".fork-zombie-copy.nv-fork-{pid}"));
+  // And one that is running.
+  let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+  let alive = parent.join(format!(".fork-zombie-copy.nv-fork-{}", running.id()));
+  for left in [&dead, &alive] {
+    std::fs::create_dir_all(left.join("files/target")).unwrap();
+    std::fs::write(left.join("forking"), "a fork of somewhere\n").unwrap();
+    std::fs::write(left.join("files/target/obj.o"), "half a copy").unwrap();
+  }
+  // Ended, as far as the file system of processes says.
+  for _ in 0..1000 {
+    let state = if cfg!(target_os = "linux") {
+      std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().rsplit(") ").next().unwrap_or("").to_string()
+    } else {
+      let ps = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+      String::from_utf8_lossy(&ps.stdout).trim().to_string()
+    };
+    if state.starts_with('Z') {
+      break;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+  }
+  ok(&dir, "$NV fork . ../fork-zombie-copy >/dev/null");
+  let dead_left = dead.exists();
+  let alive_left = alive.exists();
+  let _ = ended.wait();
+  let _ = running.kill();
+  let _ = running.wait();
+  let _ = std::fs::remove_dir_all(&alive);
+  let _ = std::fs::remove_dir_all(&dead);
+  let _ = std::fs::remove_dir_all(&copy);
+  assert!(!dead_left, "what a fork that ended left is cleared by the next");
+  assert!(alive_left, "what a fork still running is making is left to it");
+  // A directory under the name is not what a killed fork leaves, which leaves nothing there, and
+  // is not said to be (thirtieth round).
+  std::fs::create_dir_all(&copy).unwrap();
+  let (code, said) = code_of(&dir, "$NV fork . ../fork-zombie-copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("already exists") && !said.contains("killed"), "{said}");
 }

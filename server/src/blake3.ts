@@ -77,5 +77,5 @@ export function hashing(module: WebAssembly.Module) {
   };
   const blobHasher = () => hasherOf(KIND_BLOB);
   const blobId = (bytes: Uint8Array) => objectId(KIND_BLOB, bytes);
-  return { hash, objectId, blobHasher, blobId, memoryBytes: () => wasm.memory.buffer.byteLength };
+  return { hash, hasher: create, objectId, blobHasher, blobId, memoryBytes: () => wasm.memory.buffer.byteLength };
 }

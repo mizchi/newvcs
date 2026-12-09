@@ -21,6 +21,37 @@ export type Merger = {
 
 const encoder = new TextEncoder();
 
+/// The most lines the server merges by union for one push: each path's largest side, once for
+/// each commit of the chain that changes it. A merge costs more than its lines (twenty-third
+/// round: four files of 131,000 lines, changed every second and third line, took 10 s, and the
+/// repository waited); 32,768 of them took 116 ms in node 22's WebAssembly on a 4-core Linux VM.
+/// More is the writer's to merge, by a sync, as a file too large is.
+export const MERGE_PUSH_LINES = 32_768;
+
+type Planned = { base: string | null; theirs: string; chain: (string | null)[] };
+
+/// How often a path is merged: once for each commit of the chain that changes it. One that does
+/// not (`null`) merges nothing (round 28: a path changed in one of 90 commits counted 90 times).
+const merges = (p: Planned) => p.chain.reduce((n, id) => n + (id === null ? 0 : 1), 0);
+
+/// How many lines a union merge of these paths goes over, as `MERGE_PUSH_LINES` counts them.
+export function mergeLines(paths: Planned[], of: (id: string) => Uint8Array): number {
+  const lines = (id: string | null) => {
+    if (id === null) return 0;
+    let n = 1;
+    for (const byte of of(id)) if (byte === 10) n++;
+    return n;
+  };
+  return paths.reduce((n, p) => n + merges(p) * Math.max(...[p.base, p.theirs, ...p.chain].map(lines)), 0);
+}
+
+/// And how many bytes, each content as large as `size` says (unpacked): each path's largest side,
+/// once for each commit that changes it.
+export function mergeBytes(paths: Planned[], size: Map<string, number>): number {
+  const bytes = (id: string | null) => (id === null ? 0 : (size.get(id) ?? 0));
+  return paths.reduce((n, p) => n + merges(p) * Math.max(...[p.base, p.theirs, ...p.chain].map(bytes)), 0);
+}
+
 export function merging(module: WebAssembly.Module): Merger {
   const wasm = new WebAssembly.Instance(module).exports as unknown as Compiled;
   // Memory grows as the merge allocates: a view is taken afresh each time it is used.

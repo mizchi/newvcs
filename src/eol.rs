@@ -1,5 +1,6 @@
 //! Line endings, as `.gitattributes` asks for them: `text`, `text=auto`,
-//! `eol=lf`, `eol=crlf`, `-text` and `binary`. A file whose rules say CRLF
+//! `eol=lf`, `eol=crlf`, `-text` and `binary`, and the older `crlf`, `-crlf` and
+//! `crlf=input` (thirtieth round: passed over, and other bytes stored). A file whose rules say CRLF
 //! is written to a workspace with CRLF and read back as LF, so that what is
 //! stored is what Git would store. Where Git shares the directory, its own
 //! `.git/info/attributes` and the user's attributes file are asked as well,
@@ -7,8 +8,9 @@
 //!
 //! The attribute files are parsed and their patterns matched by gitoxide
 //! (`gix-attributes`, `gix-glob`). Which rule wins and what it does to the
-//! bytes is here, after Git's `convert.c`, for a repository with
-//! `core.autocrlf` unset on a system whose own line ending is LF.
+//! bytes is here, after Git's `convert.c`, on a system whose own line ending
+//! is LF. For a workspace of Git's, `core.autocrlf` and `core.eol` are read as
+//! Git reads them (`configured`); for one of nv's alone, neither is.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,11 +49,13 @@ enum Said {
   Other,
 }
 
-/// An attribute that bears on line endings: `text`, `eol`, or a macro that may set them.
+/// An attribute that bears on line endings: `text`, `eol`, `crlf` (Git's older spelling of
+/// `text`, asked where `text` says nothing Git understands), or a macro that may set them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Name {
   Text,
   Eol,
+  Crlf,
   /// A macro, by its place in `Macros`.
   Macro(usize),
 }
@@ -98,6 +102,7 @@ impl Macros {
       let name = match assignment.name.as_str() {
         "text" => Name::Text,
         "eol" => Name::Eol,
+        "crlf" => Name::Crlf,
         other => match self.names.iter().position(|n| n == other) {
           Some(at) => Name::Macro(at),
           None => continue,
@@ -108,8 +113,8 @@ impl Macros {
         StateRef::Unset => Said::Unset,
         StateRef::Unspecified => Said::Unspecified,
         StateRef::Value(value) => match (name, value.as_bstr().as_bytes()) {
-          (Name::Text, b"auto") => Said::Auto,
-          (Name::Text, b"input") => Said::Input,
+          (Name::Text | Name::Crlf, b"auto") => Said::Auto,
+          (Name::Text | Name::Crlf, b"input") => Said::Input,
           (Name::Eol, b"crlf") => Said::Crlf,
           (Name::Eol, b"lf") => Said::Lf,
           _ => Said::Other,
@@ -146,6 +151,7 @@ fn rules(bytes: &[u8], macros: &Macros) -> Vec<Rule> {
 struct Filled {
   text: Option<Said>,
   eol: Option<Said>,
+  crlf: Option<Said>,
   /// The macros said, by place: the first 64 in bits, more in a list made when there are any.
   macros: u64,
   more: Vec<usize>,
@@ -156,6 +162,7 @@ impl Filled {
     match name {
       Name::Text => self.text.is_some(),
       Name::Eol => self.eol.is_some(),
+      Name::Crlf => self.crlf.is_some(),
       Name::Macro(at) if at < 64 => self.macros & (1 << at) != 0,
       Name::Macro(at) => self.more.contains(&at),
     }
@@ -168,6 +175,7 @@ impl Filled {
     match name {
       Name::Text => self.text = Some(said),
       Name::Eol => self.eol = Some(said),
+      Name::Crlf => self.crlf = Some(said),
       Name::Macro(at) => {
         if at < 64 {
           self.macros |= 1 << at;
@@ -195,6 +203,8 @@ pub struct Eols {
   macros: Option<Macros>,
   /// What a file no rule speaks of is: as it is, unless Git's `core.autocrlf` says otherwise.
   otherwise: How,
+  /// Whether a file the rules call text, and give no `eol`, is written with CRLF (`configured`).
+  text_crlf: bool,
   /// The rules of the files that are not of the tree, where Git shares the directory: Git's own
   /// (`.git/info/attributes`), asked before the tree's with the path from the top, and the
   /// user's (`core.attributesFile`), asked after them. Read when the top file is.
@@ -204,6 +214,10 @@ pub struct Eols {
   from_index: Option<FromIndex>,
   /// Whether each stored content asked about is text with CRLF in it (`stored_crlf`).
   crlf_stored: HashMap<crate::Id, bool>,
+  /// For what comes out to the files (`of_checkout`): the index is asked before the disk, as Git
+  /// asks it when it checks files out, with the `.gitattributes` the move itself sets, by their
+  /// directories (`None`, one the move takes out of the index).
+  checkout: Option<HashMap<Vec<u8>, Option<crate::Id>>>,
 }
 
 /// A `.gitattributes` gone from the disk is read from the index, as Git reads the attributes of
@@ -216,6 +230,22 @@ struct FromIndex {
   opened: Option<(crate::index::Index, crate::gitcli::Staged)>,
   /// What `nv git` staged, alone: read when a file with CRLF in it is first stored by `text=auto`.
   staged: Option<crate::gitcli::Staged>,
+  /// The store, once a file was found in the index: opened once for every file read from it.
+  contents: Option<crate::store::Store>,
+}
+
+/// The `.gitattributes` of a directory as the index has it, for what reads the attributes of
+/// the working tree and falls back to the index where the disk has none, as Git does for a diff.
+pub struct AttributesInIndex(FromIndex);
+
+impl AttributesInIndex {
+  pub fn of_workspace(root: &Path, store: &Path) -> Self {
+    AttributesInIndex(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None, contents: None })
+  }
+
+  pub fn read(&mut self, dir: &[u8]) -> Option<Vec<u8>> {
+    self.0.read(dir)
+  }
 }
 
 impl FromIndex {
@@ -237,8 +267,14 @@ impl FromIndex {
     if entry.mode != 0o100644 && entry.mode != 0o100755 {
       return None;
     }
-    let mut store = crate::store::Store::open(&self.store).ok()?;
-    store.get(&entry.id).ok()?.map(|bytes| bytes.to_vec())
+    self.blob(&entry.id)
+  }
+
+  fn blob(&mut self, id: &crate::Id) -> Option<Vec<u8>> {
+    if self.contents.is_none() {
+      self.contents = crate::store::Store::open(&self.store).ok();
+    }
+    self.contents.as_mut()?.get(id).ok()?.map(|bytes| bytes.to_vec())
   }
 }
 
@@ -256,32 +292,42 @@ fn beyond(root: &Path) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-/// What `core.autocrlf` of the Git repository in `root`, if there is one, makes of a file with no rule.
-fn configured(root: &Path) -> How {
-  static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, How>>> = std::sync::OnceLock::new();
+/// What the configuration of the Git repository in `root`, if there is one, makes of line
+/// endings: what `core.autocrlf` makes of a file with no rule, and whether a file the rules call
+/// text (`text`, `text=auto`) and give no `eol` is written with CRLF, as Git's
+/// `text_eol_is_crlf` decides: where `core.autocrlf` is true, or where it is neither true nor
+/// `input` and `core.eol` is `crlf` (twenty-eighth round: such a file was written with LF).
+fn configured(root: &Path) -> (How, bool) {
+  static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (How, bool)>>> = std::sync::OnceLock::new();
   if !crate::colocated::as_git(root) {
-    return How::AsIs;
+    return (How::AsIs, false);
   }
   let mut known = KNOWN.get_or_init(Default::default).lock().expect("not poisoned");
-  *known.entry(root.to_path_buf()).or_insert_with(|| match crate::git::config_value(root, "core", "autocrlf").as_deref() {
-    Some("true") => How::Text { auto: true, crlf: true },
-    Some("input") => How::Text { auto: true, crlf: false },
-    _ => How::AsIs,
+  *known.entry(root.to_path_buf()).or_insert_with(|| {
+    let autocrlf = crate::git::config_value(root, "core", "autocrlf");
+    match autocrlf.as_deref().map(str::trim) {
+      Some(value) if value.eq_ignore_ascii_case("input") => (How::Text { auto: true, crlf: false }, false),
+      Some(value) if crate::git::config_bool(value) == Some(true) => (How::Text { auto: true, crlf: true }, true),
+      _ => (How::AsIs, crate::git::config_value(root, "core", "eol").is_some_and(|eol| eol.trim().eq_ignore_ascii_case("crlf"))),
+    }
   })
 }
 
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {
+    let (otherwise, text_crlf) = configured(root);
     Eols {
       root: Some(root.to_path_buf()),
       dirs: HashMap::new(),
       macros: None,
-      otherwise: configured(root),
+      otherwise,
+      text_crlf,
       above: Vec::new(),
       below: Vec::new(),
       from_index: None,
       crlf_stored: HashMap::new(),
+      checkout: None,
     }
   }
 
@@ -289,7 +335,17 @@ impl Eols {
   /// the disk is read from the index (`FromIndex`).
   pub fn of_workspace(root: &Path, store: &Path) -> Self {
     let mut eols = Eols::of_worktree(root);
-    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None });
+    eols.from_index = Some(FromIndex { root: root.to_path_buf(), store: store.to_path_buf(), opened: None, staged: None, contents: None });
+    eols
+  }
+
+  /// The rules by which a move of the workspace writes its files, as Git's checkout reads them:
+  /// the `.gitattributes` of the index the move leaves first (`moving`, those the move sets, by
+  /// directory; then what the index has now), and the disk's only where the index has none
+  /// (twenty-sixth round: a switch wrote a file by an edit of the attributes not committed).
+  pub fn of_checkout(root: &Path, store: &Path, moving: HashMap<Vec<u8>, Option<crate::Id>>) -> Self {
+    let mut eols = Eols::of_workspace(root, store);
+    eols.checkout = Some(moving);
     eols
   }
 
@@ -303,10 +359,12 @@ impl Eols {
       dirs,
       macros: Some(macros),
       otherwise: How::AsIs,
+      text_crlf: false,
       above: Vec::new(),
       below: Vec::new(),
       from_index: None,
       crlf_stored: HashMap::new(),
+      checkout: None,
     }
   }
 
@@ -367,9 +425,17 @@ impl Eols {
   fn read(&mut self, dir: &[u8]) {
     let Some(root) = self.root.clone() else { return };
     let from_index = &mut self.from_index;
+    let checkout = &self.checkout;
     let mut file = |dir: &[u8]| {
-      crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"))
-        .or_else(|| from_index.as_mut().and_then(|from| from.read(dir)))
+      let disk = || crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
+      match checkout {
+        Some(moving) => match moving.get(dir) {
+          Some(Some(id)) => from_index.as_mut().and_then(|from| from.blob(id)).or_else(disk),
+          Some(None) => disk(),
+          None => from_index.as_mut().and_then(|from| from.read(dir)).or_else(disk),
+        },
+        None => disk().or_else(|| from_index.as_mut().and_then(|from| from.read(dir))),
+      }
     };
     if self.macros.is_none() {
       let top = file(b"").unwrap_or_default();
@@ -411,7 +477,10 @@ impl Eols {
     if let (false, Some(macros)) = (self.above.is_empty(), &self.macros) {
       ask(&self.above, path, &mut filled, macros);
     }
-    while !(filled.text.is_some() && filled.eol.is_some()) {
+    // `text` that says something Git understands is the answer; anything else (nothing, `!text`,
+    // a value Git does not know) is `crlf`'s to answer, as in Git's `convert_attrs`.
+    let decided = |said: Option<Said>| matches!(said, Some(Said::Set | Said::Unset | Said::Auto | Said::Input));
+    while !(filled.eol.is_some() && (decided(filled.text) || filled.crlf.is_some())) {
       let (dir, relative) = match ends.pop() {
         Some(end) => (&path[..end], &path[end + 1..]),
         None => (&path[..0], path),
@@ -429,24 +498,18 @@ impl Eols {
       Some(Said::Lf) => Some(false),
       _ => None,
     };
-    match (filled.text, crlf) {
+    let text = if decided(filled.text) { filled.text } else { filled.crlf.filter(|said| decided(Some(*said))) };
+    match (text, crlf) {
       (Some(Said::Unset), _) => How::AsIs,
-      (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(false) },
-      (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
-      (Some(Said::Input), _) => How::Text { auto: false, crlf: false },
+      (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(self.text_crlf) },
+      (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(self.text_crlf) },
+      // `text=input` (or `crlf=input`) is LF in a workspace, unless `eol` says otherwise.
+      (Some(Said::Input), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
       // `eol` alone makes a file text.
       (_, Some(crlf)) => How::Text { auto: false, crlf },
       _ => self.otherwise,
     }
   }
-}
-
-/// Whether `.gitattributes` gives a path Git's `union` merge (`merge=union`): where both sides
-/// changed the same lines, the lines of both are kept, ours first, and the file is merged. Read
-/// from the files on disk, as Git reads them in a working tree, and only for a path that is
-/// being merged: not part of looking at what changed, which this would slow.
-pub fn merges_by_union(root: &Path, path: &[u8]) -> bool {
-  crate::union::is_union(|dir| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")), path)
 }
 
 #[derive(Default)]
@@ -584,7 +647,8 @@ mod tests {
       assert_eq!(e.how(path), How::AsIs, "{}", String::from_utf8_lossy(path));
     }
     assert_eq!(e.how(b"a.b2"), How::Text { auto: false, crlf: false });
-    assert_eq!(e.how(b"a.in"), How::Text { auto: false, crlf: false });
+    // `text=input` with `eol=crlf` is CRLF: `eol` decides, as in Git (case 136).
+    assert_eq!(e.how(b"a.in"), crlf);
     // A file below the top alone has rules, and no macro of its own making.
     let mut below = eols(&[("sub", "[attr]win text eol=crlf\n*.bat win\n*.txt eol=crlf\n")]);
     assert_eq!(below.how(b"sub/a.bat"), How::AsIs);

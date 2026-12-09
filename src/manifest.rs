@@ -11,7 +11,7 @@
 
 use crate::store::{Kind, Store};
 use crate::{Id, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MODE_DIR: u32 = 0o40000;
 pub const MODE_LINK: u32 = 0o120000;
@@ -177,7 +177,12 @@ fn reserved(name: &[u8]) -> bool {
         && trimmed[stem.len()] == b'~'
         && trimmed[stem.len() + 1..].iter().all(u8::is_ascii_digit)
     };
-    return trimmed.eq_ignore_ascii_case(b".git") || trimmed.eq_ignore_ascii_case(b".nv") || short(b"git") || short(b"nv");
+    return name == b"."
+      || name == b".."
+      || trimmed.eq_ignore_ascii_case(b".git")
+      || trimmed.eq_ignore_ascii_case(b".nv")
+      || short(b"git")
+      || short(b"nv");
   }
   reserved_folded(name)
 }
@@ -190,6 +195,10 @@ fn reserved_folded(name: &[u8]) -> bool {
   // (round 15: `.gıt/hooks/x` was taken where `git` and `gıt` were one name).
   let folded: String =
     text.chars().filter(|c| !hfs_ignorable(*c)).collect::<String>().nfkc().collect::<String>().to_lowercase().to_uppercase().to_lowercase();
+  // Nor the directory or its parent once folded, as `.git` is not (twenty-fifth round: `‥`).
+  if folded == "." || folded == ".." {
+    return true;
+  }
   let trimmed = folded.trim_end_matches(['.', ' ']);
   let short = |stem: &str| {
     trimmed
@@ -451,7 +460,17 @@ pub fn diff_keeping(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &Has
 /// `changes`, made on `root`, with every change to a whole directory opened
 /// into the files it sets and removes. For whoever has to touch the files.
 pub fn expand(store: &mut Store, root: Option<Id>, changes: &[Change]) -> Result<Vec<Change>> {
-  let mut out = Vec::with_capacity(changes.len());
+  let mut out: Vec<Change> = Vec::with_capacity(changes.len());
+  // The same change is not listed twice: a directory made a file lists the removals of its files
+  // beside it (`diff_keeping`), and opening the directory gives them again. A list of changes
+  // names a path once (`Commit::decode` refuses one that does not).
+  let mut listed: HashMap<Vec<u8>, Option<Entry>> = HashMap::new();
+  let mut list = |out: &mut Vec<Change>, path: Vec<u8>, entry: Option<Entry>| {
+    if listed.get(&path) != Some(&entry) {
+      listed.insert(path.clone(), entry);
+      out.push((path, entry));
+    }
+  };
   for (path, entry) in changes {
     let was = match root {
       Some(root) => lookup(store, root, path)?,
@@ -459,17 +478,17 @@ pub fn expand(store: &mut Store, root: Option<Id>, changes: &[Change]) -> Result
     };
     let (was_dir, now_dir) = (was.filter(Entry::is_dir).map(|e| e.id), entry.filter(Entry::is_dir).map(|e| e.id));
     if was_dir.is_none() && now_dir.is_none() {
-      out.push((path.clone(), *entry));
+      list(&mut out, path.clone(), *entry);
       continue;
     }
     // A file on either side is a change of its own; the directories are opened against each other.
     match (was.filter(|e| !e.is_dir()), entry.filter(|e| !e.is_dir())) {
-      (_, Some(file)) => out.push((path.clone(), Some(file))),
-      (Some(_), None) => out.push((path.clone(), None)),
+      (_, Some(file)) => list(&mut out, path.clone(), Some(file)),
+      (Some(_), None) => list(&mut out, path.clone(), None),
       (None, None) => {}
     }
     for (below, entry) in diff(store, was_dir, now_dir)? {
-      out.push(([path.as_slice(), b"/", below.as_slice()].concat(), entry));
+      list(&mut out, [path.as_slice(), b"/", below.as_slice()].concat(), entry);
     }
   }
   Ok(out)
@@ -676,6 +695,13 @@ mod tests {
     }
     for name in [&b"a:b"[..], b"a\\b", b"...", b"x.git", b"git"] {
       assert!(name_ok(name), "{:?} was refused", String::from_utf8_lossy(name));
+    }
+    // Twenty-fifth round: `.git` was held to Unicode compatibility folding, and `..` was not.
+    for name in ["\u{ff0e}\u{ff0e}", "\u{2024}\u{2024}", "\u{2025}", "\u{ff0e}", "\u{2024}", "a\\\u{2025}"] {
+      assert!(!name_ok(name.as_bytes()), "{name:?} was taken as a name");
+    }
+    for name in ["\u{2025}x", "\u{ff0e}\u{ff0e}\u{ff0e}", "x\u{ff0e}"] {
+      assert!(name_ok(name.as_bytes()), "{name:?} was refused");
     }
     for (one, other) in [(&b"a"[..], &b"a::$DATA"[..]), (b"a", b"a."), (b"a", b"a "), (b"a", b"A.")] {
       assert_eq!(fold_name(one), fold_name(other), "{:?} and {:?}", String::from_utf8_lossy(one), String::from_utf8_lossy(other));

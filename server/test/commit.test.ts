@@ -37,6 +37,16 @@ test("a commit that sets a file and something below it, or spells a change two w
   for (const [first, mode] of [["l", 0o120000], ["a", 0o100644], ["s", 0o160000]] as const) {
     assert.throws(() => decode(encode(commit([set(first, mode), set(`${first}/x`, 0o100644)]))), /below/);
   }
+  // Twenty-sixth round: a directory set whole is everything below it. `vend/A` and `vend/zz` set
+  // and `vend` set whole in one commit were taken: the server's tree had `vend` alone and a
+  // client's the files on top of it, and no removal the client made of what it saw was taken.
+  for (const below of [set("d/A", 0o100644), set("d/e/f", 0o120000), { path: text("d/x"), entry: null }]) {
+    for (const changes of [[set("d", 0o40000), below], [below, set("d", 0o40000)]]) {
+      assert.throws(() => decode(encode(commit(changes))), /below/, hex(changes[0]!.path));
+    }
+  }
+  assert.throws(() => decode(encode(commit([set("d", 0o40000), set("d/e", 0o40000)]))), /below/);
+  assert.doesNotThrow(() => decode(encode(commit([set("d", 0o40000), set("dd/x", 0o100644), set("e", 0o40000)]))));
   assert.doesNotThrow(() => decode(encode(commit([set("a", 0o100644), { path: text("a/x"), entry: null }]))));
   assert.doesNotThrow(() => decode(encode(commit([{ path: text("a"), entry: null }, set("a/x", 0o100644)]))));
   assert.doesNotThrow(() => decode(encode(commit([set("a", 0o100644), set("ab/x", 0o100644)]))));
@@ -65,6 +75,10 @@ test("the check of .git folds as the check of two names does, and both leave out
   // Round 15, the same as the end of `manifest::tests` on reserved names: `.gıt/hooks/x` was taken
   // where `d/git` and `d/gıt` were one name, and a link `x\u200c` was taken beside `x/f`.
   for (const name of [".g\u0131t", ".G\u0131T"]) assert.ok(!nameOk(text(name)), name);
+  // Twenty-fifth round: `.git` was held to Unicode compatibility folding, and `..` was not: `．．`,
+  // `․․` and `‥` are `..` to a program that folds them, also on the way to a file.
+  for (const name of ["\uff0e\uff0e", "\u2024\u2024", "\u2025", "\uff0e", "\u2024", "a\\\u2025"]) assert.ok(!nameOk(text(name)), name);
+  for (const name of ["\u2025x", "\uff0e\uff0e\uff0e", "x\uff0e"]) assert.ok(nameOk(text(name)), name);
   assert.ok(modulesLink(".g\u0131tmodules", 0o120000));
   for (const [one, other] of [["x", "x\u200c"], ["x", "\ufeffX"], ["git", "g\u0131t"], ["a\u202ab", "AB"], ["d/x", "d/x\u206a"]]) {
     assert.equal(folded(one!), folded(other!), `${one} and ${other}`);
@@ -170,4 +184,50 @@ test("a ref is taken beside another only where a file system folding case could 
   for (const [one, other] of [["main", "dev"], ["feat/x", "feat/y"], ["a/b", "ab"], ["Feat/x", "Feature/x"], ["a/B", "a/c/d"]]) {
     assert.equal(refBeside(one!, other!), null, `${one} beside ${other}`);
   }
+});
+
+test("a commit of deep paths costs its bytes, not their prefixes over again", () => {
+  // Twenty-second round: each directory on the way of each path was folded again from the root,
+  // 22 ms for a path of 512 parts, and two minutes of the server's time for a megabyte.
+  const t = new TextEncoder();
+  const id = new Uint8Array(32);
+  const rest = t.encode("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n");
+  const deep = (n: number, name: (i: number, j: number) => string) =>
+    encode({
+      parents: [],
+      rest,
+      changes: Array.from({ length: n }, (_, i) => {
+        let path = "";
+        for (let j = 0; path.length < 1010; j++) path += name(i, j) + "/";
+        return { path: t.encode((path + i.toString(36)).slice(0, 1024)), entry: { mode: 0o100644, id } };
+      }),
+    });
+  for (const [what, bytes] of [
+    ["one name, over and over", deep(400, () => "a")],
+    ["no name twice", deep(400, (i, j) => `${i.toString(36)}.${j.toString(36)}`)],
+  ] as const) {
+    const start = performance.now();
+    assert.equal(decode(bytes).changes.length, 400);
+    const ms = performance.now() - start;
+    assert.ok(ms < 5000, `${what}: ${bytes.length} bytes took ${ms.toFixed(0)} ms`);
+  }
+  // And the folding still finds two spellings of one directory deep down.
+  const twice = encode({
+    parents: [],
+    rest,
+    changes: [
+      { path: t.encode("a/".repeat(300) + "Dir/x"), entry: { mode: 0o100644, id } },
+      { path: t.encode("a/".repeat(300) + "dir/y"), entry: { mode: 0o100644, id } },
+    ],
+  });
+  assert.throws(() => decode(twice), /differ only in case/);
+  const below = encode({
+    parents: [],
+    rest,
+    changes: [
+      { path: t.encode("a/".repeat(300) + "f"), entry: { mode: 0o100644, id } },
+      { path: t.encode("a/".repeat(300) + "f/g"), entry: { mode: 0o100644, id } },
+    ],
+  });
+  assert.throws(() => decode(below), /a path and something below it/);
 });

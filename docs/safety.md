@@ -13,7 +13,7 @@ was meant, as one killed at any moment does.
 | --- | --- | --- | --- |
 | A lock another nv command holds (the workspace, the store, a commit still being made beside Git) | 60 s | `NV_LOCK_TIMEOUT` | exit 2, naming the lock; the command does not go ahead without it |
 | A server: making the connection / a request with no byte moving | 10 s / 60 s | `NV_HTTP_TIMEOUT` | the request fails, and the command with it |
-| A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was |
+| A commit Git makes for `nv commit` beside it, its hooks included | 300 s | `NV_GIT_TIMEOUT` | Git and everything it started are stopped; Git's index is as it was. nv stopped by SIGTERM, SIGINT or SIGHUP meanwhile interrupts Git, as a Ctrl-C at a terminal does, takes in whatever Git did, and then ends by the signal |
 | A merge driver on one file | 120 s | `NV_MERGE_DRIVER_TIMEOUT` | the driver and everything it started, in its process group or a session of its own, are stopped; nothing of the merge is taken from it. The same is done when nv itself is stopped by SIGTERM, SIGINT or SIGHUP, before nv ends |
 | One command, all of it | 1,800 s | `NV_TIMEOUT` | exit 124, as `timeout(1)` gives |
 | A command handed from `nv git` to Git and back (Git runs a hook, the hook runs `git`, which is nv) | 32 deep | | exit 128, saying that the `git` it hands to is nv itself |
@@ -31,6 +31,14 @@ The hand-overs are counted in the environment now, and the thirty-third is
 refused. `tools/git-shim/bin/git` was such a `git` unless whoever used it
 set `NV_REAL_GIT`, as the test harness does: it now looks for the next
 `git` on `PATH` after itself.
+
+What a hook of that commit leaves running in the background (`sleep 30 &`,
+its output not sent elsewhere) is not waited for, as `git commit` does not
+wait for it: what Git and its hooks say goes to files with no name in
+`.nv`, which the step reads as they grow and shows on as it comes. Until
+the thirtieth round it went to pipes, held open by the job, and the step
+waited 5 s for their end on every commit. Nor does the job die of a reader
+gone: the file it was given stays writable after the step has ended.
 
 A watcher (`nv watch <dir>`) is no command but a process that stays, and
 has no limit. A hook's write is noted before the hook waits for the
@@ -61,7 +69,12 @@ while the workspace is held, as all was.
 
 What a command said and could not write is how it ends: `nv: what the
 command said was not written, or not all of it`, with the system's
-reason, exit 2, and 128 under `nv git`, where Git ends so. A command
+reason, exit 2, and 128 under `nv git`, where Git ends so. A warning a
+command that changes things gives on stderr as part of its answer (beside
+Git, a path `nv commit` held back) is what it said too: written to a
+stderr that cannot take it, it is how the command ends, exit 2, with what
+was done kept (thirtieth round: `nv commit 2>/dev/full` ended 101, in a
+panic, before the commit was made). A command
 stopped at its time limit before it let go of the workspace has written
 none of what it found, and says that too. Stopped by a signal, it writes
 none of it and says nothing: part of a listing reads as all of one.

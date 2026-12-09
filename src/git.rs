@@ -39,11 +39,32 @@ pub fn git(repo: &Path) -> Command {
   ] {
     c.env_remove(name);
   }
+  // Nor does a pathspec mean to nv's own Git what the user's environment would have it mean:
+  // `check-ignore` refuses every magic but none (thirtieth round: with `GIT_LITERAL_PATHSPECS`,
+  // `nv commit` of a new file failed), and nv names paths, never patterns. The commit Git makes
+  // for nv gives these back, for the hooks it runs (`with_users_pathspecs`).
+  for name in PATHSPEC_ENV {
+    c.env_remove(name);
+  }
+  c
+}
+
+/// What the environment may say of how every pathspec is read.
+pub const PATHSPEC_ENV: [&str; 4] = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+
+/// Give a command made by `git` back what the user's environment says of pathspecs.
+pub fn with_users_pathspecs(c: &mut Command) -> &mut Command {
+  for name in PATHSPEC_ENV {
+    if let Some(value) = std::env::var_os(name) {
+      c.env(name, value);
+    }
+  }
   c
 }
 
 /// A value of Git's configuration for the repository in `root`, from where Git takes one and in
-/// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values), the repository's
+/// its order: the environment (`GIT_CONFIG_COUNT` and its keys and values, then
+/// `GIT_CONFIG_PARAMETERS`), the repository's
 /// `.git/config`, then the user's. Read from the files; no process is started. A file one of
 /// them includes (`include.path`, or `includeIf` where its condition holds) is read where it is
 /// named. The system's file is read last (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig`, as the Git
@@ -77,7 +98,7 @@ pub fn may_set_filters(root: &Path) -> bool {
 /// As `config_value`, with what nv keeps of its own for a workspace with no Git beside it
 /// (`own`) where Git has the repository's file: under the environment, over the user's files.
 pub fn configured(root: &Path, section: &str, key: &str, own: impl FnOnce() -> Option<String>) -> Option<String> {
-  config_env(root, section, key).or_else(own).or_else(|| config_files(root, section, key))
+  configured_as_given(root, section, key, own).map(|value| value.unwrap_or_else(|| "true".to_string()))
 }
 
 /// A key as `git config` takes one (`core.autocrlf`, `merge.<name>.driver`), as the section a
@@ -90,62 +111,40 @@ pub fn config_key(dotted: &str) -> Option<(String, &str)> {
   })
 }
 
+/// A value as Git reads a boolean (`git_parse_maybe_bool`): `true`, `yes`, `on` or a number other
+/// than nought, as Git reads a number (`1k` is one), is true; `false`, `no`, `off`, nought (`0k`)
+/// or nothing is false; anything else, blanks around a word included, is none.
+pub fn config_bool(value: &str) -> Option<bool> {
+  crate::gitconfig::maybe_bool(Some(value.as_bytes()))
+}
+
 fn home() -> Option<std::path::PathBuf> {
   std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
 
-/// A path as a configuration names one: `~/` is the user's home, and one that is not absolute
-/// is beside the file that names it (`beside`; the environment has no such place, and names
-/// nothing with one).
-fn config_path(named: &str, beside: Option<&Path>) -> Option<std::path::PathBuf> {
-  match named.strip_prefix("~/") {
-    Some(rest) => Some(home()?.join(rest)),
-    None if Path::new(named).is_absolute() => Some(named.into()),
-    None => Some(beside?.join(named)),
+/// A path of the configuration as Git's `interpolate_path` reads it: `~` up to the first slash
+/// is `HOME`, `~user` that user's home, and what follows is put after it as it is written
+/// (thirtieth round: `~//excl` was read as `/excl`). None where there is no such home, which Git
+/// fails to expand.
+pub fn expand_user(path: &str) -> Option<String> {
+  let Some(rest) = path.strip_prefix('~') else { return Some(path.to_string()) };
+  let (user, after) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+  let home = if user.is_empty() { home()?.to_string_lossy().into_owned() } else { users_home(user)? };
+  Some(format!("{home}{after}"))
+}
+
+/// The home directory the password database gives a user.
+fn users_home(user: &str) -> Option<String> {
+  let name = std::ffi::CString::new(user).ok()?;
+  let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found: *mut libc::passwd = std::ptr::null_mut();
+  let mut buf = vec![0 as libc::c_char; 16 * 1024];
+  // SAFETY: as in `passwd_name`: the entry's fields point into `buf`, which outlives them here.
+  let failed = unsafe { libc::getpwnam_r(name.as_ptr(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if failed != 0 || found.is_null() || entry.pw_dir.is_null() {
+    return None;
   }
-}
-
-/// What the environment sets: pair `n` of `GIT_CONFIG_COUNT` is `GIT_CONFIG_KEY_<n>` and
-/// `GIT_CONFIG_VALUE_<n>`, a later pair is said after an earlier one, and a pair that includes a
-/// file says what the file says.
-fn config_env(root: &Path, section: &str, key: &str) -> Option<String> {
-  let count: u64 = std::env::var("GIT_CONFIG_COUNT").ok()?.trim().parse().ok()?;
-  // One look over the environment, however many pairs the count claims.
-  let mut pairs: Vec<(u64, String)> = std::env::vars_os()
-    .filter_map(|(name, value)| {
-      let n: u64 = name.to_str()?.strip_prefix("GIT_CONFIG_KEY_")?.parse().ok()?;
-      (n < count).then_some((n, value.into_string().ok()?))
-    })
-    .collect();
-  pairs.sort();
-  pairs.into_iter().rev().find_map(|(n, named)| {
-    let value = std::env::var(format!("GIT_CONFIG_VALUE_{n}")).ok()?;
-    let (in_section, name) = config_key(&named)?;
-    if let Some(condition) = includes(&in_section).filter(|_| name.eq_ignore_ascii_case("path")) {
-      let applies = condition.is_none_or(|condition| include_applies(&condition, root, None));
-      return config_in_file(&config_path(&value, None)?, root, section, key, 1).filter(|_| applies);
-    }
-    (same_section(&in_section, section) && name.eq_ignore_ascii_case(key)).then_some(value)
-  })
-}
-
-/// Whether two sections are one to Git: the name whatever its case, the part in quotes as written.
-fn same_section(a: &str, b: &str) -> bool {
-  let parts = |s: &str| s.split_once(' ').map_or((s.to_string(), String::new()), |(name, sub)| (name.to_string(), sub.trim().to_string()));
-  let ((a, a_sub), (b, b_sub)) = (parts(a), parts(b));
-  a.eq_ignore_ascii_case(&b) && a_sub == b_sub
-}
-
-/// Whether a section includes files: `Some(None)` for `include`, and for `includeIf "<condition>"`
-/// the condition.
-fn includes(section: &str) -> Option<Option<String>> {
-  let (name, sub) = section.split_once(' ').map_or((section, None), |(name, sub)| (name, Some(sub.trim())));
-  match sub {
-    None => name.eq_ignore_ascii_case("include").then_some(None),
-    Some(sub) => name
-      .eq_ignore_ascii_case("includeif")
-      .then(|| Some(sub.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(sub).to_string())),
-  }
+  Some(unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_string_lossy().into_owned())
 }
 
 /// Whether the condition of an `includeIf` holds for the repository in `root`, as Git decides
@@ -197,33 +196,726 @@ fn include_applies(condition: &str, root: &Path, beside: Option<&Path>) -> bool 
   }
 }
 
-fn config_files(root: &Path, section: &str, key: &str) -> Option<String> {
-  config_sources(root).into_iter().find_map(|file| config_in_file(&file, root, section, key, 0))
+/// One entry of Git's configuration, as Git hands it on: its key in Git's form (section and
+/// variable in lower case, a subsection as written), its value (none for a key given without
+/// `=`), and where it was said: the file as Git names it and the line, or the environment.
+#[derive(Debug, Clone)]
+pub struct ConfigEntry {
+  pub key: String,
+  pub value: Option<Vec<u8>>,
+  pub file: Option<String>,
+  pub line: usize,
 }
 
-/// The files of the configuration, the one that says over the others first: the repository's,
-/// the user's, the system's.
-fn config_sources(root: &Path) -> Vec<std::path::PathBuf> {
+/// The key `git config` would print for a section as a file writes it (`core`, `merge "name"`)
+/// and a variable in it: `merge.name.driver`.
+fn key_of(section: &str, key: &str) -> String {
+  match section.split_once(' ') {
+    Some((name, sub)) => {
+      let sub = sub.trim();
+      let sub = sub.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(sub);
+      format!("{}.{sub}.{}", name.to_ascii_lowercase(), key.to_ascii_lowercase())
+    }
+    None => format!("{}.{}", section.to_ascii_lowercase(), key.to_ascii_lowercase()),
+  }
+}
+
+/// A value as nv takes it: a key given without `=` is a switch that is on, and bytes that are
+/// not UTF-8 are Latin-1, as Git's commit takes them (`gitconfig::latin1_fixed`).
+pub fn value_text(value: Option<&[u8]>) -> String {
+  value.map_or_else(|| "true".to_string(), |bytes| crate::gitconfig::latin1_fixed(bytes).0)
+}
+
+/// What reading the configuration gathers: every entry of the files, in the order Git reads them
+/// (the system's, the user's, the repository's, what each includes where it includes it), then
+/// every entry of the environment; and, read strictly, why Git would die.
+struct Reading<'a> {
+  root: &'a Path,
+  strict: bool,
+  /// Reading for the addresses of remotes: an `includeIf "hasconfig:…"` is taken as holding.
+  for_remotes: bool,
+  /// How many files deep the include being read is.
+  depth: usize,
+  /// The files on the way to the one being read, for a reading that is not strict: one of them
+  /// is not read again from inside itself.
+  within: Vec<std::path::PathBuf>,
+  files: Vec<ConfigEntry>,
+  env: Vec<ConfigEntry>,
+}
+
+impl Reading<'_> {
+  /// A file of configuration, `named` as Git names it in what it says. One that is not there
+  /// says nothing, as to Git.
+  fn file(&mut self, named: &str, in_env: bool) -> std::result::Result<(), String> {
+    use crate::gitconfig::Stop;
+    let path = Path::new(named);
+    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !self.strict && self.within.contains(&real) {
+      return Ok(());
+    }
+    self.within.push(real.clone());
+    let beside = real.parent().map(Path::to_path_buf);
+    let mut failed = None;
+    let read = crate::gitconfig::parse(&bytes, &mut |key, value, line| {
+      let entry = ConfigEntry { key: key.to_string(), value: value.map(<[u8]>::to_vec), file: Some(named.to_string()), line };
+      if in_env {
+        self.env.push(entry)
+      } else {
+        self.files.push(entry)
+      }
+      match self.include(key, value, Some(named), beside.as_deref(), in_env) {
+        Ok(()) => Ok(()),
+        Err(Included::Error(said)) => Err(Stop::Bad { line, said }),
+        Err(Included::Die(why)) => Err(Stop::Die(why)),
+      }
+    });
+    self.within.pop();
+    match read {
+      Ok(()) => {}
+      Err(Stop::Bad { line, said }) => failed = Some(format!("{said}fatal: bad config line {line} in file {named}")),
+      Err(Stop::Die(why)) => failed = Some(why),
+    }
+    failed.map_or(Ok(()), Err)
+  }
+
+  /// What an entry includes, if it is `include.path`, or `includeIf.<condition>.path` where the
+  /// condition holds: the file is read here, where the entry stands.
+  fn include(
+    &mut self,
+    key: &str,
+    value: Option<&[u8]>,
+    from: Option<&str>,
+    beside: Option<&Path>,
+    in_env: bool,
+  ) -> std::result::Result<(), Included> {
+    let applies = if key == "include.path" {
+      true
+    } else if let Some(condition) = key.strip_prefix("includeif.").and_then(|rest| rest.strip_suffix(".path")) {
+      if condition.starts_with("hasconfig:") && self.for_remotes {
+        condition.starts_with(HASCONFIG_URL)
+      } else {
+        include_applies(condition, self.root, beside)
+      }
+    } else {
+      return Ok(());
+    };
+    if !applies {
+      return Ok(());
+    }
+    let Some(value) = value else { return Err(Included::Error("error: missing value for 'include.path'\n".into())) };
+    let named = value_text(Some(value));
+    let Some(expanded) = expand_user(&named) else {
+      return Err(Included::Error(format!("error: could not expand include path '{named}'\n")));
+    };
+    let path = match expanded {
+      expanded if Path::new(&expanded).is_absolute() => expanded,
+      // Beside the file that names it, as that file was named.
+      _ => match from {
+        Some(from) => match from.rfind('/') {
+          Some(slash) => format!("{}{named}", &from[..=slash]),
+          None => named.clone(),
+        },
+        None => return Err(Included::Error("error: relative config includes must come from files\n".into())),
+      },
+    };
+    if !Path::new(&path).exists() {
+      return Ok(());
+    }
+    // A directory is no file Git can read (thirtieth round: nv went on, an empty path included).
+    if Path::new(&path).is_dir() {
+      return Err(Included::Error(format!("warning: unable to access '{path}': Is a directory\n")));
+    }
+    self.depth += 1;
+    if self.depth > INCLUDES_DEEP {
+      self.depth -= 1;
+      if !self.strict {
+        return Ok(());
+      }
+      return Err(Included::Die(format!(
+        "fatal: exceeded maximum include depth ({INCLUDES_DEEP}) while including\n\t{path}\nfrom\n\t{}\nThis might be due to circular includes.",
+        from.unwrap_or("the command line")
+      )));
+    }
+    let read = self.file(&path, in_env);
+    self.depth -= 1;
+    read.map_err(Included::Die)
+  }
+
+  /// What the environment says: the pairs of `GIT_CONFIG_COUNT`, then those of
+  /// `GIT_CONFIG_PARAMETERS`, which is how `git -c <key>=<value>` hands configuration to the
+  /// commands it starts (twenty-eighth round). What Git cannot read of it is an error there.
+  fn environment(&mut self) -> std::result::Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let fail = |said: String| format!("error: {said}\nfatal: unable to parse command-line config");
+    let mut pairs: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    if let Some(count) = std::env::var_os("GIT_CONFIG_COUNT") {
+      let count = crate::gitconfig::count(&count.to_string_lossy()).map_err(fail)?;
+      for n in 0..count {
+        let Some(key) = std::env::var_os(format!("GIT_CONFIG_KEY_{n}")) else {
+          return Err(fail(format!("missing config key GIT_CONFIG_KEY_{n}")));
+        };
+        let Some(value) = std::env::var_os(format!("GIT_CONFIG_VALUE_{n}")) else {
+          return Err(fail(format!("missing config value GIT_CONFIG_VALUE_{n}")));
+        };
+        pairs.push((key.as_bytes().to_vec(), Some(value.as_bytes().to_vec())));
+      }
+    }
+    // Read whole before anything of it is taken: Git parses it as it goes, and stops at what it
+    // cannot, but the pairs of the count before it are taken by then all the same.
+    let parameters = std::env::var_os("GIT_CONFIG_PARAMETERS").map(|text| crate::gitconfig::parameters(text.as_bytes()));
+    let taken = |pairs: Vec<(Vec<u8>, Option<Vec<u8>>)>, this: &mut Self| -> std::result::Result<(), String> {
+      for (key, value) in pairs {
+        let key = crate::gitconfig::canonical_key(&key).map_err(fail)?;
+        this.env.push(ConfigEntry { key: key.clone(), value: value.clone(), file: None, line: 0 });
+        match this.include(&key, value.as_deref(), None, None, true) {
+          Ok(()) => {}
+          Err(Included::Error(said)) => return Err(format!("{said}fatal: unable to parse command-line config")),
+          Err(Included::Die(why)) => return Err(why),
+        }
+      }
+      Ok(())
+    };
+    taken(pairs, self)?;
+    match parameters {
+      Some(Ok(pairs)) => taken(pairs, self),
+      Some(Err(said)) => Err(fail(said)),
+      None => Ok(()),
+    }
+  }
+}
+
+/// Why an include was not read.
+enum Included {
+  /// An error of the entry that names it: Git says this and gives up on the line.
+  Error(String),
+  /// What Git says as it dies, whole.
+  Die(String),
+}
+
+/// The files of the configuration in the order Git reads them, each as Git names it: the
+/// system's, the user's (`$XDG_CONFIG_HOME/git/config`, then `~/.gitconfig`, or the one
+/// `GIT_CONFIG_GLOBAL` names), the repository's.
+fn config_sources(root: &Path) -> Vec<String> {
   let home = home();
-  let global = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+  let global: Vec<std::path::PathBuf> = match std::env::var_os("GIT_CONFIG_GLOBAL") {
     Some(file) => vec![std::path::PathBuf::from(file)],
     None => {
-      let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".config")));
-      home.iter().map(|h| h.join(".gitconfig")).chain(xdg.map(|x| x.join("git").join("config"))).collect()
+      let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|xdg| !xdg.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+      xdg.map(|x| x.join("git").join("config")).into_iter().chain(home.iter().map(|h| h.join(".gitconfig"))).collect()
     }
   };
-  std::iter::once(root.join(".git").join("config")).chain(global).chain(system_config()).collect()
+  system_config()
+    .into_iter()
+    .chain(global)
+    .chain(std::iter::once(root.join(".git").join("config")))
+    .map(|path| path.to_string_lossy().into_owned())
+    .collect()
 }
 
-/// Whether a section is a remote's (`remote "<name>"`).
+/// Everything Git's configuration for `root` says, files then environment; read strictly, the
+/// first thing Git would die of stops it, and is what is said.
+fn read_config(root: &Path, strict: bool, for_remotes: bool) -> (Vec<ConfigEntry>, Vec<ConfigEntry>, Option<String>) {
+  let mut reading = Reading { root, strict, for_remotes, depth: 0, within: Vec::new(), files: Vec::new(), env: Vec::new() };
+  let mut failed = None;
+  for file in config_sources(root) {
+    if let Err(why) = reading.file(&file, false) {
+      failed = Some(why);
+      if strict {
+        break;
+      }
+    }
+  }
+  if (failed.is_none() || !strict)
+    && let Err(why) = reading.environment()
+  {
+    failed = failed.or(Some(why));
+  }
+  (reading.files, reading.env, failed)
+}
+
+/// Every value Git's configuration for `root` gives a key that may be given many times
+/// (`merge.suppressDest`), in the order Git reads them.
+pub fn config_values(root: &Path, section: &str, key: &str) -> Vec<Option<String>> {
+  let wanted = key_of(section, key);
+  let (files, env, _) = read_config(root, false, false);
+  files.iter().chain(&env).filter(|entry| entry.key == wanted).map(|entry| entry.value.as_deref().map(|v| value_text(Some(v)))).collect()
+}
+
+/// The value Git's configuration gives the last of these keys it sets (each in Git's form, the
+/// section and the variable in lower case), as a key with two names is read.
+pub fn config_last(root: &Path, keys: &[&str]) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  files.iter().chain(&env).rev().find(|entry| keys.contains(&entry.key.as_str())).map(|entry| value_text(entry.value.as_deref()))
+}
+
+/// The value of a key as Git's configuration gives it, bytes as they are: the environment's,
+/// then what nv keeps of its own (`own`), then the files'; `Some(None)` for a key given without
+/// `=`.
+pub fn configured_bytes(root: &Path, section: &str, key: &str, own: impl FnOnce() -> Option<String>) -> Option<Option<Vec<u8>>> {
+  let wanted = key_of(section, key);
+  let (files, env, _) = read_config(root, false, false);
+  let last = |entries: &[ConfigEntry]| entries.iter().rev().find(|entry| entry.key == wanted).map(|entry| entry.value.clone());
+  last(&env).or_else(|| own().map(|own| Some(own.into_bytes()))).or_else(|| last(&files))
+}
+
+/// The value of a key as `git config <key>` prints it; `Some(None)` for a key given without `=`,
+/// which Git prints as an empty line.
+pub fn configured_as_given(root: &Path, section: &str, key: &str, own: impl FnOnce() -> Option<String>) -> Option<Option<String>> {
+  configured_bytes(root, section, key, own).map(|value| value.map(|bytes| value_text(Some(&bytes))))
+}
+
+/// Keys Git reads as text for every command (`git_default_config`): given without a value, each
+/// is an error Git dies of.
+const TEXT_FOR_EVERY_COMMAND: &[&str] = &[
+  "user.name",
+  "user.email",
+  "author.name",
+  "author.email",
+  "committer.name",
+  "committer.email",
+  "core.checkstat",
+  "core.attributesfile",
+  "core.hookspath",
+  "core.abbrev",
+  "core.disambiguate",
+  "core.notesref",
+  "core.editor",
+  "core.commentchar",
+  "core.commentstring",
+  "core.askpass",
+  "core.excludesfile",
+  "core.whitespace",
+  "core.fsync",
+  "core.fsyncmethod",
+  "core.createobject",
+  "core.checkroundtripencoding",
+  "i18n.commitencoding",
+  "i18n.logoutputencoding",
+  "branch.autosetuprebase",
+  "push.default",
+  "mailmap.file",
+  "mailmap.blob",
+];
+
+/// Keys Git reads as a path for every command (`git_config_pathname`): a home it cannot find
+/// (`~user`) is an error Git dies of.
+const PATH_FOR_EVERY_COMMAND: &[&str] = &["core.excludesfile", "core.attributesfile", "core.hookspath", "mailmap.file"];
+
+/// Keys Git reads as a path only for some commands.
+fn path_for(command: &str) -> &'static [&'static str] {
+  match command {
+    "commit" => &["commit.template"],
+    _ => &[],
+  }
+}
+
+/// How Git reads a value it dies of where it cannot read it.
+#[derive(Clone, Copy)]
+enum ReadAs {
+  /// `git_config_bool`.
+  Bool,
+  /// `git_config_int`.
+  Int,
+  /// `git_config_int`, and less than nought an error of the entry (`diff.context`).
+  NotNegative,
+  /// `git_config_ulong`.
+  Ulong,
+  /// `git_config_bool_or_int`: a word of a boolean, or else a number.
+  BoolOrInt,
+  /// One of these words (in any case where `true`), or else a boolean (`core.autocrlf`'s
+  /// `input`; `git_config_colorbool`'s `never`, `always` and `auto`).
+  WordOrBool(&'static [&'static str], bool),
+  /// One of these words, or an error of the entry that says this.
+  Word(&'static [&'static str], &'static str),
+  /// `core.abbrev`: `auto`, a false word, or a number from 4 to 40.
+  Abbrev,
+  /// `status.showUntrackedFiles`, as Git 2.46 and later read it: a boolean (false is `no`, true
+  /// `normal`), or `no`, `normal` or `all`.
+  Untracked,
+}
+
+/// Which commands read a key.
+#[derive(Clone, Copy)]
+enum Readers {
+  Every,
+  /// Every command that reads the repository's settings: not `branch`, `tag` or `init`.
+  Settings,
+  Only(&'static [&'static str]),
+}
+
+const STATUSES: Readers = Readers::Only(&["status", "commit"]);
+const DIFFS: Readers = Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull"]);
+const LOGS: Readers = Readers::Only(&["log", "show"]);
+const MERGES: Readers = Readers::Only(&["merge", "pull"]);
+const COLOUR: ReadAs = ReadAs::WordOrBool(&["never", "always", "auto"], true);
+const RENAMES: ReadAs = ReadAs::WordOrBool(&["copies", "copy"], true);
+
+/// The keys whose values Git reads as something it dies of where it cannot read it, and the
+/// commands that read each, as Git 2.43 was found to die of `bogus` in each (thirtieth round: nv
+/// went on, and committed): `git_default_config` for every command, the repository's settings,
+/// and what each command reads of its own. `advice.*` is in `ADVICE`. Where Git 2.56 reads a key
+/// otherwise, it is as 2.56 has it: `core.bigFileThreshold` is read only where Git hashes or
+/// diffs a file's content, which depends on what is on disk, and is not here; `merge.stat` and
+/// `merge.diffstat` Git dies of no value of (case 152).
+const CHECKED: &[(&str, ReadAs, Readers)] = &[
+  ("core.filemode", ReadAs::Bool, Readers::Every),
+  ("core.ignorecase", ReadAs::Bool, Readers::Every),
+  ("core.trustctime", ReadAs::Bool, Readers::Every),
+  ("core.quotepath", ReadAs::Bool, Readers::Every),
+  ("core.symlinks", ReadAs::Bool, Readers::Every),
+  ("core.bare", ReadAs::Bool, Readers::Every),
+  ("core.precomposeunicode", ReadAs::Bool, Readers::Every),
+  ("core.protecthfs", ReadAs::Bool, Readers::Every),
+  ("core.protectntfs", ReadAs::Bool, Readers::Every),
+  ("core.sparsecheckout", ReadAs::Bool, Readers::Every),
+  ("core.preloadindex", ReadAs::Bool, Readers::Every),
+  ("core.fsyncobjectfiles", ReadAs::Bool, Readers::Every),
+  ("core.warnambiguousrefs", ReadAs::Bool, Readers::Every),
+  ("user.useconfigonly", ReadAs::Bool, Readers::Every),
+  ("color.pager", ReadAs::Bool, Readers::Every),
+  ("color.advice", COLOUR, Readers::Every),
+  ("core.autocrlf", ReadAs::WordOrBool(&["input"], true), Readers::Every),
+  ("core.safecrlf", ReadAs::WordOrBool(&["warn"], true), Readers::Every),
+  ("core.logallrefupdates", ReadAs::WordOrBool(&["always"], true), Readers::Every),
+  ("branch.autosetupmerge", ReadAs::WordOrBool(&["always", "inherit", "simple"], false), Readers::Every),
+  (
+    "branch.autosetuprebase",
+    ReadAs::Word(&["never", "local", "remote", "always"], "malformed value for branch.autosetuprebase"),
+    Readers::Every,
+  ),
+  (
+    "push.default",
+    ReadAs::Word(
+      &["nothing", "matching", "simple", "upstream", "tracking", "current"],
+      "malformed value for push.default: {}\nerror: must be one of nothing, matching, simple, upstream or current",
+    ),
+    Readers::Every,
+  ),
+  ("core.compression", ReadAs::Int, Readers::Every),
+  ("core.loosecompression", ReadAs::Int, Readers::Every),
+  ("core.abbrev", ReadAs::Abbrev, Readers::Every),
+  ("core.deltabasecachelimit", ReadAs::Ulong, Readers::Every),
+  ("core.packedgitlimit", ReadAs::Ulong, Readers::Every),
+  ("core.packedgitwindowsize", ReadAs::Ulong, Readers::Every),
+  ("core.commitgraph", ReadAs::Bool, Readers::Settings),
+  ("core.multipackindex", ReadAs::Bool, Readers::Settings),
+  ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
+  ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
+  ("feature.experimental", ReadAs::Bool, Readers::Settings),
+  (
+    "index.threads",
+    ReadAs::Int,
+    Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"]),
+  ),
+  ("color.ui", COLOUR, Readers::Only(&["status", "commit", "log", "diff", "branch", "add", "show", "merge", "pull", "tag"])),
+  ("color.branch", COLOUR, Readers::Only(&["branch"])),
+  ("color.status", COLOUR, STATUSES),
+  ("status.short", ReadAs::Bool, STATUSES),
+  ("status.branch", ReadAs::Bool, STATUSES),
+  ("status.relativepaths", ReadAs::Bool, STATUSES),
+  ("status.aheadbehind", ReadAs::Bool, STATUSES),
+  ("status.showstash", ReadAs::Bool, STATUSES),
+  ("status.displaycommentprefix", ReadAs::Bool, STATUSES),
+  ("status.renames", RENAMES, STATUSES),
+  ("status.renamelimit", ReadAs::Int, STATUSES),
+  ("status.submodulesummary", ReadAs::BoolOrInt, STATUSES),
+  ("status.showuntrackedfiles", ReadAs::Untracked, STATUSES),
+  ("color.diff", COLOUR, DIFFS),
+  ("diff.noprefix", ReadAs::Bool, DIFFS),
+  ("diff.mnemonicprefix", ReadAs::Bool, DIFFS),
+  ("diff.relative", ReadAs::Bool, DIFFS),
+  ("diff.suppressblankempty", ReadAs::Bool, DIFFS),
+  ("diff.autorefreshindex", ReadAs::Bool, DIFFS),
+  ("diff.renames", RENAMES, DIFFS),
+  ("diff.context", ReadAs::NotNegative, DIFFS),
+  ("diff.interhunkcontext", ReadAs::NotNegative, DIFFS),
+  ("diff.statgraphwidth", ReadAs::Int, DIFFS),
+  ("diff.statnamewidth", ReadAs::Int, DIFFS),
+  ("diff.renamelimit", ReadAs::Int, DIFFS),
+  ("diff.algorithm", ReadAs::Word(&["myers", "default", "minimal", "patience", "histogram"], ""), DIFFS),
+  (
+    "diff.colormoved",
+    ReadAs::Word(
+      &["no", "default", "blocks", "zebra", "dimmed-zebra", "dimmed_zebra", "plain", "false", "true"],
+      "color moved setting must be one of 'no', 'default', 'blocks', 'zebra', 'dimmed-zebra', 'plain'",
+    ),
+    DIFFS,
+  ),
+  ("diff.indentheuristic", ReadAs::Bool, Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull", "blame"])),
+  ("log.showroot", ReadAs::Bool, LOGS),
+  ("log.follow", ReadAs::Bool, LOGS),
+  ("log.mailmap", ReadAs::Bool, LOGS),
+  ("log.abbrevcommit", ReadAs::Bool, LOGS),
+  ("log.showsignature", ReadAs::Bool, LOGS),
+  ("grep.linenumber", ReadAs::Bool, LOGS),
+  ("blame.blankboundary", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("blame.showroot", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("blame.showemail", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("commit.verbose", ReadAs::BoolOrInt, Readers::Only(&["commit"])),
+  ("commit.status", ReadAs::Bool, Readers::Only(&["commit"])),
+  ("commit.gpgsign", ReadAs::Bool, Readers::Only(&["commit", "merge", "pull"])),
+  ("merge.log", ReadAs::BoolOrInt, MERGES),
+  ("merge.autostash", ReadAs::Bool, MERGES),
+  ("add.ignoreerrors", ReadAs::Bool, Readers::Only(&["add"])),
+  ("add.ignore-errors", ReadAs::Bool, Readers::Only(&["add"])),
+  ("checkout.guess", ReadAs::Bool, Readers::Only(&["checkout", "switch"])),
+  ("checkout.workers", ReadAs::Int, Readers::Only(&["checkout", "switch"])),
+];
+
+/// The advice Git knows, each read as a boolean by every command: Git 2.43's, found by asking it,
+/// and those later Gits added that nv was told of (`forceDeleteBranch`, `mergeConflict`,
+/// `defaultBranchName`, `refSyntax`, `rebaseTodoError`, `sparseIndexExpanded`,
+/// `submoduleMergeConflict`, `fetchRemoteHEADWarn`). An advice Git does not know it passes over.
+const ADVICE: &[&str] = &[
+  "addembeddedrepo",
+  "addemptypathspec",
+  "addignoredfile",
+  "ambiguousfetchrefspec",
+  "amworkdir",
+  "checkoutambiguousremotebranchname",
+  "commitbeforemerge",
+  "detachedhead",
+  "diverging",
+  "fetchshowforcedupdates",
+  "graftfiledeprecated",
+  "ignoredhook",
+  "implicitidentity",
+  "nestedtag",
+  "objectnamewarning",
+  "pushalreadyexists",
+  "pushfetchfirst",
+  "pushneedsforce",
+  "pushnonffcurrent",
+  "pushnonffmatching",
+  "pushrefneedsupdate",
+  "pushunqualifiedrefname",
+  "pushupdaterejected",
+  "pushnonfastforward",
+  "resetnorefresh",
+  "resolveconflict",
+  "rmhints",
+  "sequencerinuse",
+  "setupstreamfailure",
+  "skippedcherrypicks",
+  "statusaheadbehindwarning",
+  "statushints",
+  "statusuoption",
+  "submodulesnotupdated",
+  "submodulealternateerrorstrategydie",
+  "suggestdetachinghead",
+  "updatesparsepath",
+  "waitingforeditor",
+  "worktreeaddorphan",
+  "forcedeletebranch",
+  "mergeconflict",
+  "defaultbranchname",
+  "refsyntax",
+  "rebasetodoerror",
+  "sparseindexexpanded",
+  "submodulemergeconflict",
+  "fetchremoteheadwarn",
+];
+
+/// How Git dies of a value it cannot read.
+enum Unread {
+  /// `die_bad_bool`.
+  Bool,
+  /// `die_bad_number`.
+  Number(crate::gitconfig::BadNumber),
+  /// An error of the entry (what Git says first, if anything), and the command dies of the entry.
+  Entry(String),
+}
+
+/// Whether Git reads `value` as `read` reads it, and how it dies where it does not.
+fn unread(read: ReadAs, value: Option<&[u8]>) -> Option<Unread> {
+  use crate::gitconfig::{bool_text, maybe_bool, parse_signed, parse_unsigned};
+  let int = |value: Option<&[u8]>| parse_signed(value.unwrap_or_default(), i32::MAX as i64).map_err(Unread::Number);
+  let word_is = |words: &[&str], value: &[u8], any_case: bool| {
+    words.iter().any(|word| if any_case { value.eq_ignore_ascii_case(word.as_bytes()) } else { value == word.as_bytes() })
+  };
+  match read {
+    ReadAs::Bool => maybe_bool(value).is_none().then_some(Unread::Bool),
+    ReadAs::Int => int(value).err(),
+    ReadAs::NotNegative => match int(value) {
+      Ok(n) if n < 0 => Some(Unread::Entry(String::new())),
+      Ok(_) => None,
+      Err(bad) => Some(bad),
+    },
+    ReadAs::Ulong => parse_unsigned(value.unwrap_or_default(), u64::MAX).err().map(Unread::Number),
+    ReadAs::BoolOrInt => match bool_text(value) {
+      Some(_) => None,
+      None => int(value).err(),
+    },
+    ReadAs::WordOrBool(words, any_case) => match value {
+      Some(value) if word_is(words, value, any_case) => None,
+      _ => maybe_bool(value).is_none().then_some(Unread::Bool),
+    },
+    ReadAs::Word(words, error) => {
+      let fits = value.is_some_and(|value| word_is(words, value, error.is_empty()));
+      let said = || if error.is_empty() { String::new() } else { format!("error: {}\n", error.replace("{}", &value_text(value))) };
+      (!fits).then(|| Unread::Entry(said()))
+    }
+    ReadAs::Abbrev => match value {
+      Some(value) if value.eq_ignore_ascii_case(b"auto") => None,
+      _ if bool_text(value) == Some(false) => None,
+      _ => match int(value) {
+        Ok(n) if !(4..=40).contains(&n) => Some(Unread::Entry(format!("error: abbrev length out of range: {n}\n"))),
+        Ok(_) => None,
+        Err(bad) => Some(bad),
+      },
+    },
+    ReadAs::Untracked => {
+      let mode = match maybe_bool(value) {
+        Some(false) => Some(&b"no"[..]),
+        Some(true) => Some(&b"normal"[..]),
+        None => value,
+      };
+      let known = mode.is_some_and(|mode| matches!(mode, b"no" | b"normal" | b"all"));
+      (!known).then(|| Unread::Entry(format!("error: Invalid untracked files mode '{}'\n", value_text(value))))
+    }
+  }
+}
+
+/// How Git reads the value of `key` for `command`, if it dies of one it cannot read.
+fn checked_as(key: &str, command: &str) -> Option<ReadAs> {
+  if let Some(advice) = key.strip_prefix("advice.") {
+    return ADVICE.contains(&advice).then_some(ReadAs::Bool);
+  }
+  let (_, read, readers) = CHECKED.iter().find(|(name, ..)| *name == key)?;
+  let reads = match readers {
+    Readers::Every => true,
+    Readers::Settings => !matches!(command, "branch" | "tag" | "init"),
+    Readers::Only(commands) => commands.contains(&command),
+  };
+  reads.then_some(*read)
+}
+
+/// Keys Git reads as text only for some commands.
+fn text_for(command: &str) -> &'static [&'static str] {
+  match command {
+    // `status.showUntrackedFiles` with no value is true to Git 2.56, and so `normal` (2.43 died).
+    "commit" => &["commit.cleanup", "commit.template"],
+    "merge" | "pull" => &["commit.cleanup", "merge.conflictstyle", "merge.default", "merge.suppressdest"],
+    "checkout" | "switch" => &["merge.conflictstyle"],
+    "init" | "clone" => &["init.defaultbranch", "init.templatedir"],
+    _ => &[],
+  }
+}
+
+/// What Git would say of its configuration for `root` before it ran `command`, and die of: what
+/// it cannot read of a file or of the environment, a key it reads as text given without a
+/// value, a comment character of more than one. `Ok` has what it says and goes on from (a key of
+/// a file with no section). Read before anything is done, so that nothing is (twenty-ninth
+/// round: nv read past all of it, and committed).
+pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<String>, String> {
+  if let Some(why) = env_failure() {
+    return Err(why);
+  }
+  let (files, env, failed) = read_config(root, true, false);
+  if let Some(why) = failed {
+    return Err(why);
+  }
+  let mut said = Vec::new();
+  // `git config` reads what it is asked for, and nothing as text.
+  if command == "config" {
+    return Ok(said);
+  }
+  let dies = |entry: &ConfigEntry, error: String| {
+    let why = match &entry.file {
+      Some(file) => format!("bad config variable '{}' in file '{file}' at line {}", entry.key, entry.line),
+      None => format!("unable to parse '{}' from command-line config", entry.key),
+    };
+    Err(format!("error: {error}\nfatal: {why}"))
+  };
+  for entry in files.iter().chain(&env) {
+    if !entry.key.contains('.') {
+      said.push(format!("error: key does not contain a section: {}", entry.key));
+      continue;
+    }
+    let key = entry.key.as_str();
+    if entry.value.is_none() && (TEXT_FOR_EVERY_COMMAND.contains(&key) || text_for(command).contains(&key)) {
+      return dies(entry, format!("missing value for '{key}'"));
+    }
+    if let Some(read) = checked_as(key, command)
+      && let Some(unread) = unread(read, entry.value.as_deref())
+    {
+      let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
+      return Err(match unread {
+        Unread::Bool => format!("fatal: bad boolean config value '{value}' for '{key}'"),
+        Unread::Number(bad) => {
+          let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
+          format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said())
+        }
+        Unread::Entry(said) => match &entry.file {
+          Some(file) => format!("{said}fatal: bad config variable '{key}' in file '{file}' at line {}", entry.line),
+          None => format!("{said}fatal: unable to parse '{key}' from command-line config"),
+        },
+      });
+    }
+    if let Some(value) = &entry.value
+      && (PATH_FOR_EVERY_COMMAND.contains(&key) || path_for(command).contains(&key))
+    {
+      let value = value_text(Some(value));
+      if expand_user(&value).is_none() {
+        return Err(format!("fatal: failed to expand user dir in: '{value}'"));
+      }
+    }
+    // A comment string of any length, as Git 2.45 and later take it (2.43 took one ASCII
+    // character and died of more): only an empty one, or one with a line feed in it, is died of,
+    // with Git's words, which name the key as it is read (`core.commentchar`).
+    if (key == "core.commentchar" || key == "core.commentstring")
+      && let Some(value) = &entry.value
+    {
+      if value.is_empty() {
+        return dies(entry, format!("{key} must have at least one character"));
+      }
+      if value.contains(&b'\n') {
+        return dies(entry, format!("{key} cannot contain newline"));
+      }
+    }
+  }
+  Ok(said)
+}
+
+/// What a line of a message begins with to be a comment, as the last of `core.commentChar` and
+/// `core.commentString` that the configuration sets says (one setting to Git 2.55, as its
+/// source reads them); none where neither is set. `auto` is as it is given.
+pub fn comment_string(root: &Path) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  files
+    .iter()
+    .chain(&env)
+    .filter(|entry| entry.key == "core.commentchar" || entry.key == "core.commentstring")
+    .filter_map(|entry| entry.value.as_deref().map(|value| value_text(Some(value))))
+    .next_back()
+}
+
+/// What Git says, and dies of, when it first merges a file by its lines and its configuration
+/// sets a merge driver's command, name or what it does within a merge without a value
+/// (`read_merge_config`).
+pub fn merge_driver_failure(root: &Path) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  files.iter().chain(&env).find_map(|entry| {
+    let field = entry.key.strip_prefix("merge.").and_then(|rest| rest.rsplit_once('.')).map(|(_, field)| field)?;
+    if entry.value.is_some() || !matches!(field, "driver" | "name" | "recursive") {
+      return None;
+    }
+    let error = if field == "driver" { format!("{}: lacks value", entry.key) } else { format!("missing value for '{}'", entry.key) };
+    let why = match &entry.file {
+      Some(file) => format!("bad config variable '{}' in file '{file}' at line {}", entry.key, entry.line),
+      None => format!("unable to parse '{}' from command-line config", entry.key),
+    };
+    Some(format!("error: {error}\nfatal: {why}"))
+  })
+}
+
 /// The one `hasconfig:` condition there is. Another is false, and what it would include is not
 /// read for addresses either.
 const HASCONFIG_URL: &str = "hasconfig:remote.*.url:";
-
-fn remote_section(header: &str) -> bool {
-  // As Git reads a section's header: any white space between the section and its subsection.
-  header.split_once(char::is_whitespace).is_some_and(|(name, sub)| name.eq_ignore_ascii_case("remote") && !sub.trim().is_empty())
-}
 
 /// Every remote's address the configuration of the repository in `root` sets, as Git gathers
 /// them for `includeIf "hasconfig:remote.*.url:"`: from the environment and from every file, with
@@ -242,64 +934,35 @@ fn remote_urls(root: &Path) -> Vec<String> {
     let cloned = std::fs::read_to_string(meta.join("git-origin")).ok().map(|origin| origin.trim().to_string());
     urls.extend(set.or(cloned).filter(|url| !url.is_empty()));
   }
-  for file in config_sources(root) {
-    urls_in(&file, root, &mut Vec::new(), &mut urls);
-  }
-  if let Some(count) = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|count| count.trim().parse::<u64>().ok()) {
-    for (name, value) in std::env::vars_os() {
-      let Some(n) = name.to_str().and_then(|name| name.strip_prefix("GIT_CONFIG_KEY_")).and_then(|n| n.parse::<u64>().ok()) else {
-        continue;
-      };
-      let (Some(named), Ok(value)) = (value.to_str().filter(|_| n < count), std::env::var(format!("GIT_CONFIG_VALUE_{n}"))) else {
-        continue;
-      };
-      match config_key(named) {
-        Some((section, key)) if remote_section(&section) && key.eq_ignore_ascii_case("url") => urls.push(value),
-        Some((section, key)) if key.eq_ignore_ascii_case("path") => {
-          let holds = includes(&section).is_some_and(|condition| {
-            condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(&condition, root, None))
-          });
-          if let Some(file) = config_path(&value, None).filter(|_| holds) {
-            urls_in(&file, root, &mut Vec::new(), &mut urls);
-          }
-        }
-        _ => {}
-      }
+  let (files, env, _) = read_config(root, false, true);
+  for entry in files.iter().chain(&env) {
+    let remote = entry.key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url")).is_some_and(|name| !name.is_empty());
+    if let (true, Some(value)) = (remote, &entry.value) {
+      urls.push(value_text(Some(value)));
     }
   }
   urls
 }
 
-fn urls_in(file: &Path, root: &Path, within: &mut Vec<std::path::PathBuf>, urls: &mut Vec<String>) {
-  let Ok(file) = std::fs::canonicalize(file) else { return };
-  if within.len() > INCLUDES_DEEP || within.contains(&file) {
-    return;
-  }
-  let Ok(text) = std::fs::read_to_string(&file) else { return };
-  within.push(file.clone());
-  config_lines(&text, &remote_section, &mut |line| match line {
-    ConfigLine::Value { name, value } => {
-      if name.eq_ignore_ascii_case("url") {
-        urls.push(value);
-      }
-    }
-    ConfigLine::Include { path, condition } => {
-      let holds = condition.is_none_or(|condition| condition.starts_with(HASCONFIG_URL) || include_applies(condition, root, file.parent()));
-      if let Some(named) = config_path(&path, file.parent()).filter(|_| holds) {
-        urls_in(&named, root, within, urls);
-      }
-    }
-  });
-  within.pop();
+/// Whether Git takes a variable of the environment as true, as `git_env_bool` does: `true`, `yes`,
+/// `on` or a number other than nought; unset and empty are false. What Git cannot read as either
+/// it dies of, and is taken here as true: what nv refuses where a variable is on, it refuses then
+/// too, rather than go ahead as if it were off.
+pub fn env_true(name: &str) -> bool {
+  use std::os::unix::ffi::OsStrExt;
+  std::env::var_os(name).is_some_and(|value| crate::gitconfig::maybe_bool(Some(value.as_bytes())) != Some(false))
 }
 
-/// Whether Git takes a variable of the environment as true, as `git_env_bool` does: `true`, `yes`,
-/// `on` or a number other than nought; unset, empty and anything else is false.
-fn env_true(name: &str) -> bool {
-  std::env::var(name).is_ok_and(|value| {
-    let value = value.trim();
-    ["true", "yes", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) || value.parse::<i64>().is_ok_and(|n| n != 0)
-  })
+/// What Git dies of in a variable of the environment it reads as a boolean before it reads its
+/// configuration (`git_env_bool`).
+fn env_failure() -> Option<String> {
+  use std::os::unix::ffi::OsStrExt;
+  let name = "GIT_CONFIG_NOSYSTEM";
+  let value = std::env::var_os(name)?;
+  match crate::gitconfig::maybe_bool(Some(value.as_bytes())) {
+    Some(_) => None,
+    None => Some(format!("fatal: bad boolean environment value '{}' for '{name}'", value.to_string_lossy())),
+  }
 }
 
 /// The system's configuration file, read under every other. Git built for a distribution keeps it
@@ -307,6 +970,84 @@ fn env_true(name: &str) -> bool {
 /// `GIT_CONFIG_SYSTEM` says where.
 fn system_config() -> Option<std::path::PathBuf> {
   (!env_true("GIT_CONFIG_NOSYSTEM")).then(|| std::env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| "/etc/gitconfig".into(), Into::into))
+}
+
+/// The directory below which Git stops looking for a repository from `start` (a directory as the
+/// file system has it): the longest of `GIT_CEILING_DIRECTORIES` above it. An entry that is not
+/// absolute is passed over; one before an empty entry is the directory it resolves to, and one
+/// that resolves to none is passed over; one after an empty entry is taken as written
+/// (twenty-ninth round: nv found the workspace above a ceiling, and committed).
+pub fn ceiling_of(start: &Path) -> Option<std::path::PathBuf> {
+  let list = std::env::var_os("GIT_CEILING_DIRECTORIES")?;
+  let mut resolve = true;
+  let mut best: Option<std::path::PathBuf> = None;
+  for entry in std::env::split_paths(&list) {
+    if entry.as_os_str().is_empty() {
+      resolve = false;
+      continue;
+    }
+    if !entry.is_absolute() {
+      continue;
+    }
+    let entry = if resolve {
+      match std::fs::canonicalize(&entry) {
+        Ok(entry) => entry,
+        Err(_) => continue,
+      }
+    } else {
+      entry
+    };
+    if start != entry && start.starts_with(&entry) && best.as_ref().is_none_or(|best| entry.as_os_str().len() > best.as_os_str().len()) {
+      best = Some(entry);
+    }
+  }
+  best
+}
+
+/// The address Git makes up where none is given (`ident_default_email`): the login, `@`, and
+/// the machine's name, from `/etc/mailname`, or the host's name where it has a dot, or the name
+/// the resolver gives it where that has one; and whether it is made of nothing Git trusts
+/// (`<host>.(none)`), which Git refuses to commit with.
+pub fn default_email() -> (String, bool) {
+  let login = passwd_login().unwrap_or_else(|| "unknown".to_string());
+  if let Ok(text) = std::fs::read_to_string("/etc/mailname")
+    && let Some(line) = text.lines().next()
+  {
+    return (format!("{login}@{line}"), false);
+  }
+  let mut buf = [0 as libc::c_char; 256];
+  // SAFETY: the buffer is longer than said, and `gethostname` writes into it alone.
+  if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len() - 1) } != 0 {
+    return (format!("{login}@(none)"), true);
+  }
+  // SAFETY: the buffer was zeroed and is longer than what was written.
+  let host = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+  if host.contains('.') {
+    return (format!("{login}@{host}"), false);
+  }
+  match canonical_name(&host).filter(|name| name.contains('.')) {
+    Some(name) => (format!("{login}@{name}"), false),
+    None => (format!("{login}@{host}.(none)"), true),
+  }
+}
+
+/// The name the resolver gives a host (`getaddrinfo` with `AI_CANONNAME`).
+fn canonical_name(host: &str) -> Option<String> {
+  let host = std::ffi::CString::new(host).ok()?;
+  // SAFETY: the hints are zeroed but for the flag, and what `getaddrinfo` hands back is read
+  // before it is freed.
+  unsafe {
+    let mut hints: libc::addrinfo = std::mem::zeroed();
+    hints.ai_flags = libc::AI_CANONNAME;
+    let mut found: *mut libc::addrinfo = std::ptr::null_mut();
+    if libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut found) != 0 {
+      return None;
+    }
+    let name = (!found.is_null() && !(*found).ai_canonname.is_null())
+      .then(|| std::ffi::CStr::from_ptr((*found).ai_canonname).to_string_lossy().into_owned());
+    libc::freeaddrinfo(found);
+    name
+  }
 }
 
 /// The attributes Git reads for every repository, under the tree's own: the system's file
@@ -333,133 +1074,6 @@ fn joined_attributes(first: Option<Vec<u8>>, second: Option<Vec<u8>>) -> Option<
 
 /// How deep Git follows a file that includes a file that includes a file.
 const INCLUDES_DEEP: usize = 10;
-
-/// The last value a configuration file gives the repository in `root`, what it includes read
-/// where it includes it. A file that is not there says nothing, as to Git.
-fn config_in_file(file: &Path, root: &Path, section: &str, key: &str, depth: usize) -> Option<String> {
-  included_in(file, root, section, key, &mut vec![std::path::PathBuf::new(); depth])
-}
-
-/// `within` is the files on the way here. One of them is not read again from inside itself (Git
-/// stops with an error there, at the tenth; this says what the files say without the circle),
-/// so that a file naming itself several times is read once and not once for every way round.
-fn included_in(file: &Path, root: &Path, section: &str, key: &str, within: &mut Vec<std::path::PathBuf>) -> Option<String> {
-  // The file it is, however it was named: `more/../top` is `top`.
-  let file = &std::fs::canonicalize(file).ok()?;
-  if within.len() > INCLUDES_DEEP || within.contains(file) {
-    return None;
-  }
-  let text = std::fs::read_to_string(file).ok()?;
-  within.push(file.clone());
-  let found = config_in(&text, section, key, &mut |named, condition| {
-    if condition.is_some_and(|condition| !include_applies(condition, root, file.parent())) {
-      return None;
-    }
-    included_in(&config_path(named, file.parent())?, root, section, key, within)
-  });
-  within.pop();
-  found
-}
-
-/// A line of a configuration file that says something: a value of a section that was wanted, or
-/// a file the section includes (`path` under `include`, or under `includeIf` with its condition).
-enum ConfigLine<'a> {
-  Value { name: &'a str, value: String },
-  Include { path: String, condition: Option<&'a str> },
-}
-
-/// The lines of a configuration file's text that say something, in order, values read as Git
-/// reads them. Only the values of a section `wanted` takes are read; includes always are.
-fn config_lines(text: &str, wanted: &dyn Fn(&str) -> bool, each: &mut dyn FnMut(ConfigLine)) {
-  let (mut inside, mut including) = (false, None);
-  let mut lines = text.lines();
-  while let Some(line) = lines.next() {
-    let line = line.trim_start();
-    if let Some(rest) = line.strip_prefix('[') {
-      let header = rest.split(']').next().unwrap_or_default().trim();
-      inside = wanted(header);
-      including = includes(header);
-      continue;
-    }
-    if !(inside || including.is_some()) || line.starts_with(['#', ';']) {
-      continue;
-    }
-    let (name, mut value) = match line.split_once('=') {
-      Some((name, value)) => (name.trim(), value.to_string()),
-      // A name alone is a switch that is on.
-      None => (line.split(['#', ';']).next().unwrap_or_default().trim(), "true".to_string()),
-    };
-    // A line that ends in a backslash goes on in the next.
-    while value.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1 {
-      value.pop();
-      match lines.next() {
-        Some(more) => value.push_str(more),
-        None => break,
-      }
-    }
-    if let Some(condition) = including.as_ref().filter(|_| name.eq_ignore_ascii_case("path")) {
-      each(ConfigLine::Include { path: config_text(&value), condition: condition.as_deref() });
-    }
-    if inside {
-      each(ConfigLine::Value { name, value: config_text(&value) });
-    }
-  }
-}
-
-/// The last value a configuration file's text gives `key` in `section` (`core`, or
-/// `merge "name"` with a subsection as the file writes it). A file it includes is asked through
-/// `included`, with the condition it is included under if there is one, where the line that
-/// names it stands: what it says is said there.
-fn config_in(text: &str, section: &str, key: &str, included: &mut dyn FnMut(&str, Option<&str>) -> Option<String>) -> Option<String> {
-  let mut found = None;
-  config_lines(text, &|header| same_section(header, section), &mut |line| match line {
-    ConfigLine::Include { path, condition } => {
-      if let Some(value) = included(&path, condition) {
-        found = Some(value);
-      }
-    }
-    ConfigLine::Value { name, value } => {
-      if name.eq_ignore_ascii_case(key) {
-        found = Some(value);
-      }
-    }
-  });
-  found
-}
-
-/// A value as Git reads one from a configuration file: blanks around it dropped, what is
-/// between double quotes kept as it is, a comment (`#`, `;`) outside quotes cut off, and after a
-/// backslash a quote or a backslash as written, `n`, `t` and `b` for the characters they name.
-fn config_text(raw: &str) -> String {
-  let mut out = String::new();
-  // How much of `out` is to stay: blanks after it, outside quotes, are dropped at the end.
-  let mut kept = 0;
-  let mut quoted = false;
-  let mut chars = raw.trim_start().chars();
-  while let Some(c) = chars.next() {
-    match c {
-      '"' => {
-        quoted = !quoted;
-        kept = out.len();
-        continue;
-      }
-      '#' | ';' if !quoted => break,
-      '\\' => match chars.next() {
-        Some('n') => out.push('\n'),
-        Some('t') => out.push('\t'),
-        Some('b') => out.push('\u{8}'),
-        Some(other) => out.push(other),
-        None => {}
-      },
-      c => out.push(c),
-    }
-    if quoted || !c.is_whitespace() {
-      kept = out.len();
-    }
-  }
-  out.truncate(kept);
-  out
-}
 
 /// A name or an address as Git puts it in a commit (`strbuf_addstr_without_crud`): what Git calls
 /// crud taken off both ends, and `<`, `>` and line ends taken out, so that what the environment or
@@ -688,6 +1302,48 @@ pub fn ident_env(role: &str, key: &str) -> Option<String> {
   std::env::var(format!("GIT_{role}_{key}")).ok()
 }
 
+/// The name Git takes when none is set: the user's entry in the password database, up to its
+/// first comma, `&` standing for the login name with its first letter raised.
+/// The login of the user this runs as.
+fn passwd_login() -> Option<String> {
+  let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found: *mut libc::passwd = std::ptr::null_mut();
+  let mut buf = vec![0 as libc::c_char; 16 * 1024];
+  // SAFETY: as in `passwd_name`.
+  let failed = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if failed != 0 || found.is_null() || entry.pw_name.is_null() {
+    return None;
+  }
+  Some(unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned())
+}
+
+pub fn passwd_name() -> Option<String> {
+  let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found: *mut libc::passwd = std::ptr::null_mut();
+  let mut buf = vec![0 as libc::c_char; 16 * 1024];
+  let failed = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if failed != 0 || found.is_null() {
+    return None;
+  }
+  let text =
+    |field: *const libc::c_char| (!field.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(field) }.to_string_lossy().into_owned());
+  let login = text(entry.pw_name).unwrap_or_default();
+  let gecos = text(entry.pw_gecos).unwrap_or_default();
+  let mut name = String::new();
+  for c in gecos.chars().take_while(|&c| c != ',') {
+    if c == '&' {
+      let mut letters = login.chars();
+      if let Some(first) = letters.next() {
+        name.extend(first.to_uppercase());
+        name.push_str(letters.as_str());
+      }
+    } else {
+      name.push(c);
+    }
+  }
+  Some(name)
+}
+
 /// The file of patterns Git ignores in every repository of this user's.
 pub fn global_excludes(root: &Path) -> Option<std::path::PathBuf> {
   users_file(root, "excludesfile", "ignore")
@@ -704,10 +1360,9 @@ fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
 fn users_file(root: &Path, key: &str, name: &str) -> Option<std::path::PathBuf> {
   let home = home();
   match config_value(root, "core", key) {
-    Some(path) => Some(match (path.strip_prefix("~/"), &home) {
-      (Some(rest), Some(home)) => home.join(rest),
-      _ => root.join(path),
-    }),
+    // Empty, it names no file; one Git cannot expand it dies of first (`config_failure`).
+    Some(path) if path.is_empty() => None,
+    Some(path) => Some(root.join(expand_user(&path)?)),
     None => {
       let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.map(|h| h.join(".config")))?;
       Some(xdg.join("git").join(name))
@@ -813,6 +1468,15 @@ fn read_loose(dir: &Path, oid: &str) -> Option<Vec<u8>> {
   }
   all.drain(..=nul);
   Some(all)
+}
+
+/// The tree a commit of `repo` names, where the commit is a loose object there (as one Git has
+/// just made is): read from its file, no process started. `None` where it is not.
+pub fn loose_commit_tree(repo: &Path, commit: &str) -> Option<String> {
+  let raw = read_loose(&loose_objects(repo)?, commit)?;
+  let first = raw.split(|&b| b == b'\n').next()?;
+  let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
+  (tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tree.to_string())
 }
 
 fn oid(hex_text: &str) -> Result<GitOid> {
@@ -1496,7 +2160,30 @@ pub fn export(store: &mut Store, id: &Id, repo: &Path, refname: &str) -> Result<
 
 #[cfg(test)]
 mod config_tests {
-  use super::{config_in, config_in_file, config_key, config_text, include_applies, includes, joined_attributes};
+  use super::{ConfigEntry, Reading, config_key, include_applies, joined_attributes, key_of, value_text};
+  use std::path::Path;
+
+  /// The last value a file gives a key, read as the configuration is for `root`.
+  fn file_value(file: &Path, root: &Path, section: &str, key: &str) -> Option<String> {
+    let mut reading = Reading { root, strict: false, for_remotes: false, depth: 0, within: Vec::new(), files: Vec::new(), env: Vec::new() };
+    let _ = reading.file(&file.to_string_lossy(), false);
+    let wanted = key_of(section, key);
+    reading.files.iter().rev().find(|entry: &&ConfigEntry| entry.key == wanted).map(|entry| value_text(entry.value.as_deref()))
+  }
+
+  /// The last value a text gives a key.
+  fn text_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let wanted = key_of(section, key);
+    let mut found = None;
+    crate::gitconfig::parse(text.as_bytes(), &mut |named, value, _| {
+      if named == wanted {
+        found = Some(value_text(value));
+      }
+      Ok(())
+    })
+    .unwrap();
+    found
+  }
 
   /// The system's attributes are said first and the user's after them, so that the user's say
   /// over them; a system file with no last newline does not run into the user's first line.
@@ -1531,18 +2218,18 @@ mod config_tests {
       (" \"!f() { echo \\\"$1\\\"; }; f\"", "!f() { echo \"$1\"; }; f"),
       ("", ""),
     ] {
-      assert_eq!(config_text(raw), wanted, "{raw}");
+      assert_eq!(text_value(&format!("[a]\n\tk ={raw}\n"), "a", "k").as_deref(), Some(wanted), "{raw}");
     }
     let text = "[user]\n\tname = A # me\n[Alias]\n\tco = checkout\n\tlong = log \\\n  --oneline\n; note\n\tco = switch\n[merge \"both\"]\n\tdriver = sh x %A\n[core]\n\tbare\n";
-    assert_eq!(config_in(text, "alias", "co", &mut |_, _| None).as_deref(), Some("switch"));
-    assert_eq!(config_in(text, "alias", "long", &mut |_, _| None).as_deref(), Some("log   --oneline"));
-    assert_eq!(config_in(text, "user", "name", &mut |_, _| None).as_deref(), Some("A"));
-    assert_eq!(config_in(text, "merge \"both\"", "driver", &mut |_, _| None).as_deref(), Some("sh x %A"));
-    assert_eq!(config_in(text, "core", "bare", &mut |_, _| None).as_deref(), Some("true"));
-    assert_eq!(config_in(text, "alias", "none", &mut |_, _| None), None);
+    assert_eq!(text_value(text, "alias", "co").as_deref(), Some("switch"));
+    assert_eq!(text_value(text, "alias", "long").as_deref(), Some("log   --oneline"));
+    assert_eq!(text_value(text, "user", "name").as_deref(), Some("A"));
+    assert_eq!(text_value(text, "merge \"both\"", "driver").as_deref(), Some("sh x %A"));
+    assert_eq!(text_value(text, "core", "bare").as_deref(), Some("true"));
+    assert_eq!(text_value(text, "alias", "none"), None);
     // The part in quotes is a name as written; the section's own is one whatever its case.
-    assert_eq!(config_in(text, "Merge \"both\"", "Driver", &mut |_, _| None).as_deref(), Some("sh x %A"));
-    assert_eq!(config_in(text, "merge \"Both\"", "driver", &mut |_, _| None), None);
+    assert_eq!(text_value(text, "Merge \"both\"", "Driver").as_deref(), Some("sh x %A"));
+    assert_eq!(text_value(text, "merge \"Both\"", "driver"), None);
     assert_eq!(config_key("merge.a.b.driver"), Some(("merge \"a.b\"".to_string(), "driver")));
     assert_eq!(config_key("core.autocrlf"), Some(("core".to_string(), "autocrlf")));
     assert_eq!(config_key("core"), None);
@@ -1569,13 +2256,11 @@ mod config_tests {
       assert!(!holds(condition), "{condition}");
     }
     assert!(!include_applies("gitdir:./repo/", &root, None), "the environment is beside nothing");
-    assert_eq!(includes("Include"), Some(None));
-    assert_eq!(includes("includeIf \"gitdir:/x/\""), Some(Some("gitdir:/x/".to_string())));
-    assert_eq!(includes("include \"x\""), None);
-    assert_eq!(includes("user"), None);
-    let text = "[a]\n\tk = file\n[includeIf \"onbranch:feat/\"]\n\tpath = one\n[includeif \"onbranch:main\"]\n\tpath = two\n";
-    let asked = |named: &str, condition: Option<&str>| condition.is_some_and(&holds).then(|| named.to_string());
-    assert_eq!(config_in(text, "a", "k", &mut { asked }).as_deref(), Some("one"));
+    std::fs::write(dir.join("one"), "[a]\n\tk = one\n").unwrap();
+    std::fs::write(dir.join("two"), "[a]\n\tk = two\n").unwrap();
+    let text = "[a]\n\tk = file\n[includeIf \"onbranch:feat/\"]\n\tpath = one\n[includeif \"onbranch:main\"]\n\tpath = two\n[include \"x\"]\n\tpath = two\n";
+    std::fs::write(dir.join("top"), text).unwrap();
+    assert_eq!(file_value(&dir.join("top"), &root, "a", "k").as_deref(), Some("one"));
     let _ = std::fs::remove_dir_all(&dir);
   }
 
@@ -1598,7 +2283,7 @@ mod config_tests {
       format!("[a]\n\tearly = inner\n\tlate = inner\n\tonly = inner\n[include]\n\tpath = ../top\n{around}"),
     )
     .unwrap();
-    let of = |key: &str| config_in_file(&dir.join("top"), &dir, "a", key, 0);
+    let of = |key: &str| file_value(&dir.join("top"), &dir, "a", key);
     assert_eq!(of("early").as_deref(), Some("inner"));
     assert_eq!(of("late").as_deref(), Some("top"));
     assert_eq!(of("only").as_deref(), Some("inner"));

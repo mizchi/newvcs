@@ -144,6 +144,43 @@ impl Checker {
   }
 }
 
+/// `is_ignored` for each of many paths, the rules outside the tree read once and each
+/// directory's taken in once, however many of the paths are in it.
+pub fn are_ignored(root: &Path, paths: &[Vec<u8>]) -> Vec<bool> {
+  let base = Ignores::new(root);
+  // Each directory: its rules taken in, and whether it is ignored itself.
+  let mut dirs: std::collections::HashMap<Vec<u8>, (Ignores, bool)> = Default::default();
+  let mut top = base.clone();
+  top.enter(b"");
+  dirs.insert(Vec::new(), (top, false));
+  let mut answers = Vec::with_capacity(paths.len());
+  for path in paths {
+    let parent = path.iter().rposition(|&b| b == b'/').map_or(&path[..0], |at| &path[..at]);
+    // Every directory from the top down to the parent, each from the one above it.
+    let mut at = 0;
+    loop {
+      let next = parent[at..].iter().position(|&b| b == b'/').map_or(parent.len(), |end| at + end);
+      let dir = &parent[..next];
+      if !dir.is_empty() && !dirs.contains_key(dir) {
+        let above = dir.iter().rposition(|&b| b == b'/').map_or(&dir[..0], |end| &dir[..end]);
+        let (rules, ignored) = dirs.get(above).cloned().expect("the directory above is taken in first");
+        let ignored = ignored || rules.ignored(dir, true);
+        let mut rules = rules;
+        rules.enter(dir);
+        dirs.insert(dir.to_vec(), (rules, ignored));
+      }
+      if next >= parent.len() {
+        break;
+      }
+      at = next + 1;
+    }
+    let (rules, ignored) = &dirs[parent];
+    let is_dir = std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| meta.is_dir());
+    answers.push(*ignored || rules.ignored(path, is_dir));
+  }
+  answers
+}
+
 /// Whether a path of the workspace is ignored: by a rule for it, or by being
 /// inside a directory that is.
 pub fn is_ignored(root: &Path, path: &[u8]) -> bool {

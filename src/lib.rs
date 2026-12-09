@@ -19,6 +19,7 @@ pub mod eol;
 pub mod fsck;
 pub mod git;
 pub mod gitcli;
+pub mod gitconfig;
 pub mod ignore;
 pub mod index;
 pub mod keys;
@@ -32,6 +33,7 @@ pub mod store;
 pub mod textdiff;
 pub mod union;
 pub mod watch;
+pub mod width;
 pub mod workspace;
 
 /// Who nv's own records (snapshots, states kept aside) say made them.
@@ -211,6 +213,18 @@ pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
+  })
+}
+
+/// Append a record to a log opened for appending, by the one process that may append to it at
+/// the time: all of it or none. A write that fails part-way (a full disk) is cut back to where
+/// it began, so that the next record is not read as the end of the torn one (twenty-ninth round:
+/// the workspace's index read a path nobody had out of such a pair).
+pub fn append_whole(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+  use std::io::Write;
+  let start = file.metadata()?.len();
+  file.write_all(bytes).inspect_err(|_| {
+    let _ = file.set_len(start);
   })
 }
 

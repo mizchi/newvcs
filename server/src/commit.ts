@@ -87,31 +87,55 @@ export function decode(bytes: Uint8Array): Commit {
   if (new Set(changes.map((c) => hex(c.path))).size !== changes.length) throw new Error("a commit says two things of one path");
   // Nor sets a path as something that is not a directory and sets something below it: no tree
   // holds both, and a client taking the changes in order would write through a link.
-  const leaves = new Set(changes.filter((c) => c.entry && c.entry.mode !== 0o40000).map((c) => utf8.decode(c.path)));
-  for (const c of changes) {
-    if (!c.entry) continue;
-    const parts = utf8.decode(c.path).split("/");
-    for (let n = 1; n < parts.length; n++) {
-      if (leaves.has(parts.slice(0, n).join("/"))) throw new Error("a commit sets a path and something below it");
+  // Each directory on the way is known by a number, given once, from the one above and its name:
+  // a deep path costs its parts and not their prefixes over again (twenty-second round: 512 parts
+  // of 1,024 bytes took 22 ms a path, two minutes of the server's time for a megabyte).
+  const exact = new Map<string, number>();
+  const prefixes = changes.map((c) => {
+    const ids: number[] = [];
+    let at = 0;
+    for (const part of utf8.decode(c.path).split("/")) {
+      const key = `${at}/${part}`;
+      let id = exact.get(key);
+      if (id === undefined) exact.set(key, (id = exact.size + 1));
+      ids.push((at = id));
     }
-  }
+    return ids;
+  });
+  // A directory set whole is everything below it, as a file is: nothing else in the commit says
+  // what is below it, set or removed (twenty-sixth round: files set beside the directory they
+  // were in, set whole, were on a client's tree and not on the server's).
+  const leaves = new Set(changes.flatMap((c, i) => (c.entry && c.entry.mode !== 0o40000 ? [prefixes[i]!.at(-1)!] : [])));
+  const wholes = new Set(changes.flatMap((c, i) => (c.entry?.mode === 0o40000 ? [prefixes[i]!.at(-1)!] : [])));
+  changes.forEach((c, i) => {
+    const ids = prefixes[i]!;
+    for (let n = 0; n < ids.length - 1; n++) {
+      if (wholes.has(ids[n]!) || (c.entry && leaves.has(ids[n]!))) throw new Error("a commit sets a path and something below it");
+    }
+  });
   // Nor two paths that macOS and Windows take for one: one would be written on, or through, the other.
   // The directories on the way count as well: `Link` and `link/x` are a link and something through it.
   // What the commit removes is not a name it holds: `README` removed and `readme` set is a rename
   // (round 15: refused, and the workspace had no way on). Whether the tree it leaves holds two
-  // such names is the ref's to check, against what it has.
-  const spelled = new Map<string, string>();
-  for (const c of changes) {
-    if (!c.entry) continue;
+  // such names is the ref's to check, against what it has. A path folds a name at a time
+  // (`folded`), so the folded directory above and the folded name say which one this is.
+  const foldedPart = new Map<string, string>();
+  const byFold = new Map<string, { id: number; exact: number }>();
+  changes.forEach((c, i) => {
+    if (!c.entry) return;
     const parts = utf8.decode(c.path).split("/");
-    for (let n = 1; n <= parts.length; n++) {
-      const text = parts.slice(0, n).join("/");
-      const key = folded(text);
-      const other = spelled.get(key);
-      if (other !== undefined && other !== text) throw new Error("a commit names two paths that differ only in case or in how their characters are composed");
-      spelled.set(key, text);
-    }
-  }
+    let at = 0;
+    parts.forEach((part, n) => {
+      let f = foldedPart.get(part);
+      if (f === undefined) foldedPart.set(part, (f = folded(part)));
+      const key = `${at}/${f}`;
+      const mine = prefixes[i]![n]!;
+      const known = byFold.get(key);
+      if (known !== undefined && known.exact !== mine) throw new Error("a commit names two paths that differ only in case or in how their characters are composed");
+      if (known === undefined) byFold.set(key, { id: byFold.size + 1, exact: mine });
+      at = known?.id ?? byFold.size;
+    });
+  });
   return { parents, rest, changes };
 }
 
@@ -176,6 +200,12 @@ export function gitlinkOk(mode: number, id: Uint8Array): boolean {
 
 export const MODES = [0o100644, 0o100755, 0o100664, 0o120000, 0o40000, 0o160000];
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/// A name as text, every character of it: a `TextDecoder` drops a leading U+FEFF unless told not
+/// to, and `\uFEFFfoo` read as `foo` was taken for `foo` itself, beside it, as what a removal
+/// forgot, and as the `.gitattributes` whose rules merged a file (twenty-fourth round). Every
+/// name the server reads from a commit or a tree is read with this; `pathOk` has made sure it is
+/// text first.
+export const nameText = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /// Whether a path may be in a tree (`manifest::path_ok` on the other side), and is text:
 /// every client that syncs writes the paths a commit names, and the server keeps them as text.
@@ -187,7 +217,24 @@ export function pathOk(path: Uint8Array): boolean {
   } catch {
     return false;
   }
-  return text.split("/").every((part) => partOk(part) && windowsOk(part));
+  return text.split("/").every(partAllowed);
+}
+
+/// Whether a name may be one of a path's (`partOk` and `windowsOk`), remembered: a path repeats its
+/// names, and a push its paths' directories, and each costs a Unicode normalization or two.
+const partAllowed = remembered((part: string) => partOk(part) && windowsOk(part));
+
+/// A function of a name, its answers kept for the names asked most recently.
+export function remembered<T>(f: (name: string) => T): (name: string) => T {
+  const kept = new Map<string, T>();
+  return (name) => {
+    let answer = kept.get(name);
+    if (answer === undefined && !kept.has(name)) {
+      if (kept.size >= 4096) kept.clear();
+      kept.set(name, (answer = f(name)));
+    }
+    return answer as T;
+  };
 }
 
 /// What Windows makes of a name (`manifest::windows_ok` on the other side): a backslash is a
@@ -210,10 +257,19 @@ const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
 /// or `..`, and not a name some file system takes for `.git` or `.nv` — in any case, with the
 /// characters HFS+ ignores, with the dots and spaces NTFS drops, as NTFS's short name, or in
 /// letters that are those once Unicode compatibility folding is done.
+const utf8Encoder = new TextEncoder();
+
 function partOk(part: string): boolean {
-  if (part === "" || part === "." || part === ".." || part.includes("/") || part.includes("\0") || new TextEncoder().encode(part).length > 255) return false;
-  // Folded as `folded` folds two names, through capitals: `ı` is `i` (round 15).
-  const folded = part.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase().replace(/[. ]+$/, "");
+  if (part === "" || part === "." || part === ".." || part.includes("/") || part.includes("\0")) return false;
+  // At most 255 bytes: a UTF-16 unit is one to three of them.
+  if (part.length > 255 || (part.length > 85 && utf8Encoder.encode(part).length > 255)) return false;
+  // Folded as `folded` folds two names, through capitals: `ı` is `i` (round 15). A name of ASCII
+  // alone has nothing to compose and nothing HFS+ ignores, and its capitals are its own.
+  const ascii = /^[\x00-\x7f]*$/.test(part);
+  const whole = ascii ? part.toLowerCase() : part.replace(HFS_IGNORED, "").normalize("NFKC").toLowerCase().toUpperCase().toLowerCase();
+  // Nor the directory or its parent once folded, as `.git` is not (twenty-fifth round: `‥`).
+  if (whole === "." || whole === "..") return false;
+  const folded = whole.replace(/[. ]+$/, "");
   return folded !== ".git" && folded !== ".nv" && !/^(git|nv)~\d+$/.test(folded);
 }
 
@@ -335,7 +391,14 @@ export function blobHasher() {
 
 export const blobIdOf = (bytes: Uint8Array) => objectId(KIND_BLOB, bytes);
 
-export const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const HEX_PAIRS = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
+/// Lower-case hex of bytes. A table of the 256 pairs: building a string per byte and joining
+/// them was a tenth of a push's own time.
+export const hex = (bytes: Uint8Array) => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX_PAIRS[bytes[i]!];
+  return out;
+};
 
 export function unhex(text: string): Uint8Array {
   if (!/^([0-9a-f]{2})*$/.test(text)) throw new Error("not a hex string");

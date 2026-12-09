@@ -171,10 +171,28 @@ fn a_link_is_one_change_however_many_files_the_directory_has() {
   let before = size(&dir);
   ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
   // The files it wrote are known to be what it wrote, though none of them had been written
-  // out of this store before: the next look does not read them all again.
+  // out of this store before: the next look does not read them all again. Those written in the
+  // last 20 ms of the link (`RACY_NANOS`) may be read, and no others: how many those are depends
+  // on how fast the machine writes, so they are counted from the files' own times (a fixed share
+  // of the 1,500 failed where they were written faster).
+  let mtime = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+  let times: Vec<_> = std::fs::read_dir(dir.join("work/vendor/lib/many")).unwrap().map(|e| mtime(&e.unwrap().path())).collect();
+  let last = *times.iter().max().unwrap();
+  let late = times.iter().filter(|t| last.duration_since(**t).unwrap_or_default() < std::time::Duration::from_millis(20)).count();
+  let reads = |looked: &str| -> usize {
+    looked.split("read ").nth(1).and_then(|rest| rest.split(',').next()).and_then(|n| n.parse().ok()).expect(looked)
+  };
+  // The look begins once those are older than 20 ms, so that it can believe what it reads.
+  std::thread::sleep(std::time::Duration::from_millis(40));
   let looked = ok(&dir, "$NV status work 2>&1 | grep '^looked at'");
-  let reads: usize = looked.split("read ").nth(1).and_then(|rest| rest.split(',').next()).and_then(|n| n.parse().ok()).expect(&looked);
-  assert!(reads < 600, "after writing 1500 files, a look read {reads} of them: {looked}");
+  assert!(
+    reads(&looked) <= late + 8,
+    "after writing 1500 files, {late} of them in the last 20 ms, a look read {}: {looked}",
+    reads(&looked)
+  );
+  // And what it read is believed from then on.
+  let again = ok(&dir, "$NV status work 2>&1 | grep '^looked at'");
+  assert_eq!(reads(&again), 0, "a second look read again: {again}");
   ok(&dir, "$NV commit work 'link the library' >/dev/null");
   // Recorded and then published: neither commit lists the fifteen hundred files.
   let grew = size(&dir) - before;
@@ -188,4 +206,113 @@ fn a_link_is_one_change_however_many_files_the_directory_has() {
   assert_eq!(ok(&dir, "git -C app ls-tree -r --name-only main | wc -l").trim(), "1506");
   assert_eq!(ok(&dir, "git -C app show main:vendor/lib/a.rs | tail -1"), "mine");
   assert_eq!(ok(&dir, "git -C app rev-parse main~1:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
+}
+
+#[test]
+fn a_link_killed_while_it_writes_is_not_committed_half_written() {
+  // The twenty-seventh round: `nv link` killed while it wrote the directory's files left part of
+  // them with nothing noted, and the next commit published that part as ordinary files, with no
+  // link written down.
+  let dir = two_repositories("killed");
+  let _ = sh(&dir, "NV_DIE_AT=take-file $NV link work vendor/lib /mizchi/lib src");
+  assert!(dir.join("work/vendor/lib").exists() && !dir.join("work/nv.links").exists(), "not cut short where it was meant to be");
+  // Nothing records the half-written files, and status says why.
+  let commit = sh(&dir, "$NV commit work 'after the killed link'");
+  assert!(!commit.status.success(), "{}", String::from_utf8_lossy(&commit.stdout));
+  let said = String::from_utf8_lossy(&commit.stderr).into_owned();
+  assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
+  assert!(String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).contains("cut short"));
+  // The next link finishes it, and what is committed is the link.
+  ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{}", ok(&dir, "$NV links work"));
+  ok(&dir, "$NV commit work 'link the library' >/dev/null && $NV export work app refs/heads/main >/dev/null");
+  assert_eq!(ok(&dir, "git -C app rev-parse main:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
+  assert!(ok(&dir, "git -C app show main:nv.links").contains("vendor/lib"));
+}
+
+/// Thirtieth round: `nv link` killed once it had said where the workspace is and before its index
+/// was written left a note that said `nv link ...` again finishes it. Run again, it was refused:
+/// the link's own files, which the index did not know, were "changes made here that linking would
+/// write over", and the note was gone. The way the note names finishes it, and so do the others.
+#[test]
+fn a_link_killed_before_its_index_is_written_is_finished_as_the_note_says() {
+  for again in ["$NV link work vendor/lib /mizchi/lib src", "$NV links work --update", "$NV unlink work vendor/lib"] {
+    let dir = two_repositories("killed-index");
+    let _ = sh(&dir, "NV_DIE_AT=take-head $NV link work vendor/lib /mizchi/lib src");
+    let said = String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).into_owned();
+    assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
+    assert!(!said.contains("links <dir> update"), "the flag is `--update`: {said}");
+    let done = sh(&dir, again);
+    assert!(done.status.success(), "{again}: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    let status = sh(&dir, "$NV status work");
+    let said = format!("{}{}", String::from_utf8_lossy(&status.stdout), String::from_utf8_lossy(&status.stderr));
+    assert!(!said.contains("cut short"), "{again}: {said}");
+    if !again.contains("unlink") {
+      assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{again}: {}", ok(&dir, "$NV links work"));
+    }
+    ok(&dir, "$NV commit work 'link the library' >/dev/null");
+  }
+}
+
+/// Thirtieth round: `nv unlink` was refused in Git's words ("Your local changes to the following
+/// files would be overwritten"). nv's own commands speak in nv's, and still touch nothing.
+#[test]
+fn link_and_unlink_refuse_in_nvs_words() {
+  let dir = two_repositories("refuse-words");
+  ok(&dir, "$NV link work vendor/lib /mizchi/lib src && $NV commit work 'link' >/dev/null && echo '# mine' >> work/nv.links");
+  let out = sh(&dir, "$NV unlink work vendor/lib");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("nv unlink") && said.contains("nv.links") && said.contains("Nothing was touched"), "{said}");
+  assert!(!said.contains("Your local changes") && !said.contains("would be overwritten"), "{said}");
+  assert_eq!(ok(&dir, "tail -1 work/nv.links"), "# mine");
+  ok(
+    &dir,
+    "sed '$d' work/nv.links > work/nv.links.new && mv work/nv.links.new work/nv.links && mkdir -p work/vendor/other && echo stray > work/vendor/other/a.rs",
+  );
+  let out = sh(&dir, "$NV link work vendor/other /mizchi/lib src");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("vendor/other"), "{said}");
+  assert!(!said.contains("untracked working tree") && !said.contains("would be overwritten"), "{said}");
+  assert_eq!(ok(&dir, "cat work/vendor/other/a.rs"), "stray");
+}
+
+#[test]
+fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
+  // The twenty-seventh round: a workspace of one directory linked into it, and wrote the list of
+  // links, outside its view, from the copy on its disk: the links of the rest of the tree were
+  // dropped from the ref, their directories left standing.
+  let dir = two_repositories("view");
+  ok(&dir, "mkdir -p work/d work/e && echo d > work/d/f && $NV link work e/v /mizchi/lib src && $NV commit work 'link e/v' >/dev/null");
+  ok(&dir, "$NV checkout store $(sed -n 's/^head *//p' work/.nv/workspace) part d >/dev/null");
+  ok(&dir, "$NV link part d/v /mizchi/lib src");
+  assert!(!dir.join("part/nv.links").exists(), "written outside the view");
+  ok(&dir, "$NV commit part 'link d/v' >/dev/null && $NV export part app refs/heads/part >/dev/null");
+  let listed = ok(&dir, "git -C app show part:nv.links");
+  assert!(listed.contains("e/v\t") && listed.contains("d/v\t"), "{listed}");
+  assert_eq!(ok(&dir, "git -C app rev-parse part:d/v"), ok(&dir, "git -C lib rev-parse main:src"));
+}
+
+/// A review of the pull request: a directory set whole by a link was looked in only where it
+/// stands, not inside. A library whose directory has both `Case` and `case` (Git on Linux takes
+/// both) was linked and committed, and every push of it was refused by the server's decoder.
+/// What a link sets is held to what any commit's names are, once per directory set.
+#[test]
+fn a_link_to_a_directory_with_names_that_fold_together_is_refused() {
+  let dir = two_repositories("folded-twins");
+  // Made in Git's index, not on disk: a file system that folds case (macOS) keeps one of the two.
+  ok(
+    &dir,
+    "cd lib && a=$(echo a | git hash-object -w --stdin) && b=$(echo b | git hash-object -w --stdin) \
+     && git update-index --add --cacheinfo 100644,$a,src/deep/x/Case --cacheinfo 100644,$b,src/deep/x/case \
+     && git commit -q -m twins && git ls-tree -r --name-only HEAD | grep -c 'src/deep/x/' | grep -qx 2",
+  );
+  ok(&dir, "$NV import lib store >/dev/null && $NV name store /mizchi/lib $(git -C lib rev-parse HEAD)");
+  let before = ok(&dir, "cd work && $NV git rev-parse HEAD");
+  let out = sh(&dir, "cd work && $NV link . vendor/lib /mizchi/lib src");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("Case") && said.contains("case"), "{said}");
+  assert_eq!(ok(&dir, "cd work && $NV git rev-parse HEAD"), before, "nothing was committed");
 }

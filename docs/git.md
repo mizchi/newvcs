@@ -132,7 +132,12 @@ file whatever the size of the tree.
 
 Opening a store never changes it. Bytes after the last whole record of the
 segment (a record cut short by a crash, or damage that hides what follows)
-stay where they are until a command has to append; `fsck` reports them.
+stay where they are until a command has to append; `fsck` reports them. The
+command that appends cuts a record cut short, and only that: a record whose
+bytes are all there, by its own length or by its compressed frame, with more
+after them, says a length it does not have (one bit of the length flipped),
+and the records after it are whole. The command refuses, names the byte and
+writes nothing, rather than cut them away.
 
 Where Git's rules are only Git's, the code is gitoxide's rather than a
 second writing of it: `.gitignore` is matched by `gix-ignore`, and
@@ -278,12 +283,17 @@ Where it is not Git even inside those commands:
   "No changes"; `init` says it made an nv repository, in `.nv/`; a few
   exit codes differ where a command fails (`switch` during a merge, a
   rejected `push`).
+- Some messages are worded otherwise, with the same exit code: `rm` of a
+  file with changes, local changes in the way of a `switch`, `checkout`
+  or `merge` (Git's advice lines are not printed), a tag that exists,
+  and the quoting of a name in `blame`'s errors. An alias whose value
+  starts with blanks is read without them.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
-it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
+it: `log --graph`, `log --all`, `stash`,
 `rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
@@ -295,7 +305,11 @@ all of Git has it by keeping Git in the directory.
   moved a file and the other removed it or moved it elsewhere (Git's
   rename/delete and rename/rename, which leave the path in the index in
   ways nv's index does not keep): the moves are looked for, as Git looks
-  for them, only where both sides removed the same file.
+  for them, only where both sides removed the same file. And it refuses
+  where one side added a file to a directory the other side moved
+  elsewhere whole (Git's directory rename, which stops for the file's
+  location): the moves are looked for only where the other side no longer
+  has the directory.
 - Paths after `--` are names of files and directories, from where the
   command is run. Git's patterns and magic (`'*.txt'`, `:(exclude)...`,
   `:/`) are refused, as are paths given to `show` of a merge or a tag. As
@@ -315,7 +329,8 @@ all of Git has it by keeping Git in the directory.
   <command>`) or Git's defines it, never the
   repository's files; a name nobody defined is the text merge. Git's
   configuration is read where Git reads it and in its order: the
-  environment (`GIT_CONFIG_COUNT` with its keys and values), the
+  environment (`GIT_CONFIG_COUNT` with its keys and values, then
+  `GIT_CONFIG_PARAMETERS`, which is how `git -c` hands configuration on), the
   repository's `.git/config` beside Git or what `nv git config` set where
   there is none, then the user's files, then the system's
   (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
@@ -356,8 +371,14 @@ all of Git has it by keeping Git in the directory.
   (top-level statements, sections, list items), and merges as text, with
   markers, whatever it cannot decide. It assumes what it merged is tested
   afterwards, as the conditions behind writes test what a sync made.
-  Line endings are read as Git does with `core.autocrlf` unset on a
-  system whose line ending is LF. A `.gitattributes` gone from the disk
+  Line endings are read as Git reads them on a system whose line ending
+  is LF, with `core.autocrlf` and `core.eol` read where the workspace is
+  Git's (beside Git, or made by `nv git`): `core.autocrlf` true writes
+  CRLF for a file no rule names and for one `text` or `text=auto` calls
+  text and gives no `eol`, `input` writes LF, and where it is neither
+  `core.eol=crlf` writes CRLF for those the rules call text (the
+  twenty-eighth round found `text=auto` files written with LF under
+  `core.autocrlf` true). A `.gitattributes` gone from the disk
   and still in the index (the last commit's, with what `nv git` staged
   over it) is read from the index for what goes in, as Git reads it, and
   `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
@@ -369,11 +390,37 @@ all of Git has it by keeping Git in the directory.
   nv reads them by the index as it was: they are stored as the removed
   file said. `diff`, `show` and their `--stat` show a file whose
   attributes say `-diff` or `binary` as Git shows a binary file, by the
-  attributes on disk, for history too; a driver named by `diff=<name>` is
+  attributes on disk, for history too, and by the index's for a directory
+  whose `.gitattributes` is gone from the disk; a driver named by `diff=<name>` is
   not run, and its file is shown as text. Filters, `ident` and
   `working-tree-encoding` are not applied. A file under `text=auto` that
   was committed with CRLF and is then edited is stored with LF, where Git
-  would keep its CRLF.
+  would keep its CRLF. A move of the workspace (`switch`, `checkout
+  <branch>`, `merge`, `reset --hard`) writes files by the attributes of
+  the index it leaves, and by the disk's only where the index has none,
+  as Git's checkout reads them: an edit of a `.gitattributes` not staged
+  does not change how the files of a switch are written. A file read
+  where only the index knows it (taken out with `rm --cached` and added
+  again, or staged and then left out by `.gitignore`) is stored by its
+  rules of line endings, as every file read is. Git's own stat rules are
+  not copied where they make a file changed whose stored content is not:
+  Git calls a file whose size changed modified without reading it (` M`,
+  with an empty `diff`), and its `restore` writes a file again whose
+  times changed though its normalized content did not; nv reads such a
+  file, finds it as stored, and leaves it. And where an attributes edit
+  leaves a staged file's rules behind, Git's `diff --cached` prints that
+  file's bytes from the disk under the staged blob's id; nv prints the
+  blob. A staged file keeps what Git's index knows of it where Git keeps
+  it: `mv` carries it to the new name, refreshed there by the file's
+  content under the rules of line endings the move finds, and `status` and
+  `diff` take a staged file's times anew where they find it as staged, so
+  that a rule changed afterwards does not make it modified (thirtieth
+  round). Where the file changed in the same second as Git's index noted
+  it, Git takes it as unchanged by its times alone (it compares the
+  seconds of when a file last changed here), and a file moved by `mv`
+  under a rule that would store it otherwise is `A` or `AM` to Git by the
+  clock; nv compares the nanoseconds, reads such a file, and calls it
+  modified whenever the rules now store other bytes.
 - `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
   where `git merge` (its `ort` strategy) finds each side's lines by the
   histogram diff. Where the two diffs part, so do the merges: on 200
@@ -381,9 +428,33 @@ all of Git has it by keeping Git in the directory.
   `git merge-tree` 2.43 and `nv git merge` made other bytes, or one was
   clean where the other was not, in 10 (the twentieth round found 8 in
   700 between `merge-tree` and `merge-file`). The histogram diff of
-  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. A
-  merge made otherwise is a commit with another id.
-- A file that was added and then became ignored is not looked at again.
+  `gix-merge` 0.24 is not Git's either: with it, 9 of the 200 differed. Nor
+  is the diff the whole of the difference: `git merge` told to take Myers'
+  diff can still make another conflict than `git merge-file` makes of the
+  same three files (twenty-seventh round). A merge made otherwise is a
+  commit with another id.
+- A file that was added and then became ignored is not looked at again
+  while it stays as it was added; changed, it is read by its rules, as
+  Git reads it.
+- A merge refused because files have local changes leaves the working
+  tree as it was. Git resets and puts back what it had set aside, and in
+  doing so can remove an untracked file standing where a tracked
+  directory was, or drop what was staged (twenty-sixth round); nv
+  removes nothing it cannot give back. The thirtieth round found two
+  more of these, and they are left as they are: Git 2.43 removes an
+  untracked file `d` that stands where the tracked directory `d` was
+  when the merge is refused for an untracked file the other side adds,
+  where nv keeps it; and under `core.autocrlf=input` Git writes a file
+  staged as new with CRLF back with LF as it puts back what it had set
+  aside, where nv leaves the file's bytes. Either way nv's files are the
+  ones the user had.
+- `checkout -b <name> <start>` and `switch -c <name> <start>`, where
+  another branch stands in the way of the name (`feat` of `feat/x`): Git
+  finds it only as it writes the branch, after it has gone to `<start>`
+  and named the files that differ. From the commit HEAD is on, nv names
+  the same files and fails as Git does (case 151). From another commit,
+  Git has moved the files and stays on the old branch; nv refuses before
+  it moves anything, with Git's error and without its list.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
@@ -410,9 +481,49 @@ all of Git has it by keeping Git in the directory.
   score counts a last line with no line feed after it (2.43 did not: a
   rename it scored 61% is 79%). Case 122 holds nv to these and runs only
   on Git 2.56 or later (`# needs Git 2.56`; the harness passes over it
-  elsewhere). One difference is left as 2.43 has it: `config --get
+  elsewhere). The thirtieth round's reviewer, on Git 2.43, found both
+  again (a boundary's column, a rename of short files with no last line
+  feed); they were checked against Git 2.56's `builtin/blame.c` and
+  `diffcore-delta.c` and left. A name too long for a stat's column loses
+  as many columns of its start as it must (2.56; 2.43 took off as many
+  bytes, so that a name of wide characters kept more than fits): case
+  149, which needs Git 2.56. Names are measured in the columns Git gives
+  them (a mark that combines takes none, a wide character two: case
+  148), by tables made from Unicode 15.1's character database by Git's
+  rule (`src/width.rs`); Git 2.56's tables come from a later Unicode,
+  and a character assigned or made wide since 15.1 is one column to nv. One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
+  Git's configuration is read as 2.56 reads it, where 2.43 read it
+  otherwise: a blank inside a value is kept as it is, a tab too (2.43 made
+  each one a space); a comment string may be longer than one character,
+  and `core.commentString` is another name for it (2.43 died of more than
+  one); and the key of a `GIT_CONFIG_PARAMETERS` entry of the older form
+  (`'key=value'`) keeps its blanks, so that `' c.d = e'` is a key Git
+  refuses (2.43 took the blanks off). Case 134 holds nv to these and needs
+  Git 2.56. `status.showUntrackedFiles` may be a boolean, false for `no`
+  and true for `normal` (Git 2.46's release notes; 2.43 died of `NO`, `0`
+  and `true`): case 141, which needs Git 2.56 too. A value Git reads as a
+  boolean or a number and cannot read, Git dies of before it does
+  anything, in each command that reads the key; nv does too, by a table
+  of the keys and the commands that read them (`CHECKED` in
+  `src/git.rs`), found by giving Git 2.43 `bogus` for each (case 140).
+  Three are read as 2.56 reads them, as the macOS CI found: Git 2.56
+  reads `core.bigFileThreshold` only where it hashes or diffs a file's
+  content, which depends on what is on disk, so nv, which has no use for
+  it, dies of no value of it (2.43 died in every command); `merge.stat`
+  and `merge.diffstat` are a word of a boolean, and anything else is the
+  stat as by default (2.43 read `0k` as false and died of `bogus`), with
+  `compact` refused, as nv does not draw that stat; and
+  `status.showUntrackedFiles` with no value is true, so `normal` (2.43
+  died of it). Case 152 holds nv to these and needs Git 2.56. Of
+  `advice.*`, Git dies only of an advice it knows: 2.43's, asked of it,
+  and eight that later Gits added by their release notes, which were not
+  asked of a Git 2.56. They were read from Git 2.55's source (Ubuntu's
+  `git_2.55.0.orig.tar.xz`) and the release notes in it (2.45 for the
+  first two, 2.52 for the rewrite of the third's code), and checked
+  against what Git 2.56.1 printed on the macOS CI; no Git 2.56 was run
+  here.
 
 ## Sharing a directory with Git
 
@@ -465,7 +576,23 @@ There Git is Git:
   given: the paths are handed to Git as pathspecs of their own taken
   literally (`:(literal)<path>`), not by setting `GIT_LITERAL_PATHSPECS`,
   which a hook's `git diff --cached -- '*.py'` would inherit and match
-  nothing with. nv's own look at the files reads the same exclude files,
+  nothing with. What the user's environment says of every pathspec
+  (`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
+  `GIT_ICASE_PATHSPECS`) is the commit's and its hooks', and not that of
+  the Git commands nv runs to look, which name paths and nothing else
+  (thirtieth round: with any of them set, `git check-ignore` refused and
+  `nv commit` of a new file failed). The hooks are given, as
+  `GIT_INDEX_FILE`, the whole path of the index the commit is made from,
+  which is nv's own: Git's own `commit -a`, `-i` and `-o` give
+  `pre-commit` the whole path of an index that is not `.git/index`
+  either, and keep Git's index locked meanwhile, as nv does. Its
+  `post-commit` is the exception (see "Not done" below). What Git and the
+  hooks say is shown as they say it, and a job a hook leaves running in
+  the background does not hold the command up. A
+  `GIT_INDEX_FILE` that names another index than Git's own, given to
+  `nv commit` where `GIT_DIR` names no other repository, is refused
+  before anything is touched: the commit is made from Git's index, and
+  the other one was left unread. nv's own look at the files reads the same exclude files,
   `core.autocrlf` and `core.fileMode` (where it is false, a file's
   executable bit is not a change, and a new file is not executable, as
   Git has it). What nv records of a file is the file: one Git stores
@@ -505,7 +632,18 @@ There Git is Git:
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was
-  killed), Git's index was never changed. A file staged in part is
+  killed), Git's index was never changed. Where nv's index then becomes
+  Git's, it names nothing the repository lacks: what a hook staged in it
+  after the commit is kept where the repository has its object, and
+  taken back to the commit's where it does not (thirtieth round: a
+  `post-commit` hook that committed in another repository, `cd ../mirror
+  && git add m`, staged the mirror's file in it, and Git's index then
+  named a blob `git fsck` called missing, and refused the next commit).
+  The index's own record of its trees says, from the file alone, that no
+  hook staged anything; only where it does not is Git asked. Bringing
+  Git's index up to a commit is a reset of its paths, of the index alone:
+  ORIG_HEAD stays as the user's last reset, merge or rebase left it
+  (thirtieth round: a reset of no paths wrote it over). A file staged in part is
   refused by name: which of its lines go in is the user's to say. A
   commit refused, by a hook or for such a file, leaves Git's index file
   as it was, byte for byte: the Git commands nv runs only to look take no
@@ -542,6 +680,20 @@ sync, are still somewhere `nv restore` goes (sixteenth round: taken for
 Git's, it put every one of them out of reach); one from before the last
 sync is not, as anywhere, and `before-sync` is how a sync is undone.
 
+Which commit is nv's is what Git says: the line `git commit` prints last
+(`[main 1a2b3c4] subject`) names it, and a commit a developer or a hook
+made in the meantime is not taken for it. Where Git said nothing (it was
+stopped, or the step was killed), nv's commit is the first since the step
+began under nv's message, or one of nothing but nv's paths as the files
+are. A commit Git refused, after a pre-commit hook committed nv's paths
+itself from the index it was handed, is nv's on the same terms. Git's
+index after the commit is the one Git wrote: Git writes the index it was
+handed, with what post-commit hooks staged, committed or amended, and that
+takes the place of Git's, as it would in a `git commit` the user ran;
+where Git did not write it, Git's index is brought up to the commit. Killed
+before that, the next nv command, or `nv reconcile .`, does it from the
+note (`.nv/git-publishing`), which names that index.
+
 Killing `nv commit` at a random moment a hundred times, in a test, leaves
 Git's history and `fsck` clean every time, and the next `nv commit`
 publishes what was left. The content is staged before it is committed for
@@ -560,9 +712,26 @@ recorded an edit of stops `nv commit`, which names it (Git would not
 commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
-before anything is imported. `nv status` does not
-take Git's moves in, because looking changes nothing; it says when Git
-has moved, and what it then lists is against the commit nv knows. Only the history behind the commit Git is on is imported, and
+before anything is imported. `nv status` and `nv pending` do not
+take Git's moves in, because looking changes nothing; each says when Git
+has moved, and what it then lists is against the commit nv knows
+(`pending` took them in until the thirtieth round). Where the commit Git
+is on is one a publishing of nv's made and did not live to take in, they
+and `nv check` say that, and not that Git moved, and they name a lock on
+Git's index such a publishing left.
+A `post-commit` hook runs inside Git's commit, and so before nv has
+made Git's index the commit's and let go of its lock: it is given nv's
+index as `GIT_INDEX_FILE`, where Git's own commit gives `post-commit`
+`.git/index`, brought up and unlocked. What it stages there is kept, as
+above; a hook that stages in Git's index itself (`unset GIT_INDEX_FILE;
+git add built.txt`) is refused by the lock and its staging is lost, and
+one that commits in another repository with the index it was given
+fails there (the mirror's commit is not made) where under `git commit`
+it is. Doing as Git does would need Git's index to hold nv's staging
+before the commit exists (Git's own commit has it there from the
+start), or nv to run that hook itself after Git's commit; the first is
+what nv keeps from, so that a commit refused or killed leaves Git's
+index the user's, and Git has no way to leave out one hook of a commit. Only the history behind the commit Git is on is imported, and
 more when Git goes elsewhere. A file stored through a filter whose bytes
 are not the commit's is taken for the commit's only once Git has said so
 (after a commit, or when Git found nothing to commit in it): until then
@@ -570,4 +739,4 @@ are not the commit's is taken for the commit's only once Git has said so
 same. A Git command nv starts that writes Git's index (`git add`, `git
 reset`) runs a `post-index-change` hook with `GIT_NO_LAZY_FETCH=1` in its
 environment; the commit's own hooks run without it. Of Git's configuration the system's file, `include.path`, every
-kind of `includeIf` Git 2.43 has and `GIT_CONFIG_COUNT` are read.
+kind of `includeIf` Git 2.43 has, `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` are read.

@@ -4,7 +4,7 @@
 // breaks one of these, and a `.gitmodules` that breaks one is how submodules were made to run
 // commands; the refs here are exported to Git.
 
-import { dotName } from "./commit.ts";
+import { dotName, nameText, remembered } from "./commit.ts";
 
 export type Dotfile = "modules" | "attributes";
 
@@ -13,6 +13,9 @@ const MODE_GITLINK = 0o160000;
 const MODE_LINK = 0o120000;
 
 /// Which of the two a name is, to a file system.
+/// `dotfile`, remembered for the names of the paths of a push.
+const dotfileOf = remembered(dotfile);
+
 export function dotfile(name: string): Dotfile | null {
   if (dotName(name, "gitmodules", "gi7eba")) return "modules";
   if (dotName(name, "gitattributes", "gi7d29")) return "attributes";
@@ -30,7 +33,7 @@ export function entrySaid(path: string, name: string, mode: number): string | nu
 /// What is wrong with a path that has one of the two as a directory on its way.
 export function pathSaid(path: string): string | null {
   const parts = path.split("/");
-  const at = parts.slice(0, -1).findIndex((part) => dotfile(part) !== null);
+  const at = parts.slice(0, -1).findIndex((part) => dotfileOf(part) !== null);
   return at < 0 ? null : entrySaid(parts.slice(0, at + 1).join("/"), parts[at]!, MODE_DIR);
 }
 
@@ -73,7 +76,7 @@ function modulesSaid(bytes: Uint8Array): string | null {
     const name = cStr(rest.subarray(0, dot));
     const key = latin(rest.subarray(dot + 1));
     const v = value === null ? null : cStr(value);
-    const shown = JSON.stringify(new TextDecoder().decode(name));
+    const shown = JSON.stringify(nameText.decode(name));
     if (!nameOk(name)) said = `a submodule named ${shown}`;
     else if (key === "url" && v !== null && !urlOk(v)) said = `the url of submodule ${shown}`;
     else if (key === "path" && v !== null && v[0] === 0x2d) said = `the path of submodule ${shown} is an option`;

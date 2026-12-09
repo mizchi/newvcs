@@ -25,6 +25,10 @@ type Lie = Box<dyn Fn(&str, &str, u16, &[u8]) -> Option<(u16, Vec<u8>)> + Send>;
 /// The body of the request a lie is answering, for a lie that depends on what was asked.
 static REQUEST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
+/// Requests answered with a status and never passed on, each once: `(part of the path, status)`.
+/// The part names the repository, as tests run at once through servers that share this.
+static UNSENT: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+
 /// A server on a port of its own, passing requests on to `real` and answering as `lie` says.
 fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -58,6 +62,16 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
         }
         let mut body = vec![0; length];
         let _ = reader.read_exact(&mut body);
+        let unsent = {
+          let mut unsent = UNSENT.lock().unwrap();
+          let at = unsent.iter().position(|(part, _)| format!("{method} {path}").contains(part.as_str()));
+          at.map(|at| unsent.remove(at).1)
+        };
+        if let Some(status) = unsent {
+          let mut stream = stream;
+          let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n");
+          return;
+        }
         let request = ureq::request(&method, &format!("{real}{path}"));
         let request = match &key {
           Some(key) => request.set("Authorization", key),
@@ -398,7 +412,8 @@ fn a_push_the_server_merged_and_whose_answer_was_lost_is_known_as_ones_own() {
 fn a_lying_answer_to_locate_is_not_taken() {
   // A-log (the eighth pass): the log agrees with the lie, as a server lying about one can.
   for case in ["A", "B", "A-log"] {
-    let Some((dir, real)) = setup(&format!("locate-{case}")) else { return };
+    // A repository's name is lowercase (the thirtieth round).
+    let Some((dir, real)) = setup(&format!("locate-{}", case.to_lowercase())) else { return };
     let lie = Arc::new(Mutex::new(honest()));
     let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
     let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
@@ -623,4 +638,179 @@ fn a_gitmodules_git_refuses_is_refused_at_a_sync_and_nothing_is_written() {
   assert!(said.contains("fsck") && said.contains(".gitmodules"), "{said}");
   assert!(!dir.join("b/.gitmodules").exists());
   ok(&dir, "echo more >> b/README && $NV commit b more >/dev/null");
+}
+
+/// Twenty-second round (many writers): one answer of 503 from a server that is busy, to the
+/// question where the ref is or where the workspace stands on it, was said as "the ref's history
+/// does not reach any commit of this workspace", with a clone into a new workspace for advice.
+/// A server that did not answer is said to have not answered, and the next try goes on.
+#[test]
+fn a_server_that_did_not_answer_where_the_ref_is_is_not_taken_for_another_history() {
+  let Some((dir, real)) = setup("busy-place") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  for (asked, what) in [("GET", "refs"), ("POST", "locate")] {
+    let ws = format!("b-{what}");
+    ok(&dir, &format!("$NV import seed st-{ws} >/dev/null && $NV checkout st-{ws} HEAD {ws} >/dev/null && $NV remote {ws} {url} main"));
+    ok(&dir, &format!("echo mine > {ws}/mine-{what} && $NV commit {ws} mine >/dev/null"));
+    UNSENT.lock().unwrap().push((format!("{asked} /t/{repo}/{what}/"), 503));
+    let (code, said) = code_of(&dir, &format!("$NV push {ws} 2>&1"));
+    assert_ne!(code, 0, "{what}: {said}");
+    assert!(said.contains("503"), "{what}: {said}");
+    assert!(!said.contains("does not reach") && !said.contains("nv clone"), "{what}: {said}");
+    ok(&dir, &format!("$NV push {ws} >/dev/null"));
+    assert_eq!(ok(&dir, &format!("cat {ws}/k1")), "1");
+  }
+}
+
+/// Twenty-second round (many writers): a push answered 503, never passed on, printed "the
+/// server's answer is not JSON"; the next push landed it, and said it had not been heard back
+/// from and that there was nothing to push.
+#[test]
+fn a_push_the_server_was_too_busy_to_take_is_said_so_and_pushed_by_the_next() {
+  let Some((dir, real)) = setup("busy-push") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &url);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null");
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/push/"), 503));
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("503") && !said.contains("not JSON"), "{said}");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("nothing to push") && !said.contains("not heard back"), "{said}");
+  assert!(ok(&dir, "$NV pending a").starts_with("nothing committed here that is not pushed"), "{said}");
+  workspace(&dir, "c", &real);
+  assert_eq!(ok(&dir, "cat c/k1"), "1");
+}
+
+/// Twenty-third round (many writers): after a push answered 503, the next push asks where the
+/// workspace stands; a 503 to its `log` question, which holds the answer to `locate` to the ref's
+/// own history, was said as "the ref's own history does not hold" the workspace's commit. A server
+/// that did not answer is said to have not answered, and the next push goes on.
+#[test]
+fn a_server_too_busy_to_list_its_history_is_not_taken_for_one_that_lied() {
+  let Some((dir, real)) = setup("busy-log") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  ok(
+    &dir,
+    &format!(
+      "$NV git init -q -b main a && echo 0 > a/k0 && $NV commit a init >/dev/null && $NV remote a {real} main >/dev/null && $NV push a >/dev/null 2>&1"
+    ),
+  );
+  ok(&dir, &format!("$NV clone {url} main b >/dev/null 2>&1 && echo 1 > b/k1 && $NV commit b k1 >/dev/null"));
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/push/"), 503));
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  UNSENT.lock().unwrap().push((format!("GET /t/{repo}/log/"), 503));
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("503") && !said.contains("does not hold"), "{said}");
+  // The push that sends it again says it pushed it, not that there was nothing to push.
+  let (code, said) = code_of(&dir, "$NV push b 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("nothing to push") && said.contains("pushed 1 commit"), "{said}");
+  ok(&dir, &format!("$NV clone {url} main c >/dev/null 2>&1"));
+  assert_eq!(ok(&dir, "cat c/k1"), "1");
+}
+
+/// The twenty-seventh round: a sync whose request for a linked directory's trees was cut kept the
+/// commits that named them, and every sync after it, of every workspace on that store, was refused
+/// over a tree "not in the store", said to be a path too long, until the link changed on the ref.
+#[test]
+fn a_sync_whose_trees_did_not_come_asks_for_them_again() {
+  let Some((dir, real)) = setup("trees-cut") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &real);
+  workspace(&dir, "b", &url);
+  ok(
+    &dir,
+    "$NV checkout st-a HEAD l >/dev/null && mkdir -p l/src && echo lib > l/src/g && $NV commit l lib >/dev/null && $NV name st-a /t/lib $(sed -n 's/^head *//p' l/.nv/workspace) && $NV link a vendor /t/lib src && $NV commit a 'link vendor' >/dev/null && $NV push a >/dev/null",
+  );
+  UNSENT.lock().unwrap().push((format!("POST /t/{repo}/fetch/trees"), 503));
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert!(code != 0 && said.contains("503"), "{said}");
+  let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat b/vendor/g"), "lib");
+}
+
+/// The twenty-seventh round: after a push whose answer was lost, the next push, of a commit that
+/// clashed with the ref, said "pushed 1 commit" of the one the lost push had landed, and named it
+/// among the commits of others the new one was put on.
+#[test]
+fn a_push_after_one_unheard_says_what_it_found_and_what_it_pushed() {
+  let Some((dir, real)) = setup("unheard-clash") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &url);
+  ok(&dir, "for i in 1 2 3 4 5 6; do echo \"line $i\"; done > a/s && $NV commit a s >/dev/null && $NV push a >/dev/null");
+  workspace(&dir, "c", &real);
+  ok(&dir, "echo c1 > c/c && $NV commit c 'c1 by C' >/dev/null && $NV push c >/dev/null");
+  ok(&dir, "echo a1 > a/a && $NV commit a 'a1 by A' >/dev/null");
+  drop_next_push(&lie);
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "the answer was lost: {said}");
+  *lie.lock().unwrap() = honest();
+  ok(&dir, "sed -i.orig 's/line 3/line 3 by C/' c/s && rm c/s.orig && $NV commit c 'c2 by C' >/dev/null && $NV push c >/dev/null");
+  ok(&dir, "sed -i.orig 's/line 3/line 3 by A/' a/s && rm a/s.orig && echo a2 >> a/a && $NV commit a 'a2 by A' >/dev/null");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("1 commit already on the ref") && !said.contains("pushed 1 commit"), "{said}");
+  assert!(said.contains("c2 by C") && !said.contains("a1 by A;") && !said.contains("; a1 by A"), "{said}");
+}
+
+/// Thirtieth round (many writers): an answer cut short on its way, or garbled, was said as "the
+/// server's answer is not JSON". It is no answer, as a 502 is: a push may have landed or not, and
+/// the next push asks which and sends nothing twice; a sync took nothing from it, and the next
+/// one asks again.
+#[test]
+fn an_answer_cut_short_is_no_answer() {
+  let Some((dir, real)) = setup("cut-answer") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  let cut_next = |lie: &Arc<Mutex<Lie>>, what: &'static str| {
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *lie.lock().unwrap() = Box::new(move |_, path, status, body| {
+      let hit = path.contains(what) && status == 200 && body.len() > 2;
+      (hit && !once.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| (200, body[..body.len() / 2].to_vec()))
+    });
+  };
+  workspace(&dir, "a", &url);
+  workspace(&dir, "b", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null");
+  cut_next(&lie, "/push/");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("may have landed") && !said.contains("not JSON"), "{said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(ok(&dir, "$NV pending a").starts_with("nothing committed here that is not pushed"), "{said}");
+  // A sync whose answer was cut takes nothing, and the next one takes it all.
+  ok(&dir, "$NV sync b >/dev/null && echo 2 > b/k2 && $NV commit b k2 >/dev/null && $NV push b >/dev/null");
+  cut_next(&lie, "/since");
+  let (code, said) = code_of(&dir, "$NV sync a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("not JSON") && said.contains("again"), "{said}");
+  assert!(!dir.join("a/k2").exists(), "{said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "$NV sync a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a/k2"), "2");
 }

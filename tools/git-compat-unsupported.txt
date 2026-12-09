@@ -119,16 +119,30 @@ merge --abort side
 config get --all user.name
 config set --append user.name someone
 # The twentieth round: a path that ends in a slash names a directory only, and Git matches no file
-# with it; nv took it for the file, and `rm -f a.txt/` threw an edit away.
+# with it; nv took it for the file, and `rm -f a.txt/` threw an edit away. (`log`, `show` and
+# `diff` read it as Git does since the twenty-eighth round: case 131.)
 rm -f a.txt/
 rm --cached a.txt/
 checkout -- a.txt/
 restore a.txt/
-add a.txt/
 reset -- a.txt/
 blame a.txt/
-diff a.txt/
-diff --cached -- a.txt/
-log -- a.txt/
 ls-tree HEAD a.txt/
-show HEAD -- a.txt/
+# Paths read as patterns or with magic, where a command takes paths as written (twenty-second
+# round: reset did nothing and said it was done; checkout said nothing matched).
+reset -q -- '*.txt'
+reset -q -- :!a.txt
+checkout -- '*.txt'
+restore '*.txt'
+restore --staged ':(exclude)a.txt'
+rm -r -q --cached ':(exclude)a.txt'
+rm 'a.tx?'
+log --format=ref
+log --format=onel
+checkout --
+diff --name-only '*.txt'
+log --oneline '*.txt'
+# A Git directory or work tree named where Git has no repository beside the workspace
+# (twenty-fourth round: handed to Git, which failed with 128).
+--git-dir=.git log
+--work-tree=. log

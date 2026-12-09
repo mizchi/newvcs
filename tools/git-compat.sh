@@ -54,7 +54,13 @@ for name in "${cases[@]}"; do
   fi
   run git "$work/$name/git" "$script" > "$work/$name.git.out" 2> "$work/$name.git.err"; git_exit=$?
   run nv "$work/$name/nv" "$script" > "$work/$name.nv.out" 2> "$work/$name.nv.err"; nv_exit=$?
-  if [ "$git_exit" = "$nv_exit" ] && cmp -s "$work/$name.git.out" "$work/$name.nv.out"; then
+  # A case whose own setup failed under Git (`|| exit 99`, or a directory it could not enter)
+  # tests nothing, however alike the two runs are.
+  if [ "$git_exit" = 99 ] || [ "$git_exit" = 97 ]; then
+    failed=$((failed + 1))
+    echo "FAILED   $name (its setup failed under Git, exit $git_exit)"
+    tail -3 "$work/$name.git.err" | sed 's/^/           git: /'
+  elif [ "$git_exit" = "$nv_exit" ] && cmp -s "$work/$name.git.out" "$work/$name.nv.out"; then
     echo "ok       $name ($(wc -l < "$work/$name.git.out" | tr -d ' ') lines)"
   else
     failed=$((failed + 1))

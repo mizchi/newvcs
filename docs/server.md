@@ -5,8 +5,9 @@ The ref everyone pushes to: how pushes land, who may read and write, and where c
 ## Pushing at once
 
 `server/test/e2e.ts`, against the Durable Object under `cf dev` on the same
-laptop. Every writer commits on top of its own last accepted commit and never
-fetches, as an agent in its own workspace would.
+laptop, at c877c8e (November 2026): older than every server change since,
+and not measured again on that laptop. Every writer commits on top of its own
+last accepted commit and never fetches, as an agent in its own workspace would.
 
 | Writers | Pushes | Accepted without a retry | Kept aside as conflicts | Pushes/s | p50 | p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -21,20 +22,74 @@ that check existed the test named contents it never sent, and the same
 table read 723 to 774 pushes a second: those were pushes no workspace
 could have checked out.
 
+The same pushes (the script as it was at c877c8e, so that both send the
+same thing) against the server then and now, on a 4-core Linux VM, each
+under `cf dev` on state of its own, three runs each, alternated, medians.
+The VM is about six times slower than the laptop:
+
+| Writers, disjoint paths | c877c8e | 3d1c64e | bda1d0b |
+| --- | ---: | ---: | ---: |
+| 1 | 33 pushes/s | 30 | 32 (−3%) |
+| 16 | 89 | 79 | 87 (−2%) |
+| 64 | 116 | 94 | 100 (−14%) |
+
+With 64 writers the repository's one thread is never idle, and what it
+does for each push is the number: 8.6 ms then, 10 ms now. In between came
+what reviewers broke the server without: the spellings of every path a ref
+holds and the refusal of a removal of one it does not (`live`), the index
+of every change a merge on the server reads (`path_index`), the answer a
+push sent twice gets again (`landed`), a fork's push of commits the ref
+has, the bound on what a ref sets whole, and the check of every content a
+commit names. At 3d1c64e a push of one file ran 27 SQL statements, where
+one at c877c8e ran 15; asking once per push what a ref holds below links
+and set whole, rather than for each directory of each change, and writing
+a content or a commit without looking first, brought it to 19 (23 behind
+the tip, held by `server/test/repo.test.ts`). On node's SQLite, which
+prepares every statement again and so makes each cost more than a Durable
+Object does, the same pushes went from 1,002 a second (c877c8e) to 623
+(3d1c64e) and 678 (bda1d0b). The rest is those checks, and stays.
+
+A second set, later on the same VM, c877c8e alternated with bcff50a
+(where `hex` builds a string from a table of pairs rather than one per
+byte, which had been a tenth of a push's own time on node), three runs
+each, medians: 29, 83 and 99 pushes a second at c877c8e, 29, 78 and 91
+(0%, −6%, −8%) at bcff50a. The VM gave c877c8e 99 at 64 writers this time
+where the first set had 116: numbers are compared within a set, never
+across.
+
+`cf dev` keeps every request's trace in one SQLite file for every
+repository it has run: after a few weeks of tests, 16 GB of traces, 3.3 GB
+of the bucket's stand-in and 67,482 repositories, the same pushes ran at
+19, 41 and 64 pushes a second. A repository holding 74 MB pushed as fast
+as a new one: that was the dev server's own files, not a repository's.
+
 A refused push is its writer's to merge and send again. The server keeps
 it aside for whoever wants to see what was refused (`divergent/<ref>`),
 and a ref keeps the newest 64 of them: the older ones leave, with those
 of their commits that no push still kept holds and no ref took. Before
 (#30) each stayed for ever, a row and its commits, which on the last line
 of the table is 150 rows for 1,600 pushes. The contents that came with a
-refused push stay: see ["Not done"](limitations.md).
+refused push stay: see ["Not done"](limitations.md). Of the paths a
+refused push clashed on, the row keeps the first that fit in 64 KiB of
+JSON, at least one, and how many there were (`clashes`); `divergent`
+answers with those. Before (thirtieth round), the row kept them all: a
+push refused on 5,000 paths of some 200 bytes was more than a row
+holds, and seven such made `divergent/<ref>` fail past the 32 MiB that
+may cross from the object. Now the same answer is 0.45 MB.
 
-How the cost of one push grows (`server/test/bench.ts`, medians):
+How the cost of one push grows (`server/test/bench.ts`, medians), on the
+laptop before c877c8e, and on the 4-core Linux VM at bda1d0b, each under
+`cf dev`:
 
 | | 1 | 10 | 100 | 1,000 | 10,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Commits the writer's base is behind the tip | 5.6 ms | 5.3 ms | 4.6 ms | 4.1 ms | 3.9 ms |
-| Paths changed by the commit, a content each | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
+| Commits the writer's base is behind the tip (laptop) | 5.6 ms | 5.3 ms | 4.6 ms | 4.1 ms | 3.9 ms |
+| Paths changed by the commit, a content each (laptop) | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
+| Commits the writer's base is behind the tip (VM) | 33.5 ms | 35.0 ms | 31.2 ms | 33.8 ms | 28.1 ms |
+| Paths changed by the commit, a content each (VM) | 26.1 ms | 33.6 ms | 113 ms | 427 ms | 2,090 ms |
+
+On the VM, 64 writers pushed 107 times a second to one repository, 109 to
+eight of eight writers each, and 112 to 64 of one each.
 
 Since the server merges `merge=union` paths, it also keeps every change to
 every path (`path_index`, a row beside the one it had), to check what a push
@@ -143,7 +198,13 @@ before:
   (`src/union.rs`, compiled to WebAssembly in `server/merger`, so that the
   bytes are the same), and the push lands with the merged contents. `nv
   push` names the paths; the workspace is brought to what landed, and a
-  later sync knows the commits for its own though their contents differ.
+  later sync knows the commits for its own though their contents differ:
+  by the merge itself, made again on the client, each merged path being
+  what the union of exactly this workspace's content gives on what the
+  ref had below it. The same message, author, time and paths are not
+  enough: two writers who sign alike and commit in the same second are
+  common among agents, and a commit of another's taken for one's own
+  dropped one's own (thirtieth round).
   What the pusher says is checked against the ref's own history wherever
   it has one: what a path was at the base, the rules at the base. Where the
   ref has none (the path is as it was before the ref began), it is taken
@@ -156,8 +217,10 @@ before:
   the server indexed every change to every path (one row per path a commit
   changes, beside the row it had). A merged push writes the bucket twice:
   the contents it brought, then the merged ones. A file over 256 KiB is
-  not merged here: the push is refused and its writer's sync merges it, so
-  that no push holds the server for longer than a moment. Where pushes
+  not merged here, nor a push whose paths come to more than 32,768 lines
+  (each path's largest side, once for each commit that changes it): the
+  push is refused and its writer's sync merges it, so that no push holds
+  the server for longer than a moment. Where pushes
   arrive at once, a merge made on a tip that moved is made again, up to
   sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its
@@ -186,7 +249,12 @@ before:
   and push then removed the other writer's work for everyone without a
   word. A reviewer followed the invitation and found that. The price is
   that a mark made before a sync is no longer somewhere to go back to;
-  and once the workspace has pushed, there is no sync left to undo.
+  and once the workspace has pushed, there is no sync left to undo. The
+  other way round holds too: once the sync is undone, a state from after
+  it (a mark, or `before-undo`, what the undo wrote over) is refused
+  until a sync takes the ref's commits in again, since its files on the
+  commits from before would be those commits made again as the writer's
+  own (thirtieth round).
 - **Nothing moves while a file is unsettled.** Until the files a sync left
   with both versions are edited and committed, `nv sync` and `nv push`
   refuse, as `git pull` does. A second sync used to forget which files
@@ -230,18 +298,38 @@ reads anything else of the request.
   their SHA-256, under the label. `nv keys <url>` lists labels and what
   each may do; `nv revoke <url> <label>` takes one back, and the next
   request with it is refused; granting a label again replaces its key.
-  A key opens nothing in a repository it was not given.
+  A key opens nothing in a repository it was not given. A key has one
+  label in a repository: granting it under a second is refused (409,
+  naming the first), as the second took the first's place and the first
+  could then not be taken back (twenty-second round).
 - **The same key for a second repository**: `nv grant <url> <label>
   read|write <url-of-the-other>` gives the key that has the label there
   the label here too, by its hash. That is how one person has one key
   on a server, and how `adopt/trees?from=` is allowed: taking contents
   over from another repository by naming their ids needs a key that may
   write to the one and read the other. It asked no permission before.
+  The server takes the hash as given, from its own key alone: a hash no
+  key has opens nothing, and one of a key taken back elsewhere is still
+  refused there (twenty-third round, looked at against the node
+  stand-in).
   A `from` that is not `/<owner>/<repo>` is refused (400): spelled any
   other way it was taken for no source at all and went past the check,
   which a reviewer given two keys and the server's address found. It
   took nothing over, so nothing was read; it is refused so that it
-  never can be.
+  never can be. It is held to the names below as the address is.
+- **A repository's name.** An owner and a repository are each 1 to 100
+  lowercase letters, digits, `.`, `_` and `-`, starting with a letter,
+  a digit or `_`, not ending with `.`, with no `..`. Any other name is
+  refused (400) before the repository is asked anything. Before
+  (thirtieth round), a repository was made under a name with a NUL, a
+  line end, a space, a zero-width space, a quote, a backslash or 3,000
+  letters in it, and `qé` and `qe` with a combining accent were two
+  repositories, as `Q` and `q` would have been. Nothing in these names
+  folds or normalizes into another. A repository in use under ASCII
+  letters of either case, made before the rule, is still reached by its
+  name: the repository is asked, once the key is known and without
+  being made, whether it holds a ref, a key or a content. A new one is
+  refused.
 - **Reading** is everything that changes nothing (`since`, `refs`, `log`,
   `locate`, `fetch`, a GET of an object); **writing** is `push`, `adopt`
   and the upload of a large file. A key that may only read gets 403 on a
@@ -517,9 +605,200 @@ What the fifteenth round's server reviewer asked to have written down:
   after in turn on one local `cf dev` (a 4-core Linux VM, medians of 15,
   three rounds each), one path 29–35 ms before and 29–34 after, a
   thousand paths 504–537 ms before and 491–565 after.
+- **What crosses to the repository's object.** workerd refuses a value
+  of more than 32 MiB between the Worker and the object, counted as it
+  is serialized, and a list of small objects serializes to two or three
+  times its bytes. Directories handed over (`adopt/trees`) cross as
+  bytes and numbers, in parts of 4 MiB or 65,536 directories, the
+  directories below before those above, each part one step of the
+  repository: a directory the repository knows has every directory below
+  it known. A tree object of more than 31 MiB is refused (413). Before
+  (twenty-ninth round), 20 to 31 MiB of directories, under the 32 MiB a
+  body may be, were refused with workerd's own words. The parts cost:
+  16 MiB of flat directories (66,314) took 8.0–8.8 s before and 9.7–10.6
+  s after on `cf dev` (a 4-core Linux VM, two runs each), about 0.25 s
+  for each step of the repository; 31 MiB took 23 s. An adoption under
+  4 MiB, as linking a directory of oxc is, is one step as before.
+  The Worker reads each directory from its bytes, its entries never
+  objects of their own, and holds the ids of the files below them end to
+  end, 32 bytes each, sorted once to be made unique. The ids it asks the
+  repository about, those taken over `from` another, and those named in
+  the answer cross and are written the same way; the repository writes
+  what each directory holds 25 entries to a statement. Before (thirtieth
+  round), every entry was an object and every id a string of hex on both
+  sides. One directory of files the repository lacks, on `cf dev` (a
+  4-core Linux VM, a fresh server for each run, `workerd`'s peak
+  resident memory over what it held before):
+
+  | Entries (tree) | Before | After |
+  | --- | ---: | ---: |
+  | 100,000 (4.6 MiB), all missing | 9.5 s, +370 MB | 2.5 s, +106 MB |
+  | 100,000, none missing | 2.6 s, +236 MB | 1.0 s, +83 MB |
+  | 520,000 (23.8 MiB), all missing | 42.7 s, +1,329 MB | 7.3 s, +265 MB |
+  | 520,000, none missing | 12.1 s, +848 MB | 7.2 s, +210 MB |
+
+  Measured again later on a busier VM, the third line took 8–10 s, with
+  the same memory. Of the 265 MB, the body and the directory read from
+  it take about 77 MB, the ids and the repository's answer about which
+  it holds 60 MB, the bucket's write of the directory 76 MB, and the
+  parts and what crosses 67 MB. Run in node, it is 68 MB where it was
+  627 MB (`an adoption of one large directory holds a few times its
+  bytes, not an object for each entry`). Before each step that writes
+  (a part, contents taken over, placing them), an adoption lets other
+  requests go first for 5 ms (below, **A key is taken back**). A push's
+  commits cross as one value of their bytes end to end, each
+  decoded once on each side, and the ids an adoption asks about in calls
+  of 16,384. A push of one commit of 1,000 paths on the tip took 390–424
+  ms before and 401–415 ms after (medians of 15, three runs before and
+  two after, a fresh `cf dev` each).
+- **What one request that reads may name.** `locate`, `fetch/objects`
+  and `fetch/trees` name 4,096 ids at most. A body that would hold more
+  is refused (413) before it is read through, and the repository is not
+  asked: each id is a lookup in the repository's own table while every
+  other request of the repository waits. Before the bound, 400,000 ids
+  sent by a key that may only read held reads of the repository for
+  14.5 s (`fetch/objects`) and 9 s (`locate`) on `cf dev` (a 4-core
+  Linux VM, twenty-eighth round); now they are refused in 0.1 s, and
+  4,096 take 0.5 s there, as many lookups as a request can make. The
+  client asks for 4,096 at most at once, and for the rest in turn. An id
+  is 64 hex digits (32 bytes in `locate`), and a list with anything else
+  in it is refused (400), not passed over (twenty-ninth round: a line
+  that was not an id was left out of the answer, as if it named nothing
+  the repository has).
+- **The directories a `fetch/trees` hands back** are those it names and
+  the directories below them, a level at a time, until 4,096 directories
+  or 8 MiB past the first of them; the client asks again for those it
+  still lacks, as many times as it takes. Before (twenty-ninth round),
+  one id of a directory with 50,101 directories below it, sent twice at
+  once by a key that may only read, took 11.9 s each, and a `refs` of
+  the same repository waited 4.0 s (3.7 s for another repository, on
+  `cf dev`, a 4-core Linux VM); now each answer is 4,096 directories in
+  1.7 s, and `refs` waited 0.5 s.
+- **An answer of contents is made as it is read.** A fetch reads the
+  bucket a span of a pack at a time, at most 16 MiB and eight reads ahead
+  of what it has handed over, and unpacks a content kept compressed only
+  when its turn comes: it holds about that and one content, however many
+  it names. Before, it unpacked every content named and held the whole
+  answer before a byte of it went: sixteen contents of 16 MiB, pushed as
+  550 bytes each, took 977 MB more of `workerd`'s memory while the asker
+  had read nothing, where a deployed Worker has 128 MB; now 32 MB.
+- **An answer goes a piece at a time, and an asker that stops is given
+  up on.** Every answer made as it is read hands the runtime pieces of
+  256 KiB at most, each made when the runtime asks for the next, which
+  it does once the one before has gone on: an asker that stops reading
+  holds a piece of its answer in the Worker, and what the network holds.
+  An answer whose asker takes nothing for 20 s is given up on, and what
+  it held is let go of. Before (thirtieth round), a content went to the
+  runtime as one value and a commit as parts of 512 KB of hex. Pieces of
+  64 KiB made a `since` of 16.8 MB of commits a quarter slower on `cf
+  dev`; with 256 KiB it is read whole in 0.98 s where it took 1.04 s
+  (1.20 s and 1.30 s with `inline`; medians of 15, two rounds each).
+- **Contents unpacked for answers are bounded in each isolate.** A
+  content kept as a zstd frame of a few hundred bytes may be 16 MiB
+  unpacked, and an answer holds it until its asker has taken all of it.
+  It cannot be unpacked a piece at a time for less: a frame may refer
+  back across all it holds. So the answers of one isolate hold 32 MiB of
+  contents unpacked at most, one content always let through where
+  nothing else is held; an answer waits for its turn, 30 s at most, and
+  is then refused (503, `Retry-After: 5`) where it has not begun, or cut
+  where it has. A client that takes frames (`z=1`, as nv's does) is
+  handed contents as they are kept, and never waits for this. What one
+  answer holds is believed while its asker reads: one the runtime let go
+  of without a word stops counting 25 s after its last piece. Twenty
+  readers that read 64 KB and stopped, on `cf dev` (a 4-core Linux VM,
+  a fresh server for each run, `workerd`'s peak over what it held
+  before; each reader held its connection 6 s):
+
+  | Twenty stalled readers of contents of 16 MiB kept as frames | Before | After |
+  | --- | ---: | ---: |
+  | `GET objects/<id>` | +537 MB | +31 to +34 MB |
+  | `fetch/objects` of all of them, without `z` | +795 MB | +77 to +165 MB |
+
+  After, all twenty took 36.5 s: two were served at a time, and those
+  still waiting at 30 s were refused. The memory left over in the second
+  line is contents unpacked one after another, two at a time, before
+  the runtime let them go.
+- **The answer to a push from far behind** carries every commit the
+  pusher missed. Where they are more than one answer from the repository
+  holds (16 MiB), it is JSON without contents, and the client fetches
+  the contents it wants after it, as it does those it was not handed (a
+  review of mizchi/newvcs#49: the Worker held all of them at once, more
+  than it has, after the push had landed). The commits the push landed
+  as they were sent come last, with their ids and no bytes: the pusher
+  has them.
+- **An answer of commits is made as it is read.** `since` and the answer
+  to a push ask the repository for a page of commits of 1 MiB at a time,
+  other requests going between, and write each commit's JSON, its bytes
+  in hex, in parts of 128 KiB of the commit (256 KiB before the
+  thirtieth round). With `inline`, the length of the JSON is
+  worked out first from the commits' lengths, and the contents follow
+  it. Measured on `cf dev` (a 4-core Linux VM; `workerd`'s peak resident
+  memory over what it held before, a fresh server for each run): an
+  answer of 16 commits of 1 MiB (30 MiB of JSON) took 402 MB more and
+  1.8 s before, 56 MB and 0.4 s after; one commit of a 30 MiB message
+  (60 MiB of JSON) 213 MB and 2.5 s before, 121 MB and 0.3 s after; a
+  push of 4,096 small commits 109 MB before and 76 MB after, both in
+  1.3 s (a push of 80,000, before the bound below, 859 MB and 471 MB).
+  On `cf dev` the object runs in the same process, and the numbers count
+  it too. Four of the first at once held a `refs` of the same repository
+  for 6.2 s before, 0.5 s after; two of the second, 5.1 s and 0.5 s.
+  Eight readers of a `since` of 16.8 MB of commits with `inline` (24
+  commits of 700 KB) that read 64 KB and stopped took 172–200 MB more
+  before the thirtieth round and 136–206 MB after (four runs before, five
+  after); eight that read the whole answer took 187–204 MB before and
+  137–219 MB after (two runs and three).
+  That is the making of eight answers at once, each reading the commits
+  twice, not what the stalled ones hold: each holds a page of commits and
+  a piece.
+- **`log/<ref>`** is asked of the repository 8,192 commits at a time
+  and written as it is read. Before (thirtieth round) it was one value
+  from the object, which failed past the 32 MiB that may cross (the
+  reviewer's history of 409,601 commits); those 409,601 commits are now
+  35.5 MB of JSON in 1.85 s on `cf dev`.
+- **A push carries 4,096 commits at most** (`commits=` a whole number
+  of 1 to 4,096, said as digits and nothing else). More is refused
+  (413) before the body is read, and the client refuses to send it and
+  says how to make the commits fewer: a push lands whole, and splitting
+  it would land part of it. A push whose frames are fewer than the
+  commits it says is refused (400) with both numbers, where before
+  (thirtieth round) it was told "a push carries a commit".
+- **Each parameter is said once**, but `under`, which names as many
+  directories as a client sees: a request that says another twice is
+  refused (400). Before (thirtieth round), `commits=1&commits=5000` was a
+  push of one commit and `commits=5000&commits=1` was refused as too
+  many; which of two a request meant is not the server's to guess.
+- **`since` after a position past the ref's** answers with no commits
+  and the ref where it is, as it does for a position that is the ref's:
+  nothing is after it. So does a push sent again with `after=` past
+  where it landed.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
   where no key has that label. A request it began whose body was still
   coming is asked about its key again once the body has come, and refused
   (403) before anything is made of it (twentieth round: a push begun
-  before the key was taken back landed after).
+  before the key was taken back landed after). The question is asked
+  again inside the repository's own transaction, with the write it
+  allows: a push, a merge the server lands, contents put, and an
+  adoption, which also asks again whether the key reads the repository
+  it takes contents over from (twenty-second round: a key taken back
+  between the first question and the write still landed a push, and
+  still had another repository's contents handed over).
+  An adoption in parts asks in each part's transaction, so a key taken
+  back before a part is refused by it (403), and the parts before it
+  stay: each is a directory whose directories below are all known, and
+  nothing of a ref. Deployed, the repository's object takes requests in
+  the order they come, so a key taken back should land between two
+  parts; that was not measured. Where the Worker and the objects run in one process (`cf dev`,
+  `workerd`), each part, once answered, made the next call at once and
+  nothing else got in: a key taken back 0.5 s or 1.2 s into an adoption
+  of five parts of 60,000 entries was taken back once all five had
+  landed, under it (thirtieth round). An adoption now lets other
+  requests go first for 5 ms before each step that writes, and the same
+  adoption is refused after one part and after two. A key taken back
+  2.6 s in, while the last parts are written, still reaches the Worker
+  only once the adoption has answered, through `vite` or straight to
+  `workerd`, and all five land; why the runtime holds it is not found.
+  An adoption of 520,000 entries took 9.9 s before and 10.2 s after
+  (medians of three, alternated), with the same memory. Letting others
+  go first inside the Worker's own loops as well cost 11% more memory,
+  and was left out.

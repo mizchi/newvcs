@@ -69,6 +69,13 @@ pub fn counts(a: &[u8], b: &[u8]) -> (usize, usize) {
 
 /// The hunks of a unified diff from `a` to `b`: everything after the `+++` line.
 pub fn hunks(a: &[u8], b: &[u8]) -> Vec<u8> {
+  hunks_with(a, b, CONTEXT, 0)
+}
+
+/// The same with `context` lines of context, and hunks joined where no more than `between`
+/// unchanged lines beyond two contexts part them (Git's `diff.context` and
+/// `diff.interHunkContext`).
+pub fn hunks_with(a: &[u8], b: &[u8], context: usize, between: usize) -> Vec<u8> {
   let (al, bl) = (lines(a), lines(b));
   let (removed, added) = changed(&al, &bl);
   // The two files walked together: `(kind, index in a, index in b)`.
@@ -93,13 +100,13 @@ pub fn hunks(a: &[u8], b: &[u8]) -> Vec<u8> {
     // A hunk runs until more unchanged lines follow a change than two contexts hold.
     let mut last = first;
     let mut k = first + 1;
-    while k < rows.len() && k - last <= 2 * CONTEXT + 1 {
+    while k < rows.len() && k - last <= 2 * context + between + 1 {
       if rows[k].0 != b' ' {
         last = k;
       }
       k += 1;
     }
-    let (from, to) = (first.saturating_sub(CONTEXT), (last + 1 + CONTEXT).min(rows.len()));
+    let (from, to) = (first.saturating_sub(context), (last + 1 + context).min(rows.len()));
     let hunk = &rows[from..to];
     let old_count = hunk.iter().filter(|r| r.0 != b'+').count();
     let new_count = hunk.iter().filter(|r| r.0 != b'-').count();
@@ -145,8 +152,11 @@ pub const RENAME: u32 = 30_000;
 /// hash added up. Two spans of one hash are one span to Git, and so they are here. What follows
 /// the last line feed, under 64 bytes, is a span as well, as Git 2.56 counts it (2.43 did not:
 /// a rename it scored 72% is 79% to 2.56, which macOS CI runs).
-pub fn spans(bytes: &[u8]) -> Vec<(u32, u32)> {
-  let text = !binary(bytes);
+///
+/// `binary`: the attributes say the file is not diffed (`-diff`, `binary`). Git then cuts it as
+/// it cuts bytes that are not text, carriage returns and all, whatever it holds.
+pub fn spans(bytes: &[u8], binary_by_attributes: bool) -> Vec<(u32, u32)> {
+  let text = !binary_by_attributes && !binary(bytes);
   let mut all: Vec<(u32, u32)> = Vec::new();
   let (mut first, mut second, mut length) = (0u32, 0u32, 0u32);
   for (i, &b) in bytes.iter().enumerate() {
@@ -212,7 +222,7 @@ pub fn similarity(from: &[u8], to: &[u8]) -> u32 {
   if !sizes_allow(from.len(), to.len(), RENAME) {
     return 0;
   }
-  score(&spans(from), &spans(to), from.len(), to.len())
+  score(&spans(from, false), &spans(to, false), from.len(), to.len())
 }
 
 /// Content Git would not show a text diff for.
@@ -284,8 +294,11 @@ mod tests {
     assert_eq!(similarity(b"x\n", &b"x\n".repeat(10)), 0);
     assert!(similarity(b"a\r\nb\r\n", b"a\nb\n") >= RENAME);
     // The order of lines is nothing to the score, and the hash of a span is Git's.
-    assert_eq!(spans(b"one\ntwo\n"), spans(b"two\none\n"));
-    assert_eq!(spans(b"a\n"), vec![(12_426, 2)]);
+    assert_eq!(spans(b"one\ntwo\n", false), spans(b"two\none\n", false));
+    assert_eq!(spans(b"a\n", false), vec![(12_426, 2)]);
+    // Not diffed, by its attributes: cut as bytes, the carriage return kept.
+    assert_eq!(spans(b"a\r\n", false), spans(b"a\n", false));
+    assert_ne!(spans(b"a\r\n", true), spans(b"a\n", true));
   }
 
   #[test]

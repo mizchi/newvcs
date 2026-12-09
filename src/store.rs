@@ -447,6 +447,14 @@ fn names_something(id: &[u8]) -> bool {
   id.iter().any(|&b| b != 0)
 }
 
+static ONLY_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process only looks: what it writes to a store is what can be worked out again, and is not
+/// written where writing it would cut a torn end away.
+pub fn only_looking() {
+  ONLY_LOOKING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A map of fixed records, cut back to its last whole one: what a crash left of the next.
 fn cut_to_whole(log: &File, record: usize) -> std::io::Result<()> {
   let len = log.metadata()?.len();
@@ -605,6 +613,12 @@ impl Store {
   /// that the next open has nothing to scan.
   pub fn checkpoint(&mut self) -> Result<()> {
     self.flush()?;
+    // What a command that only looks kept to itself (a torn end it may not cut) is not in the
+    // segment, and nothing on the disk may name it: an index of slots the segment never had is
+    // a store whose reads fail (a review of the pull request).
+    if self.withheld() {
+      return Ok(());
+    }
     self.checkpoint_git()?;
     self.checkpoint_roots()?;
     if self.index.is_empty() && self.sorted.is_some() {
@@ -781,6 +795,48 @@ impl Store {
     Ok(())
   }
 
+  /// What is wrong with the record at `at`, the first that reading the segment stopped at, if it
+  /// is not a record cut short. A crash leaves the last record with fewer bytes than it says, and
+  /// nothing after it. A record whose bytes are all there, with more after them, says a length it
+  /// does not have: one bit of the length flipped, and every record after it would otherwise be
+  /// cut away as a torn end by the next command that appends. A record whose first bytes are not
+  /// a record's (zeros a crash left, or worse) is left to be cut as before.
+  fn damage_at(&self, at: u64) -> Result<Option<String>> {
+    let len = self.segment.metadata().map_err(|e| e.to_string())?.len();
+    if len < at + HEADER as u64 {
+      return Ok(None);
+    }
+    let mut h = [0u8; HEADER];
+    self.segment.read_exact_at(&mut h, at).map_err(|e| format!("cannot read the segment: {e}"))?;
+    let flags = h[1];
+    if Kind::said_by(h[0]).is_none() || flags & !(F_DELTA | F_RAW) != 0 || flags == F_DELTA | F_RAW {
+      return Ok(None);
+    }
+    let (raw, stored) = (u32::from_le_bytes(h[34..38].try_into().unwrap()), u32::from_le_bytes(h[38..42].try_into().unwrap()));
+    let head = (HEADER + if flags & F_DELTA != 0 { BASE } else { 0 }) as u64;
+    let there = len.saturating_sub(at + head);
+    // How long the record is by what it holds: an object stored as it is, by its own length; a
+    // compressed one, by its frame, where all of the frame is there.
+    let whole = if flags & F_RAW != 0 {
+      Some(raw as u64)
+    } else {
+      let mut frame = vec![0u8; there.min(zstd::zstd_safe::compress_bound(raw as usize) as u64) as usize];
+      self.segment.read_exact_at(&mut frame, at + head).map_err(|e| format!("cannot read the segment: {e}"))?;
+      zstd::zstd_safe::find_frame_compressed_size(&frame).ok().map(|n| n as u64)
+    };
+    Ok(
+      whole
+        .filter(|&whole| whole <= there && whole != stored as u64)
+        .map(|whole| format!("the record there says it holds {stored} bytes, and holds {whole}, with {} bytes after them", there - whole)),
+    )
+  }
+
+  /// Whether something is still waiting to be written after a flush: a command that only looks
+  /// and found a torn end keeps what it worked out to itself, and saves nothing that names it.
+  pub fn withheld(&self) -> bool {
+    !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty())
+  }
+
   /// Append what is waiting. One process at a time, each after whatever the
   /// others wrote: the segment is held for the length of the write.
   pub fn flush(&mut self) -> Result<()> {
@@ -791,11 +847,32 @@ impl Store {
     crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
     let result = (|| {
       self.catch_up()?;
+      // A command that only looks writes what it worked out (a tree, a Git id) only where that
+      // cuts nothing: a torn end is left as it was found, for a command that appends to cut, and
+      // what was worked out stays with this process and is worked out again by the next
+      // (twenty-third round).
+      if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
+        let torn = |log: &File, record: usize| log.metadata().is_ok_and(|m| m.len() % record as u64 != 0);
+        if self.unread > 0 || torn(&self.git_log, GIT_RECORD) || torn(&self.roots_log, ROOT_RECORD) {
+          return Ok(());
+        }
+      }
       if !self.pending.is_empty() {
         // New records go after the last whole one, so what follows it has to go first.
         // Nobody else is writing: what is there is what a killed process left.
-        if std::mem::take(&mut self.unread) > 0 {
+        if self.unread > 0 {
+          // Unless it is not a record cut short at all, but damage with whole records after it.
+          if let Some(damage) = self.damage_at(self.flushed)? {
+            return Err(format!(
+              "the store {} is damaged at byte {} of its segment: {damage}. Nothing was written, so as not to cut away the records \
+               after it; `nv verify {}` says what is damaged",
+              self.dir.display(),
+              self.flushed,
+              self.dir.display()
+            ));
+          }
           self.segment.set_len(self.flushed).map_err(|e| format!("cannot cut the segment's torn end: {e}"))?;
+          self.unread = 0;
         }
         self.segment.write_all(&self.pending).map_err(|e| format!("cannot write the segment: {e}"))?;
         self.flushed += self.pending.len() as u64;
@@ -830,6 +907,13 @@ impl Store {
   /// appended (a watcher's snapshot is this command's to keep once it writes over the files).
   pub fn durable(&mut self) -> Result<()> {
     self.flush()?;
+    // What a look withheld is never made to look durable: something is about to name it.
+    if !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty()) {
+      return Err(format!(
+        "the store {} ends in a torn record, which a command that only looks leaves as it is: a command that records cuts it",
+        self.dir.display()
+      ));
+    }
     self.sync_files()
   }
 
@@ -1267,10 +1351,10 @@ impl Drop for Store {
     if self.index.len() >= CHECKPOINT_AT {
       let _ = self.checkpoint();
     }
-    if self.git.as_ref().is_some_and(|ids| ids.added && ids.of.len() >= GIT_CHECKPOINT_AT) {
+    if !self.withheld() && self.git.as_ref().is_some_and(|ids| ids.added && ids.of.len() >= GIT_CHECKPOINT_AT) {
       let _ = self.checkpoint_git();
     }
-    if self.roots_added > 0 && self.roots.len() >= ROOTS_CHECKPOINT_AT {
+    if !self.withheld() && self.roots_added > 0 && self.roots.len() >= ROOTS_CHECKPOINT_AT {
       let _ = self.checkpoint_roots();
     }
   }
@@ -1935,6 +2019,55 @@ mod tests {
       assert!(root.is_none_or(|root| fresh.contains(&root)), "the root of {commit:?} names a tree the store lacks");
     }
     assert_eq!(fresh.check().unwrap().1, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn whole_records_behind_a_damaged_length_are_not_cut_away_as_a_torn_end() {
+    let dir = std::env::temp_dir().join(format!("newvcs-store-damaged-length-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::create(&dir).unwrap();
+    let compressible = b"a line that compresses well\n".repeat(200);
+    let raw: Vec<u8> = (0..100u32).flat_map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes()).collect();
+    let first = store.put(Kind::Blob, &compressible, None).unwrap();
+    let raw_id = store.put(Kind::Blob, &raw, None).unwrap();
+    let last = store.put(Kind::Commit, b"the commit a mark names\n", None).unwrap();
+    store.flush().unwrap();
+    let raw_flags = store.slot(&raw_id).unwrap().flags;
+    let offsets: Vec<u64> = [first, raw_id]
+      .iter()
+      .map(|id| {
+        let slot = store.slot(id).unwrap();
+        slot.offset - (HEADER + if slot.flags & F_DELTA != 0 { BASE } else { 0 }) as u64
+      })
+      .collect();
+    drop(store);
+    assert!(raw_flags & F_RAW != 0, "the test needs a record stored as it is");
+    let segment = dir.join("objects.seg");
+    let before = std::fs::read(&segment).unwrap();
+    // A bit of a record's stored length flipped, of one compressed and of one stored as it is: the
+    // record now reaches beyond the end, and reading stops there as at a record cut short.
+    for at in offsets {
+      let mut bytes = before.clone();
+      bytes[at as usize + 38 + 2] ^= 0x40;
+      std::fs::write(&segment, &bytes).unwrap();
+      let mut store = Store::open(&dir).unwrap();
+      assert!(store.unread > 0);
+      store.put(Kind::Blob, b"what a command records next", None).unwrap();
+      let refused = store.flush();
+      assert!(refused.as_ref().is_err_and(|e| e.contains("damaged")), "{refused:?}");
+      drop(store);
+      assert_eq!(std::fs::read(&segment).unwrap(), bytes, "the records after the damage were cut away");
+    }
+    // A record that is cut short is still cut by the next append.
+    std::fs::write(&segment, &before[..before.len() - 5]).unwrap();
+    let mut store = Store::open(&dir).unwrap();
+    let id = store.put(Kind::Blob, b"what a command records next", None).unwrap();
+    store.flush().unwrap();
+    drop(store);
+    let mut store = Store::open(&dir).unwrap();
+    assert!(store.get(&id).unwrap().is_some() && store.get(&first).unwrap().is_some() && !store.contains(&last));
+    assert_eq!(store.check().unwrap().1, Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
   }
 }
