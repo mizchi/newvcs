@@ -7421,7 +7421,10 @@ fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
   run(&format!("$NV clone {url} main w >/dev/null && echo w1 >> w/y/g && $NV commit w w1 >/dev/null && $NV remote w {url} alt >/dev/null"));
   let (code, said) = script(&root, "$NV push w");
   assert_ne!(code, 0, "{said}");
-  assert!(said.contains("c1") && said.contains("`main`") && !said.contains("w1 (") && said.contains("nv remote") && said.contains("nv clone"), "{said}");
+  assert!(
+    said.contains("c1") && said.contains("`main`") && !said.contains("w1 (") && said.contains("nv remote") && said.contains("nv clone"),
+    "{said}"
+  );
   let (code, said) = script(&root, "$NV sync w");
   assert_ne!(code, 0, "{said}");
   assert_eq!(log("alt"), "v1\nx1\nfirst\n", "nothing of main's went to alt");
@@ -7435,7 +7438,8 @@ fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
   let (code, said) = script(&root, "$NV sync w");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("w1") && said.contains("c1"), "{said}");
-  let said = run(&format!("$NV remote w {url} main >/dev/null && echo w3 >> w/y/g && $NV commit w w3 >/dev/null && $NV sync w && $NV push w"));
+  let said =
+    run(&format!("$NV remote w {url} main >/dev/null && echo w3 >> w/y/g && $NV commit w w3 >/dev/null && $NV sync w && $NV push w"));
   assert!(!said.contains("both") && !said.contains("same files"), "{said}");
   assert_eq!(run("cat w/y/g"), "y\nw1\nw2\nw3\n");
   assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
@@ -7452,7 +7456,7 @@ fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
 /// to take the ref.
 #[test]
 fn a_clone_killed_early_is_finished_by_the_next_clone() {
-  let Some((root, url)) = shared_file("clone-killed") else { return };
+  let Some((root, url)) = shared_file("clone-killed-early") else { return };
   let run = |line: &str| {
     let (code, said) = script(&root, line);
     assert_eq!(code, 0, "{line}\n{said}");
@@ -7460,7 +7464,7 @@ fn a_clone_killed_early_is_finished_by_the_next_clone() {
   };
   run(&format!(
     "$NV git init -q -b main a && echo one > a/a.txt && mkdir a/d && echo two > a/d/b.txt && $NV commit a first >/dev/null \
-     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1"
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null"
   ));
   for point in ["remote-set", "arrive-noted", "arrive-written"] {
     let target = format!("c-{point}");

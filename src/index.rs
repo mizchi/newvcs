@@ -126,7 +126,16 @@ impl Index {
 
   /// An index that vouches for nothing, written whole when it is saved.
   pub fn empty(dir: &Path) -> Index {
-    Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), log_end: 0, in_doubt: true }
+    Index {
+      dir: dir.to_path_buf(),
+      base: None,
+      count: 0,
+      fixed: FIXED,
+      overlay: BTreeMap::new(),
+      pending: Vec::new(),
+      log_end: 0,
+      in_doubt: true,
+    }
   }
 
   pub fn open(dir: &Path) -> Index {
@@ -398,7 +407,8 @@ impl Index {
       crate::write_whole(&self.dir.join(BOOT), format!("{now}\n"))?;
     }
     use std::os::unix::fs::FileExt;
-    let log = std::fs::File::options().read(true).write(true).create(true).open(self.dir.join("index.log")).map_err(fail)?;
+    let log =
+      std::fs::File::options().read(true).write(true).create(true).truncate(false).open(self.dir.join("index.log")).map_err(fail)?;
     let len = log.metadata().map_err(fail)?.len();
     // After the last whole record: what follows it is what a write that failed or was killed
     // left of one, and the next record written after that would be read as its end (twenty-ninth

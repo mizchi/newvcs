@@ -3274,7 +3274,10 @@ fn a_fork_killed_before_it_is_done_leaves_nothing_at_its_name() {
   ok(&dir, "$NV fork . ../fork-killed-whole-copy");
   assert_eq!(ok(&copy, "cat a.txt && $NV status . | head -1"), "a1\nedit\nM a.txt");
   assert!(
-    !std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".fork-killed-whole-copy.nv-fork-")),
+    !std::fs::read_dir(dir.parent().unwrap())
+      .unwrap()
+      .flatten()
+      .any(|e| e.file_name().to_string_lossy().starts_with(".fork-killed-whole-copy.nv-fork-")),
     "what the killed fork left is cleared by the next"
   );
   let _ = std::fs::remove_dir_all(&copy);

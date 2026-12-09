@@ -7669,7 +7669,9 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   };
   let clear = |beside: &Path| {
     let says = beside.join(FORKING);
-    if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir()) && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file()) {
+    if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
+      && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file())
+    {
       let files = beside.join("files");
       // Its modes were copied with it, and may not let it be removed.
       if std::fs::symlink_metadata(&files).is_ok() {
