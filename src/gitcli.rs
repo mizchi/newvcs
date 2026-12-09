@@ -8500,8 +8500,15 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   if repo.branch_tip(name).is_none()
     && let Some(theirs) = repo.store.read_ref(&format!("remotes/origin/{name}"))
   {
+    crate::limits::pause_at("branch-looked");
     let mut planned = switch_planned(&mut repo, theirs, command)?;
-    planned.refs.push((format!("heads/{name}"), None, theirs));
+    // Made before anything moves, where there is still none, as `checkout -b` makes one: a branch
+    // another workspace made under the name since the look is neither written over nor taken
+    // for this one's (a review of the thirty-first round's pull request: it was written over).
+    if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, theirs)? {
+      return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+    }
+    planned.refs.push((format!("heads/{name}"), Some(Some(theirs)), theirs));
     planned.meta.push(Repo::branch_noted(name));
     planned.meta.extend(repo.follows_noted(name));
     carry(&mut repo, planned)?;

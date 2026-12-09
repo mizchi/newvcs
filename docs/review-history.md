@@ -5071,7 +5071,10 @@ reproduced with a case or a test that failed first and fixed, unless it says oth
   commit other than HEAD made the branch after the files and HEAD had moved, and took one made
   in between at the same commit for its own, and moved HEAD onto one made elsewhere before it
   failed; the branch is made before anything moves, and one there says it exists
-  (`a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing`). A ref that could not be
+  (`a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing`). `checkout <name>` of a
+  branch only origin has wrote the branch whatever it was by then, over one another workspace
+  had made; it is made the same way, before anything moves
+  (`a_checkout_of_origins_branch_that_loses_the_race_moves_nothing`). A ref that could not be
   removed was taken for one already gone, so that a refused pull said nothing of a tag it could
   not take back: it is an error, and the pull says it with exit 128
   (`a_ref_that_cannot_be_removed_is_an_error`).

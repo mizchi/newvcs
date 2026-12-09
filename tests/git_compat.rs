@@ -1288,3 +1288,34 @@ echo "f is $(cat f)"
     assert!(said.contains("f is b"), "{competitor}: no file moved: {said}");
   }
 }
+
+/// `checkout NAME` where only origin has NAME makes the branch, following origin's. One another
+/// workspace on the store made under that name since the look, at origin's commit or another,
+/// is not written over and not taken for this one's: HEAD and the files stay.
+#[test]
+fn a_checkout_of_origins_branch_that_loses_the_race_moves_nothing() {
+  for (competitor, dir) in [("start", "checkout-origin-race-same"), ("main", "checkout-origin-race-other")] {
+    let sh = nv_sh(dir);
+    let (code, said) = sh(&format!(
+      r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git branch start && echo b > f && $NV git commit -q -a -m two
+mkdir -p .nv/store/refs/remotes/origin && cp .nv/store/refs/heads/start .nv/store/refs/remotes/origin/new
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout new > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
+wait
+cat ../out
+echo "head $(cat .nv/git-head)"
+echo "new at $(cat .nv/store/refs/heads/new)"
+echo "{competitor} at $(cat .nv/store/refs/heads/{competitor})"
+echo "f is $(cat f)"
+"#
+    ));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{competitor}: {said}");
+    assert!(said.contains("head ref: main"), "{competitor}: HEAD stays where it was: {said}");
+    assert!(said.contains("f is b"), "{competitor}: no file moved: {said}");
+    let at = |line: &str| said.lines().find_map(|l| l.strip_prefix(line)).map(str::to_string);
+    assert_eq!(at("new at "), at(&format!("{competitor} at ")), "{competitor}: the other workspace's branch stays: {said}");
+  }
+}
