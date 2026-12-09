@@ -3252,9 +3252,10 @@ fn templated(root: &Path, from: &Path, command: &str) -> Res<()> {
   };
   let Some((by, dir)) = named.filter(|(_, dir)| !dir.is_empty()) else { return Ok(()) };
   // A repository not yet made is a directory not yet there: what is named through it is named
-  // as the words say, and it is itself empty when Git copies from it.
-  let at = if from.exists() { from.join(&dir) } else { lexically(&from.join(&dir)) };
-  if !root.exists() && at == lexically(root) {
+  // as the words say, and it is itself empty when Git copies from it. Past it, or named whole,
+  // a `..` is what the file system makes of it, beyond a link too.
+  let at = if Path::new(&dir).is_absolute() || from.exists() { from.join(&dir) } else { made_through(&from.join(&dir)) };
+  if !root.exists() && made_through(&at) == made_through(root) {
     return Ok(());
   }
   match std::fs::read_dir(&at).map(|mut listed| listed.next().is_some()) {
@@ -3270,20 +3271,29 @@ fn templated(root: &Path, from: &Path, command: &str) -> Res<()> {
   Ok(())
 }
 
-/// `path` with its `.` and `..` taken as the words say, for a path not all of which is there yet.
-fn lexically(path: &Path) -> PathBuf {
+/// `path` as the file system will take it once the directories it names that are not there yet
+/// are made: a `..` in those is the words', a `..` in what is there is the file system's, beyond
+/// a link too.
+fn made_through(path: &Path) -> PathBuf {
   use std::path::Component;
-  let mut out = PathBuf::new();
+  let mut there = PathBuf::new();
+  let mut made: Vec<std::ffi::OsString> = Vec::new();
   for part in path.components() {
     match part {
       Component::CurDir => {}
-      Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
-        out.pop();
+      Component::ParentDir if !made.is_empty() => {
+        made.pop();
       }
-      other => out.push(other),
+      Component::ParentDir => match std::fs::canonicalize(if there.as_os_str().is_empty() { Path::new(".") } else { &there }) {
+        Ok(real) => there = real.parent().map(Path::to_path_buf).unwrap_or(real),
+        Err(_) => there.push(".."),
+      },
+      Component::Normal(name) if made.is_empty() && std::fs::symlink_metadata(there.join(name)).is_ok() => there.push(name),
+      Component::Normal(name) => made.push(name.to_owned()),
+      other => there.push(other),
     }
   }
-  out
+  made.iter().fold(there, |at, name| at.join(name))
 }
 
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.

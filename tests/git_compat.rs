@@ -1021,6 +1021,21 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
   // The repository made is empty when Git copies from it.
   let itself = sh("cd w && $NV git init -q ../itself", &[("GIT_TEMPLATE_DIR", ".")]);
   assert!(itself.status.success() && itself.stderr.is_empty(), "{itself:?}");
+  // A `..` after a link is the link's parent, as the file system has it, whether the template is
+  // named whole or from the repository not yet made: Git 2.43 copies the hook of `elsewhere`
+  // through both (a review of the thirty-first round's pull request: `base/templates` was looked at).
+  let linked = sh(
+    "mkdir -p base elsewhere/target elsewhere/templates/hooks && echo x > elsewhere/templates/hooks/pre-commit && ln -s ../elsewhere/target base/alias",
+    &[],
+  );
+  assert!(linked.status.success(), "{linked:?}");
+  let whole = format!("{}/base/alias/../templates", dir.display());
+  for (template, made) in [(whole.as_str(), "through-whole"), ("../base/alias/../templates", "through-made")] {
+    let out = sh(&format!("$NV git init -q {made}"), &[("GIT_TEMPLATE_DIR", template)]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{template}: {said}");
+    assert!(said.contains("GIT_TEMPLATE_DIR") && !dir.join(made).join(".nv").exists(), "{template}: {said}");
+  }
   let cloned = sh("$NV git clone -q w copied", &[("GIT_TEMPLATE_DIR", "templates")]);
   let said = String::from_utf8_lossy(&cloned.stderr);
   assert!(cloned.status.code() == Some(125) && said.contains("GIT_TEMPLATE_DIR"), "{said}");
