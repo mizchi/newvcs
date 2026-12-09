@@ -4,8 +4,10 @@
 # `merge.verbosity` and `merge.renameLimit` where a fast-forward does not. `blame` dies of a date
 # format it does not know and of a list of commits to pass over it cannot open; an empty list
 # passes over none. A directory whose name only folds to `.git` is a directory of files no tree
-# may have. A template directory that is not one is said to be none. What Git 2.56 says otherwise
-# of `diff.wsErrorHighlight` is in case 152.
+# may have, where the file system does not take it for `.git` (macOS does, and there is no such
+# directory to compare). A template directory that is not one is said to be none. What Git 2.56
+# says otherwise of `diff.wsErrorHighlight`, and that its `branch` reads no `core.maxTreeDepth`,
+# are in case 152.
 git init -q -b main repo && cd repo
 printf 'a\nb\nc\n' > a && echo x > b && git add a b && git commit -q -m base
 git branch side && git branch ff
@@ -22,7 +24,6 @@ t index.threads true status --short
 t index.threads false diff --stat
 t index.threads 2 status --short
 t core.maxTreeDepth true status
-t core.maxTreeDepth true branch
 t core.maxTreeDepth 100 log --oneline
 t index.version true status
 t index.version true log --oneline
@@ -63,9 +64,12 @@ t merge.renameLimit true merge -q --no-edit side
 t merge.verbosity 2 merge -q --no-edit side
 unset GIT_CONFIG_COUNT
 git log --oneline
-mkdir .GIT && echo f > .GIT/f
-git add .GIT 2>&1; echo "add .GIT: $?"
-git add .GIT/f 2>&1; echo "add .GIT/f: $?"
+folds=$(echo > fold-probe && test -e FOLD-PROBE && echo yes; rm fold-probe)
+if [ -z "$folds" ]; then
+  mkdir .GIT && echo f > .GIT/f
+  git add .GIT 2>&1; echo "add .GIT: $?"
+  git add .GIT/f 2>&1; echo "add .GIT/f: $?"
+fi
 git status --porcelain
 cd ..
 cfg init.templateDir no-such-templates

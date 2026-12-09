@@ -1,9 +1,10 @@
 # What Git says otherwise as its configuration has it, and nv said as without it (thirty-first
 # round): an empty line of context with nothing before it (`diff.suppressBlankEmpty`), paths from
-# the top under `status.relativePaths=false`, `blame` by the author's address and with a boundary
-# left blank, and "Initial commit" where a commit finds nothing to commit with its status's lines
-# marked as comments. And what `clone` and `fetch` say on their way where they are not told to be
-# quiet: where from, and each ref they took.
+# the top under `status.relativePaths=false`, `blame` by the author's address, and "Initial
+# commit" where a commit finds nothing to commit with its status's lines marked as comments. And
+# what `clone` and `fetch` say on their way where they are not told to be quiet: where from, and
+# each ref they took. A boundary left blank by `blame` is as wide as Git 2.56 makes it, which is
+# not 2.43's width: case 122.
 "$REAL_GIT" init -q -b main up && (cd up && printf 'a\n\nb\n' > f && "$REAL_GIT" add f && "$REAL_GIT" commit -q -m one)
 git clone up repo 2>&1 | sed "s#$PWD#PWD#"
 cd repo
@@ -23,8 +24,6 @@ cfg status.relativePaths true
 git status --short
 cd ..
 cfg blame.showEmail true
-git blame HEAD -- f
-cfg blame.blankBoundary true
 git blame HEAD -- f
 unset GIT_CONFIG_COUNT
 (cd ../up && echo more >> f && "$REAL_GIT" commit -q -a -m upstream && "$REAL_GIT" branch other && "$REAL_GIT" tag v1)

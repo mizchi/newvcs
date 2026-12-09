@@ -6,11 +6,14 @@
 # `status.showUntrackedFiles` with no value is true, and so `normal` (2.43 died of it). Found on
 # the macOS CI's Git 2.56.1 after the thirtieth round. `diff.wsErrorHighlight` that is none of its
 # words is said to be one, before the entry is died of (Git 2.43 said only the entry; thirty-first
-# round).
+# round). `core.maxTreeDepth` that is no number is not read by a `branch` that lists branches (2.43
+# died of it in every command; its `status` still does, as case 155 holds).
 git init -q -b main repo && cd repo
 seq 1 10 > a && seq 1 10 > b && git add -A && git commit -q -m base && git branch feat
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.bigFileThreshold GIT_CONFIG_VALUE_0=-1 git rev-parse HEAD
 echo "bigFileThreshold: $?"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.maxTreeDepth GIT_CONFIG_VALUE_0=true git branch
+echo "maxTreeDepth: $?"
 seq 1 10 | sed s/^2$/main2/ > a && git commit -q -a -m main
 git switch -q feat && seq 1 10 | sed s/^9$/feat9/ > b && echo new > c && git add c && git commit -q -a -m feat
 git switch -q main
