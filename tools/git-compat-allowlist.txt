@@ -143,3 +143,4 @@
 143-init-reads-the-configuration-of-what-it-makes.sh
 144-a-form-feed-is-no-blank.sh
 145-the-mailmap.sh
+146-status-as-comments.sh

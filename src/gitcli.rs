@@ -4863,6 +4863,27 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
       })
       .collect();
   }
+  // Untracked files Git would lay out in columns (`column.status`, `column.ui`) are not.
+  if !untracked.is_empty()
+    && let Some(key) = in_columns(&repo.ws.root, "status")
+  {
+    return unsupported(format_args!("status` ({key} lays untracked files out in columns, and nv lists them one to a line)"));
+  }
+  // `status.displayCommentPrefix`: each line a comment, as in the message an editor is given, but
+  // what is said last of what there is to commit (thirtieth round: passed over).
+  let prefixed = crate::git::config_value(&repo.ws.root, "status", "displaycommentprefix");
+  if prefixed.and_then(|value| crate::git::config_bool(&value)) == Some(true) {
+    let mark = comment_string(&repo.ws.root);
+    text = text
+      .lines()
+      .map(|line| match line {
+        "" => format!("{mark}\n"),
+        _ if line.starts_with("nothing ") || line.starts_with("no changes added to commit") => format!("{line}\n"),
+        _ if line.starts_with('\t') => format!("{mark}{line}\n"),
+        _ => format!("{mark} {line}\n"),
+      })
+      .collect();
+  }
   Ok(text)
 }
 
@@ -4960,7 +4981,42 @@ fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if statuses && always("color", "status") {
     return refuse("color.status is always".into());
   }
+  // What lists branches or tags (thirtieth round: each of these was passed over).
+  let names = positional(command, args);
+  let lists = match command {
+    "branch" => names.is_empty() && !["-d", "-D", "--show-current"].iter().any(|option| has(args, option)),
+    "tag" => !has(args, "-d") && (names.is_empty() || has(args, "-l") || has(args, "--list")),
+    _ => false,
+  };
+  if lists {
+    // Sorted otherwise than by name.
+    for value in crate::git::config_values(&root, command, "sort").into_iter().flatten() {
+      if value != "refname" {
+        return refuse(format!("{command}.sort is {value}"));
+      }
+    }
+    if command == "branch" && always("color", "branch") {
+      return refuse("color.branch is always".into());
+    }
+    if let Some(key) = in_columns(&root, command) {
+      return refuse(format!("{key} lays the list out in columns"));
+    }
+  }
   Ok(())
+}
+
+/// Which of `column.ui` and `column.<command>` (`branch`, `tag`, `status`) may lay a listing out in
+/// columns, as Git's `column.c` reads them: any word but `never`, `dense` and `nodense` (`always`,
+/// `auto` on a terminal, and a layout, which turns them on by itself), in any of the values set.
+fn in_columns(root: &Path, command: &str) -> Option<String> {
+  let own = if command == "commit" { "status" } else { command };
+  ["ui", own].into_iter().find_map(|key| {
+    let laid_out = crate::git::config_values(root, "column", key).into_iter().any(|value| {
+      // A key given without a value is an error to Git's parser of it, refused here.
+      value.is_none_or(|value| value.split([' ', ',']).any(|word| !matches!(word, "" | "never" | "dense" | "nodense")))
+    });
+    laid_out.then(|| format!("column.{key}"))
+  })
 }
 
 fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
