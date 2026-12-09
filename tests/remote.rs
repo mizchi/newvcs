@@ -1599,11 +1599,7 @@ fn what_an_eleventh_reviewer_found_in_syncing_stays_fixed() {
         .env("GIT_COMMITTER_EMAIL", "c@example.com")
         .env("GIT_CONFIG_GLOBAL", "/dev/null"),
     );
-    // A signal is reported as a shell reports it, 128 and its number, so that a command killed in
-    // the shell's own place is 137 as one the shell waited for: a kill and nothing else.
-    use std::os::unix::process::ExitStatusExt;
-    let code = out.status.code().or_else(|| out.status.signal().map(|signal| 128 + signal)).unwrap_or(-1);
-    (code, format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
   };
   // After a sync that left a conflict, the commit there is the ref's, made by someone else: amending
   // it would put this workspace's resolution in that writer's commit, and a later sync would take
@@ -4852,7 +4848,11 @@ fn script(dir: &Path, script: &str) -> (i32, String) {
       .env("GIT_CONFIG_GLOBAL", "/dev/null")
       .env("GIT_CONFIG_SYSTEM", "/dev/null"),
   );
-  (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+  // A signal is reported as a shell reports it, 128 and its number, so that a command killed in
+  // the shell's own place is 137 as one the shell waited for: a kill and nothing else.
+  use std::os::unix::process::ExitStatusExt;
+  let code = out.status.code().or_else(|| out.status.signal().map(|signal| 128 + signal)).unwrap_or(-1);
+  (code, format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
 /// Ref names Git cannot hold were taken by the server (twelfth and thirteenth rounds): a part
