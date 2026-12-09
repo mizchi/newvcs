@@ -405,7 +405,17 @@ all of Git has it by keeping Git in the directory.
   file, finds it as stored, and leaves it. And where an attributes edit
   leaves a staged file's rules behind, Git's `diff --cached` prints that
   file's bytes from the disk under the staged blob's id; nv prints the
-  blob.
+  blob. A staged file keeps what Git's index knows of it where Git keeps
+  it: `mv` carries it to the new name, refreshed there by the file's
+  content under the rules of line endings the move finds, and `status` and
+  `diff` take a staged file's times anew where they find it as staged, so
+  that a rule changed afterwards does not make it modified (thirtieth
+  round). Where the file changed in the same second as Git's index noted
+  it, Git takes it as unchanged by its times alone (it compares the
+  seconds of when a file last changed here), and a file moved by `mv`
+  under a rule that would store it otherwise is `A` or `AM` to Git by the
+  clock; nv compares the nanoseconds, reads such a file, and calls it
+  modified whenever the rules now store other bytes.
 - `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
   where `git merge` (its `ort` strategy) finds each side's lines by the
   histogram diff. Where the two diffs part, so do the merges: on 200

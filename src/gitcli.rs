@@ -300,6 +300,9 @@ struct Repo {
   /// When the first look at the files began: what a command stages was read then, and a file
   /// changed since is not taken as what was read (`noted_as_read`).
   looked_from: std::cell::Cell<u128>,
+  /// Staged files a look found as they were staged, though no longer as `add` noted them by
+  /// their size and times: noted anew by a command that refreshes Git's index (`refresh_read_as`).
+  refreshed: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>>,
 }
 
 fn out(bytes: &[u8]) {
@@ -413,7 +416,10 @@ impl Repo {
         // Git counts its own objects. Those are the ones here that have a Git id, when the history came from Git.
         let objects = store.git_count().max(store.stats.objects);
         ABBREV.store(abbrev_for(objects), std::sync::atomic::Ordering::Relaxed);
-        return Ok(Repo { ws, store, prefix, _lock: Some(_lock), line_endings: Default::default(), looked_from: Default::default() });
+        return Ok(Repo { ws, store, prefix, _lock: Some(_lock), line_endings: Default::default(),
+          looked_from: Default::default(),
+          refreshed: Default::default(),
+        });
       }
       match dir.parent() {
         Some(parent) => dir = parent,
@@ -652,6 +658,18 @@ impl Repo {
       noted.insert(path, crate::index::Indexed { entry: Entry { mode, id }, size, mtime, ctime });
     }
     noted
+  }
+
+  /// What a look found of staged files as they were staged (`refreshed`), noted as what `add` read
+  /// them as, as Git's `status` and `diff` write the stat data they refreshed into its index.
+  fn refresh_read_as(&self) -> Res<()> {
+    let refreshed = self.refreshed.take();
+    if refreshed.is_empty() {
+      return Ok(());
+    }
+    let mut read_as = self.read_as();
+    read_as.extend(refreshed);
+    self.set_read_as(&read_as)
   }
 
   fn set_read_as(&self, noted: &std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>) -> Res<()> {
@@ -1110,8 +1128,19 @@ impl Repo {
       let ignored = matches!((&new, in_index, old), (Some(_), None, Some(_))) && crate::ignore::is_ignored(&self.ws.root, &path);
       let same = match (&new, in_index) {
         (Some((mode, bytes)), Some(entry)) => {
-          (*mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id)
-            || (staged.get(&path) == Some(&Some(entry)) && as_added(entry))
+          let staged_here = staged.get(&path) == Some(&Some(entry));
+          if *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id {
+            // As staged, by its content under the rules as they are: Git's index takes the file's
+            // stat data anew, and a rule changed later does not make it modified (thirtieth
+            // round: nv read it again under the changed rule, and `commit -a` stored other bytes).
+            if staged_here && !as_added(entry) {
+              let full = self.ws.root.join(std::ffi::OsStr::from_bytes(&path));
+              self.refreshed.borrow_mut().insert(path.clone(), workspace::noted_as_read(&full, entry, self.looked_from.get()));
+            }
+            true
+          } else {
+            staged_here && as_added(entry)
+          }
         }
         (None, None) => true,
         _ => false,
@@ -3614,6 +3643,20 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   if from.starts_with(b"/") || to.starts_with(b"/") || !full(&to).starts_with(&repo.ws.root) {
     return unsupported(format_args!("mv {from_arg} {to_arg}` (a destination outside the workspace)"));
   }
+  // What Git's index knows of each file that moves, by its stat data: what `add` read it as, or
+  // the index's note of a file of HEAD's still as it was. Git carries that over to the new name,
+  // and refreshes it there (`rename_index_entry_at`).
+  let mut read_as = repo.read_as();
+  let known_clean: Vec<Option<crate::index::Indexed>> = moving
+    .iter()
+    .map(|(path, entry)| {
+      let noted = match staged.get(path) {
+        Some(_) => read_as.get(path).copied(),
+        None => index.get(path).filter(|known| known.mtime != 0),
+      };
+      noted.filter(|known| known.entry == *entry && workspace::still_as(&repo.ws.root, &full(path), known))
+    })
+    .collect();
   std::fs::rename(full(&from), full(&to)).map_err(|e| format!("renaming '{from_arg}' failed: {e}"))?;
   // What the index had in the moved files' way, a tracked file gone from disk, is gone from the
   // index: the moved files take its place. Git replaces only an entry that one of them would
@@ -3635,8 +3678,31 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     }
   }
   // The index entry moves with the file; edits not yet added stay not added, under the new name.
-  for (path, entry) in moving {
+  // A file that was as its entry says stays so under the new name, as Git refreshes it there: by
+  // its stat data where the move left them (a directory moved), or else by its content under the
+  // rules of line endings of the new name, as they are now. A rule that comes later does not make
+  // it modified (thirtieth round: nv read it again under such a rule, and `commit -a` stored
+  // other bytes).
+  let mut eols: Option<crate::eol::Eols> = None;
+  for ((path, entry), known) in moving.into_iter().zip(known_clean) {
     let moved = [to.as_slice(), &path[from.len()..]].concat();
+    read_as.remove(&path);
+    if let Some(known) = known {
+      let began = workspace::now_nanos();
+      if workspace::still_as(&repo.ws.root, &full(&moved), &known) {
+        read_as.insert(moved.clone(), known);
+      } else if let Some((mode, bytes)) = on_disk_as_is(&repo.ws.root, &moved)
+        && mode == entry.mode
+      {
+        let stored = match mode {
+          MODE_LINK => None,
+          _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&repo.ws.root, &repo.store.dir)).to_store_at(&moved, &bytes, Some(entry.id)),
+        };
+        if crate::store::object_id(Kind::Blob, stored.as_deref().unwrap_or(&bytes)) == entry.id {
+          read_as.insert(moved.clone(), workspace::noted_as_read(&full(&moved), entry, began));
+        }
+      }
+    }
     if index.get(&path).is_some() {
       staged.insert(path, None);
     } else {
@@ -3644,6 +3710,8 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     staged.insert(moved, Some(entry));
   }
+  read_as.retain(|path, _| staged.contains_key(path));
+  repo.set_read_as(&read_as)?;
   repo.set_staged(&staged)?;
   Ok(0)
 }
@@ -4460,6 +4528,7 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported("status` of named paths");
   }
   let (mut lines, mut untracked) = status_lines(&mut repo)?;
+  repo.refresh_read_as()?;
   // What a workspace of part of the tree cannot record is said, as `nv status` says it, on the
   // errors (twenty-seventh round: "working tree clean" beside a new file outside the view).
   let outside = workspace::outside_view(&repo.ws);
@@ -6316,6 +6385,10 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     [] => on_disk(&mut repo, cached, within)?,
     _ => return unsupported("diff` with this combination of revisions and paths"),
   };
+  // Of the files against the index, Git writes what it refreshed into its index, as `status` does.
+  if revisions.is_empty() && !cached {
+    repo.refresh_read_as()?;
+  }
   let changes: Vec<FileChange> = match filter {
     Some(letters) => changes.into_iter().filter(|c| c.letter().chars().next().is_some_and(|l| letters.contains(l))).collect(),
     None => changes,

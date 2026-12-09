@@ -136,3 +136,5 @@
 135-a-message-is-a-message-whatever-it-ends-in.sh
 136-the-older-spelling-of-text.sh
 137-paths-the-configuration-names.sh
+138-a-staged-file-moved-under-new-rules.sh
+139-a-staged-file-refreshed-before-its-rule-goes.sh
