@@ -254,8 +254,13 @@ fn not_answered(what: &str, status: u16, answer: &[u8]) -> String {
   )
 }
 
+/// An answer read whole that is not one the server gives (cut short on its way, or garbled) is no
+/// answer, as a 502 is: nothing is taken from it, and the same command again asks again
+/// (thirtieth round: it was said as "the server's answer is not JSON").
 fn json(bytes: &[u8]) -> Result<serde_json::Value> {
-  serde_json::from_slice(bytes).map_err(|e| format!("the server's answer is not JSON: {e}"))
+  serde_json::from_slice(bytes).map_err(|e| {
+    format!("the server's answer was cut short or garbled on its way ({e}), and is no answer: nothing was taken from it; the same command again asks again")
+  })
 }
 
 fn id_of(value: &serde_json::Value) -> Result<Id> {
@@ -1196,7 +1201,9 @@ fn push_on(
   if status >= 500 {
     return Err(unheard_push_said(status, &answer));
   }
-  let (answer, inlined) = with_contents(&answer, !inline.is_empty())?;
+  // Cut short or garbled, the answer is no answer either (thirtieth round).
+  let (answer, inlined) =
+    with_contents(&answer, !inline.is_empty()).map_err(|_| unheard_push_said(status, b"the answer was cut short or garbled on its way"))?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);
   let heard = || {
