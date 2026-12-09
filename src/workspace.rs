@@ -5435,10 +5435,17 @@ fn restore_noted(
   // What it wrote, on the disk before its note goes (`crate::sync_written`).
   crate::sync_written(&ws.root, written.iter().map(Vec::as_slice))?;
   ws.log("restore", &target)?;
-  ws.head = Some(target);
   if stand_on.is_some() {
     ws.base = stand_on;
   }
+  // A state that does not stand on the commit the workspace stands on (one recorded before a
+  // commit made since, or an older commit) is its files on that commit: recorded so, and the
+  // workspace at that, never at the state itself (thirty-second round: at the state, the next
+  // `restore pushed` set it aside again under its old id, without the commit made since).
+  ws.head = Some(match going {
+    Going::State => on_where_it_stands(store, ws, target, author)?,
+    _ => target,
+  });
   placed.into_index(&mut index);
   // On the disk before the note goes: a file system that keeps renames in no order could keep the
   // note's removal and not the workspace's file, and the files written be taken for an edit of
@@ -5478,6 +5485,41 @@ fn restore_noted(
     ));
   }
   Ok(done)
+}
+
+/// The state a restore to `target` leaves the workspace at: `target` where it stands on the commit
+/// the workspace stands on, and otherwise a state of its own on that commit with `target`'s files.
+/// What lies between is snapshots; the first commit met that this workspace published, synced to
+/// or was made at, and is not that commit, is one `target` stands on instead.
+fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &str) -> Result<Id> {
+  let Some(base) = ws.base.filter(|base| *base != target) else { return Ok(target) };
+  let logged = ws.operations();
+  let published: std::collections::HashSet<&str> =
+    logged.iter().filter(|(_, what, _)| what == "commit" || what == "sync").map(|(_, _, id)| id.as_str()).collect();
+  let mut at = Some(target);
+  for _ in 0..65536 {
+    let Some(id) = at else { break };
+    if id == base {
+      return Ok(target);
+    }
+    if Some(id) == ws.pushed || Some(id) == ws.start || published.contains(hex(&id).as_str()) {
+      break;
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  // A directory a snapshot above that commit set whole, and that still is that directory, stays one change.
+  let whole = whole_since(store, Some(target), at)?;
+  let (from, to) = (root_of(store, &base)?, root_of(store, &target)?);
+  let changes = crate::manifest::diff_keeping(store, from, to, &whole)?;
+  if changes.is_empty() {
+    return Ok(base);
+  }
+  let said = format!("the files of {}, gone back to on the commit the workspace stands on", &hex(&target)[..12]);
+  let id = Commit { parents: vec![base], rest: rest_of(author, &said), changes }.store(store)?;
+  root_of(store, &id)?;
+  store.durable()?;
+  ws.log("snapshot", &id)?;
+  Ok(id)
 }
 
 /// Where a workspace stood before it last caught up with its ref: enough to

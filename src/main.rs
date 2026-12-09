@@ -1362,6 +1362,16 @@ fn run(args: &[String]) -> Result<()> {
           done
         }
       };
+      // A state that does not stand on the commit the workspace stands on: the workspace is at its
+      // files on that commit, a state of its own, and that is the id to name (thirty-second round).
+      let recorded_as = match (ws.head, ws.base) {
+        (Some(head), Some(base)) if head != target && !["before-sync", "pushed"].contains(&arg(2)?) => format!(
+          "; it does not stand on {}, the commit this workspace stands on, and the workspace is at its files on that commit, {}",
+          &hex(&base)[..12],
+          hex(&head)
+        ),
+        _ => String::new(),
+      };
       // Beside Git, Git goes with nv at once: a commit made with Git before the next command of
       // nv's would otherwise be made on where the workspace was, and undo what it went back over.
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
@@ -1370,7 +1380,7 @@ fn run(args: &[String]) -> Result<()> {
       let named = if arg(2)? == "before-sync" { format!(" (`{}`)", workspace::BEFORE_UNDO) } else { String::new() };
       let kept = done.kept.map(|id| format!("; what was on disk is kept as {}{named}", hex(&id))).unwrap_or_default();
       println!(
-        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}",
+        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}{recorded_as}",
         &hex(&target)[..12],
         done.written,
         done.removed,
