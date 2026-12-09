@@ -4351,3 +4351,76 @@ fresh, and `workerd`'s peak resident memory over what it held before the request
   refused, not passed over`). A push sent again with `after=` past where it landed is answered
   as `since` is from there, with nothing: that is what is after it, and it is written down in
   `docs/server.md`.
+
+## The thirtieth round
+
+### The writers (thirtieth round)
+
+A reviewer ran a random tester of many writers on one ref (workspaces, forks of them, kills of
+any command, a proxy that refused, lost, cut and delayed answers) and wrote a reproduction of
+each failure. Each was reproduced on the build before, and fixed with a test that failed first,
+or written down where it is not fixed.
+
+- **A commit of one's own was lost to another writer's of the same message.** Two writers who
+  sign alike appended to a `merge=union` changelog under one message in the same second; the
+  second's sync took the first's commit, as the server had merged it, for its own (same message,
+  author, time and paths, the union path's content apart) and dropped its own line from every
+  commit, ref and file. The union paths of such a commit are now made again on the client: each
+  must be the union merge of exactly this workspace's content on what the ref had below it
+  (`a_commit_alike_in_all_but_its_union_lines_is_not_taken_for_ones_own`).
+- **After `restore before-sync`, a mark or `before-undo` brought the ref's files back as the
+  writer's own.** A state recorded after a sync that was then undone stands on commits the
+  workspace is no longer on; restored, the ref's files were additions not committed, for the
+  next commit to publish. Such a state is refused, and the refusal and the undo's own message
+  say that `nv sync` first makes it somewhere to go; a state on a commit made here that a sync
+  made again (settling a stopped sync) is not caught
+  (`a_state_on_what_an_undone_sync_brought_is_not_gone_back_to`;
+  `what_an_undo_killed_before_it_said_so_kept_has_a_name`).
+- **A fork replayed a commit its parent had since settled.** The fork held a commit its parent
+  had not pushed; the parent's push was refused, it settled the clash (which makes the commit
+  again with a `Settled:` line) and pushed. The fork's sync put its copy on the tip again: a file
+  only the parent wrote came back with both versions. A landed commit alike but for its
+  `Settled:` lines and the files they name, where every line the copy added is still there and
+  every line it took out is gone, is now the workspace's own
+  (`a_fork_knows_the_commit_its_parent_settled_and_pushed_for_its_own`).
+- **Killed forks left `.<name>.nv-fork-<pid>` beside the target.** Killed with their parent,
+  forks became orphans that nothing in the container reaped, and `kill(pid, 0)` still found them,
+  so the next fork took each for running and left its partial copy. A process `/proc` says is a
+  zombie is gone (`a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it`). The refusal
+  of a fork to a name that exists no longer says it is what a killed fork leaves, which no fork
+  leaves since the twenty-ninth round.
+- **`nv pending` and `nv push` after `nv remote` to a ref that did not exist yet** listed and
+  carried another writer's commit synced from `main` as made here; with the new ref there,
+  `pending` still listed it. For a workspace not yet placed on its ref, the newest commit of its
+  line in another seen ref's history, and not committed here, ends what is pending, and the new
+  ref begins on it (`a_commit_fetched_from_one_ref_is_not_pending_for_another`).
+- **A killed `nv link` left a note whose advice did not work.** Killed after it had moved the
+  head and before its index was written, it left a note saying `nv link ...` again finishes it;
+  run again, the link's own files stood "in the way", refused in Git's words ("Your local changes
+  to the following files would be overwritten"), as was `nv unlink`. Finishing now goes through
+  the files whenever the head is already where the note says, and writes the index; the note
+  names `nv links <dir> --update` (it said `update`), and link and unlink refuse in nv's words
+  (`a_link_killed_before_its_index_is_written_is_finished_as_the_note_says`;
+  `link_and_unlink_refuse_in_nvs_words`).
+- **After an empty sync, `before-sync` was refused for what had not happened.** The last sync
+  brought nothing, so there is nothing to undo, as the seventeenth round decided; the refusal
+  said "has not synced since it was made, or has pushed since it last did". What takes the note
+  away writes why, and the refusal says that
+  (`a_sync_undone_after_an_empty_one_is_refused_for_what_happened`).
+- **An answer cut short or garbled on its way was "not JSON".** It is no answer, as a 502 is: a
+  push says it may have landed, and its note makes the next push ask which and send nothing
+  twice; anything else took nothing from it, and the same command again asks again. Nothing
+  retries by itself (`an_answer_cut_short_is_no_answer`).
+
+Left, in `docs/limitations.md`:
+
+- A fork pushing what its parent already pushed, where the server moved it onto a newer tip, is
+  told "pushed 1 commit ... put on a newer tip", though nothing new landed: the server answers a
+  push sent again as it answered the first, and does not say so to the client (it keeps
+  `again` to itself). The reviewer's "pushed 2 commits: 2 as they were" was not reproduced on
+  this build or on the reviewer's own, in five scenarios of forks and parents.
+- Such a fork's push of a commit its parent landed moved is refused as a clash on the commit's
+  own paths; the sync it is sent to takes the commit for its own, and the push after goes.
+- `nv pending` in a fork lists a commit its parent pushed after the fork until the fork asks the
+  server (a sync or a push): `pending` does not ask.
+- The proof that a settled commit is one's own is by lines counted, not by the settling.
