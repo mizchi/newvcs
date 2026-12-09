@@ -536,6 +536,8 @@ enum ReadAs {
   /// `status.showUntrackedFiles`, as Git 2.46 and later read it: a boolean (false is `no`, true
   /// `normal`), or `no`, `normal` or `all`.
   Untracked,
+  /// As the key's own reader reads it (`own_reading`).
+  Own,
 }
 
 /// Which commands read a key.
@@ -606,9 +608,12 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
   ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
   ("feature.experimental", ReadAs::Bool, Readers::Settings),
+  ("core.maxtreedepth", ReadAs::Int, Readers::Every),
+  ("index.version", ReadAs::Int, Readers::Settings),
+  // A boolean (true: as many as the machine has) or a number (`repo_config_get_index_threads`).
   (
     "index.threads",
-    ReadAs::Int,
+    ReadAs::BoolOrInt,
     Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"]),
   ),
   ("color.ui", COLOUR, Readers::Only(&["status", "commit", "log", "diff", "branch", "add", "show", "merge", "pull", "tag"])),
@@ -664,7 +669,88 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("add.ignore-errors", ReadAs::Bool, Readers::Only(&["add"])),
   ("checkout.guess", ReadAs::Bool, Readers::Only(&["checkout", "switch"])),
   ("checkout.workers", ReadAs::Int, Readers::Only(&["checkout", "switch"])),
+  ("checkout.thresholdforparallelism", ReadAs::Int, Readers::Only(&["checkout", "switch", "restore"])),
+  ("diff.wserrorhighlight", ReadAs::Own, DIFFS),
+  ("diff.colormovedws", ReadAs::Own, DIFFS),
+  (
+    "diff.ignoresubmodules",
+    ReadAs::Own,
+    Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull", "checkout", "switch", "restore"]),
+  ),
+  ("log.diffmerges", ReadAs::Own, LOGS),
+  ("grep.patterntype", ReadAs::Own, Readers::Only(&["log", "show", "grep"])),
 ];
+
+/// How Git reads a key of its own way (`ReadAs::Own`), and how it dies of a value it cannot: as
+/// Git 2.50 has it (thirty-first round: nv went on where Git died of each given `true`).
+fn own_reading(key: &str, value: Option<&[u8]>) -> Option<Unread> {
+  let missing = || Some(Unread::Entry(format!("error: missing value for '{key}'\n")));
+  let text = value.map(|value| value_text(Some(value)));
+  match key {
+    // A list of words, each followed by a comma or the end (`parse_ws_error_highlight`).
+    "diff.wserrorhighlight" => {
+      let Some(text) = text else { return missing() };
+      let mut rest = text.as_str();
+      while !rest.is_empty() {
+        let word = ["none", "default", "all", "new", "old", "context"]
+          .into_iter()
+          .find(|word| rest.strip_prefix(word).is_some_and(|after| after.is_empty() || after.starts_with(',')));
+        let Some(word) = word else {
+          return Some(Unread::Entry(format!("error: unknown value for config '{key}': {text}\n")));
+        };
+        rest = &rest[word.len()..];
+        rest = rest.strip_prefix(',').unwrap_or(rest);
+      }
+      None
+    }
+    // Words split at commas and trimmed, each said where it is none (`parse_color_moved_ws`).
+    "diff.colormovedws" => {
+      let Some(text) = text else { return missing() };
+      let mut said = String::new();
+      let (mut indent, mut spaces) = (false, false);
+      for word in text.split(',').map(|word| word.trim_matches(|c: char| c.is_ascii_whitespace())) {
+        match word {
+          "no" => (indent, spaces) = (false, false),
+          "ignore-space-change" | "ignore-space-at-eol" | "ignore-all-space" => spaces = true,
+          "allow-indentation-change" => indent = true,
+          _ => said.push_str(&format!(
+            "error: unknown color-moved-ws mode '{word}', possible values are 'ignore-space-change', 'ignore-space-at-eol', 'ignore-all-space', 'allow-indentation-change'\n"
+          )),
+        }
+      }
+      if indent && spaces {
+        said.push_str("error: color-moved-ws: allow-indentation-change cannot be combined with other whitespace modes\n");
+      }
+      (!said.is_empty()).then_some(Unread::Entry(said))
+    }
+    "diff.ignoresubmodules" => match text {
+      None => missing(),
+      Some(text) if ["all", "untracked", "dirty", "none"].contains(&text.as_str()) => None,
+      Some(text) => Some(Unread::Said(format!("fatal: bad --ignore-submodules argument: {text}"))),
+    },
+    "log.diffmerges" => match text {
+      None => missing(),
+      Some(text) => {
+        let words = ["off", "none", "1", "first-parent", "separate", "c", "combined", "cc", "dense-combined", "r", "remerge", "m", "on"];
+        (!words.contains(&text.as_str())).then(|| Unread::Entry(String::new()))
+      }
+    },
+    // Without a value Git reads nothing there, and falls over: not something to say as it does.
+    "grep.patterntype" => text
+      .filter(|text| !["default", "basic", "extended", "fixed", "perl"].contains(&text.as_str()))
+      .map(|text| Unread::Said(format!("fatal: bad grep.patterntype argument: {text}"))),
+    _ => None,
+  }
+}
+
+/// A key as Git names it where it dies of its value: as asked for, where that is not as written
+/// in lower case (`git_config_get_int`).
+fn named_as(key: &str) -> &str {
+  match key {
+    "checkout.thresholdforparallelism" => "checkout.thresholdForParallelism",
+    _ => key,
+  }
+}
 
 /// The advice Git knows, each read as a boolean by every command: Git 2.43's, found by asking it,
 /// and those later Gits added that nv was told of (`forceDeleteBranch`, `mergeConflict`,
@@ -728,6 +814,8 @@ enum Unread {
   Number(crate::gitconfig::BadNumber),
   /// An error of the entry (what Git says first, if anything), and the command dies of the entry.
   Entry(String),
+  /// What Git dies with, all of it.
+  Said(String),
 }
 
 /// Whether Git reads `value` as `read` reads it, and how it dies where it does not.
@@ -777,6 +865,8 @@ fn unread(read: ReadAs, value: Option<&[u8]>) -> Option<Unread> {
       let known = mode.is_some_and(|mode| matches!(mode, b"no" | b"normal" | b"all"));
       (!known).then(|| Unread::Entry(format!("error: Invalid untracked files mode '{}'\n", value_text(value))))
     }
+    // Read by the key, in `config_failure`.
+    ReadAs::Own => None,
   }
 }
 
@@ -841,15 +931,17 @@ pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<Str
       return dies(entry, format!("missing value for '{key}'"));
     }
     if let Some(read) = checked_as(key, command)
-      && let Some(unread) = unread(read, entry.value.as_deref())
+      && let Some(unread) =
+        if matches!(read, ReadAs::Own) { own_reading(key, entry.value.as_deref()) } else { unread(read, entry.value.as_deref()) }
     {
       let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
       return Err(match unread {
         Unread::Bool => format!("fatal: bad boolean config value '{value}' for '{key}'"),
         Unread::Number(bad) => {
           let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
-          format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said())
+          format!("fatal: bad numeric config value '{value}' for '{}'{file}: {}", named_as(key), bad.said())
         }
+        Unread::Said(said) => said,
         Unread::Entry(said) => match &entry.file {
           Some(file) => format!("{said}fatal: bad config variable '{key}' in file '{file}' at line {}", entry.line),
           None => format!("{said}fatal: unable to parse '{key}' from command-line config"),
@@ -910,6 +1002,20 @@ pub fn merge_driver_failure(root: &Path) -> Option<String> {
       None => format!("unable to parse '{}' from command-line config", entry.key),
     };
     Some(format!("error: {error}\nfatal: {why}"))
+  })
+}
+
+/// What Git says, and dies of, when it begins a merge of trees (`init_merge_options`), which a
+/// fast-forward is not: the last value of each of these keys, read as a number (thirty-first
+/// round: nv merged where Git died of `merge.verbosity=true`).
+pub fn merge_options_failure(root: &Path) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  ["merge.verbosity", "diff.renamelimit", "merge.renamelimit"].into_iter().find_map(|key| {
+    let entry = files.iter().chain(&env).rfind(|entry| entry.key == key)?;
+    let Some(Unread::Number(bad)) = unread(ReadAs::Int, entry.value.as_deref()) else { return None };
+    let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
+    let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
+    Some(format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said()))
   })
 }
 

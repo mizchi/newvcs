@@ -2159,6 +2159,15 @@ pub struct Looked {
   /// Files read whose line endings what is stored of them would not give back, with Git's words
   /// for it (`eol::round_trip_warning`): for a command that stores or compares them to warn of.
   pub line_endings: Vec<(Vec<u8>, &'static str)>,
+  /// Of a look that leaves the index as it was (`status_at_unsaved`), the files it read and found
+  /// as the index has them, with their size and times then, and whether the index had believed
+  /// times of them that no longer held (where it had none, the file was merely too new to be
+  /// believed): what a command that writes Git's index refreshes, and `nv git diff` only where
+  /// one held times that no longer did, as Git's `diff` refreshes its index only then.
+  pub unsaved: Vec<(Vec<u8>, crate::index::Indexed, bool)>,
+  /// A look that left the index unsaved found it not yet noted as about this directory
+  /// (`index.root`): noted by `note_place` where the caller writes what it found.
+  pub unnoted: bool,
 }
 
 /// Why what is at a path is not known.
@@ -2683,6 +2692,46 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
 /// everything at or below each of `under` (the empty path is the whole
 /// view). Nothing else is looked at: adding one file does not walk a tree.
 pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Vec<Difference>, Looked)> {
+  status_looking(ws, tracked, under, true)
+}
+
+/// `status_at`, leaving the index's notes of files as they were where a file read was found as
+/// the index has it: those are in `Looked::unsaved`, for the caller to note or not. A look of
+/// `nv git` that writes no index of Git's believes no more of the files afterwards than Git does
+/// (thirty-first round: `nv git diff` noted a file Git's `diff` had read, and an attribute changed
+/// after it left the file as it was to nv and modified to Git). Notes of when a believed file last
+/// changed, where only a bound was known, are kept as `status_at` keeps them.
+pub fn status_at_unsaved(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Vec<Difference>, Looked)> {
+  status_looking(ws, tracked, under, false)
+}
+
+/// Put in the index these notes of files found as it has them (`Looked::unsaved`), each only where
+/// the index still has that entry for the path.
+/// Say that the index is about the files of this directory, where a look that saved nothing
+/// found it not yet said (`Looked::unnoted`), once what the look found is noted.
+pub fn note_place(ws: &Workspace) -> Result<()> {
+  note_here(&ws.root)
+}
+
+pub fn note_found(ws: &Workspace, found: &[(Vec<u8>, Indexed)]) -> Result<()> {
+  if found.is_empty() {
+    return Ok(());
+  }
+  let mut index = ws.load_index();
+  let mut changed = false;
+  for (path, now) in found {
+    if index.get(path).is_some_and(|known| known.entry == now.entry && known != *now) {
+      index.insert(path.clone(), *now);
+      changed = true;
+    }
+  }
+  if changed {
+    index.save()?;
+  }
+  Ok(())
+}
+
+fn status_looking(ws: &Workspace, tracked: bool, under: &[Vec<u8>], save: bool) -> Result<(Vec<Difference>, Looked)> {
   let index = ws.load_index();
   let names = Names::of(ws, &index);
   let (ctimes, same_place) = ctimes_here(ws);
@@ -2744,7 +2793,7 @@ pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Ve
   compared.extend(look_at_all(ws, &todo, ctimes));
   drop(todo);
   drop(names);
-  settle(ws, index, compared, same_place)
+  settle(ws, index, compared, same_place, save)
 }
 
 /// What `git status` lists as untracked with its defaults: each file that is not among `tracked`
@@ -3274,7 +3323,7 @@ fn finish(ws: &Workspace, index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)>) -
   let (ctimes, same_place) = ctimes_here(ws);
   let parts = look_at_all(ws, &todo, ctimes);
   drop(todo);
-  settle(ws, index, parts, same_place)
+  settle(ws, index, parts, same_place, true)
 }
 
 /// What a look at each of `todo` found, on threads of their own: its part of what differs, of
@@ -3306,7 +3355,7 @@ fn look_at_all<P: AsRef<[u8]> + Sync>(ws: &Workspace, todo: &[(P, Option<Indexed
 }
 
 /// Put together what the parts found, and bring the index up to what they found unchanged.
-fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) -> Result<(Vec<Difference>, Looked)> {
+fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, save: bool) -> Result<(Vec<Difference>, Looked)> {
   let (noted, here) = noted_for(ws);
   let (mut looked, mut out, mut refreshed) = (Looked::default(), Vec::new(), Refreshed::new());
   for part in parts {
@@ -3338,6 +3387,20 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
   }
   if !refreshed.is_empty() {
     outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
+    if !save {
+      // Kept: a note of when a believed file last changed. Left to the caller: a file read.
+      let (kept, read): (Refreshed, Refreshed) = refreshed
+        .into_iter()
+        .partition(|(path, now)| index.get(path).is_some_and(|was| was.mtime != 0 && was.mtime == now.mtime && was.size == now.size));
+      looked.unsaved = read
+        .into_iter()
+        .map(|(path, now)| {
+          let stale = index.get(&path).is_some_and(|was| was.mtime != 0);
+          (path, now, stale)
+        })
+        .collect();
+      refreshed = kept;
+    }
     refreshed.retain(|(_, now)| now.mtime != 0);
   }
   if !refreshed.is_empty() {
@@ -3347,7 +3410,11 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
     index.save()?;
   }
   if !same_place {
-    crate::write_whole(&noted, here)?;
+    if save {
+      crate::write_whole(&noted, here)?;
+    } else {
+      looked.unnoted = true;
+    }
   }
   // The files known to have another name: those found so now, and those found before that still
   // have one. A command that trusts reported writes looks at each of them (mizchi/newvcs#23).

@@ -4,7 +4,9 @@
 # that does neither goes on whatever it says. `merge.stat` is a word of a boolean, and anything
 # else is the stat as it is by default (2.43 read `0k` as false and died of `bogus`).
 # `status.showUntrackedFiles` with no value is true, and so `normal` (2.43 died of it). Found on
-# the macOS CI's Git 2.56.1 after the thirtieth round.
+# the macOS CI's Git 2.56.1 after the thirtieth round. `diff.wsErrorHighlight` that is none of its
+# words is said to be one, before the entry is died of (Git 2.43 said only the entry; thirty-first
+# round).
 git init -q -b main repo && cd repo
 seq 1 10 > a && seq 1 10 > b && git add -A && git commit -q -m base && git branch feat
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.bigFileThreshold GIT_CONFIG_VALUE_0=-1 git rev-parse HEAD
@@ -22,3 +24,8 @@ GIT_CONFIG_GLOBAL=../cfg git merge --no-edit feat; echo "merge.stat with no valu
 echo x > d
 printf '[status]\n\tshowUntrackedFiles\n' > ../cfg
 GIT_CONFIG_GLOBAL=../cfg git status --short; echo "untracked files with no value: $?"
+for value in true old,bogus; do
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.wsErrorHighlight GIT_CONFIG_VALUE_0=$value git diff 2>&1
+  echo "diff.wsErrorHighlight $value: $?"
+done
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.wsErrorHighlight GIT_CONFIG_VALUE_0=old,new, git diff --stat; echo "old,new,: $?"

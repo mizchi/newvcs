@@ -4871,3 +4871,95 @@ Found by the reviewer who had the server's address and nothing else, against `cf
   changed under its label, was already written down, and is kept. A tree may hold `a\b` beside
   `a/b`, on the server and on the client alike, which fold no `\`; Windows would take them for
   one path, nv does not run there and Git on Linux takes both, so it is written down and left.
+
+### The nv git twin (thirty-first round)
+
+A reviewer ran `nv git` in a workspace with no Git beside it against real Git 2.43 in a twin
+directory, with random sequences of commands, Git's configuration as a user's files and the
+environment give it, and a sweep of every key Git reads given `true`, and kept a reproduction of
+each difference. What they found, each with a case or a test that failed first, or written down
+where it is not fixed.
+
+The index (case 153):
+
+- **A look changed what a later commit recorded.** `nv git diff`, and `status` under
+  `GIT_OPTIONAL_LOCKS=0`, noted a staged file's times anew where Git writes no index; a rule of
+  line endings changed afterwards left the file as staged to nv and modified to Git, and the
+  commit after was another blob and another id. nv's own commit, an `add` of another path,
+  `checkout -b`, `restore --staged` and `rm --cached` left racy a file that Git's index, written
+  by them, settled. What a look finds is now noted only where Git writes its index
+  (`index_written`), and believed as Git believes it, by the second: a file that changed in the
+  second the index was written, or later, is read, and an index written while it differs from
+  what was staged notes it as changed until it is added (`docs/git.md`).
+
+Fetching (case 154):
+
+- **`fetch` and `pull` set every tag to `origin`'s.** A tag `origin` had moved since the clone
+  moved here too, and a tag of the user's own was replaced by `origin`'s of the same name. A
+  fetch that names no tags takes a tag only where there is none of its name, as Git does. Git
+  takes only tags that point into what it fetched, and nv takes every new one: written down.
+
+Values Git dies of (case 155, and 152's lines of `diff.wsErrorHighlight`):
+
+- **Given `true`, Git dies of ten keys nv went on past**: `index.version`, `core.maxTreeDepth`,
+  `checkout.thresholdForParallelism`, `diff.wsErrorHighlight`, `diff.colorMovedWS`,
+  `diff.ignoreSubmodules`, `log.diffMerges`, `grep.patternType`, and, where it merges trees,
+  `merge.verbosity` and `merge.renameLimit`. Each is read in the commands that read it, with
+  Git's words (Git 2.50's source, for the words of its own). `index.threads=true`, which Git
+  takes, stopped every nv command. Where Git reads a key in more commands than nv does
+  (`checkout.thresholdForParallelism` in `reset --hard`, `merge` and `clone`, `index.version` in
+  `branch` and `tag`), nv goes on: written down.
+- `blame` went on past a date format Git does not know and a `blame.ignoreRevsFile` it cannot
+  open; it dies of both as Git does.
+
+Refused, with nothing changed (`configuration_nv_does_not_speak_is_refused_with_nothing_changed`,
+`a_refused_merge_or_removal_writes_nothing`):
+
+- `rerere.enabled` where a merge stops for conflicts (Git records a resolution and would
+  replay it), `merge.renormalize`, `init` and `clone` from a template that has files (its hooks
+  and its `info/exclude` were not copied, and the files they leave out were added),
+  `core.ignoreStat`, `attr.tree` and `GIT_ATTR_SOURCE`, `branch.autoSetupMerge` of `always` or
+  `inherit` for a branch being made, `core.sparseCheckout`, `diff.relative` below the top of the
+  tree, a `blame.date` other than ISO's, a `blame.ignoreRevsFile` that names commits, and
+  `blame.showRoot`.
+- **A refusal wrote first.** A merge refused for a conflict nv does not settle had appended the
+  merged files to the store, and a refused `rm --cached` in a new repository had written
+  `.nv/index.root`. Both refuse before they write. A refused command still leaves `.nv/lock`
+  where none was; that is the lock's, and is in the round's work beside Git.
+
+What is printed and named (cases 156 and 157):
+
+- `diff.suppressBlankEmpty`, `status.relativePaths=false`, `blame.showEmail` and
+  `blame.blankBoundary` were passed over; they are honoured. A commit that finds nothing to
+  commit says "Initial commit" under `status.displayCommentPrefix`, as Git does.
+- `clone` said nothing on its way, and `fetch` and `pull` nothing of what they took: they say
+  "Cloning into", "done.", that the repository is empty, where from, and a line for each ref, as
+  Git writes them.
+- `branch -D` of the branch checked out before it has a commit said it was not found; the paths
+  the rules leave out were named in the order given, not by name; `add` of several paths named
+  the last that matched nothing, not the first; a refused `mv` named its paths from where it ran,
+  not from the top; an empty alias was a fatal error (128), not Git's exit 1; `add .GIT`, on a
+  file system that tells case apart, was "nothing specified" where Git says "invalid path".
+
+Not changed:
+
+- `add '[ab]'` where a file of that name exists, and `add '*star'` with `xstar` beside it: Git
+  2.43 takes the name literally, Git 2.50 and later match the pattern as nv does
+  (`docs/git.md`).
+- A `push` to a branch checked out in a repository with no nv in it is refused with Git's first
+  line and its exit code, not with the remote's whole advice.
+- `nv git clone` reads the repository it copies with Git's `log`, under the user's
+  configuration, and dies of a value `log` dies of where Git's clone goes on (`docs/git.md`).
+- `color.<slot>.<name>=true`, of which Git dies ("invalid color value"): not yet read.
+- A merge refused for local changes, with a file staged as new with LF under an `eol=crlf` not
+  yet added: Git writes the file back with CRLF as it puts back what it set aside, and nv leaves
+  the user's bytes, as with the thirtieth round's two of this kind (`docs/git.md`).
+- In 600 sequences of 35 steps after the fixes, on the reviewer's seeds, the rest was in the
+  words of errors already written down (Git's advice lines, which of an untracked file and a
+  local change Git names first, `rev-parse` of a revision that is not one) and in the classes the
+  reviewer's tester already knew: 329 of wording, 44 of the order and racing of line-ending
+  warnings, 14 of dangling objects to `fsck`, 10 of an amend with nothing, 8 of the lock a
+  refusal leaves, 4 of blame's id width between 2.43 and 2.56, and 2 of `diff --cached` of a
+  file's bytes on disk. One `add '[ab]'` was 2.43's literal name. The reviewer's run of the same
+  seeds before the fixes had 15 differences in what `add` said and two in what it staged; none of
+  the first are left.
