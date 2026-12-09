@@ -643,3 +643,44 @@ test("an asker that stops reading is given up on before one that waits for its t
   // What the two were handed is cut short, not made to look whole.
   await assert.rejects(stalled[0]!.read().then(async (r) => (r.done ? assert.fail("ended as if whole") : stalled[0]!.read())));
 });
+test("a key taken back while its adoption is taken in parts lands between them, and the parts after are refused", async () => {
+  // Round 30: on `cf dev` a key taken back 0.5 s into an adoption of five parts was taken back only
+  // once all of them had landed, under it: each part, answered, made the next, and nothing else
+  // the server was asked was let in between.
+  const { ask, calls, watch } = server();
+  const content = text("x\n");
+  const first = commit(null, [["readme", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const { key } = (await (await ask("/o/r/keys/w?may=write", { method: "POST" })).json()) as { key: string };
+  // Three directories, each in the one above, each more than a part holds by itself.
+  const trees: Uint8Array[] = [];
+  for (let d = 0; d < 3; d++) {
+    const n = 90_000;
+    const bytes = new Uint8Array(n * 48 + (d > 0 ? 42 : 0));
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < n; i++) {
+      view.setUint32(i * 48, 0o100644, true);
+      view.setUint32(i * 48 + 4, 8, true);
+      bytes.set(text(`f${String(i).padStart(7, "0")}`), i * 48 + 8);
+      bytes.set(random(32), i * 48 + 16);
+    }
+    if (d > 0) bytes.set(cat(u32(0o40000), u32(2), text("zz"), treeId(trees[d - 1]!)), n * 48);
+    trees.push(bytes);
+  }
+  const events: string[] = [];
+  let revoked: Promise<Response> | null = null;
+  watch.crossing = () => {
+    if (revoked || calls.get("adoptPart") !== 1) return;
+    revoked = ask("/o/r/keys/w", { method: "DELETE" }).then((answer) => (events.push("revoked"), answer));
+  };
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body: frame(...[...trees].reverse()), key });
+  events.push("answered");
+  watch.crossing = null;
+  assert.equal((await revoked!)?.status, 204);
+  assert.deepEqual(events, ["revoked", "answered"]);
+  assert.equal(answer.status, 403, await answer.clone().text());
+  assert.ok((calls.get("adoptPart") ?? 0) < 3, `${calls.get("adoptPart")} parts were taken`);
+  // The top was not taken in: a directory that names it is refused as one not handed over.
+  const above = tree([["p", 0o40000, treeId(trees[2]!)]]);
+  assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(above) })).status, 400);
+});

@@ -129,6 +129,14 @@ const PUSH_COMMITS_MAX = 4096;
 /// How many bytes a push hashes before it lets other requests go first.
 const YIELD_EVERY = 1 << 20;
 
+/// How long an adoption lets what else the server was asked go first, before each step that
+/// writes. Where the Worker and the repositories' objects run in one process (`cf dev`,
+/// `workerd`), calls answered one after another let nothing else in, not even a request that has
+/// come, and one turn let such a request go no further than its next step (round 30: a key taken
+/// back 0.5 s into an adoption of five parts was taken back once all of them had landed, under it).
+const BETWEEN_WRITES_MS = 5;
+const letOthersIn = () => new Promise((done) => setTimeout(done, BETWEEN_WRITES_MS));
+
 /// The most bytes of contents the answer to `since` hands over, whatever a client asks for: what
 /// docs/server.md says it carries.
 const INLINE_MAX = 1 << 20;
@@ -1315,6 +1323,8 @@ export default {
           // its bytes from then on, and the ids of the files below them are held end to end, 32
           // bytes each (round 30: one directory of 520,000 entries, a tree of 24 MiB, took
           // `workerd` 748 MB more, its entries and their ids each an object or a string of hex).
+          // Others are let in before each step that writes, and each asks again whether the key
+          // still may (round 30).
           const trees: { id: Uint8Array; key: string; tree: Tree }[] = [];
           for (const bytes of frames(await body())) {
             if (bytes.length > ADOPT_TREE_MAX) {
@@ -1437,6 +1447,7 @@ export default {
             const left: Uint8Array[] = [];
             for (let at = 0; at < missing.length; at += 32 * IDS_PER_CALL) {
               const asked = missing.slice(at, at + 32 * IDS_PER_CALL);
+              await letOthersIn();
               const spots = await source.takeOver(bearer, asked);
               const links = placedOf(spots).filter((c) => linkIds.has(hex(c.id)));
               if (links.length > 0 && (await badLink(links))) return linkRefused();
@@ -1472,7 +1483,10 @@ export default {
           }
           // The contents taken over, by a key that still may: rows of a table, whatever comes of
           // the directories.
-          for (const spots of theirs) await repo.placeSpots(spots, bearer);
+          for (const spots of theirs) {
+            await letOthersIn();
+            await repo.placeSpots(spots, bearer);
+          }
           // Each of them a directory from now on, with what it holds and how deep it goes, in one
           // step with where it is placed, by a key that still may: a part at a time, those below
           // first, as bytes and numbers (round 29: as objects of their entries, 20 MiB of them was
@@ -1498,6 +1512,7 @@ export default {
               notes.set([deepest.get(key)!, fileCount.get(key)!, linkBelow.get(key)! ? 1 : 0, placedAt.get(key) ?? -1], i * ADOPT_NOTES);
               at += 36 + t.tree.bytes.length;
             }
+            await letOthersIn();
             await repo.adoptPart(bearer, pack, framedTrees, notes);
             from = to;
           }
