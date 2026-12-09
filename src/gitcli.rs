@@ -1218,9 +1218,22 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
   out
 }
 
-/// A byte Git prints as it is in a path.
+/// A byte Git prints as it is in a path: with `core.quotePath` false, a byte beyond ASCII too.
 fn printed_bare(b: u8) -> bool {
-  (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\'
+  ((0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') || (b >= 0x80 && !QUOTE_PATH.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What Git's configuration says of how paths and patches are printed, as the command's
+/// workspace has it: `core.quotePath` (bytes beyond ASCII quoted, as they are unless it is false)
+/// and `diff.noprefix` (no `a/` and `b/` before the paths of a patch). Read once, before the
+/// command runs (twenty-ninth round: both were passed over).
+static QUOTE_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static NO_PREFIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn read_output_settings(root: &Path) {
+  let bool_of = |section: &str, key: &str| crate::git::config_value(root, section, key).and_then(|value| crate::git::config_bool(&value));
+  QUOTE_PATH.store(bool_of("core", "quotepath").unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
+  NO_PREFIX.store(bool_of("diff", "noprefix").unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
@@ -2166,12 +2179,21 @@ const WRITES: &[&str] = &["add", "rm", "mv", "restore", "reset", "commit", "chec
 fn answered(args: &[String]) -> i32 {
   let mut args = args;
   let mut at = PathBuf::from(".");
-  while let [flag, dir, rest @ ..] = args {
-    if flag != "-C" {
-      break;
+  // `--no-pager` and `-P` say what nv does anyway, which pages nothing; handed on to a Git beside
+  // it, which would (twenty-ninth round: they were refused).
+  let mut unpaged: Vec<&str> = Vec::new();
+  loop {
+    match args {
+      [flag, rest @ ..] if flag == "--no-pager" || flag == "-P" => {
+        unpaged.push(flag);
+        args = rest;
+      }
+      [flag, dir, rest @ ..] if flag == "-C" => {
+        at = at.join(dir);
+        args = rest;
+      }
+      _ => break,
     }
-    at = at.join(dir);
-    args = rest;
   }
   let Some((command, rest)) = args.split_first() else {
     eprintln!("usage: nv git <command> [<args>]");
@@ -2213,7 +2235,7 @@ fn answered(args: &[String]) -> i32 {
         return 128;
       }
     };
-    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(args).exec();
+    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(&unpaged).args(args).exec();
     eprintln!("nv: cannot run git: {failed}");
     127
   };
@@ -2294,6 +2316,7 @@ fn answered(args: &[String]) -> i32 {
       return 128;
     }
   }
+  read_output_settings(&config_root);
   // A name that is no command may be an alias, as it is to Git: looked for only then.
   let aliased: Vec<String>;
   let (command, rest) = match workspace::top_of(&at).filter(|_| !SPOKEN.iter().any(|(name, _)| name == command)) {
@@ -2382,6 +2405,7 @@ fn answered(args: &[String]) -> i32 {
     .and_then(|()| unspoken_environment(command, &rest))
     .and_then(|()| unhooked(&at, command, &rest))
     .and_then(|()| unspoken_configuration(&at, command, &rest))
+    .and_then(|()| unspoken_output(&at, command, &rest))
     .and_then(|()| match command.as_str() {
       "init" => init(&at, &rest),
       "clone" => clone(&at, &rest),
@@ -4413,9 +4437,17 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
       *path = repo.shown(path);
     }
   }
-  // `-b` by itself is the long format, which says where the branch stands anyway.
-  if args.iter().any(|a| matches!(*a, "--porcelain" | "--short" | "-s" | "-sb" | "-bs")) {
-    if args.iter().any(|a| matches!(*a, "-b" | "--branch" | "-sb" | "-bs")) {
+  // `-b` by itself is the long format, which says where the branch stands anyway. `status.short`
+  // and `status.branch` are as `-s` and `-b`, and the format for programs takes neither.
+  let porcelain = has(args, "--porcelain");
+  let configured =
+    |key: &str| crate::git::config_value(&repo.ws.root, "status", key).and_then(|v| crate::git::config_bool(&v)) == Some(true);
+  let short = args.iter().any(|a| matches!(*a, "--short" | "-s" | "-sb" | "-bs")) || (!porcelain && configured("short"));
+  if !untracked_listed(&repo.ws.root) {
+    untracked.clear();
+  }
+  if porcelain || short {
+    if args.iter().any(|a| matches!(*a, "-b" | "--branch" | "-sb" | "-bs")) || (!porcelain && configured("branch")) {
       out(branch_line(&mut repo)?.as_bytes());
     }
     for line in &lines {
@@ -4488,6 +4520,11 @@ fn as_commit_says(status: String) -> String {
 
 /// `git status` in full, in Git's words.
 fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<String> {
+  // `status.showUntrackedFiles=no` and `advice.statusHints=false`, as Git words what it says
+  // with them (twenty-ninth round: both were passed over).
+  let listing = untracked_listed(&repo.ws.root);
+  let untracked = if listing { untracked } else { &[] };
+  let hints = advised(repo, "statusHints");
   let mut text = match repo.branch() {
     Some(branch) => format!("On branch {branch}\n"),
     None => "Not currently on any branch.\n".to_string(),
@@ -4574,6 +4611,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n");
     text.extend(untracked.iter().map(|p| format!("\t{}\n", String::from_utf8_lossy(&quoted(p, false)))));
     text.push('\n');
+  } else if !listing && !staged.is_empty() {
+    text.push_str("Untracked files not listed (use -u option to show untracked files)\n");
   }
   // A merge whose conflicts are settled can be committed whatever the index holds, and Git says
   // nothing of what there is to commit (twenty-seventh round: nv called the tree clean).
@@ -4583,10 +4622,107 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
       (false, _, _) => "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
       (true, false, _) => "nothing added to commit but untracked files present (use \"git add\" to track)\n",
       (true, true, true) => "nothing to commit (create/copy files and use \"git add\" to track)\n",
+      (true, true, false) if !listing => "nothing to commit (use -u to show untracked files)\n",
       (true, true, false) => "nothing to commit, working tree clean\n",
     });
   }
+  if !hints {
+    // Every hint is in brackets: on a line of its own, indented, or at the end of a line.
+    text = text
+      .lines()
+      .filter(|line| !(line.starts_with("  (") && line.ends_with(')')))
+      .map(|line| match line.find(" (use ").or_else(|| line.find(" (create/copy")) {
+        Some(at) if line.ends_with(')') && !line.starts_with('\t') => format!("{}\n", &line[..at]),
+        _ => format!("{line}\n"),
+      })
+      .collect();
+  }
   Ok(text)
+}
+
+/// Whether `status` lists what is not tracked, as `status.showUntrackedFiles` says: `no` is the
+/// one value other than the default that is spoken (`unspoken_output` refuses the others).
+fn untracked_listed(root: &Path) -> bool {
+  crate::git::config_value(root, "status", "showuntrackedfiles").is_none_or(|value| value != "no")
+}
+
+/// Configuration and variables that change what Git prints, and nv does not speak: where one is
+/// set to what would change what the command prints, the command is refused before it runs
+/// (twenty-ninth round: each was passed over, and what was printed was not what Git prints). Those
+/// spoken are `core.quotePath`, `diff.noprefix`, `status.short`, `status.branch`,
+/// `status.showUntrackedFiles=no` and `advice.statusHints`.
+fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
+  let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
+  let root = top.unwrap_or_else(|| at.to_path_buf());
+  let value = |section: &str, key: &str| crate::git::config_value(&root, section, key);
+  let bool_of = |section: &str, key: &str| value(section, key).map(|v| crate::git::config_bool(&v));
+  let given = |names: &[&str]| args.iter().any(|a| names.iter().any(|name| a == name || a.starts_with(&format!("{name}="))));
+  let patches = matches!(command, "diff" | "show" | "log");
+  let logs = matches!(command, "show" | "log");
+  let statuses = matches!(command, "status" | "commit");
+  let formatted = given(&["--format", "--pretty", "--oneline"]);
+  let refuse = |what: String| unsupported(format_args!("{command}` ({what}, and nv prints what Git prints without it)"));
+  for env in ["GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"] {
+    let applies = if env == "GIT_DIFF_OPTS" { patches } else { command == "diff" };
+    if applies && std::env::var_os(env).is_some_and(|v| !v.is_empty()) {
+      return refuse(format!("{env} is set"));
+    }
+  }
+  if command == "diff" && value("diff", "external").is_some() {
+    return refuse("diff.external is set".into());
+  }
+  if statuses && let Some(mode) = value("status", "showuntrackedfiles").filter(|mode| mode != "no" && mode != "normal") {
+    return refuse(format!("status.showUntrackedFiles is {mode}"));
+  }
+  let renames = patches || statuses || matches!(command, "merge" | "pull");
+  if renames && bool_of("diff", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("diff.renames is not true".into());
+  }
+  if statuses && bool_of("status", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("status.renames is not true".into());
+  }
+  if matches!(command, "merge" | "pull") && bool_of("merge", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("merge.renames is not true".into());
+  }
+  if patches && bool_of("diff", "mnemonicprefix") == Some(Some(true)) {
+    return refuse("diff.mnemonicPrefix is set".into());
+  }
+  let abbreviates =
+    patches || matches!(command, "commit" | "merge" | "pull" | "rev-parse" | "checkout" | "switch" | "reset" | "branch" | "tag" | "blame");
+  if abbreviates && let Some(length) = value("core", "abbrev").filter(|length| !length.eq_ignore_ascii_case("auto")) {
+    return refuse(format!("core.abbrev is {length}"));
+  }
+  if logs && !formatted && bool_of("log", "abbrevcommit") == Some(Some(true)) {
+    return refuse("log.abbrevCommit is set".into());
+  }
+  if logs && !formatted && value("format", "pretty").is_some() {
+    return refuse("format.pretty is set".into());
+  }
+  if logs && value("log", "date").is_some_and(|date| date != "default") {
+    return refuse("log.date is set".into());
+  }
+  let decorates = |v: &String| !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "off" | "0" | "auto" | "");
+  if logs && !given(&["--format", "--pretty"]) && value("log", "decorate").is_some_and(|v| decorates(&v)) {
+    return refuse("log.decorate is set".into());
+  }
+  if logs && bool_of("log", "showroot") == Some(Some(false)) {
+    return refuse("log.showRoot is false".into());
+  }
+  if patches && value("diff", "statgraphwidth").is_some() {
+    return refuse("diff.statGraphWidth is set".into());
+  }
+  let always = |section: &str, key: &str| value(section, key).is_some_and(|v| v.eq_ignore_ascii_case("always"));
+  let colours = patches || statuses || matches!(command, "branch" | "blame" | "merge" | "pull");
+  if colours && always("color", "ui") {
+    return refuse("color.ui is always".into());
+  }
+  if (patches || matches!(command, "merge" | "pull")) && always("color", "diff") {
+    return refuse("color.diff is always".into());
+  }
+  if statuses && always("color", "status") {
+    return refuse("color.status is always".into());
+  }
+  Ok(())
 }
 
 fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -5670,7 +5806,8 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
       continue;
     }
     let name = |prefix: &str, path: &[u8]| quoted(&[prefix.as_bytes(), path].concat(), false);
-    let (a, b) = (name("a/", change.from.as_ref().unwrap_or(&change.path)), name("b/", &change.path));
+    let (old_prefix, new_prefix) = if NO_PREFIX.load(std::sync::atomic::Ordering::Relaxed) { ("", "") } else { ("a/", "b/") };
+    let (a, b) = (name(old_prefix, change.from.as_ref().unwrap_or(&change.path)), name(new_prefix, &change.path));
     say(&mut text, &[b"diff --git ".as_slice(), &a, b" ", &b].concat());
     let none = "0000000";
     match (&change.old, &change.new) {

@@ -836,6 +836,15 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("tag.forceSignAnnotated", "true"), "tag -m x v1"),
     (("core.ignoreCase", "true"), "add f"),
     (("core.ignoreCase", "true"), "commit -q -a -m x"),
+    (("diff.renames", "false"), "diff"),
+    (("diff.renames", "copies"), "status"),
+    (("status.renames", "false"), "status"),
+    (("status.showUntrackedFiles", "all"), "status"),
+    (("core.abbrev", "12"), "log -1"),
+    (("log.date", "iso"), "log -1"),
+    (("format.pretty", "oneline"), "log -1"),
+    (("color.ui", "always"), "diff"),
+    (("color.status", "always"), "status"),
   ]
   .into_iter()
   // Only a file system that tells case apart has nv refuse core.ignoreCase.
@@ -851,7 +860,10 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   let signed = [("commit.gpgSign", "true")];
   let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
   assert_eq!(String::from_utf8_lossy(&forward.stdout), "three\n", "{forward:?}");
-  let listed = sh("cd w && $NV git tag -l && $NV git status --porcelain", &[("tag.gpgSign", "true"), ("core.symlinks", "true")]);
+  let listed = sh(
+    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h",
+    &[("tag.gpgSign", "true"), ("core.symlinks", "true"), ("diff.renames", "true"), ("core.abbrev", "auto"), ("color.ui", "auto")],
+  );
   assert!(listed.status.success(), "{listed:?}");
   // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.
   let annotated = sh("cd w && $NV git tag -a -m x v2 && $NV git cat-file -t v2", &[("tag.forceSignAnnotated", "true")]);
@@ -902,6 +914,8 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("GIT_LITERAL_PATHSPECS", "1"), "add '*.c'"),
     (("GIT_NOGLOB_PATHSPECS", "true"), "add '*.c'"),
     (("GIT_ICASE_PATHSPECS", "1"), "add G.C"),
+    (("GIT_DIFF_OPTS", "-u1"), "diff"),
+    (("GIT_EXTERNAL_DIFF", "echo"), "diff"),
   ] {
     let out = sh(&format!("cd w && $NV git {command}"), &[var]);
     let said = String::from_utf8_lossy(&out.stderr);
