@@ -1522,6 +1522,17 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
   // object that orders the ref, which could not hold it.
   let by_itself = |id: &Id, bytes: &[u8], done: &mut Pushed| -> Result<()> {
     let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(id))), Some(bytes))?;
+    // Not taken now is not refused (thirty-first round: a 503 from storage that failed was said
+    // as a refusal). Nothing of the push was sent yet: the same push again sends it.
+    if status >= 500 {
+      let said = String::from_utf8_lossy(&answer[..answer.len().min(200)]).trim().to_string();
+      let said =
+        serde_json::from_str::<serde_json::Value>(&said).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(said);
+      return Err(format!(
+        "the server could not take a large file now ({status}{}). Nothing was pushed; the same push again sends it",
+        if said.is_empty() { String::new() } else { format!(": {said}") }
+      ));
+    }
     if status != 204 {
       return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
     }
