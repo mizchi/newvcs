@@ -224,7 +224,7 @@ Where it is not Git even inside those commands:
   an addition.
 - On a file system that does not tell `File.txt` from `file.txt`, renaming
   one to the other shows as a removal and a new file.
-- The words of some errors (`mv`, `rm`, `switch` during a merge) are not
+- The words of some errors (`rm`, `switch` during a merge) are not
   Git's. An untracked file in the way of `switch` or `merge` is said in the
   words Git uses for an edit ("Your local changes ... would be
   overwritten"), and `branch -d` of a branch not merged says it in a later
@@ -288,6 +288,12 @@ Where it is not Git even inside those commands:
   or `merge` (Git's advice lines are not printed), a tag that exists,
   and the quoting of a name in `blame`'s errors. An alias whose value
   starts with blanks is read without them.
+- `fetch` follows every tag of `origin` it does not have, where Git
+  follows only those that point into what it fetched; a tag it has, it
+  never moves, as Git does not on a fetch that names no tags (thirty-first
+  round: nv took `origin`'s in place of the user's own). What `fetch`,
+  `pull` and `clone` say on their way is Git's: where from, and a line for
+  each ref they took (a branch made, moved forward or forced, a tag made).
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
@@ -412,15 +418,23 @@ all of Git has it by keeping Git in the directory.
   file's bytes from the disk under the staged blob's id; nv prints the
   blob. A staged file keeps what Git's index knows of it where Git keeps
   it: `mv` carries it to the new name, refreshed there by the file's
-  content under the rules of line endings the move finds, and `status` and
-  `diff` take a staged file's times anew where they find it as staged, so
-  that a rule changed afterwards does not make it modified (thirtieth
-  round). Where the file changed in the same second as Git's index noted
-  it, Git takes it as unchanged by its times alone (it compares the
-  seconds of when a file last changed here), and a file moved by `mv`
-  under a rule that would store it otherwise is `A` or `AM` to Git by the
-  clock; nv compares the nanoseconds, reads such a file, and calls it
-  modified whenever the rules now store other bytes.
+  content under the rules of line endings the move finds (thirtieth
+  round). What a look finds of a file's times is kept only where Git
+  writes its index, so that a file read and found as staged is believed
+  from then on where Git believes it and not before (thirty-first round:
+  a `diff` or a `status` that Git leaves its index alone in made a file
+  clean to nv that Git still called modified, after a rule of line
+  endings changed). Git writes it in `status`, unless `GIT_OPTIONAL_LOCKS`
+  says not to; in `diff` where a file's times no longer held; in `add`,
+  `rm`, `mv`, `commit` and `merge` where anything changed; and in
+  `restore`, `checkout`, `switch` and `reset` (not `--soft`) always. And
+  it is believed as Git believes it, by the second (Git built without
+  nanoseconds in its index, as the Ubuntu and macOS builds are): a file
+  whose last change is in the second the index was written, or later, is
+  racily clean and is read, not believed; an index written while such a
+  file differs from what was staged notes it as changed, as Git's
+  `ce_smudge_racily_clean_entry` does, and it stays modified until it is
+  added.
 - `nv git merge` merges a file as `git merge-file` does, by Myers' diff,
   where `git merge` (its `ort` strategy) finds each side's lines by the
   histogram diff. Where the two diffs part, so do the merges: on 200
@@ -516,7 +530,39 @@ all of Git has it by keeping Git in the directory.
   stat as by default (2.43 read `0k` as false and died of `bogus`), with
   `compact` refused, as nv does not draw that stat; and
   `status.showUntrackedFiles` with no value is true, so `normal` (2.43
-  died of it). Case 152 holds nv to these and needs Git 2.56. Of
+  died of it). Case 152 holds nv to these and needs Git 2.56. The
+  thirty-first round gave Git `true` for every key it reads and found ten
+  more Git dies of: `index.version`, `core.maxTreeDepth` and
+  `checkout.thresholdForParallelism` as numbers; `diff.wsErrorHighlight`,
+  `diff.colorMovedWS`, `diff.ignoreSubmodules`, `log.diffMerges` and
+  `grep.patternType` as words of their own (case 155, read as Git 2.50's
+  source reads them; 2.56 also says which value of
+  `diff.wsErrorHighlight` it could not read, as case 152 holds); and
+  `merge.verbosity` and `merge.renameLimit`, which Git reads as it begins
+  a merge of trees and a fast-forward does not. `index.threads` is a
+  boolean or a number, and `true` stopped every nv command. Of these, Git
+  reads `checkout.thresholdForParallelism` wherever it writes files of a
+  tree (`reset --hard`, `merge`, `clone` too) and `index.version` also in
+  a `branch` or `tag` that makes one; nv dies of them in `checkout`,
+  `switch` and `restore`, and in what reads the repository's settings,
+  and not there. `blame` dies of a date format Git does not know and of a
+  `blame.ignoreRevsFile` it cannot open, as Git does; it refuses any
+  format but ISO's, a file that names commits to pass over, and
+  `blame.showRoot`; `blame.showEmail` and `blame.blankBoundary` are
+  written as Git writes them. Of what Git reads as text, nv refuses what
+  would make it say or store otherwise: `diff.relative` below the top of
+  the tree, `merge.renormalize`, `rerere.enabled` where a merge stops for
+  conflicts, `core.ignoreStat`, `core.sparseCheckout`, `attr.tree` and
+  `GIT_ATTR_SOURCE`, `branch.autoSetupMerge` of `always` or `inherit` for
+  a branch being made, and `init` or `clone` from a template
+  (`init.templateDir`, `GIT_TEMPLATE_DIR`) that has files in it, whose
+  hooks and rules nv would not copy. `diff.suppressBlankEmpty` and
+  `status.relativePaths` are honoured. A refusal writes nothing first:
+  the thirty-first round found a refused merge that had stored the files
+  it merged, and a refused `rm` that had noted which directory the index
+  is about. `nv git clone` reads the repository it copies by running Git's
+  `log` there, under the user's configuration: a value that `log` dies of
+  stops nv's clone where Git's goes on. Of
   `advice.*`, Git dies only of an advice it knows: 2.43's, asked of it,
   and eight that later Gits added by their release notes, which were not
   asked of a Git 2.56. They were read from Git 2.55's source (Ubuntu's
