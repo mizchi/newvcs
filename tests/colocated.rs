@@ -2966,3 +2966,19 @@ fn a_warning_that_cannot_be_written_is_how_the_commit_ends_not_a_panic() {
   assert_eq!(out.status.code(), Some(2), "{}", text(&out));
   assert_eq!(ok(&dir, "git log -1 --format=%s; git show --name-only --format= HEAD"), "m1\na.txt");
 }
+
+/// Thirtieth round: beside Git, `GIT_INDEX_FILE` was left unread, and Git's own index committed
+/// from and changed. It is refused, before anything is touched; the repository's own index,
+/// named so, is no other.
+#[test]
+fn an_index_the_environment_names_is_refused_beside_git() {
+  let dir = adopted("index-file-env");
+  ok(&dir, "cp .git/index ../colocated-index-file-env.idx && echo x >> a.txt");
+  let before = ok(&dir, "cksum < .git/index; git log --format=%H");
+  let out = sh(&dir, "GIT_INDEX_FILE=$PWD/../colocated-index-file-env.idx $NV commit . m1");
+  assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+  assert!(text(&out).contains("GIT_INDEX_FILE"), "{}", text(&out));
+  assert_eq!(ok(&dir, "cksum < .git/index; git log --format=%H"), before);
+  ok(&dir, "GIT_INDEX_FILE=.git/index $NV commit . m2 >/dev/null");
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git status --porcelain"), "m2");
+}

@@ -919,6 +919,40 @@ pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str
   Err("Git's index changed each time nv prepared its commit: something is staging files all the while. Nothing was touched, and what nv recorded is kept.".into())
 }
 
+/// Beside Git, a commit is made from Git's index; one the environment names instead
+/// (`GIT_INDEX_FILE`, as for `git commit`) is refused before anything is touched, rather than
+/// left unread while Git's own is committed from and changed (thirtieth round). The index of the
+/// repository itself, named so (as a hook of Git's is given it), is no other.
+pub fn refuse_another_index(dir: &Path) -> Result<()> {
+  let Some(named) = std::env::var_os("GIT_INDEX_FILE").filter(|named| !named.is_empty()) else { return Ok(()) };
+  let ws = Workspace::open(dir)?;
+  if !shared(&ws.root) {
+    return Ok(());
+  }
+  let here = std::env::current_dir().map_err(|e| e.to_string())?;
+  let whole = |path: &Path| if path.is_absolute() { path.to_path_buf() } else { here.join(path) };
+  // Where the environment names another repository too (a hook of that one's runs nv), the index
+  // is that repository's, and both are left to it: the repository is the one in the directory.
+  if let Some(dir) = std::env::var_os("GIT_DIR").filter(|dir| !dir.is_empty())
+    && std::fs::canonicalize(whole(Path::new(&dir))).ok() != std::fs::canonicalize(ws.root.join(".git")).ok()
+  {
+    return Ok(());
+  }
+  let named = whole(Path::new(&named));
+  let full = |path: &Path| match (path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()), path.file_name()) {
+    (Some(parent), Some(name)) => Some(parent.join(name)),
+    _ => None,
+  };
+  let gits = full(&ws.root.join(".git").join("index"));
+  if gits.is_some() && full(&named) == gits {
+    return Ok(());
+  }
+  Err(format!(
+    "GIT_INDEX_FILE names an index other than Git's own ({}): beside Git, `nv commit` is made from Git's index, and does not take another for it. Nothing was touched. Unset GIT_INDEX_FILE, or commit from that index with Git.",
+    named.display()
+  ))
+}
+
 /// What `commit_once` says when Git's index was changed between nv reading what is staged and nv
 /// taking Git's lock on it: prepared again, from what is staged now.
 const STAGING_MOVED: &str = "\0Git's index changed while nv prepared";

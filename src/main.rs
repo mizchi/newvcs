@@ -675,6 +675,7 @@ fn run(args: &[String]) -> Result<()> {
       warn_outside(&ws);
     }
     "commit" => {
+      newvcs::colocated::refuse_another_index(Path::new(arg(1)?))?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       warn_outside(&ws);
       let unsettled = workspace::unsettled(&ws);
