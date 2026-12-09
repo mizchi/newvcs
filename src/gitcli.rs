@@ -1993,8 +1993,23 @@ fn switched_on(root: &Path, section: &str, key: &str) -> bool {
 
 /// The commands that read Git's index, or write it.
 const READS_THE_INDEX: &[&str] = &[
-  "add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone", "rev-parse",
-  "cat-file", "fsck",
+  "add",
+  "rm",
+  "mv",
+  "restore",
+  "reset",
+  "commit",
+  "status",
+  "diff",
+  "blame",
+  "checkout",
+  "switch",
+  "merge",
+  "pull",
+  "clone",
+  "rev-parse",
+  "cat-file",
+  "fsck",
 ];
 
 /// The commands that take pathspecs.
@@ -2062,12 +2077,26 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if makes_a_tag && switched_on(&root, "tag", "gpgsign") {
     return unsupported("tag` (tag.gpgSign is set, and nv signs nothing: Git would sign the tag)");
   }
+  // A message given without `-a` makes Git sign the tag under tag.forceSignAnnotated
+  // (twenty-ninth round: nv made it unsigned).
+  if makes_a_tag && !has(args, "-a") && value(args, &["-m"]).is_some() && switched_on(&root, "tag", "forcesignannotated") {
+    return unsupported("tag -m` (tag.forceSignAnnotated is set, and nv signs nothing: Git would sign the tag)");
+  }
   let looks_at_files =
     ["add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone"];
   let symlinks = crate::git::config_value(&root, "core", "symlinks");
   if looks_at_files.contains(&command) && symlinks.is_some_and(|value| crate::git::config_bool(&value) == Some(false)) {
     return unsupported(format_args!(
       "{command}` (core.symlinks is false: Git would check a link out as a file holding its target, and nv makes the link)"
+    ));
+  }
+  // Where the file system tells case apart, core.ignoreCase=true has Git take `a.txt` for the
+  // tracked `A.txt`; nv tells names apart as the file system does (twenty-ninth round: it staged a
+  // second file). Where the file system folds case, nv folds too, as Git does there.
+  let folds = root.join(workspace::META.to_ascii_uppercase()).join("workspace").is_file();
+  if looks_at_files.contains(&command) && !folds && switched_on(&root, "core", "ignorecase") {
+    return unsupported(format_args!(
+      "{command}` (core.ignoreCase is set on a file system that tells case apart: Git would take names that differ in case for one)"
     ));
   }
   Ok(())
@@ -7503,6 +7532,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           Some(t.to_vec())
         } else if base.id == theirs.id {
           Some(o.to_vec())
+        } else if let Some(message) = crate::git::merge_driver_failure(&repo.ws.root) {
+          // Git reads what its merge drivers are when it first merges a file's content, and dies
+          // there of one set without a value, before anything of the merge is written
+          // (twenty-ninth round: nv merged).
+          return Err(Fail { code: 128, message });
         } else if (binary && !driven) || how == crate::union::Merge::Binary {
           // What holds no lines, or is said not to be merged (`-merge`, `binary`, `merge=binary`):
           // Git keeps ours in the file and leaves the path to be settled.

@@ -462,7 +462,10 @@ mod tests {
 
   #[test]
   fn files_are_read_as_git_reads_them() {
-    assert_eq!(entries(b"[user] name = Inline\n\temail = p@x\n").unwrap(), [one("user.name", Some("Inline"), 1), one("user.email", Some("p@x"), 2)]);
+    assert_eq!(
+      entries(b"[user] name = Inline\n\temail = p@x\n").unwrap(),
+      [one("user.name", Some("Inline"), 1), one("user.email", Some("p@x"), 2)]
+    );
     assert_eq!(entries(b"[merge \"mf\"]driver=true").unwrap(), [one("merge.mf.driver", Some("true"), 1)]);
     assert_eq!(entries(b"[merge.MF]\n\tdriver = true\n").unwrap(), [one("merge.mf.driver", Some("true"), 2)]);
     assert_eq!(entries(b"[merge\t\"m\\f\"]\n\tdriver\n").unwrap(), [one("merge.mf.driver", None, 2)]);
@@ -494,10 +497,7 @@ mod tests {
   fn the_environment_is_read_as_git_reads_it() {
     let pairs = |text: &str| {
       parameters(text.as_bytes()).map(|pairs| {
-        pairs
-          .into_iter()
-          .map(|(k, v)| (String::from_utf8(k).unwrap(), v.map(|v| String::from_utf8(v).unwrap())))
-          .collect::<Vec<_>>()
+        pairs.into_iter().map(|(k, v)| (String::from_utf8(k).unwrap(), v.map(|v| String::from_utf8(v).unwrap()))).collect::<Vec<_>>()
       })
     };
     let p = |k: &str, v: Option<&str>| (k.to_string(), v.map(str::to_string));

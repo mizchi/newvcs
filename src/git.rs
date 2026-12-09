@@ -220,7 +220,11 @@ impl Reading<'_> {
     let mut failed = None;
     let read = crate::gitconfig::parse(&bytes, &mut |key, value, line| {
       let entry = ConfigEntry { key: key.to_string(), value: value.map(<[u8]>::to_vec), file: Some(named.to_string()), line };
-      if in_env { self.env.push(entry) } else { self.files.push(entry) }
+      if in_env {
+        self.env.push(entry)
+      } else {
+        self.files.push(entry)
+      }
       match self.include(key, value, Some(named), beside.as_deref(), in_env) {
         Ok(()) => Ok(()),
         Err(Included::Error(said)) => Err(Stop::Bad { line, said }),
