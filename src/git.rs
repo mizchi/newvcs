@@ -436,6 +436,7 @@ const TEXT_FOR_EVERY_COMMAND: &[&str] = &[
   "core.notesref",
   "core.editor",
   "core.commentchar",
+  "core.commentstring",
   "core.askpass",
   "core.excludesfile",
   "core.whitespace",
@@ -493,15 +494,34 @@ pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<Str
     if entry.value.is_none() && (TEXT_FOR_EVERY_COMMAND.contains(&key) || text_for(command).contains(&key)) {
       return dies(entry, format!("missing value for '{key}'"));
     }
-    if key == "core.commentchar"
+    // A comment string of any length, as Git 2.45 and later take it (2.43 took one ASCII
+    // character and died of more): only an empty one, or one with a line feed in it, is died of,
+    // with Git's words, which name the key as it is read (`core.commentchar`).
+    if (key == "core.commentchar" || key == "core.commentstring")
       && let Some(value) = &entry.value
-      && value.as_slice() != b"auto"
-      && !(value.len() == 1 && value[0].is_ascii())
     {
-      return dies(entry, "core.commentChar should only be one ASCII character".into());
+      if value.is_empty() {
+        return dies(entry, format!("{key} must have at least one character"));
+      }
+      if value.contains(&b'\n') {
+        return dies(entry, format!("{key} cannot contain newline"));
+      }
     }
   }
   Ok(said)
+}
+
+/// What a line of a message begins with to be a comment, as the last of `core.commentChar` and
+/// `core.commentString` that the configuration sets says (one setting to Git 2.55, as its
+/// source reads them); none where neither is set. `auto` is as it is given.
+pub fn comment_string(root: &Path) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  files
+    .iter()
+    .chain(&env)
+    .filter(|entry| entry.key == "core.commentchar" || entry.key == "core.commentstring")
+    .filter_map(|entry| entry.value.as_deref().map(|value| value_text(Some(value))))
+    .next_back()
 }
 
 /// What Git says, and dies of, when it first merges a file by its lines and its configuration

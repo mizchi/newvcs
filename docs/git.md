@@ -455,6 +455,18 @@ all of Git has it by keeping Git in the directory.
   elsewhere). One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
+  Git's configuration is read as 2.56 reads it, where 2.43 read it
+  otherwise: a blank inside a value is kept as it is, a tab too (2.43 made
+  each one a space); a comment string may be longer than one character,
+  and `core.commentString` is another name for it (2.43 died of more than
+  one); and the key of a `GIT_CONFIG_PARAMETERS` entry of the older form
+  (`'key=value'`) keeps its blanks, so that `' c.d = e'` is a key Git
+  refuses (2.43 took the blanks off). Case 134 holds nv to these and needs
+  Git 2.56. They were read from Git 2.55's source (Ubuntu's
+  `git_2.55.0.orig.tar.xz`) and the release notes in it (2.45 for the
+  first two, 2.52 for the rewrite of the third's code), and checked
+  against what Git 2.56.1 printed on the macOS CI; no Git 2.56 was run
+  here.
 
 ## Sharing a directory with Git
 
