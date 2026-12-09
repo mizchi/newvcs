@@ -2073,6 +2073,21 @@ fn encoded_otherwise(root: &Path) -> Option<String> {
 fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
   let root = top.unwrap_or_else(|| at.to_path_buf());
+  let looks_at_files =
+    ["add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone"];
+  // An excludes file that is a directory Git cannot read, and dies where it first reads it:
+  // in every `status` and `add`, and in another command that looks at files as it happens to
+  // ask what is left out (thirtieth round: nv went on). Not `diff`, which never asks.
+  if looks_at_files.contains(&command)
+    && command != "diff"
+    && crate::colocated::as_git(&root)
+    && let Some(file) = crate::git::global_excludes(&root).filter(|file| file.is_dir())
+  {
+    if matches!(command, "status" | "add") {
+      return fatal(128, format!("fatal: cannot use {} as an exclude file", file.display()));
+    }
+    return unsupported(format_args!("{command}` (core.excludesFile names a directory, which Git dies of where it reads it)"));
+  }
   if command == "commit" {
     if switched_on(&root, "commit", "gpgsign") {
       return unsupported("commit` (commit.gpgSign is set, and nv signs nothing: Git would sign the commit)");
@@ -2095,8 +2110,6 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if makes_a_tag && !has(args, "-a") && value(args, &["-m"]).is_some() && switched_on(&root, "tag", "forcesignannotated") {
     return unsupported("tag -m` (tag.forceSignAnnotated is set, and nv signs nothing: Git would sign the tag)");
   }
-  let looks_at_files =
-    ["add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone"];
   let symlinks = crate::git::config_value(&root, "core", "symlinks");
   if looks_at_files.contains(&command) && symlinks.is_some_and(|value| crate::git::config_bool(&value) == Some(false)) {
     return unsupported(format_args!(

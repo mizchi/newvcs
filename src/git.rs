@@ -108,6 +108,31 @@ fn home() -> Option<std::path::PathBuf> {
   std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
 
+/// A path of the configuration as Git's `interpolate_path` reads it: `~` up to the first slash
+/// is `HOME`, `~user` that user's home, and what follows is put after it as it is written
+/// (thirtieth round: `~//excl` was read as `/excl`). None where there is no such home, which Git
+/// fails to expand.
+pub fn expand_user(path: &str) -> Option<String> {
+  let Some(rest) = path.strip_prefix('~') else { return Some(path.to_string()) };
+  let (user, after) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+  let home = if user.is_empty() { home()?.to_string_lossy().into_owned() } else { users_home(user)? };
+  Some(format!("{home}{after}"))
+}
+
+/// The home directory the password database gives a user.
+fn users_home(user: &str) -> Option<String> {
+  let name = std::ffi::CString::new(user).ok()?;
+  let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found: *mut libc::passwd = std::ptr::null_mut();
+  let mut buf = vec![0 as libc::c_char; 16 * 1024];
+  // SAFETY: as in `passwd_name`: the entry's fields point into `buf`, which outlives them here.
+  let failed = unsafe { libc::getpwnam_r(name.as_ptr(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if failed != 0 || found.is_null() || entry.pw_dir.is_null() {
+    return None;
+  }
+  Some(unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_string_lossy().into_owned())
+}
+
 /// Whether the condition of an `includeIf` holds for the repository in `root`, as Git decides
 /// it. `gitdir:` and `gitdir/i:` are a pattern for where its `.git` is, or would be for a
 /// workspace with no Git beside it: `~/` is the user's home, `./` the directory of the file that
@@ -266,14 +291,13 @@ impl Reading<'_> {
     }
     let Some(value) = value else { return Err(Included::Error("error: missing value for 'include.path'\n".into())) };
     let named = value_text(Some(value));
-    let path = match named.strip_prefix("~/") {
-      Some(rest) => match home() {
-        Some(home) => format!("{}/{rest}", home.to_string_lossy().trim_end_matches('/')),
-        None => return Err(Included::Error(format!("error: could not expand include path '{named}'\n"))),
-      },
-      None if Path::new(&named).is_absolute() => named.clone(),
+    let Some(expanded) = expand_user(&named) else {
+      return Err(Included::Error(format!("error: could not expand include path '{named}'\n")));
+    };
+    let path = match expanded {
+      expanded if Path::new(&expanded).is_absolute() => expanded,
       // Beside the file that names it, as that file was named.
-      None => match from {
+      _ => match from {
         Some(from) => match from.rfind('/') {
           Some(slash) => format!("{}{named}", &from[..=slash]),
           None => named.clone(),
@@ -283,6 +307,10 @@ impl Reading<'_> {
     };
     if !Path::new(&path).exists() {
       return Ok(());
+    }
+    // A directory is no file Git can read (thirtieth round: nv went on, an empty path included).
+    if Path::new(&path).is_dir() {
+      return Err(Included::Error(format!("warning: unable to access '{path}': Is a directory\n")));
     }
     self.depth += 1;
     if self.depth > INCLUDES_DEEP {
@@ -452,6 +480,18 @@ const TEXT_FOR_EVERY_COMMAND: &[&str] = &[
   "mailmap.blob",
 ];
 
+/// Keys Git reads as a path for every command (`git_config_pathname`): a home it cannot find
+/// (`~user`) is an error Git dies of.
+const PATH_FOR_EVERY_COMMAND: &[&str] = &["core.excludesfile", "core.attributesfile", "core.hookspath", "mailmap.file"];
+
+/// Keys Git reads as a path only for some commands.
+fn path_for(command: &str) -> &'static [&'static str] {
+  match command {
+    "commit" => &["commit.template"],
+    _ => &[],
+  }
+}
+
 /// Keys Git reads as text only for some commands.
 fn text_for(command: &str) -> &'static [&'static str] {
   match command {
@@ -493,6 +533,14 @@ pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<Str
     let key = entry.key.as_str();
     if entry.value.is_none() && (TEXT_FOR_EVERY_COMMAND.contains(&key) || text_for(command).contains(&key)) {
       return dies(entry, format!("missing value for '{key}'"));
+    }
+    if let Some(value) = &entry.value
+      && (PATH_FOR_EVERY_COMMAND.contains(&key) || path_for(command).contains(&key))
+    {
+      let value = value_text(Some(value));
+      if expand_user(&value).is_none() {
+        return Err(format!("fatal: failed to expand user dir in: '{value}'"));
+      }
     }
     // A comment string of any length, as Git 2.45 and later take it (2.43 took one ASCII
     // character and died of more): only an empty one, or one with a line feed in it, is died of,
@@ -978,10 +1026,9 @@ fn global_attributes(root: &Path) -> Option<std::path::PathBuf> {
 fn users_file(root: &Path, key: &str, name: &str) -> Option<std::path::PathBuf> {
   let home = home();
   match config_value(root, "core", key) {
-    Some(path) => Some(match (path.strip_prefix("~/"), &home) {
-      (Some(rest), Some(home)) => home.join(rest),
-      _ => root.join(path),
-    }),
+    // Empty, it names no file; one Git cannot expand it dies of first (`config_failure`).
+    Some(path) if path.is_empty() => None,
+    Some(path) => Some(root.join(expand_user(&path)?)),
     None => {
       let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| home.map(|h| h.join(".config")))?;
       Some(xdg.join("git").join(name))
