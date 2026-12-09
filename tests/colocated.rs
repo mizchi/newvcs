@@ -2663,3 +2663,203 @@ fn following_git_while_only_looking_at_a_torn_store_leaves_it_readable() {
     assert_eq!(ok(&dir, "$NV git log --format=%s -1"), format!("c{commits}"), "{name}");
   }
 }
+
+/// Twenty-ninth round (a random tester beside Git): a developer's `git commit` lets go of Git's
+/// index lock before its pre-commit hook runs, and lands once nv's step has looked at HEAD's log
+/// and before its Git reads HEAD: nv's commit goes on top of the developer's. nv took the first
+/// commit HEAD's log had since for its own, printed the developer's id, and brought Git's index
+/// up to that commit: nv's change was left staged as taken back (`MM`), for the developer's next
+/// commit to take out again. The commit Git says it made is nv's.
+#[test]
+fn a_developer_s_commit_landing_as_nv_s_starts_is_not_taken_for_nv_s() {
+  let dir = adopted("dev-commit-lands");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+[ -n "$DEV" ] || exit 0
+touch .git/dev-waiting
+while [ ! -f .git/dev-go ]; do sleep 0.02; done
+H
+chmod +x .git/hooks/pre-commit"#,
+  );
+  let said = ok(
+    &dir,
+    r#"echo dev > d/x.txt && git add d/x.txt
+(DEV=1 git commit -q -m developer) & dev=$!
+while [ ! -f .git/dev-waiting ]; do sleep 0.01; done
+echo agent >> a.txt
+(NV_PAUSE_AT=step-gentle $NV commit . agent > .git/nv-said 2>&1) & nv=$!
+while [ ! -f .nv/git-publishing ]; do sleep 0.01; done
+sleep 0.5; touch .git/dev-go
+wait $dev; wait $nv; cat .git/nv-said"#,
+  );
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "agent\ndeveloper\nbase", "{said}");
+  let head = ok(&dir, "git rev-parse HEAD");
+  assert!(said.starts_with(&head), "nv printed another commit than its own ({head}): {said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv, "{said}");
+}
+
+/// Twenty-ninth round: a post-commit hook that stages a file and commits it, while the user has
+/// something staged and nv commits its paths alone. The hook's `git add` went into the index nv
+/// built for Git, which nv then dropped: Git's index lacked the hook's file (`D  hk`, `?? hk`),
+/// and the next `git commit` removed it. Git alone leaves the index as the hook left it.
+#[test]
+fn a_post_commit_hook_s_commit_stays_in_git_s_index_beside_the_user_s_staging() {
+  let dir = adopted("post-commit-hook-commits");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/post-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+echo stamp > hk && git add hk && HK=1 git commit -q --no-verify -m stamp
+H
+chmod +x .git/hooks/post-commit"#,
+  );
+  let said = ok(&dir, "echo st > s && git add s && echo agent >> a.txt && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "stamp\nagent\nbase", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+}
+
+/// Twenty-ninth round: a post-commit hook that amends the commit, where a pre-commit hook added to
+/// a file the commit takes. Git's index was brought up to nv's commit, which the amend left
+/// behind, and not left as Git leaves it: what the pre-commit hook added was staged, which nobody
+/// staged. The same in a directory Git has alone, as Git leaves it.
+#[test]
+fn a_post_commit_amend_leaves_git_s_index_as_git_leaves_it() {
+  let hooks = r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+echo "added by pre-commit" >> a.txt && git add a.txt
+H
+cat > .git/hooks/post-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+HK=1 git commit -q --amend --no-verify -m "$(git log -1 --format=%s) amended"
+H
+chmod +x .git/hooks/pre-commit .git/hooks/post-commit"#;
+  let alone = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-post-commit-amend-alone");
+  let _ = std::fs::remove_dir_all(&alone);
+  std::fs::create_dir_all(&alone).unwrap();
+  ok(&alone, "git init -q -b main . && printf 'one\\ntwo\\nthree\\n' > a.txt && echo 1 > s && git add -A && git commit -q -m base");
+  ok(&alone, hooks);
+  ok(&alone, "echo st > s && git add s && echo agent >> a.txt && git commit -q -m agent -- a.txt s");
+  let dir = adopted("post-commit-amend");
+  ok(&dir, "echo 1 > s && git add s && git commit -q -m s && $NV reconcile . >/dev/null");
+  ok(&dir, hooks);
+  let said = ok(&dir, "echo st > s && git add s && echo agent >> a.txt && $NV commit . agent 2>&1");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent amended", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), ok(&alone, "git status --porcelain"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse :a.txt"), ok(&dir, "git rev-parse HEAD:a.txt"), "{said}");
+}
+
+/// Twenty-ninth round: a pre-commit hook that makes a commit of its own inherits the index nv
+/// built for Git, and commits nv's change; Git's commit then finds nothing to commit. nv said
+/// "nothing to commit" and left Git's index from before (`MM`): the next `git commit` took nv's
+/// change back. A commit of nothing but nv's paths, as the files are, is the commit nv meant,
+/// whoever made it: Git's index is brought up to it, and nv names it.
+#[test]
+fn a_pre_commit_hook_s_commit_of_nv_s_change_is_nv_s() {
+  let dir = adopted("pre-commit-hook-commits-nvs");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+HK=1 git commit -q --no-verify --allow-empty -m "hook own"
+H
+chmod +x .git/hooks/pre-commit"#,
+  );
+  let said = ok(&dir, "echo agent >> a.txt && $NV commit . agent 2>&1");
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert_eq!(ok(&dir, "git log --format=%s -2"), "hook own\nbase", "{said}");
+  // Git's own word is shown as it said it (it found nothing left to commit), and then the commit.
+  assert!(said.lines().last().unwrap_or_default().starts_with(&ok(&dir, "git rev-parse HEAD")), "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+  assert_eq!(ok(&dir, "$NV check ."), "in step", "{said}");
+  ok(&dir, "echo dev >> d/x.txt && git add d/x.txt && git commit -q -m dev");
+  assert!(ok(&dir, "git show HEAD:a.txt").contains("agent"), "the developer's commit took nv's change back");
+}
+
+/// The pre-commit hook of the twenty-ninth round's reviewer: a commit of its own, of a file of its
+/// own, on an index of its own; Git's commit for nv then fails (HEAD moved under it).
+const HOOK_S_OWN_COMMIT: &str = r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+mkdir -p hk && echo "made by the hook" > hk/o
+( export GIT_INDEX_FILE="$PWD/.git/hk-index" HK=1; git read-tree HEAD && git add hk/o && git commit -q --no-verify -m "hook's own" )
+rm -f .git/hk-index
+step=$(ps -o ppid= -p $PPID | tr -d ' ')
+cmd=$(ps -o ppid= -p $step | tr -d ' ')
+SIGNAL
+H
+chmod +x .git/hooks/pre-commit"#;
+
+/// Twenty-ninth round: `nv commit` killed (its process group: its step lives on) while a hook
+/// made a commit of its own and Git's commit then failed. Git's complaint went to the command
+/// that was gone, and killed Git; the step took the first commit since for the one its Git had
+/// made, and the next command took the hook's commit in as the workspace's own: a restore to a
+/// state from before it was let through, and undid the hook's commit.
+#[test]
+fn a_hook_s_own_commit_when_nv_commit_was_killed_is_not_nv_s() {
+  let dir = adopted("hook-commit-command-killed");
+  ok(&dir, &HOOK_S_OWN_COMMIT.replace("SIGNAL", "kill -9 $cmd; sleep 0.3"));
+  let state = ok(&dir, "echo agent >> a.txt && $NV snapshot . | cut -d' ' -f1");
+  let out = sh(&dir, "$NV commit . agent");
+  assert!(common::killed(&out), "{}", text(&out));
+  let said = ok(&dir, "$NV reconcile . 2>&1");
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "hook's own", "{said}");
+  assert!(!said.contains("earlier `nv commit`"), "{said}");
+  let restored = sh(&dir, &format!("$NV restore . {state}"));
+  assert!(!restored.status.success(), "{}", text(&restored));
+  assert!(text(&restored).contains("from before Git moved"), "{}", text(&restored));
+  assert!(dir.join("hk/o").exists());
+}
+
+/// Twenty-ninth round: the same hook, and `nv commit` interrupted (a Ctrl-C) while it ran. Git,
+/// interrupted, said nothing; the step took the hook's commit for its Git's, and brought Git's
+/// index up to it for nv's paths: the user's staging of a new file and of a removal was gone.
+#[test]
+fn a_hook_s_own_commit_when_nv_commit_was_interrupted_leaves_the_user_s_staging() {
+  let dir = adopted("hook-commit-interrupted");
+  ok(&dir, &HOOK_S_OWN_COMMIT.replace("SIGNAL", "kill -INT $cmd; sleep 2"));
+  ok(&dir, "echo n > new && git add new && git rm -q d/x.txt");
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  assert!(!out.status.success(), "{}", text(&out));
+  let said = ok(&dir, "$NV reconcile . 2>&1");
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "hook's own", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain -- new d a.txt"), "M a.txt\nD  d/x.txt\nA  new", "{said}");
+}
+
+/// Twenty-ninth round: a post-commit hook stages a file and commits it, and kills `nv commit` and
+/// its step. The next command found the commit and brought Git's index up to it alone: what the
+/// hook staged and committed after it, which went into the index nv built for Git, was not in
+/// Git's index (`D  hk`), and the next `git commit` removed it. The index Git wrote after its
+/// commit, with what hooks did to it since, takes the place of Git's.
+#[test]
+fn a_killed_commit_leaves_what_a_post_commit_hook_staged() {
+  let dir = adopted("post-commit-hook-killed");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/post-commit <<'H'
+#!/bin/sh
+[ -n "$HK" ] && exit 0
+echo stamp > hk && git add hk && HK=1 git commit -q --no-verify -m stamp
+step=$(ps -o ppid= -p $PPID | tr -d ' ')
+cmd=$(ps -o ppid= -p $step | tr -d ' ')
+kill -9 $cmd $step
+H
+chmod +x .git/hooks/post-commit"#,
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  assert!(common::killed(&out), "{}", text(&out));
+  ok(&dir, "rm .git/hooks/post-commit");
+  let said = ok(&dir, "$NV reconcile . 2>&1");
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "stamp\nagent\nbase", "{said}");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+}

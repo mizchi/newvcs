@@ -60,6 +60,10 @@ pub fn git_commit() -> Option<Duration> {
   seconds("NV_GIT_TIMEOUT", 300)
 }
 
+/// How long what Git said is waited for once Git's commit has ended, where a process one of its
+/// hooks left running holds Git's output open: what Git itself said came before it ended.
+pub const GIT_HEARD_AFTER_IT_ENDED: Duration = Duration::from_secs(5);
+
 /// How many times `nv commit` beside Git prepares its commit again because Git's index changed
 /// between nv reading what is staged and nv taking Git's lock on it: a user's `git add` now and
 /// then is ordinary, a tool staging all the while is not waited out.
