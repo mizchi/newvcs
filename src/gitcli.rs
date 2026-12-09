@@ -3136,8 +3136,13 @@ fn fetch(repo: &mut Repo) -> Res<crate::git::Refs> {
   for (name, id) in &refs.heads {
     repo.store.set_ref(&format!("remotes/origin/{name}"), *id)?;
   }
+  // A tag is followed only where there is none of its name here: Git never moves a tag it has on
+  // a fetch that names no tags (thirty-first round: nv took origin's tag of the same name in place
+  // of the user's own, and in place of one origin had since moved).
   for (name, id) in &refs.tags {
-    repo.store.set_ref(&format!("tags/{name}"), *id)?;
+    if repo.store.read_ref(&format!("tags/{name}")).is_none() {
+      repo.store.set_ref(&format!("tags/{name}"), *id)?;
+    }
   }
   Ok(refs)
 }
