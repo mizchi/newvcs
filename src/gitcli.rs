@@ -418,7 +418,7 @@ impl Repo {
       }
       match dir.parent() {
         Some(parent) => dir = parent,
-        None => return fatal(128, "fatal: not a git repository (or any of the parent directories): .nv"),
+        None => return fatal(128, "fatal: not a git repository (or any of the parent directories): .git"),
       }
     }
   }
@@ -1218,9 +1218,22 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
   out
 }
 
-/// A byte Git prints as it is in a path.
+/// A byte Git prints as it is in a path: with `core.quotePath` false, a byte beyond ASCII too.
 fn printed_bare(b: u8) -> bool {
-  (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\'
+  ((0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') || (b >= 0x80 && !QUOTE_PATH.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What Git's configuration says of how paths and patches are printed, as the command's
+/// workspace has it: `core.quotePath` (bytes beyond ASCII quoted, as they are unless it is false)
+/// and `diff.noprefix` (no `a/` and `b/` before the paths of a patch). Read once, before the
+/// command runs (twenty-ninth round: both were passed over).
+static QUOTE_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static NO_PREFIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn read_output_settings(root: &Path) {
+  let bool_of = |section: &str, key: &str| crate::git::config_value(root, section, key).and_then(|value| crate::git::config_bool(&value));
+  QUOTE_PATH.store(bool_of("core", "quotepath").unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
+  NO_PREFIX.store(bool_of("diff", "noprefix").unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
@@ -1251,25 +1264,76 @@ fn kind_name(entry: &Entry) -> &'static str {
 }
 
 /// `author`/`committer` identity and date: from the environment, then from `git config`.
+/// Whether an identity that went into what this command made was not UTF-8, and was made so as
+/// Git's commit makes it (bytes as Latin-1): Git then warns of the commit.
+static IDENTITY_NOT_UTF8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What Git says to someone it cannot find a name or an address for (`ident_env_hint`).
+fn ident_hint(role: &str) -> String {
+  let whose = if role == "AUTHOR" { "Author" } else { "Committer" };
+  format!(
+    "{whose} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\n"
+  )
+}
+
+/// The author or committer (`role`) of what a command makes, as Git's `fmt_ident` finds them:
+/// the environment (`GIT_<role>_NAME`, set even if empty), then `author.*` or `committer.*` if
+/// not empty, then `user.*` (the workspace's own, under the environment), and where none of
+/// these is set, `$EMAIL` or an address made of the login and the machine's name, and the name
+/// in the password database. A name or an address that `user.*`, `author.*` or `committer.*`
+/// sets anywhere stops Git making either up, for either role (twenty-ninth round: nv made one up).
+/// `user.useConfigOnly` stops it too, with Git's words. Bytes that are not UTF-8 are taken as
+/// Latin-1, as Git's commit takes them (`IDENTITY_NOT_UTF8`).
 fn identity(repo: &Repo, role: &str) -> Res<String> {
-  let var = |name: &str| crate::git::ident_env(role, name);
-  // The workspace's own setting, then the user's Git configuration, as Git itself would look;
-  // `author.<key>` or `committer.<key>`, wherever it is set, over `user.<key>` (twenty-eighth
-  // round: they were not read, and the commit was another).
-  let set = |key: &str| {
-    crate::git::config_value(&repo.ws.root, &role.to_ascii_lowercase(), key)
-      .or_else(|| crate::git::configured(&repo.ws.root, "user", key, || repo.config(&format!("user.{key}"))))
+  use std::os::unix::ffi::OsStrExt;
+  let root = &repo.ws.root;
+  let text = |bytes: &[u8]| {
+    let (text, fixed) = crate::gitconfig::latin1_fixed(bytes);
+    if fixed {
+      IDENTITY_NOT_UTF8.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    text
   };
-  // As Git: an address from `$EMAIL` where none is set, and a name from the password database
-  // (twenty-seventh round: nv refused to commit).
-  let email = var("EMAIL").or_else(|| set("email")).or_else(|| std::env::var("EMAIL").ok());
-  let name = if email.is_some() { var("NAME").or_else(|| set("name")).or_else(crate::git::passwd_name) } else { None };
-  let (Some(name), Some(email)) = (name, email) else {
-    return fatal(128, "fatal: unable to auto-detect email address: set user.name and user.email with `git config`");
+  let var = |name: &str| std::env::var_os(format!("GIT_{role}_{name}")).map(|value| text(value.as_bytes()));
+  let config = |section: &str, key: &str| -> Option<String> {
+    let own = || if section == "user" { repo.config(&format!("user.{key}")) } else { None };
+    crate::git::configured_bytes(root, section, key, own).map(|value| value.map_or_else(|| "true".to_string(), |bytes| text(&bytes)))
   };
+  let lower = role.to_ascii_lowercase();
+  let (user_name, user_email) = (config("user", "name"), config("user", "email"));
+  let name_given = user_name.is_some() || config("author", "name").is_some() || config("committer", "name").is_some();
+  let mail_given = user_email.is_some() || config("author", "email").is_some() || config("committer", "email").is_some();
+  let config_only = crate::git::config_value(root, "user", "useconfigonly").is_some_and(|v| crate::git::config_bool(&v) == Some(true));
+  let hint = ident_hint(role);
+  let email = match var("EMAIL").or_else(|| config(&lower, "email").filter(|email| !email.is_empty())) {
+    Some(email) => email,
+    None if config_only && !mail_given => return fatal(128, format!("{hint}fatal: no email was given and auto-detection is disabled")),
+    None if mail_given => user_email.unwrap_or_default(),
+    None => match std::env::var_os("EMAIL").filter(|email| !email.is_empty()) {
+      Some(email) => text(email.as_bytes()),
+      None => match crate::git::default_email() {
+        (email, true) => return fatal(128, format!("{hint}fatal: unable to auto-detect email address (got '{email}')")),
+        (email, false) => email,
+      },
+    },
+  };
+  let (name, made_up) = match var("NAME").or_else(|| config(&lower, "name").filter(|name| !name.is_empty())) {
+    Some(name) => (name, false),
+    None if config_only && !name_given => return fatal(128, format!("{hint}fatal: no name was given and auto-detection is disabled")),
+    None if name_given => (user_name.unwrap_or_default(), true),
+    None => match crate::git::passwd_name() {
+      Some(name) => (name.trim().to_string(), true),
+      None => return fatal(128, format!("{hint}fatal: unable to auto-detect name (got 'unknown')")),
+    },
+  };
+  if name.is_empty() {
+    let hint = if made_up { hint.as_str() } else { "" };
+    return fatal(128, format!("{hint}fatal: empty ident name (for <{email}>) not allowed"));
+  }
+  let raw = name.clone();
   let (name, email) = (crate::git::ident_part(&name), crate::git::ident_part(&email));
   if name.is_empty() {
-    return fatal(128, format!("fatal: empty ident name (for <{email}>) not allowed"));
+    return fatal(128, format!("fatal: name consists only of disallowed characters: {raw}"));
   }
   let date = match var("DATE").filter(|date| !date.is_empty()) {
     Some(date) => match crate::git::stamp(&date) {
@@ -1283,6 +1347,16 @@ fn identity(repo: &Repo, role: &str) -> Res<String> {
     None => format!("{} +0000", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())),
   };
   Ok(format!("{name} <{email}> {date}"))
+}
+
+/// Git's warning of a commit it made UTF-8 of (`commit_utf8_warn`): the message, a name or an
+/// address had bytes that were not.
+fn utf8_warning(message_fixed: bool) {
+  if message_fixed || IDENTITY_NOT_UTF8.load(std::sync::atomic::Ordering::Relaxed) {
+    eprintln!(
+      "Warning: commit message did not conform to UTF-8.\nYou may want to amend it after fixing the message, or set the config\nvariable i18n.commitEncoding to the encoding your project uses."
+    );
+  }
 }
 
 /// What a commit's verbatim tail says: `(author, committer, message)`.
@@ -1930,6 +2004,57 @@ fn switched_on(root: &Path, section: &str, key: &str) -> bool {
   crate::git::config_value(root, section, key).is_some_and(|value| crate::git::config_bool(&value) != Some(false))
 }
 
+/// The commands that read Git's index, or write it.
+const READS_THE_INDEX: &[&str] = &[
+  "add",
+  "rm",
+  "mv",
+  "restore",
+  "reset",
+  "commit",
+  "status",
+  "diff",
+  "blame",
+  "checkout",
+  "switch",
+  "merge",
+  "pull",
+  "clone",
+  "rev-parse",
+  "cat-file",
+  "fsck",
+];
+
+/// The commands that take pathspecs.
+const TAKES_PATHSPECS: &[&str] = &["add", "rm", "restore", "reset", "commit", "status", "diff", "checkout", "log", "show"];
+
+/// What the environment tells Git to do otherwise, and nv does not speak: refused before anything
+/// is read or written (twenty-ninth round: each was passed over, and nv committed from and used
+/// up the user's own index where a script had named another, or staged by a pattern Git took as a
+/// name). `GIT_INDEX_FILE` names an index of Git's, which nv does not keep; with
+/// `GIT_LITERAL_PATHSPECS` or `GIT_NOGLOB_PATHSPECS` Git takes a pattern as a name, and with
+/// `GIT_ICASE_PATHSPECS` a name in any case, as the options of those names, which are not spoken
+/// either, have it; a command given no path that either would read otherwise goes ahead.
+fn unspoken_environment(command: &str, args: &[&str]) -> Res<()> {
+  if std::env::var_os("GIT_INDEX_FILE").is_some() && READS_THE_INDEX.contains(&command) {
+    return unsupported(format_args!(
+      "{command}` with GIT_INDEX_FILE set (nv keeps an index of its own, and would read and change it, not the one named)"
+    ));
+  }
+  if TAKES_PATHSPECS.contains(&command) {
+    let words = positional(command, args);
+    let patterned = words.iter().any(|word| word.contains(['*', '?', '[', '\\']) || word.starts_with(':'));
+    for (name, applies) in
+      [("GIT_LITERAL_PATHSPECS", patterned), ("GIT_NOGLOB_PATHSPECS", patterned), ("GIT_ICASE_PATHSPECS", !words.is_empty())]
+    {
+      if applies && crate::git::env_true(name) {
+        return unsupported(format_args!("{command}` with {name} set (as the option of that name, nv reads no pathspec otherwise)"));
+      }
+    }
+  }
+  Ok(())
+}
+
 /// Where a commit Git would make is in another encoding than UTF-8 (`i18n.commitEncoding`), which
 /// Git writes into the commit and nv does not, the value set.
 fn encoded_otherwise(root: &Path) -> Option<String> {
@@ -1965,12 +2090,26 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if makes_a_tag && switched_on(&root, "tag", "gpgsign") {
     return unsupported("tag` (tag.gpgSign is set, and nv signs nothing: Git would sign the tag)");
   }
+  // A message given without `-a` makes Git sign the tag under tag.forceSignAnnotated
+  // (twenty-ninth round: nv made it unsigned).
+  if makes_a_tag && !has(args, "-a") && value(args, &["-m"]).is_some() && switched_on(&root, "tag", "forcesignannotated") {
+    return unsupported("tag -m` (tag.forceSignAnnotated is set, and nv signs nothing: Git would sign the tag)");
+  }
   let looks_at_files =
     ["add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone"];
   let symlinks = crate::git::config_value(&root, "core", "symlinks");
   if looks_at_files.contains(&command) && symlinks.is_some_and(|value| crate::git::config_bool(&value) == Some(false)) {
     return unsupported(format_args!(
       "{command}` (core.symlinks is false: Git would check a link out as a file holding its target, and nv makes the link)"
+    ));
+  }
+  // Where the file system tells case apart, core.ignoreCase=true has Git take `a.txt` for the
+  // tracked `A.txt`; nv tells names apart as the file system does (twenty-ninth round: it staged a
+  // second file). Where the file system folds case, nv folds too, as Git does there.
+  let folds = root.join(workspace::META.to_ascii_uppercase()).join("workspace").is_file();
+  if looks_at_files.contains(&command) && !folds && switched_on(&root, "core", "ignorecase") {
+    return unsupported(format_args!(
+      "{command}` (core.ignoreCase is set on a file system that tells case apart: Git would take names that differ in case for one)"
     ));
   }
   Ok(())
@@ -2040,12 +2179,21 @@ const WRITES: &[&str] = &["add", "rm", "mv", "restore", "reset", "commit", "chec
 fn answered(args: &[String]) -> i32 {
   let mut args = args;
   let mut at = PathBuf::from(".");
-  while let [flag, dir, rest @ ..] = args {
-    if flag != "-C" {
-      break;
+  // `--no-pager` and `-P` say what nv does anyway, which pages nothing; handed on to a Git beside
+  // it, which would (twenty-ninth round: they were refused).
+  let mut unpaged: Vec<&str> = Vec::new();
+  loop {
+    match args {
+      [flag, rest @ ..] if flag == "--no-pager" || flag == "-P" => {
+        unpaged.push(flag);
+        args = rest;
+      }
+      [flag, dir, rest @ ..] if flag == "-C" => {
+        at = at.join(dir);
+        args = rest;
+      }
+      _ => break,
     }
-    at = at.join(dir);
-    args = rest;
   }
   let Some((command, rest)) = args.split_first() else {
     eprintln!("usage: nv git <command> [<args>]");
@@ -2087,7 +2235,7 @@ fn answered(args: &[String]) -> i32 {
         return 128;
       }
     };
-    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(args).exec();
+    let failed = std::process::Command::new(real).env("NV_GIT_HANDED_ON", handed).arg("-C").arg(at).args(&unpaged).args(args).exec();
     eprintln!("nv: cannot run git: {failed}");
     127
   };
@@ -2131,16 +2279,44 @@ fn answered(args: &[String]) -> i32 {
   if !matches!(command.as_str(), "init" | "clone")
     && let Ok(start) = std::fs::canonicalize(&at)
   {
+    // Git looks no higher than `GIT_CEILING_DIRECTORIES` lets it (twenty-ninth round: nv found
+    // the workspace above one, and committed).
+    let ceiling = crate::git::ceiling_of(&start);
+    let mut found = false;
     for dir in start.ancestors() {
+      if dir != start && ceiling.as_deref().is_some_and(|ceiling| !dir.starts_with(ceiling) || dir == ceiling) {
+        break;
+      }
       let (workspace, repository) = (dir.join(".nv").join("workspace").is_file(), dir.join(".git").exists());
       if repository {
         return real_git(&at);
       }
       if workspace {
+        found = true;
         break;
       }
     }
+    if !found && ceiling.is_some() {
+      eprintln!("fatal: not a git repository (or any of the parent directories): .git");
+      return 128;
+    }
   }
+  // What Git cannot read of its configuration it dies of before it does anything (twenty-ninth
+  // round: nv read past it, and committed).
+  let config_root = workspace::top_of(&at).and_then(|top| std::fs::canonicalize(top).ok()).unwrap_or_else(|| at.clone());
+  let looked_up = if SPOKEN.iter().any(|(name, _)| name == command) { command.as_str() } else { "" };
+  match crate::git::config_failure(&config_root, looked_up) {
+    Ok(said) => {
+      for line in said {
+        eprintln!("{line}");
+      }
+    }
+    Err(why) => {
+      eprintln!("{why}");
+      return 128;
+    }
+  }
+  read_output_settings(&config_root);
   // A name that is no command may be an alias, as it is to Git: looked for only then.
   let aliased: Vec<String>;
   let (command, rest) = match workspace::top_of(&at).filter(|_| !SPOKEN.iter().any(|(name, _)| name == command)) {
@@ -2226,8 +2402,10 @@ fn answered(args: &[String]) -> i32 {
     crate::output::keep();
   }
   let result = permitted(command, &rest)
+    .and_then(|()| unspoken_environment(command, &rest))
     .and_then(|()| unhooked(&at, command, &rest))
     .and_then(|()| unspoken_configuration(&at, command, &rest))
+    .and_then(|()| unspoken_output(&at, command, &rest))
     .and_then(|()| match command.as_str() {
       "init" => init(&at, &rest),
       "clone" => clone(&at, &rest),
@@ -2355,6 +2533,39 @@ fn read_cleanup(repo: &Repo, command: &str) -> Res<()> {
   };
   let _ = COMMENTED.set(commented);
   Ok(())
+}
+
+/// What a merge's message says of the branch it is made on: ` into <branch>`, unless the branch
+/// is one `merge.suppressDest` names (patterns, as many as are given; an empty one clears those
+/// before it), or, where it names none, `main` or `master` (twenty-ninth round: it was not read).
+fn into_branch(root: &Path, branch: Option<&str>) -> String {
+  let Some(branch) = branch else { return String::new() };
+  let given = crate::git::config_values(root, "merge", "suppressdest");
+  let mut patterns: Vec<String> = Vec::new();
+  for value in &given {
+    match value.as_deref() {
+      Some("") => patterns.clear(),
+      Some(pattern) => patterns.push(pattern.to_string()),
+      None => {}
+    }
+  }
+  if given.is_empty() {
+    patterns = vec!["main".into(), "master".into()];
+  }
+  let suppressed = patterns.iter().any(|pattern| {
+    gix_glob::wildmatch(pattern.as_bytes().into(), branch.as_bytes().into(), gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL)
+  });
+  if suppressed { String::new() } else { format!(" into {branch}") }
+}
+
+/// The character a line of a message begins with to be a comment (`core.commentChar`): `#`
+/// unless one is set; `auto`, which has Git choose one when it writes a message for an editor,
+/// is `#` where it writes none.
+fn comment_char(root: &Path) -> u8 {
+  match crate::git::config_value(root, "core", "commentchar") {
+    Some(one) if one.len() == 1 => one.as_bytes()[0],
+    _ => b'#',
+  }
 }
 
 /// A message a commit is made with, cleaned as Git cleans it (`read_cleanup`).
@@ -2674,7 +2885,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
   }
   let origin = std::fs::read_to_string(repo.meta("git-origin")).unwrap_or_default();
-  let into = Some(&branch).filter(|b| *b != "main" && *b != "master").map(|b| format!(" into {b}")).unwrap_or_default();
+  let into = into_branch(&repo.ws.root, Some(&branch));
   // Git names where it pulled from without the `.git` a repository's directory may end in.
   let from = origin.trim();
   let from = from.strip_suffix(".git").unwrap_or(from);
@@ -3854,10 +4065,11 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Who makes the commit, and when, is settled before anything is staged: a commit refused for
   // it leaves the index as it was (fifth pass: `commit -a` refused for an empty name left every
   // file staged, and the next commit of others published them).
-  identity(&repo, "COMMITTER")?;
+  // The author first, as Git asks (twenty-ninth round: an empty name was said of the committer).
   if !amend {
     identity(&repo, "AUTHOR")?;
   }
+  identity(&repo, "COMMITTER")?;
   // With -a every tracked file goes in as it is on disk, which settles the ones a merge left unsettled.
   // What -a changes in the notes of a stop, and in what `add` noted of the files it read, is put
   // back should no commit come of it (review of the pull request: a message refused after `-a`
@@ -4026,7 +4238,10 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Some(previous) => told(&previous.rest).author,
     None => identity(&repo, "AUTHOR")?,
   };
-  let rest = format!("author {author}\ncommitter {}\n\n{message}\n", identity(&repo, "COMMITTER")?).into_bytes();
+  let committer = identity(&repo, "COMMITTER")?;
+  // As Git's commit holds what it writes to UTF-8: a character it does not take is bytes as Latin-1.
+  let (message, message_fixed) = crate::gitconfig::latin1_fixed(message.as_bytes());
+  let rest = format!("author {author}\ncommitter {committer}\n\n{message}\n").into_bytes();
   // An amend is one commit in place of the one before, made and named in one step.
   let id = {
     let read_as = repo.read_as();
@@ -4047,6 +4262,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       &believed,
     )?
   };
+  utf8_warning(message_fixed);
   repo.end_merge();
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
@@ -4221,9 +4437,17 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
       *path = repo.shown(path);
     }
   }
-  // `-b` by itself is the long format, which says where the branch stands anyway.
-  if args.iter().any(|a| matches!(*a, "--porcelain" | "--short" | "-s" | "-sb" | "-bs")) {
-    if args.iter().any(|a| matches!(*a, "-b" | "--branch" | "-sb" | "-bs")) {
+  // `-b` by itself is the long format, which says where the branch stands anyway. `status.short`
+  // and `status.branch` are as `-s` and `-b`, and the format for programs takes neither.
+  let porcelain = has(args, "--porcelain");
+  let configured =
+    |key: &str| crate::git::config_value(&repo.ws.root, "status", key).and_then(|v| crate::git::config_bool(&v)) == Some(true);
+  let short = args.iter().any(|a| matches!(*a, "--short" | "-s" | "-sb" | "-bs")) || (!porcelain && configured("short"));
+  if !untracked_listed(&repo.ws.root) {
+    untracked.clear();
+  }
+  if porcelain || short {
+    if args.iter().any(|a| matches!(*a, "-b" | "--branch" | "-sb" | "-bs")) || (!porcelain && configured("branch")) {
       out(branch_line(&mut repo)?.as_bytes());
     }
     for line in &lines {
@@ -4296,6 +4520,11 @@ fn as_commit_says(status: String) -> String {
 
 /// `git status` in full, in Git's words.
 fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<String> {
+  // `status.showUntrackedFiles=no` and `advice.statusHints=false`, as Git words what it says
+  // with them (twenty-ninth round: both were passed over).
+  let listing = untracked_listed(&repo.ws.root);
+  let untracked = if listing { untracked } else { &[] };
+  let hints = advised(repo, "statusHints");
   let mut text = match repo.branch() {
     Some(branch) => format!("On branch {branch}\n"),
     None => "Not currently on any branch.\n".to_string(),
@@ -4382,6 +4611,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n");
     text.extend(untracked.iter().map(|p| format!("\t{}\n", String::from_utf8_lossy(&quoted(p, false)))));
     text.push('\n');
+  } else if !listing && !staged.is_empty() {
+    text.push_str("Untracked files not listed (use -u option to show untracked files)\n");
   }
   // A merge whose conflicts are settled can be committed whatever the index holds, and Git says
   // nothing of what there is to commit (twenty-seventh round: nv called the tree clean).
@@ -4391,10 +4622,107 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
       (false, _, _) => "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
       (true, false, _) => "nothing added to commit but untracked files present (use \"git add\" to track)\n",
       (true, true, true) => "nothing to commit (create/copy files and use \"git add\" to track)\n",
+      (true, true, false) if !listing => "nothing to commit (use -u to show untracked files)\n",
       (true, true, false) => "nothing to commit, working tree clean\n",
     });
   }
+  if !hints {
+    // Every hint is in brackets: on a line of its own, indented, or at the end of a line.
+    text = text
+      .lines()
+      .filter(|line| !(line.starts_with("  (") && line.ends_with(')')))
+      .map(|line| match line.find(" (use ").or_else(|| line.find(" (create/copy")) {
+        Some(at) if line.ends_with(')') && !line.starts_with('\t') => format!("{}\n", &line[..at]),
+        _ => format!("{line}\n"),
+      })
+      .collect();
+  }
   Ok(text)
+}
+
+/// Whether `status` lists what is not tracked, as `status.showUntrackedFiles` says: `no` is the
+/// one value other than the default that is spoken (`unspoken_output` refuses the others).
+fn untracked_listed(root: &Path) -> bool {
+  crate::git::config_value(root, "status", "showuntrackedfiles").is_none_or(|value| value != "no")
+}
+
+/// Configuration and variables that change what Git prints, and nv does not speak: where one is
+/// set to what would change what the command prints, the command is refused before it runs
+/// (twenty-ninth round: each was passed over, and what was printed was not what Git prints). Those
+/// spoken are `core.quotePath`, `diff.noprefix`, `status.short`, `status.branch`,
+/// `status.showUntrackedFiles=no` and `advice.statusHints`.
+fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
+  let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
+  let root = top.unwrap_or_else(|| at.to_path_buf());
+  let value = |section: &str, key: &str| crate::git::config_value(&root, section, key);
+  let bool_of = |section: &str, key: &str| value(section, key).map(|v| crate::git::config_bool(&v));
+  let given = |names: &[&str]| args.iter().any(|a| names.iter().any(|name| a == name || a.starts_with(&format!("{name}="))));
+  let patches = matches!(command, "diff" | "show" | "log");
+  let logs = matches!(command, "show" | "log");
+  let statuses = matches!(command, "status" | "commit");
+  let formatted = given(&["--format", "--pretty", "--oneline"]);
+  let refuse = |what: String| unsupported(format_args!("{command}` ({what}, and nv prints what Git prints without it)"));
+  for env in ["GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"] {
+    let applies = if env == "GIT_DIFF_OPTS" { patches } else { command == "diff" };
+    if applies && std::env::var_os(env).is_some_and(|v| !v.is_empty()) {
+      return refuse(format!("{env} is set"));
+    }
+  }
+  if command == "diff" && value("diff", "external").is_some() {
+    return refuse("diff.external is set".into());
+  }
+  if statuses && let Some(mode) = value("status", "showuntrackedfiles").filter(|mode| mode != "no" && mode != "normal") {
+    return refuse(format!("status.showUntrackedFiles is {mode}"));
+  }
+  let renames = patches || statuses || matches!(command, "merge" | "pull");
+  if renames && bool_of("diff", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("diff.renames is not true".into());
+  }
+  if statuses && bool_of("status", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("status.renames is not true".into());
+  }
+  if matches!(command, "merge" | "pull") && bool_of("merge", "renames").is_some_and(|on| on != Some(true)) {
+    return refuse("merge.renames is not true".into());
+  }
+  if patches && bool_of("diff", "mnemonicprefix") == Some(Some(true)) {
+    return refuse("diff.mnemonicPrefix is set".into());
+  }
+  let abbreviates =
+    patches || matches!(command, "commit" | "merge" | "pull" | "rev-parse" | "checkout" | "switch" | "reset" | "branch" | "tag" | "blame");
+  if abbreviates && let Some(length) = value("core", "abbrev").filter(|length| !length.eq_ignore_ascii_case("auto")) {
+    return refuse(format!("core.abbrev is {length}"));
+  }
+  if logs && !formatted && bool_of("log", "abbrevcommit") == Some(Some(true)) {
+    return refuse("log.abbrevCommit is set".into());
+  }
+  if logs && !formatted && value("format", "pretty").is_some() {
+    return refuse("format.pretty is set".into());
+  }
+  if logs && value("log", "date").is_some_and(|date| date != "default") {
+    return refuse("log.date is set".into());
+  }
+  let decorates = |v: &String| !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "off" | "0" | "auto" | "");
+  if logs && !given(&["--format", "--pretty"]) && value("log", "decorate").is_some_and(|v| decorates(&v)) {
+    return refuse("log.decorate is set".into());
+  }
+  if logs && bool_of("log", "showroot") == Some(Some(false)) {
+    return refuse("log.showRoot is false".into());
+  }
+  if patches && value("diff", "statgraphwidth").is_some() {
+    return refuse("diff.statGraphWidth is set".into());
+  }
+  let always = |section: &str, key: &str| value(section, key).is_some_and(|v| v.eq_ignore_ascii_case("always"));
+  let colours = patches || statuses || matches!(command, "branch" | "blame" | "merge" | "pull");
+  if colours && always("color", "ui") {
+    return refuse("color.ui is always".into());
+  }
+  if (patches || matches!(command, "merge" | "pull")) && always("color", "diff") {
+    return refuse("color.diff is always".into());
+  }
+  if statuses && always("color", "status") {
+    return refuse("color.status is always".into());
+  }
+  Ok(())
 }
 
 fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -5478,7 +5806,8 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
       continue;
     }
     let name = |prefix: &str, path: &[u8]| quoted(&[prefix.as_bytes(), path].concat(), false);
-    let (a, b) = (name("a/", change.from.as_ref().unwrap_or(&change.path)), name("b/", &change.path));
+    let (old_prefix, new_prefix) = if NO_PREFIX.load(std::sync::atomic::Ordering::Relaxed) { ("", "") } else { ("a/", "b/") };
+    let (a, b) = (name(old_prefix, change.from.as_ref().unwrap_or(&change.path)), name(new_prefix, &change.path));
     say(&mut text, &[b"diff --git ".as_slice(), &a, b" ", &b].concat());
     let none = "0000000";
     match (&change.old, &change.new) {
@@ -6632,10 +6961,18 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
         Some(message) => {
           // Cleaned up as a commit's is, and nothing at all where that leaves nothing (thirteenth
           // round: a blank message or runs of empty lines made another tag object than Git's).
-          let stripped: String = message.lines().filter(|line| !line.starts_with('#')).map(|line| format!("{line}\n")).collect();
+          // A comment is a line that begins with `core.commentChar` (twenty-ninth round: `#`
+          // whatever it was).
+          let mark = comment_char(&repo.ws.root) as char;
+          let stripped: String = message.lines().filter(|line| !line.starts_with(mark)).map(|line| format!("{line}\n")).collect();
           let message = cleaned(&stripped);
           let message = if message.is_empty() { String::new() } else { format!("{message}\n") };
-          let rest = format!("type commit\ntag {name}\ntagger {}\n\n{message}", identity(&repo, "COMMITTER")?);
+          let tagger = identity(&repo, "COMMITTER")?;
+          // Git writes a tag's bytes as they are, where its commit makes them UTF-8.
+          if IDENTITY_NOT_UTF8.load(std::sync::atomic::Ordering::Relaxed) {
+            return unsupported(format_args!("tag -a {name}` (the tagger's name or address is not UTF-8, and Git writes it as it is)"));
+          }
+          let rest = format!("type commit\ntag {name}\ntagger {tagger}\n\n{message}");
           at = crate::git::put_tag(&mut repo.store, &at, rest.as_bytes())?;
           repo.store.flush()?;
         }
@@ -7332,6 +7669,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           Some(t.to_vec())
         } else if base.id == theirs.id {
           Some(o.to_vec())
+        } else if let Some(message) = crate::git::merge_driver_failure(&repo.ws.root) {
+          // Git reads what its merge drivers are when it first merges a file's content, and dies
+          // there of one set without a value, before anything of the merge is written
+          // (twenty-ninth round: nv merged).
+          return Err(Fail { code: 128, message });
         } else if (binary && !driven) || how == crate::union::Merge::Binary {
           // What holds no lines, or is said not to be merged (`-merge`, `binary`, `merge=binary`):
           // Git keeps ours in the file and leaves the path to be settled.
@@ -7393,7 +7735,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   // What came out as ours already is no change to us.
   their_changes.retain(|change| !our_changes.contains(change));
-  let into = repo.branch().filter(|b| b != "main" && b != "master").map(|b| format!(" into {b}")).unwrap_or_default();
+  let into = into_branch(&repo.ws.root, repo.branch().as_deref());
   // A name is merged as what Git finds it to be: a tag (an annotated one brings its message), a
   // branch, a branch of origin's as fetched; anything else, an id or a step back, is a commit
   // (third pass: `tags/v1` and `remotes/origin/dev` were commits).
@@ -7479,12 +7821,16 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // The message its commit will carry, should nobody give another: Git notes what conflicted.
     // Each name as it is, every line of it commented, as Git comments what it adds
     // (twenty-seventh round: a name with a newline in it was left half uncommented).
+    // By `core.commentChar`, and after Git's scissors where `commit.cleanup` is `scissors` and the
+    // merge was not told to leave the editor out (Git asks as if it might run one: twenty-ninth
+    // round, neither was followed).
+    let mark = comment_char(&repo.ws.root);
     let mut noted = Vec::new();
     for (path, _) in &marked {
       let mut line = b"\t".to_vec();
       line.extend_from_slice(path);
       for part in line.split(|&byte| byte == b'\n') {
-        noted.push(b'#');
+        noted.push(mark);
         if !part.is_empty() && part[0] != b'\t' {
           noted.push(b' ');
         }
@@ -7492,8 +7838,19 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
         noted.push(b'\n');
       }
     }
-    let said = if message.is_empty() { String::new() } else { format!("{}\n\n", message.trim_end_matches(GIT_BLANK)) };
-    let mut merging = format!("{}\n{said}# Conflicts:\n", hex(&theirs)).into_bytes();
+    let said = if message.is_empty() { String::new() } else { format!("{}\n", message.trim_end_matches(GIT_BLANK)) };
+    let scissors = !has(args, "--no-edit")
+      && crate::git::configured(&repo.ws.root, "commit", "cleanup", || repo.config("commit.cleanup")).as_deref() == Some("scissors");
+    let cut = if scissors {
+      let m = mark as char;
+      format!(
+        "\n{m} ------------------------ >8 ------------------------\n{m} Do not modify or remove the line above.\n{m} Everything below it will be ignored.\n{m}"
+      )
+    } else {
+      String::new()
+    };
+    let gap = if said.is_empty() && cut.is_empty() { "" } else { "\n" };
+    let mut merging = format!("{}\n{said}{cut}{gap}{} Conflicts:\n", hex(&theirs), mark as char).into_bytes();
     merging.extend_from_slice(&noted);
     planned.meta.push(("git-merge".to_string(), Some(merging)));
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
@@ -7555,6 +7912,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   )
   .into_bytes();
   let id = Commit { parents: vec![ours, theirs], rest, changes: their_changes }.store(&mut repo.store)?;
+  utf8_warning(false);
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
   // The commit is stored before the move that names it is noted.
@@ -7788,10 +8146,11 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
   }
   match positional("config", args)[..] {
     // What is set here, or where Git would look next: the environment above it, the user's below.
+    // A key given without a value is an empty line, as Git prints it.
     [key] => match crate::git::config_key(key)
-      .and_then(|(section, name)| crate::git::configured(&repo.ws.root, &section, name, || repo.config(key)))
+      .and_then(|(section, name)| crate::git::configured_as_given(&repo.ws.root, &section, name, || repo.config(key)))
     {
-      Some(value) => println!("{value}"),
+      Some(value) => println!("{}", value.unwrap_or_default()),
       None => return Ok(1),
     },
     // A value is kept as one line of `key=value`: a line break in it would end that line and

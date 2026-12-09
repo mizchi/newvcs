@@ -4173,3 +4173,92 @@ started; `tests/colocated.rs`):
   commit after a kill, as the twenty-eighth round has it.
 - Measured on 17,000 files (`docs/performance.md`): `nv commit --recorded` and `--tracked`
   beside Git did not move.
+
+A reviewer ran `nv git` against real Git 2.43 in a twin directory again, now with Git's
+configuration as a user's own files, the environment and `git -c` give it, and kept a
+reproduction of each difference. What they found, each with a case or a test that failed first,
+or written down where it is not fixed.
+
+How the configuration is read (case 132):
+
+- nv read Git's configuration files with a reader of its own that took what Git refuses and
+  missed what Git takes: a key on the line of its section (`[user] name = x`), a byte order
+  mark, a section and subsection parted by a tab, an escape in a subsection, the old
+  `[section.Sub]` form, blanks and bytes in a value as Git keeps them, a line continued with a
+  backslash. A file Git dies of (an unterminated quote, a bad escape, `na_me`, blanks inside the
+  brackets, a value missing where Git reads text, `core.commentChar` of two characters, a file
+  that includes itself, an include with no path) was read past, and the command committed. The
+  configuration is now read by a parser that follows Git's (`src/gitconfig.rs`), and what Git
+  dies of makes `nv git` die with Git's message and exit 128 before the command does anything;
+  so do a bad `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` Git cannot read, a key with no section
+  and a relative include from the command line. `git config <key>` of a key set without a value
+  prints an empty line, as Git does, not `true`.
+- A merge driver set without a value (`[merge "mf"] driver`) was taken as none and the file
+  merged by its lines; Git dies of it when it first merges a content, with nothing written
+  (case 133).
+
+Who commits (cases 132 and 133):
+
+- `author.name` or `committer.name` in the configuration is an identity Git counts as given, and
+  then it makes up no name from the system for the other side: Git refused an empty committer
+  name where nv committed as `root`, and committed with an empty address where nv refused. The
+  identity is now worked out as Git's `fmt_ident` works it out, the author asked of before the
+  committer, with Git's hint, `user.useConfigOnly` and its messages; `tag -a` the same.
+- A name or address in the environment, or a message, that is not UTF-8 was taken as unset;
+  Git takes it as Latin-1, makes it UTF-8 and warns, and so does nv now.
+
+What the environment says (`environment_nv_does_not_speak_is_refused_with_nothing_changed`):
+
+- `GIT_INDEX_FILE` was passed over: `git add` staged in the workspace's own index and `commit`
+  committed it where a script had named another. A command that reads or writes the index is
+  now refused (125) while it is set.
+- `GIT_LITERAL_PATHSPECS`, `GIT_NOGLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS` were passed over,
+  and `add '*.c'` staged by the pattern where Git looked for a file of that name. They are
+  refused where they would change what a path means, as the options of those names are.
+- `GIT_CEILING_DIRECTORIES` was passed over, and a command run below a ceiling found the
+  workspace above it; it is now read as Git reads it (case 133).
+
+What the configuration says of a merge, a tag and the files (case 133,
+`configuration_nv_does_not_speak_is_refused_with_nothing_changed`):
+
+- `merge.suppressDest` was not read, and a merge's message named `into <branch>` where Git
+  leaves it out, or left it out for `main` where the list did not have it.
+- The message a stopped merge leaves had its notes behind `#` whatever `core.commentChar` said,
+  and no scissors line under `commit.cleanup=scissors`; `tag -a -m` stripped lines beginning
+  with `#` where Git strips those beginning with the comment character. Both follow it now.
+- A file left with both sides in it was written with LF where its attributes or
+  `core.autocrlf` give it CRLF, as every other checkout of it is.
+- `tag.forceSignAnnotated` made Git sign a tag made with `-m` and nv made it unsigned; it is
+  refused (125). `core.ignoreCase=true` on a file system that tells case apart had Git take
+  `a.txt` for the tracked `A.txt` where nv staged a second file; it is refused for the commands
+  that look at the files. Where the file system folds case, nv folds too, as before.
+
+What the configuration says of what is printed (case 133,
+`configuration_nv_does_not_speak_is_refused_with_nothing_changed`):
+
+- Configuration that changes Git's output was passed over (the twenty-eighth round had found
+  part of it). `core.quotePath`, `diff.noprefix`, `status.short`, `status.branch`,
+  `status.showUntrackedFiles=no` and `advice.statusHints` are now read; the rest refuses the
+  commands it bears on with 125 where it is set to what changes the output: `diff.renames`,
+  `status.renames`, `merge.renames`, `diff.mnemonicPrefix`, `core.abbrev`, `log.abbrevCommit`,
+  `format.pretty`, `log.decorate`, `log.date`, `log.showRoot`, `diff.statGraphWidth`,
+  `color.ui`, `color.diff` and `color.status` set to `always`, other values of
+  `status.showUntrackedFiles`, `diff.external`, and the variables `GIT_DIFF_OPTS` and
+  `GIT_EXTERNAL_DIFF`.
+- `--no-pager` and `-P` were refused; nv pages nothing, so they are taken, and handed on to a
+  Git beside the workspace (case 133). `docs/git.md` listed `diff HEAD` and `diff <path>` among
+  what is not spoken, which both run.
+
+Not changed:
+
+- `log -n=2`: Git 2.43 reads the count with `atoi` and prints nothing; nv reads it as newer Git
+  does, and says `'=2': not an integer` (mizchi/newvcs#16).
+- Git warns of a `.gitattributes` line whose name is no attribute's name (`f(): is not a valid
+  attribute name`) each time it reads the file; nv says nothing. It is on the errors only, and
+  written down in `docs/limitations.md`.
+- `nv git diff --cached` appends Git's ids of what it hashed to `git.map`. That is a cache a
+  command that only looks may write, as `docs/limitations.md` says, not a state.
+- Speed, recorded only: on the reviewer's history of 400 commits (a file of 3,000 lines, 50 small
+  files, a new file every seventh commit), `log --name-status` took 124 ms where Git took 41,
+  `log --name-only` 121 against 41, `log --stat` 364 against 252, and `log --oneline` 8.9 against
+  14.8 (best of seven, 4-core Linux VM, ext4).

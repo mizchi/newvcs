@@ -19,6 +19,7 @@ pub mod eol;
 pub mod fsck;
 pub mod git;
 pub mod gitcli;
+pub mod gitconfig;
 pub mod ignore;
 pub mod index;
 pub mod keys;

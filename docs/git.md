@@ -288,7 +288,7 @@ Where it is not Git even inside those commands:
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
-it: `diff HEAD`, `diff <path>`, `log --graph`, `log --all`, `stash`,
+it: `log --graph`, `log --all`, `stash`,
 `rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants

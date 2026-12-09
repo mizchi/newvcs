@@ -833,7 +833,23 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("commit.cleanup", "verbatim"), "commit -q -a -m x"),
     (("pull.rebase", "true"), "pull -q"),
     (("branch.main.rebase", "merges"), "pull -q"),
-  ] {
+    (("tag.forceSignAnnotated", "true"), "tag -m x v1"),
+    (("core.ignoreCase", "true"), "add f"),
+    (("core.ignoreCase", "true"), "commit -q -a -m x"),
+    (("diff.renames", "false"), "diff"),
+    (("diff.renames", "copies"), "status"),
+    (("status.renames", "false"), "status"),
+    (("status.showUntrackedFiles", "all"), "status"),
+    (("core.abbrev", "12"), "log -1"),
+    (("log.date", "iso"), "log -1"),
+    (("format.pretty", "oneline"), "log -1"),
+    (("color.ui", "always"), "diff"),
+    (("color.status", "always"), "status"),
+  ]
+  .into_iter()
+  // Only a file system that tells case apart has nv refuse core.ignoreCase.
+  .filter(|((key, _), _)| *key != "core.ignoreCase" || cfg!(target_os = "linux"))
+  {
     let out = sh(&format!("cd w && $NV git {command}"), &[config]);
     let said = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(125), "{config:?} {command}: {said}");
@@ -844,8 +860,72 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   let signed = [("commit.gpgSign", "true")];
   let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
   assert_eq!(String::from_utf8_lossy(&forward.stdout), "three\n", "{forward:?}");
-  let listed = sh("cd w && $NV git tag -l && $NV git status --porcelain", &[("tag.gpgSign", "true"), ("core.symlinks", "true")]);
+  let listed = sh(
+    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h",
+    &[("tag.gpgSign", "true"), ("core.symlinks", "true"), ("diff.renames", "true"), ("core.abbrev", "auto"), ("color.ui", "auto")],
+  );
   assert!(listed.status.success(), "{listed:?}");
+  // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.
+  let annotated = sh("cd w && $NV git tag -a -m x v2 && $NV git cat-file -t v2", &[("tag.forceSignAnnotated", "true")]);
+  assert_eq!(String::from_utf8_lossy(&annotated.stdout), "tag\n", "{annotated:?}");
+}
+
+/// Variables of Git's that change which index or which files a command takes, refused where they
+/// would (twenty-ninth round: `GIT_INDEX_FILE` was not read, and `git add` staged in nv's own index;
+/// the pathspec variables were not read, and a pattern was taken as one).
+#[test]
+fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unspoken-environment");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str, vars: &[(&str, &str)]| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+      ("GIT_CONFIG_GLOBAL", "/dev/null"),
+      ("GIT_CONFIG_NOSYSTEM", "1"),
+    ] {
+      command.env(key, value);
+    }
+    command.env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS");
+    for (key, value) in vars {
+      command.env(key, value);
+    }
+    common::bounded(&mut command)
+  };
+  let made = sh(
+    "mkdir w && cd w && $NV git init -q -b main && echo 1 > f && $NV git add f && $NV git commit -q -m one && echo 2 > f && echo 3 > g.c",
+    &[],
+  );
+  assert!(made.status.success(), "{made:?}");
+  let state = || {
+    let out = sh("cd w && $NV git status --porcelain && $NV git log --format='%H %s'", &[]);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+  };
+  let before = state();
+  for (var, command) in [
+    (("GIT_INDEX_FILE", "../other-index"), "add f"),
+    (("GIT_INDEX_FILE", "../other-index"), "commit -q -a -m x"),
+    (("GIT_INDEX_FILE", "../other-index"), "status"),
+    (("GIT_LITERAL_PATHSPECS", "1"), "add '*.c'"),
+    (("GIT_NOGLOB_PATHSPECS", "true"), "add '*.c'"),
+    (("GIT_ICASE_PATHSPECS", "1"), "add G.C"),
+    (("GIT_DIFF_OPTS", "-u1"), "diff"),
+    (("GIT_EXTERNAL_DIFF", "echo"), "diff"),
+  ] {
+    let out = sh(&format!("cd w && $NV git {command}"), &[var]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{var:?} {command}: {said}");
+    assert!(said.contains("not supported") && said.contains(var.0), "{var:?} {command}: {said}");
+    assert_eq!(state(), before, "{var:?} {command} changed something");
+  }
+  // A path with nothing a pattern has means the same to every reading of it.
+  let literal = sh("cd w && $NV git add g.c && $NV git status --porcelain", &[("GIT_LITERAL_PATHSPECS", "1")]);
+  assert_eq!(String::from_utf8_lossy(&literal.stdout), " M f\nA  g.c\n", "{literal:?}");
 }
 
 /// What `add` read a file as vouches for it at the commit only in the boot of the machine it was
