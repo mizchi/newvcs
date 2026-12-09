@@ -4826,7 +4826,11 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         brought.insert(id);
         at = Commit::parents_of(store, &id)?.first().copied();
       }
-      if passed.iter().any(|id| brought.contains(id)) {
+      // A commit of this workspace's own that the sync made again on the tip, and that a settling
+      // made again in turn, is still its own: a state on it is somewhere to go.
+      let committed: std::collections::HashSet<&str> =
+        logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
+      if passed.iter().any(|id| brought.contains(id) && !committed.contains(hex(id).as_str())) {
         return Err(format!(
           "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
           store.dir.display(),

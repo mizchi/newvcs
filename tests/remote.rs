@@ -5429,7 +5429,12 @@ fn a_restore_killed_half_way_is_finished_before_anything_is_recorded() {
   let (code, tip) = run("w1", "$NV sync . >/dev/null && sed -n 's/^base //p' .nv/workspace");
   assert_eq!(code, 0, "{tip}");
   let tip = tip.trim();
-  assert_eq!(run("w1", &format!("$NV restore . before-sync >/dev/null && $NV restore . {tip} >/dev/null && cat b.txt")).1, "theirs\n");
+  // Gone to after the sync was undone, the ref's commit is refused since the thirtieth round: its
+  // files on the commit from before would be the other writer's push made again as this one's.
+  let (code, said) = run("w1", &format!("$NV restore . before-sync >/dev/null && $NV restore . {tip}"));
+  assert_ne!(code, 0, "{said}");
+  // A change of the workspace's own on that commit, then, for the restore to write over.
+  assert_eq!(run("w1", "echo mine > b.txt && $NV snapshot . >/dev/null && cat b.txt").1, "mine\n");
   run("w1", "NV_DIE_AT=restore-written $NV restore . base >/dev/null 2>&1; true");
   let (code, said) = run("w1", "$NV sync .");
   assert_ne!(code, 0, "{said}");
