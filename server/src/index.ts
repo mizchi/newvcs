@@ -89,13 +89,13 @@
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
-import { blobHasher, blobId, hash, objectId } from "./hash.ts";
+import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
-import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile } from "./fsck.ts";
 
 
@@ -153,6 +153,84 @@ async function inParts<T>(ids: Uint8Array[], ask: (part: Uint8Array[]) => Promis
   const out: T[] = [];
   for (let at = 0; at < ids.length; at += IDS_PER_CALL) for (const one of await ask(ids.slice(at, at + IDS_PER_CALL))) out.push(one);
   return out;
+}
+
+/// Byte arrays end to end, as one: ids, 32 bytes each, as an adoption holds them.
+function idsEndToEnd(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+}
+
+/// Ids end to end, each once, in the order of their bytes: sorted where each is, by a list of
+/// where they are, not as a string of hex each (round 30).
+function uniqueIds(all: Uint8Array): Uint8Array {
+  const n = all.length / 32;
+  const order = new Uint32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  const compare = (a: number, b: number) => {
+    for (let k = 0; k < 32; k++) {
+      const d = all[32 * a + k]! - all[32 * b + k]!;
+      if (d !== 0) return d;
+    }
+    return 0;
+  };
+  order.sort(compare);
+  let unique = 0;
+  for (let j = 0; j < n; j++) if (j === 0 || compare(order[j - 1]!, order[j]!) !== 0) unique++;
+  const out = new Uint8Array(32 * unique);
+  for (let j = 0, m = 0; j < n; j++) {
+    if (j > 0 && compare(order[j - 1]!, order[j]!) === 0) continue;
+    out.set(all.subarray(32 * order[j]!, 32 * order[j]! + 32), 32 * m++);
+  }
+  return out;
+}
+
+/// Of ids end to end, which the repository has a content for (1) and which not (0), asked a part
+/// at a time, each part one value each way.
+async function heldOf(repo: DurableObjectStub<Repo>, ids: Uint8Array): Promise<Uint8Array> {
+  const n = ids.length / 32;
+  const out = new Uint8Array(n);
+  // A part of the ids is copied: a view would take all of them along as it crossed.
+  for (let at = 0; at < n; at += IDS_PER_CALL) out.set(await repo.holding(ids.slice(32 * at, 32 * Math.min(n, at + IDS_PER_CALL))), at);
+  return out;
+}
+
+/// The ids end to end whose flag is `value`.
+function picked(ids: Uint8Array, flags: Uint8Array, value: number): Uint8Array {
+  const out = new Uint8Array(32 * flags.reduce((n, f) => n + (f === value ? 1 : 0), 0));
+  for (let i = 0, m = 0; i < flags.length; i++) if (flags[i] === value) out.set(ids.subarray(32 * i, 32 * i + 32), 32 * m++);
+  return out;
+}
+
+/// Of ids end to end, those not among `taken`, which are some of them, in the same order.
+function withoutTaken(asked: Uint8Array, taken: Uint8Array): Uint8Array {
+  const out = new Uint8Array(asked.length - taken.length);
+  let t = 0;
+  let m = 0;
+  for (let at = 0; at < asked.length; at += 32) {
+    const id = asked.subarray(at, at + 32);
+    if (t < taken.length && id.every((b, k) => b === taken[t + k])) t += 32;
+    else out.set(id, m++ * 32);
+  }
+  if (t !== taken.length) throw new Error("a repository took over a content it was not asked for");
+  return out;
+}
+
+/// How many ids of an answer of ids are written at a time.
+const IDS_PART = 1024;
+
+/// The answer to an adoption, `{"adopted":N,"missing":["…",…]}`, written from the ids end to end
+/// as it is read (round 30: 520,000 missing were 34.8 MB of JSON, made whole from a string each).
+async function* adoptedJson(adopted: number, missing: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield encoder.encode(`{"adopted":${adopted},"missing":[`);
+  const n = missing.length / 32;
+  for (let at = 0; at < n; at += IDS_PART) {
+    const part: string[] = [];
+    for (let i = at; i < Math.min(n, at + IDS_PART); i++) part.push(`"${hex(missing.subarray(32 * i, 32 * i + 32))}"`);
+    yield encoder.encode((at > 0 ? "," : "") + part.join(","));
+  }
+  yield encoder.encode("]}");
 }
 
 /// How many bytes of directories one call of an adoption hands the repository's object, and how
@@ -1131,12 +1209,20 @@ export default {
           // Directories, as tree objects. The repository is handed them, and with them every
           // file below that it has already or that the repository `from` has: those change
           // hands as rows of a table, and no content moves. What neither has is named in the
-          // answer, for the writer to send.
-          const trees = frames(await body()).map((bytes) => ({ id: objectId(KIND_TREE, bytes), bytes, entries: decodeTree(bytes) }));
-          if (trees.some((t) => t.bytes.length > ADOPT_TREE_MAX)) {
-            return json({ error: `a directory is ${ADOPT_TREE_MAX.toLocaleString("en-US")} bytes at most as a tree object` }, 413);
+          // answer, for the writer to send. Each tree is checked where it comes in and read from
+          // its bytes from then on, and the ids of the files below them are held end to end, 32
+          // bytes each (round 30: one directory of 520,000 entries, a tree of 24 MiB, took
+          // `workerd` 748 MB more, its entries and their ids each an object or a string of hex).
+          const trees: { id: Uint8Array; key: string; tree: Tree }[] = [];
+          for (const bytes of frames(await body())) {
+            if (bytes.length > ADOPT_TREE_MAX) {
+              return json({ error: `a directory is ${ADOPT_TREE_MAX.toLocaleString("en-US")} bytes at most as a tree object` }, 413);
+            }
+            const id = objectId(KIND_TREE, bytes);
+            trees.push({ id, key: hex(id), tree: scanTree(bytes) });
           }
-          const given = new Set(trees.map((t) => hex(t.id)));
+          const given = new Set(trees.map((t) => t.key));
+          const byId = new Map(trees.map((t) => [t.key, t]));
           // No path below these longer than a file system takes, those handed over before
           // included: the longest below each, worked out from the bottom up without recursion.
           const deepest = new Map<string, number>();
@@ -1147,36 +1233,56 @@ export default {
           const linkBelow = new Map<string, boolean>();
           // Each directory after those below it, as they were worked out.
           const order: string[] = [];
+          // The directories below these, the links, and how many files.
+          const dirsBelow = new Map<string, Uint8Array>();
+          const linkIds = new Map<string, Uint8Array>();
+          let fileEntries = 0;
           {
-            const byId = new Map(trees.map((t) => [hex(t.id), t]));
             const waiting = new Map<string, number>();
             const above = new Map<string, string[]>();
             for (const t of trees) {
-              const inside = t.entries.filter((e) => e.mode === MODE_DIR && byId.has(hex(e.id)) && hex(e.id) !== hex(t.id));
-              waiting.set(hex(t.id), new Set(inside.map((e) => hex(e.id))).size);
-              for (const id of new Set(inside.map((e) => hex(e.id)))) above.set(id, [...(above.get(id) ?? []), hex(t.id)]);
+              const inside = new Set<string>();
+              for (let i = 0; i < t.tree.length; i++) {
+                const mode = t.tree.mode(i);
+                if (mode === MODE_LINK && !linkIds.has(hex(t.tree.id(i)))) linkIds.set(hex(t.tree.id(i)), t.tree.id(i).slice());
+                if (mode !== MODE_DIR) {
+                  if (mode !== MODE_GITLINK) fileEntries++;
+                  continue;
+                }
+                const key = hex(t.tree.id(i));
+                if (!dirsBelow.has(key)) dirsBelow.set(key, t.tree.id(i).slice());
+                if (byId.has(key) && key !== t.key) inside.add(key);
+              }
+              waiting.set(t.key, inside.size);
+              for (const id of inside) {
+                const parents = above.get(id);
+                if (parents) parents.push(t.key);
+                else above.set(id, [t.key]);
+              }
             }
             // What these hold that was handed over before, asked for at once.
-            const before = new Map<string, Uint8Array>();
-            for (const t of trees) for (const e of t.entries) if (e.mode === MODE_DIR && !byId.has(hex(e.id))) before.set(hex(e.id), e.id);
-            const earlier = new Map(await inParts([...before.values()], async (part) => (await repo.sumsOf(part)).entries()));
+            const before = [...dirsBelow].filter(([key]) => !byId.has(key)).map(([, id]) => id);
+            const earlier = new Map(await inParts(before, async (part) => (await repo.sumsOf(part)).entries()));
             const ready = [...waiting].filter(([, n]) => n === 0).map(([id]) => id);
             while (ready.length > 0) {
               const id = ready.pop()!;
+              const t = byId.get(id)!.tree;
               let longest = 0;
               let count = 0;
               let anyLink = false;
-              for (const e of byId.get(id)!.entries) {
-                const below = e.mode === MODE_DIR ? 1 + (deepest.get(hex(e.id)) ?? earlier.get(hex(e.id))?.deepest ?? 0) : 0;
-                longest = Math.max(longest, e.name.length + below);
-                if (e.mode === MODE_DIR) {
-                  const known = fileCount.has(hex(e.id)) ? { files: fileCount.get(hex(e.id))!, linked: linkBelow.get(hex(e.id))! } : earlier.get(hex(e.id));
+              for (let i = 0; i < t.length; i++) {
+                const mode = t.mode(i);
+                if (mode === MODE_DIR) {
+                  const key = hex(t.id(i));
+                  longest = Math.max(longest, t.nameLength(i) + 1 + (deepest.get(key) ?? earlier.get(key)?.deepest ?? 0));
+                  const known = fileCount.has(key) ? { files: fileCount.get(key)!, linked: linkBelow.get(key)! } : earlier.get(key);
                   // One handed over before these were counted: its files are not known, and it may hold links.
                   count += known?.files ?? 0;
                   anyLink ||= known?.linked ?? true;
                 } else {
+                  longest = Math.max(longest, t.nameLength(i));
                   count += 1;
-                  anyLink ||= e.mode === MODE_LINK;
+                  anyLink ||= mode === MODE_LINK;
                 }
               }
               if (longest > MAX_PATH) return json({ error: "a directory below these has a path longer than a file system takes" }, 400);
@@ -1193,65 +1299,89 @@ export default {
             }
             if (deepest.size !== trees.length) return json({ error: "these directories are each other's, round in a circle" }, 400);
           }
-          const below = (dirs: boolean) => {
-            const ids = new Map<string, Uint8Array>();
-            for (const t of trees) for (const e of t.entries) if (e.mode !== MODE_GITLINK && (e.mode === MODE_DIR) === dirs) ids.set(hex(e.id), e.id);
-            return ids;
-          };
-          const has = async (ids: Uint8Array[]) => new Set(await inParts(ids, async (part) => (await repo.where(part)).map((c) => hex(c.id))));
-          const outside = [...below(true)].filter(([id]) => !given.has(id)).map(([, id]) => id);
-          if ((await has(outside)).size !== outside.length || new Set(await inParts(outside, (part) => repo.trees(part))).size !== new Set(outside.map(hex)).size) {
+          const outside = [...dirsBelow].filter(([id]) => !given.has(id)).map(([, id]) => id);
+          if ((await heldOf(repo, idsEndToEnd(outside))).includes(0) || new Set(await inParts(outside, (part) => repo.trees(part))).size !== outside.length) {
             return json({ error: "a directory below these was not handed over" }, 400);
           }
           // A link below these leads where its content says, for every client that syncs: one no
           // file system can make is refused here, or when its content comes (second pass: a link
           // in a directory set whole got by the check of a commit's own changes).
-          const linkIds = [...new Map(trees.flatMap((t) => t.entries.filter((e) => e.mode === MODE_LINK).map((e) => [hex(e.id), e.id] as const))).values()];
           const badLink = async (placed: Placed[]) => [...(await read(env, placed)).values()].some((bytes) => !linkOk(bytes));
           const linkRefused = () => json({ error: "a link below these leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
-          if (linkIds.length > 0 && (await badLink(await inParts(linkIds, (part) => repo.where(part))))) return linkRefused();
-          const files = [...below(false).values()];
-          const had = await has(files);
-          let missing = files.filter((id) => !had.has(hex(id)));
+          if (linkIds.size > 0 && (await badLink(await inParts([...linkIds.values()], (part) => repo.where(part))))) return linkRefused();
+          // Every file below these, each once, and of them those the repository lacks.
+          const everyFile = new Uint8Array(32 * fileEntries);
+          {
+            let n = 0;
+            for (const t of trees) {
+              for (let i = 0; i < t.tree.length; i++) {
+                const mode = t.tree.mode(i);
+                if (mode === MODE_DIR || mode === MODE_GITLINK) continue;
+                const at = t.tree.idAt(i);
+                everyFile.set(t.tree.bytes.subarray(at, at + 32), 32 * n++);
+              }
+            }
+          }
+          const files = uniqueIds(everyFile);
+          let missing = picked(files, await heldOf(repo, files), 0);
           let adopted = 0;
-          let theirs: Placed[] = [];
+          const theirs: Spots[] = [];
           const from = source;
           if (from && missing.length > 0) {
             const source = repos.get(repos.idFromName(from));
             // A file's content, not a directory: what the source repository was handed as one stays
             // one. Asked of the source by the key as it is now, not as it was before the body came.
-            theirs = await inParts(missing, (part) => source.takeOver(bearer, part));
-            const links = new Set(linkIds.map(hex));
-            if (await badLink(theirs.filter((c) => links.has(hex(c.id))))) return linkRefused();
-            adopted = theirs.length;
-            const taken = new Set(theirs.map((c) => hex(c.id)));
-            missing = missing.filter((id) => !taken.has(hex(id)));
+            // Each part's answer is in the order it was asked, those the source lacks left out.
+            const left: Uint8Array[] = [];
+            for (let at = 0; at < missing.length; at += 32 * IDS_PER_CALL) {
+              const asked = missing.slice(at, at + 32 * IDS_PER_CALL);
+              const spots = await source.takeOver(bearer, asked);
+              const links = placedOf(spots).filter((c) => linkIds.has(hex(c.id)));
+              if (links.length > 0 && (await badLink(links))) return linkRefused();
+              theirs.push(spots);
+              adopted += spots.ids.length / 32;
+              left.push(withoutTaken(asked, spots.ids));
+            }
+            missing = idsEndToEnd(left);
           }
           // Those whose content is still to come are checked when a push sets a directory holding them.
-          const known = await has(trees.map((t) => t.id));
-          const fresh = trees.filter((t) => !known.has(hex(t.id)));
+          const known = await heldOf(repo, idsEndToEnd(trees.map((t) => t.id)));
+          const fresh = trees.filter((_, i) => known[i] === 0);
           let placedTrees: Placed[] = [];
           if (fresh.length > 0) {
-            const [pack, at] = packed(fresh.map((t) => t.bytes));
-            const packId = hash(pack);
-            await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
-            placedTrees = fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.bytes.length }));
+            // Hashed and handed to the bucket where they are in the request, not copied end to end.
+            const parts = fresh.map((t) => t.tree.bytes);
+            const packing = hasher();
+            const at: number[] = [];
+            let size = 0;
+            for (const part of parts) {
+              packing.update(part);
+              at.push(size);
+              size += part.length;
+            }
+            const packId = packing.digest();
+            const nonEmpty = parts.filter((part) => part.length > 0);
+            let next = 0;
+            const pack = new ReadableStream<Uint8Array>({
+              pull: (controller) => (next < nonEmpty.length ? controller.enqueue(nonEmpty[next++]!) : controller.close()),
+            });
+            await env.OBJECTS.put(`packs/${hex(packId)}`, pack.pipeThrough(new FixedLengthStream(size)));
+            placedTrees = fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.tree.bytes.length }));
           }
           // The contents taken over, by a key that still may: rows of a table, whatever comes of
           // the directories.
-          for (let at = 0; at < theirs.length; at += IDS_PER_CALL) await repo.place(theirs.slice(at, at + IDS_PER_CALL), bearer);
+          for (const spots of theirs) await repo.placeSpots(spots, bearer);
           // Each of them a directory from now on, with what it holds and how deep it goes, in one
           // step with where it is placed, by a key that still may: a part at a time, those below
           // first, as bytes and numbers (round 29: as objects of their entries, 20 MiB of them was
           // more than may cross to the object, and workerd refused it in its own words).
-          const byId = new Map(trees.map((t) => [hex(t.id), t]));
           const placedAt = new Map(placedTrees.map((p) => [hex(p.id), p.at]));
           const pack = placedTrees[0]?.pack ?? null;
           for (let from = 0; from < order.length; ) {
             let to = from;
             let bytes = 0;
-            while (to < order.length && to - from < ADOPT_PART_TREES && (to === from || bytes + byId.get(order[to]!)!.bytes.length <= ADOPT_PART_BYTES)) {
-              bytes += byId.get(order[to]!)!.bytes.length;
+            while (to < order.length && to - from < ADOPT_PART_TREES && (to === from || bytes + byId.get(order[to]!)!.tree.bytes.length <= ADOPT_PART_BYTES)) {
+              bytes += byId.get(order[to]!)!.tree.bytes.length;
               to++;
             }
             const framedTrees = new Uint8Array(bytes + 36 * (to - from));
@@ -1260,16 +1390,17 @@ export default {
             for (let i = 0, at = 0; i < to - from; i++) {
               const key = order[from + i]!;
               const t = byId.get(key)!;
-              view.setUint32(at, 32 + t.bytes.length, true);
+              view.setUint32(at, 32 + t.tree.bytes.length, true);
               framedTrees.set(t.id, at + 4);
-              framedTrees.set(t.bytes, at + 36);
+              framedTrees.set(t.tree.bytes, at + 36);
               notes.set([deepest.get(key)!, fileCount.get(key)!, linkBelow.get(key)! ? 1 : 0, placedAt.get(key) ?? -1], i * ADOPT_NOTES);
-              at += 36 + t.bytes.length;
+              at += 36 + t.tree.bytes.length;
             }
             await repo.adoptPart(bearer, pack, framedTrees, notes);
             from = to;
           }
-          return json({ adopted, missing: missing.map(hex) });
+          // The ids still to be sent, written as the answer is read.
+          return new Response(streamOf(adoptedJson(adopted, missing)), { headers: { "content-type": "application/json" } });
         }
         if (what === "fetch" && arg === "trees") {
           // These directories and those below them, each read once, as far as one answer goes:

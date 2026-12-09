@@ -29,6 +29,8 @@ function server() {
   const handed = new Map<string, number>();
   // The largest value each method of an object handed back in one call.
   const returned = new Map<string, number>();
+  // Called each time a call crosses to an object and back: where the Worker waits, and what it holds then.
+  const watch: { crossing: (() => void) | null } = { crossing: null };
   const OBJECTS = bucket();
   let reads = 0;
   const env = {
@@ -49,7 +51,9 @@ function server() {
                 const longest = Math.max(0, ...args.map((a) => (Array.isArray(a) ? a.length : 0)));
                 largest.set(String(key), Math.max(largest.get(String(key)) ?? 0, longest));
                 handed.set(String(key), (handed.get(String(key)) ?? 0) + longest);
+                watch.crossing?.();
                 return Promise.resolve(value.apply(target, args)).then((out) => {
+                  watch.crossing?.();
                   returned.set(String(key), Math.max(returned.get(String(key)) ?? 0, crossing(out)));
                   return out;
                 });
@@ -64,7 +68,7 @@ function server() {
   };
   const ask = (path: string, init: RequestInit & { key?: string } = {}) =>
     worker.fetch(new Request(`http://server${path}`, { ...init, headers: { authorization: `Bearer ${init.key ?? ADMIN}` } }) as never, env as never) as Promise<Response>;
-  return { ask, calls, largest, handed, returned, reads: () => reads };
+  return { ask, calls, largest, handed, returned, watch, reads: () => reads };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -471,4 +475,72 @@ test("a log is answered as it is read, from pages of the history", async () => {
     assert.ok((returned.get("log") ?? 0) < 1024 * 1024, `log handed back ${returned.get("log")} bytes in one call`);
   }
   assert.deepEqual(await (await ask("/o/r/log/nothing")).json(), []);
+});
+
+test("an adoption of one large directory holds a few times its bytes, not an object for each entry", async () => {
+  // Round 30: one directory of 520,000 entries whose files the repository lacked, a tree of 24 MiB,
+  // took `workerd` 748 MB more and 35.9 s on `cf dev`: each entry an object, a view of its name and
+  // a copy of its id, each id a string of hex in a map and in the answer, and each one an object
+  // again on the repository's side; 100,000 entries cost 71 MB.
+  const { ask, watch, handed } = server();
+  const content = text("x\n");
+  const first = commit(null, [["readme", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const n = 200_000;
+  const ids: Uint8Array[] = Array.from({ length: n }, () => random(32));
+  ids.push(blobIdOf(content));
+  const names = ids.map((_, i) => `f${String(i).padStart(7, "0")}`);
+  const directory = new Uint8Array(ids.reduce((size, _, i) => size + 8 + names[i]!.length + 32, 0));
+  ids.reduce((at, id, i) => {
+    directory.set(cat(u32(0o100644), u32(names[i]!.length), text(names[i]!), id), at);
+    return at + 8 + names[i]!.length + 32;
+  }, 0);
+  const body = frame(directory);
+  // What the Worker and the object hold each time a call crosses between them.
+  gc();
+  const before = process.memoryUsage();
+  let most = 0;
+  watch.crossing = () => {
+    gc();
+    const now = process.memoryUsage();
+    most = Math.max(most, now.heapUsed - before.heapUsed + now.arrayBuffers - before.arrayBuffers);
+  };
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  watch.crossing = null;
+  const { adopted, missing } = (await answer.json()) as { adopted: number; missing: string[] };
+  assert.equal(adopted, 0);
+  assert.deepEqual(new Set(missing), new Set(ids.slice(0, n).map(hex)));
+  assert.equal(missing.length, n);
+  assert.ok(most < 6 * directory.length, `${(most / 1e6).toFixed(0)} MB held for a directory of ${(directory.length / 1e6).toFixed(0)} MB`);
+  // The ids asked about cross as bytes, not a value each.
+  for (const method of ["where", "takeOver"]) assert.ok((handed.get(method) ?? 0) < 1000, `${method} was handed ${handed.get(method)} ids as values`);
+  // And it is a directory of the repository's now, which a push can set.
+  const back = frames(new Uint8Array(await (await ask("/o/r/fetch/trees", { method: "POST", body: hex(treeId(directory)) })).arrayBuffer()));
+  assert.deepEqual(back.map(hex), [hex(directory)]);
+});
+
+test("an adoption takes over what the repository it names has, in parts, and names the rest", async () => {
+  const { ask } = server();
+  // The repository the directory comes from has every other content of it.
+  const n = 40_000;
+  const contents = Array.from({ length: n }, (_, i) => text(`content ${i}\n`));
+  const theirs = contents.filter((_, i) => i % 2 === 0);
+  const first = commit(null, [["readme", contents[0]!]]);
+  const sent = new Uint8Array(theirs.reduce((size, c) => size + 4 + c.length, 0));
+  theirs.reduce((at, c) => (sent.set(u32(c.length), at), sent.set(c, at + 4), at + 4 + c.length), 0);
+  assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: cat(u32(first.length), first, sent) })).status, 200);
+  const own = commit(null, [["readme", text("mine\n")]]);
+  assert.equal((await ask("/o/t/push/main?after=0", { method: "POST", body: frame(own, text("mine\n")) })).status, 200);
+  const names = contents.map((_, i) => `f${String(i).padStart(6, "0")}`);
+  const directory = new Uint8Array(contents.reduce((size, _, i) => size + 8 + names[i]!.length + 32, 0));
+  contents.reduce((at, c, i) => (directory.set(cat(u32(0o100644), u32(names[i]!.length), text(names[i]!), blobIdOf(c)), at), at + 8 + names[i]!.length + 32), 0);
+  const answer = await ask("/o/t/adopt/trees?from=/o/s", { method: "POST", body: frame(directory) });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  const { adopted, missing } = (await answer.json()) as { adopted: number; missing: string[] };
+  assert.equal(adopted, theirs.length);
+  assert.deepEqual(new Set(missing), new Set(contents.filter((_, i) => i % 2 === 1).map((c) => hex(blobIdOf(c)))));
+  // What was taken over is the repository's own now, kept where the other keeps it.
+  const fetched = frames(new Uint8Array(await (await ask("/o/t/fetch/objects", { method: "POST", body: [theirs[1]!, theirs[theirs.length - 1]!].map((c) => hex(blobIdOf(c))).join("\n") })).arrayBuffer()));
+  assert.deepEqual(fetched.slice(1).filter((_, i) => i % 2 === 1).map((b) => new TextDecoder().decode(b)), ["content 2\n", `content ${n - 2}\n`]);
 });
