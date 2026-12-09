@@ -1018,7 +1018,7 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       // in to itself: nothing that names it is saved, and the next command follows Git again (a
       // review of the pull request: where the workspace stands was saved naming commits the
       // store never had).
-      store.flush()?;
+      store.keep_taken_in()?;
       if store.withheld() {
         return Ok(None);
       }

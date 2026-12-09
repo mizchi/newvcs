@@ -2337,7 +2337,10 @@ fn main() -> ExitCode {
       return ExitCode::from(2);
     }
   };
-  // These answer with an exit code that says how things stand.
+  // These answer with an exit code that says how things stand. `check` only looks.
+  if args.first().is_some_and(|a| a == "check") {
+    newvcs::store::only_looking();
+  }
   let told = match args.first().map(String::as_str) {
     Some("check") => args.get(1).map(|dir| newvcs::colocated::check(Path::new(dir))),
     Some("reconcile") => args.get(1).map(|dir| newvcs::colocated::reconcile(Path::new(dir))),

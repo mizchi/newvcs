@@ -353,18 +353,35 @@
   changed, which a copy does not keep (fifteenth round: one copy in eight
   lost such an edit). A fork brings its index up to date before it copies,
   and trusts it.
-- A command that only looks leaves what is recorded as it was, and may
-  still write in `.nv` what can be worked out again from it: the tree of a
-  commit (`objects.seg`, `roots.map`), Git's id of an object (`git.map`),
-  the times of files the index learnt by looking (`index.log`), the store's
-  `.idx` files, and, under `nv git`, the note of snapshots set aside to
-  show them as Git would (`folded`), which nv's own commands take up again.
+- A command that only looks (`status`, `since`, `log`, `pending`,
+  `check`) leaves the store (`.nv/store`, or the store a workspace
+  names) byte for byte as it found it: what it works out from the store
+  (the tree of a snapshot, a root, Git's id of an object, an index of the
+  segment) stays with it and is worked out again by the next, which costs
+  each such look what the snapshots since the last commit changed
+  (thirty-first round: the first `nv status` after a snapshot appended
+  its trees to `objects.seg` and `roots.map`). The one exception is what
+  is taken in from elsewhere: `since`, which builds on where the
+  workspace stands, takes Git's commits in where Git moved, as every
+  command that builds does, and writes them, with what it worked out of
+  them; where the store ends in a torn record, it writes nothing and
+  leaves the end for a command that records to cut. Outside the store, a
+  look may write what is the workspace's and not the store's, each of
+  which can be worked out again: the lock file it holds the workspace
+  with (`.nv/lock`, made empty the first time a command holds the
+  workspace; locking it is how "one writer at a time" holds, and nothing
+  is recorded in it), the times of files the index learnt by looking
+  (`index.log`), what a file is as written against what was recorded of
+  it under line endings Git converts (`as-written`, from which an entry a
+  look found outlived is dropped), where the index was written
+  (`index.root`), whether Git's index had anything staged (`git-nothing-staged`),
+  and, under `nv git`, the note of snapshots set aside to show them as
+  Git would (`folded`), which nv's own commands take up again.
   `since --recorded` starts a watcher that should be running. None of it
-  is a state, a change or a ref; all of it is a cache or a note, and a
-  store copied before and after holds the same states, though not the
-  same bytes. Where the store ends in a torn record (what a killed
-  process left), a command that only looks writes nothing to it and
-  leaves the end for a command that records to cut.
+  is a state, a change or a ref. "Writes what it found after it has let
+  go" is about what a look says (`docs/safety.md`): it is written once the
+  workspace is let go of; these notes are written while it is held, as
+  the one writer.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small

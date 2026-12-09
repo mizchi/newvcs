@@ -3134,6 +3134,24 @@ fn a_restore_cut_short_is_given_up_by_the_next_command_once_git_moved() {
   }
 }
 
+/// Thirty-first round: the first `nv status` after a snapshot appended the snapshot's trees to the
+/// store (`objects.seg`, `roots.map`). A command that only looks leaves the store byte for byte as
+/// it found it: what it works out stays with it, and is worked out again by the next.
+#[test]
+fn a_command_that_only_looks_leaves_the_store_byte_for_byte() {
+  let dir = adopted("looks-leave-the-store");
+  ok(&dir, "echo four >> a.txt && $NV snapshot . >/dev/null && echo y > d/y.txt && $NV snapshot . >/dev/null && echo new > n.txt");
+  let store = "find .nv/store -type f | sort | xargs cksum";
+  let before = ok(&dir, store);
+  for look in ["status .", "since . base", "log .", "pending .", "check .", "status . --unrecorded"] {
+    sh(&dir, &format!("$NV {look}"));
+    assert_eq!(ok(&dir, store), before, "`nv {look}` wrote to the store");
+  }
+  // What it worked out is worked out again, the same.
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "M a.txt\nA d/y.txt\nA n.txt");
+  assert_eq!(ok(&dir, "$NV since . base"), "M a.txt\nA d/y.txt\nA n.txt");
+}
+
 /// Thirty-first round: `git rm --cached stamp.txt` and `stamp.txt` in `.gitignore`; `nv status`
 /// and `nv since <dir> base` listed only the `.gitignore`, and `nv commit` then published the
 /// removal of `stamp.txt` as well, as `git status` said it would. What they list is what the
