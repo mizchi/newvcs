@@ -7962,7 +7962,9 @@ fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
   assert_eq!(code, 0, "{said}");
   // Killed once the server has answered (refused: `b` changed line 1), before it heard so.
   let (code, said) = script(&root, "NV_DIE_AT=push-unheard $NV push a");
-  assert_eq!(code, 137, "the push is killed where it was meant to be: {said}");
+  // The shell's 137 where it waited for the push, or no code at all (-1) where it ran the push
+  // in its own place and was killed itself, as `common::killed` takes either.
+  assert!(code == 137 || code == -1, "the push is killed where it was meant to be ({code}): {said}");
   assert!(root.join("a/.nv/pushing").exists(), "killed before it heard");
   // The sync holds line 1 out; settling it to `a`'s own version completes `two` and makes `one`
   // again with its own version of the file and what the settling brought in.
