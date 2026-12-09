@@ -1,0 +1,41 @@
+# Paths named from a directory are said from the top: a path of a revision not found, and what
+# `mv` refuses. An untracked directory moved is "empty" to Git, and one that would land on
+# something is said to land there. `add` warns of the directory all its names begin with when it
+# is not there, past the first directory that is. With no remote, `fetch` does nothing, and
+# `pull` and `push` say why not. The thirty-second round found each said otherwise.
+git init -q -b main w && cd w || exit 99
+mkdir -p d/e; echo 1 > top; echo 1 > d/x; echo 1 > d/e/y; git add -A; git commit -q -m base
+cd d
+git rev-parse HEAD:./nope 2>&1 >/dev/null; echo "rev-parse: $?"
+git show HEAD:../d/nope 2>&1; echo "show: $?"
+echo z > z
+git cat-file -p HEAD:./z 2>&1; echo "cat-file: $?"
+git cat-file -e HEAD:nope 2>&1; echo "cat-file: $?"
+git log HEAD:./z 2>&1; echo "log: $?"
+git diff HEAD:./nope 2>&1; echo "diff: $?"
+git mv x e/y 2>&1; echo "mv: $?"
+git mv x nodir/x 2>&1; echo "mv: $?"
+cd ..
+mkdir u; echo u > u/f
+git mv u v 2>&1; echo "mv: $?"
+git mv u d 2>&1; echo "mv: $?"
+mkdir -p t/d; echo z > t/d/zz
+git mv d t 2>&1; echo "mv: $?"
+git mv d top 2>&1; echo "mv: $?"
+git add nodir/f 2>&1; echo "add: $?"
+git add d/nodir/f 2>&1; echo "add: $?"
+git add d/nodir/sub/f 2>&1; echo "add: $?"
+git add d/nodir/ 2>&1; echo "add: $?"
+git add d/x/f 2>&1; echo "add: $?"
+git add d/x d/nodir/f 2>&1; echo "add: $?"
+git add 'd/no*/f' 2>&1; echo "add: $?"
+(cd d && git add nodir/f 2>&1; echo "add: $?")
+rm -r d/e
+git add d/e/y 2>&1; echo "add: $?"
+git status --short
+git fetch 2>&1; echo "fetch: $?"
+git fetch origin 2>&1; echo "fetch origin: $?"
+git pull 2>&1; echo "pull: $?"
+git pull origin 2>&1; echo "pull origin: $?"
+git push 2>&1; echo "push: $?"
+git push origin main 2>&1; echo "push origin: $?"

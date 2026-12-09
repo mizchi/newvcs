@@ -162,3 +162,6 @@
 161-a-clone-of-a-branch-with-no-commit.sh
 162-a-tag-of-a-file-or-a-directory.sh
 163-unmerged-files-a-merge-left-behind.sh
+164-what-a-push-and-a-branch-say.sh
+165-a-merge-refused-for-a-staged-move.sh
+166-paths-said-from-the-top.sh

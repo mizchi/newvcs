@@ -361,6 +361,14 @@ all of Git has it by keeping Git in the directory.
   nothing, and a move with one end outside them is the other end alone.
 - `diff` while a merge has conflicts is refused: Git shows both sides
   against the result, which is not spoken.
+- A `.gitignore` or `.gitattributes` that is a link is not read, as Git
+  does not read it, but nv says nothing of it where Git warns "unable to
+  access '.gitignore': Too many levels of symbolic links" (thirty-second
+  round). Git reads the rules of each directory it walks as it enters
+  it, and warns then; nv reads a directory's rules only when a path
+  there is to be matched by them, so a warning would come at other
+  times than Git's, and to come at Git's it would open a file in every
+  directory a `status` walks.
 - `.gitattributes` is read for line endings (`text`, `text=auto`,
   `eol`, `-text`, `binary`), and for `merge=union`, which `git merge` and
   `nv sync` both honour: where both sides changed the same lines of such a
@@ -555,6 +563,11 @@ all of Git has it by keeping Git in the directory.
   and a character assigned or made wide since 15.1 is one column to nv. One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
+  A name a branch or a tag may not have is refused in 2.56's words, and
+  `HEAD` is no tag's name, as it is no branch's (2.43 makes a tag
+  `HEAD`, which the thirty-second round's reviewer, on 2.43, found; 2.56
+  says it is not a valid tag name, exit 128): case 129, which needs Git
+  2.56.
   Git's configuration is read as 2.56 reads it, where 2.43 read it
   otherwise: a blank inside a value is kept as it is, a tab too (2.43 made
   each one a space); a comment string may be longer than one character,
