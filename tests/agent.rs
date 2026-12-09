@@ -3353,4 +3353,11 @@ fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
   let _ = std::fs::remove_dir_all(&copy);
   assert!(!dead_left, "what a fork that ended left is cleared by the next");
   assert!(alive_left, "what a fork still running is making is left to it");
+  // A directory under the name is not what a killed fork leaves, which leaves nothing there, and
+  // is not said to be (thirtieth round).
+  std::fs::create_dir_all(&copy).unwrap();
+  let (code, said) = code_of(&dir, "$NV fork . ../fork-zombie-copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("already exists") && !said.contains("killed"), "{said}");
 }

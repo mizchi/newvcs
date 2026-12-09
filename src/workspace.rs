@@ -7762,14 +7762,13 @@ fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
-    // A fork cut short leaves a directory that is not yet a workspace: said what it is.
-    let half = !to.join(META).join("index.root").is_file() && to.is_dir();
-    return Err(match half {
-      true => format!(
-        "{} already exists, and is not a workspace: a fork killed while it copied leaves one. Nothing was touched; remove it if it is that, and fork again",
-        to.display()
-      ),
-      false => format!("{} already exists", to.display()),
+    // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
+    // something else, and is said as that (thirtieth round: it was said to be what a killed fork
+    // leaves, which no fork leaves since the twenty-ninth).
+    let workspace = to.join(META).join("index.root").is_file();
+    return Err(match workspace {
+      true => format!("{} already exists, and is a workspace. Nothing was touched; fork to a name nothing has", to.display()),
+      false => format!("{} already exists. Nothing was touched; fork to a name nothing has", to.display()),
     });
   }
   // A copy inside what it is a copy of would be files of the original, and copied into itself.
