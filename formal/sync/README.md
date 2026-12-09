@@ -18,7 +18,8 @@ It is checked with [idealis](https://github.com/mizchi/idealis), a TLA+ checker 
 - Workspaces: what each published and has not pushed, its files, the position of the ref it
   last saw. They write lines, commit, push, sync, amend, set aside and undo a sync.
 - A workspace can be killed while it waits for the answer to a push. What it sent may land all
-  the same, before or after anything else.
+  the same, before or after anything else. With `Remade`, a sync can also be killed in its
+  arrival (below).
 - A file is two lines, merged line by line as Git's three-way merge does for lines far apart.
   A line can be written back to what it was: the same content, a new write. nv compares
   contents; the invariants follow writes.
@@ -43,8 +44,54 @@ It is checked with [idealis](https://github.com/mizchi/idealis), a TLA+ checker 
     commit of the workspace's own that is not on the line of the note's commit ("a commit of
     its own that no push of it carried"). `restore pushed` and `restore before-sync` are
     refused while the note is there.
+  - A push then goes on as `push_on` does. Where the workspace stands is on the line of the
+    note's commit, the push landed (`landed_unheard`), and the note goes with what
+    `before-sync` goes back to. Otherwise the push the note is of is sent again as it was sent
+    (`ask_again`), before anything else and whatever is left to push now. Refused, it never
+    lands, and the note goes. Landed with its last commit still above the place found, where the
+    workspace stands is asked again. Landed as commits the workspace has since made again, the
+    note goes. Then what is left above the place found is sent; with nothing left, the place is
+    kept. The sync `push_on` makes after that is a `sync` of its own here.
   - `nv fork` copies the workspace whole, its `.nv` included: what it has not pushed, its
-    files, the note, the log, what `before-sync` goes back to, a settling under way.
+    files, the note, the log, what `before-sync` goes back to, a settling under way, an
+    arrival a kill cut short.
+- An arrival that finds a push not heard back from on the ref takes its note away, and keeps it
+  with what `before-sync` goes back to (`Standing::found_push_landed`). `restore before-sync`
+  puts it back, so back before the arrival the push is one not heard back from again. An
+  arrival that found no note keeps none.
+  - The note is kept only where `before-sync` is in `GoingBack`. Elsewhere nothing reads it, and
+    it would only split states that nothing tells apart.
+  - Without `Remade` the note put back only takes options away: going back is refused while it
+    is there, and nothing sends it again. So it cannot bring a violation to light in the
+    configurations without `Remade`. Where `before-sync` and amending can both happen, the model
+    without it let a landed commit be amended. That was over-permissive, not a hidden bug, and
+    no configuration has both.
+- With `Remade`, a sync that brings nothing forgets what `before-sync` would go back to: the sync
+  before it is no longer the last (`Standing::forget`). Not where it finished an arrival a kill
+  cut short, which is then the last (`sync_on`, "unless it finished one a kill cut short"). So a
+  sync can be killed in its arrival, once it has kept what `before-sync` goes back to and before
+  the workspace stands where it went (`KillArriving`). The next sync or push finishes it first
+  (`resume`): it asks where the workspace stands as a sync asks, works the arrival out again from
+  there to the tip it was going to, and keeps nothing anew. That is a step of its own here
+  (`Resume`), and what the command goes on to do is another, as after a kill once the arrival is
+  finished. A sync that then found nothing more would keep what `before-sync` goes back to, as
+  `Resume` does; the next sync that brings nothing forgets it. Until it is finished, the
+  workspace records nothing (`interrupted`), and the two restores are refused.
+  - Without `Remade` the sync that brings nothing is left out, and so is the kill. The first only
+    takes an option away (`restore before-sync`), which changes nothing an invariant reads there
+    (`WayOn`, which reads it, is checked with `Remade` only). An arrival finished after a kill
+    comes out as it would have at once: it reads only its own workspace, and nothing is done in
+    the workspace meanwhile. Either would only add states.
+- Not in it: the writer editing files while an arrival is cut short, which the arrival finished
+  carries; a kill in the arrival after a push heard to have landed; a place found, as the
+  arrival is finished, above the tip it was going to. Nor a kill in `push_on` after the answer to
+  the push sent again and before the place found is kept: here the command goes on from that
+  place. Nor the note of a push that landed as commits the workspace has since made again
+  (`landed_apart`): nv syncs before its next push, and here a push may come first, which only
+  allows more.
+- Nor does the model forget what `before-sync` goes back to after the arrival of a push that
+  was heard: it keeps the arrival, where nv forgets it once the push is heard (`push_on`,
+  `Standing::forget`). That too only allows more.
 - Not in it: the server merging a path `merge=union` gives (a push refused only over such paths
   lands merged), nor the client knowing such a commit for its own when its contents differ.
   That is newer than the model and is checked by `tests/remote.rs` and `tests/lying_server.rs`
@@ -121,8 +168,11 @@ Each was then reproduced with nv against the server, and is a test that failed f
    ref only goes forward; the amend is refused, as it is for another writer's commit.
 4. **A workspace whose commits a fork pushed had no way on** (mizchi/newvcs#83, found by the
    thirty-first round). `Fork.cfg` without `held-by-ref`, which is nv before b7d911a, breaks
-   `WayOn` at depth 19 (20,120 states, 41 s; without `ForkLate`, the same counterexample after
-   1,043,308 states and 30 min). As nv commands (`b` a clone, `f.txt` nine lines):
+   `WayOn` at depth 22 (402,097 states, 9.2 min on the VM shared; 337,094 states before a sync could be
+   killed in its arrival). Before the model sent the lost push again
+   (`ask_again`), it was depth 19 (20,120 states, 41 s), and without `ForkLate` the same
+   counterexample took 1,043,308 states and 30 min. As nv commands (`b` a clone, `f.txt` nine
+   lines):
 
    ```
    nv commit b theirs; nv push b                # b changes line 1
@@ -131,7 +181,8 @@ Each was then reproduced with nv against the server, and is a test that failed f
    nv sync a                                    # one and two made again; f.txt held out (exit 1)
    nv commit a                                  # f.txt settled: two completed, one made again
    nv fork a c
-   nv push a                                    # lands, and a hears so
+   nv push a                                    # the lost push sent again: refused, and the
+                                                #  note goes; then this one lands, heard
    nv sync c; nv push c                         # "the server says this workspace stands at …,
                                                 #  a commit of its own that no push of it carried"
    nv restore c pushed; nv restore c before-sync  # refused: a push not heard back from
@@ -189,31 +240,44 @@ the other:
 
 | Configuration | What happens | With the fixes | Without them |
 | --- | --- | --- | --- |
-| `Landed` | two writers on one file; pushes lost and landing late; lines written back | 2,435,451 states, 7.2 min | `NoConflictWithSelf`, depth 19 |
-| `Back-amend` | and amending; `b` writes another line | 69,118 states, 11 s | `NoConflictWithSelf`, depth 11 |
-| `Back-aside` | and `restore pushed` | 96,877 states, 14 s | `NoConflictWithSelf`, depth 11 |
-| `Back-before-sync` | and `restore before-sync` | 2,839,796 states, 7.7 min | `NoConflictWithSelf`, depth 19 |
-| `SameKeys` | as `Landed`, every commit saying the same (one author, message and second) | 2,435,451 states, 6.6 min | `NoConflictWithSelf`, depth 19 |
-| `Fork` | `Remade`: a push lost and killed, commits made again by a sync and a settling, a fork made after (`ForkLate`) | not finished (below) | `WayOn`, depth 19, 20,120 states, 41 s (without `held-by-ref`) |
+| `Landed` | two writers on one file; pushes lost and landing late; lines written back | checked: 2,435,451 states, depth 46 | broken: `NoConflictWithSelf`, depth 19 (162,106 states) |
+| `Back-amend` | and amending; `b` writes another line | checked: 69,118 states, depth 40 | broken: `NoConflictWithSelf`, depth 11 (1,569 states) |
+| `Back-aside` | and `restore pushed` | checked: 96,877 states, depth 40 | broken: `NoConflictWithSelf`, depth 11 (3,156 states) |
+| `Back-before-sync` | and `restore before-sync` | checked: 4,256,474 states, depth 62 (2,839,796 before `restore before-sync` put back the note of a push) | broken: `NoConflictWithSelf`, depth 19 (29,383 states) |
+| `SameKeys` | as `Landed`, every commit saying the same (one author, message and second) | not run again on this model (below) | not run again on this model |
+| `Fork` | `Remade`: a push lost and killed, commits made again by a sync and a settling, a fork made after (`ForkLate`) | stopped, nothing broken; the checker reports no count before it ends (below) | broken: `WayOn`, depth 22 (402,097 states; without `held-by-ref`) |
 
-With the fixes nothing is violated; the times are on a 4-core VM (`Fork`'s on the same VM
-shared with other work, a run of `Back-aside` taking 45 s there). `Fork` with its fixes is
-too large for it: without `ForkLate` a run was stopped after an hour and a half, and with it after
-two hours, each with nothing broken, as was one in which the fork only syncs and pushes
-(`ThreeOneNone`), after an hour. `check.sh` runs it all the same, and says so if it
-ends with something broken. Without them `Landed` also
-violates `CommittedWins` (the line changed back and lost); the checker names the first
-invariant it finds broken.
+These are the runs of `check.sh` of this model, except `Fork`'s, which were made on their own,
+and `SameKeys`'s, which were not made again (below).
+They took from seconds (`Back-amend`) to 25 min (`Landed`) and 53 min (`Back-before-sync`) on a
+4-core VM shared with other work. Where a run is broken, the depth is that of the shortest
+counterexample; the count of states is how far the search had got when it found one, which
+depends on how the workers' turns fell. `Fork` with its fixes is too large for this VM: without
+`ForkLate` a run was stopped after an hour and a half, and with it after two hours, each with
+nothing broken, as was one in which the fork only syncs and pushes (`ThreeOneNone`), after an
+hour. idealis says how many states it found only when it ends, so these give no count; none was
+made again after a sync could be killed in its arrival. `check.sh` runs it all the same, and says
+so if it ends with something broken. Without the fixes `Landed` also violates `CommittedWins`
+(the line changed back and lost); the checker names the first invariant it finds broken.
+
+The kill of a sync's arrival and its finishing (`KillArriving`, `Resume`) are in `Fork` only of
+the configurations above, which does not finish. So they were also checked on their own, in a
+configuration that is not in the directory: `W = {"a", "b"}`, both writing line 1 of one file
+once and committing once, `MaxChain = 2`, `MaxHist = 3`, `GoingBack = {"before-sync"}`, the three
+fixes of `Fork`, `Remade = TRUE`, no fork, `ChangesBack = FALSE`. Checked, every invariant
+`Fork` has: 133,985 states, depth 49. Each of the two is reached there (an invariant saying it
+never happens is broken at depth 8 and 9). With `a` writing twice and committing twice
+(`TwoAndOne`), a run was stopped after 40 minutes, with no count and nothing broken.
 
 Each fix left out on its own (`NoConflictWithSelf` every time):
 
 | Configuration | Without `landed-base` | Without `unheard-guard` |
 | --- | --- | --- |
-| `Landed` | depth 19, 201,218 states | nothing broken: not reachable (below) |
-| `Back-amend` | depth 19, 13,975 states | depth 11, 1,422 states |
-| `Back-aside` | depth 19, 20,366 states | depth 11, 2,939 states |
-| `Back-before-sync` | depth 19, 32,037 states | depth 20, 37,873 states |
-| `SameKeys` | depth 19, 201,218 states | nothing broken: not reachable (below) |
+| `Landed` | broken: depth 19 (201,218 states) | checked, as said: 1,637,393 states, depth 46 |
+| `Back-amend` | broken: depth 19 (13,975 states) | broken: depth 11 (1,569 states) |
+| `Back-aside` | broken: depth 19 (20,366 states) | broken: depth 11 (3,156 states) |
+| `Back-before-sync` | broken: depth 19 (36,925 states) | broken: depth 20 (40,793 states) |
+| `SameKeys` | not run again on this model | not run again on this model |
 
 `Fork` names the fixes nv had before b7d911a on a line `\* Before:`, and without the fixes
 means with only those: without `held-by-ref` (the table above). Its runs without `landed-base`
@@ -226,8 +290,12 @@ an `Unexposed:` line, which `check.sh` holds it to. Before the per-fix runs, `Fi
 only check, and it left out both fixes at once: nothing showed that `unheard-guard` was needed in
 any configuration on its own, nor `landed-base` in the three that go back.
 
-`SameKeys` reaches exactly as many states as `Landed`: 2,435,451 with the fixes, and 201,218
-without `landed-base`. A key decides something only where two commits change the same files to
+`SameKeys` reached exactly as many states as `Landed`: 2,435,451 with the fixes (in 6.6 min),
+and 201,218 without `landed-base`, both broken by `NoConflictWithSelf` at depth 19 without the
+fixes. That was on the model before `ask_again`, the note put back by `restore before-sync` and
+the kill of a sync's arrival; it was not run again after them. With `GoingBack = {}` and no
+`Remade`, none of those three is reached there, and `Landed`, run again, came out as before
+with the fixes (2,435,451 states). A key decides something only where two commits change the same files to
 the same contents (`KeyEq`).
 
 A probe on `Landed` shows that this happens. It found, at depth 10, a commit of `a`'s and one of
