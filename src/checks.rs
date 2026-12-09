@@ -957,6 +957,8 @@ pub fn wait_settled(root: &Path) -> Result<String> {
   let mut still_since = Instant::now();
   // What kept the wait from settling, for the message when it gives up.
   let mut kept = "the conditions had not finished on what is recorded";
+  // The head under which what is on disk was last found to be what is recorded, unwatched.
+  let mut disk_looked_at: Option<Option<Id>> = None;
   loop {
     let left = limit.map_or(Duration::from_secs(2), |limit| limit.saturating_sub(started.elapsed()).min(Duration::from_secs(2)));
     let caught = crate::watch::caught_up(root, left);
@@ -979,6 +981,8 @@ pub fn wait_settled(root: &Path) -> Result<String> {
       std::thread::sleep(Duration::from_millis(50));
       continue;
     }
+    // Nobody reports what is written here: what is on disk is looked at once it is settled.
+    let unwatched = caught == crate::watch::Caught::Unwatched;
     let idle = runner_lock(root);
     let (head, base, tree) = {
       // Held for the look only: snapshots `nv git` set aside are taken up again first.
@@ -1013,6 +1017,38 @@ pub fn wait_settled(root: &Path) -> Result<String> {
     // between two writes of a writer that has not stopped (macOS, where events come in batches),
     // and one that has not stopped records again within `watch::AT_MOST`.
     if idle.is_some() && still_since.elapsed() >= STILL {
+      // What is on disk is what the wait answers for: with no watcher to have recorded it, an edit
+      // may be there that is neither recorded nor committed (twenty-ninth round: "what is recorded
+      // is committed" was said of a workspace with such an edit).
+      if unwatched && disk_looked_at != Some(head) {
+        disk_looked_at = Some(head);
+        let found = {
+          let _held = workspace::lock(root)?;
+          workspace::status(&Workspace::open(root)?, Look::Everywhere)?.0
+        };
+        if !found.is_empty() {
+          let mut listed: Vec<String> = found
+            .iter()
+            .take(5)
+            .map(|(path, now, was)| {
+              let letter = match (now, was) {
+                (None, _) => 'D',
+                (Some(_), None) => 'A',
+                _ => 'M',
+              };
+              format!("{letter} {}", String::from_utf8_lossy(path))
+            })
+            .collect();
+          if found.len() > 5 {
+            listed.push(format!("and {} more", found.len() - 5));
+          }
+          return Ok(format!(
+            "settled: what is on disk is not recorded, nor committed ({}). Nothing watches this workspace: `nv snapshot <dir>` records it{}, or `nv commit <dir> <message>` commits it",
+            listed.join(", "),
+            if runs { " and the conditions are run on it" } else { "" }
+          ));
+        }
+      }
       let committed = head == base;
       // What a run found on these files, by the state or by its tree.
       let said = head

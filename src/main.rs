@@ -1441,16 +1441,49 @@ fn run(args: &[String]) -> Result<()> {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(url.rsplit('/').next().unwrap_or_default()),
       };
-      if dir.exists() && std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_some()) {
+      // A clone of this ref that was stopped before it had the ref's commit (killed, or its
+      // server gone) is finished: a workspace with no commit, following this ref or none yet, and
+      // nothing beside nv's own directory unless the ref's files were arriving (twenty-ninth
+      // round: a clone killed early could only be refused, as a directory that was not empty).
+      let names: Vec<std::ffi::OsString> =
+        std::fs::read_dir(&dir).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
+      let stopped = dir.join(".nv").join("workspace").is_file()
+        && Workspace::open(&dir).is_ok_and(|ws| {
+          let follows = ws.remote.as_deref().map(|u| u.trim_end_matches('/')) == Some(url.trim_end_matches('/'))
+            && ws.remote_ref.as_deref() == Some(name);
+          let arriving = workspace::arriving(&ws).exists();
+          ws.base.is_none() && ws.head.is_none() && follows && (arriving || names.len() == 1)
+        });
+      if dir.exists() && !stopped && std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_some()) {
+        if names.len() == 1 && names[0] == ".nv" && !dir.join(".nv").join("workspace").is_file() {
+          return Err(format!(
+            "`{}` holds nothing but the start of nv's own directory: a clone stopped before it had made a workspace there. Nothing was written. Remove it (rm -r {}) and clone again",
+            dir.display(),
+            dir.display()
+          ));
+        }
+        if names.len() == 1 && Workspace::open(&dir).is_ok_and(|ws| ws.base.is_none() && ws.head.is_none() && ws.remote.is_none()) {
+          return Err(format!(
+            "`{}` is a workspace with no commit and nothing in it (a clone stopped before it was told the ref, or one made by `nv init`): nothing was written. `nv remote {} {url} {name}` and `nv sync {}` take the ref into it; or remove it and clone again",
+            dir.display(),
+            dir.display(),
+            dir.display()
+          ));
+        }
         return Err(format!("`{}` is there already, and is not an empty directory: nothing was written", dir.display()));
       }
       let was_there = dir.exists();
+      let _held = if stopped { Some(workspace::lock(&dir)?) } else { None };
       let cloned = (|| -> Result<(remote::Synced, PathBuf)> {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        workspace::init(&dir)?;
+        if !stopped {
+          std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+          workspace::init(&dir)?;
+        }
         newvcs::write_whole(&dir.join(".nv").join("git-head"), format!("ref: {name}\n"))?;
         let mut ws = Workspace::open(&dir)?;
-        ws.set_remote(url, name)?;
+        if !stopped {
+          ws.set_remote(url, name)?;
+        }
         let mut store = Store::open(&ws.store)?;
         let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
         if ws.base.is_none() {
@@ -1460,6 +1493,8 @@ fn run(args: &[String]) -> Result<()> {
       })();
       match cloned {
         Ok((done, root)) => println!("{} into {} in {:.0} ms", describe(&done, &root), dir.display(), ms(started)),
+        // A clone that was finishing one stopped before stays one the next clone finishes.
+        Err(why) if stopped => return Err(why),
         Err(why) => {
           // A clone that did not come about leaves nothing that would pass for a workspace.
           let _ = if was_there { std::fs::remove_dir_all(dir.join(".nv")) } else { std::fs::remove_dir_all(&dir) };

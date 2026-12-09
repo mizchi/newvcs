@@ -17,7 +17,6 @@
 use crate::manifest::Entry;
 use crate::{Id, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// What the index knows of one file. A file whose `size`, `mtime` and
@@ -81,6 +80,9 @@ pub struct Index {
   overlay: BTreeMap<Vec<u8>, Option<Indexed>>,
   /// Log records made by this process and not yet appended.
   pending: Vec<u8>,
+  /// How much of the log is whole records, as this process read it: what follows is a record a
+  /// write that failed or was killed left part of, and is cut before anything is appended.
+  log_end: u64,
   /// Written in another boot of the machine than this one: what the file system said of a file
   /// then may have been on the disk without its bytes, and no entry from then vouches for one.
   in_doubt: bool,
@@ -124,12 +126,29 @@ impl Index {
 
   /// An index that vouches for nothing, written whole when it is saved.
   pub fn empty(dir: &Path) -> Index {
-    Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), in_doubt: true }
+    Index {
+      dir: dir.to_path_buf(),
+      base: None,
+      count: 0,
+      fixed: FIXED,
+      overlay: BTreeMap::new(),
+      pending: Vec::new(),
+      log_end: 0,
+      in_doubt: true,
+    }
   }
 
   pub fn open(dir: &Path) -> Index {
-    let mut index =
-      Index { dir: dir.to_path_buf(), base: None, count: 0, fixed: FIXED, overlay: BTreeMap::new(), pending: Vec::new(), in_doubt: false };
+    let mut index = Index {
+      dir: dir.to_path_buf(),
+      base: None,
+      count: 0,
+      fixed: FIXED,
+      overlay: BTreeMap::new(),
+      pending: Vec::new(),
+      log_end: 0,
+      in_doubt: false,
+    };
     // SAFETY: the file is replaced by rename, never written in place.
     if let Ok(file) = std::fs::File::open(dir.join("index"))
       && let Ok(map) = unsafe { memmap2::Mmap::map(&file) }
@@ -154,19 +173,11 @@ impl Index {
     let log = std::fs::read(dir.join("index.log")).unwrap_or_default();
     index.in_doubt = (index.count > 0 || !log.is_empty())
       && crate::boot_id().is_some_and(|now| std::fs::read_to_string(dir.join(BOOT)).map_or(true, |then| then.trim() != now));
-    let mut rest = log.as_slice();
-    while rest.len() >= 5 {
-      let len = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
-      let body = match rest[0] {
-        SET => FIXED,
-        SET_BEFORE => FIXED_BEFORE,
-        _ => 0,
-      };
-      let Some(record) = rest.get(5..5 + len + body) else { break };
-      let value = (rest[0] != REMOVED).then(|| fixed(&record[len..])).map(|v| if index.in_doubt { doubted(v) } else { v });
-      index.overlay.insert(record[..len].to_vec(), value);
-      rest = &rest[5 + len + body..];
-    }
+    let in_doubt = index.in_doubt;
+    let overlay = &mut index.overlay;
+    index.log_end = records(&log, |path, value| {
+      overlay.insert(path.to_vec(), value.map(|v| if in_doubt { doubted(v) } else { v }));
+    }) as u64;
     index
   }
 
@@ -395,11 +406,53 @@ impl Index {
       std::fs::create_dir_all(&self.dir).map_err(fail)?;
       crate::write_whole(&self.dir.join(BOOT), format!("{now}\n"))?;
     }
-    let mut log = std::fs::File::options().append(true).create(true).open(self.dir.join("index.log")).map_err(fail)?;
-    log.write_all(&self.pending).map_err(fail)?;
+    use std::os::unix::fs::FileExt;
+    let log =
+      std::fs::File::options().read(true).write(true).create(true).truncate(false).open(self.dir.join("index.log")).map_err(fail)?;
+    let len = log.metadata().map_err(fail)?.len();
+    // After the last whole record: what follows it is what a write that failed or was killed
+    // left of one, and the next record written after that would be read as its end (twenty-ninth
+    // round: a path nobody had, or every record after it not read at all). Only this, which
+    // appends, cuts it; whoever only reads stops at it.
+    let start = if len > self.log_end {
+      let mut tail = vec![0u8; (len - self.log_end) as usize];
+      log.read_exact_at(&mut tail, self.log_end).map_err(fail)?;
+      self.log_end + records(&tail, |_, _| {}) as u64
+    } else {
+      len
+    };
+    if start < len {
+      log.set_len(start).map_err(|e| format!("cannot cut the workspace index's torn end: {e}"))?;
+    }
+    // All of it or none: a write that fails part-way (a full disk) is cut back to where it began.
+    if let Err(e) = log.write_all_at(&self.pending, start) {
+      let _ = log.set_len(start);
+      return Err(fail(e));
+    }
+    self.log_end = start + self.pending.len() as u64;
     self.pending.clear();
     Ok(())
   }
+}
+
+/// Read the records of a log, each a path and what it was set to (`None`: removed), up to the
+/// first that is not whole; returns how many bytes the whole ones take. A record of a kind no
+/// record is ends the reading too: it is what was left of one, not something to guess at.
+fn records(log: &[u8], mut each: impl FnMut(&[u8], Option<Indexed>)) -> usize {
+  let mut rest = log;
+  while rest.len() >= 5 {
+    let len = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
+    let body = match rest[0] {
+      SET => FIXED,
+      SET_BEFORE => FIXED_BEFORE,
+      REMOVED => 0,
+      _ => break,
+    };
+    let Some(record) = rest.get(5..5 + len + body) else { break };
+    each(&record[..len], (rest[0] != REMOVED).then(|| fixed(&record[len..])));
+    rest = &rest[5 + len + body..];
+  }
+  log.len() - rest.len()
 }
 
 #[cfg(test)]

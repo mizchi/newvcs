@@ -322,7 +322,10 @@ again before anyone else sees them:
   as `A`, `M` or `D`. `--wait` first waits until nothing more is coming
   (the watcher has recorded every write, no run is under way, and what is
   recorded stood still while the conditions ran) and says whether what is
-  on disk is committed or did not pass. While writes keep coming it does
+  on disk is committed or did not pass. With no watcher, nothing has
+  recorded what is on disk: it looks at the files, as `nv status` does,
+  and where they are not what is recorded it says so, naming them, and
+  not that anything is committed. While writes keep coming it does
   not say that: it gives up a little before `NV_TIMEOUT` and says why.
 - `nv rebuild <dir> <commit> <message> [<commit> <message>...]` makes them
   again as fewer commits: each new one ends at a `<commit>` (its number, or

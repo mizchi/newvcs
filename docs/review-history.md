@@ -4262,3 +4262,43 @@ Not changed:
   files, a new file every seventh commit), `log --name-status` took 124 ms where Git took 41,
   `log --name-only` 121 against 41, `log --stat` 364 against 252, and `log --oneline` 8.9 against
   14.8 (best of seven, 4-core Linux VM, ext4).
+
+The writers (a random tester with an oracle of its own, against a server):
+
+- **A full disk tore the index's log, and the next command read past the tear.** A commit whose
+  append to `.nv/index.log` failed part-way (a file-size limit in the tester) left what it had
+  written, and the next append went after it. Torn after five bytes, the next record was read
+  as a path nobody had (`D "\002\010\000\000\000d/f"`), which every later commit refused, and
+  `nv git diff` said a blob was missing; torn after three, the records after it were not read
+  and a committed file was called changed. A save now writes after the last whole record it
+  read, cutting what follows, and cuts back to where it began when the write fails; a record
+  of no known kind ends the reading (`an_index_write_that_fails_part_way_leaves_the_log_as_it_was`).
+  The workspace's other logs were looked at: the store's segment and maps already cut a torn end
+  at the next append; the oplog, the journal of reported writes, the as-written and arrival
+  notes and `git-config` are now cut back the same way when an append fails.
+- **A fork killed while it linked the store left a workspace with no store.** `nv fork A F`
+  killed there left F with a `.nv/store` that was not one (or an empty segment, "at no commit"),
+  and a second fork said only that F existed. A fork is now made beside its target
+  (`.F.nv-fork-<pid>`, which says what it is first), made a workspace there and put at F whole;
+  a kill leaves no F, and the next fork there clears what was left
+  (`a_fork_killed_before_it_is_done_leaves_nothing_at_its_name`, and the twenty-seventh round's
+  `a_fork_killed_while_it_copies_stops_copying`, which now watches the directory beside). A
+  clone killed before it had the ref's commit, which a new clone refused as a directory not
+  empty, is finished by the next clone of that ref
+  (`a_clone_killed_early_is_finished_by_the_next_clone`).
+- **Back from another ref, a workspace took what it had fetched for its own.** Pointed at `alt`
+  and back at `main`, a workspace asked where it stood as if it had never seen `main`, and all
+  above the commit the server found was "made here": another writer's c1, alt's x1 and alt's
+  copies of its own commits. Its push folded them into one commit on main (c1's message twice,
+  the second with none of its change), its own w1, on main already, was merged with itself, and
+  in a view of `y/` a commit of alt's outside the view could never be sent. The first push to
+  `alt` had carried main's c1 there the same way. A workspace now keeps where it last stood on
+  each ref it leaves and stands there again when it comes back; commits above its place on a
+  ref that are of the history it last saw of another are refused with the ways on, and a sync's
+  line in its log no longer passes for a commit made here
+  (`a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own`). Carrying another
+  ref's commits over is written down in `docs/limitations.md` as not done.
+- **`nv pending --wait` said "committed" of an edit on disk nothing had recorded.** With no
+  watcher, it answered for what was recorded, not for what was on disk as `docs/agents.md` says.
+  Unwatched, it now looks at the files once settled and names what is not recorded
+  (`waiting_unwatched_says_what_on_disk_is_not_recorded`).

@@ -31,7 +31,6 @@ use crate::store::{Kind, Store};
 use crate::textdiff;
 use crate::workspace::{self, Workspace};
 use crate::{Id, hex, unhex};
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -8160,7 +8159,7 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
     }
     [key, value] if !has(args, "--get") && settable(key) => {
       let mut file = std::fs::File::options().append(true).create(true).open(repo.meta("git-config")).map_err(|e| e.to_string())?;
-      writeln!(file, "{key}={value}").map_err(|e| e.to_string())?;
+      crate::append_whole(&mut file, format!("{key}={value}\n").as_bytes()).map_err(|e| e.to_string())?;
     }
     [key, _] => {
       return unsupported(format_args!(

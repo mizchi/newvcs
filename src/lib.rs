@@ -215,6 +215,18 @@ pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()
   })
 }
 
+/// Append a record to a log opened for appending, by the one process that may append to it at
+/// the time: all of it or none. A write that fails part-way (a full disk) is cut back to where
+/// it began, so that the next record is not read as the end of the torn one (twenty-ninth round:
+/// the workspace's index read a path nobody had out of such a pair).
+pub fn append_whole(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+  use std::io::Write;
+  let start = file.metadata()?.len();
+  file.write_all(bytes).inspect_err(|_| {
+    let _ = file.set_len(start);
+  })
+}
+
 /// Where a file is written before it is renamed into `path`: beside it, under a name of this
 /// process. In a workspace's `.nv`, what killed processes left under such names is cleared first.
 pub(crate) fn temporary_for(path: &std::path::Path) -> std::path::PathBuf {

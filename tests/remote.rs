@@ -7389,3 +7389,95 @@ fn a_flattened_push_that_landed_unheard_is_caught_up_with_before_the_next() {
   assert_eq!(log.matches("Merge side").count(), 1, "{log}");
   assert!(log.starts_with("s\nm\nafter\nafter\n"), "{log}");
 }
+
+/// Twenty-ninth round: a workspace that follows another ref for a while takes, back on the first,
+/// nothing it fetched from either ref for a commit made here. Asked where it stood on `alt`, a
+/// workspace of `main` took main's commits alt did not have for its own: its push carried another
+/// writer's c1 to alt under c1's message; back on main, alt's copies (x1, c1 again, its own w1
+/// under alt's id) were "4 commits made here", folded into one and pushed, and its own w1, on main
+/// already, was merged with itself. A commit it stands on that came from the ref it left is
+/// refused with the ways on; what it made itself goes where it is pushed; and back on main it
+/// stands where it last stood there.
+#[test]
+fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
+  let Some((root, url)) = shared_file("back-from-alt") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  let log = |name: &str| run(&format!("rm -rf o && $NV clone {url} {name} o >/dev/null && $NV git -C o log --format=%s && rm -rf o"));
+  run(&format!(
+    "$NV git init -q -b main a && mkdir a/x a/y && echo x > a/x/f && echo y > a/y/g && $NV commit a first >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 \
+     && $NV clone {url} main v >/dev/null && $NV clone {url} main x >/dev/null && $NV remote x {url} alt >/dev/null && $NV push x >/dev/null 2>&1 \
+     && mkdir x/z && echo z > x/z/h && $NV commit x x1 >/dev/null && $NV push x >/dev/null 2>&1 \
+     && $NV clone {url} main c >/dev/null && echo c1 >> c/x/f && $NV commit c c1 >/dev/null && $NV push c >/dev/null 2>&1"
+  ));
+  // A commit made on what alt has goes there: v stood on main where alt began.
+  run(&format!("echo v1 > v/v.txt && $NV commit v v1 >/dev/null && $NV remote v {url} alt >/dev/null && $NV push v"));
+  assert_eq!(log("alt"), "v1\nx1\nfirst\n");
+  // w has main's c1, which alt does not: its push to alt is refused, and says why and what to do.
+  run(&format!("$NV clone {url} main w >/dev/null && echo w1 >> w/y/g && $NV commit w w1 >/dev/null && $NV remote w {url} alt >/dev/null"));
+  let (code, said) = script(&root, "$NV push w");
+  assert_ne!(code, 0, "{said}");
+  assert!(
+    said.contains("c1") && said.contains("`main`") && !said.contains("w1 (") && said.contains("nv remote") && said.contains("nv clone"),
+    "{said}"
+  );
+  let (code, said) = script(&root, "$NV sync w");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(log("alt"), "v1\nx1\nfirst\n", "nothing of main's went to alt");
+  // Back on main, it stands where it last stood there, and pushes what it made.
+  let said = run(&format!("$NV remote w {url} main >/dev/null && $NV pending w && $NV push w"));
+  assert!(said.contains("w1") && !said.contains("x1"), "{said}");
+  assert_eq!(log("main"), "w1\nc1\nfirst\n");
+  // Having pushed w1 to main, it goes to alt and is refused there; back on main its next commit
+  // goes on top of its own w1, which is no one else's change to merge with.
+  run(&format!("$NV remote w {url} alt >/dev/null && echo w2 >> w/y/g && $NV commit w w2 >/dev/null"));
+  let (code, said) = script(&root, "$NV sync w");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("w1") && said.contains("c1"), "{said}");
+  let said =
+    run(&format!("$NV remote w {url} main >/dev/null && echo w3 >> w/y/g && $NV commit w w3 >/dev/null && $NV sync w && $NV push w"));
+  assert!(!said.contains("both") && !said.contains("same files"), "{said}");
+  assert_eq!(run("cat w/y/g"), "y\nw1\nw2\nw3\n");
+  assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
+  // v, which pushed v1 to alt, stands on alt's x1: back on main, that is refused too.
+  let (code, said) = script(&root, &format!("$NV remote v {url} main >/dev/null && $NV push v"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("x1") && said.contains("`alt`"), "{said}");
+  assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
+}
+
+/// Twenty-ninth round: a clone killed before it had the ref's commit left a directory a new clone
+/// refused as not empty, with nothing said of what to do. A clone of the same ref finishes it,
+/// wherever it was stopped; a workspace made by `nv init` is not taken for one, and is told how
+/// to take the ref.
+#[test]
+fn a_clone_killed_early_is_finished_by_the_next_clone() {
+  let Some((root, url)) = shared_file("clone-killed-early") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo one > a/a.txt && mkdir a/d && echo two > a/d/b.txt && $NV commit a first >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null"
+  ));
+  for point in ["remote-set", "arrive-noted", "arrive-written"] {
+    let target = format!("c-{point}");
+    let (code, said) = script(&root, &format!("NV_DIE_AT={point} $NV clone {url} main {target}"));
+    assert_ne!(code, 0, "{point}: {said}");
+    let said = run(&format!("$NV clone {url} main {target} && cat {target}/a.txt {target}/d/b.txt && $NV status {target}"));
+    assert!(said.contains("one\ntwo\n") && !said.contains("\nM ") && !said.contains("\nA "), "{point}: {said}");
+  }
+  for point in ["remote-set", "arrive-noted", "arrive-written"] {
+    let said = run(&format!("echo {point} > c-{point}/{point}.txt && $NV commit c-{point} c >/dev/null && $NV push c-{point}"));
+    assert!(said.contains("pushed 1 commit"), "{point}: {said}");
+  }
+  let (code, said) = script(&root, &format!("$NV git init -q -b main e && $NV clone {url} main e"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(&format!("nv remote e {url} main")), "{said}");
+}

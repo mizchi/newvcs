@@ -164,6 +164,17 @@
   A ref whose commits have two parents would need the server to hold
   lines beside the ref's own. It does not, and it is decided that it will
   not: one line is what lets the server put a push on a newer tip.
+- A workspace follows one ref at a time, and takes nothing of another ref's
+  with it when it is pointed at a second (`nv remote <dir> <url> <ref>`).
+  Where its commits stand on commits it fetched from the ref it left that
+  the new one does not have (another writer's, or the server's copies of
+  its own), a sync or a push there is refused, naming them and the ways
+  on: following the ref they came from again, or a workspace of the new
+  ref (`nv clone`) with what is its own brought over as files. Carrying
+  them would merge one ref into the other, and a ref takes a push as the
+  pusher's own work; a sync would make them again on the tip as made here
+  (twenty-ninth round). What a workspace made on what the new ref has goes
+  there as usual, and back on a ref it left it stands where it last stood.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,

@@ -468,7 +468,27 @@ impl Workspace {
     if elsewhere && let Some(id) = landed_apart_commit(self) {
       note_landed_apart(self, &id)?;
     }
-    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), None, 0);
+    // Where it stood on the ref it leaves is kept, and where it last stood on the ref it goes to
+    // is where it stands there again, if its commit still stands on that (`remote::find_place`
+    // asks anew where it does not). Twenty-ninth round: back from another ref, the workspace
+    // asked where it stood as if it had never seen the ref, and took what it had fetched from
+    // either ref for commits made here.
+    let mut seen = refs_seen(self);
+    let mut back = (None, 0);
+    if elsewhere {
+      if let (Some(old_url), Some(old_name), Some(pushed)) = (&self.remote, &self.remote_ref, self.pushed) {
+        seen.retain(|(u, n, _, _)| (u, n) != (old_url, old_name));
+        seen.push((old_url.clone(), old_name.clone(), pushed, self.seq));
+      }
+      if let Some((_, _, pushed, seq)) = seen.iter().find(|(u, n, _, _)| (u.as_str(), n.as_str()) == (url, name)) {
+        back = (Some(*pushed), *seq);
+      }
+      if seen.iter().all(|(u, n, _, _)| !u.contains(char::is_whitespace) && !n.contains(char::is_whitespace)) {
+        let text: String = seen.iter().map(|(u, n, id, seq)| format!("{} {seq} {u} {n}\n", hex(id))).collect();
+        crate::write_whole(&self.root.join(META).join(REFS_SEEN), text)?;
+      }
+    }
+    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), back.0, back.1);
     self.save()?;
     crate::limits::die_at("remote-set");
     if elsewhere {
@@ -595,7 +615,7 @@ impl Workspace {
   /// nothing names. A record is one write; a kill can still tear the last one, and the next
   /// record then starts on a line of its own, leaving the torn one to name nothing.
   pub(crate) fn log(&self, what: &str, id: &Id) -> Result<()> {
-    use std::io::{Read, Seek, Write};
+    use std::io::{Read, Seek};
     let path = self.root.join(META).join("oplog");
     let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
     let mut record = format!("{} {what} {}\n", now_nanos() / 1_000_000, hex(id));
@@ -603,7 +623,7 @@ impl Workspace {
     if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
       record.insert(0, '\n');
     }
-    file.write_all(record.as_bytes()).map_err(|e| e.to_string())
+    crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
   }
 
   /// The log on the disk, what was appended to it so far: before a file that is about to name
@@ -746,7 +766,6 @@ impl Workspace {
   /// Note paths to be looked at by the next command that trusts reported writes: ones nv knows of
   /// itself (they were recorded and are no longer), which need not be paths a writer may report.
   pub(crate) fn note(&self, paths: &[Vec<u8>]) -> Result<()> {
-    use std::io::Write;
     if paths.is_empty() {
       return Ok(());
     }
@@ -761,7 +780,7 @@ impl Workspace {
       if !same_file(&file, &journal) {
         continue;
       }
-      return file.write_all(&all).map_err(|e| e.to_string());
+      return crate::append_whole(&mut file, &all).map_err(|e| e.to_string());
     }
   }
 
@@ -3398,6 +3417,25 @@ pub(crate) fn note_landed_apart(ws: &Workspace, id: &Id) -> Result<()> {
   crate::write_durable(&landed_apart(ws), format!("{} {url} {name}\n", hex(id)))
 }
 
+/// Where the workspace last stood on each ref it has left: its tip as last seen there, and its
+/// position (`<id> <seq> <url> <ref>` a line).
+const REFS_SEEN: &str = "refs-seen";
+
+/// The refs the workspace has left, each with where it last stood on it.
+pub fn refs_seen(ws: &Workspace) -> Vec<(String, String, Id, u64)> {
+  let text = std::fs::read_to_string(ws.root.join(META).join(REFS_SEEN)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| {
+      let mut words = line.split(' ');
+      let id = words.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())?;
+      let seq = words.next()?.parse().ok()?;
+      let (url, name) = (words.next()?.to_string(), words.next()?.to_string());
+      words.next().is_none().then_some((url, name, id, seq))
+    })
+    .collect()
+}
+
 /// The server and the ref the workspace follows, as `landed_apart` names them.
 fn followed(ws: &Workspace) -> (&str, &str) {
   (ws.remote.as_deref().unwrap_or("-"), ws.remote_ref.as_deref().unwrap_or("-"))
@@ -3704,12 +3742,11 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   store.flush()?;
   // Named only once the bytes it names are in the store.
   if !as_written.is_empty() {
-    use std::io::Write;
     std::fs::File::options()
       .append(true)
       .create(true)
       .open(as_written_note(ws))
-      .and_then(|mut file| file.write_all(&as_written))
+      .and_then(|mut file| crate::append_whole(&mut file, &as_written))
       .map_err(|e| e.to_string())?;
   }
   ws.log("snapshot", &id)?;
@@ -3935,8 +3972,7 @@ fn outlived_notes<'a>(ws: &Workspace, found: impl IntoIterator<Item = (&'a [u8],
     }
   }
   if !back.is_empty() {
-    use std::io::Write;
-    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| file.write_all(&back));
+    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| crate::append_whole(&mut file, &back));
   }
 }
 
@@ -7624,6 +7660,65 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   {
     return Err(format!("{} is inside {}: a fork goes beside the workspace, not in it", to.display(), from.display()));
   }
+  // The copy is made in a directory of this process's own beside the target, which says what it
+  // is before anything is copied into it, and is put in the target's place whole once it is a
+  // workspace: a kill leaves no target, and what it left beside it is removed by the next fork
+  // made there (twenty-ninth round: killed while it linked the store's files, a fork left a
+  // workspace whose store was not one, and the next fork said only that it existed).
+  let (parent, name) = match (to.parent(), to.file_name()) {
+    (Some(parent), Some(name)) => (if parent.as_os_str().is_empty() { Path::new(".") } else { parent }.to_path_buf(), name.to_os_string()),
+    _ => return Err(format!("{} is no directory a fork can be made in", to.display())),
+  };
+  let own = match name.to_str() {
+    Some(text) if text.len() <= 200 => format!(".{text}.nv-fork-"),
+    _ => format!(".nv-fork-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16]),
+  };
+  let clear = |beside: &Path| {
+    let says = beside.join(FORKING);
+    if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
+      && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file())
+    {
+      let files = beside.join("files");
+      // Its modes were copied with it, and may not let it be removed.
+      if std::fs::symlink_metadata(&files).is_ok() {
+        let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(&files).status();
+        let _ = std::fs::remove_dir_all(&files);
+      }
+      // The note last: killed here, what is left still says what it is.
+      let _ = std::fs::remove_file(&says);
+    }
+    // Only where nothing is in it, which is all `remove_dir` removes.
+    let _ = std::fs::remove_dir(beside);
+  };
+  let me = std::process::id();
+  for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+    let left = entry.file_name();
+    let whose = left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok());
+    if whose.is_some_and(|pid| pid == me || process_gone(pid)) {
+      clear(&entry.path());
+    }
+  }
+  let beside = parent.join(format!("{own}{me}"));
+  std::fs::create_dir(&beside).map_err(|e| format!("cannot create {}: {e}", beside.display()))?;
+  let made = std::fs::write(beside.join(FORKING), format!("a fork of {}\n", from.display()))
+    .map_err(|e| format!("cannot write {}: {e}", beside.join(FORKING).display()))
+    .and_then(|()| fork_into(from, &opened, &beside.join("files")))
+    .and_then(|()| {
+      crate::limits::die_at("fork-made");
+      if std::fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{} already exists", to.display()));
+      }
+      std::fs::rename(beside.join("files"), to).map_err(|e| format!("cannot put the fork at {}: {e}", to.display()))
+    });
+  clear(&beside);
+  made
+}
+
+/// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
+const FORKING: &str = "forking";
+
+/// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
+fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
   // The index goes along with the files. It is brought up to date first, with nobody else at the
   // workspace: an edit the index has not seen would otherwise be, in the fork, an edit nobody can see.
   let differing = {
@@ -7641,15 +7736,12 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let cloned = {
-      let _ = &opened;
+      let _ = opened;
       clone_tree(from, to)
     };
+    // Half a copy is taken away with the directory it was made in.
     if let Err(e) = cloned {
-      // Half a copy with nv's directory in it would pass for a workspace: taken away, its modes
-      // first, which were copied with it and may not let it be.
-      let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(to).status();
-      let _ = std::fs::remove_dir_all(to);
-      return Err(format!("cannot copy {} to {}: {e}", from.display(), to.display()));
+      return Err(format!("cannot copy {}: {e}", from.display()));
     }
     // A file changed in the original after that look, while the copy was being made, by a writer
     // that does not wait for nv's lock, may have been given back its size and its time: in the
