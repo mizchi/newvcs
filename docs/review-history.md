@@ -4441,3 +4441,97 @@ Not changed:
   adds, and under `core.autocrlf=input` writes a CRLF file staged as new back with LF as it puts
   back what it set aside. nv leaves the user's files (`docs/git.md`).
 - The `commit -m` value ending in `m` (case 135) was fixed before this round's fixes.
+
+### Beside Git (thirtieth round)
+
+One reviewer, beside Git (an adopted repository), with a random tester
+that ran nv's commands and Git's in one directory against a twin Git
+repository, and scripts for what it found. Of nine findings, seven are
+fixed, each with a test that failed first (`tests/colocated.rs`); one is
+fixed in part, and one is written down as not done.
+
+- **A hook that commits in another repository** (fixed in part). A
+  `post-commit` hook that commits in a mirror (`cd ../mirror && git add m
+  && git commit`) runs, under `nv commit`, with nv's own index as
+  `GIT_INDEX_FILE`, by its whole path: the mirror's `git add` staged its
+  file there, and nv made that index Git's. Git's index named a blob the
+  repository did not have, `git fsck` said so, and the next `git commit`
+  failed. Under `git commit` the hook is given `.git/index`, which in the
+  mirror is the mirror's. What Git gives each hook, measured on Git 2.43:
+  a plain commit gives every hook `.git/index`, unlocked; `-a`, `-i` and
+  `-o` give `pre-commit`, `prepare-commit-msg` and `commit-msg` the whole
+  path of `.git/index.lock` or `.git/next-index-<pid>.lock` with Git's
+  index locked; `post-commit` always gets `.git/index`, unlocked and
+  brought up to the commit (and the whole path given, where the user set
+  `GIT_INDEX_FILE`). nv's index now becomes Git's only once it names
+  nothing the repository lacks: what a hook staged after the commit stays
+  where its object is here, and goes back to the commit's where it is not
+  (`a_hook_that_stages_in_another_repository_leaves_gits_index_whole`).
+  The mirror's commit still fails under nv: see the next finding.
+- **A `post-commit` hook that stages in Git's own index** (`unset
+  GIT_INDEX_FILE; git add built.txt`; not done). nv holds Git's index
+  lock while Git runs the hook, and Git's index is not yet the commit's,
+  so the add is refused and its staging lost; under Git it stays. The
+  cause is the first finding's: the hook runs inside Git's commit, before
+  nv has made the commit's index Git's. Giving it what Git gives would
+  take either nv's staging in Git's own index before the commit exists,
+  which is the one thing that keeps a refused or killed publishing from
+  changing Git's index, or running `post-commit` apart from the commit,
+  and Git has no way to be told to leave one hook out (`core.hooksPath`
+  would reach every Git the other hooks start, in this repository and in
+  others). Written down in [Not done](limitations.md) and in
+  [Git](git.md).
+- **A job a hook leaves running held `nv commit` up.** A hook that starts
+  `(…) &` without sending its output elsewhere held the pipe the commit's
+  step read Git's errors from, and the step waited 5 s for its end
+  (`limits::GIT_HEARD_AFTER_IT_ENDED`, from the twenty-ninth round) on
+  every commit; `git commit` returns at once. What Git and its hooks say
+  now goes to two files with no name in `.nv`, read as they grow: what is
+  said on Git's errors is still shown as it comes, what Git printed is
+  all there once Git has ended, and nothing waits for the job, which
+  keeps the file it was given and is not stopped by a reader gone
+  (`a_job_a_hook_leaves_running_does_not_hold_up_the_commit`: 5.0 s
+  before, under 0.2 s after). The test of F8 (`log-held`), whose hook
+  leaves a process that commits once Git's lock goes, waits for that
+  commit now, where `nv commit` used to wait for it.
+- **ORIG_HEAD written over.** Where a `pre-commit` hook committed nv's
+  change itself, nv brought Git's index up to that commit with a `git
+  reset` of no paths, which writes ORIG_HEAD: the commit a merge had left
+  there, which `git reset --hard ORIG_HEAD` goes back to, was lost. It is
+  a reset of the paths now, of the index alone
+  (`a_commit_a_hook_made_leaves_orig_head_alone`).
+- **The pathspec variables.** With `GIT_LITERAL_PATHSPECS`,
+  `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS` or `GIT_ICASE_PATHSPECS`
+  set, `nv commit` of a new file failed: `git check-ignore` refuses any
+  magic. The Git commands nv runs to look no longer take them on; the
+  commit and its hooks do, as the sixteenth round wanted of
+  `GIT_LITERAL_PATHSPECS`
+  (`the_pathspec_variables_reach_the_hooks_and_not_nvs_own_git`).
+- **`nv pending` took Git's commits in**: after a raw `git commit` it
+  appended to the store and wrote `.nv/workspace`, `git-synced` and the
+  index's log. It now looks as `status` does, and says that Git has moved
+  (`pending_after_a_commit_of_gits_changes_nothing`). The test of an
+  amended commit (`an_amended_commit_the_ref_had_leaves_the_history_before_it_pushed`)
+  runs `nv reconcile` before `pending` for that reason.
+- **A panic with stderr not writable.** `nv commit 2>/dev/full`, with a
+  path to say it held back, ended 101 and made no commit: the warning was
+  `eprintln!`, which panics. It is said through `output` now, where a
+  write that fails is how the command ends: exit 2, the commit made
+  (`a_warning_that_cannot_be_written_is_how_the_commit_ends_not_a_panic`).
+  The runner of the conditions, whose output is a file that may be full,
+  says what it says the same way, and no longer can panic.
+- **`GIT_INDEX_FILE` left unread.** Beside Git, `nv commit` committed from
+  and changed `.git/index` whatever the variable named. It is refused now,
+  before anything is touched, where it names another index and `GIT_DIR`
+  names no other repository (a hook of another repository, which names
+  both, is left to it, as the fifth round wanted)
+  (`an_index_the_environment_names_is_refused_beside_git`).
+- **What a killed commit left was misnamed.** `nv check` called nv's own
+  commit, made by a step whose command was killed, "Git moved"; `nv
+  status` listed the change against the commit before it without saying
+  why; neither named a lock on Git's index such a publishing leaves. Each
+  says what it is now (`what_a_killed_commit_left_is_said_for_what_it_is`).
+- Measured against the binary before the round on 20,000 files under load
+  (`docs/performance.md`): `nv commit --recorded` 3.5% slower on average
+  over four rounds, inside the noise between them, `--tracked` and `nv
+  status` unmoved.

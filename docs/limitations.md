@@ -39,6 +39,23 @@
   `git pull` beside Git) is not held, and runs as a `Makefile` would, for
   whoever works in the directory. Git runs nothing a repository brings.
 
+- Beside Git, a `post-commit` hook does not see what it sees after
+  `git commit` (thirtieth round). It is given nv's own index as
+  `GIT_INDEX_FILE`, not `.git/index`, and runs while nv still holds Git's
+  index lock and before Git's index is brought up to the commit: Git runs
+  the hook inside its commit, and nv makes Git's index the commit's only
+  once that commit has ended. A hook that stages into Git's own index
+  (`unset GIT_INDEX_FILE; git add built.txt`) is refused by the lock, and
+  its staging is lost; one that commits in another repository with the
+  index it was given (`cd ../mirror && git add m && git commit`) fails
+  there. What a hook stages in the index it was given is kept, and what
+  it stages there of another repository's objects is taken back before
+  that index becomes Git's. Doing as Git does would take staging nv's
+  paths in Git's own index before a commit exists, which is what keeps a
+  refused or killed commit from leaving Git's index changed, or running
+  `post-commit` apart from Git's commit, which Git cannot be told to leave
+  out.
+
 - Publishing a commit beside Git is two to four times slower than
   `git commit` (on a generated tree of 17,000 files, after Git's index
   stopped being written twice, 55–59 ms against Git's 24–27: see
