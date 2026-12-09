@@ -412,7 +412,12 @@ file, and the commits of others' it was settled against, as
 `Settled: README.md with 1a2b3c4 (Add a)`. Remade by `nv rebuild` or
 `nv publish`, a commit keeps the trailers of those it is made of. Nothing
 else in a history says that two writers' work met there, and a reader of
-it could not tell (`eval/commit-agents`, "Readers").
+it could not tell (`eval/commit-agents`, "Readers"). A fork or a copy that
+holds the commit as it was before it was settled knows the settled one for
+its own when it syncs: the same author, time and message but for the
+`Settled:` lines, the same changes but for the files they name, and in
+each of those every line its copy added still there and every line it
+took out gone. It is not put on the tip a second time (thirtieth round).
 
 A writer that runs no version control can still be told things by
 whoever supervises it: `nv tell <dir> <line>` leaves a line in that

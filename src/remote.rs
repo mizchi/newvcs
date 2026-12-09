@@ -2467,6 +2467,105 @@ fn merged_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bo
   Ok(true)
 }
 
+/// A commit's header and message without its `Settled:` lines, and the blank lines they leave at
+/// its end.
+fn without_settled(rest: &[u8]) -> Vec<u8> {
+  let mut kept: Vec<&[u8]> = rest.split(|b| *b == b'\n').filter(|line| !line.starts_with(b"Settled: ")).collect();
+  while kept.last().is_some_and(|line| line.is_empty()) {
+    kept.pop();
+  }
+  kept.join(&b'\n')
+}
+
+/// The contents of a commit's changes that differ from another's: what each path held below the
+/// first, the first's, the second's.
+type Differing = Vec<(Option<Id>, Id, Id)>;
+
+/// Whether `landed` is `own` made again by a writer who settled files a sync left with both
+/// versions (`nv commit` with no message, which adds a `Settled:` line for each), and pushed: the
+/// same header and message but for those lines, the same changes but for the files they name, and
+/// in each of those every line `own` added there still. A workspace forked before its parent
+/// settled the commit holds it as it was made (thirtieth round: the fork put it on the tip again,
+/// over the settled one, and a file only the parent wrote came back holding both versions). A
+/// commit of another writer's that is alike in all that holds this workspace's lines already.
+fn settled_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bool> {
+  let (own, landed) = (Commit::load(store, own)?, Commit::load(store, landed)?);
+  let settled: Vec<&[u8]> = landed.rest.split(|b| *b == b'\n').filter_map(|line| line.strip_prefix(b"Settled: ")).collect();
+  if settled.is_empty() || without_settled(&own.rest) != without_settled(&landed.rest) || own.changes.len() != landed.changes.len() {
+    return Ok(false);
+  }
+  let names = |path: &[u8]| settled.iter().any(|line| *line == path || line.strip_prefix(path).is_some_and(|rest| rest.starts_with(b" with ")));
+  let own_below = match own.parents.first() {
+    Some(parent) => root_of(store, parent)?,
+    None => None,
+  };
+  let mut differing: Differing = Vec::new();
+  for ((path, sent), (other, made)) in own.changes.iter().zip(&landed.changes) {
+    if path != other {
+      return Ok(false);
+    }
+    if sent == made {
+      continue;
+    }
+    let file = |e: &Option<Entry>| e.filter(|e| e.mode & MODE_KIND == MODE_FILE);
+    let (Some(sent), Some(made)) = (file(sent), file(made)) else { return Ok(false) };
+    if !names(path) {
+      return Ok(false);
+    }
+    let base = match own_below {
+      Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| e.mode & MODE_KIND == MODE_FILE).map(|e| e.id),
+      None => None,
+    };
+    differing.push((base, sent.id, made.id));
+  }
+  let mut missing: Vec<(Id, Option<Id>)> = Vec::new();
+  for (base, sent, made) in &differing {
+    for id in base.iter().chain([sent, made]) {
+      if store.get(id)?.is_none() && !missing.iter().any(|(m, _)| m == id) {
+        missing.push((*id, None));
+      }
+    }
+  }
+  if !missing.is_empty() {
+    fetch_contents(store, url, &missing)?;
+  }
+  let read = |store: &mut Store, id: &Id| -> Result<Vec<u8>> {
+    store.get(id)?.map(|bytes| bytes.to_vec()).ok_or_else(|| format!("the content {} is not in the store", hex(id)))
+  };
+  let count = |bytes: &[u8]| {
+    let mut counts: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+    for line in bytes.split(|b| *b == b'\n') {
+      *counts.entry(line.to_vec()).or_default() += 1;
+    }
+    counts
+  };
+  for (base, sent, made) in differing {
+    let base = match base {
+      Some(id) => read(store, &id)?,
+      None => Vec::new(),
+    };
+    let (sent, made) = (read(store, &sent)?, read(store, &made)?);
+    if [&base, &sent, &made].iter().any(|bytes| bytes.contains(&0)) {
+      return Ok(false);
+    }
+    let (base, sent, made) = (count(&base), count(&sent), count(&made));
+    let of = |counts: &std::collections::HashMap<Vec<u8>, usize>, line: &Vec<u8>| counts.get(line).copied().unwrap_or(0);
+    // What it added is there; and what it took out is not there as often as it was.
+    for (line, n) in &sent {
+      let added = n.saturating_sub(of(&base, line));
+      if added > 0 && of(&made, line) < added {
+        return Ok(false);
+      }
+    }
+    for (line, n) in &base {
+      if of(&sent, line) < *n && of(&made, line) >= *n {
+        return Ok(false);
+      }
+    }
+  }
+  Ok(true)
+}
+
 /// Whether the `.gitattributes` files of a tree give `path` the union merge. A rules file is a
 /// regular file: a link is none, nor is what it leads to read.
 fn union_in_tree(store: &mut Store, tree: Option<Id>, path: &[u8]) -> Result<bool> {
@@ -2567,6 +2666,7 @@ fn arrive_from(
               let landed_with = root(store, Some(candidate))?;
               differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
             })
+            || settled_from(store, url, own, &candidate)?
         } {
           matched = Some((*own, candidate));
           count += 1;

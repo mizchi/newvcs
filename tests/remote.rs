@@ -3244,7 +3244,8 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
 /// pushes it, the other syncs and settles the same file for a commit of its own after it. The
 /// copy's commit, its version of the file being what the ref has now, holds nothing: it goes, as
 /// Git's rebase drops a commit its settling left empty, and is not on the ref twice under one
-/// message (twenty-eighth round).
+/// message (twenty-eighth round). Since the thirtieth, the settled commit is known for the copy's
+/// own, and there is nothing to settle again.
 #[test]
 fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
   if std::env::var("NV_SERVER").is_err() {
@@ -3256,8 +3257,9 @@ fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
   sh(&root, "cp -a w1 w3");
   run("w2", "perl -pi -e 's/^2$/B2/' a.txt && $NV commit . msg-b >/dev/null && $NV push . >/dev/null");
   run("w1", "$NV sync . >/dev/null; printf '1\\nA2\\nB2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . >/dev/null && $NV push . >/dev/null");
-  run("w3", "perl -pi -e 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . >/dev/null");
-  let (code, said) = run("w3", "printf '1\\nA2\\nB2\\n3\\n4\\nF5\\n6\\n' > a.txt && $NV commit . && $NV push .");
+  // The copy knows the settled commit for its copy of msg-C (thirtieth round: it settled the
+  // file again, and the commit its settling left empty was dropped): msg-F goes on top clean.
+  let (code, said) = run("w3", "perl -pi -e 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . && $NV push .");
   assert_eq!(code, 0, "{said}");
   let (_, log) = run("w3", "$NV git log --format=%s");
   assert_eq!(log, "msg-F\nmsg-C\nmsg-b\ninit\n", "{said}");
@@ -7625,4 +7627,45 @@ fn a_state_on_what_an_undone_sync_brought_is_not_gone_back_to() {
   let (code, pending) = run("w2", "$NV commit . 'adds fb' >/dev/null && $NV pending .");
   assert_eq!(code, 0, "{pending}");
   assert!(pending.contains("fb") && !pending.contains("fa"), "{pending}");
+}
+
+/// Thirtieth round: a fork holds a commit its parent had not pushed; the parent's push of it is
+/// refused, its sync leaves a file with both versions, and it settles the file, which makes the
+/// commit again with a `Settled:` line, and pushes. The fork's sync took its copy of the commit
+/// for one of its own still to put on the tip, and replayed it over the settled one: a file only
+/// the parent wrote came back holding both versions, and the settled file offered the third
+/// writer's line as "theirs" against an empty "yours". The settled commit is the fork's own,
+/// landed: the same message and author, the `Settled:` lines apart; the same changes, but for the
+/// files those lines name, where every line the commit added is there still.
+#[test]
+fn a_fork_knows_the_commit_its_parent_settled_and_pushed_for_its_own() {
+  let Some((root, url)) = shared_file("fork-settled") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    (code, said)
+  };
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main a && echo notes > a/notes.txt && $NV commit a init >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 && $NV clone {url} main x >/dev/null \
+     && echo 'f v1' > a/f && echo \"a's note\" >> a/notes.txt && $NV commit a c1 >/dev/null && $NV fork a b >/dev/null \
+     && echo \"x's note\" >> x/notes.txt && $NV commit x 'x note' >/dev/null && $NV push x >/dev/null 2>&1"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV push a");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("$NV sync a");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run(
+    "sed -i '/^[<=>]\\{7\\}/d' a/notes.txt && $NV commit a >/dev/null && echo 'f v2' > a/f && $NV commit a c2 >/dev/null \
+     && $NV push a >/dev/null 2>&1 && echo \"b's own\" > b/fb && $NV commit b \"b's own\" >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync b");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("cat b/f").1, "f v2\n");
+  let notes = run("cat b/notes.txt").1;
+  assert!(notes.contains("x's note") && notes.contains("a's note") && !notes.contains("<<<<<<<"), "{notes}");
+  let (code, pending) = run("$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("b's own") && !pending.contains(" c1 "), "{pending}");
 }
