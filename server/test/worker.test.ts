@@ -68,7 +68,7 @@ function server() {
   };
   const ask = (path: string, init: RequestInit & { key?: string } = {}) =>
     worker.fetch(new Request(`http://server${path}`, { ...init, headers: { authorization: `Bearer ${init.key ?? ADMIN}` } }) as never, env as never) as Promise<Response>;
-  return { ask, calls, largest, handed, returned, watch, reads: () => reads };
+  return { ask, calls, largest, handed, returned, watch, reads: () => reads, object: (name: string) => env.REPO.get(name) as unknown as InstanceType<typeof Repo> };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -683,4 +683,87 @@ test("a key taken back while its adoption is taken in parts lands between them, 
   // The top was not taken in: a directory that names it is refused as one not handed over.
   const above = tree([["p", 0o40000, treeId(trees[2]!)]]);
   assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(above) })).status, 400);
+});
+
+test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {
+  // Round 30: a repository was made under a name with a NUL, a line end, a space, a zero-width
+  // space, a quote, a backslash or 3,000 letters in it, and `qé` and `qe` with a combining accent
+  // were two repositories, as `Q` and `q` would be, where a file system or a person takes them for one.
+  const { ask, calls } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  const push = (name: string) => ask(`/${name}/push/main?after=0`, { method: "POST", body: frame(first, content) });
+  const refused = [
+    "o/q%00",
+    "o/q%0A",
+    "o/q%20",
+    "o/q%E2%80%8B",
+    "o/q%C3%A9",
+    "o/qe%CC%81",
+    "o/q%22",
+    "o/q%5C",
+    "%00/q",
+    `o/${"l".repeat(101)}`,
+    "o/-q",
+    "o/.q",
+    "o/q.",
+    "o/a..b",
+    "o/Q",
+    "O/q",
+    "o/q%3A",
+  ];
+  for (const name of refused) {
+    calls.clear();
+    const pushed = await push(name);
+    assert.equal(pushed.status, 400, `${name}: ${await pushed.clone().text()}`);
+    assert.match(((await pushed.json()) as { error: string }).error, /lowercase/);
+    assert.equal((await ask(`/${name}/refs/main`)).status, 400, name);
+    assert.deepEqual([...calls.keys()].filter((k) => k !== "inUse"), [], `${name}: the repository was asked`);
+  }
+  for (const name of ["o/q", "o_1/a.b-c_d", `${"a".repeat(100)}/${"b".repeat(100)}`, "0/9-"]) {
+    const pushed = await push(name);
+    assert.equal(pushed.status, 200, `${name}: ${await pushed.clone().text()}`);
+  }
+  // Nor is anything taken over from a repository named so.
+  const adopted = await ask("/o/q/adopt/trees?from=/o/Q", { method: "POST", body: frame(tree([["a", 0o100644, blobIdOf(content)]])) });
+  assert.equal(adopted.status, 400, await adopted.clone().text());
+});
+
+test("a repository made before names were held to these rules, in letters of either case, is still reached by its name", async () => {
+  // A repository that is in use is not turned away for a name it was given when names were not
+  // checked: its writers would lose it. Only a new one is held to lowercase.
+  const { ask, object } = server();
+  assert.equal(await object("Legacy/Name").grant("w", "0".repeat(64), "write"), null);
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  const pushed = await ask("/Legacy/Name/push/main?after=0", { method: "POST", body: frame(first, content) });
+  assert.equal(pushed.status, 200, await pushed.clone().text());
+  assert.equal((await ask("/Legacy/Name/refs/main")).status, 200);
+  // Its other spellings are other names, and new: refused.
+  assert.equal((await ask("/legacy/Name/refs/main")).status, 400);
+  assert.equal((await ask("/LEGACY/NAME/refs/main")).status, 400);
+  // And one that was never used is not one in use because it was asked about.
+  assert.equal((await ask("/Never/Used/refs/main")).status, 400);
+  assert.equal((await ask("/Never/Used/refs/main")).status, 400);
+});
+
+test("a parameter is said once, and a push carries as many commits as it says", async () => {
+  // Round 30: `commits=1&commits=5000` was a push of one commit (the first was read) and
+  // `commits=5000&commits=1` was refused as too many; `after=1&after=0` read the first. A push
+  // that said `commits=4096` and carried one commit was answered "a push carries a commit".
+  const { ask } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const second = commit(idOf(first), [["b", content]]);
+  for (const query of ["commits=1&commits=5000", "commits=5000&commits=1", "after=1&after=0&commits=1", "commits=1&z=1&z=0"]) {
+    const answer = await ask(`/o/r/push/main?${query.includes("after") ? "" : "after=1&"}${query}`, { method: "POST", body: frame(second) });
+    assert.equal(answer.status, 400, `${query}: ${await answer.clone().text()}`);
+    assert.match(((await answer.json()) as { error: string }).error, /once/, query);
+  }
+  assert.equal((await ask("/o/r/since/main?after=1&after=0")).status, 400);
+  const short = await ask("/o/r/push/main?after=1&commits=4096", { method: "POST", body: frame(second) });
+  assert.equal(short.status, 400);
+  assert.match(((await short.json()) as { error: string }).error, /commits=4096.*1/);
+  assert.equal((await (await ask("/o/r/refs/main")).json() as { seq: number }).seq, 1);
 });

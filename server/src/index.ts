@@ -1016,6 +1016,24 @@ function adminHash(admin: string): Promise<string> {
   return adminHashed.hash;
 }
 
+/// An owner's or a repository's name: 1 to 100 lowercase letters, digits, `.`, `_` and `-`,
+/// starting with a letter, a digit or `_`, not ending with `.`, with no `..`. Nothing in it is
+/// folded or normalized into anything else, by a file system or a person (round 30: a name with a
+/// NUL, a line end, a zero-width space or 3,000 letters in it made a repository, and `qé` and `qe`
+/// with a combining accent were two). A repository in use under a name of ASCII letters of either
+/// case, made before names were held to this, is still reached by it: only a new one is refused.
+const NAME_PART = /^[a-z0-9_](?:[a-z0-9_.-]{0,98}[a-z0-9_-])?$/;
+const OLD_NAME_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+const NAME_RULE =
+  "a repository is named /<owner>/<repo>, each 1 to 100 lowercase letters, digits, `.`, `_` and `-`, starting with a letter, a digit or `_`, not ending with `.`, with no `..`";
+function naming(owner: string, repository: string): "new" | "old" | null {
+  const parts = [owner, repository];
+  if (parts.some((part) => part.includes(".."))) return null;
+  if (parts.every((part) => NAME_PART.test(part))) return "new";
+  if (parts.every((part) => OLD_NAME_PART.test(part))) return "old";
+  return null;
+}
+
 /// Whether a key that may do `has` may do `needs`.
 
 export default {
@@ -1043,6 +1061,17 @@ export default {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
     if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<repo>/<operation>/<name>" }, 404);
+    const named = naming(owner, repository);
+    if (!named) return json({ error: NAME_RULE }, 400);
+    // Each parameter said once, but `under`, which names as many directories as a client sees:
+    // which of two a request meant is not the server's to guess (round 30: `commits=1&commits=5000`
+    // was a push of one commit, and `commits=5000&commits=1` was refused as too many).
+    const said_ = new Set<string>();
+    for (const key of url.searchParams.keys()) {
+      if (key === "under") continue;
+      if (said_.has(key)) return json({ error: `a parameter is said once, and \`${key.slice(0, 32)}\` is said more than once` }, 400);
+      said_.add(key);
+    }
     const name = `${owner}/${repository}`;
     // The generated binding type does not name the class behind it.
     const repos = env.REPO as unknown as DurableObjectNamespace<Repo>;
@@ -1123,6 +1152,9 @@ export default {
       const reading = async (stub: DurableObjectStub<Repo>) => who.admin || enough(await stub.may(who.hash), "read");
       // Who asks, as the repository's own writes ask again whether they still may: `null` for the server's key.
       const bearer = who.admin ? null : who.hash;
+      // A name a new repository may not have names one only where it is in use: asked of it
+      // once who asks is known, and without making it.
+      if (named === "old" && !(await repo.inUse())) return json({ error: NAME_RULE }, 400);
       if (what === "keys") {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
@@ -1174,7 +1206,9 @@ export default {
           // The commits of the push, oldest first, then the contents they name.
           const pushed = await body();
           const all = frames(pushed);
-          if (all.length < count) return json({ error: "a push carries a commit" }, 400);
+          if (all.length < count) {
+            return json({ error: `a push that says \`commits=${count}\` carries ${count} commits before its contents, and this one carries ${all.length} frames in all` }, 400);
+          }
           // Handed to the object as one value of frames, which crosses as its bytes: a view into the
           // request would take the whole request along, and a value for each commit cost more
           // than the commits (round 29: a push of 80,000 small commits, 15 MiB, made workerd hold
@@ -1310,12 +1344,14 @@ export default {
           // What is taken over from another repository is read from it: by a key that may.
           // Named as a repository is named, or not named: a source spelled some other way is not
           // taken for none (review of the keys: it went past this check, and was answered).
-          const named = url.searchParams.get("from");
-          const source = named?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
-          if (named !== null && (!source || source.split("/").some((part) => part === "." || part === ".."))) {
-            return json({ error: "`from` names the repository contents are taken over from: /<owner>/<repo>" }, 400);
-          }
-          if (source && !(await reading(repos.get(repos.idFromName(source))))) return json({ error: `this key may not read ${source}: nothing is taken over from it` }, 403);
+          const fromSaid = url.searchParams.get("from");
+          const source = fromSaid?.match(/^\/([^/]+)\/([^/]+)$/);
+          const sourceNamed = source ? naming(source[1]!, source[2]!) : null;
+          const sourceRefused = json({ error: `\`from\` names the repository contents are taken over from: ${NAME_RULE}` }, 400);
+          if (fromSaid !== null && !sourceNamed) return sourceRefused;
+          if (sourceNamed === "old" && !(await repos.get(repos.idFromName(`${source![1]}/${source![2]}`)).inUse())) return sourceRefused;
+          const from = source ? `${source[1]}/${source[2]}` : undefined;
+          if (from && !(await reading(repos.get(repos.idFromName(from))))) return json({ error: `this key may not read ${from}: nothing is taken over from it` }, 403);
           // Directories, as tree objects. The repository is handed them, and with them every
           // file below that it has already or that the repository `from` has: those change
           // hands as rows of a table, and no content moves. What neither has is named in the
@@ -1438,7 +1474,6 @@ export default {
           let missing = picked(files, await heldOf(repo, files), 0);
           let adopted = 0;
           const theirs: Spots[] = [];
-          const from = source;
           if (from && missing.length > 0) {
             const source = repos.get(repos.idFromName(from));
             // A file's content, not a directory: what the source repository was handed as one stays

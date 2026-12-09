@@ -230,6 +230,15 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.sql.exec("SELECT label, may, hash, made FROM keys ORDER BY label").toArray() as { label: string; may: May; hash: string; made: number }[];
   }
 
+  /// Whether anything was ever kept here: a ref, a key or a content. Asked without making the
+  /// tables, so that asking does not make a repository in use: the Worker asks it of a repository
+  /// whose name is no longer one a new repository may have (round 30).
+  inUse(): boolean {
+    const sql = this.ctx.storage.sql;
+    const tables = new Set(sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((r) => r.name));
+    return ["refs", "keys", "placed"].some((table) => tables.has(table) && sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length > 0);
+  }
+
   /// The paths of `mine` that changed after position `since`, or that a
   /// change after it sits above or below.
   private clashes(ref: string, mine: string[], since: number): string[] {
