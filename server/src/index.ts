@@ -131,9 +131,9 @@ const YIELD_EVERY = 1 << 20;
 
 /// How many bytes of directory paths a push names, each directory counted once in each commit that
 /// names it. The repository spells each one where the ref holds it, a row of its own: a path 500
-/// directories deep, each its own, is 250 KB of them in 1 KB (round 31: 2,000 such paths, 2 MB,
-/// were 500 MB of rows; 200 of them held the repository for 4.8 s). A tree of 400,000 files names
-/// about 3 MiB of them.
+/// directories deep, each its own, is 250 KB of them in 1 KB (round 31: 200 such paths, a push of
+/// 209 KB, were 50 MB of them and held the repository for 4.8 s on `cf dev`). A tree of 91,497
+/// files in 9,219 directories names 352 KiB of them.
 const DIR_BYTES_MAX = 16 << 20;
 
 /// The parameters each operation takes; any other is refused (round 31: `bogus=1` on a push, or
@@ -1383,7 +1383,8 @@ export default {
               const key = hex(id);
               if (!sentIds.has(key)) unsent.set(key, id);
             }
-            const lacking = await repo.lacks(framed(dirs), framed([...unsent.values()]));
+            // A push that sends all it names and sets no directory whole asks nothing.
+            const lacking = dirs.length > 0 || unsent.size > 0 ? await repo.lacks(framed(dirs), framed([...unsent.values()])) : null;
             if (lacking) return json({ error: lacking }, 400);
           }
           const sentOf = (c: Sent) => (c.raw === undefined ? c.stored : unpack(c.stored, c.raw)!);
