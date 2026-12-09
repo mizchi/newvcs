@@ -5390,6 +5390,7 @@ impl Standing {
       }
     }
     let _ = std::fs::remove_file(Self::pushing(ws));
+    let _ = std::fs::remove_file(Self::gone(ws));
     let id = |id: Option<Id>| id.map_or("-".to_string(), |id| hex(&id));
     crate::write_whole(&Self::file(ws), format!("{} {} {} {}\n", id(self.head), id(self.base), id(self.pushed), self.seq))
   }
@@ -5429,10 +5430,23 @@ impl Standing {
     text.split_whitespace().nth(4).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())
   }
 
-  pub(crate) fn forget(ws: &Workspace) {
+  /// No sync left to undo, and why, for the refusal to say (thirtieth round: after a sync that
+  /// brought nothing it said "has not synced since it was made, or has pushed since it last did").
+  pub(crate) fn forget(ws: &Workspace, why: &str) {
     let _ = std::fs::remove_file(Self::file(ws));
     let _ = std::fs::remove_file(ws.root.join(META).join("before-sync-staged"));
     let _ = std::fs::remove_file(Self::pushing(ws));
+    let _ = crate::write_whole(&Self::gone(ws), format!("{why}\n"));
+  }
+
+  fn gone(ws: &Workspace) -> PathBuf {
+    ws.root.join(META).join("before-sync-gone")
+  }
+
+  /// Why there is no catching-up to undo.
+  pub fn none_to_undo(ws: &Workspace) -> String {
+    let why = std::fs::read_to_string(Self::gone(ws)).ok().map(|why| why.trim().to_string()).filter(|why| !why.is_empty());
+    format!("there is no catching-up to undo: {}", why.unwrap_or_else(|| "this workspace has not synced since it was made".to_string()))
   }
 
   pub fn kept(ws: &Workspace) -> Option<Standing> {
@@ -5462,9 +5476,7 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
     not_unheard(ws, "undoing the last sync")?;
   }
   let Some(was) = Standing::kept(ws) else {
-    return Err(
-      "there is no catching-up to undo: this workspace has not synced since it was made, has pushed since it last did, or its last sync brought nothing".to_string(),
-    );
+    return Err(Standing::none_to_undo(ws));
   };
   let head = was.head.ok_or("before it caught up, this workspace had no commit to go back to")?;
   // Commits made since, or another branch gone to, are not part of that catching-up, and undoing
@@ -6377,9 +6389,7 @@ pub fn state_named(store: &mut Store, ws: &Workspace, spec: &str) -> Result<Id> 
     return ws.base.ok_or_else(|| "nothing has been published yet".to_string());
   }
   if spec == "before-sync" {
-    return Standing::kept(ws).and_then(|was| was.head).ok_or_else(|| {
-      "there is no catching-up to undo: this workspace has not synced since it was made, or has pushed since it last did".to_string()
-    });
+    return Standing::kept(ws).and_then(|was| was.head).ok_or_else(|| Standing::none_to_undo(ws));
   }
   if spec == "pushed" {
     // What a push landed is pushed, though the workspace has not caught up with it: setting the

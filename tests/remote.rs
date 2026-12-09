@@ -7706,3 +7706,36 @@ fn a_commit_fetched_from_one_ref_is_not_pending_for_another() {
   let pending = run("$NV pending a");
   assert!(!pending.contains("x1"), "{pending}");
 }
+
+/// Thirtieth round: a sync that brought something, then one that brought nothing; `before-sync`
+/// was refused, as it should be (the last sync is the empty one, and undoing it takes back
+/// nothing), but the refusal said "this workspace has not synced since it was made, or has pushed
+/// since it last did", neither of which was so. It says what happened.
+#[test]
+fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("empty-sync-undo");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("has not synced since it was made"), "{said}");
+  assert_eq!(run("w1", "echo a1 > fa && $NV commit . 'adds fa' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV sync .").0, 0);
+  for line in ["$NV restore . before-sync", "$NV since . before-sync"] {
+    let (code, said) = run("w2", line);
+    assert_ne!(code, 0, "{line}: {said}");
+    assert!(said.contains("brought nothing"), "{line}: {said}");
+    assert!(!said.contains("has not synced since it was made"), "{line}: {said}");
+  }
+  // Pushed since: said as that.
+  let (code, said) = run("w1", "echo a2 > fa2 && $NV commit . 'adds fa2' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run(
+    "w2",
+    "$NV sync . >/dev/null && echo b > fb && $NV commit . 'adds fb' >/dev/null && $NV push . >/dev/null && $NV restore . before-sync",
+  );
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("pushed since") && !said.contains("has not synced since it was made"), "{said}");
+}

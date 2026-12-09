@@ -1344,7 +1344,10 @@ fn push_on(
   let _ = std::fs::remove_file(workspace::landed_apart(ws));
   // What was pushed stands on what the last sync brought: there is no sync left to take back, and
   // none is offered (second pass: the push said `before-sync` undid it, which then had nothing).
-  workspace::Standing::forget(ws);
+  workspace::Standing::forget(
+    ws,
+    "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+  );
   done.synced.before = None;
   Ok(done)
 }
@@ -1667,7 +1670,10 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
       // while the note's removal was kept, the push's commits would be unpushed work to amend (a
       // review of mizchi/newvcs#46).
       ws.save_durable()?;
-      workspace::Standing::forget(ws);
+      workspace::Standing::forget(
+        ws,
+        "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+      );
       let _ = std::fs::remove_file(workspace::unheard(ws));
       return Ok(());
     }
@@ -1745,7 +1751,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     // before it is no longer the one to undo (seventeenth round: `before-sync` took back what that
     // one had brought). Unless it finished one a kill cut short, which is then the last.
     if finished.is_none() {
-      workspace::Standing::forget(ws);
+      workspace::Standing::forget(ws, "the last sync brought nothing, and so takes nothing back; the one before it is no longer the last");
     }
     return Ok(Synced::default());
   }
