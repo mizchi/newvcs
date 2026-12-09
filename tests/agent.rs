@@ -3279,3 +3279,22 @@ fn a_fork_killed_before_it_is_done_leaves_nothing_at_its_name() {
   );
   let _ = std::fs::remove_dir_all(&copy);
 }
+
+/// Twenty-ninth round: with nothing watching the workspace, `nv pending --wait` said "settled:
+/// what is recorded is committed" of a workspace with an edit on disk that was neither recorded
+/// nor committed; docs/agents.md says it says whether what is on disk is committed. Unwatched,
+/// it looks at the disk, and says what is there that is not recorded.
+#[test]
+fn waiting_unwatched_says_what_on_disk_is_not_recorded() {
+  let dir = workspace("wait-unwatched");
+  ok(
+    &dir,
+    "printf '[checks.unit]\\nrun = \"true\"\\ntimeout = 30\\n\\n[commit]\\neach = true\\n' > nv.toml && $NV commit . conditions >/dev/null && $NV trust . >/dev/null",
+  );
+  let waited = ok(&dir, "$NV pending . --wait");
+  assert!(waited.ends_with("settled: what is recorded is committed"), "{waited}");
+  ok(&dir, "echo 2 >> a.txt");
+  let waited = ok(&dir, "$NV pending . --wait");
+  assert!(!waited.contains("is committed"), "{waited}");
+  assert!(waited.contains("not recorded") && waited.contains("M a.txt") && waited.contains("nv snapshot"), "{waited}");
+}
