@@ -3297,10 +3297,14 @@ fn made_through(path: &Path) -> PathBuf {
 }
 
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.
-/// Tags become this repository's tags too, as Git has it.
+/// Tags become this repository's tags too, as Git has it. A ref another is in the way of is not
+/// made, and the fetch fails (exit 1) once it has made the others, as Git's does.
 fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
   let fetched = fetched(repo, say)?;
   fetched.write(&repo.store)?;
+  if fetched.refused {
+    return fatal(1, "");
+  }
   Ok(fetched.refs)
 }
 
@@ -3315,6 +3319,8 @@ struct Fetched {
   /// looked for, by another workspace on the store, stays, and is not said (a review of the
   /// thirty-first round's pull request). A pull whose merge is refused takes them back.
   tagged: Vec<(String, Id)>,
+  /// Whether a ref was not made for another in its way: the fetch has failed, as Git's has.
+  refused: bool,
 }
 
 impl Fetched {
@@ -3341,17 +3347,63 @@ impl Fetched {
   }
 }
 
+/// What a fetch says of one ref, in the order Git says it: the line it writes of a ref it
+/// updated (its mark, what became of it, the ref there and here, and why, where it says why), or
+/// an error it met, said as it is met.
+enum Said {
+  Line(char, String, String, String, Option<&'static str>),
+  Error(String),
+}
+
+/// The refs a clone made, which Git keeps packed until they are written again: `.nv/git-packed`,
+/// a line each of the id and the name. A ref in the way of a fetch is said with Git's hint about
+/// pruning where Git has it loose, and without where Git has it packed.
+type Packed = std::collections::HashSet<(Id, String)>;
+
+fn packed(repo: &Repo) -> Packed {
+  let text = std::fs::read_to_string(repo.meta("git-packed")).unwrap_or_default();
+  let read = |line: &str| {
+    let (id, name) = line.split_once(' ')?;
+    Some((crate::unhex(id).and_then(|b| Id::try_from(b).ok())?, name.to_string()))
+  };
+  text.lines().filter_map(read).collect()
+}
+
+/// A ref Git has taken out of its packed refs, deleted: made again, it is loose.
+fn unpacked(repo: &Repo, name: &str) -> Res<()> {
+  let Ok(text) = std::fs::read_to_string(repo.meta("git-packed")) else { return Ok(()) };
+  let kept: String =
+    text.lines().filter(|line| line.split_once(' ').is_none_or(|(_, packed)| packed != name)).map(|l| format!("{l}\n")).collect();
+  if kept.len() != text.len() {
+    crate::write_whole(&repo.meta("git-packed"), kept.as_bytes())?;
+  }
+  Ok(())
+}
+
+/// A ref that a fetch cannot make for the refs in its way (`here`, under `refs/`): Git's error,
+/// and whether one of those refs is loose to Git.
+fn in_the_way(repo: &Repo, packed: &Packed, here: &str) -> Option<(String, bool)> {
+  let found = repo.store.refs_in_the_way(here);
+  let first = found.first()?;
+  let loose = found.iter().any(|name| repo.store.read_ref(name).is_none_or(|id| !packed.contains(&(id, name.clone()))));
+  Some((format!("error: cannot lock ref 'refs/{here}': 'refs/{first}' exists; cannot create 'refs/{here}'"), loose))
+}
+
 /// The objects of a Git repository's branches and tags in the store, and what the fetch is to
-/// move here; said where `say` says so.
+/// move here; said where `say` says so. A ref with another in its way is not made, and said
+/// whatever `say` says, as Git says an error (thirty-second round: nv said the branch was new,
+/// and died of the system's "File exists" with exit 128, after a pull had merged).
 fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
   let Ok(origin) = std::fs::read_to_string(repo.meta("git-origin")) else {
     return fatal(128, "fatal: 'origin' does not appear to be a git repository");
   };
   let refs = import_refs(&mut repo.store, Path::new(origin.trim()))?;
-  // What each line Git writes of a ref it updates says: its mark, what became of it, the ref
-  // there and here, and why, where it says why.
-  let mut said: Vec<(char, String, String, String, Option<&str>)> = Vec::new();
+  let mut said: Vec<Said> = Vec::new();
   let (mut moved, mut tagged) = (Vec::new(), Vec::new());
+  let packed = packed(repo);
+  // Whether a ref was in the way, and whether one of those in the way is loose to Git.
+  let (mut refused, mut loose) = (false, false);
+  const UNABLE: Option<&str> = Some("unable to update local ref");
   // In the order of their names, as Git is told of them, after the one the branch here follows,
   // which Git takes first as the one to merge.
   let merged = repo.branch().and_then(|branch| repo.followed(&branch));
@@ -3377,13 +3429,21 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
           }
         };
         if ahead {
-          said.push((' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
+          said.push(Said::Line(' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
         } else {
-          said.push(('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
+          said.push(Said::Line('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
         }
       }
       Some(_) => {}
-      None => said.push(('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None)),
+      None => {
+        if let Some((error, is_loose)) = in_the_way(repo, &packed, &here) {
+          said.push(Said::Error(error));
+          said.push(Said::Line('!', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), UNABLE));
+          (refused, loose) = (true, loose || is_loose);
+          continue;
+        }
+        said.push(Said::Line('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None));
+      }
     }
     moved.push((here, *id));
   }
@@ -3400,15 +3460,26 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
     repo.store.flush()?;
   }
   for (name, id) in new {
+    if let Some((error, is_loose)) = in_the_way(repo, &packed, &format!("tags/{name}")) {
+      said.push(Said::Error(error));
+      said.push(Said::Line('!', "[new tag]".to_string(), name.clone(), name.clone(), UNABLE));
+      (refused, loose) = (true, loose || is_loose);
+      continue;
+    }
     if repo.store.compare_and_set_ref(&format!("tags/{name}"), None, *id)? {
       tagged.push((name.clone(), *id));
-      said.push(('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
+      said.push(Said::Line('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
     }
   }
-  if say && !said.is_empty() {
-    eprint!("{}", fetch_said(origin.trim(), &said));
+  // Where a ref in the way is loose to Git, it found it as a file where a directory had to be, or
+  // the other way, which it takes for a stale branch (`STORE_REF_ERROR_DF_CONFLICT`).
+  if loose {
+    said.push(Said::Error(
+      "error: some local refs could not be updated; try running\n 'git remote prune origin' to remove any old, conflicting branches".into(),
+    ));
   }
-  Ok(Fetched { refs, moved, tagged })
+  eprint!("{}", fetch_said(origin.trim(), &said, say));
+  Ok(Fetched { refs, moved, tagged, refused })
 }
 
 /// Whether `ancestor` is `from` or one of its ancestors: a walk back from `from` that stops once
@@ -3429,14 +3500,18 @@ fn reaches(store: &mut Store, from: Id, ancestor: Id) -> crate::Result<bool> {
   Ok(false)
 }
 
-/// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, then a
-/// line for each, the names of the refs there in a column as wide as the widest (and never under
-/// ten) of those whose line would fit in 80 columns (thirty-first round: nv said nothing).
-fn fetch_said(url: &str, said: &[(char, String, String, String, Option<&str>)]) -> String {
+/// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, before the
+/// first line, then a line for each, the names of the refs there in a column as wide as the
+/// widest (and never under ten) of those whose line would fit in 80 columns (thirty-first round:
+/// nv said nothing). Its errors as they were met, the lines only where `say` says so.
+fn fetch_said(url: &str, said: &[Said], say: bool) -> String {
   let columns = std::env::var("COLUMNS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(80);
   let column = said
     .iter()
-    .map(|(_, _, there, here, _)| (crate::width::of(there), crate::width::of(here)))
+    .filter_map(|said| match said {
+      Said::Line(_, _, there, here, _) => Some((crate::width::of(there), crate::width::of(here))),
+      Said::Error(_) => None,
+    })
     .filter(|(there, here)| 21 + there + 4 + here < columns)
     .map(|(there, _)| there)
     .fold(10, usize::max);
@@ -3447,14 +3522,28 @@ fn fetch_said(url: &str, said: &[(char, String, String, String, Option<&str>)]) 
     _ => url,
   };
   let summary = 2 * abbrev() + 3;
-  let mut text = format!("From {url}\n");
-  for (mark, what, there, here, why) in said {
-    let pad = column.saturating_sub(crate::width::of(there));
-    text.push_str(&format!(" {mark} {what:<summary$} {there}{:pad$} -> {here}", ""));
-    if let Some(why) = why {
-      text.push_str(&format!("  ({why})"));
+  let mut text = String::new();
+  let mut from_said = false;
+  for said in said {
+    match said {
+      Said::Error(error) => {
+        text.push_str(error);
+        text.push('\n');
+      }
+      Said::Line(..) if !say => {}
+      Said::Line(mark, what, there, here, why) => {
+        if !from_said {
+          text.push_str(&format!("From {url}\n"));
+          from_said = true;
+        }
+        let pad = column.saturating_sub(crate::width::of(there));
+        text.push_str(&format!(" {mark} {what:<summary$} {there}{:pad$} -> {here}", ""));
+        if let Some(why) = why {
+          text.push_str(&format!("  ({why})"));
+        }
+        text.push('\n');
+      }
     }
-    text.push('\n');
   }
   text
 }
@@ -3548,6 +3637,14 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   crate::write_whole(&root.join(".nv").join("git-origin"), origin.as_os_str().as_bytes())?;
   let mut repo = Repo::open(root)?;
   let refs = fetch(&mut repo, false)?;
+  // What Git's clone writes packed: origin's branches and the tags.
+  let packed: String = refs
+    .heads
+    .iter()
+    .map(|(name, id)| format!("{} remotes/origin/{name}\n", hex(id)))
+    .chain(refs.tags.iter().map(|(name, id)| format!("{} tags/{name}\n", hex(id))))
+    .collect();
+  crate::write_whole(&repo.meta("git-packed"), packed.as_bytes())?;
   // A copy of a repository on this machine is said to be done once it is made, and one of a
   // repository with no branch to be of an empty one before that.
   if refs.heads.is_empty() {
@@ -3596,6 +3693,12 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let ff_only = has(args, "--ff-only") || ff == Some("--ff-only");
   let fetched = fetched(&mut repo, !quiet(args))?;
+  // A fetch that could not make a ref fails, and Git's pull with it, before any merge: the refs
+  // it could make are made (thirty-second round: nv merged, and then died of the ref).
+  if fetched.refused {
+    fetched.write(&repo.store)?;
+    return fatal(1, "");
+  }
   let done = merged_by_pull(&mut repo, args, &fetched, rebase.is_some(), ff, ff_only);
   // Origin's branches move as Git moves them, whatever came of the merge, unless it is a merge nv
   // refuses: a refusal leaves everything as it was, and takes back the tags the fetch made.
@@ -8119,6 +8222,7 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
     (true, [name]) => {
       let Some(at) = repo.store.read_ref(&format!("tags/{name}")) else { return fatal(1, format!("error: tag '{name}' not found.")) };
       repo.store.delete_ref(&format!("tags/{name}"))?;
+      unpacked(&repo, &format!("tags/{name}"))?;
       println!("Deleted tag '{name}' (was {})", &repo.git_oid(&at)?[..abbrev()]);
     }
     _ => return unsupported(format_args!("tag {}", args.join(" "))),

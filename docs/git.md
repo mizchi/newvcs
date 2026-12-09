@@ -307,6 +307,14 @@ Where it is not Git even inside those commands:
   tag it could not take back is said, with exit 128. A pull that fails as
   Git's does, such as a diverged `pull --ff-only` (exit 128), moves
   `origin`'s branches and keeps the tags it fetched, as Git 2.43 does.
+  A ref a fetch would make where another is in the way (`x/y` where
+  there is an `x`, or the other way) is not made, as Git cannot lock it:
+  the others are, each is said in Git's words, and `fetch` and `pull`
+  exit 1, the pull merging nothing (thirty-second round: the pull
+  merged, and both died of the system's "File exists"). Git's hint about
+  pruning is said where the ref in the way is one Git keeps loose, not
+  where it is one a clone made and Git keeps packed; nv notes which those
+  are in `.nv/git-packed`.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)

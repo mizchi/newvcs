@@ -157,3 +157,4 @@
 156-what-git-says-as-its-configuration-has-it.sh
 157-what-git-names-when-it-refuses.sh
 158-a-look-git-does-not-write-down.sh
+159-a-ref-in-the-way-of-a-fetch.sh
