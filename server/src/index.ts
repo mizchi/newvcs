@@ -251,10 +251,14 @@ async function* stepsJson(steps: AsyncIterable<Step>, bare: (step: Step) => bool
   yield encoder.encode(tail === "{}" ? "]}" : `],${tail.slice(1)}`);
 }
 
-/// How many bytes `stepsJson` writes, of commits of these lengths and that `rest`.
+/// How many bytes `stepsJson` writes, of commits of these lengths and that `rest`. The tail is
+/// counted in the bytes it is written as, not in JavaScript's characters (thirtieth round: a path
+/// merged on the server and named `ché.txt` cut the answer a byte short, and the client could not
+/// read the answer to a push that had landed).
 const stepsJsonLength = (lengths: number[], rest: object) => {
   const tail = JSON.stringify(rest);
-  return '{"since":['.length + lengths.reduce((n, l) => n + l, 0) + Math.max(0, lengths.length - 1) + (tail === "{}" ? 2 : 2 + tail.length - 1);
+  const tailBytes = encoder.encode(tail).length;
+  return '{"since":['.length + lengths.reduce((n, l) => n + l, 0) + Math.max(0, lengths.length - 1) + (tail === "{}" ? 2 : 2 + tailBytes - 1);
 };
 
 /// The commits of `ref` after `after` and up to `upto`, a page at a time as they are taken, from

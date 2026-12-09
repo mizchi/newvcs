@@ -1839,6 +1839,55 @@ fn a_union_file_new_on_both_sides_is_merged_on_the_server_as_a_sync_merges_it() 
   assert_eq!(read("ann", "notes.log"), "bob 1\nann 1\nann 2\n");
 }
 
+/// Thirtieth round: the answer to a push the server merged was cut wrong where the merged path's
+/// name is not ASCII, and `nv push` said "the server's answer is not JSON" of a push that had
+/// landed. The length of the answer was worked out in characters of JavaScript's, not in bytes.
+#[test]
+fn a_push_merged_on_the_server_is_answered_whole_whatever_its_path_is_named() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-union-named");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/union-named-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src
+      printf 'start\n' > 'notes-é.log' && printf '*.log merge=union\n' > .gitattributes
+      git add -A && git commit -q -m seed && cd ..
+      for w in ann bob; do {nv} git clone -q src $w && {nv} remote $w {url} main; done
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run("ann", "printf 'ann\n' >> notes-é.log && $NV commit . 'Ann adds' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("bob", "printf 'bob\n' >> notes-é.log && $NV commit . 'Bob adds' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("merged on the server (merge=union)") && said.contains("notes-"), "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("bob/notes-é.log")).unwrap(), "start\nbob\nann\n", "the workspace has what landed");
+}
+
 /// Two writers who each add an entry to a list `.gitattributes` gives `merge=union` do not leave
 /// each other a conflict, nor a sync to make: the server merges the list as `nv sync` would, the
 /// push lands, and the conditions are run on what it made (rounds 2 and 3 of `eval/commit-agents`).
