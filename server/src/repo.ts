@@ -23,8 +23,8 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, hex, idOf, MAX_PATH, nameText, pathOk, refBeside } from "./commit.ts";
-import { entriesOf, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { type Commit, decode, encode, hex, idOf, MAX_PATH, MODE_LINK, nameText, pathOk, refBeside } from "./commit.ts";
+import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellChange, type Sql } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
@@ -40,6 +40,36 @@ export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a content is in the bucket: in a pack, from `at`, `length` bytes; or by itself. `raw`,
 /// where those bytes are a zstd frame a client sent: how large the content is that it holds.
 export type Placed = { id: Uint8Array; pack: Uint8Array | null; at: number; length: number; raw?: number };
+/// Where many contents are, as bytes and numbers rather than an object each, to cross between the
+/// Worker and an object: the ids end to end, 32 bytes each; their packs the same way (zeros for
+/// one kept by itself); and four numbers for each: whether it is in a pack (1) or not (0), where
+/// in it, how many bytes, and how large it is unpacked (-1 where it is kept as it is).
+export type Spots = { ids: Uint8Array; packs: Uint8Array; nums: Float64Array };
+
+export function spotsOf(placed: Placed[]): Spots {
+  const spots = { ids: new Uint8Array(32 * placed.length), packs: new Uint8Array(32 * placed.length), nums: new Float64Array(4 * placed.length) };
+  placed.forEach((c, i) => {
+    spots.ids.set(c.id, 32 * i);
+    if (c.pack) spots.packs.set(c.pack, 32 * i);
+    spots.nums.set([c.pack ? 1 : 0, c.at, c.length, c.raw ?? -1], 4 * i);
+  });
+  return spots;
+}
+
+export function placedOf(spots: Spots, from = 0, to = spots.ids.length / 32): Placed[] {
+  const out: Placed[] = [];
+  for (let i = from; i < to; i++) {
+    const [inPack, at, length, raw] = spots.nums.subarray(4 * i, 4 * i + 4);
+    out.push({
+      id: spots.ids.slice(32 * i, 32 * i + 32),
+      pack: inPack === 1 ? spots.packs.slice(32 * i, 32 * i + 32) : null,
+      at: at!,
+      length: length!,
+      ...(raw! >= 0 ? { raw: raw! } : {}),
+    });
+  }
+  return out;
+}
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
 /// `again`: the commits were on the ref before this push, which the ref may have gone on past; the
 /// Worker does not hand it on.
@@ -76,6 +106,32 @@ const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattr
 /// to merge and send again; what is kept here is for whoever wants to see what was refused, and
 /// a ref with writers at work all day refuses all day.
 const ASIDE = 64;
+/// How many bytes of the paths a refused push clashed on are kept with it, as JSON: the first of
+/// them, and how many there were. All of them are in its commits, which are kept too; what a ref
+/// keeps aside is then 64 pushes of 64 KiB at most, one value however many paths each clashed on
+/// (round 30: seven refusals on 5,000 paths of 1 KB each were past the 32 MiB that may cross from
+/// here, and `divergent` was workerd's error until 64 newer refusals pushed them out; one on more
+/// than 2 MB of paths was past what a row holds).
+export const ASIDE_PATHS_MAX = 64 << 10;
+/// How many commits of a ref's history one answer from here lists (`log`): a page of the answer,
+/// well under what may cross, however long the history is.
+export const LOG_PAGE = 8192;
+/// How many values one statement of a Durable Object's SQLite binds at most.
+const PARAMS_MAX = 100;
+
+/// The first of `paths` that fit in `ASIDE_PATHS_MAX` bytes as JSON, at least one.
+function keptOf(paths: string[]): string[] {
+  const kept: string[] = [];
+  let size = 2;
+  for (const path of paths) {
+    const more = JSON.stringify(path).length + 1;
+    if (kept.length > 0 && size + more > ASIDE_PATHS_MAX) break;
+    // One path is 1,024 bytes at most, and so well under the bound by itself.
+    kept.push(path);
+    size += more;
+  }
+  return kept;
+}
 /// The most of a commit one row holds: a Durable Object's SQLite takes a row of 2 MB at most, and
 /// a commit may be larger (twenty-third round: one of 4 MB was refused by SQLite, with its words).
 /// The rest is in `commit_parts`, in order.
@@ -172,6 +228,15 @@ export class Repo extends DurableObject<Env> {
   granted(): { label: string; may: May; hash: string; made: number }[] {
     this.schema();
     return this.ctx.storage.sql.exec("SELECT label, may, hash, made FROM keys ORDER BY label").toArray() as { label: string; may: May; hash: string; made: number }[];
+  }
+
+  /// Whether anything was ever kept here: a ref, a key or a content. Asked without making the
+  /// tables, so that asking does not make a repository in use: the Worker asks it of a repository
+  /// whose name is no longer one a new repository may have (round 30).
+  inUse(): boolean {
+    const sql = this.ctx.storage.sql;
+    const tables = new Set(sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((r) => r.name));
+    return ["refs", "keys", "placed"].some((table) => tables.has(table) && sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length > 0);
   }
 
   /// The paths of `mine` that changed after position `since`, or that a
@@ -410,7 +475,7 @@ export class Repo extends DurableObject<Env> {
           this.putCommit(idOf(bytes), bytes);
           sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
         }
-        sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify(clash));
+        sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify({ paths: keptOf(clash), clashes: clash.length }));
         // And the oldest make way: a ref whose writers are refused all day does not grow by it.
         const old = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM divergent WHERE ref = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?", ref, ASIDE).toArray();
         for (const row of old) this.dropAside(ref, new Uint8Array(row.id));
@@ -726,22 +791,26 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.sql.exec<{ deepest: number }>("SELECT deepest FROM tree_depth WHERE id = ?", id).toArray()[0]?.deepest ?? 0;
   }
 
-  /// Note what a directory handed over holds, and the longest path below it.
-  describe(
-    id: Uint8Array,
-    entries: { name: string; child: Uint8Array; dir: boolean; gitlink: boolean; link: boolean }[],
-    deepest: number,
-    files: number,
-    linked: boolean,
-  ): void {
-    this.schema();
+  /// Note what a directory handed over holds, read from its tree object an entry at a time, and the
+  /// longest path below it.
+  private describe(id: Uint8Array, bytes: Uint8Array, deepest: number, files: number, linked: boolean): void {
     const sql = this.ctx.storage.sql;
     sql.exec("INSERT OR REPLACE INTO tree_files (id, files, linked) VALUES (?, ?, ?)", id, files, linked ? 1 : 0);
-    for (const e of entries) {
-      if (e.link) sql.exec("INSERT OR IGNORE INTO tree_links (tree, child) VALUES (?, ?)", id, e.child);
+    // Written as many rows to a statement as it binds: a statement for each entry was most of what
+    // an adoption of one directory of 520,000 cost on `cf dev` (round 30).
+    const rows: unknown[] = [];
+    const write = () => {
+      if (rows.length === 0) return;
+      sql.exec(`INSERT OR IGNORE INTO tree_entries (tree, name, child, dir) VALUES ${Array.from({ length: rows.length / 4 }, () => "(?, ?, ?, ?)").join(", ")}`, ...rows);
+      rows.length = 0;
+    };
+    eachEntry(bytes, (name, child, mode) => {
+      if (mode === MODE_LINK) sql.exec("INSERT OR IGNORE INTO tree_links (tree, child) VALUES (?, ?)", id, child);
       // Another repository's commit is neither: nothing below it is this repository's to have.
-      sql.exec("INSERT OR IGNORE INTO tree_entries (tree, name, child, dir) VALUES (?, ?, ?, ?)", id, e.name, e.child, e.gitlink ? 2 : e.dir ? 1 : 0);
-    }
+      rows.push(id, name, child, mode === MODE_GITLINK ? 2 : mode === MODE_DIR ? 1 : 0);
+      if (rows.length + 4 > PARAMS_MAX) write();
+    });
+    write();
     sql.exec("INSERT OR REPLACE INTO tree_depth (id, deepest) VALUES (?, ?)", id, deepest);
   }
 
@@ -879,19 +948,55 @@ export class Repo extends DurableObject<Env> {
       this.place(placed);
       parsed.forEach(({ id, bytes }, i) => {
         const n = i * ADOPT_NOTES;
-        this.describe(id, entriesOf(bytes), notes[n]!, notes[n + 1]!, notes[n + 2] === 1);
+        this.describe(id, bytes, notes[n]!, notes[n + 1]!, notes[n + 2] === 1);
       });
     });
   }
 
   /// Of these ids, where the contents are that are files and not directories: for another
   /// repository to take over, by a key that reads this one now (twenty-second round: the key was
-  /// asked before the request's body came, and a key taken back meanwhile still took them).
-  takeOver(asker: string | null, ids: Uint8Array[]): Placed[] {
+  /// asked before the request's body came, and a key taken back meanwhile still took them). The ids
+  /// come end to end, 32 bytes each, and where they are goes back as bytes and numbers (`Spots`):
+  /// round 30, an adoption of 520,000 files handed over and back as a value each.
+  takeOver(asker: string | null, ids: Uint8Array): Spots {
     this.schema();
     if (asker !== null && !enough(this.may(asker), "read")) throw new Error(TAKEN_BACK);
-    const dirs = this.trees(ids);
-    return this.where(ids).filter((c) => !dirs.has(hex(c.id)));
+    const sql = this.ctx.storage.sql;
+    const found: Placed[] = [];
+    for (let at = 0; at + 32 <= ids.length; at += 32) {
+      const id = ids.slice(at, at + 32);
+      if (sql.exec("SELECT 1 FROM trees WHERE id = ?", id).toArray().length > 0) continue;
+      const [placed] = this.where([id]);
+      if (placed) found.push(placed);
+    }
+    return spotsOf(found);
+  }
+
+  /// Of these ids, end to end, 32 bytes each: 1 for each this repository has a content for, 0 for
+  /// the others. One value each way, whatever the ids are (round 30: each id a value of its own, and
+  /// each place found an object, as an adoption asked for 520,000 of them).
+  holding(ids: Uint8Array): Uint8Array {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const out = new Uint8Array(Math.floor(ids.length / 32));
+    // Asked of SQLite a hundred at a time, as many as one statement binds.
+    for (let from = 0; from < out.length; from += PARAMS_MAX) {
+      const to = Math.min(out.length, from + PARAMS_MAX);
+      const asked = Array.from({ length: to - from }, (_, i) => ids.slice(32 * (from + i), 32 * (from + i) + 32));
+      const found = new Set(
+        sql
+          .exec<{ id: ArrayBuffer }>(`SELECT id FROM placed WHERE id IN (${asked.map(() => "?").join(",")})`, ...asked)
+          .toArray()
+          .map((r) => hex(new Uint8Array(r.id))),
+      );
+      asked.forEach((id, i) => (out[from + i] = found.has(hex(id)) ? 1 : 0));
+    }
+    return out;
+  }
+
+  /// Note where contents are, as `takeOver` hands them over (`place`).
+  placeSpots(spots: Spots, asker: string | null = null): void {
+    this.place(placedOf(spots), asker);
   }
 
   /// Note that these objects are directories: handed over as trees, and read as trees.
@@ -961,16 +1066,31 @@ export class Repo extends DurableObject<Env> {
     return null;
   }
 
-  log(ref: string, after: number): { seq: number; id: string }[] {
+  /// The commits of the ref's history after position `after` up to `upto`, `limit` of them at
+  /// most (`LOG_PAGE`): the Worker asks again from the last of them for the rest.
+  log(ref: string, after: number, upto = Number.MAX_SAFE_INTEGER, limit = LOG_PAGE): { seq: number; id: string }[] {
     this.schema();
-    const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer }>("SELECT seq, id FROM history WHERE ref = ? AND seq > ? ORDER BY seq", ref, after);
+    const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer }>(
+      "SELECT seq, id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+      ref,
+      after,
+      upto,
+      Math.max(1, Math.min(limit, LOG_PAGE)),
+    );
     return rows.toArray().map((r) => ({ seq: r.seq, id: hex(new Uint8Array(r.id)) }));
   }
 
-  divergent(ref: string): { id: string; onto: string; paths: string[] }[] {
+  /// The pushes the ref keeps aside, oldest first: each with the first of the paths it clashed on
+  /// and how many there were. One kept before only the first were kept has all of them in its row,
+  /// and is answered as the others are.
+  divergent(ref: string): { id: string; onto: string; paths: string[]; clashes: number }[] {
     this.schema();
     const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);
-    return rows.toArray().map((r) => ({ id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: JSON.parse(r.paths) }));
+    return rows.toArray().map((r) => {
+      const kept = JSON.parse(r.paths) as string[] | { paths: string[]; clashes: number };
+      const [paths, clashes] = Array.isArray(kept) ? [kept, kept.length] : [kept.paths, kept.clashes];
+      return { id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: keptOf(paths), clashes };
+    });
   }
 
   commit(id: Uint8Array): Uint8Array | null {

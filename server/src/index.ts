@@ -89,13 +89,13 @@
 import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
-import { blobHasher, blobId, hash, objectId } from "./hash.ts";
+import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Attested, enough, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
-import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile } from "./fsck.ts";
 
 
@@ -129,6 +129,14 @@ const PUSH_COMMITS_MAX = 4096;
 /// How many bytes a push hashes before it lets other requests go first.
 const YIELD_EVERY = 1 << 20;
 
+/// How long an adoption lets what else the server was asked go first, before each step that
+/// writes. Where the Worker and the repositories' objects run in one process (`cf dev`,
+/// `workerd`), calls answered one after another let nothing else in, not even a request that has
+/// come, and one turn let such a request go no further than its next step (round 30: a key taken
+/// back 0.5 s into an adoption of five parts was taken back once all of them had landed, under it).
+const BETWEEN_WRITES_MS = 5;
+const letOthersIn = () => new Promise((done) => setTimeout(done, BETWEEN_WRITES_MS));
+
 /// The most bytes of contents the answer to `since` hands over, whatever a client asks for: what
 /// docs/server.md says it carries.
 const INLINE_MAX = 1 << 20;
@@ -153,6 +161,84 @@ async function inParts<T>(ids: Uint8Array[], ask: (part: Uint8Array[]) => Promis
   const out: T[] = [];
   for (let at = 0; at < ids.length; at += IDS_PER_CALL) for (const one of await ask(ids.slice(at, at + IDS_PER_CALL))) out.push(one);
   return out;
+}
+
+/// Byte arrays end to end, as one: ids, 32 bytes each, as an adoption holds them.
+function idsEndToEnd(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+}
+
+/// Ids end to end, each once, in the order of their bytes: sorted where each is, by a list of
+/// where they are, not as a string of hex each (round 30).
+function uniqueIds(all: Uint8Array): Uint8Array {
+  const n = all.length / 32;
+  const order = new Uint32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  const compare = (a: number, b: number) => {
+    for (let k = 0; k < 32; k++) {
+      const d = all[32 * a + k]! - all[32 * b + k]!;
+      if (d !== 0) return d;
+    }
+    return 0;
+  };
+  order.sort(compare);
+  let unique = 0;
+  for (let j = 0; j < n; j++) if (j === 0 || compare(order[j - 1]!, order[j]!) !== 0) unique++;
+  const out = new Uint8Array(32 * unique);
+  for (let j = 0, m = 0; j < n; j++) {
+    if (j > 0 && compare(order[j - 1]!, order[j]!) === 0) continue;
+    out.set(all.subarray(32 * order[j]!, 32 * order[j]! + 32), 32 * m++);
+  }
+  return out;
+}
+
+/// Of ids end to end, which the repository has a content for (1) and which not (0), asked a part
+/// at a time, each part one value each way.
+async function heldOf(repo: DurableObjectStub<Repo>, ids: Uint8Array): Promise<Uint8Array> {
+  const n = ids.length / 32;
+  const out = new Uint8Array(n);
+  // A part of the ids is copied: a view would take all of them along as it crossed.
+  for (let at = 0; at < n; at += IDS_PER_CALL) out.set(await repo.holding(ids.slice(32 * at, 32 * Math.min(n, at + IDS_PER_CALL))), at);
+  return out;
+}
+
+/// The ids end to end whose flag is `value`.
+function picked(ids: Uint8Array, flags: Uint8Array, value: number): Uint8Array {
+  const out = new Uint8Array(32 * flags.reduce((n, f) => n + (f === value ? 1 : 0), 0));
+  for (let i = 0, m = 0; i < flags.length; i++) if (flags[i] === value) out.set(ids.subarray(32 * i, 32 * i + 32), 32 * m++);
+  return out;
+}
+
+/// Of ids end to end, those not among `taken`, which are some of them, in the same order.
+function withoutTaken(asked: Uint8Array, taken: Uint8Array): Uint8Array {
+  const out = new Uint8Array(asked.length - taken.length);
+  let t = 0;
+  let m = 0;
+  for (let at = 0; at < asked.length; at += 32) {
+    const id = asked.subarray(at, at + 32);
+    if (t < taken.length && id.every((b, k) => b === taken[t + k])) t += 32;
+    else out.set(id, m++ * 32);
+  }
+  if (t !== taken.length) throw new Error("a repository took over a content it was not asked for");
+  return out;
+}
+
+/// How many ids of an answer of ids are written at a time.
+const IDS_PART = 1024;
+
+/// The answer to an adoption, `{"adopted":N,"missing":["…",…]}`, written from the ids end to end
+/// as it is read (round 30: 520,000 missing were 34.8 MB of JSON, made whole from a string each).
+async function* adoptedJson(adopted: number, missing: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield encoder.encode(`{"adopted":${adopted},"missing":[`);
+  const n = missing.length / 32;
+  for (let at = 0; at < n; at += IDS_PART) {
+    const part: string[] = [];
+    for (let i = at; i < Math.min(n, at + IDS_PART); i++) part.push(`"${hex(missing.subarray(32 * i, 32 * i + 32))}"`);
+    yield encoder.encode((at > 0 ? "," : "") + part.join(","));
+  }
+  yield encoder.encode("]}");
 }
 
 /// How many bytes of directories one call of an adoption hands the repository's object, and how
@@ -214,8 +300,8 @@ const PAGE = 1 << 20;
 
 const encoder = new TextEncoder();
 const HEX = encoder.encode("0123456789abcdef");
-/// How many bytes of a commit are written out as hex at a time.
-const HEX_CHUNK = 256 << 10;
+/// How many bytes of a commit are written out as hex at a time: half a piece of an answer.
+const HEX_CHUNK = 128 << 10;
 
 /// A commit of a ref's history as an answer writes it: `{"seq":N,"id":"…","bytes":"…"}`, or with
 /// no bytes where the asker has them (it sent them), in parts made as they are taken.
@@ -287,37 +373,165 @@ async function* stepsOf(
   }
 }
 
-/// How many bytes a stream of small parts gathers before it hands them on: a part for each commit
-/// of 20,000 made an answer take twice as long on `cf dev`.
-const GATHER = 64 << 10;
+/// How many commits of a log one part of its answer writes, of a page from the repository.
+const LOG_PART = 512;
 
-/// A stream of these parts, made as it is read, small ones handed on together.
-function streamOf(parts: AsyncIterator<Uint8Array>): ReadableStream<Uint8Array> {
+/// The answer to `log`: `[{"seq":N,"id":"…"},…]`, the commits after `after` up to `upto` (where
+/// the ref was when it was asked), asked of the repository a page at a time as the answer is read
+/// (round 30: the whole history as one value from the object, past what may cross at some
+/// 400,000 commits).
+async function* logJson(repo: DurableObjectStub<Repo>, ref: string, after: number, upto: number): AsyncGenerator<Uint8Array> {
+  yield encoder.encode("[");
+  let any = false;
+  for (let at = after; at < upto; ) {
+    const page = await repo.log(ref, at, upto, LOG_PAGE);
+    if (page.length === 0) break;
+    for (let i = 0; i < page.length; i += LOG_PART) {
+      const part = page.slice(i, i + LOG_PART).map((r) => `{"seq":${r.seq},"id":"${r.id}"}`);
+      yield encoder.encode((any ? "," : "") + part.join(","));
+      any = true;
+    }
+    at = page[page.length - 1]!.seq;
+  }
+  yield encoder.encode("]");
+}
+
+/// How many bytes an answer hands the runtime at a time: small parts are gathered into one (a part
+/// for each commit of 20,000 made an answer take twice as long on `cf dev`), and a large one is
+/// cut. The runtime asks for the next only once it has sent this one on, so that an asker that
+/// stops reading holds this much of its answer in the runtime, not what the answer was made of
+/// (round 30: twenty readers that read 64 KB of a content of 16 MiB and stopped held 493 MB more
+/// of `workerd`, each content handed over as one value).
+const PIECE = 256 << 10;
+
+/// How long an answer waits for its asker to take the next piece before it is given up on: what it
+/// holds is let go of, and what it waits for (the bucket, a turn to unpack) is given back. A client
+/// reads an answer whole as it comes (`src/limits.rs`: it gives up on one where no byte moved for
+/// 60 s itself).
+const READER_IDLE_MS = 20_000;
+
+/// A stream of these parts, made a piece at a time as it is read. `holding`, where an answer holds
+/// contents unpacked, is told each time the asker takes a piece, and let go of once the stream is
+/// read to its end, fails, is cancelled or is given up on.
+function streamOf(parts: AsyncIterator<Uint8Array>, holding?: Holding): ReadableStream<Uint8Array> {
+  // What is left of a part past the last piece.
+  let rest: Uint8Array | null = null;
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(idle);
+    rest = null;
+    holding?.end();
+  };
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
-        const gathered: Uint8Array[] = [];
-        let size = 0;
-        while (size < GATHER) {
-          const { value, done } = await parts.next();
-          if (done) break;
-          gathered.push(value);
-          size += value.length;
+        clearTimeout(idle);
+        holding?.touch();
+        try {
+          const piece = new Uint8Array(PIECE);
+          let size = 0;
+          while (size < PIECE) {
+            let part: Uint8Array | null = rest;
+            rest = null;
+            if (!part) {
+              const { value, done } = await parts.next();
+              if (done) break;
+              part = value;
+            }
+            const n = Math.min(part.length, PIECE - size);
+            piece.set(n === part.length ? part : part.subarray(0, n), size);
+            size += n;
+            if (n < part.length) rest = part.subarray(n);
+          }
+          if (size > 0) controller.enqueue(size === PIECE ? piece : piece.slice(0, size));
+          if (size < PIECE) {
+            controller.close();
+            return end();
+          }
+        } catch (error) {
+          end();
+          throw error;
         }
-        if (gathered.length === 1) controller.enqueue(gathered[0]!);
-        else if (gathered.length > 1) {
-          const out = new Uint8Array(size);
-          gathered.reduce((at, part) => (out.set(part, at), at + part.length), 0);
-          controller.enqueue(out);
-        }
-        if (size < GATHER) controller.close();
+        holding?.touch();
+        idle = setTimeout(() => {
+          controller.error(new Error("the asker stopped reading"));
+          end();
+          void parts.return?.(undefined)?.catch(() => {});
+        }, READER_IDLE_MS);
+        // Not what keeps a test's process going.
+        (idle as { unref?: () => void }).unref?.();
       },
       async cancel() {
+        end();
         await parts.return?.(undefined);
       },
     },
     { highWaterMark: 0 },
   );
+}
+
+/// How many bytes of contents unpacked the answers being made in one isolate hold at once, and how
+/// long one waits for its turn before it is refused (503): a content kept as a zstd frame of a few
+/// hundred bytes may be 16 MiB unpacked, held until its asker has taken all of it. It cannot be
+/// unpacked a piece at a time for less: a frame may refer back across all it holds. Twenty readers
+/// that read a little and stopped held twenty such (round 30), where a deployed Worker has 128 MB.
+const UNPACKED_HELD_MAX = 32 << 20;
+const UNPACKED_WAIT_MS = 30_000;
+
+/// Not served now, for want of memory: asked again later, it may be.
+class Busy extends Error {}
+
+/// The answers of this isolate that hold contents unpacked.
+const holdings = new Set<Holding>();
+
+/// What one answer holds of contents unpacked. It is believed while its asker reads: one whose
+/// stream the runtime let go of without a word (no read to the end, no cancel, no clock of its own
+/// left to fire, as where a request's clocks go with it) is not held against the others for longer
+/// than an asker that stopped would be. The tests' runtime never does that, so they do not show it.
+class Holding {
+  bytes = 0;
+  seen = Date.now();
+  touch(): void {
+    this.seen = Date.now();
+  }
+  /// A turn to hold `bytes` more, waited for. One content is always let through where nothing
+  /// else is held.
+  async take(bytes: number): Promise<void> {
+    const until = Date.now() + UNPACKED_WAIT_MS;
+    for (;;) {
+      const held = heldUnpacked();
+      if (held === 0 || held + bytes <= UNPACKED_HELD_MAX) break;
+      if (Date.now() >= until) throw new Busy("the server is handing over as many contents unpacked as it holds at once: ask again, or for them as kept (`z=1`)");
+      // Each waits on a clock of its own: a promise of one request settled by another is not one
+      // `workerd` lets go on.
+      await new Promise((wake) => setTimeout(wake, 25));
+    }
+    this.bytes += bytes;
+    this.touch();
+    holdings.add(this);
+  }
+  give(bytes: number): void {
+    this.bytes = Math.max(0, this.bytes - bytes);
+    if (this.bytes === 0) holdings.delete(this);
+  }
+  end(): void {
+    this.bytes = 0;
+    holdings.delete(this);
+  }
+}
+
+/// How many bytes the answers of this isolate hold unpacked, of those still read.
+function heldUnpacked(): number {
+  const now = Date.now();
+  let held = 0;
+  for (const h of holdings) {
+    if (now - h.seen > READER_IDLE_MS + 5_000) holdings.delete(h);
+    else held += h.bytes;
+  }
+  return held;
 }
 
 /// An answer that carries commits, made as it is read. With `inline` (a number of bytes), frames:
@@ -451,8 +665,8 @@ function runsOf(found: Placed[]): Run[] {
 /// Contents kept in packs, read from the bucket a span of a pack at a time, a few reads ahead, and
 /// handed on one at a time: as id and bytes in turn. To a client that takes frames (`z`), a
 /// content kept as one goes as it is kept, and how many bytes it holds after its id; to any other,
-/// as the content it holds, unpacked only when it is its turn to go.
-async function* keptContents(env: Env, found: Placed[], z: boolean): AsyncGenerator<Uint8Array> {
+/// as the content it holds, unpacked only when it is its turn to go (`holding`, of the answer).
+async function* keptContents(env: Env, found: Placed[], z: boolean, holding = new Holding()): AsyncGenerator<Uint8Array> {
   const runs = runsOf(found);
   const reading: { run: Run; bytes: Promise<Uint8Array> }[] = [];
   let next = 0;
@@ -486,8 +700,14 @@ async function* keptContents(env: Env, found: Placed[], z: boolean): AsyncGenera
         yield c.id;
         yield stored;
       } else if (!z) {
-        yield c.id;
-        yield contentOf(c, stored);
+        // Its turn to be unpacked, given back once it has all been taken.
+        await holding.take(c.raw);
+        try {
+          yield c.id;
+          yield contentOf(c, stored);
+        } finally {
+          holding.give(c.raw);
+        }
       } else {
         const name = new Uint8Array(36);
         name.set(c.id);
@@ -552,29 +772,20 @@ async function readPacked(env: Env, found: Placed[], z: boolean): Promise<Uint8A
 }
 
 /// An answer of frames, made as it is read: `head` if there is one, then each of `parts`. Nothing
-/// is made before the asker reads, and no more than a part ahead of what it read.
-function streamedFrames(head: Uint8Array | null, parts: AsyncIterator<Uint8Array>): ReadableStream<Uint8Array> {
-  const length = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
-  let started = head === null;
-  return new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        if (!started) {
-          started = true;
-          controller.enqueue(framed([head!]));
-          return;
-        }
-        const { value, done } = await parts.next();
-        if (done) return controller.close();
-        controller.enqueue(length(value.length));
-        controller.enqueue(value);
-      },
-      async cancel() {
-        await parts.return?.(undefined);
-      },
-    },
-    { highWaterMark: 0 },
-  );
+/// is made before the asker reads, and no more than a piece ahead of what it read.
+function streamedFrames(head: Uint8Array | null, parts: AsyncIterator<Uint8Array>, holding?: Holding): ReadableStream<Uint8Array> {
+  async function* frames(): AsyncGenerator<Uint8Array> {
+    try {
+      if (head) yield framed([head]);
+      for (let part = await parts.next(); !part.done; part = await parts.next()) {
+        yield new Uint8Array(new Uint32Array([part.value.length]).buffer);
+        yield part.value;
+      }
+    } finally {
+      await parts.return?.(undefined);
+    }
+  }
+  return streamOf(frames(), holding);
 }
 
 /// The contents the commits `since` a position name, to be handed over with them, up to `budget`
@@ -805,6 +1016,24 @@ function adminHash(admin: string): Promise<string> {
   return adminHashed.hash;
 }
 
+/// An owner's or a repository's name: 1 to 100 lowercase letters, digits, `.`, `_` and `-`,
+/// starting with a letter, a digit or `_`, not ending with `.`, with no `..`. Nothing in it is
+/// folded or normalized into anything else, by a file system or a person (round 30: a name with a
+/// NUL, a line end, a zero-width space or 3,000 letters in it made a repository, and `qé` and `qe`
+/// with a combining accent were two). A repository in use under a name of ASCII letters of either
+/// case, made before names were held to this, is still reached by it: only a new one is refused.
+const NAME_PART = /^[a-z0-9_](?:[a-z0-9_.-]{0,98}[a-z0-9_-])?$/;
+const OLD_NAME_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+const NAME_RULE =
+  "a repository is named /<owner>/<repo>, each 1 to 100 lowercase letters, digits, `.`, `_` and `-`, starting with a letter, a digit or `_`, not ending with `.`, with no `..`";
+function naming(owner: string, repository: string): "new" | "old" | null {
+  const parts = [owner, repository];
+  if (parts.some((part) => part.includes(".."))) return null;
+  if (parts.every((part) => NAME_PART.test(part))) return "new";
+  if (parts.every((part) => OLD_NAME_PART.test(part))) return "old";
+  return null;
+}
+
 /// Whether a key that may do `has` may do `needs`.
 
 export default {
@@ -832,6 +1061,17 @@ export default {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
     if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<repo>/<operation>/<name>" }, 404);
+    const named = naming(owner, repository);
+    if (!named) return json({ error: NAME_RULE }, 400);
+    // Each parameter said once, but `under`, which names as many directories as a client sees:
+    // which of two a request meant is not the server's to guess (round 30: `commits=1&commits=5000`
+    // was a push of one commit, and `commits=5000&commits=1` was refused as too many).
+    const said_ = new Set<string>();
+    for (const key of url.searchParams.keys()) {
+      if (key === "under") continue;
+      if (said_.has(key)) return json({ error: `a parameter is said once, and \`${key.slice(0, 32)}\` is said more than once` }, 400);
+      said_.add(key);
+    }
     const name = `${owner}/${repository}`;
     // The generated binding type does not name the class behind it.
     const repos = env.REPO as unknown as DurableObjectNamespace<Repo>;
@@ -912,6 +1152,9 @@ export default {
       const reading = async (stub: DurableObjectStub<Repo>) => who.admin || enough(await stub.may(who.hash), "read");
       // Who asks, as the repository's own writes ask again whether they still may: `null` for the server's key.
       const bearer = who.admin ? null : who.hash;
+      // A name a new repository may not have names one only where it is in use: asked of it
+      // once who asks is known, and without making it.
+      if (named === "old" && !(await repo.inUse())) return json({ error: NAME_RULE }, 400);
       if (what === "keys") {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
@@ -963,7 +1206,9 @@ export default {
           // The commits of the push, oldest first, then the contents they name.
           const pushed = await body();
           const all = frames(pushed);
-          if (all.length < count) return json({ error: "a push carries a commit" }, 400);
+          if (all.length < count) {
+            return json({ error: `a push that says \`commits=${count}\` carries ${count} commits before its contents, and this one carries ${all.length} frames in all` }, 400);
+          }
           // Handed to the object as one value of frames, which crosses as its bytes: a view into the
           // request would take the whole request along, and a value for each commit cost more
           // than the commits (round 29: a push of 80,000 small commits, 15 MiB, made workerd hold
@@ -1099,21 +1344,33 @@ export default {
           // What is taken over from another repository is read from it: by a key that may.
           // Named as a repository is named, or not named: a source spelled some other way is not
           // taken for none (review of the keys: it went past this check, and was answered).
-          const named = url.searchParams.get("from");
-          const source = named?.match(/^\/([^/]+\/[^/]+)$/)?.[1];
-          if (named !== null && (!source || source.split("/").some((part) => part === "." || part === ".."))) {
-            return json({ error: "`from` names the repository contents are taken over from: /<owner>/<repo>" }, 400);
-          }
-          if (source && !(await reading(repos.get(repos.idFromName(source))))) return json({ error: `this key may not read ${source}: nothing is taken over from it` }, 403);
+          const fromSaid = url.searchParams.get("from");
+          const source = fromSaid?.match(/^\/([^/]+)\/([^/]+)$/);
+          const sourceNamed = source ? naming(source[1]!, source[2]!) : null;
+          const sourceRefused = json({ error: `\`from\` names the repository contents are taken over from: ${NAME_RULE}` }, 400);
+          if (fromSaid !== null && !sourceNamed) return sourceRefused;
+          if (sourceNamed === "old" && !(await repos.get(repos.idFromName(`${source![1]}/${source![2]}`)).inUse())) return sourceRefused;
+          const from = source ? `${source[1]}/${source[2]}` : undefined;
+          if (from && !(await reading(repos.get(repos.idFromName(from))))) return json({ error: `this key may not read ${from}: nothing is taken over from it` }, 403);
           // Directories, as tree objects. The repository is handed them, and with them every
           // file below that it has already or that the repository `from` has: those change
           // hands as rows of a table, and no content moves. What neither has is named in the
-          // answer, for the writer to send.
-          const trees = frames(await body()).map((bytes) => ({ id: objectId(KIND_TREE, bytes), bytes, entries: decodeTree(bytes) }));
-          if (trees.some((t) => t.bytes.length > ADOPT_TREE_MAX)) {
-            return json({ error: `a directory is ${ADOPT_TREE_MAX.toLocaleString("en-US")} bytes at most as a tree object` }, 413);
+          // answer, for the writer to send. Each tree is checked where it comes in and read from
+          // its bytes from then on, and the ids of the files below them are held end to end, 32
+          // bytes each (round 30: one directory of 520,000 entries, a tree of 24 MiB, took
+          // `workerd` 748 MB more, its entries and their ids each an object or a string of hex).
+          // Others are let in before each step that writes, and each asks again whether the key
+          // still may (round 30).
+          const trees: { id: Uint8Array; key: string; tree: Tree }[] = [];
+          for (const bytes of frames(await body())) {
+            if (bytes.length > ADOPT_TREE_MAX) {
+              return json({ error: `a directory is ${ADOPT_TREE_MAX.toLocaleString("en-US")} bytes at most as a tree object` }, 413);
+            }
+            const id = objectId(KIND_TREE, bytes);
+            trees.push({ id, key: hex(id), tree: scanTree(bytes) });
           }
-          const given = new Set(trees.map((t) => hex(t.id)));
+          const given = new Set(trees.map((t) => t.key));
+          const byId = new Map(trees.map((t) => [t.key, t]));
           // No path below these longer than a file system takes, those handed over before
           // included: the longest below each, worked out from the bottom up without recursion.
           const deepest = new Map<string, number>();
@@ -1124,36 +1381,56 @@ export default {
           const linkBelow = new Map<string, boolean>();
           // Each directory after those below it, as they were worked out.
           const order: string[] = [];
+          // The directories below these, the links, and how many files.
+          const dirsBelow = new Map<string, Uint8Array>();
+          const linkIds = new Map<string, Uint8Array>();
+          let fileEntries = 0;
           {
-            const byId = new Map(trees.map((t) => [hex(t.id), t]));
             const waiting = new Map<string, number>();
             const above = new Map<string, string[]>();
             for (const t of trees) {
-              const inside = t.entries.filter((e) => e.mode === MODE_DIR && byId.has(hex(e.id)) && hex(e.id) !== hex(t.id));
-              waiting.set(hex(t.id), new Set(inside.map((e) => hex(e.id))).size);
-              for (const id of new Set(inside.map((e) => hex(e.id)))) above.set(id, [...(above.get(id) ?? []), hex(t.id)]);
+              const inside = new Set<string>();
+              for (let i = 0; i < t.tree.length; i++) {
+                const mode = t.tree.mode(i);
+                if (mode === MODE_LINK && !linkIds.has(hex(t.tree.id(i)))) linkIds.set(hex(t.tree.id(i)), t.tree.id(i).slice());
+                if (mode !== MODE_DIR) {
+                  if (mode !== MODE_GITLINK) fileEntries++;
+                  continue;
+                }
+                const key = hex(t.tree.id(i));
+                if (!dirsBelow.has(key)) dirsBelow.set(key, t.tree.id(i).slice());
+                if (byId.has(key) && key !== t.key) inside.add(key);
+              }
+              waiting.set(t.key, inside.size);
+              for (const id of inside) {
+                const parents = above.get(id);
+                if (parents) parents.push(t.key);
+                else above.set(id, [t.key]);
+              }
             }
             // What these hold that was handed over before, asked for at once.
-            const before = new Map<string, Uint8Array>();
-            for (const t of trees) for (const e of t.entries) if (e.mode === MODE_DIR && !byId.has(hex(e.id))) before.set(hex(e.id), e.id);
-            const earlier = new Map(await inParts([...before.values()], async (part) => (await repo.sumsOf(part)).entries()));
+            const before = [...dirsBelow].filter(([key]) => !byId.has(key)).map(([, id]) => id);
+            const earlier = new Map(await inParts(before, async (part) => (await repo.sumsOf(part)).entries()));
             const ready = [...waiting].filter(([, n]) => n === 0).map(([id]) => id);
             while (ready.length > 0) {
               const id = ready.pop()!;
+              const t = byId.get(id)!.tree;
               let longest = 0;
               let count = 0;
               let anyLink = false;
-              for (const e of byId.get(id)!.entries) {
-                const below = e.mode === MODE_DIR ? 1 + (deepest.get(hex(e.id)) ?? earlier.get(hex(e.id))?.deepest ?? 0) : 0;
-                longest = Math.max(longest, e.name.length + below);
-                if (e.mode === MODE_DIR) {
-                  const known = fileCount.has(hex(e.id)) ? { files: fileCount.get(hex(e.id))!, linked: linkBelow.get(hex(e.id))! } : earlier.get(hex(e.id));
+              for (let i = 0; i < t.length; i++) {
+                const mode = t.mode(i);
+                if (mode === MODE_DIR) {
+                  const key = hex(t.id(i));
+                  longest = Math.max(longest, t.nameLength(i) + 1 + (deepest.get(key) ?? earlier.get(key)?.deepest ?? 0));
+                  const known = fileCount.has(key) ? { files: fileCount.get(key)!, linked: linkBelow.get(key)! } : earlier.get(key);
                   // One handed over before these were counted: its files are not known, and it may hold links.
                   count += known?.files ?? 0;
                   anyLink ||= known?.linked ?? true;
                 } else {
+                  longest = Math.max(longest, t.nameLength(i));
                   count += 1;
-                  anyLink ||= e.mode === MODE_LINK;
+                  anyLink ||= mode === MODE_LINK;
                 }
               }
               if (longest > MAX_PATH) return json({ error: "a directory below these has a path longer than a file system takes" }, 400);
@@ -1170,65 +1447,92 @@ export default {
             }
             if (deepest.size !== trees.length) return json({ error: "these directories are each other's, round in a circle" }, 400);
           }
-          const below = (dirs: boolean) => {
-            const ids = new Map<string, Uint8Array>();
-            for (const t of trees) for (const e of t.entries) if (e.mode !== MODE_GITLINK && (e.mode === MODE_DIR) === dirs) ids.set(hex(e.id), e.id);
-            return ids;
-          };
-          const has = async (ids: Uint8Array[]) => new Set(await inParts(ids, async (part) => (await repo.where(part)).map((c) => hex(c.id))));
-          const outside = [...below(true)].filter(([id]) => !given.has(id)).map(([, id]) => id);
-          if ((await has(outside)).size !== outside.length || new Set(await inParts(outside, (part) => repo.trees(part))).size !== new Set(outside.map(hex)).size) {
+          const outside = [...dirsBelow].filter(([id]) => !given.has(id)).map(([, id]) => id);
+          if ((await heldOf(repo, idsEndToEnd(outside))).includes(0) || new Set(await inParts(outside, (part) => repo.trees(part))).size !== outside.length) {
             return json({ error: "a directory below these was not handed over" }, 400);
           }
           // A link below these leads where its content says, for every client that syncs: one no
           // file system can make is refused here, or when its content comes (second pass: a link
           // in a directory set whole got by the check of a commit's own changes).
-          const linkIds = [...new Map(trees.flatMap((t) => t.entries.filter((e) => e.mode === MODE_LINK).map((e) => [hex(e.id), e.id] as const))).values()];
           const badLink = async (placed: Placed[]) => [...(await read(env, placed)).values()].some((bytes) => !linkOk(bytes));
           const linkRefused = () => json({ error: "a link below these leads nowhere a file system can write: nothing, a NUL, or more than 1,024 bytes" }, 400);
-          if (linkIds.length > 0 && (await badLink(await inParts(linkIds, (part) => repo.where(part))))) return linkRefused();
-          const files = [...below(false).values()];
-          const had = await has(files);
-          let missing = files.filter((id) => !had.has(hex(id)));
+          if (linkIds.size > 0 && (await badLink(await inParts([...linkIds.values()], (part) => repo.where(part))))) return linkRefused();
+          // Every file below these, each once, and of them those the repository lacks.
+          const everyFile = new Uint8Array(32 * fileEntries);
+          {
+            let n = 0;
+            for (const t of trees) {
+              for (let i = 0; i < t.tree.length; i++) {
+                const mode = t.tree.mode(i);
+                if (mode === MODE_DIR || mode === MODE_GITLINK) continue;
+                const at = t.tree.idAt(i);
+                everyFile.set(t.tree.bytes.subarray(at, at + 32), 32 * n++);
+              }
+            }
+          }
+          const files = uniqueIds(everyFile);
+          let missing = picked(files, await heldOf(repo, files), 0);
           let adopted = 0;
-          let theirs: Placed[] = [];
-          const from = source;
+          const theirs: Spots[] = [];
           if (from && missing.length > 0) {
             const source = repos.get(repos.idFromName(from));
             // A file's content, not a directory: what the source repository was handed as one stays
             // one. Asked of the source by the key as it is now, not as it was before the body came.
-            theirs = await inParts(missing, (part) => source.takeOver(bearer, part));
-            const links = new Set(linkIds.map(hex));
-            if (await badLink(theirs.filter((c) => links.has(hex(c.id))))) return linkRefused();
-            adopted = theirs.length;
-            const taken = new Set(theirs.map((c) => hex(c.id)));
-            missing = missing.filter((id) => !taken.has(hex(id)));
+            // Each part's answer is in the order it was asked, those the source lacks left out.
+            const left: Uint8Array[] = [];
+            for (let at = 0; at < missing.length; at += 32 * IDS_PER_CALL) {
+              const asked = missing.slice(at, at + 32 * IDS_PER_CALL);
+              await letOthersIn();
+              const spots = await source.takeOver(bearer, asked);
+              const links = placedOf(spots).filter((c) => linkIds.has(hex(c.id)));
+              if (links.length > 0 && (await badLink(links))) return linkRefused();
+              theirs.push(spots);
+              adopted += spots.ids.length / 32;
+              left.push(withoutTaken(asked, spots.ids));
+            }
+            missing = idsEndToEnd(left);
           }
           // Those whose content is still to come are checked when a push sets a directory holding them.
-          const known = await has(trees.map((t) => t.id));
-          const fresh = trees.filter((t) => !known.has(hex(t.id)));
+          const known = await heldOf(repo, idsEndToEnd(trees.map((t) => t.id)));
+          const fresh = trees.filter((_, i) => known[i] === 0);
           let placedTrees: Placed[] = [];
           if (fresh.length > 0) {
-            const [pack, at] = packed(fresh.map((t) => t.bytes));
-            const packId = hash(pack);
-            await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
-            placedTrees = fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.bytes.length }));
+            // Hashed and handed to the bucket where they are in the request, not copied end to end.
+            const parts = fresh.map((t) => t.tree.bytes);
+            const packing = hasher();
+            const at: number[] = [];
+            let size = 0;
+            for (const part of parts) {
+              packing.update(part);
+              at.push(size);
+              size += part.length;
+            }
+            const packId = packing.digest();
+            const nonEmpty = parts.filter((part) => part.length > 0);
+            let next = 0;
+            const pack = new ReadableStream<Uint8Array>({
+              pull: (controller) => (next < nonEmpty.length ? controller.enqueue(nonEmpty[next++]!) : controller.close()),
+            });
+            await env.OBJECTS.put(`packs/${hex(packId)}`, pack.pipeThrough(new FixedLengthStream(size)));
+            placedTrees = fresh.map((t, i) => ({ id: t.id, pack: packId, at: at[i]!, length: t.tree.bytes.length }));
           }
           // The contents taken over, by a key that still may: rows of a table, whatever comes of
           // the directories.
-          for (let at = 0; at < theirs.length; at += IDS_PER_CALL) await repo.place(theirs.slice(at, at + IDS_PER_CALL), bearer);
+          for (const spots of theirs) {
+            await letOthersIn();
+            await repo.placeSpots(spots, bearer);
+          }
           // Each of them a directory from now on, with what it holds and how deep it goes, in one
           // step with where it is placed, by a key that still may: a part at a time, those below
           // first, as bytes and numbers (round 29: as objects of their entries, 20 MiB of them was
           // more than may cross to the object, and workerd refused it in its own words).
-          const byId = new Map(trees.map((t) => [hex(t.id), t]));
           const placedAt = new Map(placedTrees.map((p) => [hex(p.id), p.at]));
           const pack = placedTrees[0]?.pack ?? null;
           for (let from = 0; from < order.length; ) {
             let to = from;
             let bytes = 0;
-            while (to < order.length && to - from < ADOPT_PART_TREES && (to === from || bytes + byId.get(order[to]!)!.bytes.length <= ADOPT_PART_BYTES)) {
-              bytes += byId.get(order[to]!)!.bytes.length;
+            while (to < order.length && to - from < ADOPT_PART_TREES && (to === from || bytes + byId.get(order[to]!)!.tree.bytes.length <= ADOPT_PART_BYTES)) {
+              bytes += byId.get(order[to]!)!.tree.bytes.length;
               to++;
             }
             const framedTrees = new Uint8Array(bytes + 36 * (to - from));
@@ -1237,16 +1541,18 @@ export default {
             for (let i = 0, at = 0; i < to - from; i++) {
               const key = order[from + i]!;
               const t = byId.get(key)!;
-              view.setUint32(at, 32 + t.bytes.length, true);
+              view.setUint32(at, 32 + t.tree.bytes.length, true);
               framedTrees.set(t.id, at + 4);
-              framedTrees.set(t.bytes, at + 36);
+              framedTrees.set(t.tree.bytes, at + 36);
               notes.set([deepest.get(key)!, fileCount.get(key)!, linkBelow.get(key)! ? 1 : 0, placedAt.get(key) ?? -1], i * ADOPT_NOTES);
-              at += 36 + t.bytes.length;
+              at += 36 + t.tree.bytes.length;
             }
+            await letOthersIn();
             await repo.adoptPart(bearer, pack, framedTrees, notes);
             from = to;
           }
-          return json({ adopted, missing: missing.map(hex) });
+          // The ids still to be sent, written as the answer is read.
+          return new Response(streamOf(adoptedJson(adopted, missing)), { headers: { "content-type": "application/json" } });
         }
         if (what === "fetch" && arg === "trees") {
           // These directories and those below them, each read once, as far as one answer goes:
@@ -1269,7 +1575,8 @@ export default {
           const direct = found.filter((c) => !c.pack).map((c) => hex(c.id));
           // Read and handed over as the asker reads: not unpacked, nor held, all at once.
           const head = new TextEncoder().encode(JSON.stringify(frames_ ? { direct, z: true } : { direct }));
-          return new Response(streamedFrames(head, keptContents(env, found, frames_)));
+          const holding = new Holding();
+          return new Response(streamedFrames(head, keptContents(env, found, frames_, holding), holding));
         }
         return json({ error: `unknown operation ${what}` }, 404);
       }
@@ -1316,12 +1623,31 @@ export default {
         const [placed] = await repo.where([id]);
         if (!placed || (await repo.trees([id])).size > 0) return json({ error: "no such object" }, 404);
         if (placed.length === 0) return new Response(new Uint8Array());
-        const object = placed.pack
-          ? await env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } })
-          : await env.OBJECTS.get(key);
-        if (!object) return json({ error: "no such object" }, 404);
-        // Asked for by itself, a content is what it is, however it is kept.
-        return placed.raw === undefined ? new Response(object.body) : new Response(contentOf(placed, new Uint8Array(await object.arrayBuffer())));
+        const get = () =>
+          placed.pack ? env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } }) : env.OBJECTS.get(key);
+        if (placed.raw === undefined) {
+          const object = await get();
+          return object ? new Response(object.body) : json({ error: "no such object" }, 404);
+        }
+        // Asked for by itself, a content is what it is, however it is kept: one kept as a frame is
+        // unpacked in its turn, and handed over a piece at a time as it is read.
+        const raw = placed.raw;
+        const holding = new Holding();
+        await holding.take(raw);
+        try {
+          const object = await get();
+          if (!object) return (holding.end(), json({ error: "no such object" }, 404));
+          let content: Uint8Array | null = contentOf(placed, new Uint8Array(await object.arrayBuffer()));
+          async function* whole() {
+            const bytes = content!;
+            content = null;
+            yield bytes;
+          }
+          return new Response(streamOf(whole(), holding).pipeThrough(new FixedLengthStream(raw)));
+        } catch (error) {
+          holding.end();
+          throw error;
+        }
       }
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       if (what === "since") {
@@ -1346,7 +1672,11 @@ export default {
         const head = await repo.head(arg);
         return head ? json(head) : json({ error: "no such ref" }, 404);
       }
-      if (what === "log") return json(await repo.log(arg, after ?? 0));
+      if (what === "log") {
+        const head = await repo.head(arg);
+        if (!head) return json([]);
+        return new Response(streamOf(logJson(repo, arg, after ?? 0, head.seq)), { headers: { "content-type": "application/json" } });
+      }
       if (what === "storage") return json(await repo.storage());
       if (what === "divergent") return json(await repo.divergent(arg));
       if (what === "commits") {
@@ -1356,6 +1686,7 @@ export default {
       return json({ error: `unknown operation ${what}` }, 404);
     } catch (error) {
       if (error instanceof BodyRefused) return json({ error: error.message }, error.status);
+      if (error instanceof Busy) return new Response(JSON.stringify({ error: error.message }), { status: 503, headers: { "content-type": "application/json", "retry-after": "5" } });
       // Refused by the repository itself, in the step that would have written: the error crosses
       // to here as its message.
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);

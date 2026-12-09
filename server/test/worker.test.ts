@@ -29,6 +29,8 @@ function server() {
   const handed = new Map<string, number>();
   // The largest value each method of an object handed back in one call.
   const returned = new Map<string, number>();
+  // Called each time a call crosses to an object and back: where the Worker waits, and what it holds then.
+  const watch: { crossing: (() => void) | null } = { crossing: null };
   const OBJECTS = bucket();
   let reads = 0;
   const env = {
@@ -49,7 +51,9 @@ function server() {
                 const longest = Math.max(0, ...args.map((a) => (Array.isArray(a) ? a.length : 0)));
                 largest.set(String(key), Math.max(largest.get(String(key)) ?? 0, longest));
                 handed.set(String(key), (handed.get(String(key)) ?? 0) + longest);
+                watch.crossing?.();
                 return Promise.resolve(value.apply(target, args)).then((out) => {
+                  watch.crossing?.();
                   returned.set(String(key), Math.max(returned.get(String(key)) ?? 0, crossing(out)));
                   return out;
                 });
@@ -64,7 +68,7 @@ function server() {
   };
   const ask = (path: string, init: RequestInit & { key?: string } = {}) =>
     worker.fetch(new Request(`http://server${path}`, { ...init, headers: { authorization: `Bearer ${init.key ?? ADMIN}` } }) as never, env as never) as Promise<Response>;
-  return { ask, calls, largest, handed, returned, reads: () => reads };
+  return { ask, calls, largest, handed, returned, watch, reads: () => reads, object: (name: string) => env.REPO.get(name) as unknown as InstanceType<typeof Repo> };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -399,4 +403,367 @@ test("a push carries 4,096 commits at most, said as a whole number, and more is 
   }
   const taken = await ask("/o/r/push/main?after=1&commits=4096", { method: "POST", body: cat(...mine.slice(0, 4096).flatMap((c) => [u32(c.length), c])) });
   assert.equal(taken.status, 200);
+});
+
+test("a push refused on more paths than a row holds is kept aside, and what is kept aside is answered whole", async () => {
+  // Round 30: each refused push kept every path it clashed on, and `divergent/<ref>` handed all
+  // the pushes kept aside back as one value. Seven refusals on 5,000 paths of 1 KB each were past
+  // the 32 MiB that may cross from the object, and the answer was workerd's error until 64 newer
+  // refusals had pushed them out; one refusal of more than a row holds (2 MB) was SQLite's error.
+  const { ask, returned } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const paths = Array.from({ length: 3000 }, (_, i) => `${`${"d".repeat(200)}/`.repeat(4)}${String(i).padStart(8, "0")}${"n".repeat(180)}`);
+  const landed = commit(idOf(first), paths.map((p) => [p, content] as [string, Uint8Array]), "landed");
+  const pushedLanded = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(landed) });
+  assert.equal(pushedLanded.status, 200, await pushedLanded.clone().text());
+  const other = text("o\n");
+  const refusedIds: string[] = [];
+  for (let k = 0; k < 12; k++) {
+    const mine = commit(idOf(first), paths.map((p) => [p, other] as [string, Uint8Array]), `refused ${k}`);
+    const answer = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(mine, other) });
+    assert.equal(answer.status, 409, await answer.clone().text());
+    // The pusher is told every path it clashed on.
+    assert.equal(((await answer.json()) as { paths: string[] }).paths.length, paths.length);
+    refusedIds.push(hex(idOf(mine)));
+  }
+  returned.clear();
+  const answer = await ask("/o/r/divergent/main");
+  assert.equal(answer.status, 200, await answer.clone().text());
+  const aside = (await answer.json()) as { id: string; onto: string; paths: string[]; clashes: number }[];
+  assert.deepEqual(aside.map((a) => a.id), refusedIds);
+  for (const a of aside) {
+    assert.equal(a.clashes, paths.length);
+    assert.ok(a.paths.length > 0 && a.paths.length < paths.length);
+    assert.deepEqual(a.paths, paths.slice(0, a.paths.length));
+    assert.ok(JSON.stringify(a.paths).length <= 64 * 1024);
+  }
+  assert.ok((returned.get("divergent") ?? 0) < 2 * 1024 * 1024, `divergent handed back ${returned.get("divergent")} bytes in one call`);
+});
+
+test("a log is answered as it is read, from pages of the history", async () => {
+  // Round 30: `log/<ref>` answered the whole history after `after` as one value from the object:
+  // 2.8 MB for 32,769 commits, and so past the 32 MiB that may cross at some 400,000.
+  const { ask, calls, returned } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const ids = [hex(idOf(first))];
+  let parent = idOf(first);
+  for (let p = 0; p < 3; p++) {
+    const mine: Uint8Array[] = [];
+    for (let i = 0; i < 4096; i++) {
+      const c = commit(parent, [["a", content]], `c ${p} ${i}`);
+      mine.push(c);
+      parent = idOf(c);
+      ids.push(hex(parent));
+    }
+    const pushed = await ask(`/o/r/push/main?after=${1 + p * 4096}&commits=4096`, { method: "POST", body: cat(...mine.flatMap((c) => [u32(c.length), c])) });
+    assert.equal(pushed.status, 200);
+  }
+  for (const after of [-1, 0, 5000, ids.length]) {
+    calls.clear();
+    returned.clear();
+    const answer = await ask(`/o/r/log/main?after=${after}`);
+    assert.equal(answer.status, 200);
+    const log = (await answer.json()) as { seq: number; id: string }[];
+    const from = Math.max(after, 0);
+    assert.deepEqual(log.map((l) => l.id), ids.slice(from));
+    assert.deepEqual(log.map((l) => l.seq), ids.slice(from).map((_, i) => from + 1 + i));
+    if (ids.length - from > 8192) assert.ok((calls.get("log") ?? 0) >= 2, "the history is asked for a page at a time");
+    assert.ok((returned.get("log") ?? 0) < 1024 * 1024, `log handed back ${returned.get("log")} bytes in one call`);
+  }
+  assert.deepEqual(await (await ask("/o/r/log/nothing")).json(), []);
+});
+
+test("an adoption of one large directory holds a few times its bytes, not an object for each entry", async () => {
+  // Round 30: one directory of 520,000 entries whose files the repository lacked, a tree of 24 MiB,
+  // took `workerd` 748 MB more and 35.9 s on `cf dev`: each entry an object, a view of its name and
+  // a copy of its id, each id a string of hex in a map and in the answer, and each one an object
+  // again on the repository's side; 100,000 entries cost 71 MB.
+  const { ask, watch, handed } = server();
+  const content = text("x\n");
+  const first = commit(null, [["readme", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const n = 200_000;
+  const ids: Uint8Array[] = Array.from({ length: n }, () => random(32));
+  ids.push(blobIdOf(content));
+  const names = ids.map((_, i) => `f${String(i).padStart(7, "0")}`);
+  const directory = new Uint8Array(ids.reduce((size, _, i) => size + 8 + names[i]!.length + 32, 0));
+  ids.reduce((at, id, i) => {
+    directory.set(cat(u32(0o100644), u32(names[i]!.length), text(names[i]!), id), at);
+    return at + 8 + names[i]!.length + 32;
+  }, 0);
+  const body = frame(directory);
+  // What the Worker and the object hold each time a call crosses between them.
+  gc();
+  const before = process.memoryUsage();
+  let most = 0;
+  watch.crossing = () => {
+    gc();
+    const now = process.memoryUsage();
+    most = Math.max(most, now.heapUsed - before.heapUsed + now.arrayBuffers - before.arrayBuffers);
+  };
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  watch.crossing = null;
+  const { adopted, missing } = (await answer.json()) as { adopted: number; missing: string[] };
+  assert.equal(adopted, 0);
+  assert.deepEqual(new Set(missing), new Set(ids.slice(0, n).map(hex)));
+  assert.equal(missing.length, n);
+  assert.ok(most < 6 * directory.length, `${(most / 1e6).toFixed(0)} MB held for a directory of ${(directory.length / 1e6).toFixed(0)} MB`);
+  // The ids asked about cross as bytes, not a value each.
+  for (const method of ["where", "takeOver"]) assert.ok((handed.get(method) ?? 0) < 1000, `${method} was handed ${handed.get(method)} ids as values`);
+  // And it is a directory of the repository's now, which a push can set.
+  const back = frames(new Uint8Array(await (await ask("/o/r/fetch/trees", { method: "POST", body: hex(treeId(directory)) })).arrayBuffer()));
+  assert.deepEqual(back.map(hex), [hex(directory)]);
+});
+
+test("an adoption takes over what the repository it names has, in parts, and names the rest", async () => {
+  const { ask } = server();
+  // The repository the directory comes from has every other content of it.
+  const n = 40_000;
+  const contents = Array.from({ length: n }, (_, i) => text(`content ${i}\n`));
+  const theirs = contents.filter((_, i) => i % 2 === 0);
+  const first = commit(null, [["readme", contents[0]!]]);
+  const sent = new Uint8Array(theirs.reduce((size, c) => size + 4 + c.length, 0));
+  theirs.reduce((at, c) => (sent.set(u32(c.length), at), sent.set(c, at + 4), at + 4 + c.length), 0);
+  assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: cat(u32(first.length), first, sent) })).status, 200);
+  const own = commit(null, [["readme", text("mine\n")]]);
+  assert.equal((await ask("/o/t/push/main?after=0", { method: "POST", body: frame(own, text("mine\n")) })).status, 200);
+  const names = contents.map((_, i) => `f${String(i).padStart(6, "0")}`);
+  const directory = new Uint8Array(contents.reduce((size, _, i) => size + 8 + names[i]!.length + 32, 0));
+  contents.reduce((at, c, i) => (directory.set(cat(u32(0o100644), u32(names[i]!.length), text(names[i]!), blobIdOf(c)), at), at + 8 + names[i]!.length + 32), 0);
+  const answer = await ask("/o/t/adopt/trees?from=/o/s", { method: "POST", body: frame(directory) });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  const { adopted, missing } = (await answer.json()) as { adopted: number; missing: string[] };
+  assert.equal(adopted, theirs.length);
+  assert.deepEqual(new Set(missing), new Set(contents.filter((_, i) => i % 2 === 1).map((c) => hex(blobIdOf(c)))));
+  // What was taken over is the repository's own now, kept where the other keeps it.
+  const fetched = frames(new Uint8Array(await (await ask("/o/t/fetch/objects", { method: "POST", body: [theirs[1]!, theirs[theirs.length - 1]!].map((c) => hex(blobIdOf(c))).join("\n") })).arrayBuffer()));
+  assert.deepEqual(fetched.slice(1).filter((_, i) => i % 2 === 1).map((b) => new TextDecoder().decode(b)), ["content 2\n", `content ${n - 2}\n`]);
+});
+
+/// A repository of contents of 16 MiB each, pushed as zstd frames of a few hundred bytes.
+async function framedContents(ask: ReturnType<typeof server>["ask"], n: number): Promise<{ ids: Uint8Array[]; tip: Uint8Array }> {
+  const ids: Uint8Array[] = [];
+  let parent: Uint8Array | null = null;
+  for (let i = 0; i < n; i++) {
+    const bytes = new Uint8Array(16 * 1024 * 1024).fill(0x5a);
+    bytes.set(text(`content ${i} `));
+    const c = commit(parent, [[`f${i}`, bytes]]);
+    const sent = cat(Uint8Array.of(1), u32(bytes.length), new Uint8Array(zstdCompressSync(bytes)));
+    const pushed = await ask(`/o/r/push/main?after=${i}&z=1`, { method: "POST", body: frame(c, sent) });
+    assert.equal(pushed.status, 200, await pushed.clone().text());
+    ids.push(blobIdOf(bytes));
+    parent = idOf(c);
+  }
+  return { ids, tip: parent! };
+}
+
+test("an answer is handed over in pieces of 256 KiB at most, each made as it is asked for", async () => {
+  // Round 30: readers that read 64 KB and stopped held the server's memory: 20 of a content of
+  // 16 MiB kept compressed, 493 MB more of `workerd`; 8 of a `since` of 16 MiB of commits, 174 MB.
+  // A content went to the runtime as one value, and a commit as parts of 512 KB of hex.
+  const { ask } = server();
+  const { ids: [id], tip } = await framedContents(ask, 1);
+  const big = encode({ parents: [tip], rest: said("big ".padEnd(2 * 1024 * 1024, "x")), changes: [] });
+  assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(big) })).status, 200);
+  for (const [what, init] of [
+    [`objects/${hex(id!)}`, {}],
+    ["fetch/objects", { method: "POST", body: hex(id!) }],
+    ["since/main?after=0", {}],
+    ["since/main?after=0&inline=1048576", {}],
+    ["log/main?after=-1", {}],
+  ] as const) {
+    const answer = await ask(`/o/r/${what}`, init);
+    assert.equal(answer.status, 200, what);
+    const reader = answer.body!.getReader();
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      assert.ok(value.length <= 256 * 1024, `${what}: a piece of ${value.length} bytes`);
+      size += value.length;
+    }
+    assert.ok(size > 0, what);
+  }
+});
+
+test("what answers hold of contents unpacked at once is bounded, and one waits until another is read", async () => {
+  // Round 30: each answer that handed over a content kept compressed unpacked it whole and held it
+  // until its reader had read it: 20 readers that stopped held 20 contents of 16 MiB.
+  const { ask } = server();
+  const { ids } = await framedContents(ask, 3);
+  // Two readers that take a piece each and stop.
+  const stalled: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  const firsts: number[] = [];
+  for (const id of ids.slice(0, 2)) {
+    const answer = await ask(`/o/r/objects/${hex(id)}`);
+    assert.equal(answer.status, 200);
+    const reader = answer.body!.getReader();
+    firsts.push((await reader.read()).value!.length);
+    stalled.push(reader);
+  }
+  // A third waits while they hold theirs.
+  let answered = false;
+  const third = ask(`/o/r/objects/${hex(ids[2]!)}`).then((answer) => ((answered = true), answer));
+  await new Promise((done) => setTimeout(done, 300));
+  assert.equal(answered, false, "a third content was unpacked while two readers held theirs");
+  // One goes away: the third is handed over, whole.
+  await stalled[0]!.cancel();
+  const answer = await third;
+  assert.equal(answer.status, 200);
+  const bytes = new Uint8Array(await answer.arrayBuffer());
+  assert.equal(hex(blobIdOf(bytes)), hex(ids[2]!));
+  // And the other, read to its end, is whole too.
+  let size = firsts[1]!;
+  for (let r = await stalled[1]!.read(); !r.done; r = await stalled[1]!.read()) size += r.value.length;
+  assert.equal(size, 16 * 1024 * 1024);
+});
+
+test("an asker that stops reading is given up on before one that waits for its turn is refused", async () => {
+  // Round 30: a reader that stopped held what its answer was made of as long as it held the
+  // connection. Two that never read on would otherwise keep a third waiting until it is refused.
+  const { ask } = server();
+  const { ids } = await framedContents(ask, 3);
+  const stalled: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  for (const id of ids.slice(0, 2)) {
+    const reader = (await ask(`/o/r/objects/${hex(id)}`)).body!.getReader();
+    await reader.read();
+    stalled.push(reader);
+  }
+  const started = Date.now();
+  const answer = await ask(`/o/r/objects/${hex(ids[2]!)}`);
+  assert.equal(answer.status, 200, await answer.clone().text());
+  assert.equal(new Uint8Array(await answer.arrayBuffer()).length, 16 * 1024 * 1024);
+  const waited = Date.now() - started;
+  assert.ok(waited >= 15_000 && waited < 30_000, `waited ${waited} ms`);
+  // What the two were handed is cut short, not made to look whole.
+  await assert.rejects(stalled[0]!.read().then(async (r) => (r.done ? assert.fail("ended as if whole") : stalled[0]!.read())));
+});
+test("a key taken back while its adoption is taken in parts lands between them, and the parts after are refused", async () => {
+  // Round 30: on `cf dev` a key taken back 0.5 s into an adoption of five parts was taken back only
+  // once all of them had landed, under it: each part, answered, made the next, and nothing else
+  // the server was asked was let in between.
+  const { ask, calls, watch } = server();
+  const content = text("x\n");
+  const first = commit(null, [["readme", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const { key } = (await (await ask("/o/r/keys/w?may=write", { method: "POST" })).json()) as { key: string };
+  // Three directories, each in the one above, each more than a part holds by itself.
+  const trees: Uint8Array[] = [];
+  for (let d = 0; d < 3; d++) {
+    const n = 90_000;
+    const bytes = new Uint8Array(n * 48 + (d > 0 ? 42 : 0));
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < n; i++) {
+      view.setUint32(i * 48, 0o100644, true);
+      view.setUint32(i * 48 + 4, 8, true);
+      bytes.set(text(`f${String(i).padStart(7, "0")}`), i * 48 + 8);
+      bytes.set(random(32), i * 48 + 16);
+    }
+    if (d > 0) bytes.set(cat(u32(0o40000), u32(2), text("zz"), treeId(trees[d - 1]!)), n * 48);
+    trees.push(bytes);
+  }
+  const events: string[] = [];
+  let revoked: Promise<Response> | null = null;
+  watch.crossing = () => {
+    if (revoked || calls.get("adoptPart") !== 1) return;
+    revoked = ask("/o/r/keys/w", { method: "DELETE" }).then((answer) => (events.push("revoked"), answer));
+  };
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body: frame(...[...trees].reverse()), key });
+  events.push("answered");
+  watch.crossing = null;
+  assert.equal((await revoked!)?.status, 204);
+  assert.deepEqual(events, ["revoked", "answered"]);
+  assert.equal(answer.status, 403, await answer.clone().text());
+  assert.ok((calls.get("adoptPart") ?? 0) < 3, `${calls.get("adoptPart")} parts were taken`);
+  // The top was not taken in: a directory that names it is refused as one not handed over.
+  const above = tree([["p", 0o40000, treeId(trees[2]!)]]);
+  assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(above) })).status, 400);
+});
+
+test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {
+  // Round 30: a repository was made under a name with a NUL, a line end, a space, a zero-width
+  // space, a quote, a backslash or 3,000 letters in it, and `qé` and `qe` with a combining accent
+  // were two repositories, as `Q` and `q` would be, where a file system or a person takes them for one.
+  const { ask, calls } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  const push = (name: string) => ask(`/${name}/push/main?after=0`, { method: "POST", body: frame(first, content) });
+  const refused = [
+    "o/q%00",
+    "o/q%0A",
+    "o/q%20",
+    "o/q%E2%80%8B",
+    "o/q%C3%A9",
+    "o/qe%CC%81",
+    "o/q%22",
+    "o/q%5C",
+    "%00/q",
+    `o/${"l".repeat(101)}`,
+    "o/-q",
+    "o/.q",
+    "o/q.",
+    "o/a..b",
+    "o/Q",
+    "O/q",
+    "o/q%3A",
+  ];
+  for (const name of refused) {
+    calls.clear();
+    const pushed = await push(name);
+    assert.equal(pushed.status, 400, `${name}: ${await pushed.clone().text()}`);
+    assert.match(((await pushed.json()) as { error: string }).error, /lowercase/);
+    assert.equal((await ask(`/${name}/refs/main`)).status, 400, name);
+    assert.deepEqual([...calls.keys()].filter((k) => k !== "inUse"), [], `${name}: the repository was asked`);
+  }
+  for (const name of ["o/q", "o_1/a.b-c_d", `${"a".repeat(100)}/${"b".repeat(100)}`, "0/9-"]) {
+    const pushed = await push(name);
+    assert.equal(pushed.status, 200, `${name}: ${await pushed.clone().text()}`);
+  }
+  // Nor is anything taken over from a repository named so.
+  const adopted = await ask("/o/q/adopt/trees?from=/o/Q", { method: "POST", body: frame(tree([["a", 0o100644, blobIdOf(content)]])) });
+  assert.equal(adopted.status, 400, await adopted.clone().text());
+});
+
+test("a repository made before names were held to these rules, in letters of either case, is still reached by its name", async () => {
+  // A repository that is in use is not turned away for a name it was given when names were not
+  // checked: its writers would lose it. Only a new one is held to lowercase.
+  const { ask, object } = server();
+  assert.equal(await object("Legacy/Name").grant("w", "0".repeat(64), "write"), null);
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  const pushed = await ask("/Legacy/Name/push/main?after=0", { method: "POST", body: frame(first, content) });
+  assert.equal(pushed.status, 200, await pushed.clone().text());
+  assert.equal((await ask("/Legacy/Name/refs/main")).status, 200);
+  // Its other spellings are other names, and new: refused.
+  assert.equal((await ask("/legacy/Name/refs/main")).status, 400);
+  assert.equal((await ask("/LEGACY/NAME/refs/main")).status, 400);
+  // And one that was never used is not one in use because it was asked about.
+  assert.equal((await ask("/Never/Used/refs/main")).status, 400);
+  assert.equal((await ask("/Never/Used/refs/main")).status, 400);
+});
+
+test("a parameter is said once, and a push carries as many commits as it says", async () => {
+  // Round 30: `commits=1&commits=5000` was a push of one commit (the first was read) and
+  // `commits=5000&commits=1` was refused as too many; `after=1&after=0` read the first. A push
+  // that said `commits=4096` and carried one commit was answered "a push carries a commit".
+  const { ask } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const second = commit(idOf(first), [["b", content]]);
+  for (const query of ["commits=1&commits=5000", "commits=5000&commits=1", "after=1&after=0&commits=1", "commits=1&z=1&z=0"]) {
+    const answer = await ask(`/o/r/push/main?${query.includes("after") ? "" : "after=1&"}${query}`, { method: "POST", body: frame(second) });
+    assert.equal(answer.status, 400, `${query}: ${await answer.clone().text()}`);
+    assert.match(((await answer.json()) as { error: string }).error, /once/, query);
+  }
+  assert.equal((await ask("/o/r/since/main?after=1&after=0")).status, 400);
+  const short = await ask("/o/r/push/main?after=1&commits=4096", { method: "POST", body: frame(second) });
+  assert.equal(short.status, 400);
+  assert.match(((await short.json()) as { error: string }).error, /commits=4096.*1/);
+  assert.equal((await (await ask("/o/r/refs/main")).json() as { seq: number }).seq, 1);
 });

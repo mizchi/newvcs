@@ -4617,3 +4617,65 @@ fixed in part, and one is written down as not done.
   (`docs/performance.md`): `nv commit --recorded` 3.5% slower on average
   over four rounds, inside the noise between them, `--tracked` and `nv
   status` unmoved.
+
+### The server (thirtieth round)
+
+Found by the reviewer who had the server's address and nothing else, against `cf dev` on a
+4-core Linux VM. The numbers are `cf dev` on that VM, a fresh server for each run, and
+`workerd`'s peak resident memory over what it held before:
+
+- **An answer to a push the server merged was cut short where a path was not ASCII.** The
+  length said before the JSON counted its tail in JavaScript's characters; a path named
+  `ché.txt` made it a byte short, and `nv push` said the answer was not JSON after the push had
+  landed. It is counted in bytes (9015a7e;
+  `a_push_merged_on_the_server_is_answered_whole_whatever_its_path_is_named`).
+- **`divergent/<ref>` and `log/<ref>` broke past 32 MiB.** A refused push kept every path it
+  clashed on in one row, more than a row holds for 5,000 paths of some 200 bytes, and seven such
+  made `divergent` more than may cross from the object; a log was one value of the whole
+  history, which failed for 409,601 commits. A refused push now keeps the first paths that fit
+  in 64 KiB and how many there were, and `divergent` answers 0.45 MB; a log is asked for 8,192
+  commits at a time and written as it is read, 35.5 MB in 1.85 s (`a push refused on more paths
+  than a row holds is kept aside, and what is kept aside is answered whole`; `a log is answered
+  as it is read, from pages of the history`). The client reads both as it did.
+- **An adoption of one large directory cost thirty times its size.** Each entry was an object
+  and each id a string of hex, in the Worker and in the repository: 520,000 entries (23.8 MiB)
+  took 42.7 s and 1,329 MB more where the repository lacked their files, 12.1 s and 848 MB
+  where it had them. The Worker now reads each directory from its bytes and holds ids end to
+  end, the repository writes 25 entries to a statement, and what crosses is bytes: 7.3 s and 265
+  MB, 7.2 s and 210 MB; 100,000 entries 2.5 s and 106 MB where they were 9.5 s and 370 MB (`an
+  adoption of one large directory holds a few times its bytes, not an object for each entry`;
+  `an adoption takes over what the repository it names has, in parts, and names the rest`).
+  What is left, about eleven times the directory, is in `docs/limitations.md`.
+- **Readers that stopped held the server's memory.** Twenty that read 64 KB of a content of 16
+  MiB kept as a frame and stopped took 537 MB more (`GET objects`), 795 MB as a fetch without
+  `z`: each answer unpacked its content whole and handed it to the runtime as one value. An
+  answer now goes in pieces of 256 KiB, each made when the runtime asks for it; one whose asker
+  takes nothing for 20 s is given up on; and the answers of an isolate hold 32 MiB of contents
+  unpacked at most, the others waiting for their turn up to 30 s and then refused (503). A frame
+  cannot be unpacked a piece at a time for less, which is why the bound is per isolate: 31–34
+  MB and 77–165 MB after (`an answer is handed over in pieces of 256 KiB at most, each made as it
+  is asked for`; `what answers hold of contents unpacked at once is bounded, and one waits until
+  another is read`; `an asker that stops reading is given up on before one that waits for its
+  turn is refused`). Eight stalled readers of a `since` of 16.8 MB of commits took 172–200 MB
+  before and 136–206 MB after, as much as eight that read the whole answer: that is making
+  eight answers at once, not holding them, and is in `docs/limitations.md`. A `since` read
+  whole is 6% faster with pieces of 256 KiB; pieces of 64 KiB had made it a quarter slower.
+- **A key taken back waited for a whole adoption, which landed under it.** Each part asks again
+  whether the key may, but on `cf dev` each part, once answered, made the next call at once and
+  nothing else got in. An adoption now lets others go first for 5 ms before each step that
+  writes: of five parts, a key taken back 0.5 s in is refused after one, 1.2 s in after two,
+  where all five landed (`a key taken back while its adoption is taken in parts lands between
+  them, and the parts after are refused`). Taken back 2.6 s in, the request still reaches the
+  Worker only once the adoption has answered, through `vite` or straight to `workerd`: written
+  down in `docs/limitations.md`, not found.
+- **Names and parameters were taken loosely.** A repository was made under a name with a NUL, a
+  line end, a space, a zero-width space, a quote, a backslash or 3,000 letters in it, and `qé`
+  and `qe` with a combining accent were two repositories. `commits=1&commits=5000` was a push of
+  one commit, and a push that said `commits=4096` and carried one was told "a push carries a
+  commit". Names are now 1 to 100 lowercase letters, digits, `.`, `_` and `-` (one in use under
+  ASCII letters of either case is still reached by its name); each parameter but `under` is said
+  once; and a push short of the commits it says is told both numbers (``a repository is named in
+  lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name``; `a
+  repository made before names were held to these rules, in letters of either case, is still
+  reached by its name`; `a parameter is said once, and a push carries as many commits as it
+  says`).
