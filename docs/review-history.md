@@ -4838,12 +4838,24 @@ instead, as said above.
   the way ended there. The advice now names the store of a workspace that stood on that commit,
   and says why a new clone is not one
   (`the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said`).
+- **A commit a fork pushed to another ref was taken as where the workspace stood on this one** (a
+  review of mizchi/newvcs#86, CodeRabbit). While a push was not heard back from, the workspace's
+  own commit that no push of it carried was taken where the repository handed it over
+  (`GET commits/<id>`), from whichever ref it came. With a fork's push of it to another ref, and
+  answers to `locate` and `log` agreeing on it, it was saved as where the workspace stood and the
+  note of the push was removed; the sync after refused the ref's true tip, which did not have it
+  behind it, and every push and sync was refused until `nv remote` was run again. The commit is now
+  held to this ref: the ref's history from that position (`GET since/<ref>`) has to begin with it,
+  whole, and reach the ref's tip a first parent at a time, each commit hashed; otherwise nothing is
+  saved and the note stays. The repository-wide request is gone, as the chain hands over the
+  commit itself (`a_commit_a_fork_pushed_to_another_ref_is_not_where_the_workspace_stands`; the
+  fork's push to the same ref is still taken).
 
 Left, in `docs/limitations.md`:
 
-- A server that was handed a commit by anybody can name it as where the workspace stands while a
-  push of the workspace's is not heard back from; the client cannot tell a fork's push from
-  another's.
+- A server whose answers about a ref all agree on a lie, the ref's history with them, can name a
+  commit of the workspace's that it was handed as where the workspace stands while a push of the
+  workspace's is not heard back from; the client cannot tell a fork's push to the ref from that.
 - A push not heard back from whose commits a sync has since made again is heard back from by
   `nv push`, not by `nv sync`.
 - A ref begun on another repository's history is taken only through a store that has that

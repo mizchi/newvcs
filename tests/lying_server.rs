@@ -466,6 +466,67 @@ fn a_lying_answer_to_locate_is_not_taken() {
   }
 }
 
+/// Found by a review of mizchi/newvcs#86 (CodeRabbit): a commit of the workspace's own that no
+/// push of it carried was taken as where it stood on the ref when the repository had it, from
+/// any ref. A fork had pushed it to another ref, and answers to `locate` and `log` that agreed
+/// named it on this one: it was saved as where the workspace stood and the note of the push not
+/// heard back from was removed; the sync after refused the ref's true tip, which does not have it
+/// behind it, and pushes and syncs were refused until `nv remote` was run again. The commit is
+/// held to this ref's own history, from the ref's tip back to it.
+#[test]
+fn a_commit_a_fork_pushed_to_another_ref_is_not_where_the_workspace_stands() {
+  let Some((dir, real)) = setup("fork-other-ref") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &url);
+  // A: a push of it lands, and its answer is lost.
+  ok(&dir, "echo a > a/fa && $NV commit a A >/dev/null");
+  drop_next_push(&lie);
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "the answer was lost: {said}");
+  *lie.lock().unwrap() = honest();
+  // B: made after, and pushed by a fork to another ref of the same repository.
+  ok(&dir, "echo b > a/fb && $NV commit a B >/dev/null");
+  ok(&dir, &format!("$NV fork a f >/dev/null 2>&1 && $NV remote f {real} other >/dev/null && $NV push f >/dev/null"));
+  let state = |dir: &Path| {
+    let workspace = std::fs::read_to_string(dir.join("a/.nv/workspace")).unwrap();
+    let placed: Vec<String> = workspace.lines().filter(|l| l.starts_with("pushed ") || l.starts_with("seq ")).map(str::to_string).collect();
+    (placed, std::fs::read_to_string(dir.join("a/.nv/pushing")).ok())
+  };
+  let before = state(&dir);
+  assert!(before.1.is_some(), "the push not heard back from is noted");
+  // The lie: B, the newest commit asked about, one position on from what the server found, and
+  // the log agrees.
+  let told: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+  *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+    if method == "GET" && path.contains("/log/main") {
+      let (id, seq) = told.lock().unwrap().clone()?;
+      return Some((200, serde_json::json!([{ "seq": seq, "id": id }]).to_string().into_bytes()));
+    }
+    if method != "POST" || !path.contains("/locate/main") || status != 200 {
+      return None;
+    }
+    let asked = REQUEST.lock().unwrap().clone();
+    let id = hex(asked.get(..32)?);
+    let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let seq = answer["seq"].as_u64()? + 1;
+    *told.lock().unwrap() = Some((id.clone(), seq));
+    Some((200, serde_json::json!({ "id": id, "seq": seq }).to_string().into_bytes()))
+  });
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  *lie.lock().unwrap() = honest();
+  assert_ne!(code, 0, "the lie was taken: {said}");
+  assert_eq!(state(&dir), before, "where the workspace stands, and the note, are as they were: {said}");
+  assert!(said.contains("not taken, and nothing was touched"), "{said}");
+  // Honest again: the workspace hears back from its push, and B reaches the ref after A.
+  let (code, said) = code_of(&dir, "$NV sync a 2>&1 && $NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!dir.join("a/.nv/pushing").exists(), "{said}");
+  workspace(&dir, "check", &real);
+  assert_eq!(ok(&dir, "cat check/fa check/fb && $NV git -C check log --format=%s"), "a\nb\nB\nA\nseed", "each commit once");
+}
+
 /// The frames of an answer, and frames made into an answer.
 fn frames_of(mut bytes: &[u8]) -> Vec<Vec<u8>> {
   let mut out = Vec::new();

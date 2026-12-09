@@ -720,10 +720,13 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
           // server hands over, whole, was carried by some push, since an id alone does not make the
           // bytes it names (thirty-first round: a fork pushed the workspace's commit after a push
           // of the workspace's was killed, and every sync and push of the workspace's was refused
-          // for it from then on).
-          if !sent && !held_by_the_ref(url, &id)? {
+          // for it from then on). Handed over as this ref's, with the ref's tip standing on it: a
+          // fork may have pushed it to another ref of the repository (a review of
+          // mizchi/newvcs#86: taken from there, it was saved as where the workspace stood, and
+          // the ref's own tip was refused by every sync after).
+          if !sent && !held_by_the_ref(url, name, &id, seq)? {
             return Err(format!(
-              "the server says this workspace stands at {}, a commit of its own that no push of it carried, and does not hand it over: not taken, and nothing was touched. The same command again asks again",
+              "the server says this workspace stands at {} (position {seq}) of `{name}`, a commit of its own that no push of it carried, and does not hand it over with the ref's history standing on it: not taken, and nothing was touched. The same command again asks again",
               &hex(&id)[..12]
             ));
           }
@@ -743,15 +746,34 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   ))
 }
 
-/// Whether the server has the commit `id` among the commits pushed to the repository: it hands it
-/// over, and what it hands over is that commit. A server that only knows the id cannot.
-fn held_by_the_ref(url: &str, id: &Id) -> Result<bool> {
-  let (status, answer) = send(("GET", &format!("{url}/commits/{}", hex(id))), None)?;
+/// Whether the ref `name` holds the commit `id` at position `seq`: the server hands over the ref's
+/// history from that position, its first commit is `id`, whole, each after it stands on the one
+/// before, and the last is the ref's tip (as far as one answer of the server's goes, which is where
+/// the ref was then). Each is hashed: a server that only knows the id cannot hand it over. A commit
+/// the repository has from a push to another ref is not one this ref holds.
+fn held_by_the_ref(url: &str, name: &str, id: &Id, seq: u64) -> Result<bool> {
+  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={}", seq as i64 - 1)), None)?;
   match status {
-    200 => Ok(object_id(Kind::Commit, &answer) == *id),
-    404 => Ok(false),
-    _ => Err(not_answered("whether it has a commit of this workspace's", status, &answer)),
+    200 => {}
+    404 => return Ok(false),
+    _ => return Err(not_answered("the ref's history from where it says this workspace stands", status, &answer)),
   }
+  let Ok(answer) = json(&answer) else { return Ok(false) };
+  let mut below: Option<Id> = None;
+  for step in answer["since"].as_array().into_iter().flatten() {
+    let Ok(at) = id_of(&step["id"]) else { return Ok(false) };
+    let bytes = step["bytes"].as_str().and_then(unhex).filter(|bytes| object_id(Kind::Commit, bytes) == at);
+    let Some(commit) = bytes.and_then(|bytes| Commit::decode(&bytes).ok()) else { return Ok(false) };
+    let stands = match below {
+      None => at == *id && step["seq"].as_u64() == Some(seq),
+      Some(below) => commit.parents.first() == Some(&below),
+    };
+    if !stands {
+      return Ok(false);
+    }
+    below = Some(at);
+  }
+  Ok(below.is_some() && id_of(&answer["tip"]).ok() == below)
 }
 
 /// What the workspace stands on above where it was found on the ref (`at`) is what it made
