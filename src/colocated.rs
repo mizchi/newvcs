@@ -2167,7 +2167,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     if written && how == "some" {
       staged_by_hooks_only_in_the_commit(dir, own, before, &made);
     }
-    if written && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
+    if written && only_what_git_has(dir, own, &made) && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       crate::limits::die_at("publish-step-index-written");
       let _ = std::fs::remove_file(meta(dir, "git-publishing"));
       let_go_of_index(dir);
@@ -2193,6 +2193,85 @@ pub fn publish_step(args: &[String]) -> i32 {
   // held; what a process a hook left running says after that is its own.
   shown.all();
   code
+}
+
+/// Whether the index the commit was made from, as Git left it, names nothing the repository lacks,
+/// and so may be Git's index: once what a hook staged in it after the commit, of objects that are
+/// not here, is taken back to what the commit has. A hook runs with that index as its
+/// `GIT_INDEX_FILE`, and one that went on to stage a file in another repository (`cd ../mirror &&
+/// git add m`) put the other's object in it (thirtieth round: installed, Git's index named a blob
+/// the repository did not have, `git fsck` said so, and the next `git commit` failed). What a hook
+/// staged that the repository has is kept, as after Git's own commit.
+///
+/// Where the index's own record of its trees says it is the commit's tree, nothing else is asked:
+/// that is a commit with no hook that staged anything, read from two files. Otherwise Git is asked
+/// what differs from the commit, and whether it has each object that does.
+fn only_what_git_has(dir: &Path, own: &Path, made: &str) -> bool {
+  if let (Ok(index), Some(tree)) =
+    (gix_index::File::at(own, gix_index::hash::Kind::Sha1, true, Default::default()), crate::git::loose_commit_tree(dir, made))
+    && index.tree().is_some_and(|root| root.num_entries.is_some() && unhex(&tree).is_some_and(|tree| tree == root.id.as_slice()))
+  {
+    return true;
+  }
+  let differ = git(dir)
+    .env("GIT_INDEX_FILE", own)
+    .args(["diff-index", "--cached", "--no-renames", "--no-abbrev", "-z", made])
+    .stderr(std::process::Stdio::null())
+    .output();
+  let Some(differ) = differ.ok().filter(|out| out.status.success()) else { return false };
+  // `:<mode> <mode> <id> <id> <status>` and the path, each ended by a NUL.
+  let mut fields = differ.stdout.split(|&b| b == 0);
+  let mut staged: Vec<(Vec<u8>, String)> = Vec::new();
+  while let (Some(head), Some(path)) = (fields.next(), fields.next()) {
+    let words: Vec<&[u8]> = head.split(|&b| b == b' ').collect();
+    let [_, mode, _, id, _] = words[..] else { return false };
+    let id = String::from_utf8_lossy(id).into_owned();
+    // A removal names nothing; a submodule's commit is the submodule's to have.
+    if mode == b"000000" || mode == b"160000" || id.bytes().all(|b| b == b'0') {
+      continue;
+    }
+    staged.push((path.to_vec(), id));
+  }
+  if staged.is_empty() {
+    return true;
+  }
+  let Ok(mut child) = git(dir)
+    .args(["cat-file", "--batch-check=%(objectname)"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+  else {
+    return false;
+  };
+  let asked: Vec<u8> = staged.iter().flat_map(|(_, id)| id.bytes().chain(*b"\n")).collect();
+  if feed(&mut child, &asked).is_err() {
+    return false;
+  }
+  let Some(out) = child.wait_with_output().ok().filter(|out| out.status.success()) else { return false };
+  // Each answer is the id, or `<id> missing`, in the order asked.
+  let answers: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').filter(|line| !line.is_empty()).collect();
+  if answers.len() != staged.len() {
+    return false;
+  }
+  let lacking: Vec<&Vec<u8>> =
+    staged.iter().zip(&answers).filter(|((_, id), answer)| **answer != id.as_bytes()).map(|((path, _), _)| path).collect();
+  if lacking.is_empty() {
+    return true;
+  }
+  crate::limits::trace_step(&format!("own names {} objects Git lacks", lacking.len()));
+  let listed: Vec<u8> = lacking.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
+  let Ok(mut child) = git(dir)
+    .env("GIT_INDEX_FILE", own)
+    .args(["reset", "-q", made, "--pathspec-from-file=-", "--pathspec-file-nul"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+  else {
+    return false;
+  };
+  feed(&mut child, &literally(&listed)).is_ok() && child.wait().is_ok_and(|status| status.success())
 }
 
 /// Where Git committed some paths only (`commit --only`), a pre-commit hook's `git add` went into
@@ -2712,7 +2791,7 @@ fn repair_under_left_lock(root: &Path) -> Result<()> {
       if how == "some" {
         staged_by_hooks_only_in_the_commit(root, &own, before, &made);
       }
-      std::fs::rename(&own, root.join(".git").join("index")).is_ok()
+      only_what_git_has(root, &own, &made) && std::fs::rename(&own, root.join(".git").join("index")).is_ok()
     }
   {
     note_published(root, before, &made);

@@ -1470,6 +1470,15 @@ fn read_loose(dir: &Path, oid: &str) -> Option<Vec<u8>> {
   Some(all)
 }
 
+/// The tree a commit of `repo` names, where the commit is a loose object there (as one Git has
+/// just made is): read from its file, no process started. `None` where it is not.
+pub fn loose_commit_tree(repo: &Path, commit: &str) -> Option<String> {
+  let raw = read_loose(&loose_objects(repo)?, commit)?;
+  let first = raw.split(|&b| b == b'\n').next()?;
+  let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
+  (tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tree.to_string())
+}
+
 fn oid(hex_text: &str) -> Result<GitOid> {
   unhex(hex_text).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("`{hex_text}` is not a git object id"))
 }

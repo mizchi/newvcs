@@ -2868,6 +2868,33 @@ chmod +x .git/hooks/post-commit"#,
   assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
 }
 
+/// Thirtieth round: a post-commit hook that commits in another repository (`cd ../mirror && git
+/// add m && git commit`) ran with the index nv's commit was made from as its `GIT_INDEX_FILE`,
+/// staged the other repository's file in it, and nv made that index Git's: `git fsck` named a
+/// blob the repository did not have, and the next `git commit` failed. What a hook stages that the
+/// repository has is kept, as after Git's own commit.
+#[test]
+fn a_hook_that_stages_in_another_repository_leaves_gits_index_whole() {
+  let dir = adopted("hook-other-repo");
+  let mirror = dir.parent().unwrap().join("colocated-hook-other-repo-mirror");
+  let _ = std::fs::remove_dir_all(&mirror);
+  std::fs::create_dir_all(&mirror).unwrap();
+  ok(&mirror, "git init -q -b main . && echo m0 > m && git add m && git commit -qm m0");
+  std::fs::write(
+    dir.join(".git/hooks/post-commit"),
+    format!(
+      "#!/bin/sh\necho built > built.txt && git add built.txt\n(cd {} && date +%N > m && git add m && git commit -qm sync) >/dev/null 2>&1\nexit 0\n",
+      mirror.display()
+    ),
+  )
+  .unwrap();
+  ok(&dir, "chmod +x .git/hooks/post-commit && echo agent >> a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git ls-files -s m; git fsck 2>&1 | grep -c missing || true"), "0");
+  assert_eq!(ok(&dir, "git status --porcelain"), "A  built.txt", "what the hook staged here is staged, as after `git commit`");
+  ok(&dir, "echo z > z.txt && git add z.txt && git commit -qm next");
+  assert_eq!(ok(&dir, "git log --format=%s -3"), "next\nagent\nbase");
+}
+
 /// Thirtieth round: a hook that starts a job in the background without sending its output
 /// elsewhere held what Git gave it, and `nv commit` waited for the end of that until the job
 /// ended, on every commit; `git commit` returns at once.
