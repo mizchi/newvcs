@@ -118,8 +118,31 @@ pub fn start(root: &Path) -> Result<String> {
   Ok(status(root))
 }
 
-/// Stop the watcher and no longer expect one.
-pub fn stop(root: &Path) -> Result<String> {
+/// Stop the watcher and no longer expect one. Where writes were going unreported (the watcher
+/// meant to run had died, or watches where the workspace used to be), every file is looked at
+/// once first, as a watcher does when it starts: once nobody expects a watcher, a command given
+/// `--recorded` takes what was reported for all that was written (thirty-first round: stopped
+/// after it died, a commit of nothing, and a restore that left the edit).
+pub fn stop(root: &Path, author: &str) -> Result<String> {
+  if unwatched(root) {
+    let looked = (|| {
+      let _lock = workspace::lock(root)?;
+      let mut ws = Workspace::open(root)?;
+      let mut store = Store::open(&ws.store)?;
+      workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)
+    })();
+    if let Err(why) = looked {
+      return Err(format!(
+        "writes here were going unreported, and what was written meanwhile could not be looked at: {why}\nNothing was stopped, and a command given --recorded looks at every file; `nv watch <dir> --stop` again once that is settled"
+      ));
+    }
+  }
+  forget(root)
+}
+
+/// Stop the watcher and no longer expect one, without looking at what it may have missed: for a
+/// workspace that is going away.
+pub fn forget(root: &Path) -> Result<String> {
   let meta = root.join(".nv");
   let _ = std::fs::remove_file(meta.join("watch.expected"));
   let pid = std::fs::read_to_string(meta.join("watch.pid")).unwrap_or_default();

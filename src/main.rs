@@ -1384,7 +1384,7 @@ fn run(args: &[String]) -> Result<()> {
     "watch" => match args.get(2).map(String::as_str) {
       None => newvcs::watch::watch(Path::new(arg(1)?), AUTHOR)?,
       Some("--start") => println!("{}", newvcs::watch::start(Path::new(arg(1)?))?),
-      Some("--stop") => println!("{}", newvcs::watch::stop(Path::new(arg(1)?))?),
+      Some("--stop") => println!("{}", newvcs::watch::stop(Path::new(arg(1)?), AUTHOR)?),
       Some("--status") => println!("{}", newvcs::watch::status(Path::new(arg(1)?))),
       Some(_) => return Err(USAGE.to_string()),
     },

@@ -384,6 +384,49 @@ fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
   assert!(!said.contains("watcher"), "{said}");
 }
 
+/// Thirty-first round: a fork made right after a write in a watched workspace, before the
+/// watcher reported it, was a copy whose reported writes lacked it. In the fork, `commit
+/// --recorded` said there was nothing to commit and `restore --recorded` wrote nothing and left
+/// the edit, saying it had gone to the state. What the fork's look found differing is reported
+/// in the copy.
+#[test]
+fn a_fork_made_right_after_a_write_in_a_watched_workspace_has_the_write_reported() {
+  let dir = fresh("watch-fork-write");
+  ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo 1 > f.txt && $NV git add -A && $NV git commit -q -m c1 && $NV mark . one");
+  for (fork, then) in [("h", "commit"), ("k", "restore")] {
+    ok(&dir, &format!("$NV watch w --start >/dev/null && echo 2-{fork} > w/f.txt && $NV fork w {fork} >/dev/null 2>&1"));
+    ok(&dir, "$NV watch w --stop >/dev/null");
+    let copy = dir.join(fork);
+    assert_eq!(ok(&copy, "$NV since . one --recorded"), "M f.txt", "{fork}");
+    if then == "commit" {
+      let said = ok(&copy, "$NV commit . forked --recorded");
+      assert!(!said.contains("nothing to commit"), "{said}");
+      assert_eq!(ok(&copy, "$NV since . one"), "M f.txt");
+      assert_eq!(ok(&copy, "$NV git show HEAD:f.txt"), format!("2-{fork}"));
+    } else {
+      ok(&copy, "$NV restore . one --recorded");
+      assert_eq!(ok(&copy, "cat f.txt"), "1");
+    }
+  }
+}
+
+/// Thirty-first round: a watcher that died, then `nv watch --stop`. `--status` knew writes were
+/// going unreported; stopping forgot it, and `--recorded` commands took the reported writes as
+/// all of them: a commit of nothing, a restore that left the edit. Stopping a watcher that is not
+/// running looks at every file once, as starting one does.
+#[test]
+fn a_dead_watcher_stopped_leaves_no_write_unreported() {
+  let dir = workspace("watch-dead-stopped");
+  ok(&dir, "$NV mark . one && $NV watch . --start >/dev/null");
+  ok(&dir, "kill -9 $(cat .nv/watch.pid) && sleep 0.2 && echo a2 > a.txt");
+  assert!(ok(&dir, "$NV watch . --status").contains("going unreported"));
+  ok(&dir, "$NV watch . --stop");
+  assert!(ok(&dir, "$NV watch . --status").contains("not watched"));
+  assert_eq!(ok(&dir, "$NV since . one --recorded"), "M a.txt");
+  ok(&dir, "$NV restore . one --recorded");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1");
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");
