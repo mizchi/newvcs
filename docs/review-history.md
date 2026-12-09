@@ -4441,3 +4441,14 @@ Not changed:
   adds, and under `core.autocrlf=input` writes a CRLF file staged as new back with LF as it puts
   back what it set aside. nv leaves the user's files (`docs/git.md`).
 - The `commit -m` value ending in `m` (case 135) was fixed before this round's fixes.
+
+Found on the macOS CI (Git 2.56.1) after the fixes:
+
+- Cases 138 and 139 set a file's time with GNU's `touch -d @<seconds>`, which macOS's `touch`
+  refused; the files kept the time they were written, as new as Git's index, and Git read them
+  again. They use `touch -t`, which both take.
+- Git 2.56 reads three values otherwise than 2.43, which case 140 had held nv to:
+  `core.bigFileThreshold` only where a content is hashed or diffed, `merge.stat` as a word of a
+  boolean with anything else the stat (case 142's `0k`), and `status.showUntrackedFiles` with no
+  value as true. nv follows 2.56; those lines are in case 152, which needs Git 2.56, and
+  `merge.stat=compact` is refused.

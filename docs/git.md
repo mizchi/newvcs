@@ -507,7 +507,16 @@ all of Git has it by keeping Git in the directory.
   boolean or a number and cannot read, Git dies of before it does
   anything, in each command that reads the key; nv does too, by a table
   of the keys and the commands that read them (`CHECKED` in
-  `src/git.rs`), found by giving Git 2.43 `bogus` for each (case 140). Of
+  `src/git.rs`), found by giving Git 2.43 `bogus` for each (case 140).
+  Three are read as 2.56 reads them, as the macOS CI found: Git 2.56
+  reads `core.bigFileThreshold` only where it hashes or diffs a file's
+  content, which depends on what is on disk, so nv, which has no use for
+  it, dies of no value of it (2.43 died in every command); `merge.stat`
+  and `merge.diffstat` are a word of a boolean, and anything else is the
+  stat as by default (2.43 read `0k` as false and died of `bogus`), with
+  `compact` refused, as nv does not draw that stat; and
+  `status.showUntrackedFiles` with no value is true, so `normal` (2.43
+  died of it). Case 152 holds nv to these and needs Git 2.56. Of
   `advice.*`, Git dies only of an advice it knows: 2.43's, asked of it,
   and eight that later Gits added by their release notes, which were not
   asked of a Git 2.56. They were read from Git 2.55's source (Ubuntu's

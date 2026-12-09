@@ -400,7 +400,7 @@
   and of what is printed `core.quotePath`, `diff.noprefix`, `status.short`,
   `status.branch`, `status.showUntrackedFiles=no`, `advice.statusHints`,
   `status.displayCommentPrefix`, `diff.context`, `diff.interHunkContext`,
-  `merge.stat` (and its older name `merge.diffstat`), `advice.implicitIdentity`
+  `merge.stat` (and its older name `merge.diffstat`; `compact` is refused), `advice.implicitIdentity`
   and the names `.mailmap` and `mailmap.file` give (in `log`, `show` and
   `blame`; `log.mailmap` false turns them off);
   `core.fileMode` only from the environment, as
