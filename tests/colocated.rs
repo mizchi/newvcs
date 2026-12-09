@@ -2456,6 +2456,36 @@ chmod +x .git/hooks/pre-commit"#,
   assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
 
+/// A reviewer of the pull request, after the test above: the hook's own commit had nv's path as the
+/// file is now, and a path of its own besides. A commit Git made and then failed after changed
+/// nothing nv did not give it.
+#[test]
+fn a_hook_s_own_commit_of_nv_s_bytes_and_more_that_made_git_fail_is_not_nv_s() {
+  let dir = adopted("hook-same-bytes-128");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+idx="$(git rev-parse --git-dir)/hook-index"
+GIT_INDEX_FILE="$idx" git read-tree HEAD
+GIT_INDEX_FILE="$idx" git add a.txt
+oid=$(echo 'hook change' | git hash-object -w --stdin)
+GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$oid,d/x.txt"
+GIT_INDEX_FILE="$idx" git -c core.hooksPath=/dev/null commit -q -m agent
+rm -f "$idx"
+exit 0
+H
+chmod +x .git/hooks/pre-commit"#,
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent; echo \"exit $?\"");
+  let said = text(&out);
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert!(!said.contains("exit 0"), "{said}");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "hook change", "{said}");
+  // Git's index was not brought up to the hook's commit: it has d/x.txt as it was before it.
+  assert_eq!(ok(&dir, "git show :d/x.txt"), "x", "{said}");
+}
+
 /// A reviewer of the pull request: a hook took nv's path out of the commit and staged its own, and
 /// the publishing was killed once Git had moved HEAD. The next command told the commit from a
 /// user's by the paths nv gave it, found none of them in it, and left Git's index from before the

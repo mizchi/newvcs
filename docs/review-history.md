@@ -4089,8 +4089,12 @@ a twin directory):
 - From the third part of that review: a hook's own commit of nv's path under nv's subject, after
   which the hook let Git go on, made Git fail (HEAD moved under it, exit 128, as for an index it
   could not write) and was taken for nv's; a commit Git made and then failed after is one that
-  has, at each of nv's paths, what the file there is
-  (`a_hook_s_own_commit_that_made_git_fail_is_not_nv_s`). A second snapshot of the file the first
+  has, at each of nv's paths, what the file there is, and changed no path nv did not give it
+  (`a_hook_s_own_commit_that_made_git_fail_is_not_nv_s`,
+  `a_hook_s_own_commit_of_nv_s_bytes_and_more_that_made_git_fail_is_not_nv_s`). A hook's commit
+  of nothing but nv's paths as the files are is still taken for nv's: it is the commit nv meant.
+  Where Git's own commit failed after a hook added a path of its own to it, the commit is not
+  taken for nv's, and the next command follows it as a move of Git's. A second snapshot of the file the first
   had added, killed before the head moved, left the head before with no note of that file, and
   its removal was published as the file; a note carries every line of the one before
   (`a_second_snapshot_of_the_same_file_killed_before_the_head_moved_forgets_nothing`). The note of

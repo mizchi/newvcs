@@ -2146,10 +2146,12 @@ fn made_before_failing(dir: &Path, before: &str, from: LogMark, after: &str, mes
   (was == old && made == after && said.trim() == subject).then(|| made.to_string())
 }
 
-/// Whether `made` changed any of the paths the publishing note says nv gave Git. A commit Git made
-/// and then failed after did; a hook's own commit under the same subject, made on a second index
-/// before the hook refused Git's, need not have (a reviewer of the pull request: an empty one was
-/// taken for nv's, and Git's index brought up to it).
+/// Whether `made` changed some of the paths the publishing note says nv gave Git, and nothing else.
+/// A commit Git made and then failed after did; a hook's own commit under the same subject, made
+/// on a second index, need not have (a reviewer of the pull request: an empty one was taken for
+/// nv's, and Git's index brought up to it; then one with nv's path as the file is and a path of
+/// the hook's besides, and Git's index was brought up to the hook's path too). A hook's commit of
+/// nothing but nv's paths, as the files are, is the commit nv meant, whoever made it.
 fn changed_what_nv_gave(dir: &Path, made: &str) -> bool {
   let Ok(bytes) = std::fs::read(meta(dir, "git-publishing")) else { return true };
   let noted: Vec<&[u8]> =
@@ -2162,7 +2164,8 @@ fn changed_what_nv_gave(dir: &Path, made: &str) -> bool {
   else {
     return false;
   };
-  changed.stdout.split(|&b| b == 0).any(|path| noted.contains(&path))
+  let changed: Vec<&[u8]> = changed.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).collect();
+  changed.iter().any(|path| noted.contains(path)) && changed.iter().all(|path| noted.contains(path))
 }
 
 /// Whether `made` has, at each path the publishing note says nv gave Git, what the file there is
