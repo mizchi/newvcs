@@ -296,7 +296,8 @@ Where it is not Git even inside those commands:
   each ref they took (a branch made, moved forward or forced, a tag made).
   A tag is made before it is said, and only where there is still none: one
   another workspace on the store made since the fetch looked stays, and is
-  not said. (On a file system with no hard links, a tag an nv from before
+  not said. (Where a hard link cannot be made, for want of one on the file
+  system or because something refuses it, a tag an nv from before
   the store's `refs.lock` made between the look and the write is written
   over: `docs/limitations.md`.) A `pull` whose merge nv refuses (exit 125)
   leaves `origin`'s branches where they were and takes back the tags its

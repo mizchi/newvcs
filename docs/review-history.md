@@ -5055,8 +5055,8 @@ reproduced with a case or a test that failed first and fixed, unless it says oth
   for within `NV_LOCK_TIMEOUT`), looked at again once it is held, and made, where there was none,
   by a second name for the file written, which the file system refuses where one is there
   (`a_ref_made_after_the_look_is_not_written_over`,
-  `two_writers_do_not_both_move_a_ref_from_what_they_saw`); on a file system with no hard
-  links, by putting the file in place under the lock alone, which keeps nv writers apart but not
+  `two_writers_do_not_both_move_a_ref_from_what_they_saw`); where a hard link cannot be made
+  (none on the file system, or one refused for any reason but a name taken), by putting the file in place under the lock alone, which keeps nv writers apart but not
   an nv from before the lock. A fetch makes each tag before it says it and says only those it
   made (`a_fetch_says_a_tag_is_new_only_where_it_made_it`); a pull whose merge nv refuses as not
   supported (exit 125) takes back the tags it made, where they are still its own. A pull that

@@ -309,8 +309,9 @@
   a ref it makes stays (a ref is made only where the file system says
   there is none), but a ref it moves or removes between another's look
   and write is written over, as every ref could be before (a review of
-  the thirty-first round's pull request). On a file system that has no
-  second name for a file (no hard links), a ref is made by putting the
+  the thirty-first round's pull request). Where a second name for a file
+  cannot be made (a file system with no hard links, or one whose rules
+  refuse them, for any reason but that the name is taken), a ref is made by putting the
   file in its place under the lock alone, and one that an nv from before
   the lock made between the look and that write is written over too.
 - A `pull` makes the tags its fetch takes before it says them, and takes
