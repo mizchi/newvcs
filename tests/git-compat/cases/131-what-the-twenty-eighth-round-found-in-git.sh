@@ -4,6 +4,8 @@ t() { # <name>: a repository of its own
   cd "$top" && git init -q -b main "$1" && cd "$1" && echo "--- $1"
 }
 top=$(pwd)
+# What a hint says is the Git version's (case 89): left out where only the refusal is the point.
+nohint() { grep -v '^hint:'; }
 # An ignored path is named from the top of the tree, and once: the directory the rules leave out,
 # or the file, however it was written and wherever the command was run.
 t ignored-names
@@ -12,14 +14,14 @@ git add -A && git commit -q -m one
 printf 'd/\n*.o\n' > .gitignore
 echo b >> d/e/a.txt; echo o > s/f.o
 cd d/e
-git add '*.txt' 2>&1; echo "add '*.txt' from d/e: $?"
+{ git add '*.txt' 2>&1; echo "add '*.txt' from d/e: $?"; } | nohint
 git status --porcelain
 git reset -q
-git add a.txt 2>&1; echo "add a.txt from d/e: $?"
+{ git add a.txt 2>&1; echo "add a.txt from d/e: $?"; } | nohint
 git reset -q
 cd ../../s
-git add f.o 2>&1; echo "add f.o from s: $?"
-git add ./f.o ../s/f.o 2>&1; echo "add ./f.o ../s/f.o from s: $?"
+{ git add f.o 2>&1; echo "add f.o from s: $?"; } | nohint
+{ git add ./f.o ../s/f.o 2>&1; echo "add ./f.o ../s/f.o from s: $?"; } | nohint
 cd ..
 git status --porcelain
 # What comes after `--` is paths to log and show, however it looks.

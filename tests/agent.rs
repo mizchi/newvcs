@@ -3049,8 +3049,9 @@ fn a_restore_does_not_read_through_a_link_for_markers() {
   let ws = dir.join("ws");
   ok(&ws, "echo d > dfile && $NV commit . D >/dev/null && mkfifo ../fifo && ln -s \"$PWD/../fifo\" x && $NV mark . S >/dev/null");
   let _ = code_of(&ws, "$NV restore . pushed");
-  let (code, said) = code_of(&ws, "timeout 20 $NV restore . S");
-  assert_ne!(code, 124, "the restore waited on what the link points at: {said}");
+  // Stopped after 20 seconds by an alarm (`timeout` is not on macOS): 142 is a process SIGALRM ended.
+  let (code, said) = code_of(&ws, "perl -e 'alarm shift; exec @ARGV' 20 $NV restore . S");
+  assert_ne!(code, 142, "the restore waited on what the link points at: {said}");
   assert_eq!(code, 0, "{said}");
   assert!(ok(&ws, "ls -l x").contains("->"), "the link is back as a link");
 }
