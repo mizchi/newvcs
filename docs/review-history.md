@@ -5156,3 +5156,16 @@ published markers were found.
   where the edit put back what the commit changed
   (`a_stop_whose_file_has_no_markers_does_not_say_it_has`, which had the same case and asserted
   only "no markers").
+
+The reviewer's tester, run again on the fixes: its two traces (`t62000000`, the undo that took
+away what was written after a kill, and `t64000002`, which ended with no model that agreed) replay
+clean, and seeds 56000000 to 56000006 and 71000000 to 71000003, 80 steps each, pass (880 steps,
+1,926 commands, 23 kills). The first run of those seeds failed at 56000006, on the fixes
+themselves: "nothing was pushed", added for a push that finished a sync cut short and held its
+commits back, was said too by a push from a workspace with no commit the ref lacked, whose
+catching-up left an edit with both versions; the tester took it for a push, and the catching-up's
+undo for one nothing had kept. Nothing was held back there, and it says "nothing to push", as any
+push of nothing does
+(`a_push_of_nothing_whose_catching_up_stops_says_there_was_nothing_to_push`). The notes it leaves
+that are not failures are refusals its model allows, and "short of tip" where a sync finishing
+one cut short now says how far the ref has gone on.
