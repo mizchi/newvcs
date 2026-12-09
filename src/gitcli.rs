@@ -3753,9 +3753,6 @@ fn no_origin(repo: &Repo, command: &str, args: &[&str]) -> Res<i32> {
 }
 
 fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
-  if !repo.meta("git-origin").exists() {
-    return no_origin(&repo, "pull", args);
-  }
   // How the configuration says to join the two, read before anything is fetched: a rebase
   // (`branch.<name>.rebase`, else `pull.rebase`, unless `--no-rebase` is typed) is not spoken;
   // `pull.ff` is handed to the merge as Git hands it (twenty-eighth round: neither was read).
@@ -3780,6 +3777,23 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => None,
   };
   let ff_only = has(args, "--ff-only") || ff == Some("--ff-only");
+  // Nothing is fetched over files left unmerged, nor into a merge under way, as Git says before
+  // it fetches (thirty-second round: nv fetched, and the merge was refused after).
+  if !repo.unmerged().is_empty() {
+    return fatal(
+      128,
+      "error: Pulling is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.",
+    );
+  }
+  if repo.merging().is_some() {
+    return fatal(
+      128,
+      "error: You have not concluded your merge (MERGE_HEAD exists).\nhint: Please, commit your changes before merging.\nfatal: Exiting because of unfinished merge.",
+    );
+  }
+  if !repo.meta("git-origin").exists() {
+    return no_origin(&repo, "pull", args);
+  }
   let fetched = fetched(&mut repo, !quiet(args))?;
   // A fetch that could not make a ref fails, and Git's pull with it, before any merge: the refs
   // it could make are made (thirty-second round: nv merged, and then died of the ref).
@@ -5121,45 +5135,42 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(128, "fatal: options '-m' and '-F' cannot be used together");
   }
   let not_utf8 = || unsupported("commit` with a message that is not UTF-8");
-  let file_message = match from_file {
-    Some("-") => {
-      let mut bytes = Vec::new();
-      std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-        .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
-      match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(_) => return not_utf8(),
-      }
-    }
-    Some(file) => {
-      let path = Path::new(file);
-      let path =
-        if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
-      match std::fs::read(&path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
+  // Read now, and what could not be read said once the files are known to be merged, as Git says
+  // it (thirty-second round: a file not there was said where Git says a file is unmerged).
+  let file_read = (|| -> Res<Option<String>> {
+    Ok(match from_file {
+      Some("-") => {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+          .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
+        match String::from_utf8(bytes) {
           Ok(text) => Some(text),
-          // As a message given in the command line that is not UTF-8 (twenty-third round: a
-          // fatal 128 where Git commits, with a warning).
           Err(_) => return not_utf8(),
-        },
-        // Named from the top, as Git names it (twenty-eighth round).
-        Err(e) => {
-          let prefix = String::from_utf8_lossy(&repo.prefix);
-          let prefix = prefix.trim_end_matches('/');
-          let named = if Path::new(file).is_absolute() || prefix.is_empty() { file.to_string() } else { format!("{prefix}/{file}") };
-          return fatal(128, format!("fatal: could not read log file '{named}': {}", os_words(&e)));
         }
       }
-    }
-    None => None,
-  };
-  // Each -m a paragraph of its own, as Git puts them.
-  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
-  let messages: Vec<&str> = match (&file_message, &joined) {
-    (Some(text), _) => vec![text.as_str()],
-    (None, Some(joined)) => vec![joined.as_str()],
-    (None, None) => messages,
-  };
+      Some(file) => {
+        let path = Path::new(file);
+        let path =
+          if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
+        match std::fs::read(&path) {
+          Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            // As a message given in the command line that is not UTF-8 (twenty-third round: a
+            // fatal 128 where Git commits, with a warning).
+            Err(_) => return not_utf8(),
+          },
+          // Named from the top, as Git names it (twenty-eighth round).
+          Err(e) => {
+            let prefix = String::from_utf8_lossy(&repo.prefix);
+            let prefix = prefix.trim_end_matches('/');
+            let named = if Path::new(file).is_absolute() || prefix.is_empty() { file.to_string() } else { format!("{prefix}/{file}") };
+            return fatal(128, format!("fatal: could not read log file '{named}': {}", os_words(&e)));
+          }
+        }
+      }
+      None => None,
+    })
+  })();
   if !positional("commit", args).is_empty() {
     return unsupported("commit` of named paths");
   }
@@ -5215,6 +5226,20 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if merging.is_some() && amend {
     return fatal(128, "fatal: You are in the middle of a merge -- cannot amend.");
   }
+  let file_message = match file_read {
+    Ok(read) => read,
+    Err(failed) => {
+      notes_back(&notes_before)?;
+      return Err(failed);
+    }
+  };
+  // Each -m a paragraph of its own, as Git puts them.
+  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
+  let messages: Vec<&str> = match (&file_message, &joined) {
+    (Some(text), _) => vec![text.as_str()],
+    (None, Some(joined)) => vec![joined.as_str()],
+    (None, None) => messages,
+  };
   // A pull with --rebase that stopped at a commit of this workspace's own, whose files it held
   // out of it until they are settled: as at Git's rebase stopped there, a commit is that commit,
   // with the settling, under the message given or else its own; those after it go on top.
