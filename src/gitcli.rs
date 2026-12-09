@@ -3728,6 +3728,17 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   Ok(0)
 }
 
+/// Git's refusal of a fast-forward that cannot be had, with its hint unless `advice.diverging`
+/// turns it off (thirty-second round's twin: no hint).
+fn no_fast_forward<T>(repo: &Repo) -> Res<T> {
+  let hint = if advised(repo, "diverging") {
+    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"\n"
+  } else {
+    ""
+  };
+  fatal(128, format!("{hint}fatal: Not possible to fast-forward, aborting."))
+}
+
 /// `fetch`, `pull` and `push` where there is no `origin`, in Git's words for each: a fetch of no
 /// remote named does nothing, and one named is no repository (thirty-second round: all three were
 /// "not a git repository", exit 128).
@@ -3846,10 +3857,14 @@ fn merged_by_pull(repo: &mut Repo, args: &[&str], fetched: &Fetched, rebase: boo
     // Only forward, typed or configured, says so before anything else; then a pull that was told
     // neither how to join nor whether to move only forward wants to be.
     if diverged && ff_only {
-      return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+      return no_fast_forward(repo);
     }
+    // With the hint Git gives whatever advice says (thirty-second round's twin: none).
     if diverged && !has(args, "--no-rebase") && !rebase && ff.is_none() {
-      return fatal(128, "fatal: Need to specify how to reconcile divergent branches.");
+      return fatal(
+        128,
+        "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.",
+      );
     }
   }
   let origin = std::fs::read_to_string(repo.meta("git-origin")).unwrap_or_default();
@@ -9019,7 +9034,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   // Nor is what is staged looked at where only a fast-forward is asked for and none can be had
   // (eighteenth round: refused for the staged files, with exit 2).
   if has(args, "--ff-only") && !ahead.contains(&ours) {
-    return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+    return no_fast_forward(repo);
   }
   // `merge.autoStash` has Git set aside what is not committed, merge, and put it back, which nv
   // does not speak: refused where there is anything to set aside, before anything is written
@@ -9155,7 +9170,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     return Ok(0);
   }
   if has(args, "--ff-only") {
-    return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+    return no_fast_forward(repo);
   }
   // A merge commit is to be made, or a merge to stop for someone to settle: what the
   // configuration says of either and nv does not speak is refused here, with nothing written.

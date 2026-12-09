@@ -166,3 +166,4 @@
 165-a-merge-refused-for-a-staged-move.sh
 166-paths-said-from-the-top.sh
 167-a-pull-or-a-commit-in-a-stopped-merge.sh
+168-a-pull-or-a-merge-that-cannot-go-forward.sh
