@@ -866,9 +866,10 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("attr.tree", "HEAD"), "add f"),
     (("attr.tree", "HEAD"), "diff"),
     (("blame.date", "short"), "blame HEAD -- f"),
-    (("blame.showEmail", "true"), "blame HEAD -- f"),
-    (("blame.blankBoundary", "true"), "blame HEAD -- f"),
     (("blame.showRoot", "true"), "blame HEAD -- f"),
+    (("branch.autoSetupMerge", "always"), "branch made"),
+    (("branch.autoSetupMerge", "inherit"), "switch -q -c made"),
+    (("core.sparseCheckout", "true"), "status"),
   ]
   .into_iter()
   // Only a file system that tells case apart has nv refuse core.ignoreCase.
@@ -880,6 +881,11 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(config.0), "{config:?} {command}: {said}");
     assert_eq!(state(), before, "{config:?} {command} changed something");
   }
+  // Below the top, diff.relative has Git show only what is below (thirty-first round).
+  let below = sh("cd w && mkdir -p below && cd below && $NV git diff --stat", &[("diff.relative", "true")]);
+  let said = String::from_utf8_lossy(&below.stderr);
+  assert!(below.status.code() == Some(125) && said.contains("diff.relative"), "{said}");
+  assert_eq!(state(), before, "diff.relative changed something");
   // Git colours and decorates what it prints for the pager it started, which it tells by
   // GIT_PAGER_IN_USE (thirtieth round: nv printed it plain).
   for (command, config) in [

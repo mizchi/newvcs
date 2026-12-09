@@ -1464,6 +1464,8 @@ static QUOTE_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static NO_PREFIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
 static INTER_HUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `diff.suppressBlankEmpty`: an empty line of context is written without the space before it.
+static BLANK_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn read_output_settings(root: &Path) {
   let bool_of = |section: &str, key: &str| crate::git::config_value(root, section, key).and_then(|value| crate::git::config_bool(&value));
@@ -1478,6 +1480,7 @@ fn read_output_settings(root: &Path) {
   };
   CONTEXT.store(lines("context", 3), std::sync::atomic::Ordering::Relaxed);
   INTER_HUNK.store(lines("interhunkcontext", 0), std::sync::atomic::Ordering::Relaxed);
+  BLANK_EMPTY.store(bool_of("diff", "suppressblankempty").unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
@@ -2323,7 +2326,9 @@ fn expanded(top: &Path, at: &Path, typed: &[String]) -> Res<std::result::Result<
       Err(why) => return fatal(128, format!("fatal: bad alias.{name} string: {why}")),
     };
     match alias.first() {
-      None => return fatal(128, format!("fatal: empty alias for {name}")),
+      // Git's first word of an empty line is an empty one, which is no command (thirty-first round:
+      // nv died of it as of an alias that was only options).
+      None => return fatal(1, format!("expansion of alias '{name}' failed; '' is not a git command")),
       Some(first) if *first == name => return fatal(128, format!("fatal: recursive alias: {name}")),
       // Options before the command are Git's own to read, not a command's.
       Some(first) if first.starts_with('-') => return unsupported(format_args!("{name}` (an alias that begins with an option: {first})")),
@@ -2532,6 +2537,43 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
       || (command == "log" && args.iter().any(|a| matches!(*a, "-p" | "-u" | "--patch" | "--stat" | "--numstat" | "--shortstat"))))
   {
     return unsupported(format_args!("{command}` ({source} is set: Git would read the attributes from a tree, and nv reads the files')"));
+  }
+  // A branch made from a branch of this repository follows it under branch.autoSetupMerge=always
+  // (or the branch it follows, under `inherit`); nv's follows only what it is made from on origin
+  // (thirty-first round: nv said nothing of it, and Git's status then said where it stood).
+  let makes_a_branch = match command {
+    "branch" => !positional("branch", args).is_empty() && args.iter().all(|a| !a.starts_with('-') || matches!(*a, "-f" | "--force")),
+    "switch" => ["-c", "-C", "--create", "--force-create"].iter().any(|option| has(args, option)),
+    "checkout" => has(args, "-b") || has(args, "-B"),
+    _ => false,
+  };
+  if makes_a_branch
+    && !has(args, "--no-track")
+    && let Some(how) =
+      crate::git::config_value(&root, "branch", "autosetupmerge").filter(|how| matches!(how.as_str(), "always" | "inherit"))
+  {
+    return unsupported(format_args!("{command}` (branch.autoSetupMerge is {how}: Git would have the new branch follow another)"));
+  }
+  // A sparse checkout has Git write only what its patterns name, and say how much that is.
+  if looks_at_files.contains(&command) && switched_on(&root, "core", "sparsecheckout") {
+    return unsupported(format_args!("{command}` (core.sparseCheckout is set: Git would check out only what its patterns name)"));
+  }
+  // From a subdirectory, Git's diffs under diff.relative show only what is below it, named from
+  // there: in `diff`, `show`, a `log` that shows changes, and what `commit` and `merge` say they
+  // changed (thirty-first round: nv showed the whole tree).
+  let below_top = std::fs::canonicalize(at).is_ok_and(|here| here != root);
+  let shows_changes = match command {
+    "diff" | "show" => true,
+    "commit" | "merge" | "pull" => !has(args, "-q") && !has(args, "--quiet"),
+    "log" => {
+      args.iter().any(|a| matches!(*a, "-p" | "-u" | "--patch" | "--stat" | "--numstat" | "--shortstat" | "--name-only" | "--name-status"))
+    }
+    _ => false,
+  };
+  if below_top && shows_changes && !has(args, "--no-relative") && switched_on(&root, "diff", "relative") {
+    return unsupported(format_args!(
+      "{command}` (diff.relative is set: Git would show only what is below this directory, named from here)"
+    ));
   }
   // Where the file system tells case apart, core.ignoreCase=true has Git take `a.txt` for the
   // tracked `A.txt`; nv tells names apart as the file system does (twenty-ninth round: it staged a
@@ -2870,7 +2912,7 @@ fn answered(args: &[String]) -> i32 {
       "merge" => merge(open()?, &rest),
       "config" => config(open()?, &rest),
       "fsck" => fsck(open()?),
-      "fetch" => fetch(&mut open()?).map(|_| 0),
+      "fetch" => fetch(&mut open()?, !quiet(&rest)).map(|_| 0),
       "pull" => pull(open()?, &rest),
       "remote" => remote(open()?, &rest),
       "push" => push(open()?, &rest),
@@ -3208,13 +3250,35 @@ fn templated(root: &Path, command: &str) -> Res<()> {
 
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.
 /// Tags become this repository's tags too, as Git has it.
-fn fetch(repo: &mut Repo) -> Res<crate::git::Refs> {
+fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
   let Ok(origin) = std::fs::read_to_string(repo.meta("git-origin")) else {
     return fatal(128, "fatal: 'origin' does not appear to be a git repository");
   };
   let refs = import_refs(&mut repo.store, Path::new(origin.trim()))?;
-  for (name, id) in &refs.heads {
-    repo.store.set_ref(&format!("remotes/origin/{name}"), *id)?;
+  // What each line Git writes of a ref it updates says: its mark, what became of it, the ref
+  // there and here, and why, where it says why.
+  let mut said: Vec<(char, String, String, String, Option<&str>)> = Vec::new();
+  // In the order of their names, as Git is told of them, after the one the branch here follows,
+  // which Git takes first as the one to merge.
+  let merged = repo.branch().and_then(|branch| repo.followed(&branch));
+  let mut heads: Vec<&(String, Id)> = refs.heads.iter().collect();
+  heads.sort_by_key(|(name, _)| (Some(name) != merged.as_ref(), name.clone()));
+  for (name, id) in heads {
+    let here = format!("remotes/origin/{name}");
+    match repo.store.read_ref(&here) {
+      Some(was) if was == *id => continue,
+      Some(was) => {
+        let (from, to) = (repo.git_oid(&was)?, repo.git_oid(id)?);
+        let (from, to) = (&from[..abbrev()], &to[..abbrev()]);
+        if ancestors(&mut repo.store, *id)?.contains(&was) {
+          said.push((' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
+        } else {
+          said.push(('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
+        }
+      }
+      None => said.push(('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None)),
+    }
+    repo.store.set_ref(&here, *id)?;
   }
   // A tag is followed only where there is none of its name here: Git never moves a tag it has on
   // a fetch that names no tags (thirty-first round: nv took origin's tag of the same name in place
@@ -3222,9 +3286,43 @@ fn fetch(repo: &mut Repo) -> Res<crate::git::Refs> {
   for (name, id) in &refs.tags {
     if repo.store.read_ref(&format!("tags/{name}")).is_none() {
       repo.store.set_ref(&format!("tags/{name}"), *id)?;
+      said.push(('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
     }
   }
+  if say && !said.is_empty() {
+    eprint!("{}", fetch_said(origin.trim(), &said));
+  }
   Ok(refs)
+}
+
+/// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, then a
+/// line for each, the names of the refs there in a column as wide as the widest (and never under
+/// ten) of those whose line would fit in 80 columns (thirty-first round: nv said nothing).
+fn fetch_said(url: &str, said: &[(char, String, String, String, Option<&str>)]) -> String {
+  let columns = std::env::var("COLUMNS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(80);
+  let column = said
+    .iter()
+    .map(|(_, _, there, here, _)| (crate::width::of(there), crate::width::of(here)))
+    .filter(|(there, here)| 21 + there + 4 + here < columns)
+    .map(|(there, _)| there)
+    .fold(10, usize::max);
+  // The address without the slashes it ends in, nor a `.git` after them.
+  let url = url.trim_end_matches('/');
+  let url = match url.strip_suffix(".git") {
+    Some(rest) if rest.len() > 1 => rest,
+    _ => url,
+  };
+  let summary = 2 * abbrev() + 3;
+  let mut text = format!("From {url}\n");
+  for (mark, what, there, here, why) in said {
+    let pad = column.saturating_sub(crate::width::of(there));
+    text.push_str(&format!(" {mark} {what:<summary$} {there}{:pad$} -> {here}", ""));
+    if let Some(why) = why {
+      text.push_str(&format!("  ({why})"));
+    }
+    text.push('\n');
+  }
+  text
 }
 
 /// `origin`, where there is one: the server and repository `nv remote` set, or else the Git
@@ -3284,13 +3382,16 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
     }
     return unsupported(format_args!("clone {source}` (only a Git repository on this machine)"));
   }
-  let root = at.join(dir);
+  let root = at.join(&dir);
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
   templated(&root, "clone")?;
   let was_there = root.exists();
-  let done = cloned(&root, &origin);
+  if !quiet(args) {
+    eprintln!("Cloning into '{}'...", dir.display());
+  }
+  let done = cloned(&root, &origin, !quiet(args));
   if done.is_err() {
     // A clone that did not come about leaves nothing that would pass for a repository.
     let _ = if was_there { std::fs::remove_dir_all(root.join(".nv")) } else { std::fs::remove_dir_all(&root) };
@@ -3307,12 +3408,20 @@ fn same_file(a: &Path, b: &Path) -> bool {
   }
 }
 
-fn cloned(root: &Path, origin: &Path) -> Res<i32> {
+fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
   workspace::init(root)?;
   crate::write_whole(&root.join(".nv").join("git-origin"), origin.as_os_str().as_bytes())?;
   let mut repo = Repo::open(root)?;
-  let refs = fetch(&mut repo)?;
+  let refs = fetch(&mut repo, false)?;
+  // A copy of a repository on this machine is said to be done once it is made, and one of a
+  // repository with no branch to be of an empty one before that.
+  if refs.heads.is_empty() {
+    eprintln!("warning: You appear to have cloned an empty repository.");
+  }
+  if say {
+    eprintln!("done.");
+  }
   // One local branch, the one the source is on, and the files of its tip.
   let branch = refs.current.clone().unwrap_or_else(|| "master".to_string());
   repo.set_branch(&branch)?;
@@ -3354,7 +3463,7 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let ff_only = has(args, "--ff-only") || ff == Some("--ff-only");
   // A branch that follows nothing is not pulled into (thirteenth round: it was merged with the
   // branch of its name on origin, a commit Git would not make).
-  fetch(&mut repo)?;
+  fetch(&mut repo, !quiet(args))?;
   if let Some(branch) = repo.branch().filter(|b| !repo.follows(b)) {
     return fatal(
       1,
@@ -3705,8 +3814,12 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     return Ok(0);
   }
-  // A path has to be something: on disk, or in the index and now gone.
+  // A path has to be something: on disk, or in the index and now gone. Of those that are not,
+  // and of the patterns that match nothing, Git names the first it was given (thirty-first round:
+  // nv named a path before a pattern given ahead of it).
   let known = in_index(&repo);
+  let order = |arg: &str| positional("add", args).iter().position(|given| *given == arg).unwrap_or(usize::MAX);
+  let mut unmatched: Option<&str> = None;
   for (at, (path, arg)) in paths.iter().zip(&given).enumerate() {
     let meta = std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
     let on_disk = if below(at) { meta.is_ok_and(|meta| meta.is_dir()) } else { meta.is_ok() };
@@ -3714,7 +3827,11 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       if below(at) { k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/' } else { under(std::slice::from_ref(path), k) }
     };
     if !path.is_empty() && !on_disk && !known.iter().any(in_it) {
-      return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
+      if patterns.is_empty() {
+        return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
+      }
+      unmatched = Some(arg);
+      break;
     }
   }
   // Only what was named is looked at: adding a file does not walk the tree. A pattern is looked
@@ -3738,8 +3855,14 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   for (k, pattern) in patterns.iter().enumerate() {
     let on_disk = || std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&pattern.whole))).is_ok();
     if !matched[k] && !known.iter().any(|k| pattern.matches(k)) && !on_disk() {
-      return fatal(128, format!("fatal: pathspec '{}' did not match any files", pattern.given));
+      if unmatched.is_none_or(|arg| order(pattern.given) < order(arg)) {
+        unmatched = Some(pattern.given);
+      }
+      break;
     }
+  }
+  if let Some(arg) = unmatched {
+    return fatal(128, format!("fatal: pathspec '{arg}' did not match any files"));
   }
   // Naming a file the rules ignore is refused; a directory that holds some just leaves them out.
   // A name at or below a directory the rules leave out is said too, tracked or not, as Git's walk
@@ -3858,6 +3981,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     } else {
       ""
     };
+    ignored.sort();
     return fatal(1, format!("The following paths are ignored by one of your .gitignore files:\n{}{hint}", ignored.join("\n")));
   }
   Ok(0)
@@ -4022,8 +4146,21 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   if own_place(&to) || own_place(&from) {
     return unsupported(format_args!("mv {from_arg} {to_arg}` (into or out of nv's own directory)"));
   }
+  // Said by their paths from the top of the tree, the destination in a directory that is there
+  // as the name it would have in it (thirty-first round: said as typed, from a subdirectory).
+  let said_to = || {
+    let into = std::fs::metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&to))).is_ok_and(|m| m.is_dir());
+    let base = from.rsplit(|b| *b == b'/').next().unwrap_or_default();
+    if into && !to.is_empty() {
+      shown(&[to.as_slice(), b"/", base].concat())
+    } else if into {
+      shown(base)
+    } else {
+      shown(&to)
+    }
+  };
   if repo.unmerged().iter().any(|path| under(std::slice::from_ref(&from), path)) {
-    return fatal(128, format!("fatal: conflicted, source={from_arg}, destination={to_arg}"));
+    return fatal(128, format!("fatal: conflicted, source={}, destination={}", shown(&from), said_to()));
   }
   let mut staged = repo.staged();
   let index = repo.ws.load_index();
@@ -4045,7 +4182,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     } else {
       "not under version control"
     };
-    return fatal(128, format!("fatal: {why}, source={from_arg}, destination={to_arg}"));
+    return fatal(128, format!("fatal: {why}, source={}, destination={}", shown(&from), said_to()));
   }
   let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
   // As Git looks: a link is what stands at its name, never what it leads to. A link to a
@@ -4787,8 +4924,10 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     for path in &mut untracked {
       *path = repo.shown(path);
     }
-    // What `status` calls "No commits yet", a commit that finds nothing calls the commit it is not.
-    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("\nNo commits yet\n", "\nInitial commit\n", 1);
+    // What `status` calls "No commits yet", a commit that finds nothing calls the commit it is not,
+    // after a comment's mark too (thirty-first round: under status.displayCommentPrefix it did
+    // not). The first such words are the heading's: a branch's name has no space.
+    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("No commits yet\n", "Initial commit\n", 1);
     repo.set_staged(&staged_before)?;
     notes_back(&notes_before)?;
     // Git's commit has refreshed its index and written it, unless it staged with `-a` in an index
@@ -5037,8 +5176,11 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if !outside.is_empty() {
     eprintln!("nv: outside this workspace's view, and so not recorded: {}", outside.join(", "));
   }
-  // To someone in a subdirectory paths are told from there, except in the format meant for programs.
-  if !has(args, "--porcelain") {
+  // To someone in a subdirectory paths are told from there, except in the format meant for programs
+  // and where `status.relativePaths` is false (thirty-first round: nv told them from there).
+  let relative =
+    crate::git::config_value(&repo.ws.root, "status", "relativepaths").is_none_or(|value| crate::git::config_bool(&value) != Some(false));
+  if !has(args, "--porcelain") && relative {
     for line in &mut lines {
       line.path = repo.shown(&line.path);
       line.from = line.from.take().map(|from| repo.shown(&from));
@@ -5862,20 +6004,13 @@ fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
   Ok(Some(Fail { code: UNSUPPORTED, message }))
 }
 
-/// `blame [-L <range>] <file>`, `blame [-L <range>] <rev> [--] <file>`: for each line (of the
-/// range, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
-/// commit's lines that a parent has, by a diff of the two, are that parent's to answer for, the
-/// first parent first; a parent with the very same file takes them all. A parent without the file
-/// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
-/// does for a whole file, and a line from another name is shown with that name. What no parent
-/// has is the commit's. The diff is Git's choice among equally short ones, without the common
-/// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
 /// What `blame` reads of the configuration before it blames anything: a date format Git does not
 /// know, and a list of commits to pass over that it cannot open, are died of as Git dies of them
 /// (`parse_date_format`, `build_ignorelist`); a format other than the one nv writes, commits to
-/// pass over, or a column written otherwise, are refused (thirty-first round: nv blamed as
-/// though none was set).
-fn blame_configured(root: &Path) -> Res<()> {
+/// pass over, or the root commits blamed as any other, are refused (thirty-first round: nv blamed
+/// as though none was set). What it gives back is whether the author is shown by the address
+/// (`blame.showEmail`), and whether a boundary commit's name is left blank (`blame.blankBoundary`).
+fn blame_configured(root: &Path) -> Res<(bool, bool)> {
   if let Some(given) = crate::git::config_value(root, "blame", "date") {
     // `auto:` is its format where the output is a terminal, and the default where it is not.
     let format = match given.strip_prefix("auto:") {
@@ -5933,17 +6068,24 @@ fn blame_configured(root: &Path) -> Res<()> {
   if listing {
     return unsupported("blame` (blame.ignoreRevsFile names commits to pass over, and nv passes over none)");
   }
-  for key in ["showEmail", "blankBoundary", "showRoot"] {
-    if switched_on(root, "blame", &key.to_ascii_lowercase()) {
-      return unsupported(format_args!("blame` (blame.{key} is set, and nv writes what Git writes without it)"));
-    }
+  if switched_on(root, "blame", "showroot") {
+    return unsupported("blame` (blame.showRoot is set, and nv marks a root commit's lines as a boundary's)");
   }
-  Ok(())
+  let on = |key: &str| crate::git::config_value(root, "blame", key).and_then(|value| crate::git::config_bool(&value)) == Some(true);
+  Ok((on("showemail"), on("blankboundary")))
 }
 
+/// `blame [-L <range>] <file>`, `blame [-L <range>] <rev> [--] <file>`: for each line (of the
+/// range, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
+/// commit's lines that a parent has, by a diff of the two, are that parent's to answer for, the
+/// first parent first; a parent with the very same file takes them all. A parent without the file
+/// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
+/// does for a whole file, and a line from another name is shown with that name. What no parent
+/// has is the commit's. The diff is Git's choice among equally short ones, without the common
+/// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
 fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   read_mailmap(&repo.ws.root, "blame")?;
-  blame_configured(&repo.ws.root)?;
+  let (by_address, blank_boundary) = blame_configured(&repo.ws.root)?;
   let mut ranges = Vec::new();
   let mut it = args.iter();
   while let Some(&arg) = it.next() {
@@ -6107,7 +6249,9 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let (_, rest) = Commit::told(&mut repo.store, id)?;
     let author = told(&rest).author;
     let (name, email, seconds, zone) = who(&author);
-    said.insert(*id, (oid, mapped(name, email).0.to_string(), iso_date(seconds, zone)));
+    let (name, email) = mapped(name, email);
+    let shown = if by_address { format!("<{email}>") } else { name.to_string() };
+    said.insert(*id, (oid, shown, iso_date(seconds, zone)));
   }
   let widest = said.values().map(|(_, name, _)| crate::width::of(name)).max().unwrap_or(0);
   // Names are padded to the longest by the columns they take, as Git pads them (a mark that
@@ -6123,7 +6267,11 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   for (n, line) in textdiff::lines(&text).into_iter().enumerate().take(end).skip(first) {
     let Some((id, file, root)) = &blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
     let (oid, name, when) = &said[id];
-    let hash = if *root { format!("^{}", &oid[..abbrev()]) } else { oid[..abbrev() + usize::from(marked)].to_string() };
+    let hash = match *root {
+      true if blank_boundary => " ".repeat(abbrev() + 1),
+      true => format!("^{}", &oid[..abbrev()]),
+      false => oid[..abbrev() + usize::from(marked)].to_string(),
+    };
     written.extend_from_slice(hash.as_bytes());
     if names {
       written.push(b' ');
@@ -6651,7 +6799,15 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
     say(&mut text, &[b"--- ".as_slice(), &ended(&left)].concat());
     say(&mut text, &[b"+++ ".as_slice(), &ended(&right)].concat());
     let (context, between) = (CONTEXT.load(std::sync::atomic::Ordering::Relaxed), INTER_HUNK.load(std::sync::atomic::Ordering::Relaxed));
-    text.extend_from_slice(&textdiff::hunks_with(before, after, context, between));
+    let hunks = textdiff::hunks_with(before, after, context, between);
+    if BLANK_EMPTY.load(std::sync::atomic::Ordering::Relaxed) {
+      // A line of hunks that is a space alone is an empty line of context (thirty-first round).
+      for line in hunks.split_inclusive(|b| *b == b'\n') {
+        text.extend_from_slice(if line == b" \n" { b"\n" } else { line });
+      }
+    } else {
+      text.extend_from_slice(&hunks);
+    }
   }
   text
 }
@@ -7676,10 +7832,12 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       }
     }
     (Some(force), [name]) => {
-      let Some(tip) = repo.branch_tip(name) else { return fatal(1, format!("error: branch '{name}' not found")) };
+      // The branch checked out is not deleted, whether or not it has a commit yet (thirty-first
+      // round: one with none was said not to be found).
       if repo.branch().as_deref() == Some(*name) {
         return fatal(1, format!("error: cannot delete branch '{name}' used by worktree at '{}'", repo.ws.root.display()));
       }
+      let Some(tip) = repo.branch_tip(name) else { return fatal(1, format!("error: branch '{name}' not found")) };
       let merged = match repo.ws.head {
         Some(head) => ancestors(&mut repo.store, head)?.contains(&tip),
         None => false,

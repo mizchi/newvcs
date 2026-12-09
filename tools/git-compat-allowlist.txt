@@ -154,3 +154,5 @@
 153-what-git-writes-of-its-index-and-when.sh
 154-a-fetch-moves-no-tag-it-has.sh
 155-values-git-dies-of-given-true.sh
+156-what-git-says-as-its-configuration-has-it.sh
+157-what-git-names-when-it-refuses.sh
