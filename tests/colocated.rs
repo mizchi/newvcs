@@ -409,6 +409,7 @@ fn a_shared_directory_can_be_moved_and_killed_commands_leave_git_whole() {
   // on macOS in CI, read the reflog of the commit the step was making before it found the
   // object, said "invalid reflog entry" and exit 2, and the commit of the rest was never made.)
   let rest = sh(&to, "$NV commit . 'the rest' >/dev/null; code=$?; git fsck --strict || code=$?; git status --porcelain; exit $code");
+  assert!(rest.status.success(), "the commit of the rest, or Git's look at itself after it: {}", text(&rest));
   let stands = sh(&to, "git status --porcelain; $NV status . 2>/dev/null; $NV check .");
   assert!(
     stands.status.success() && String::from_utf8_lossy(&stands.stdout).trim() == "in step",

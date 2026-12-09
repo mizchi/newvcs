@@ -22,8 +22,12 @@ const NV: &str = env!("CARGO_BIN_EXE_nv");
 /// `(method, path, status, body)` to the answer to send instead, or `None` to send it as it is.
 type Lie = Box<dyn Fn(&str, &str, u16, &[u8]) -> Option<(u16, Vec<u8>)> + Send>;
 
-/// The body of the request a lie is answering, for a lie that depends on what was asked.
-static REQUEST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+thread_local! {
+  /// The body of the request a lie is answering, for a lie that depends on what was asked: set
+  /// and read on the thread that answers it, as tests run at once through proxies that would
+  /// otherwise write over each other's (a review of the thirty-first round's pull request).
+  static REQUEST: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Requests answered with a status and never passed on, each once: `(part of the path, status)`.
 /// The part names the repository, as tests run at once through servers that share this.
@@ -87,7 +91,7 @@ fn lying(real: String, lie: Arc<Mutex<Lie>>) -> String {
           }
           Err(_) => (502, Vec::new()),
         };
-        *REQUEST.lock().unwrap() = body.clone();
+        REQUEST.with(|asked| *asked.borrow_mut() = body.clone());
         let (status, bytes) = (lie.lock().unwrap())(&method, &path, status, &bytes).unwrap_or((status, bytes));
         let mut stream = stream;
         let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
@@ -442,7 +446,7 @@ fn a_lying_answer_to_locate_is_not_taken() {
       if method != "POST" || !path.contains("/locate/") || status != 200 {
         return None;
       }
-      let asked = REQUEST.lock().unwrap().clone();
+      let asked = REQUEST.with(|asked| asked.borrow().clone());
       let id = hex(asked.get(pick * 32..pick * 32 + 32)?);
       let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
       let seq = answer["seq"].as_u64()? + 1;
@@ -507,7 +511,7 @@ fn a_commit_a_fork_pushed_to_another_ref_is_not_where_the_workspace_stands() {
     if method != "POST" || !path.contains("/locate/main") || status != 200 {
       return None;
     }
-    let asked = REQUEST.lock().unwrap().clone();
+    let asked = REQUEST.with(|asked| asked.borrow().clone());
     let id = hex(asked.get(..32)?);
     let answer: serde_json::Value = serde_json::from_slice(body).ok()?;
     let seq = answer["seq"].as_u64()? + 1;

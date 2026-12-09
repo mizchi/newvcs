@@ -1246,10 +1246,10 @@ $NV git checkout -q -b side && echo s > f && $NV git commit -q -a -m side
 $NV git checkout -q main && echo m > f && $NV git commit -q -a -m main
 $NV git merge -q side > /dev/null 2>&1 || true
 test -f .nv/git-merge
-(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
 cp .nv/store/refs/heads/main .nv/store/refs/heads/new
 wait
-cat ../out
+cat .nv/checkout-said
 echo "head $(cat .nv/git-head)"
 test -f .nv/git-merge && echo "still merging"
 $NV git merge --abort && echo aborted
@@ -1274,10 +1274,10 @@ fn a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing() {
       r#"set -e
 $NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
 $NV git branch start && echo b > f && $NV git commit -q -a -m two
-(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new start > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new start > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
 cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
 wait
-cat ../out
+cat .nv/checkout-said
 echo "head $(cat .nv/git-head)"
 echo "f is $(cat f)"
 "#
@@ -1301,10 +1301,10 @@ fn a_checkout_of_origins_branch_that_loses_the_race_moves_nothing() {
 $NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
 $NV git branch start && echo b > f && $NV git commit -q -a -m two
 mkdir -p .nv/store/refs/remotes/origin && cp .nv/store/refs/heads/start .nv/store/refs/remotes/origin/new
-(set +e; NV_PAUSE_AT=branch-looked $NV git checkout new > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout new > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
 cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
 wait
-cat ../out
+cat .nv/checkout-said
 echo "head $(cat .nv/git-head)"
 echo "new at $(cat .nv/store/refs/heads/new)"
 echo "{competitor} at $(cat .nv/store/refs/heads/{competitor})"
