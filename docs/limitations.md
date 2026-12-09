@@ -309,10 +309,16 @@
   a ref it makes stays (a ref is made only where the file system says
   there is none), but a ref it moves or removes between another's look
   and write is written over, as every ref could be before (a review of
-  the thirty-first round's pull request).
+  the thirty-first round's pull request). On a file system that has no
+  second name for a file (no hard links), a ref is made by putting the
+  file in its place under the lock alone, and one that an nv from before
+  the lock made between the look and that write is written over too.
 - A `pull` makes the tags its fetch takes before it says them, and takes
-  them back where nv refuses its merge. Killed between the two, it leaves
-  them, as the fetch alone would have.
+  them back where nv refuses its merge as not supported (exit 125). Killed
+  between the two, it leaves them, as the fetch alone would have. A tag
+  it cannot remove is said, and the pull ends with exit 128. A pull that
+  fails as Git's would (a diverged `--ff-only`, exit 128) keeps the tags
+  it fetched, as Git 2.43 does.
 - In nv's own Git commands: `reset --hard` refuses where an untracked
   file stands in the place of a tracked directory, or an untracked
   directory in the place of a tracked file (Git removes them).

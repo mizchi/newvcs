@@ -1231,3 +1231,60 @@ echo "other is $($NV git log -1 --format=%s other)"
   assert!(!said.lines().any(|l| l.contains("[new tag]") && l.contains("later")), "a tag the fetch did not make is not said: {said}");
   assert!(said.lines().any(|l| l.contains("[new tag]") && l.contains("other")), "{said}");
 }
+
+/// `checkout -b` in the middle of a merge leaves the merge behind, as Git 2.43 does, only once
+/// it has made the branch and HEAD is on it (a review of the thirty-first round's pull request:
+/// the merge was forgotten first, and a branch made by another workspace in between left HEAD
+/// where it was with no merge under way). Here the branch is made between the look and the write.
+#[test]
+fn a_checkout_b_that_loses_the_race_keeps_the_merge() {
+  let sh = nv_sh("checkout-b-in-a-merge-race");
+  let (code, said) = sh(
+    r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git checkout -q -b side && echo s > f && $NV git commit -q -a -m side
+$NV git checkout -q main && echo m > f && $NV git commit -q -a -m main
+$NV git merge -q side > /dev/null 2>&1 || true
+test -f .nv/git-merge
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+cp .nv/store/refs/heads/main .nv/store/refs/heads/new
+wait
+cat ../out
+echo "head $(cat .nv/git-head)"
+test -f .nv/git-merge && echo "still merging"
+$NV git merge --abort && echo aborted
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{said}");
+  assert!(said.contains("head ref: main"), "HEAD stays where it was: {said}");
+  assert!(said.contains("still merging") && said.contains("aborted"), "the merge is still under way: {said}");
+}
+
+/// `checkout -b <name> <start>` from a commit other than HEAD says the branch exists where
+/// another workspace made it since the look, at that commit or another, as Git says of any
+/// branch there: and moves no file and not HEAD (a review of the thirty-first round's pull
+/// request: one made at the same commit was taken for its own, and one made elsewhere was found
+/// once the files and HEAD had moved onto it).
+#[test]
+fn a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing() {
+  for (competitor, dir) in [("start", "checkout-b-race-same"), ("main", "checkout-b-race-other")] {
+    let sh = nv_sh(dir);
+    let (code, said) = sh(&format!(
+      r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git branch start && echo b > f && $NV git commit -q -a -m two
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new start > ../out 2>&1; echo "exit $?" >> ../out) & sleep 1
+cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
+wait
+cat ../out
+echo "head $(cat .nv/git-head)"
+echo "f is $(cat f)"
+"#
+    ));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{competitor}: {said}");
+    assert!(said.contains("head ref: main"), "{competitor}: HEAD stays where it was: {said}");
+    assert!(said.contains("f is b"), "{competitor}: no file moved: {said}");
+  }
+}

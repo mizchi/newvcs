@@ -3331,12 +3331,13 @@ impl Fetched {
     Ok(())
   }
 
-  /// Take back the tags the fetch made, each only where it is still the one the fetch made.
-  fn untag(&self, store: &Store) -> Res<()> {
-    for (name, id) in &self.tagged {
-      store.compare_and_delete_ref(&format!("tags/{name}"), *id)?;
-    }
-    Ok(())
+  /// Take back the tags the fetch made, each only where it is still the one the fetch made: each
+  /// is tried, and those that could not be removed are said (a review of the thirty-first round's
+  /// pull request: a failure was taken for a tag already gone).
+  fn untag(&self, store: &Store) -> std::result::Result<(), String> {
+    let failed: Vec<String> =
+      self.tagged.iter().filter_map(|(name, id)| store.compare_and_delete_ref(&format!("tags/{name}"), *id).err()).collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\nfatal: ")) }
   }
 }
 
@@ -3598,8 +3599,14 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let done = merged_by_pull(&mut repo, args, &fetched, rebase.is_some(), ff, ff_only);
   // Origin's branches move as Git moves them, whatever came of the merge, unless it is a merge nv
   // refuses: a refusal leaves everything as it was, and takes back the tags the fetch made.
-  if matches!(&done, Err(fail) if fail.code == UNSUPPORTED) {
-    fetched.untag(&repo.store)?;
+  if let Err(refusal) = &done
+    && refusal.code == UNSUPPORTED
+  {
+    // A tag that stays makes the repository other than it was, which exit 125 would say it is:
+    // the refusal is said, and then what was left.
+    if let Err(kept) = fetched.untag(&repo.store) {
+      return fatal(128, format!("{}\nfatal: {kept}", refusal.message));
+    }
   } else {
     fetched.write(&repo.store)?;
   }
@@ -8342,7 +8349,8 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     }
     return fatal(128, "fatal: cannot switch branch while merging\nConsider \"git merge --quit\" or \"git worktree add\".");
   }
-  if repo.merging().is_some() && here {
+  let leaves_merge = repo.merging().is_some() && here;
+  if leaves_merge {
     let unmerged = repo.unmerged();
     // Git refuses it while a file is unmerged only when told to be quiet; otherwise it makes the
     // branch and leaves the files unmerged there (sixth pass).
@@ -8359,8 +8367,8 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
         return fatal(128, format!("fatal: a branch named '{name}' already exists"));
       }
     }
-    // The merge is left behind; what is unmerged stays unmerged.
-    let _ = std::fs::remove_file(repo.meta("git-merge"));
+    // The merge is left behind once the branch is made and HEAD is on it (below); what is
+    // unmerged stays unmerged.
   } else if !repo.unmerged().is_empty() {
     // Files left unmerged by a merge that was left behind: no branch is gone to over them.
     for path in repo.unmerged() {
@@ -8418,6 +8426,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if repo.branch_tip(name).is_some() {
       return fatal(128, format!("fatal: a branch named '{name}' already exists"));
     }
+    crate::limits::pause_at("branch-looked");
     // Made from one of origin's branches, it follows that branch, as Git sets it up, whatever
     // its own name (second pass: it followed nothing, and `pull` was refused on it).
     let tracked = match plain[..] {
@@ -8427,7 +8436,15 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     match start {
       Some(start) if Some(start) != repo.ws.head => {
         let mut planned = switch_planned(&mut repo, start, command)?;
-        planned.refs.push((format!("heads/{name}"), Some(None), start));
+        // Made before anything moves, where there is still none: one another workspace made
+        // since the look, at this commit or another, is not taken for this one's, and HEAD and
+        // the files stay (a review of the thirty-first round's pull request: one at the same
+        // commit was taken, and one elsewhere was found once HEAD was on it). Killed before the
+        // move is noted, the branch is there and nothing else moved, which `checkout -b` again says.
+        if !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)? {
+          return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+        }
+        planned.refs.push((format!("heads/{name}"), Some(Some(start)), start));
         planned.meta.push(Repo::branch_noted(name));
         planned.meta.extend(tracked.as_ref().and_then(|theirs| repo.follows_noted_as(name, theirs)));
         carry(&mut repo, planned)?;
@@ -8442,6 +8459,13 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
         repo.set_branch(name)?;
         if let Some(theirs) = &tracked {
           repo.set_follows_as(name, theirs)?;
+        }
+        // Only now that HEAD is on the branch: a branch that could not be made leaves the merge
+        // under way, and one killed in between finds it under way on the branch, at the commit
+        // it stopped at (a review of the thirty-first round's pull request: it was forgotten
+        // first, and a refusal left HEAD where it was with no merge).
+        if leaves_merge {
+          let _ = std::fs::remove_file(repo.meta("git-merge"));
         }
       }
     }
