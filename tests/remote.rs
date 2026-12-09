@@ -525,6 +525,79 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   assert_eq!(two.read("fourth/lib/f3.rs").as_deref(), Some("pub fn f3() {}\n"));
 }
 
+#[test]
+fn a_linked_directory_of_more_directories_than_one_answer_holds_comes_whole() {
+  // Round 29: one request for the top of a linked directory had the server look up and hand back
+  // every directory below it (200,401: half a minute while the repository's other requests
+  // waited). It hands back 4,096 at most now, and the workspace asks for what it still lacks.
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let server = server.trim_end_matches('/');
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-link-many-dirs");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique =
+    format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+  let (lib_name, app_url) = (format!("/t/lib-many-{unique}"), format!("{server}/t/app-many-{unique}"));
+  let mut one = Peer::new(&root, "one", &[], &format!("{server}{lib_name}"));
+  one.commit_empty_is_none();
+  // 5,000 directories of one file each, in fifty of a hundred: 5,051 directories below `lib`.
+  for i in 0..5_000 {
+    one.write(&format!("lib/g{}/d{i}/f", i / 100), &format!("{i}\n"));
+  }
+  let lib_commit = one.commit("the library");
+  one.push().unwrap();
+  newvcs::links::name(&one.store, &lib_name, lib_commit).unwrap();
+  let head = one.store.resolve(sh(&root.join("repo"), "git rev-parse HEAD").trim()).unwrap();
+  workspace::checkout(&mut one.store, head, &root.join("ws-app"), vec![]).unwrap();
+  let mut app = Workspace::open(&root.join("ws-app")).unwrap();
+  app.set_remote(&app_url, "main").unwrap();
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib", AUTHOR).unwrap(), 5_000);
+  workspace::commit(&mut one.store, &mut app, AUTHOR, "link the library", Look::Everywhere).unwrap().unwrap();
+  remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
+
+  let mut two = Peer::new(&root, "two", &[], &app_url);
+  let synced = two.sync().unwrap();
+  // And the file that lists the links.
+  assert_eq!(synced.written, 5_001, "{synced:?}");
+  for i in [0, 99, 4_095, 4_096, 4_999] {
+    assert_eq!(two.read(&format!("vendor/lib/g{}/d{i}/f", i / 100)), Some(format!("{i}\n")));
+  }
+}
+
+#[test]
+fn a_push_of_more_commits_than_a_server_takes_is_refused_before_anything_is_sent() {
+  // Round 29: a server takes 4,096 commits in one push. A push lands whole, so more are refused
+  // here, with a way to make them fewer, and nothing is sent.
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-many-commits");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first");
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/many-commits-{}-{unique}", std::process::id());
+  let mut writer = Peer::new(&root, "writer", &[], &url);
+  writer.write("a.txt", "0\n");
+  writer.commit("first");
+  writer.push().unwrap();
+  for i in 1..=4_097 {
+    writer.write("a.txt", &format!("{i}\n"));
+    writer.commit(&format!("commit {i}"));
+  }
+  let refused = writer.push().unwrap_err();
+  assert!(refused.contains("4097 commits are not pushed") && refused.contains("`nv git reset --soft HEAD~2`"), "{refused}");
+  // Nothing of it reached the ref.
+  let mut reader = Peer::new(&root, "reader", &[], &url);
+  reader.sync().unwrap();
+  assert_eq!(reader.read("a.txt").as_deref(), Some("0\n"));
+}
+
 /// A server, a repository with `shared.txt` of twenty lines, and peers of it on a new ref.
 fn shared_file(name: &str) -> Option<(PathBuf, String)> {
   let Ok(server) = std::env::var("NV_SERVER") else {

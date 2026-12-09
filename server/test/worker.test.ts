@@ -3,12 +3,17 @@
 // What one request may make the server do, and hold, whoever asks.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { zstdCompressSync } from "node:zlib";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
-import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
+import { bucket, crossing, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
+// What is held, told from what is only not collected yet.
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
 const { Repo } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
@@ -19,8 +24,11 @@ const ADMIN = "a-key-of-the-tests-own-not-a-secret";
 function server() {
   const objects = new Map<string, object>();
   const calls = new Map<string, number>();
-  // The longest list each method of an object was handed in one call.
+  // The longest list each method of an object was handed in one call, and how many ids in all.
   const largest = new Map<string, number>();
+  const handed = new Map<string, number>();
+  // The largest value each method of an object handed back in one call.
+  const returned = new Map<string, number>();
   const OBJECTS = bucket();
   let reads = 0;
   const env = {
@@ -40,7 +48,11 @@ function server() {
                 calls.set(String(key), (calls.get(String(key)) ?? 0) + 1);
                 const longest = Math.max(0, ...args.map((a) => (Array.isArray(a) ? a.length : 0)));
                 largest.set(String(key), Math.max(largest.get(String(key)) ?? 0, longest));
-                return value.apply(target, args);
+                handed.set(String(key), (handed.get(String(key)) ?? 0) + longest);
+                return Promise.resolve(value.apply(target, args)).then((out) => {
+                  returned.set(String(key), Math.max(returned.get(String(key)) ?? 0, crossing(out)));
+                  return out;
+                });
               };
             },
           });
@@ -52,7 +64,7 @@ function server() {
   };
   const ask = (path: string, init: RequestInit & { key?: string } = {}) =>
     worker.fetch(new Request(`http://server${path}`, { ...init, headers: { authorization: `Bearer ${init.key ?? ADMIN}` } }) as never, env as never) as Promise<Response>;
-  return { ask, calls, largest, reads: () => reads };
+  return { ask, calls, largest, handed, returned, reads: () => reads };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -162,9 +174,16 @@ test("the answer to a push from far behind carries every commit, and is not held
   const late = commit(idOf(first), [["b", mine]], "late");
   for (const inline of ["", "&inline=1048576"]) {
     calls.clear();
+    gc();
+    const before = process.memoryUsage().arrayBuffers;
     const answer = await ask(`/o/r/push/main?after=1${inline}`, { method: "POST", body: frame(late, mine) });
     assert.equal(answer.status, 200);
-    assert.equal(calls.get("stepsAfter") ?? 0, 0, "the rest of the history is asked for as the answer is read");
+    gc();
+    const held = process.memoryUsage().arrayBuffers - before;
+    assert.ok(held < 20 * 1024 * 1024, `${(held / 1e6).toFixed(0)} MB held before the answer was read (${inline || "no contents"})`);
+    // Asked for as it is read. Where contents were asked for, the history is read once before, a
+    // page at a time, to find that it is more than one answer carries contents with.
+    if (!inline) assert.equal(calls.get("stepsAfter") ?? 0, 0, "the rest of the history is asked for as the answer is read");
     const body = new Uint8Array(await answer.arrayBuffer());
     // As JSON: a client that asked for contents takes an answer without them.
     const result = JSON.parse(new TextDecoder().decode(body)) as { status: string; seq: number; since: { seq: number; id: string; bytes: string }[] };
@@ -175,9 +194,12 @@ test("the answer to a push from far behind carries every commit, and is not held
   }
 });
 
-test("the directories below those a read names are asked of the repository in parts", async () => {
-  // Round 28: a read names 4,096 ids at most, and each level below them is asked for as many.
-  const { ask, largest } = server();
+test("a read hands back at most 4,096 directories, and what is below them is asked for in another", async () => {
+  // Round 28: a read names 4,096 ids at most. Round 29: one id named the top of 200,401
+  // directories, every one of them looked up and handed back in one answer (19 MB, 27 to 34 s on
+  // `cf dev`) while every other request of the repository waited. What one read hands back counts
+  // against the same 4,096, and the client asks for what it still lacks.
+  const { ask, largest, handed } = server();
   const file = text("f\n");
   const first = commit(null, [["readme", file]]);
   assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, file) })).status, 200);
@@ -186,8 +208,195 @@ test("the directories below those a read names are asked of the repository in pa
   const top = tree(middles.map((m, i) => [`m${i}`, 0o40000, treeId(m)] as [string, number, Uint8Array]));
   const adopted = await ask("/o/r/adopt/trees", { method: "POST", body: frame(top, ...middles, ...leaves) });
   assert.deepEqual(await adopted.json(), { adopted: 0, missing: [] });
-  largest.clear();
-  const back = frames(new Uint8Array(await (await ask("/o/r/fetch/trees", { method: "POST", body: hex(treeId(top)) })).arrayBuffer()));
-  assert.equal(back.length, 1 + middles.length + leaves.length);
-  for (const method of ["where", "trees"]) assert.ok((largest.get(method) ?? 0) <= 4096, `${method} was handed ${largest.get(method)} at once`);
+  // As the client asks: for what it lacks below what it was handed, 4,096 at a time.
+  const have = new Map<string, Uint8Array>();
+  let wanted = [hex(treeId(top))];
+  let requests = 0;
+  while (wanted.length > 0) {
+    for (let at = 0; at < wanted.length; at += 4096) {
+      largest.clear();
+      handed.clear();
+      const answer = await ask("/o/r/fetch/trees", { method: "POST", body: wanted.slice(at, at + 4096).join("\n") });
+      assert.equal(answer.status, 200);
+      const back = frames(new Uint8Array(await answer.arrayBuffer()));
+      requests++;
+      assert.ok(back.length >= 1 && back.length <= 4096, `${back.length} directories in one answer`);
+      for (const method of ["where", "trees"]) assert.ok((handed.get(method) ?? 0) <= 4096, `${method} was handed ${handed.get(method)} ids for one read`);
+      for (const bytes of back) have.set(hex(treeId(bytes)), bytes.slice());
+    }
+    const missing = new Set<string>();
+    const walk = [hex(treeId(top))];
+    const seen = new Set<string>();
+    while (walk.length > 0) {
+      const id = walk.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const bytes = have.get(id);
+      if (!bytes) {
+        missing.add(id);
+        continue;
+      }
+      for (let at = 0; at < bytes.length; ) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset + at);
+        const [mode, length] = [view.getUint32(0, true), view.getUint32(4, true)];
+        if (mode === 0o40000) walk.push(hex(bytes.subarray(at + 8 + length, at + 8 + length + 32)));
+        at += 8 + length + 32;
+      }
+    }
+    assert.ok(requests < 10, "the reads go on without end");
+    wanted = [...missing];
+  }
+  assert.equal(have.size, 1 + middles.length + leaves.length);
+  assert.ok(requests >= 3, `${requests} requests`);
+  // A directory that is not there is still refused as one.
+  assert.equal((await ask("/o/r/fetch/trees", { method: "POST", body: hex(random(32)) })).status, 404);
+});
+
+test("an adoption of as many directories as a request may carry is taken", async () => {
+  // Round 29: directories handed to the repository's object as objects of their entries were 1.5
+  // to 3 times their bytes as they crossed, and 20 to 31 MiB of them, under the 32 MiB a request
+  // may carry, were refused with workerd's own words.
+  const { ask } = server();
+  const file = text("x\n");
+  const first = commit(null, [["readme", file]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, file) })).status, 200);
+  const flat: Uint8Array[] = [];
+  let size = 0;
+  for (let i = 0; size < 31 * 1024 * 1024; i++) {
+    const t = tree([[`f${String(i).padStart(8, "0")}${"n".repeat(200)}`, 0o100644, blobIdOf(file)]]);
+    flat.push(t);
+    size += 4 + t.length;
+  }
+  const body = new Uint8Array(size);
+  flat.reduce((at, t) => (body.set(u32(t.length), at), body.set(t, at + 4), at + 4 + t.length), 0);
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  assert.deepEqual(await answer.json(), { adopted: 0, missing: [] });
+  // Each of them is a directory of the repository's now.
+  const some = [flat[0]!, flat[flat.length >> 1]!, flat[flat.length - 1]!];
+  const back = frames(new Uint8Array(await (await ask("/o/r/fetch/trees", { method: "POST", body: some.map((t) => hex(treeId(t))).join("\n") })).arrayBuffer()));
+  assert.deepEqual(back.map(hex).sort(), some.map(hex).sort());
+});
+
+test("a push hands its commits to the object as one value, and is not answered with them", async () => {
+  // Round 29: a push of 80,000 small commits (15 MiB) made workerd hold 450 MB more: each commit a
+  // value of its own as it crossed to the object, every one decoded and held on both sides, and
+  // the answer handing all of them back, as hex, to the writer that had just sent them.
+  const { ask, largest } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  // Someone else's commit, which the pusher has not seen.
+  const theirs = commit(idOf(first), [["t", content]], "theirs");
+  assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(theirs) })).status, 200);
+  for (const [n, inline] of [[2000, ""], [300, "&inline=1048576"]] as const) {
+    const head = (await (await ask("/o/r/refs/main")).json()) as { tip: string; seq: number };
+    const mine: Uint8Array[] = [];
+    let parent: Uint8Array = Uint8Array.from(head.tip.match(/../g)!.map((b) => parseInt(b, 16)));
+    for (let i = 0; i < n; i++) {
+      const c = commit(parent, [[`f${i % 7}`, content]], `mine ${i}`);
+      mine.push(c);
+      parent = idOf(c);
+    }
+    largest.clear();
+    const sent = cat(...mine.flatMap((c) => [u32(c.length), c]));
+    const answer = await ask(`/o/r/push/main?after=${head.seq - 1}&commits=${n}${inline}`, { method: "POST", body: sent });
+    assert.equal(answer.status, 200);
+    assert.ok((largest.get("push") ?? 0) <= 1, `the object was handed a list of ${largest.get("push")} values`);
+    const bytes = new Uint8Array(await answer.arrayBuffer());
+    const json = inline ? frames(bytes)[0]! : bytes;
+    const result = JSON.parse(new TextDecoder().decode(json)) as { status: string; since: { seq: number; id: string; bytes?: string }[] };
+    assert.equal(result.status, "updated");
+    assert.equal(result.since.length, n + 1);
+    // What came before them, with its bytes; and the pusher's own, which it has, without.
+    assert.ok(result.since[0]!.bytes, "the commit the pusher has not seen comes with its bytes");
+    assert.deepEqual(result.since.slice(1).map((s) => s.id), mine.map((c) => hex(idOf(c))));
+    assert.ok(result.since.slice(1).every((s) => s.bytes === undefined), "the pusher's own commits came back with their bytes");
+    assert.ok(json.length < sent.length, `an answer of ${json.length} bytes to a push of ${sent.length}`);
+  }
+});
+
+test("an answer to since is made as it is read, from pages of a megabyte", async () => {
+  // Round 29: an answer of 16 commits of 1 MiB was a value of 16 MiB from the object, made into
+  // 30 MiB of JSON in the Worker before a byte of it went: 72 to 355 MB more on workerd for each,
+  // and on `cf dev` every other request waited while it was made.
+  const { ask, returned } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  let parent = idOf(first);
+  const ids: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const c = encode({ parents: [parent], rest: said(`big ${i} `.padEnd(1024 * 1024, "x")), changes: [] });
+    assert.equal((await ask(`/o/r/push/main?after=${i + 1}`, { method: "POST", body: frame(c) })).status, 200);
+    parent = idOf(c);
+    ids.push(hex(parent));
+  }
+  for (const inline of ["", "&inline=1048576"]) {
+    returned.clear();
+    gc();
+    const before = process.memoryUsage().arrayBuffers;
+    const answer = await ask(`/o/r/since/main?after=1${inline}`);
+    assert.equal(answer.status, 200);
+    gc();
+    const held = process.memoryUsage().arrayBuffers - before;
+    assert.ok(held < 12 * 1024 * 1024, `${(held / 1e6).toFixed(0)} MB held before the answer was read`);
+    const bytes = new Uint8Array(await answer.arrayBuffer());
+    const json = inline ? frames(bytes)[0]! : bytes;
+    const result = JSON.parse(new TextDecoder().decode(json)) as { tip: string; seq: number; since: { seq: number; id: string; bytes: string }[] };
+    assert.deepEqual(result.since.map((s) => s.id), ids);
+    assert.equal(result.since.every((s) => s.bytes.length > 2 * 1024 * 1024), true);
+    assert.equal(result.tip, ids[ids.length - 1]);
+    assert.equal(result.seq, 13);
+    for (const method of ["since", "stepsAfter"]) {
+      assert.ok((returned.get(method) ?? 0) < 3 * 1024 * 1024, `${method} handed back ${returned.get(method)} bytes in one call`);
+    }
+  }
+});
+
+test("an id a read names is 64 hex digits, or 32 bytes, and anything else is refused, not passed over", async () => {
+  // Round 29: `fetch/objects` answered ids that were not 64 hex digits by leaving them out, as
+  // if the repository did not have them.
+  const { ask } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const id = hex(blobIdOf(content));
+  for (const what of ["fetch/objects", "fetch/trees"]) {
+    for (const bad of ["abcd", id.toUpperCase(), `${id}00`, ` ${id}`]) {
+      const answer = await ask(`/o/r/${what}`, { method: "POST", body: `${id}\n${bad}\n` });
+      assert.equal(answer.status, 400, `${what}: ${JSON.stringify(bad)}`);
+    }
+  }
+  assert.equal((await ask("/o/r/fetch/objects", { method: "POST", body: `${id}\n` })).status, 200);
+  const located = await ask("/o/r/locate/main", { method: "POST", body: cat(idOf(first), random(31)) });
+  assert.equal(located.status, 400);
+});
+
+test("a push carries 4,096 commits at most, said as a whole number, and more is refused before its body is read", async () => {
+  // Round 29: the work a push makes the repository do, and what it holds while it does it, grows
+  // with its commits: 80,000 held the repository for 20 s on `cf dev`, and workerd 470 MB more.
+  const { ask, calls } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const mine: Uint8Array[] = [];
+  let parent = idOf(first);
+  for (let i = 0; i < 4097; i++) {
+    const c = commit(parent, [["a", content]], `c ${i}`);
+    mine.push(c);
+    parent = idOf(c);
+  }
+  calls.clear();
+  const body = cat(...mine.flatMap((c) => [u32(c.length), c]));
+  const refused = await ask("/o/r/push/main?after=1&commits=4097", { method: "POST", body });
+  assert.equal(refused.status, 413);
+  assert.match(((await refused.json()) as { error: string }).error, /4,096 commits/);
+  assert.equal(calls.get("push") ?? 0, 0);
+  for (const said of ["1.0", "01", "+1", "1e0", "0", ""]) {
+    const answer = await ask(`/o/r/push/main?after=1&commits=${said}`, { method: "POST", body: frame(mine[0]!) });
+    assert.equal(answer.status, 400, `commits=${said}`);
+  }
+  const taken = await ask("/o/r/push/main?after=1&commits=4096", { method: "POST", body: cat(...mine.slice(0, 4096).flatMap((c) => [u32(c.length), c])) });
+  assert.equal(taken.status, 200);
 });

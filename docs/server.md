@@ -575,6 +575,25 @@ What the fifteenth round's server reviewer asked to have written down:
   after in turn on one local `cf dev` (a 4-core Linux VM, medians of 15,
   three rounds each), one path 29–35 ms before and 29–34 after, a
   thousand paths 504–537 ms before and 491–565 after.
+- **What crosses to the repository's object.** workerd refuses a value
+  of more than 32 MiB between the Worker and the object, counted as it
+  is serialized, and a list of small objects serializes to two or three
+  times its bytes. Directories handed over (`adopt/trees`) cross as
+  bytes and numbers, in parts of 4 MiB or 65,536 directories, the
+  directories below before those above, each part one step of the
+  repository: a directory the repository knows has every directory below
+  it known. A tree object of more than 31 MiB is refused (413). Before
+  (twenty-ninth round), 20 to 31 MiB of directories, under the 32 MiB a
+  body may be, were refused with workerd's own words. The parts cost:
+  16 MiB of flat directories (66,314) took 8.0–8.8 s before and 9.7–10.6
+  s after on `cf dev` (a 4-core Linux VM, two runs each), about 0.25 s
+  for each step of the repository; 31 MiB took 23 s. An adoption under
+  4 MiB, as linking a directory of oxc is, is one step as before. A
+  push's commits cross as one value of their bytes end to end, each
+  decoded once on each side, and the ids an adoption asks about in calls
+  of 16,384. A push of one commit of 1,000 paths on the tip took 390–424
+  ms before and 401–415 ms after (medians of 15, three runs before and
+  two after, a fresh `cf dev` each).
 - **What one request that reads may name.** `locate`, `fetch/objects`
   and `fetch/trees` name 4,096 ids at most. A body that would hold more
   is refused (413) before it is read through, and the repository is not
@@ -584,7 +603,20 @@ What the fifteenth round's server reviewer asked to have written down:
   14.5 s (`fetch/objects`) and 9 s (`locate`) on `cf dev` (a 4-core
   Linux VM, twenty-eighth round); now they are refused in 0.1 s, and
   4,096 take 0.5 s there, as many lookups as a request can make. The
-  client asks for 4,096 at most at once, and for the rest in turn.
+  client asks for 4,096 at most at once, and for the rest in turn. An id
+  is 64 hex digits (32 bytes in `locate`), and a list with anything else
+  in it is refused (400), not passed over (twenty-ninth round: a line
+  that was not an id was left out of the answer, as if it named nothing
+  the repository has).
+- **The directories a `fetch/trees` hands back** are those it names and
+  the directories below them, a level at a time, until 4,096 directories
+  or 8 MiB past the first of them; the client asks again for those it
+  still lacks, as many times as it takes. Before (twenty-ninth round),
+  one id of a directory with 50,101 directories below it, sent twice at
+  once by a key that may only read, took 11.9 s each, and a `refs` of
+  the same repository waited 4.0 s (3.7 s for another repository, on
+  `cf dev`, a 4-core Linux VM); now each answer is 4,096 directories in
+  1.7 s, and `refs` waited 0.5 s.
 - **An answer of contents is made as it is read.** A fetch reads the
   bucket a span of a pack at a time, at most 16 MiB and eight reads ahead
   of what it has handed over, and unpacks a content kept compressed only
@@ -595,11 +627,36 @@ What the fifteenth round's server reviewer asked to have written down:
   had read nothing, where a deployed Worker has 128 MB; now 32 MB.
 - **The answer to a push from far behind** carries every commit the
   pusher missed. Where they are more than one answer from the repository
-  holds (16 MiB), it is JSON without contents, made a page of commits at
-  a time as it is read, and the client fetches the contents it wants
-  after it, as it does those it was not handed (a review of
-  mizchi/newvcs#49: the Worker held all of them at once, more than it
-  has, after the push had landed).
+  holds (16 MiB), it is JSON without contents, and the client fetches
+  the contents it wants after it, as it does those it was not handed (a
+  review of mizchi/newvcs#49: the Worker held all of them at once, more
+  than it has, after the push had landed). The commits the push landed
+  as they were sent come last, with their ids and no bytes: the pusher
+  has them.
+- **An answer of commits is made as it is read.** `since` and the answer
+  to a push ask the repository for a page of commits of 1 MiB at a time,
+  other requests going between, and write each commit's JSON, its bytes
+  in hex, in parts of 256 KiB. With `inline`, the length of the JSON is
+  worked out first from the commits' lengths, and the contents follow
+  it. Measured on `cf dev` (a 4-core Linux VM; `workerd`'s peak resident
+  memory over what it held before, a fresh server for each run): an
+  answer of 16 commits of 1 MiB (30 MiB of JSON) took 402 MB more and
+  1.8 s before, 56 MB and 0.4 s after; one commit of a 30 MiB message
+  (60 MiB of JSON) 213 MB and 2.5 s before, 121 MB and 0.3 s after; a
+  push of 4,096 small commits 109 MB before and 76 MB after, both in
+  1.3 s (a push of 80,000, before the bound below, 859 MB and 471 MB).
+  On `cf dev` the object runs in the same process, and the numbers count
+  it too. Four of the first at once held a `refs` of the same repository
+  for 6.2 s before, 0.5 s after; two of the second, 5.1 s and 0.5 s.
+- **A push carries 4,096 commits at most** (`commits=` a whole number
+  of 1 to 4,096, said as digits and nothing else). More is refused
+  (413) before the body is read, and the client refuses to send it and
+  says how to make the commits fewer: a push lands whole, and splitting
+  it would land part of it.
+- **`since` after a position past the ref's** answers with no commits
+  and the ref where it is, as it does for a position that is the ref's:
+  nothing is after it. So does a push sent again with `after=` past
+  where it landed.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
   where no key has that label. A request it began whose body was still

@@ -1,7 +1,7 @@
 // A directory as nv stores it: for each name, in order, a mode, the name and the id of
 // what is there (`src/manifest.rs`). The server reads one only to learn what is below it.
 
-import { folded, gitlinkOk, MODES, nameOk, nameText } from "./commit.ts";
+import { folded, gitlinkOk, MODE_LINK, MODES, nameOk, nameText } from "./commit.ts";
 import { entrySaid } from "./fsck.ts";
 
 export const MODE_DIR = 0o40000;
@@ -43,6 +43,21 @@ export function decodeTree(bytes: Uint8Array): TreeEntry[] {
     at = end;
   }
   return entries;
+}
+
+/// The entries of a tree `decodeTree` took, read again where they are noted (the repository's
+/// object): nothing is checked here that was checked there.
+export function entriesOf(bytes: Uint8Array): { name: string; child: Uint8Array; dir: boolean; gitlink: boolean; link: boolean }[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out: { name: string; child: Uint8Array; dir: boolean; gitlink: boolean; link: boolean }[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const [mode, length] = [view.getUint32(at, true), view.getUint32(at + 4, true)];
+    const end = at + 8 + length + 32;
+    if (end > bytes.length) throw new Error("a tree object is cut short");
+    out.push({ name: nameText.decode(bytes.subarray(at + 8, at + 8 + length)), child: bytes.slice(at + 8 + length, end), dir: mode === MODE_DIR, gitlink: mode === MODE_GITLINK, link: mode === MODE_LINK });
+    at = end;
+  }
+  return out;
 }
 
 function compare(a: Uint8Array, b: Uint8Array): number {

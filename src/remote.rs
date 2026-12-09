@@ -411,6 +411,9 @@ const _: () = assert!(LARGE <= PACKED_MAX);
 const PUSH_BODY_MAX: usize = 32 << 20;
 const UNPACK_RATIO: usize = 32;
 
+/// How many commits a server takes in one push (`PUSH_COMMITS_MAX`, `server/src/index.ts`).
+const PUSH_COMMITS_MAX: usize = 4096;
+
 /// How hard a content is compressed for a push: the level the local store uses, where a
 /// megabyte takes three milliseconds.
 const PACK_LEVEL: i32 = 3;
@@ -517,28 +520,58 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
     if let Some(parent) = commit.parents.first().filter(|p| !store.contains(p) && !taking.iter().any(|(id, _)| id == *p)) {
       return Err(format!("the ref's history starts from a commit this store does not have ({})", hex(parent)));
     }
-    dirs.extend(whole_dirs(&commit.changes).filter(|id| !store.contains(id)));
+    // Those in the store already too: one may be there without what is below it (above).
+    dirs.extend(whole_dirs(&commit.changes));
     taking.push((id, bytes));
   }
   dirs.sort();
   dirs.dedup();
-  // A commit that sets a whole directory does not list its files: the directories come
-  // by themselves, in one answer. The files are fetched like any others, if they are in view.
+  // A commit that sets a whole directory does not list its files: the directories come by
+  // themselves, as many as one answer of the server's holds (4,096), and what is still lacking
+  // below those is asked for again (round 29: one answer of every directory below one held the
+  // repository for half a minute). Walked from each one named, those in the store already too:
+  // one kept by an arrival cut short before what is below it came is not taken for whole.
+  // The files are fetched like any others, if they are in view.
   if !dirs.is_empty() {
-    for some in dirs.chunks(IDS_MAX) {
-      let asked: String = some.iter().map(|id| hex(id) + "\n").collect();
-      let (status, answer) = send(("POST", &format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
-      if status != 200 {
-        return Err(format!("the server did not hand over a directory a commit names ({status})"));
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = dirs.clone();
+    loop {
+      let mut wanted = Vec::new();
+      while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+          continue;
+        }
+        match store.get(&id)? {
+          Some(bytes) => todo.extend(crate::manifest::decode(&bytes)?.values().filter(|e| e.is_dir()).map(|e| e.id)),
+          None => {
+            seen.remove(&id);
+            wanted.push(id);
+          }
+        }
       }
-      for bytes in frames(&answer)? {
-        // Read before it is kept: its names are where its files will be written.
-        crate::manifest::decode(bytes)?;
-        store.put(Kind::Tree, bytes, None)?;
+      wanted.sort();
+      wanted.dedup();
+      if wanted.is_empty() {
+        break;
       }
-    }
-    if let Some(lost) = dirs.iter().find(|id| !store.contains(id)) {
-      return Err(format!("the server did not hand over the directory {}", hex(lost)));
+      for some in wanted.chunks(IDS_MAX) {
+        let asked: String = some.iter().map(|id| hex(id) + "\n").collect();
+        let (status, answer) = send(("POST", &format!("{url}/fetch/trees")), Some(asked.as_bytes()))?;
+        if status != 200 {
+          return Err(format!("the server did not hand over a directory a commit names ({status})"));
+        }
+        for bytes in frames(&answer)? {
+          // Read before it is kept: its names are where its files will be written.
+          crate::manifest::decode(bytes)?;
+          store.put(Kind::Tree, bytes, None)?;
+        }
+      }
+      // An answer hands over at least the first it was asked for: asked for again and handed
+      // over none of them, the directories would be asked for without end.
+      if wanted.iter().all(|id| !store.contains(id)) {
+        return Err(format!("the server did not hand over the directory {}", hex(&wanted[0])));
+      }
+      todo = wanted;
     }
     // A directory too deep for any file system to write is refused before anything is written.
     for dir in &dirs {
@@ -1068,6 +1101,14 @@ fn push_on(
     done.synced = sync(store, ws, author)?.after(caught_up.then_some(first));
     done.synced.finished = false;
     return Ok(done);
+  }
+  // A server takes so many commits in one push (`PUSH_COMMITS_MAX`, `server/src/index.ts`), and
+  // a push lands whole: more are made fewer here, by the writer, before anything is sent.
+  if chain.len() > PUSH_COMMITS_MAX {
+    let (n, newest) = (chain.len(), chain.len() - PUSH_COMMITS_MAX + 1);
+    return Err(format!(
+      "{n} commits are not pushed, and a push carries {PUSH_COMMITS_MAX} at most. Nothing was sent.\nMake the newest of them fewer: `nv git reset --soft HEAD~{newest}` makes the {newest} newest one change to commit, `nv git commit` commits it, and the push then carries {PUSH_COMMITS_MAX}."
+    ));
   }
   // A file holding both versions between a sync's markers is not published, however it was
   // committed (with `nv git commit` after a restore, the sync's own note is gone).
