@@ -3625,6 +3625,14 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
   Some((count, last, text.split_whitespace().nth(2).and_then(|seq| seq.parse().ok())))
 }
 
+/// Of the commits a push not heard back from carried, how many, from the first, are the history
+/// the workspace stands on (imported from Git, or taken from another repository) that a ref begun
+/// by it was given ahead of its own commits. Notes from before it was noted have none.
+pub fn unheard_history(ws: &Workspace) -> usize {
+  let text = std::fs::read_to_string(unheard(ws)).ok();
+  text.and_then(|text| text.split_whitespace().nth(4).and_then(|n| n.parse().ok())).unwrap_or(0)
+}
+
 /// The workspace's own last commit a push not heard back from carried: the one it sent, unless a
 /// merge was sent flattened. Notes from before it was noted have none.
 pub fn unheard_own(ws: &Workspace) -> Option<Id> {

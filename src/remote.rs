@@ -1325,7 +1325,10 @@ fn push_on(
   store.durable()?;
   // And the workspace's own last commit, which is the one sent unless a merge was flattened.
   let own = ws.base.map_or("-".to_string(), |id| hex(&id));
-  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own}\n", chain.len(), hex(&last), ws.seq))?;
+  // And how many of those sent, from the first, are the history a ref begun here is given: sent
+  // again where the ref has it, they are not this workspace's to send or to count.
+  let given = history.saturating_sub(ahead);
+  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
@@ -1517,10 +1520,23 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     return Ok(());
   }
   chain.reverse();
+  // A push to begin the ref carried the history the workspace stands on ahead of its own commits.
+  // Where the server has that history now (the ref was begun since, by that push or another), it
+  // goes no more: the server knows a push sent again by its last commit, and what is counted is
+  // the workspace's own (thirty-second round: "pushed 2 commits", the first commit imported from
+  // Git among them, and its files sent again).
+  let history = workspace::unheard_history(ws).min(count.saturating_sub(1));
+  if history > 0
+    && let Some(base) = chain[history].parents.first().copied()
+    && server_has(url, &base)?
+  {
+    chain.drain(..history);
+  }
+  let (sent, count) = (chain.len(), count - history);
   let mut sending = Pushed::default();
   let (body, stated) = push_body(store, ws, url, &chain, &mut sending)?;
   let stated_flag = if stated { "&stated=1" } else { "" };
-  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
+  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={sent}{stated_flag}&z=1")), Some(&body))?;
   if status >= 500 {
     return Err(unheard_push_said(status, &answer));
   }
@@ -1585,7 +1601,9 @@ fn said_landed(done: &mut Pushed, answer: &[u8], how: &str, count: usize, sendin
       done.rebased += count;
     }
     if how == "rebased" {
-      done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+      let landed: Vec<Id> = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+      // The workspace's own, the last of them: history sent ahead of them is not.
+      done.landed = landed[landed.len().saturating_sub(count)..].to_vec();
     }
   }
   done.contents_sent += sending.contents_sent;

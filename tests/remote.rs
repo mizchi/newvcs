@@ -8113,6 +8113,10 @@ fn a_push_sent_again_after_a_sync_says_it_pushed() {
   let (code, said) = run("w2", "$NV push .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit") && !said.contains("nothing to push"), "{said}");
+  // The push killed was the one to start the ref, with the history imported from Git ahead of
+  // the commit: sent again where the ref has that history, the commit goes alone, and is what is
+  // counted (it said "pushed 2 commits" and "3 file contents sent").
+  assert!(said.contains("1 file content sent"), "{said}");
   let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
   assert_eq!(log, "b1 changes b\nw1 changes a\ninit\n");
   let (code, said) = run("w2", "$NV push .");

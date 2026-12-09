@@ -5243,3 +5243,12 @@ push of nothing does
 (`a_push_of_nothing_whose_catching_up_stops_says_there_was_nothing_to_push`). The notes it leaves
 that are not failures are refusals its model allows, and "short of tip" where a sync finishing
 one cut short now says how far the ref has gone on.
+
+Merged with the server's refusal of a ref begun on a commit it was never given, two of the tests
+above failed: the push killed before it was sent was now the one to begin the ref, with the
+commit imported from Git ahead of the workspace's own, and sent again after the ref was begun by
+another writer it said "pushed 2 commits" and sent the imported commit's files again. The note of
+a push not heard back from says how many of its commits are that history; sent again where the
+server has it, the history goes no more (the server knows a push sent again by its last commit),
+and only the workspace's own commits are counted
+(`a_push_sent_again_after_a_sync_says_it_pushed`, now also on the contents sent).
