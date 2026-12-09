@@ -628,7 +628,12 @@ There Git is Git:
   Git's rules leave out (`git rm --cached`, then a line in `.gitignore`)
   is the exception: its removal is published with the rest, as
   `git commit` would publish it, also when it is all there is, and the
-  file stays on disk. The
+  file stays on disk. `nv status` and `nv since <dir> base` list that
+  removal before the commit publishes it (thirty-first round: they did
+  not); to say so they ask Git what is staged once each time Git's
+  index changes, and note what it said (`.nv/git-removals-staged`): on
+  10,000 files, `git diff --cached` costs 4.3 ms where `nv status`
+  takes 16 to 33 ms. The
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was
@@ -666,6 +671,27 @@ There Git is Git:
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.
+- **A commit nv cannot take in is followed all the same.** Git takes
+  names that no tree of nv's may have: `.nv` in any case, `.nv.`, or a
+  path longer than 1,024 bytes (see "What must hold"). A Git commit that
+  has one, or stands on one that has, is not imported: nothing of it is
+  written to the store, which would then hold a tree nothing reads
+  again. nv stands on it instead (`.nv/git-standing`): its own commit
+  for it is private, has the commit's other files and no Git id, and
+  is made from what changed between the two Git commits
+  (`git diff-tree`), as a commit taken in is. The paths nv cannot have
+  are left out of what it records: `status`, `since`, snapshots and the
+  watcher do not list them, `restore` neither writes nor removes them,
+  and `nv commit`, made by Git from the files, leaves them in Git's
+  commit as they are. Recording, marks, restores and `nv commit` go on;
+  the command that began to stand says so, and `nv check` says what nv
+  could not take in and how to get past it (take the name out of the
+  history with Git, or move Git to a commit before it; nv then takes in
+  the rest). What needs the history to be nv's (`push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update`, `rebuild`)
+  is refused, and touches nothing. Before the thirty-first round, one
+  raw commit of `t/.NV` stopped every command of nv's in the directory
+  for good, and adopting it again failed.
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then

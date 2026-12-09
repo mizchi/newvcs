@@ -3329,6 +3329,13 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
   {
     out.retain(|(path, new, _)| new.is_some() || !kept_out.contains(path));
   }
+  // Nor is a file of Git's commit that nv stands on without taking it in, whose name no tree of
+  // nv's may have: nv leaves it out of what it records, as it is in Git.
+  if !out.is_empty()
+    && let Some(left_out) = crate::colocated::left_out_of_git(ws)
+  {
+    out.retain(|(path, _, _)| !left_out.contains(path));
+  }
   if !refreshed.is_empty() {
     outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
     refreshed.retain(|(_, now)| now.mtime != 0);
@@ -3578,6 +3585,15 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
     return Err(UNDO_CUT_SHORT.to_string());
   }
   if let Some(cut) = cut_short(ws) {
+    // Beside Git, once Git has moved, it is not finished but given up, by the next command that
+    // records (thirty-first round: `status` said `nv restore` finished it).
+    let moved = matches!(crate::colocated::drift(ws), Some(crate::colocated::Drift::GitMoved(_) | crate::colocated::Drift::BothMoved(_)));
+    if !cut.aside && crate::colocated::shared(&ws.root) && (moved || cut.began_on.is_some_and(|began| began != ws.base)) {
+      return Err(format!(
+        "a restore to {} was cut short while it was writing files here, and Git has moved since: the next command that records gives it up, and its files stay as it and Git left them",
+        &hex(&cut.target)[..12]
+      ));
+    }
     return Err(cut_short_said(&cut));
   }
   if let Some(command) = taken_half(ws) {
@@ -3730,6 +3746,7 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
   forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
+  given_up_once_git_moved(store, ws)?;
   interrupted(ws)?;
   // A checkout killed after it had made this a workspace and before it took its note away left
   // the note: it is of something done, and goes with the first thing recorded here.
@@ -4928,6 +4945,22 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
   }
   restore_across(store, ws, target, author, look)
+}
+
+/// Beside Git, a restore cut short that Git has moved past since it began (the workspace, having
+/// followed Git, stands elsewhere) is given up by the first command that records, as a restore
+/// asked to finish it gives it up: finishing it would write the state's files over what Git's
+/// move did, and waiting for that restore stopped every snapshot, commit and mark, and the
+/// watcher, with advice that only gave it up (thirty-first round). Said, and recording goes on.
+fn given_up_once_git_moved(store: &Store, ws: &Workspace) -> Result<()> {
+  if !crate::colocated::shared(&ws.root) {
+    return Ok(());
+  }
+  let Some(cut) = cut_short(ws) else { return Ok(()) };
+  if !cut.aside && cut.began_on.is_some_and(|began| began != ws.base) {
+    eprintln!("nv: {}", given_up_after_git(store, ws, &cut)?);
+  }
+  Ok(())
 }
 
 /// Give up a restore cut short beside Git, Git having moved since it began, and say so.
@@ -6487,6 +6520,20 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
   for (path, new, old) in status(ws, look)?.0 {
     then.entry(path.clone()).or_insert(old);
     now.insert(path, new.map(|(mode, bytes)| Entry { mode, id: object_id(Kind::Blob, &bytes) }));
+  }
+  // Against the commit, a file Git's index lets go of and its rules leave out is gone: `nv commit`
+  // publishes its removal (thirty-first round: it was not listed).
+  if ws.base == Some(state) {
+    for path in crate::colocated::dropped_in_git(ws)? {
+      let was = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|was| !was.is_dir()),
+        None => None,
+      };
+      if was.is_some() {
+        then.entry(path.clone()).or_insert(was);
+        now.insert(path, None);
+      }
+    }
   }
   // Against the commit, a file Git takes for the commit's (a clean filter) is not a difference.
   let same = if ws.base == Some(state) { crate::colocated::SameToGit::of(&ws.root) } else { Default::default() };

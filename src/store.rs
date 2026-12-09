@@ -224,6 +224,10 @@ pub struct Store {
   pending_roots: Vec<u8>,
   /// Git ids given to objects that are still in `pending`.
   pending_gits: Vec<u8>,
+  /// In a process that only looks, whether what is waiting is to be written all the same: what it
+  /// took in that is not worked out from the store (Git's commits, as it follows Git), or what
+  /// something is about to name.
+  taking_in: bool,
   pub stats: Stats,
   /// What the file system said of the segment and the two maps when this store last synced them:
   /// one that says the same now has had nothing written to it since, by any process, and is not
@@ -449,8 +453,10 @@ fn names_something(id: &[u8]) -> bool {
 
 static ONLY_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This process only looks: what it writes to a store is what can be worked out again, and is not
-/// written where writing it would cut a torn end away.
+/// This process only looks: it leaves the store byte for byte as it found it. What it works out
+/// from the store (a tree, a root, a Git id, an index of the segment) stays with it, to be worked
+/// out again by the next; what it takes in from elsewhere (Git's commits, as it follows Git) is
+/// written by `keep_taken_in`, and then not where writing it would cut a torn end away.
 pub fn only_looking() {
   ONLY_LOOKING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -590,6 +596,7 @@ impl Store {
       pending_ids: Vec::new(),
       pending_roots: Vec::new(),
       pending_gits: Vec::new(),
+      taking_in: false,
       stats,
       synced: std::sync::Mutex::new([None; 3]),
       syncs: std::sync::atomic::AtomicUsize::new(0),
@@ -612,6 +619,10 @@ impl Store {
   /// Write `objects.idx` anew to account for everything in the segment, so
   /// that the next open has nothing to scan.
   pub fn checkpoint(&mut self) -> Result<()> {
+    // An index of the segment is worked out from it: one that only looks writes none.
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+      return Ok(());
+    }
     self.flush()?;
     // What a command that only looks kept to itself (a torn end it may not cut) is not in the
     // segment, and nothing on the disk may name it: an index of slots the segment never had is
@@ -843,6 +854,11 @@ impl Store {
     if self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty() {
       return Ok(());
     }
+    // What a command that only looks worked out from the store is kept to itself (thirty-first
+    // round: the first `nv status` after a snapshot appended the snapshot's trees and roots).
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+      return Ok(());
+    }
     use std::os::fd::AsRawFd;
     crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
     let result = (|| {
@@ -901,12 +917,22 @@ impl Store {
     result
   }
 
+  /// `flush`, of what was taken in from elsewhere, in a process that only looks as well: Git's
+  /// commits as it follows Git, which are not worked out again from the store. What was worked out
+  /// from it meanwhile goes with them. A torn end is still left for a command that records to cut.
+  pub fn keep_taken_in(&mut self) -> Result<()> {
+    self.taking_in = true;
+    let done = self.flush();
+    self.taking_in = false;
+    done
+  }
+
   /// Everything this store holds, durable: what is waiting written, then the segment and the logs
   /// synced to the disk. Before anything that a machine going down must not find without its
   /// objects: a ref, a commit published, a note, a file nv tracks written over. Synced whoever
   /// appended (a watcher's snapshot is this command's to keep once it writes over the files).
   pub fn durable(&mut self) -> Result<()> {
-    self.flush()?;
+    self.keep_taken_in()?;
     // What a look withheld is never made to look durable: something is about to name it.
     if !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty()) {
       return Err(format!(
@@ -1348,6 +1374,9 @@ const CHECKPOINT_AT: usize = 512;
 impl Drop for Store {
   fn drop(&mut self) {
     let _ = self.flush();
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
+      return;
+    }
     if self.index.len() >= CHECKPOINT_AT {
       let _ = self.checkpoint();
     }

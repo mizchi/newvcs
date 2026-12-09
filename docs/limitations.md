@@ -353,18 +353,36 @@
   changed, which a copy does not keep (fifteenth round: one copy in eight
   lost such an edit). A fork brings its index up to date before it copies,
   and trusts it.
-- A command that only looks leaves what is recorded as it was, and may
-  still write in `.nv` what can be worked out again from it: the tree of a
-  commit (`objects.seg`, `roots.map`), Git's id of an object (`git.map`),
-  the times of files the index learnt by looking (`index.log`), the store's
-  `.idx` files, and, under `nv git`, the note of snapshots set aside to
-  show them as Git would (`folded`), which nv's own commands take up again.
+- A command that only looks (`status`, `since`, `log`, `pending`,
+  `check`) leaves the store (`.nv/store`, or the store a workspace
+  names) byte for byte as it found it: what it works out from the store
+  (the tree of a snapshot, a root, Git's id of an object, an index of the
+  segment) stays with it and is worked out again by the next, which costs
+  each such look what the snapshots since the last commit changed
+  (thirty-first round: the first `nv status` after a snapshot appended
+  its trees to `objects.seg` and `roots.map`). The one exception is what
+  is taken in from elsewhere: `since`, which builds on where the
+  workspace stands, takes Git's commits in where Git moved, as every
+  command that builds does, and writes them, with what it worked out of
+  them; where the store ends in a torn record, it writes nothing and
+  leaves the end for a command that records to cut. Outside the store, a
+  look may write what is the workspace's and not the store's, each of
+  which can be worked out again: the lock file it holds the workspace
+  with (`.nv/lock`, made empty the first time a command holds the
+  workspace; locking it is how "one writer at a time" holds, and nothing
+  is recorded in it), the times of files the index learnt by looking
+  (`index.log`), what a file is as written against what was recorded of
+  it under line endings Git converts (`as-written`, from which an entry a
+  look found outlived is dropped), where the index was written
+  (`index.root`), whether Git's index had anything staged, and what it had staged as
+  removed (`git-nothing-staged`, `git-removals-staged`),
+  and, under `nv git`, the note of snapshots set aside to show them as
+  Git would (`folded`), which nv's own commands take up again.
   `since --recorded` starts a watcher that should be running. None of it
-  is a state, a change or a ref; all of it is a cache or a note, and a
-  store copied before and after holds the same states, though not the
-  same bytes. Where the store ends in a torn record (what a killed
-  process left), a command that only looks writes nothing to it and
-  leaves the end for a command that records to cut.
+  is a state, a change or a ref. "Writes what it found after it has let
+  go" is about what a look says (`docs/safety.md`): it is written once the
+  workspace is let go of; these notes are written while it is held, as
+  the one writer.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
@@ -615,7 +633,31 @@
   had. Finishing the restore wrote nothing Git saw, and `status` then
   agreed with Git. Beside Git, a restore cut short is given up, its files
   left as it and Git left them, when Git moved at all before it was
-  finished, back as well as forward.
+  finished, back as well as forward: by the first command that records
+  after the move (a snapshot, a mark, `nv commit`, the watcher), which
+  says so and records; until then `nv status` says that it will be
+  (thirty-first round: every one of them was refused, the watcher
+  ended, and the advice named a restore that only gave it up).
+
+- Beside Git, a commit of Git's that has a name no tree of nv's may have
+  (`.nv` in any case, a path past 1,024 bytes), or stands on one that
+  has, is stood on and not taken in (see `docs/git.md`). What was given
+  up for it: the workspace's commit there is nv's private one, with no
+  Git id, so nothing that needs the history to be nv's can be done
+  until Git is on a commit whose history nv can read: `push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update` and `rebuild`
+  refuse. The paths nv cannot have are Git's alone: nv does not record
+  an edit to one, `nv commit` does not publish it (Git's `git commit -a`
+  would), and a restore leaves it as it is. A new file of such a name
+  that Git does not have stops a snapshot, as anywhere. A state recorded
+  before Git went to that commit is somewhere to go, as any is, only
+  once Git is back where the state stood. Following Git while standing
+  costs one `git merge-base` and one `git diff-tree` of the two
+  commits; going to a commit that is not above the one stood on asks
+  Git for every commit since the last nv took in; and a command killed
+  between noting where it stands and saying the two agree there makes
+  the next one list Git's whole tree once, to find the paths left out.
+  None of it is measured.
 
 - Beside Git, a file the rules leave out that the user added with
   `git add -f`, or renamed to with `git mv` where Git does not pair the
