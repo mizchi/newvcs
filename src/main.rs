@@ -1717,7 +1717,19 @@ fn run(args: &[String]) -> Result<()> {
       } else if landed == 0 && done.found == 0 && done.contents_sent == 0 && !done.synced.conflicts.is_empty() {
         // Nothing went out: what the command did is what the catching-up did (thirty-second round:
         // a push that finished a sync cut short wrote files with both versions, and did not say so).
-        println!("nothing was pushed: {} in {:.0} ms", describe(&done.synced, &ws.root), ms(started));
+        // Where the workspace has no commit the ref lacks, nothing was held back: said as any push
+        // of nothing is.
+        if ws.base.is_some() && ws.base == ws.pushed {
+          println!(
+            "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",
+            ws.remote_ref.as_deref().unwrap_or("?"),
+            ws.remote.as_deref().unwrap_or("?"),
+            describe(&done.synced, &ws.root),
+            ms(started)
+          );
+        } else {
+          println!("nothing was pushed: {} in {:.0} ms", describe(&done.synced, &ws.root), ms(started));
+        }
       } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
