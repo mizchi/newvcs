@@ -4679,3 +4679,75 @@ Found by the reviewer who had the server's address and nothing else, against `cf
   repository made before names were held to these rules, in letters of either case, is still
   reached by its name`; `a parameter is said once, and a push carries as many commits as it
   says`).
+
+## The thirty-first round
+
+What reviewers found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed.
+
+### Beside Git (thirty-first round)
+
+One reviewer, beside Git (an adopted repository), with scripts for what
+it found and the random tester of the thirtieth round. Of four findings,
+four are fixed, each with a test that failed first (`tests/colocated.rs`);
+what was given up for the first is written down in
+[Not done](limitations.md) and in [Git](git.md).
+
+- **A name Git takes and nv does not stopped nv for good.** One raw
+  `git commit` of `t/.NV`, `x/.nv.` or a path of 1,025 bytes, and every
+  later command of nv's in the directory failed while taking Git's
+  commit in: snapshots, marks, restores, `nv commit` and `nv check`, and
+  adopting the repository again. The import had also stored the commit's
+  trees before the commit was refused, so the store held a tree that
+  nothing decodes. The two rules stand ("nv refuses names no tree may
+  have", "Git is Git and nv follows"): such a commit is now not taken in,
+  and nothing of it is written, as the name is found in `git log --raw`
+  before any blob or tree is stored. nv stands on it instead
+  (`.nv/git-standing`), with a private commit of its own made from what
+  changed between the two Git commits, with no Git id, and leaves the
+  paths it cannot have to Git: they are not recorded, listed, restored
+  or published, and Git's commit keeps them as they are. Recording,
+  marks, restoring an earlier mark and `nv commit` go on; the command
+  that began to stand, and `nv check`, say what nv could not take in and
+  how to get past it; what needs the history to be nv's (`push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update`, `rebuild`)
+  is refused, touching nothing
+  (`a_git_commit_nv_cannot_take_in_is_stood_on_and_nv_goes_on`, for `.NV`
+  in a subdirectory and for a 1,025-byte path, each followed by a
+  snapshot, a commit, a mark, a restore of an earlier mark and `nv
+  check`; `a_repository_whose_history_nv_cannot_take_in_is_adopted`).
+- **A restore cut short, then any move of Git's, stopped all recording.**
+  Every snapshot, mark and `nv commit` was refused, the watcher ended,
+  and the advice named a restore that only gave the cut one up. The
+  first command that records after Git moved now gives the restore up,
+  as the documentation said, says so, and records; until then `nv
+  status` says that it will
+  (`a_restore_cut_short_is_given_up_by_the_next_command_once_git_moved`).
+- **`nv status` and `nv since base` left out a removal `nv commit`
+  publishes**: a file taken out of Git's index with `git rm --cached`
+  and then left out by `.gitignore`. Both list it now, as removed, with
+  the file still on disk. To know of it they ask Git what is staged once
+  each time Git's index file changes, and note the answer
+  (`.nv/git-removals-staged`): on 10,000 files, `git diff --cached`
+  costs 4.3 ms where `nv status` takes 16 to 33 ms
+  (`a_removal_the_commit_publishes_is_listed_before_it`).
+- **A command that only looked wrote to the store.** The first `nv
+  status` after a snapshot appended the snapshot's trees and roots to
+  `objects.seg` and `roots.map`, and `nv check` could too. A command that
+  only looks now leaves the store byte for byte as it found it; the one
+  exception is `since`, which builds on where the workspace stands and
+  so takes Git's commits in where Git moved, as every command that
+  builds does. What a look still writes is outside the store, the
+  workspace's own notes and caches (the lock, `index.log`, `as-written`,
+  `index.root`, `git-nothing-staged`, `git-removals-staged`, `folded`),
+  each named in [Not done](limitations.md) with why it is allowed
+  (`a_command_that_only_looks_leaves_the_store_byte_for_byte`). Working
+  the trees out again costs nothing seen on 10,000 files after 30
+  snapshots (`nv status` 43.4 ms before, 42.8 after;
+  `docs/performance.md`).
+- The random tester, run on six seeds with the binary after the round,
+  found two things the binary before it also has: a `status` that did
+  not agree with the oracle (seed 6, at the same step under both), and
+  `nv commit` refusing, as it is meant to since the seventeenth round, an
+  edit to a file Git is told to assume unchanged, where Git commits and
+  leaves the edit out (seed 2). Neither is a change of this round's.
