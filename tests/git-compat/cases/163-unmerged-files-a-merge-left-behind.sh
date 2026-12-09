@@ -27,3 +27,12 @@ echo x > g && git add g && git status
 git add f && git status --short
 git merge old 2>&1; echo "merge old: $?"
 git commit -q -m resolved && git log --oneline
+# In a merge, a branch to be made that is there is said first, once where it starts is known.
+git checkout -q -b c2 old && printf '1\nX\n3\n' > f && git commit -q -a -m x && git checkout -q t4
+git merge -q c2 2>&1; echo "merge: $?"
+git checkout -b old HEAD 2>&1; echo "checkout -b: $?"
+git switch -c old HEAD^ 2>&1; echo "switch -c: $?"
+git checkout -q -b old 2>&1; echo "checkout -q -b: $?"
+git checkout -b old nope 2>&1; echo "checkout -b: $?"
+git switch -c old nope 2>&1; echo "switch -c: $?"
+git checkout -b fresh nope 2>&1; echo "checkout -b: $?"

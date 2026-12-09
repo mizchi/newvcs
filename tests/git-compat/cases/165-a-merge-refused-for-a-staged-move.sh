@@ -15,3 +15,15 @@ rm f/g/h && git rm -q --cached f/i && echo n > n && git add n
 git merge other 2>&1; echo "merge: $?"
 git status --short
 ls -d f f/g 2>/dev/null; echo "f: $?"
+# A fast-forward that takes away a file whose removal is staged and which is still on disk would
+# take away a file Git does not track: refused (the twin found nv move, leaving it untracked).
+cd .. && git init -q -b main w2 && cd w2 || exit 99
+mkdir d; echo a > a; echo e > d/e; echo f > d/f; git add -A; git commit -q -m base
+git checkout -q -b feat; git rm -q d/e; echo a2 > a; git commit -q -a -m gone; git checkout -q main
+git rm -r -q --cached d
+git merge --no-edit feat 2>&1 >/dev/null; echo "merge: $?"
+git status --short
+ls d
+git rm -q --cached d/e 2>&1; rm d/e
+git merge --no-edit feat 2>&1; echo "merge: $?"
+git status --short

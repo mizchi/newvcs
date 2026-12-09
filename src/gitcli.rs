@@ -8722,6 +8722,24 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   // A branch is not gone to, or made, in the middle of a merge; but `checkout -b <name>` makes one
   // where HEAD is, as Git does (fifth pass): refused while a file is unmerged, and otherwise the
   // merge is left behind, what was added staying added.
+  // A branch to be made that is there already is said before anything of a merge, once where it
+  // would start is known (thirty-second round's twin: nv said the merge was in the way).
+  if let Some(name) = value(args, &[create_flag])
+    && plain.len() <= 1
+  {
+    if let Some(start) = plain.first()
+      && let Err(refusal) = repo.resolve(start)
+    {
+      return Err(match refusal.code {
+        UNSUPPORTED => refusal,
+        _ if command == "switch" => Fail { code: 128, message: format!("fatal: invalid reference: {start}") },
+        _ => Fail { code: 128, message: format!("fatal: '{start}' is not a commit and a branch '{name}' cannot be created from it") },
+      });
+    }
+    if repo.branch_tip(name).is_some() {
+      return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+    }
+  }
   let here = command == "checkout" && value(args, &[create_flag]).is_some() && plain.is_empty();
   if repo.merging().is_some() && !here {
     // `checkout` asks first whether the index is merged, as Git does; `switch` whether a merge is
@@ -9066,6 +9084,29 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
         Some(_) => in_the_way.push(String::from_utf8_lossy(path).into_owned()),
         None => {}
       }
+    }
+    // A file the move takes away whose removal is staged, and that is still on disk, is a file
+    // Git does not track, and Git will not remove it (thirty-second round's twin: nv moved, and
+    // left it untracked where Git refuses).
+    let untracked_removed: Vec<String> = moved
+      .iter()
+      .filter(|(path, entry)| entry.is_none() && staged.get(path) == Some(&None))
+      .filter(|(path, _)| std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok())
+      // What the rules leave out Git takes away without a word.
+      .filter(|(path, _)| !crate::ignore::is_ignored(&repo.ws.root, path))
+      .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
+      .collect();
+    if in_the_way.is_empty() && !untracked_removed.is_empty() {
+      if !quiet(args) {
+        println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
+      }
+      return fatal(
+        1,
+        format!(
+          "error: The following untracked working tree files would be removed by merge:\n\t{}\nPlease move or remove them before you merge.\nAborting",
+          untracked_removed.join("\n\t")
+        ),
+      );
     }
     if !in_the_way.is_empty() {
       if !quiet(args) {
