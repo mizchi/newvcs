@@ -1307,17 +1307,33 @@ impl Store {
     })
   }
 
-  /// Remove a ref. `false` if there was none.
+  /// Remove a ref. `false` if there was none; an error if there is one and it could not be
+  /// removed (a review of the thirty-first round's pull request: that was `false` too, and a
+  /// ref still there was said to be gone).
   pub fn delete_ref(&self, name: &str) -> Result<bool> {
     let _held = self.refs_held()?;
-    Ok(std::fs::remove_file(self.dir.join("refs").join(name)).is_ok())
+    self.remove_ref(name)
   }
 
   /// Remove a ref if it still names `expected`: what a command made and takes back, and not what
-  /// another made of the ref since.
+  /// another made of the ref since. An error, as `delete_ref`'s, where it could not be removed.
   pub fn compare_and_delete_ref(&self, name: &str, expected: Id) -> Result<bool> {
     let _held = self.refs_held()?;
-    Ok(self.read_ref(name) == Some(expected) && std::fs::remove_file(self.dir.join("refs").join(name)).is_ok())
+    if self.read_ref(name) != Some(expected) {
+      return Ok(false);
+    }
+    #[cfg(test)]
+    tests::BETWEEN_LOOK_AND_WRITE.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
+    self.remove_ref(name)
+  }
+
+  /// `delete_ref` once the lock is held.
+  fn remove_ref(&self, name: &str) -> Result<bool> {
+    match std::fs::remove_file(self.dir.join("refs").join(name)) {
+      Ok(()) => Ok(true),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(e) => Err(format!("cannot remove the ref {name}: {e}")),
+    }
   }
 
   /// The refs under a prefix (`heads`, `tags`, `remotes/origin`), by name.
@@ -2092,6 +2108,34 @@ mod tests {
     BETWEEN_LOOK_AND_WRITE.set(None);
     assert!(!made.unwrap(), "a ref that is there is not made");
     assert_eq!(store.read_ref("tags/v1"), Some([2; 32]));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A review of the thirty-first round's pull request: a ref that could not be removed was
+  /// `false`, as one already gone is, and a pull that took back the tags it fetched said it had
+  /// while one stayed. Here what stands at the ref's name is a directory, which no removal of a
+  /// file takes, whoever runs the test: before the look, and between the look and the removal.
+  #[test]
+  fn a_ref_that_cannot_be_removed_is_an_error() {
+    let dir = temp("refs-not-removed");
+    let store = Store::create(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("refs").join("tags").join("d")).unwrap();
+    std::fs::write(dir.join("refs").join("tags").join("d").join("x"), crate::hex(&[1; 32])).unwrap();
+    assert!(store.delete_ref("tags/d").is_err(), "a directory at the name is not a ref gone");
+    assert_eq!(store.delete_ref("tags/none"), Ok(false));
+    assert!(store.compare_and_set_ref("tags/v1", None, [1; 32]).unwrap());
+    let theirs = dir.join("refs").join("tags").join("v1");
+    BETWEEN_LOOK_AND_WRITE.set(Some(Box::new(move || {
+      std::fs::remove_file(&theirs).unwrap();
+      std::fs::create_dir(&theirs).unwrap();
+      std::fs::write(theirs.join("x"), crate::hex(&[1; 32])).unwrap();
+    })));
+    let removed = store.compare_and_delete_ref("tags/v1", [1; 32]);
+    BETWEEN_LOOK_AND_WRITE.set(None);
+    assert!(removed.is_err(), "{removed:?}");
+    assert!(store.compare_and_set_ref("tags/v2", None, [1; 32]).unwrap());
+    assert_eq!(store.compare_and_delete_ref("tags/v2", [2; 32]), Ok(false), "another's ref stays");
+    assert_eq!(store.compare_and_delete_ref("tags/v2", [1; 32]), Ok(true));
     let _ = std::fs::remove_dir_all(&dir);
   }
 

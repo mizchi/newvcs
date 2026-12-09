@@ -296,11 +296,16 @@ Where it is not Git even inside those commands:
   each ref they took (a branch made, moved forward or forced, a tag made).
   A tag is made before it is said, and only where there is still none: one
   another workspace on the store made since the fetch looked stays, and is
-  not said. A `pull` whose merge nv refuses (exit 125) leaves `origin`'s
-  branches where they were and takes back the tags its fetch made, as a
-  refusal leaves everything; it has said what it fetched, and the commits
-  it fetched are in the store, named by nothing (a review of the
-  thirty-first round's pull request: `origin/main` had moved).
+  not said. (On a file system with no hard links, a tag an nv from before
+  the store's `refs.lock` made between the look and the write is written
+  over: `docs/limitations.md`.) A `pull` whose merge nv refuses (exit 125)
+  leaves `origin`'s branches where they were and takes back the tags its
+  fetch made, as a refusal leaves everything; it has said what it fetched,
+  and the commits it fetched are in the store, named by nothing (a review
+  of the thirty-first round's pull request: `origin/main` had moved). A
+  tag it could not take back is said, with exit 128. A pull that fails as
+  Git's does, such as a diverged `pull --ff-only` (exit 128), moves
+  `origin`'s branches and keeps the tags it fetched, as Git 2.43 does.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)

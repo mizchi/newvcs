@@ -5055,11 +5055,26 @@ reproduced with a case or a test that failed first and fixed, unless it says oth
   for within `NV_LOCK_TIMEOUT`), looked at again once it is held, and made, where there was none,
   by a second name for the file written, which the file system refuses where one is there
   (`a_ref_made_after_the_look_is_not_written_over`,
-  `two_writers_do_not_both_move_a_ref_from_what_they_saw`). A fetch makes each tag before it
-  says it and says only those it made (`a_fetch_says_a_tag_is_new_only_where_it_made_it`); a
-  pull whose merge is refused takes back the tags it made, where they are still its own. `tag`
-  and `checkout -b` that lose the race say the tag or branch exists, where they went on. An nv
-  from before the lock takes none (`docs/limitations.md`).
+  `two_writers_do_not_both_move_a_ref_from_what_they_saw`); on a file system with no hard
+  links, by putting the file in place under the lock alone, which keeps nv writers apart but not
+  an nv from before the lock. A fetch makes each tag before it says it and says only those it
+  made (`a_fetch_says_a_tag_is_new_only_where_it_made_it`); a pull whose merge nv refuses as not
+  supported (exit 125) takes back the tags it made, where they are still its own. A pull that
+  fails as Git's does, such as a diverged `pull --ff-only` (exit 128), keeps them, as Git 2.43
+  does. `tag` and `checkout -b` that lose the race say the tag or branch exists, where they went
+  on. An nv from before the lock takes none (`docs/limitations.md`).
+- **The review of that.** `checkout -b` in a stopped merge forgot the merge before it made the
+  branch, so that one made by another workspace in between left HEAD where it was and no merge
+  under way: `merge --abort` found none, and a commit had one parent. The merge is left behind
+  once HEAD is on the branch, as Git 2.43 leaves it behind
+  (`a_checkout_b_that_loses_the_race_keeps_the_merge`). `checkout -b <name> <start>` from a
+  commit other than HEAD made the branch after the files and HEAD had moved, and took one made
+  in between at the same commit for its own, and moved HEAD onto one made elsewhere before it
+  failed; the branch is made before anything moves, and one there says it exists
+  (`a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing`). A ref that could not be
+  removed was taken for one already gone, so that a refused pull said nothing of a tag it could
+  not take back: it is an error, and the pull says it with exit 128
+  (`a_ref_that_cannot_be_removed_is_an_error`).
 - Case 153 checks that its times were set and stops where its setup failed, and has `restore`
   and `rm` be the first to write the index after the `sleep`; the test of a refused merge hashes
   with `shasum`, which macOS has.
