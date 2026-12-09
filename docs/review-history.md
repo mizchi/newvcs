@@ -4351,3 +4351,21 @@ fresh, and `workerd`'s peak resident memory over what it held before the request
   refused, not passed over`). A push sent again with `after=` past where it landed is answered
   as `since` is from there, with nothing: that is what is after it, and it is written down in
   `docs/server.md`.
+
+## The thirtieth round
+
+What reviewers found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed.
+
+Found on macOS in CI:
+
+- **One bit flipped in a record's length cut away every record after it.** The record then
+  reached beyond the end of the segment, and reading stopped there, as at a record a crash cut
+  short. The next command that appended (a `restore`, which records the files on disk first)
+  cut the segment there, taking with it whole records behind the damage: a commit a mark named
+  was gone, and `verify`, run after, found a store that was whole. A command that appends now
+  looks at the record first: one whose bytes are all there, by its own length when stored as it
+  is or by its zstd frame when compressed, with more after them, is damage, and the command
+  refuses and names the byte, writing nothing. A record cut short is cut as before
+  (`whole_records_behind_a_damaged_length_are_not_cut_away_as_a_torn_end`; the test that flips
+  bits of the store, `what_a_reviewer_broke_in_a_fourth_round_stays_fixed`, met it on one run).

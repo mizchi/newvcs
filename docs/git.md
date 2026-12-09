@@ -132,7 +132,12 @@ file whatever the size of the tree.
 
 Opening a store never changes it. Bytes after the last whole record of the
 segment (a record cut short by a crash, or damage that hides what follows)
-stay where they are until a command has to append; `fsck` reports them.
+stay where they are until a command has to append; `fsck` reports them. The
+command that appends cuts a record cut short, and only that: a record whose
+bytes are all there, by its own length or by its compressed frame, with more
+after them, says a length it does not have (one bit of the length flipped),
+and the records after it are whole. The command refuses, names the byte and
+writes nothing, rather than cut them away.
 
 Where Git's rules are only Git's, the code is gitoxide's rather than a
 second writing of it: `.gitignore` is matched by `gix-ignore`, and
