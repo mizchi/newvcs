@@ -3048,6 +3048,10 @@ const UNTAKEN: [(&str, &str, &str, &str); 2] = [
 #[test]
 fn a_git_commit_nv_cannot_take_in_is_stood_on_and_nv_goes_on() {
   for (case, make, said_of, top) in UNTAKEN {
+    // macOS opens no path of more than 1,024 bytes (`PATH_MAX`), so neither Git nor nv meets one there.
+    if cfg!(target_os = "macos") && case == "long" {
+      continue;
+    }
     let dir = adopted(&format!("untaken-{case}"));
     ok(&dir, "echo before >> a.txt && $NV mark . before >/dev/null && git checkout -q a.txt");
     ok(&dir, &format!("{make} && git add -A && git commit -q -m untaken"));
@@ -3093,6 +3097,10 @@ fn a_git_commit_nv_cannot_take_in_is_stood_on_and_nv_goes_on() {
 #[test]
 fn a_repository_whose_history_nv_cannot_take_in_is_adopted() {
   for (case, make, said_of, top) in UNTAKEN {
+    // macOS opens no path of more than 1,024 bytes (`PATH_MAX`), so neither Git nor nv meets one there.
+    if cfg!(target_os = "macos") && case == "long" {
+      continue;
+    }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-untaken-adopt-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
