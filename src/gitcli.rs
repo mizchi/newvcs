@@ -1396,6 +1396,47 @@ fn identity(repo: &Repo, role: &str) -> Res<String> {
   Ok(format!("{name} <{email}> {date}"))
 }
 
+/// Whether the committer's address was given, as Git's `committer_ident_sufficiently_given`
+/// has it: `GIT_COMMITTER_EMAIL` (empty too), `user.email` or `committer.email` set (empty too),
+/// or `$EMAIL` where Git reads it, which is where no address is set in the configuration at all.
+fn committer_mail_given(repo: &Repo) -> bool {
+  let set = |section: &str| {
+    let own = || if section == "user" { repo.config("user.email") } else { None };
+    crate::git::configured_bytes(&repo.ws.root, section, "email", own).is_some()
+  };
+  std::env::var_os("GIT_COMMITTER_EMAIL").is_some()
+    || set("user")
+    || set("committer")
+    || (!set("author") && std::env::var_os("EMAIL").is_some_and(|email| !email.is_empty()))
+}
+
+/// What Git advises where it made the committer up (`implicit_ident_advice`): one text where the
+/// user has a configuration file of their own, at `~/.gitconfig` or Git's place for it under
+/// `$XDG_CONFIG_HOME` (or `~/.config`), and another where they have none.
+fn implicit_identity_advice() -> &'static str {
+  let home = std::env::var_os("HOME").map(PathBuf::from);
+  let xdg = std::env::var_os("XDG_CONFIG_HOME")
+    .filter(|dir| !dir.is_empty())
+    .map(PathBuf::from)
+    .or_else(|| home.as_ref().map(|home| home.join(".config")));
+  let exists = home.is_some_and(|home| home.join(".gitconfig").exists()) || xdg.is_some_and(|dir| dir.join("git/config").exists());
+  if exists {
+    const TEXT: &str = concat!(
+      "Your name and email address were configured automatically based\non your username and hostname. Please check that they are accurate.\n",
+      "You can suppress this message by setting them explicitly:\n\n    git config --global user.name \"Your Name\"\n    git config --global user.email you@example.com\n\n",
+      "After doing this, you may fix the identity used for this commit with:\n\n    git commit --amend --reset-author\n"
+    );
+    TEXT
+  } else {
+    const TEXT: &str = concat!(
+      "Your name and email address were configured automatically based\non your username and hostname. Please check that they are accurate.\n",
+      "You can suppress this message by setting them explicitly. Run the\nfollowing command and follow the instructions in your editor to edit\nyour configuration file:\n\n    git config --global --edit\n\n",
+      "After doing this, you may fix the identity used for this commit with:\n\n    git commit --amend --reset-author\n"
+    );
+    TEXT
+  }
+}
+
 /// Git's warning of a commit it made UTF-8 of (`commit_utf8_warn`): the message, a name or an
 /// address had bytes that were not.
 fn utf8_warning(message_fixed: bool) {
@@ -4532,6 +4573,14 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     if amend {
       println!(" Date: {}", date(author.2, author.3));
+    }
+    // Who commits it, where nobody said what their address is, and how to say it (thirtieth
+    // round: nv said neither).
+    if !committer_mail_given(&repo) {
+      println!(" Committer: {} <{}>", committer.0, committer.1);
+      if advised(&repo, "implicitIdentity") {
+        println!("{}", implicit_identity_advice());
+      }
     }
     let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
     let (from, to) = (root(&mut repo.store, made.parents.first().copied())?, root(&mut repo.store, Some(id))?);
