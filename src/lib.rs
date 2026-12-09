@@ -33,6 +33,7 @@ pub mod store;
 pub mod textdiff;
 pub mod union;
 pub mod watch;
+pub mod width;
 pub mod workspace;
 
 /// Who nv's own records (snapshots, states kept aside) say made them.

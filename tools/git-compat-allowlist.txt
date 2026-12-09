@@ -145,3 +145,5 @@
 145-the-mailmap.sh
 146-status-as-comments.sh
 147-as-much-context-as-asked-for.sh
+148-columns-as-git-counts-them.sh
+149-a-long-name-cut-by-columns.sh

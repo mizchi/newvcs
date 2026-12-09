@@ -5670,10 +5670,10 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let (name, email, seconds, zone) = who(&author);
     said.insert(*id, (oid, mapped(name, email).0.to_string(), iso_date(seconds, zone)));
   }
-  let widest = said.values().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
-  // Names are padded to the longest as Git's `printf` pads them: by bytes. The line number's
-  // column is as wide as the last line shown needs, as the author's is as wide as the longest
-  // name shown needs.
+  let widest = said.values().map(|(_, name, _)| crate::width::of(name)).max().unwrap_or(0);
+  // Names are padded to the longest by the columns they take, as Git pads them (a mark that
+  // combines takes none, a wide character two). The line number's column is as wide as the last
+  // line shown needs, as the author's is as wide as the longest name shown needs.
   let names = blamed.iter().flatten().any(|(_, file, _)| *file != path);
   let longest = blamed.iter().flatten().map(|(_, file, _)| file.len()).max().unwrap_or(0);
   let digits = end.to_string().len();
@@ -5691,7 +5691,8 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
       written.extend_from_slice(file);
       written.resize(written.len() + longest - file.len(), b' ');
     }
-    written.extend_from_slice(format!(" ({name:<widest$} {when} {:>digits$}) ", n + 1).as_bytes());
+    let pad = widest - crate::width::of(name);
+    written.extend_from_slice(format!(" ({name}{:pad$} {when} {:>digits$}) ", "", n + 1).as_bytes());
     written.extend_from_slice(line);
     if !line.ends_with(b"\n") {
       written.push(b'\n');
@@ -6325,7 +6326,9 @@ fn diffstat(changes: &[FileChange]) -> String {
   // narrower than Git lets it be (twenty-second round: `COLUMNS` was not read).
   let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse::<usize>().ok()).filter(|c| *c > 0).unwrap_or(80);
   let width = columns.max(16 + 6 + digits);
-  let mut name_width = rows.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
+  // Names are measured in the columns Git gives them, a mark that combines none and a wide
+  // character two (thirtieth round: nv counted characters, which `core.quotePath` false shows).
+  let mut name_width = rows.iter().map(|(n, _)| crate::width::of(n)).max().unwrap_or(0);
   // What a binary change says in place of its bar, "Bin X -> Y bytes": the bar is at least as wide
   // as all of it past "Bin ", as Git has it (twenty-fifth round: a long name kept the room).
   let bin_width = changes
@@ -6355,13 +6358,15 @@ fn diffstat(changes: &[FileChange]) -> String {
   let mut text = String::new();
   for (index, (name, lines)) in rows.iter().enumerate() {
     // A name too long for its column loses its start.
-    let name = if name.chars().count() > name_width {
-      let keep: String = name.chars().skip(name.chars().count() - name_width + 3).collect();
-      let keep = keep.find('/').map_or(keep.clone(), |slash| keep[slash..].to_string());
-      format!("...{keep}")
+    let (prefix, shown, room) = if crate::width::of(name) > name_width {
+      let room = name_width.saturating_sub(3);
+      let keep = crate::width::last(name, room);
+      ("...", keep.find('/').map_or(keep, |slash| &keep[slash..]), room)
     } else {
-      name.clone()
+      ("", name.as_str(), name_width)
     };
+    // Padded to the column by the columns the name takes of it.
+    let name = format!("{prefix}{shown}{:1$}", "", room.saturating_sub(crate::width::of(shown)));
     match lines {
       Some((added, removed)) => {
         let (mut plus, mut minus) = (*added, *removed);
@@ -6379,12 +6384,12 @@ fn diffstat(changes: &[FileChange]) -> String {
           }
         }
         let bar = format!("{}{}", "+".repeat(plus), "-".repeat(minus));
-        text.push_str(format!(" {name:<name_width$} | {:>digits$} {bar}", added + removed).trim_end());
+        text.push_str(format!(" {name} | {:>digits$} {bar}", added + removed).trim_end());
         text.push('\n');
       }
       None => match binary_sizes(&changes[index]) {
-        None => text.push_str(&format!(" {name:<name_width$} | {:>digits$}\n", "Bin")),
-        Some((old, new)) => text.push_str(&format!(" {name:<name_width$} | {:>digits$} {old} -> {new} bytes\n", "Bin")),
+        None => text.push_str(&format!(" {name} | {:>digits$}\n", "Bin")),
+        Some((old, new)) => text.push_str(&format!(" {name} | {:>digits$} {old} -> {new} bytes\n", "Bin")),
       },
     }
   }
