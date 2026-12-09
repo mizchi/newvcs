@@ -118,13 +118,18 @@ pub fn start(root: &Path) -> Result<String> {
   Ok(status(root))
 }
 
-/// Stop the watcher and no longer expect one. Where writes were going unreported (the watcher
-/// meant to run had died, or watches where the workspace used to be), every file is looked at
-/// once first, as a watcher does when it starts: once nobody expects a watcher, a command given
+/// Stop the watcher and no longer expect one. Where writes may be going unreported (the watcher
+/// meant to run had died, watches where the workspace used to be, or does not say it has caught
+/// up), every file is looked at once first, as a watcher does when it starts: once nobody expects a watcher, a command given
 /// `--recorded` takes what was reported for all that was written (thirty-first round: stopped
 /// after it died, a commit of nothing, and a restore that left the edit).
 pub fn stop(root: &Path, author: &str) -> Result<String> {
-  if unwatched(root) {
+  // A watcher that lives may be in the middle of a burst, its writes not yet recorded: stopped
+  // then, they would go unreported. It is asked to catch up first, and where it does not say it
+  // has, every file is looked at (thirty-first round: a write just before `--stop` was missing
+  // from the mark given `--recorded` after it).
+  let behind = alive(root) && !elsewhere(root) && caught_up(root, Duration::from_secs(2)) != Caught::Yes;
+  if behind || unwatched(root) {
     let looked = (|| {
       let _lock = workspace::lock(root)?;
       let mut ws = Workspace::open(root)?;

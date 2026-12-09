@@ -427,6 +427,21 @@ fn a_dead_watcher_stopped_leaves_no_write_unreported() {
   assert_eq!(ok(&dir, "cat a.txt"), "a1");
 }
 
+/// Thirty-first round (seed 6 of the reviewer's tester, run by the fixer): a write made right
+/// before `nv watch --stop`, while the watcher waited for its burst to end, was never recorded,
+/// and a mark given `--recorded` after it named a state without it. The watcher is asked to catch
+/// up before it is stopped.
+#[test]
+fn a_write_right_before_the_watcher_is_stopped_is_recorded() {
+  let dir = workspace("watch-stopped-mid-burst");
+  ok(&dir, "$NV mark . one");
+  for n in 0..5 {
+    ok(&dir, &format!("$NV watch . --start >/dev/null && echo a-{n} > a.txt && $NV watch . --stop >/dev/null"));
+    assert_eq!(ok(&dir, "$NV since . one --recorded"), "M a.txt", "{n}");
+    ok(&dir, "$NV restore . one >/dev/null");
+  }
+}
+
 #[test]
 fn a_watcher_that_stopped_is_noticed_and_what_it_missed_is_found() {
   let dir = workspace("watch-down");
