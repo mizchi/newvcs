@@ -2863,3 +2863,16 @@ chmod +x .git/hooks/post-commit"#,
   assert_eq!(ok(&dir, "git log --format=%s -3"), "stamp\nagent\nbase", "{said}");
   assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
 }
+
+/// Thirtieth round: with stderr not writable, `nv commit` beside Git ended 101 (a panic) and made
+/// no commit, where it had to say that a path was held back. What it could not say is how it
+/// ends: exit 2, with the commit made.
+#[test]
+fn a_warning_that_cannot_be_written_is_how_the_commit_ends_not_a_panic() {
+  let dir = adopted("stderr-full");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -qm b");
+  ok(&dir, "echo x >> a.txt && git rm -q --cached b.txt && echo changed >> b.txt");
+  let out = sh(&dir, "$NV commit . m1 2>/dev/full");
+  assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+  assert_eq!(ok(&dir, "git log -1 --format=%s; git show --name-only --format= HEAD"), "m1\na.txt");
+}

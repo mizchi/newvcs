@@ -203,6 +203,19 @@ pub fn say_aside(bytes: &[u8]) {
   }
 }
 
+/// Say this on stderr as part of the command's answer (a warning of what it did not do): a write
+/// that fails is how the command ends, as one on stdout is, not a panic and not nothing (thirtieth
+/// round: `nv commit` beside Git ended 101, with no commit, where stderr was full).
+pub fn tell(bytes: &[u8]) {
+  let mut said = said();
+  if said.when == When::AtOnce {
+    let done = std::io::stderr().write_all(bytes);
+    return said.note(done);
+  }
+  drop(said);
+  say_aside(bytes)
+}
+
 /// The workspace has been let go of, and the command has more to say: what was kept is
 /// written, and the rest as it comes, a piece at a time. Nothing changes for a command that
 /// keeps nothing.

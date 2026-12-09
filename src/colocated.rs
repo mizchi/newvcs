@@ -1297,7 +1297,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     return Ok(None);
   }
   if !held.is_empty() {
-    eprintln!("nv: {held_said}; the rest is published");
+    crate::output::tell(format!("nv: {held_said}; the rest is published\n").as_bytes());
   }
   let to_add: Vec<&Vec<u8>> =
     changed.iter().filter(|(path, entry)| entry.is_some() || in_index.contains(&git_name(&dir, path))).map(|(path, _)| path).collect();
