@@ -654,3 +654,24 @@ each, on a 4-core Linux VM busy with other work, release builds, means of
 
 Working out 30 snapshots' trees is lost in the walk of 10,000 files. The
 `--unrecorded` line was not looked into further.
+
+## Status after the thirty-second round's beside-Git changes
+
+A look beside Git now asks whether a path it found has a name no tree of
+nv's may have (for each path that differs, not each file), reads
+`.git/index.lock` to say whether one is there, and runs `git ls-files`
+only where such a name was found. Measured beside Git on a generated
+tree of 17,000 files of 30 lines in 850 directories, one file recorded
+in a snapshot and one edited since, release builds of 1b44e46 and of the
+change, outputs the same byte for byte. Instructions (callgrind, one
+run each):
+
+| | before | after |
+| --- | ---: | ---: |
+| `nv status` | 80.83 million | 80.85 million |
+| `nv since . base` | 80.63 million | 80.59 million |
+
+Wall times on the same 4-core Linux VM, busy with other builds, were
+within their noise (`hyperfine`, 100 runs, medians: status 42.0 and 44.4
+ms, since 45.2 and 48.3 ms, standard deviations of 10 to 16 ms); the
+instruction counts are the number to go by.
