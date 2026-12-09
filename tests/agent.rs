@@ -2186,12 +2186,14 @@ fn a_writer_that_never_stops_is_not_settled_and_the_runner_says_why_it_gave_up()
   );
   ok(&dir, "$NV watch . --start >/dev/null");
   // Writes closer together than the watcher's pause, and further apart, where it says it has
-  // caught up between two of them (as on macOS, where events come in batches).
+  // caught up between two of them (as on macOS, where events come in batches). The writer
+  // outlasts the wait, which gives up a tenth of the limit before the limit: 0.5 s, which a
+  // loaded macOS runner did not always leave it at 2 s.
   for pause in ["0.01", "0.05"] {
     let (code, said) = code_of(
       &dir,
       &format!(
-        "(i=0; while [ $i -lt 250 ]; do echo $i > w; i=$((i+1)); sleep {pause}; done) & w=$!; NV_TIMEOUT=2 $NV pending . --wait 2>&1; c=$?; kill $w; wait; exit $c"
+        "(i=0; while [ $i -lt 100000 ]; do echo $i > w; i=$((i+1)); sleep {pause}; done) & w=$!; NV_TIMEOUT=5 $NV pending . --wait 2>&1; c=$?; kill $w; wait; exit $c"
       ),
     );
     assert_ne!(code, 0, "{pause}: {said}");
