@@ -647,7 +647,8 @@ mod tests {
       assert_eq!(e.how(path), How::AsIs, "{}", String::from_utf8_lossy(path));
     }
     assert_eq!(e.how(b"a.b2"), How::Text { auto: false, crlf: false });
-    assert_eq!(e.how(b"a.in"), How::Text { auto: false, crlf: false });
+    // `text=input` with `eol=crlf` is CRLF: `eol` decides, as in Git (case 136).
+    assert_eq!(e.how(b"a.in"), crlf);
     // A file below the top alone has rules, and no macro of its own making.
     let mut below = eols(&[("sub", "[attr]win text eol=crlf\n*.bat win\n*.txt eol=crlf\n")]);
     assert_eq!(below.how(b"sub/a.bat"), How::AsIs);

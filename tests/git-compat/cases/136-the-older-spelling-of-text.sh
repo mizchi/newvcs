@@ -15,3 +15,8 @@ printf 'a\r\nb\r\n' > run.bat
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true git add -A && git commit -q -m two
 git ls-tree -r HEAD run.bat
 git rev-parse HEAD
+# `text=input` (or `crlf=input`) with `eol=crlf` is written out with CRLF: `eol` decides.
+printf '*.ti text=input eol=crlf\n*.ci crlf=input eol=crlf\n' > .gitattributes
+printf 'a\nb\n' > a.ti && printf 'a\nb\n' > a.ci
+git add -A && git commit -q -m three
+rm a.ti a.ci && git checkout -- a.ti a.ci && od -c a.ti a.ci
