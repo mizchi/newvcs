@@ -2065,7 +2065,10 @@ pub fn publish_step(args: &[String]) -> i32 {
   };
   let (_, after) = git_head(dir);
   let made = if refused {
-    after.as_deref().and_then(|after| made_before_failing(dir, before, log_from, after, message))
+    after
+      .as_deref()
+      .and_then(|after| made_before_failing(dir, before, log_from, after, message))
+      .filter(|made| changed_what_nv_gave(dir, made))
   } else {
     made_by_commit(dir, before, log_from, code, after.as_deref(), message)
   };
@@ -2127,6 +2130,25 @@ fn made_before_failing(dir: &Path, before: &str, from: LogMark, after: &str, mes
   let (Some(was), Some(made)) = (ids.next(), ids.next()) else { return None };
   let said = said.strip_prefix("commit: ").or_else(|| said.strip_prefix("commit (initial): "))?;
   (was == old && made == after && said.trim() == subject).then(|| made.to_string())
+}
+
+/// Whether `made` changed any of the paths the publishing note says nv gave Git. A commit Git made
+/// and then failed after did; a hook's own commit under the same subject, made on a second index
+/// before the hook refused Git's, need not have (a reviewer of the pull request: an empty one was
+/// taken for nv's, and Git's index brought up to it).
+fn changed_what_nv_gave(dir: &Path, made: &str) -> bool {
+  let Ok(bytes) = std::fs::read(meta(dir, "git-publishing")) else { return true };
+  let noted: Vec<&[u8]> =
+    bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default().split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+  if noted.is_empty() {
+    return true;
+  }
+  let Ok(changed) =
+    looking(git(dir)).args(["diff-tree", "--root", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z", made]).output()
+  else {
+    return false;
+  };
+  changed.stdout.split(|&b| b == 0).any(|path| noted.contains(&path))
 }
 
 /// What HEAD's log has had written since `from`, while it is still the file it was then.

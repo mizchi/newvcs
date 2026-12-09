@@ -2782,6 +2782,20 @@ fn arrive_from(
       _ => cannot_merge(path),
     }
   }
+  // A file of the writer's that stands on top of what arrives keeps what arrives above or below it
+  // from being written: a directory made a file, or a file made a directory, with the writer's
+  // file where the other goes. That path stands too, as it is, a difference not committed (a
+  // review of the pull request: the arrival placed it over the writer's file, was refused, and was
+  // cut short for good).
+  let standing_files: Vec<Vec<u8>> =
+    outcome.iter().filter(|(_, o)| matches!(o, Outcome::Pending(Some(e)) if !e.is_dir())).map(|(path, _)| path.clone()).collect();
+  for path in &standing_files {
+    for (other, _) in &theirs_files {
+      if other != path && paths_conflict(path, other) && !outcome.contains_key(other) {
+        outcome.insert(other.clone(), Outcome::Pending(None));
+      }
+    }
+  }
   // A file the two commits changed in the same lines: both versions, the workspace's being the
   // file as it is now. One removed since, and not committed, is not a file that can hold both:
   // left with both versions, its removal would be undone without a word (seventeenth round).

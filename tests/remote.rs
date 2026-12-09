@@ -2213,8 +2213,9 @@ fn finishing_an_arrival_keeps_what_was_written_after_the_kill() {
   assert!(run("bob", "$NV since . base").1.contains("M f.txt"), "and is the workspace's own, not yet committed");
   // Killed later, once the workspace stood on the new commit and before it noted the files the
   // sync left with both versions: finishing must not take the conflict for settled.
-  run("ann", "sed -i 's/^two$/ann-two/' f.txt && $NV commit . 'Ann edits two' >/dev/null && $NV push . >/dev/null");
-  let (code, said) = run("bob", "sed -i 's/^two$/bob-two/' f.txt && $NV commit . 'Bob edits two' >/dev/null && $NV push . ; $NV sync .");
+  run("ann", "perl -pi -e 's/^two$/ann-two/' f.txt && $NV commit . 'Ann edits two' >/dev/null && $NV push . >/dev/null");
+  let (code, said) =
+    run("bob", "perl -pi -e 's/^two$/bob-two/' f.txt && $NV commit . 'Bob edits two' >/dev/null && $NV push . ; $NV sync .");
   assert_ne!(code, 0, "{said}");
   let (tip, seq) = (field("pushed"), field("seq"));
   run("bob", &format!("printf '{tip} {seq}\\n' > .nv/arriving"));
@@ -2225,7 +2226,7 @@ fn finishing_an_arrival_keeps_what_was_written_after_the_kill() {
   // the new commit: the next sync finishes the arrival before it asks for the file to be
   // settled, or nothing could ever finish it (`nv commit` waits for the sync).
   run("bob", "$NV restore . before-sync >/dev/null");
-  run("ann", "sed -i 's/^ann-two$/ann-again/' f.txt && $NV commit . 'Ann again' >/dev/null && $NV push . >/dev/null");
+  run("ann", "perl -pi -e 's/^ann-two$/ann-again/' f.txt && $NV commit . 'Ann again' >/dev/null && $NV push . >/dev/null");
   let (tip, seq) = (field("pushed"), field("seq"));
   run("bob", &format!("printf '{tip} {seq}\\n' > .nv/arriving && printf 'f.txt\\n' > .nv/conflicts"));
   let (code, said) = run("bob", "$NV sync .");
@@ -2279,8 +2280,8 @@ fn a_clashing_sync_killed_anywhere_still_knows_what_it_left_unsettled() {
   for round in 0..40 {
     let bob = format!("bob{round}");
     run(".", &format!("$NV fork ann {bob} >/dev/null"));
-    run(&bob, &format!("sed -i 's/^two.*/bob {round}/' f.txt && $NV commit . 'Bob {round}' >/dev/null"));
-    run("ann", &format!("sed -i 's/^two.*/ann {round}/' f.txt && $NV commit . 'Ann {round}' >/dev/null && $NV push . >/dev/null"));
+    run(&bob, &format!("perl -pi -e 's/^two.*/bob {round}/' f.txt && $NV commit . 'Bob {round}' >/dev/null"));
+    run("ann", &format!("perl -pi -e 's/^two.*/ann {round}/' f.txt && $NV commit . 'Ann {round}' >/dev/null && $NV push . >/dev/null"));
     let pause = 5 + (round * 37) % 60;
     run(
       &bob,
@@ -2475,10 +2476,10 @@ fn commits_a_sync_makes_one_keep_all_their_lines() {
     );
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
   };
-  run("ann", "sed -i 's/^5$/ann/' f && $NV commit . 'Ann edits five' >/dev/null && $NV push . >/dev/null");
+  run("ann", "perl -pi -e 's/^5$/ann/' f && $NV commit . 'Ann edits five' >/dev/null && $NV push . >/dev/null");
   run(
     "bob",
-    "sed -i 's/^1$/bob/' f && $NV commit . 'Step A\n\nWhy A.' >/dev/null && echo g > g && $NV commit . 'Step B\n\nWhy B.' >/dev/null",
+    "perl -pi -e 's/^1$/bob/' f && $NV commit . 'Step A\n\nWhy A.' >/dev/null && echo g > g && $NV commit . 'Step B\n\nWhy B.' >/dev/null",
   );
   let (code, said) = run("bob", "$NV push . ; $NV sync .");
   assert_eq!(code, 0, "{said}");
@@ -2492,10 +2493,10 @@ fn commits_a_sync_makes_one_keep_all_their_lines() {
   // Where they cannot be put on it one by one (the first clashes with theirs, the second takes
   // it back), they are one commit as before, under the lines of all of them.
   run("bob", "$NV push . >/dev/null");
-  run("ann", "$NV sync . >/dev/null; sed -i 's/^3$/ann3/' f && $NV commit . 'Ann edits three' >/dev/null && $NV push . >/dev/null");
+  run("ann", "$NV sync . >/dev/null; perl -pi -e 's/^3$/ann3/' f && $NV commit . 'Ann edits three' >/dev/null && $NV push . >/dev/null");
   let (code, said) = run(
     "bob",
-    "sed -i 's/^3$/bob3/' f && $NV commit . 'Step C' >/dev/null && sed -i 's/^bob3$/3/' f && echo k > k && $NV commit . 'Step D' >/dev/null && $NV push . ; $NV sync .",
+    "perl -pi -e 's/^3$/bob3/' f && $NV commit . 'Step C' >/dev/null && perl -pi -e 's/^bob3$/3/' f && echo k > k && $NV commit . 'Step D' >/dev/null && $NV push . ; $NV sync .",
   );
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("bob", "$NV git log -2 --format=%s").1, "Step C; Step D\nAnn edits three\n", "{said}");
@@ -3178,11 +3179,11 @@ fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
     return;
   }
   let (root, run) = two_writers("settled-empty-dropped");
-  run("w1", "sed -i 's/^2$/A2/' a.txt && $NV commit . msg-C >/dev/null");
+  run("w1", "perl -pi -e 's/^2$/A2/' a.txt && $NV commit . msg-C >/dev/null");
   sh(&root, "cp -a w1 w3");
-  run("w2", "sed -i 's/^2$/B2/' a.txt && $NV commit . msg-b >/dev/null && $NV push . >/dev/null");
+  run("w2", "perl -pi -e 's/^2$/B2/' a.txt && $NV commit . msg-b >/dev/null && $NV push . >/dev/null");
   run("w1", "$NV sync . >/dev/null; printf '1\\nA2\\nB2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . >/dev/null && $NV push . >/dev/null");
-  run("w3", "sed -i 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . >/dev/null");
+  run("w3", "perl -pi -e 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . >/dev/null");
   let (code, said) = run("w3", "printf '1\\nA2\\nB2\\n3\\n4\\nF5\\n6\\n' > a.txt && $NV commit . && $NV push .");
   assert_eq!(code, 0, "{said}");
   let (_, log) = run("w3", "$NV git log --format=%s");
@@ -3203,8 +3204,8 @@ fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
   }
   // Staged, then pulled: Git refuses the pull, and so does nv, where the ref changed the file.
   let (_, run) = two_writers("thirteenth-staged");
-  assert_eq!(run("w1", "sed -i 's/^1$/1 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^6$/6 by w2/' a.txt && $NV git add a.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/1 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/6 by w2/' a.txt && $NV git add a.txt").0, 0);
   let (code, said) = run("w2", "$NV git pull --rebase");
   assert_eq!(code, 128, "{said}");
   assert!(said.contains("cannot pull with rebase: Your index contains uncommitted changes."), "{said}");
@@ -3229,7 +3230,7 @@ fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
   assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
   assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
   assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
-  assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt").0, 0);
+  assert_eq!(run("w2", "perl -ni -e 'print unless /^[<=>]{7}/' a.txt").0, 0);
   assert_eq!(run("w1", "echo W1b >> b.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
   // Settled on disk and not added: as unfinished as added and not committed.
   for (what, step) in [("settled", ":"), ("added", "$NV git add a.txt")] {
@@ -3253,8 +3254,10 @@ fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
   assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
   assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
   assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
-  let (code, said) =
-    run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo notes > u.txt && $NV git commit -q -m 'w2a, settled'");
+  let (code, said) = run(
+    "w2",
+    "perl -ni -e 'print unless /^[<=>]{7}/' a.txt && $NV git add a.txt && echo notes > u.txt && $NV git commit -q -m 'w2a, settled'",
+  );
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "$NV git status --porcelain").1, "?? u.txt\n");
   assert_eq!(run("w2", "$NV git log --format=%s").1, "w2a, settled\nw1a\ninit\n");
@@ -3265,7 +3268,7 @@ fn what_a_thirteenth_reviewer_found_with_many_writers_stays_fixed() {
     assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
     assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a").0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
-    assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo n > n.txt && $NV git add n.txt").0, 0);
+    assert_eq!(run("w2", "perl -ni -e 'print unless /^[<=>]{7}/' a.txt && $NV git add a.txt && echo n > n.txt && $NV git add n.txt").0, 0);
     let (code, said) = run("w2", undo);
     assert_eq!(code, 0, "{undo}: {said}");
     let (_, status) = run("w2", "$NV git status --porcelain");
@@ -3351,7 +3354,7 @@ fn git_fetch_gives_origin_every_commit_and_the_tip() {
   // it stands on the ref, and the fetch is where it learns that.
   let (_, run) = two_writers("thirteenth-fetch-unheard");
   assert_eq!(run("w2", "echo W2 >> b.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i '/^pushed /d; s/^seq .*/seq 0/' .nv/workspace").0, 0);
+  assert_eq!(run("w2", "perl -ni -e 'next if /^pushed /; s/^seq .*/seq 0/; print' .nv/workspace").0, 0);
   let (code, said) = run("w2", "$NV git fetch -q && $NV git rev-parse origin/main && $NV git rev-parse HEAD");
   assert_eq!(code, 0, "{said}");
   let ids: Vec<&str> = said.lines().collect();
@@ -3390,9 +3393,9 @@ fn what_a_thirteenth_reviewer_found_in_drivers_stays_fixed() {
     let (root, run) = two_writers(name);
     assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-    assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(
-      run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+      run("w2", &format!("perl -pi -e 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
       0
     );
     (root, run)
@@ -3424,7 +3427,7 @@ fn what_a_thirteenth_reviewer_found_in_drivers_stays_fixed() {
   let (root, run) = clash("thirteenth-driver-wrapped", "echo half > %A; exit 137");
   let (code, said) = run(
     "w2",
-    "$NV git checkout -q -b other HEAD~1 && sed -i 's/^1$/other/' a.txt && $NV git commit -qam other && $NV git checkout -q main && $NV git merge -q other",
+    "$NV git checkout -q -b other HEAD~1 && perl -pi -e 's/^1$/other/' a.txt && $NV git commit -qam other && $NV git checkout -q main && $NV git merge -q other",
   );
   assert_ne!(code, 0, "{said}");
   let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
@@ -3451,7 +3454,7 @@ fn what_a_second_pass_found_with_many_writers_stays_fixed() {
     assert_eq!(run("w1", "echo W1a >> a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
     assert_eq!(run("w2", "echo W2a >> a.txt && $NV git commit -qam w2a && echo W2b >> b.txt && $NV git commit -qam w2b").0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase").0, 1);
-    assert_eq!(run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt").0, 0);
+    assert_eq!(run("w2", "perl -ni -e 'print unless /^[<=>]{7}/' a.txt").0, 0);
     (root, run)
   };
   // Added to a file a later commit changed: committed, not taken back out by that commit.
@@ -3471,9 +3474,13 @@ fn what_a_second_pass_found_with_many_writers_stays_fixed() {
 
   // Staged, then taken off disk, then a push that catches up on that file: the staged copy is kept.
   let (_, run) = two_writers("second-pass-unstaged");
-  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(
-    run("w2", "echo y > b.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt && sed -i '/STAGED/d' a.txt").0,
+    run(
+      "w2",
+      "echo y > b.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt && perl -ni -e 'print unless /STAGED/' a.txt"
+    )
+    .0,
     0
   );
   let (code, said) = run("w2", "$NV push .");
@@ -3496,7 +3503,7 @@ fn a_file_staged_after_ones_own_commit_stays_staged_when_the_commit_lands() {
     return;
   }
   let (_, run) = two_writers("own-commit-then-staged");
-  assert_eq!(run("w2", "sed -i 's/^6$/w2/' a.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/w2/' a.txt && $NV git commit -qam w2 && echo STAGED >> a.txt && $NV git add a.txt").0, 0);
   let (code, said) = run("w2", "$NV git push");
   assert_eq!(code, 0, "{said}");
   assert!(!said.contains("unstaged"), "{said}");
@@ -3509,7 +3516,7 @@ fn a_file_staged_after_ones_own_commit_stays_staged_when_the_commit_lands() {
   assert_eq!(run("w2", "$NV git status --porcelain; cat b.txt; $NV git diff --cached | grep '^[+-][A-Z]'").1, "M  a.txt\ny\n+AGAIN\n");
   // Someone else's change to the file is not the workspace's own: what is staged over it would
   // take it out again, and the sync is refused before anything is touched.
-  assert_eq!(run("w1", "$NV git pull --rebase -q && sed -i 's/^1$/w1/' a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "$NV git pull --rebase -q && perl -pi -e 's/^1$/w1/' a.txt && $NV git commit -qam w1a && $NV git push -q").0, 0);
   let (code, said) = run("w2", "$NV sync .");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("a.txt") && said.contains("staged"), "{said}");
@@ -3546,13 +3553,13 @@ fn what_a_third_pass_found_with_many_writers_stays_fixed() {
     assert_eq!(run("w1", &format!("for f in {files}; do echo W1-$f >> $f; done && $NV git commit -qam w1 && $NV git push -q")).0, 0);
     assert_eq!(run("w2", &format!("for f in {files}; do echo W2-$f >> $f; done && $NV git commit -qam w2")).0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase >/dev/null").0, 1);
-    assert_eq!(run("w2", &format!("sed -i '/^[<=>]\\{{7\\}}/d' {files} && $NV git add {files}")).0, 0);
+    assert_eq!(run("w2", &format!("perl -ni -e 'print unless /^[<=>]{{7}}/' {files} && $NV git add {files}")).0, 0);
     run("w2", &killed(undo, 1 + round % 9));
     // Going on as the refusals say, settling and committing whatever is left, and pushing.
     run(
       "w2",
       &format!(
-        "sed -i '/^[<=>]\\{{7\\}}/d' {files}; $NV git add {files}; $NV git commit -qm again || $NV git rebase --continue; $NV git push -q"
+        "perl -ni -e 'print unless /^[<=>]{{7}}/' {files}; $NV git add {files}; $NV git commit -qm again || $NV git rebase --continue; $NV git push -q"
       ),
     );
     assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
@@ -3589,7 +3596,7 @@ fn what_a_third_pass_found_with_many_writers_stays_fixed() {
     let before = run("w2", "$NV git status --porcelain && $NV git diff --cached").1;
     assert_eq!(run("w2", "$NV sync . >/dev/null").0, 1);
     assert_eq!(
-      run("w2", "sed -i '/^[<=>]\\{7\\}/d' a.txt && $NV git add a.txt && echo MORE >> b.txt && $NV git add b.txt && echo n > n.txt && $NV git add n.txt").0,
+      run("w2", "perl -ni -e 'print unless /^[<=>]{7}/' a.txt && $NV git add a.txt && echo MORE >> b.txt && $NV git add b.txt && echo n > n.txt && $NV git add n.txt").0,
       0
     );
     run("w2", &killed(undo, 1 + round % 9));
@@ -3621,11 +3628,11 @@ fn a_driver_is_stopped_when_nv_is() {
     let (root, run) = two_writers(&format!("third-pass-driver-{signal}"));
     assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-    assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(
       run(
         "w2",
-        "sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
+        "perl -pi -e 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
       )
       .0,
       0
@@ -3639,11 +3646,11 @@ fn a_driver_is_stopped_when_nv_is() {
   let (root, run) = two_writers("third-pass-driver-ctrl-c");
   assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(
     run(
       "w2",
-      "sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
+      "perl -pi -e 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver 'sleep 2; echo LATE > b.txt; cat %B > %A'"
     )
     .0,
     0
@@ -3677,7 +3684,7 @@ fn what_a_fourth_pass_found_with_many_writers_stays_fixed() {
     assert_eq!(run("w1", &format!("for f in {files}; do echo W1-$f >> $f; done && $NV git commit -qam w1 && $NV git push -q")).0, 0);
     assert_eq!(run("w2", &format!("for f in {files}; do echo W2-$f >> $f; done && $NV git commit -qam w2")).0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase >/dev/null").0, 1);
-    assert_eq!(run("w2", &format!("sed -i '/^[<=>]\\{{7\\}}/d' {files} && $NV git add {files}")).0, 0);
+    assert_eq!(run("w2", &format!("perl -ni -e 'print unless /^[<=>]{{7}}/' {files} && $NV git add {files}")).0, 0);
     let pause = 2 + round % 7;
     run(
       "w2",
@@ -3712,8 +3719,8 @@ fn an_arrival_finished_from_its_note_keeps_the_workspaces_own_commits() {
   }
   for finish in ["$NV git pull --rebase", "$NV sync .", "$NV push ."] {
     let (root, run) = two_writers_fresh(&format!("arrival-noted-{}", finish.len()));
-    assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
-    assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
     run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
     assert!(root.join("w2/.nv/arriving").exists(), "the kill came after the note");
     // What only looks says that it is looking at half a sync.
@@ -3780,8 +3787,8 @@ fn nothing_is_staged_while_an_arrival_is_cut_short() {
     return;
   }
   let (root, run) = two_writers("arrival-cut-short-add");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^1$/W2/' a.txt").0, 0);
   run("w2", "NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; true");
   assert!(root.join("w2/.nv/arriving").exists(), "the kill came before the note was removed");
   let before = run("w2", "$NV git diff --cached").1;
@@ -3803,8 +3810,8 @@ fn a_commit_of_a_file_holding_both_versions_is_refused() {
     return;
   }
   let (_root, run) = two_writers("commit-both-versions");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^1$/W2/' a.txt").0, 0);
   run("w2", "$NV sync . >/dev/null 2>&1; true");
   assert!(run("w2", "cat a.txt").1.contains("<<<<<<< yours"), "the sync left both versions");
   let head = run("w2", "$NV git rev-parse HEAD").1;
@@ -3852,8 +3859,11 @@ fn the_markers_of_a_sync_are_as_long_as_the_attributes_say() {
 
   // Both change the same line of two files: the markers are of the lengths asked for, and the
   // driver that says it could not merge was told the length for its path.
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && echo w1 > b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "$NV git config merge.d.driver 'echo %L > ../given; exit 1' && sed -i 's/^1$/W2/' a.txt && echo w2 > b.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && echo w1 > b.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(
+    run("w2", "$NV git config merge.d.driver 'echo %L > ../given; exit 1' && perl -pi -e 's/^1$/W2/' a.txt && echo w2 > b.txt").0,
+    0
+  );
   run("w2", "$NV sync . >/dev/null 2>&1; true");
   let a = run("w2", "cat a.txt").1;
   assert!(a.contains("<<<<<<<<<<< yours\nW2\n===========\nW1\n>>>>>>>>>>> theirs\n"), "{a}");
@@ -3903,9 +3913,9 @@ fn a_file_left_to_settle_is_one_until_the_markers_it_was_given_are_gone() {
     assert!(code != 0 && said.contains("a.txt"), "{when}, a push went on over the file: {said}");
   };
   // The commit that clashes gives the path another length: an edit not committed meets it.
-  let theirs = "sed -i 's/^1$/W1/' a.txt && echo 'a.txt conflict-marker-size=32' > .gitattributes && $NV git add . && $NV git commit -qm w1 && $NV git push -q";
+  let theirs = "perl -pi -e 's/^1$/W1/' a.txt && echo 'a.txt conflict-marker-size=32' > .gitattributes && $NV git add . && $NV git commit -qm w1 && $NV git push -q";
   assert_eq!(run("w1", theirs).0, 0);
-  run("w2", "sed -i 's/^1$/W2/' a.txt; $NV sync . >/dev/null 2>&1; true");
+  run("w2", "perl -pi -e 's/^1$/W2/' a.txt; $NV sync . >/dev/null 2>&1; true");
   let a = run("w2", "cat a.txt").1;
   assert!(a.contains(" yours\nW2\n") && a.contains("\nW1\n") && a.contains(" theirs\n"), "{a}");
   assert_eq!(run("w2", "cat .gitattributes").1, "a.txt conflict-marker-size=32\n");
@@ -3918,10 +3928,9 @@ fn a_file_left_to_settle_is_one_until_the_markers_it_was_given_are_gone() {
   assert_eq!(code, 0, "{said}");
 
   // The same where the edit was committed: the commit is put on the ref's, with the file held out.
-  let theirs =
-    "sed -i 's/^6$/W1/' a.txt && echo 'a.txt conflict-marker-size=12' > .gitattributes && $NV git commit -qam w1-again && $NV git push -q";
+  let theirs = "perl -pi -e 's/^6$/W1/' a.txt && echo 'a.txt conflict-marker-size=12' > .gitattributes && $NV git commit -qam w1-again && $NV git push -q";
   assert_eq!(run("w1", &format!("$NV sync . >/dev/null && {theirs}")).0, 0);
-  run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2-again; $NV git pull --rebase >/dev/null 2>&1; true");
+  run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2-again; $NV git pull --rebase >/dev/null 2>&1; true");
   let a = run("w2", "cat a.txt").1;
   assert!(a.contains(" yours\nW2\n") && a.contains("\nW1\n") && a.contains(" theirs\n"), "{a}");
   refused("with the length the pull brought");
@@ -3934,10 +3943,10 @@ fn a_file_left_to_settle_is_one_until_the_markers_it_was_given_are_gone() {
   // for the markers the first wrote, not for those the rules it brought would have it write.
   for (edit, line, commit) in [("K1", 3, "true"), ("K2", 4, "$NV git commit -qam w2-killed")] {
     let theirs = format!(
-      "sed -i 's/^{line}$/{edit}W1/' a.txt && echo 'a.txt conflict-marker-size=20' > .gitattributes && $NV git commit -qam w1-{edit} && $NV git push -q"
+      "perl -pi -e 's/^{line}$/{edit}W1/' a.txt && echo 'a.txt conflict-marker-size=20' > .gitattributes && $NV git commit -qam w1-{edit} && $NV git push -q"
     );
     assert_eq!(run("w1", &format!("$NV sync . >/dev/null && {theirs}")).0, 0);
-    run("w2", &format!("sed -i 's/^{line}$/{edit}W2/' a.txt && {commit}; NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true"));
+    run("w2", &format!("perl -pi -e 's/^{line}$/{edit}W2/' a.txt && {commit}; NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true"));
     let a = run("w2", "cat a.txt").1;
     assert!(a.contains(&format!("{} yours\n{edit}W2\n", "<".repeat(40))), "{a}");
     assert_eq!(
@@ -3949,7 +3958,7 @@ fn a_file_left_to_settle_is_one_until_the_markers_it_was_given_are_gone() {
     let (code, said) = run(
       "w2",
       &format!(
-        "sed -i -e '/^<<<</d' -e '/^====/d' -e '/^>>>>/d' -e '/^{edit}W1$/d' a.txt && echo 'a.txt conflict-marker-size=40' > .gitattributes && $NV git commit -qam settled-{edit} && $NV git push -q"
+        "perl -ni -e 'print unless /^(<<<<|====|>>>>)/ || /^{edit}W1$/' a.txt && echo 'a.txt conflict-marker-size=40' > .gitattributes && $NV git commit -qam settled-{edit} && $NV git push -q"
       ),
     );
     assert_eq!(code, 0, "{said}");
@@ -3969,9 +3978,9 @@ fn a_file_still_listed_as_left_to_settle_keeps_the_length_of_its_markers() {
     return;
   }
   let (_root, run) = two_writers("unsettled-order");
-  let theirs = "sed -i 's/^1$/W1/' a.txt && echo W1 > b.txt && echo '*.txt conflict-marker-size=11' > .gitattributes && $NV git add . && $NV git commit -qm w1 && $NV git push -q";
+  let theirs = "perl -pi -e 's/^1$/W1/' a.txt && echo W1 > b.txt && echo '*.txt conflict-marker-size=11' > .gitattributes && $NV git add . && $NV git commit -qm w1 && $NV git push -q";
   assert_eq!(run("w1", theirs).0, 0);
-  run("w2", "sed -i 's/^1$/W2/' a.txt; echo W2 > b.txt; $NV sync . >/dev/null 2>&1; true");
+  run("w2", "perl -pi -e 's/^1$/W2/' a.txt; echo W2 > b.txt; $NV sync . >/dev/null 2>&1; true");
   let both = run("w2", "cat a.txt b.txt").1;
   // Written with the length the rules gave before the sync; the rules it brought give another.
   assert_eq!(both.matches("<<<<<<< yours\n").count(), 2, "{both}");
@@ -4000,9 +4009,9 @@ fn an_arrival_finished_twice_merges_an_edit_once() {
     return;
   }
   let (_root, run) = two_writers("arrival-finished-twice");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
-  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^1$/W2/' a.txt").0, 0);
   run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
   let (code, said) = run("w2", "$NV git pull --rebase");
   assert!(code == 0 || code == 1, "{said}");
@@ -4025,9 +4034,9 @@ fn a_push_after_one_not_heard_back_from_finds_out_first() {
   }
   let (root, run) = two_writers("push-after-unheard");
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
-  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
-  assert_eq!(run("w2", "$NV git pull --rebase -q && sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV git pull --rebase -q && perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
   run("w1", "NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
   assert!(!root.join("w1/.nv/pushing").exists(), "it found out where it stands");
   let text = run("w1", "cat a.txt").1;
@@ -4046,8 +4055,8 @@ fn nothing_syncs_or_pushes_while_an_undo_is_cut_short() {
     return;
   }
   let (root, run) = two_writers("sync-while-undoing");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  run("w2", "sed -i 's/^1$/W2/' a.txt && $NV sync . >/dev/null 2>&1; true");
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "perl -pi -e 's/^1$/W2/' a.txt && $NV sync . >/dev/null 2>&1; true");
   let conflicts = std::fs::read_to_string(root.join("w2/.nv/conflicts")).unwrap();
   assert!(conflicts.contains("a.txt"));
   run("w2", "NV_DIE_AT=undo-written $NV git rebase --abort >/dev/null 2>&1; true");
@@ -4083,7 +4092,7 @@ fn what_an_undo_killed_before_it_said_so_kept_has_a_name() {
     return;
   }
   let (root, run) = two_writers("undo-kept-named");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "echo mine > b.txt && $NV git commit -qam w2 && $NV sync . >/dev/null").0, 0);
   // Written after the sync, and not recorded: what the undo records before it writes over it.
   run("w2", "echo after > c.txt");
@@ -4114,7 +4123,7 @@ fn an_undo_that_kept_nothing_names_nothing_however_it_ends() {
     return;
   }
   let (root, run) = two_writers("undo-kept-nothing");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
   run("w2", "NV_DIE_AT=undo-head $NV restore . before-sync >/dev/null 2>&1; true");
   assert!(root.join("w2/.nv/undoing").exists(), "killed before the undo was done");
@@ -4125,7 +4134,7 @@ fn an_undo_that_kept_nothing_names_nothing_however_it_ends() {
   // An undo that keeps something, and then one that keeps nothing where the name cannot go.
   assert_eq!(run("w2", "$NV sync . >/dev/null && echo after > c.txt && $NV restore . before-sync >/dev/null").0, 0);
   assert!(root.join("w2/.nv/marks/before-undo").exists());
-  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1b && $NV git push -q").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
   // The name cannot go: a directory with something in it stands where it is, which no user, root
   // included, removes as a file (a directory that may not be written to was no hindrance to root).
@@ -4152,7 +4161,7 @@ fn a_push_that_finds_its_landing_keeps_where_it_stands() {
   }
   let (root, run) = two_writers("push-finds-landing");
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
-  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
   let (code, said) = run("w1", "$NV git push 2>&1");
   assert_eq!(code, 0, "{said}");
@@ -4176,8 +4185,8 @@ fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
     return;
   }
   let (root, run) = two_writers("conflict-not-committed");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^6$/W2-committed/' a.txt && $NV git commit -qam w2 && sed -i 's/^1$/W2/' a.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2-committed/' a.txt && $NV git commit -qam w2 && perl -pi -e 's/^1$/W2/' a.txt").0, 0);
   run("w2", "$NV sync . >/dev/null 2>&1; true");
   let text = run("w2", "cat a.txt").1;
   assert!(text.contains("<<<<<<<") && text.contains("W2-committed"), "{text}");
@@ -4202,9 +4211,9 @@ fn an_arrival_finished_after_an_edit_shows_what_meets_the_refs_change() {
     return;
   }
   let (_root, run) = two_writers("finished-after-an-edit");
-  assert_eq!(run("w1", "sed -i 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  run("w2", "sed -i 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
-  assert_eq!(run("w2", "sed -i 's/^1$/W2-after/' a.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  run("w2", "perl -pi -e 's/^6$/W2/' a.txt && NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "perl -pi -e 's/^1$/W2-after/' a.txt").0, 0);
   run("w2", "$NV git pull --rebase >/dev/null 2>&1; true");
   let text = run("w2", "cat a.txt").1;
   assert!(text.contains("<<<<<<<") && text.contains("W1") && text.contains("W2\n") && text.contains("W2-after"), "{text}");
@@ -4225,10 +4234,10 @@ fn a_driver_started_as_the_time_runs_out_is_stopped_with_the_command() {
   let (root, run) = two_writers("driver-as-time-runs-out");
   assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
   let driver = "sleep 3; echo LATE > b.txt; cat %B > %A";
   assert_eq!(
-    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    run("w2", &format!("perl -pi -e 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
     0
   );
   let (code, said) = run("w2", "NV_TIMEOUT=1 NV_PAUSE_AT=child-started $NV sync .");
@@ -4258,10 +4267,10 @@ fn nothing_is_written_once_the_time_has_run_out() {
   let (root, run) = two_writers("nothing-after-time-runs-out");
   assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^6$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^6$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
   let driver = "sleep 3; cat %B > %A";
   assert_eq!(
-    run("w2", &format!("sed -i 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    run("w2", &format!("perl -pi -e 's/^1$/w2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
     0
   );
   let before = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
@@ -4285,17 +4294,17 @@ fn a_sync_finished_after_a_kill_knows_what_it_wrote_itself() {
   }
   // Merged cleanly, then a line added at the top, next to the ref's change.
   let (_root, run) = two_writers("finished-knows-clean");
-  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^5$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^5$/W2/' a.txt && $NV git commit -qam w2").0, 0);
   run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
-  assert_eq!(run("w2", "sed -i '1i top' a.txt").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 'print qq(top\\n) if $. == 1' a.txt").0, 0);
   let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("w2", "cat a.txt").1, "top\n1\nW1\n3\n4\nW2\n6\n");
   // Left with both versions, then a line added: still one pair of markers.
   let (_root, run) = two_writers("finished-knows-markers");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^1$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^1$/W2/' a.txt && $NV git commit -qam w2").0, 0);
   run("w2", "NV_DIE_AT=arrive-written $NV git pull --rebase >/dev/null 2>&1; true");
   assert!(run("w2", "cat a.txt").1.contains("<<<<<<<"));
   assert_eq!(run("w2", "echo added >> a.txt").0, 0);
@@ -4307,10 +4316,10 @@ fn a_sync_finished_after_a_kill_knows_what_it_wrote_itself() {
   let (_root, run) = two_writers("finished-knows-driver");
   assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
   let driver = "cat %B > %A && echo merged-$(date +%N) >> %A";
   assert_eq!(
-    run("w2", &format!("sed -i 's/^1$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
+    run("w2", &format!("perl -pi -e 's/^1$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {driver:?}")).0,
     0
   );
   run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
@@ -4337,9 +4346,9 @@ fn a_sync_finished_with_another_driver_commits_what_it_wrote() {
     let (_root, run) = two_writers(&format!("finished-other-driver-{}", first.len()));
     assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
-    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(
-      run("w2", &format!("sed -i 's/^2$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {first:?}")).0,
+      run("w2", &format!("perl -pi -e 's/^2$/W2/' a.txt && $NV commit . w2 >/dev/null && $NV git config merge.x.driver {first:?}")).0,
       0
     );
     run("w2", "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
@@ -4404,8 +4413,8 @@ fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
   for point in ["arrive-noted", "arrive-written"] {
     for edit in ["rm b.txt", "rm b.txt && mkdir b.txt && echo x > b.txt/in", "rm b.txt && ln -s a.txt b.txt"] {
       let (_root, run) = two_writers(&format!("removed-after-kill-{point}-{}", edit.len()));
-      assert_eq!(run("w1", "echo B > b.txt && sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-      assert_eq!(run("w2", "sed -i 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+      assert_eq!(run("w1", "echo B > b.txt && perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+      assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
       run("w2", &format!("NV_DIE_AT={point} $NV git pull --rebase >/dev/null 2>&1; true"));
       assert_eq!(run("w2", edit).0, 0);
       let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
@@ -4433,8 +4442,8 @@ fn a_pull_settled_by_taking_theirs_goes_on() {
     return;
   }
   let (_root, run) = two_writers("settled-to-theirs");
-  assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-  assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
   let (code, _) = run("w2", "$NV git pull --rebase >/dev/null 2>&1");
   assert_eq!(code, 1);
   assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt && $NV git add a.txt").0, 0);
@@ -4459,8 +4468,8 @@ fn a_stopped_pull_is_committed_as_at_a_stopped_rebase() {
   }
   let stopped = |name: &str| {
     let (root, run) = two_writers(name);
-    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && echo more > b.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "perl -pi -e 's/^2$/W2/' a.txt && echo more > b.txt && $NV git commit -qam w2").0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
     (root, run)
   };
@@ -4503,8 +4512,8 @@ fn a_settling_that_empties_the_commit_drops_it_and_nothing_is_pushed_before() {
   }
   let stopped = |name: &str| {
     let (root, run) = two_writers(name);
-    assert_eq!(run("w1", "sed -i 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
-    assert_eq!(run("w2", "sed -i 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    assert_eq!(run("w2", "perl -pi -e 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
     assert_eq!(run("w2", "$NV git pull --rebase >/dev/null 2>&1").0, 1);
     assert_eq!(run("w2", "$NV git show HEAD:a.txt > a.txt").0, 0);
     (root, run)
@@ -4547,7 +4556,7 @@ fn git_push_quiet_says_nothing() {
     return;
   }
   let (_root, run) = two_writers("push-quiet");
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1").0, 0);
   assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
   assert_eq!(run("w1", "$NV git push -q 2>&1"), (0, String::new()));
   assert!(!run("w1", "$NV git push 2>&1").1.is_empty(), "without -q it says so");
@@ -4594,7 +4603,7 @@ fn a_workspace_told_a_false_place_on_the_ref_can_ask_again() {
   }
   let (root, run) = two_writers("false-place");
   assert_eq!(run("w1", "echo x > x.txt && $NV commit . x >/dev/null && $NV push . >/dev/null && $NV sync . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV commit . w1 >/dev/null").0, 0);
   // Where it stands, as a lie would have left it: its own commit, never pushed.
   let file = root.join("w1/.nv/workspace");
   let text = std::fs::read_to_string(&file).unwrap();
@@ -5210,14 +5219,14 @@ fn git_pull_rebase_over_changes_not_committed_is_refused_as_git_refuses_it() {
     return;
   }
   let (_root, run) = two_writers("pull-rebase-dirty");
-  let (code, said) = run("w1", "sed -i 's/^6$/6 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q");
+  let (code, said) = run("w1", "perl -pi -e 's/^6$/6 by w1/' a.txt && $NV git commit -qam w1 && $NV git push -q");
   assert_eq!(code, 0, "{said}");
   let head = run("w2", "$NV git rev-parse HEAD").1;
   let unstaged = "error: cannot pull with rebase: You have unstaged changes.\nerror: Please commit or stash them.\n";
   let staged = "error: cannot pull with rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.\n";
   let both = "error: cannot pull with rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them.\n";
   // An edit that clashes with nothing, and one that clashes.
-  for edit in ["echo y > b.txt", "sed -i 's/^6$/6 by w2/' a.txt"] {
+  for edit in ["echo y > b.txt", "perl -pi -e 's/^6$/6 by w2/' a.txt"] {
     let (code, said) = run("w2", &format!("{edit} && $NV git pull --rebase"));
     assert_eq!((code, said.as_str()), (128, unstaged), "{edit}");
     let (code, said) = run("w2", "$NV git add -A && $NV git pull --rebase");
@@ -5289,7 +5298,7 @@ fn a_setting_aside_killed_half_way_leaves_what_was_or_what_was_meant() {
     return;
   }
   let (_root, run) = two_writers("aside-killed");
-  assert_eq!(run("w1", "sed -i 's/^1$/mine/' a.txt && $NV commit . mine >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/mine/' a.txt && $NV commit . mine >/dev/null").0, 0);
   assert_eq!(
     run("w1", "NV_DIE_AT=set-aside-restored $NV restore . pushed >/dev/null 2>&1; echo $?").1,
     "137\n",
@@ -5302,7 +5311,7 @@ fn a_setting_aside_killed_half_way_leaves_what_was_or_what_was_meant() {
   assert_eq!(run("w1", "echo n > n.txt && $NV commit . n >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null && $NV git log --format=%s").1, "n\ninit\n");
   // Killed while it writes the files: nothing is recorded until `restore pushed` finishes it.
-  assert_eq!(run("w1", "sed -i 's/^2$/again/' a.txt && $NV commit . again >/dev/null && echo u > u.txt").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/again/' a.txt && $NV commit . again >/dev/null && echo u > u.txt").0, 0);
   assert_eq!(
     run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; echo $?").1,
     "137\n",
@@ -5396,12 +5405,12 @@ fn a_stop_after_a_push_not_sent_is_settled_like_any() {
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
   run("w1", "echo g > g.txt && $NV git add g.txt && $NV git commit -qm w1g && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
-  assert_eq!(run("w2", "$NV git pull --rebase -q && sed -i 's/^1$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
-  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1");
+  assert_eq!(run("w2", "$NV git pull --rebase -q && perl -pi -e 's/^1$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1");
   assert_eq!(run("w1", "$NV sync . >/dev/null 2>&1").0, 1, "the same line on both sides");
   let (code, said) = run(
     "w1",
-    "sed -i '/^[<=>|]/d; s/^W[12]$/BOTH/' a.txt && sort -u a.txt -o a.txt && $NV git add a.txt && $NV git commit -qm settled 2>&1",
+    "perl -ni -e 'next if /^[<=>|]/; s/^W[12]$/BOTH/; print' a.txt && sort -u a.txt -o a.txt && $NV git add a.txt && $NV git commit -qm settled 2>&1",
   );
   assert_eq!(code, 0, "{said}");
   for note in ["settling", "conflicts", "incomplete"] {
@@ -5425,7 +5434,7 @@ fn a_push_not_heard_back_from_is_heard_by_sending_it_again() {
   }
   let (root, run) = two_writers("unsent-then-removed");
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
-  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
   assert_eq!(run("w2", "$NV git pull --rebase -q && $NV git rm -q a.txt && $NV git commit -qm gone && $NV git push -q").0, 0);
   let (code, said) = run("w1", "$NV push . 2>&1");
@@ -5454,7 +5463,7 @@ fn a_push_lost_and_undone_does_not_stop_every_push_after() {
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
   run("w1", "echo extra >> a.txt && $NV git commit -qam add && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it sent");
-  run("w1", "sed -i '/^extra$/d' a.txt && $NV git commit -qam undo");
+  run("w1", "perl -ni -e 'print unless /^extra$/' a.txt && $NV git commit -qam undo");
   assert_eq!(
     run("w2", "$NV git pull --rebase -q && echo w2 > w2.txt && $NV git add w2.txt && $NV git commit -qm w2 && $NV git push -q").0,
     0
@@ -5534,7 +5543,7 @@ fn a_push_found_landed_by_a_sync_leaves_no_sync_to_undo() {
     // A sync that brought something, which `before-sync` could undo until the workspace pushed.
     assert_eq!(run("w2", "echo first > w2-first.txt && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
-    run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+    run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
     assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
     if others {
       assert_eq!(run("w2", "$NV git pull --rebase -q && echo w2 > w2.txt && $NV commit . w2 >/dev/null && $NV push . >/dev/null").0, 0);
@@ -5551,8 +5560,10 @@ fn a_push_found_landed_by_a_sync_leaves_no_sync_to_undo() {
     }
     let (code, said) = run("w1", "$NV git commit -q --amend -m again");
     assert_ne!(code, 0, "others: {others}: amending a commit the ref has: {said}");
-    let (code, said) =
-      run("w1", "sed -i 's/^2$/W1b/' a.txt && $NV git commit -qam w1b && { $NV push . >/dev/null 2>&1 || { $NV sync . && $NV push .; }; }");
+    let (code, said) = run(
+      "w1",
+      "perl -pi -e 's/^2$/W1b/' a.txt && $NV git commit -qam w1b && { $NV push . >/dev/null 2>&1 || { $NV sync . && $NV push .; }; }",
+    );
     assert_eq!(code, 0, "others: {others}: {said}");
     assert!(!run("w1", "$NV git log --format=%s").1.contains("again"), "others: {others}");
   }
@@ -5780,13 +5791,13 @@ fn a_stopped_sync_that_found_its_own_push_can_be_undone() {
   let (root, run) = two_writers("found-landed-stopped");
   // The push lands on a newer tip than w1 has seen, put there by the server under another id.
   assert_eq!(run("w2", "echo w2 > b.txt && $NV commit . 'w2 b' >/dev/null && $NV push . >/dev/null").0, 0);
-  run("w1", "sed -i 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
+  run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV git push -q >/dev/null 2>&1; true");
   assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
   assert_eq!(
-    run("w2", "$NV git pull --rebase -q && sed -i 's/^3$/by w2/' a.txt && $NV commit . w2 >/dev/null && $NV push . >/dev/null").0,
+    run("w2", "$NV git pull --rebase -q && perl -pi -e 's/^3$/by w2/' a.txt && $NV commit . w2 >/dev/null && $NV push . >/dev/null").0,
     0
   );
-  run("w1", "sed -i 's/^3$/by w1, not committed/' a.txt");
+  run("w1", "perl -pi -e 's/^3$/by w1, not committed/' a.txt");
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 1, "the sync stops on a.txt: {said}");
   assert!(said.contains("before-sync"), "{said}");
@@ -5945,7 +5956,7 @@ fn beside_git_a_sync_over_a_path_staged_in_gits_index_is_refused() {
   let (code, said) = script(
     &root,
     &format!(
-      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && sed -i 's/^line 10$/theirs/' shared.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && sed -i 's/^line 2$/staged/' shared.txt && git add shared.txt && echo tail >> shared.txt && git show :shared.txt | md5sum > ../staged.md5 && $NV sync . 2>&1; echo sync=$?; git show :shared.txt | md5sum | cmp - ../staged.md5 && echo staged-kept; git log -1 --format=%s"
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && perl -pi -e 's/^line 10$/theirs/' shared.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && perl -pi -e 's/^line 2$/staged/' shared.txt && git add shared.txt && echo tail >> shared.txt && git show :shared.txt | md5sum > ../staged.md5 && $NV sync . 2>&1; echo sync=$?; git show :shared.txt | md5sum | cmp - ../staged.md5 && echo staged-kept; git log -1 --format=%s"
     ),
   );
   assert_eq!(code, 0, "{said}");
@@ -5995,7 +6006,7 @@ fn beside_git_a_clash_is_settled_by_amending_the_commit_it_held_the_file_out_of(
   // Each on a line of its own: c syncs first, so that it changes what the ref has.
   let clash = |dir: &str, line: u32| {
     format!(
-      "git clone -q repo {dir} && cd {dir} && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && $NV sync . >/dev/null && sed -i 's/^line {line}$/theirs {dir}/' shared.txt && $NV commit . theirs-{dir} >/dev/null && $NV push . >/dev/null && cd ../{dir} && sed -i 's/^line {line}$/mine/' shared.txt && $NV git commit -qam mine-{dir} && $NV sync . 2>&1; echo sync=$?"
+      "git clone -q repo {dir} && cd {dir} && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && $NV sync . >/dev/null && perl -pi -e 's/^line {line}$/theirs {dir}/' shared.txt && $NV commit . theirs-{dir} >/dev/null && $NV push . >/dev/null && cd ../{dir} && perl -pi -e 's/^line {line}$/mine/' shared.txt && $NV git commit -qam mine-{dir} && $NV sync . 2>&1; echo sync=$?"
     )
   };
   let (code, said) =
@@ -6007,7 +6018,8 @@ fn beside_git_a_clash_is_settled_by_amending_the_commit_it_held_the_file_out_of(
   assert!(said.contains("sync=1") && said.contains("git commit --amend --no-edit"), "{said}");
   assert!(!said.contains("with no message"), "{said}");
   let head = script(&root.join("d"), "git rev-parse HEAD").1;
-  let (code, said) = script(&root.join("d"), "sed -i '/^<<<<<<<\\|^=======\\|^>>>>>>>/d; /^theirs d$/d' shared.txt && $NV commit . 2>&1");
+  let (code, said) =
+    script(&root.join("d"), "perl -ni -e 'print unless /^(<<<<<<<|=======|>>>>>>>)/ || /^theirs d$/' shared.txt && $NV commit . 2>&1");
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("git commit --amend --no-edit") && !said.contains("needs a message"), "{said}");
   assert_eq!(script(&root.join("d"), "git rev-parse HEAD").1, head, "nothing was touched");
@@ -6035,7 +6047,7 @@ fn beside_git_a_clash_is_settled_by_amending_the_commit_it_held_the_file_out_of(
   assert!(said.contains("sync=1"), "{said}");
   let (code, said) = script(
     &root.join("e"),
-    "sed -i '/^<<<<<<<\\|^=======\\|^>>>>>>>/d; /^theirs e$/d' shared.txt && git commit -qam settle && $NV push . 2>&1",
+    "perl -ni -e 'print unless /^(<<<<<<<|=======|>>>>>>>)/ || /^theirs e$/' shared.txt && git commit -qam settle && $NV push . 2>&1",
   );
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("mine-e") && said.contains("git reset --soft"), "{said}");
@@ -6056,7 +6068,7 @@ fn a_clash_over_edits_not_committed_says_a_message_is_needed() {
   let (_, said) = script(
     &root,
     &format!(
-      "$NV import repo st >/dev/null && $NV checkout st HEAD c >/dev/null && $NV remote c {url} main && $NV push c >/dev/null && $NV checkout st HEAD d >/dev/null && $NV remote d {url} main && $NV sync d >/dev/null && sed -i 's/^line 5$/theirs/' c/shared.txt && $NV commit c theirs >/dev/null && $NV push c >/dev/null && sed -i 's/^line 5$/mine/' d/shared.txt && $NV sync d; echo sync=$?; $NV pending d"
+      "$NV import repo st >/dev/null && $NV checkout st HEAD c >/dev/null && $NV remote c {url} main && $NV push c >/dev/null && $NV checkout st HEAD d >/dev/null && $NV remote d {url} main && $NV sync d >/dev/null && perl -pi -e 's/^line 5$/theirs/' c/shared.txt && $NV commit c theirs >/dev/null && $NV push c >/dev/null && perl -pi -e 's/^line 5$/mine/' d/shared.txt && $NV sync d; echo sync=$?; $NV pending d"
     ),
   );
   assert!(said.contains("sync=1"), "{said}");
@@ -6241,8 +6253,8 @@ fn settling_says_what_goes_into_a_commit_and_what_stays_uncommitted() {
     &format!(
       "$NV git init -q -b main a && printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a/s.txt && cp a/s.txt a/t.txt && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null \
        && $NV clone {url} main b >/dev/null \
-       && sed -i 's/^2$/A/' a/s.txt && sed -i 's/^2$/A/' a/t.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
-       && sed -i 's/^2$/B/' b/s.txt && echo o > b/o.txt && $NV commit b b1 >/dev/null && sed -i 's/^2$/B/' b/t.txt \
+       && perl -pi -e 's/^2$/A/' a/s.txt && perl -pi -e 's/^2$/A/' a/t.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+       && perl -pi -e 's/^2$/B/' b/s.txt && echo o > b/o.txt && $NV commit b b1 >/dev/null && perl -pi -e 's/^2$/B/' b/t.txt \
        && {{ $NV sync b >/dev/null 2>&1; true; }} && echo @pending && $NV pending b \
        && printf '1\\nA\\n3\\n4\\n5\\n6\\n' > b/s.txt && printf '1\\nB and A\\n3\\n4\\n5\\n6\\n' > b/t.txt \
        && echo @commit && $NV commit b && echo @status && $NV status b"
@@ -6367,8 +6379,8 @@ fn a_settling_committed_apart_is_not_completed_again() {
   run(
     "$NV git init -q -b main a && printf 'l1\\nl2\\nl3\\n' > a/f && echo g > a/g && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
   );
-  run("$NV clone $URL main b >/dev/null && sed -i 's/l2/A2/' a/f && $NV commit a 'a edits' >/dev/null && $NV push a >/dev/null");
-  run("sed -i 's/l2/B2/' b/f && echo h >> b/g && $NV commit b 'b edits' >/dev/null && ($NV sync b >/dev/null 2>&1 || true)");
+  run("$NV clone $URL main b >/dev/null && perl -pi -e 's/l2/A2/' a/f && $NV commit a 'a edits' >/dev/null && $NV push a >/dev/null");
+  run("perl -pi -e 's/l2/B2/' b/f && echo h >> b/g && $NV commit b 'b edits' >/dev/null && ($NV sync b >/dev/null 2>&1 || true)");
   run("printf 'l1\\nA2\\nB2\\nl3\\n' > b/f && $NV commit b 'settled with a message' >/dev/null");
   let said = run("$NV commit b");
   assert!(said.starts_with("nothing to commit: what the sync held out of b edits was committed apart, as "), "{said}");
@@ -6527,8 +6539,8 @@ fn after_a_setting_aside_cut_short_every_refusal_names_what_finishes_it() {
     return;
   }
   let (_root, run) = two_writers("aside-cut-advice");
-  assert_eq!(run("w2", "sed -i 's/^2$/theirs/' a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
-  assert_eq!(run("w1", "sed -i 's/^2$/mine/' a.txt && $NV commit . mine >/dev/null && echo edit >> b.txt").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/theirs/' a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/mine/' a.txt && $NV commit . mine >/dev/null && echo edit >> b.txt").0, 0);
   assert_eq!(run("w1", "$NV sync . >/dev/null").0, 1, "both versions");
   assert_eq!(run("w1", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; echo $?").1, "137\n");
   for command in ["sync", "push"] {
@@ -6555,7 +6567,7 @@ fn a_commit_dropped_among_others_is_said_to_be_dropped() {
   assert_eq!(
     run(
       "w1",
-      "sed -i 's/^1$/one/' a.txt && $NV commit . a1 >/dev/null && rm b.txt && $NV commit . adel >/dev/null && echo h > h.txt && $NV commit . a3 >/dev/null"
+      "perl -pi -e 's/^1$/one/' a.txt && $NV commit . a1 >/dev/null && rm b.txt && $NV commit . adel >/dev/null && echo h > h.txt && $NV commit . a3 >/dev/null"
     )
     .0,
     0
@@ -6775,8 +6787,8 @@ fn a_restore_that_puts_both_versions_back_holds_the_push() {
   let (code, said) = run(
     "$NV git init -q -b main a && printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a/s.txt && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
      && $NV clone $URL main b >/dev/null \
-     && sed -i 's/^2$/A/' a/s.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
-     && sed -i 's/^2$/B/' b/s.txt && echo new > b/other.txt && $NV commit b b1 >/dev/null",
+     && perl -pi -e 's/^2$/A/' a/s.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+     && perl -pi -e 's/^2$/B/' b/s.txt && echo new > b/other.txt && $NV commit b b1 >/dev/null",
   );
   assert_eq!(code, 0, "{said}");
   let (code, said) = run("$NV sync b");
@@ -6907,6 +6919,33 @@ fn a_directory_made_a_file_arriving_after_a_kill_and_an_edit_lists_each_removal_
   assert_eq!(code, 0, "{said}");
   let (code, said) = run("w2", "$NV status . 2>&1; $NV pending . 2>&1");
   assert!(!said.contains("cut short"), "{code}: {said}");
+  // The edit stands where it was made, and the file the ref has there is not written over it: a
+  // difference not committed, both of them.
+  assert_eq!(run("w2", "cat d/z.txt").1, "z\nedited-late\n");
+  assert!(run("w2", "$NV status . 2>&1").1.starts_with("D d\nA d/z.txt\n"));
+}
+
+/// The other way about (a review of the pull request): the ref makes the file `d` a directory,
+/// the sync is killed before it removed `d`, and `d` is edited then. The edit stands; the
+/// directory's file is not written where it would go.
+#[test]
+fn a_file_made_a_directory_arriving_after_a_kill_and_an_edit_keeps_the_edit() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("file-made-dir-killed");
+  assert_eq!(run("w1", "echo d > d && $NV commit . d >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && test -f d").0, 0);
+  assert_eq!(run("w1", "rm d && mkdir d && echo x > d/x.txt && $NV commit . dir >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "test -f d && echo edited-late >> d").0, 0);
+  let (code, said) = run("w2", "$NV sync . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV status . 2>&1; $NV pending . 2>&1");
+  assert!(!said.contains("cut short"), "{code}: {said}");
+  assert_eq!(run("w2", "cat d").1, "d\nedited-late\n");
+  assert!(run("w2", "$NV status . 2>&1").1.starts_with("A d\nD d/x.txt\n"));
 }
 
 /// Found by the twenty-fifth round (a random tester of many writers): a push the server put on a

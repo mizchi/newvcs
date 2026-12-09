@@ -2180,7 +2180,13 @@ fn an_interrupted_commit_makes_no_commit() {
   let dir = adopted("interrupted-commit");
   // The signal comes once the hook is running (a reviewer of the pull request: after a fixed wait,
   // it could come before publishing began, and the test passed without testing anything).
-  ok(&dir, "printf '#!/bin/sh\\n: > .git/hook-running\\nsleep 3\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  // And the hook does not end before the signal does it: it waits, bounded, and refuses the
+  // commit if the signal never came (a reviewer: a hook that ended after a fixed wait let Git
+  // commit when the signalling shell was slow, and the test failed for nothing).
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\necho $$ > .git/hook-running\\ni=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\\n: > .git/hook-not-stopped\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
   let out = sh(
     &dir,
     "echo agent >> a.txt; $NV commit . agent & pid=$!; for i in $(seq 1 100); do [ -e .git/hook-running ] && break; sleep 0.05; done; \
@@ -2195,7 +2201,11 @@ fn an_interrupted_commit_makes_no_commit() {
     &dir,
     "for i in $(seq 1 50); do pgrep -f \"publish-step $(pwd -P) \" >/dev/null || exit 0; sleep 0.1; done; echo 'the step outlived the command' >&2; exit 1",
   );
-  ok(&dir, "sleep 3");
+  ok(
+    &dir,
+    "for i in $(seq 1 50); do kill -0 $(cat .git/hook-running) 2>/dev/null || exit 0; sleep 0.1; done; echo 'the hook outlived the command' >&2; exit 1",
+  );
+  assert!(!dir.join(".git/hook-not-stopped").exists(), "the hook was not stopped with the command");
   assert_eq!(ok(&dir, "git log --format=%s -1"), "base", "the interrupted commit was made");
   assert!(!dir.join(".git/index.lock").exists());
   assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt");
@@ -2347,6 +2357,39 @@ chmod +x .git/hooks/commit-msg"#,
   assert_eq!(git, nv, "{said}");
 }
 
+/// A reviewer of the pull request, after the test above: a hook made a commit of its own on a
+/// second index, under the subject nv gave, and then refused Git's. That commit is the one entry
+/// in HEAD's log since, from where nv stood to HEAD, under nv's subject, as one Git made and then
+/// failed after would be; it changed none of nv's paths, and is not taken for nv's.
+#[test]
+fn a_hook_s_own_commit_under_nv_s_subject_is_not_nv_s() {
+  let dir = adopted("hook-same-subject");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+idx="$(git rev-parse --git-dir)/hook-index"
+GIT_INDEX_FILE="$idx" git read-tree HEAD
+GIT_INDEX_FILE="$idx" git -c core.hooksPath=/dev/null commit -q --allow-empty -m agent
+rm -f "$idx"
+exit 1
+H
+chmod +x .git/hooks/pre-commit"#,
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent; echo \"exit $?\"");
+  let said = text(&out);
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert!(!said.contains("exit 0"), "{said}");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent", "{said}");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD"), "", "the hook's commit is empty");
+  // Git's index was not made nv's: nothing of a.txt is staged against the hook's commit.
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt", "{said}");
+  // And nv's change is still to be published: the next commit makes it.
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show --format= --name-only HEAD"), "a.txt");
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
 /// A reviewer of the pull request: a hook took nv's path out of the commit and staged its own, and
 /// the publishing was killed once Git had moved HEAD. The next command told the commit from a
 /// user's by the paths nv gave it, found none of them in it, and left Git's index from before the
@@ -2390,7 +2433,7 @@ fn a_kept_commit_whose_branch_failed_is_kept_by_the_next_command() {
   let mg = ok(&dir, "git rev-parse HEAD");
   ok(&dir, "git reset -q --hard HEAD~1 && $NV reconcile . >/dev/null && git reflog expire --expire=now --all && git gc -q --prune=now");
   // What a sync to a server's M leaves: nv on M, its files on disk, the point on Git's commit.
-  ok(&dir, &format!("sed -i 's/^base .*/base {m}/; s/^head .*/head {m}/' .nv/workspace && echo m >> a.txt"));
+  ok(&dir, &format!("perl -pi -e 's/^base .*/base {m}/; s/^head .*/head {m}/' .nv/workspace && echo m >> a.txt"));
   ok(&dir, "echo c > c.txt && git add c.txt && git commit -qm C");
   ok(
     &dir,

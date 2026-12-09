@@ -11,7 +11,7 @@
 
 use crate::store::{Kind, Store};
 use crate::{Id, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MODE_DIR: u32 = 0o40000;
 pub const MODE_LINK: u32 = 0o120000;
@@ -460,7 +460,17 @@ pub fn diff_keeping(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &Has
 /// `changes`, made on `root`, with every change to a whole directory opened
 /// into the files it sets and removes. For whoever has to touch the files.
 pub fn expand(store: &mut Store, root: Option<Id>, changes: &[Change]) -> Result<Vec<Change>> {
-  let mut out = Vec::with_capacity(changes.len());
+  let mut out: Vec<Change> = Vec::with_capacity(changes.len());
+  // The same change is not listed twice: a directory made a file lists the removals of its files
+  // beside it (`diff_keeping`), and opening the directory gives them again. A list of changes
+  // names a path once (`Commit::decode` refuses one that does not).
+  let mut listed: HashMap<Vec<u8>, Option<Entry>> = HashMap::new();
+  let mut list = |out: &mut Vec<Change>, path: Vec<u8>, entry: Option<Entry>| {
+    if listed.get(&path) != Some(&entry) {
+      listed.insert(path.clone(), entry);
+      out.push((path, entry));
+    }
+  };
   for (path, entry) in changes {
     let was = match root {
       Some(root) => lookup(store, root, path)?,
@@ -468,17 +478,17 @@ pub fn expand(store: &mut Store, root: Option<Id>, changes: &[Change]) -> Result
     };
     let (was_dir, now_dir) = (was.filter(Entry::is_dir).map(|e| e.id), entry.filter(Entry::is_dir).map(|e| e.id));
     if was_dir.is_none() && now_dir.is_none() {
-      out.push((path.clone(), *entry));
+      list(&mut out, path.clone(), *entry);
       continue;
     }
     // A file on either side is a change of its own; the directories are opened against each other.
     match (was.filter(|e| !e.is_dir()), entry.filter(|e| !e.is_dir())) {
-      (_, Some(file)) => out.push((path.clone(), Some(file))),
-      (Some(_), None) => out.push((path.clone(), None)),
+      (_, Some(file)) => list(&mut out, path.clone(), Some(file)),
+      (Some(_), None) => list(&mut out, path.clone(), None),
       (None, None) => {}
     }
     for (below, entry) in diff(store, was_dir, now_dir)? {
-      out.push(([path.as_slice(), b"/", below.as_slice()].concat(), entry));
+      list(&mut out, [path.as_slice(), b"/", below.as_slice()].concat(), entry);
     }
   }
   Ok(out)

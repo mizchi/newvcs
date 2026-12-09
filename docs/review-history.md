@@ -4027,7 +4027,19 @@ a twin directory):
   last commit (2.5 ms before); gated so, the numbers are as before.
 - From the review of the pull request: an `index-ahead` note written over by a second killed
   snapshot keeps the first one's entries; a file changed after the look began is noted in doubt;
-  a file left with both versions behind a link is not read through it.
+  a file left with both versions behind a link is not read through it. A directory made a file
+  listed the removals of its files twice, once beside it and once more when the directory was
+  opened, and an arrival finished after a kill made a commit with the path twice in it, which
+  nothing decodes; each change is listed once (`manifest::expand`). And a file the writer edited
+  after that kill, standing on top of what arrived, kept the arrival from writing the path above
+  or below it (the file `d` where `d/z.txt` was, or `d/x.txt` where the file `d` was): that path
+  stands as it is too, a difference not committed
+  (`a_directory_made_a_file_arriving_after_a_kill_and_an_edit_lists_each_removal_once`,
+  `a_file_made_a_directory_arriving_after_a_kill_and_an_edit_keeps_the_edit`). Beside Git, a
+  hook's own commit under nv's subject, made on a second index before the hook refused Git's, was
+  taken for the commit Git made and then failed after; that one must change one of the paths nv
+  gave Git (`a_hook_s_own_commit_under_nv_s_subject_is_not_nv_s`). The tests' `sed -i` (GNU only)
+  is Perl's `-i`, which macOS has too.
 - Not reproduced on this build: `nv commit` printing the id of a developer's commit made at the
   same moment (900 tries, none), and Git's index lock left by a killed `nv commit` (12 kills,
   none). A `merge=union` path that both sides left a line of untouched in can have it twice:
