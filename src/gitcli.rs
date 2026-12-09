@@ -1117,10 +1117,13 @@ impl Repo {
     let id = self.resolve_any(spec)?;
     // A tree or a file named where a commit is meant is refused, not read as a commit and found
     // damaged (second pass: "a commit object is cut short", of a store `fsck` passes).
-    if matches!(self.store.kind_of(&id)?, Some(Kind::Tree | Kind::Blob)) {
+    // So is one an annotated tag names, which Git makes of a tree or a file it is given
+    // (thirty-second round: such a tag was read as a commit, "cut short").
+    let peeled = crate::git::peel(&mut self.store, id)?;
+    if matches!(self.store.kind_of(&peeled)?, Some(Kind::Tree | Kind::Blob)) {
       return Err(Fail { code: UNSUPPORTED, message: format!("nv: a tree or a file (`{spec}`) where a commit is meant is not supported") });
     }
-    Ok(crate::git::peel(&mut self.store, id)?)
+    Ok(peeled)
   }
 
   /// The same, but an annotated tag named and not stepped from is the tag itself.
@@ -1195,6 +1198,7 @@ impl Repo {
         None => unsupported_revision(spec, EMPTY_TREE_OF_A_COMMIT),
       };
     }
+    let whole = spec;
     let (spec, peeled) = match spec.strip_suffix("^{commit}").or_else(|| spec.strip_suffix("^{}")) {
       Some(inner) => (inner, true),
       None => (spec, false),
@@ -1245,6 +1249,11 @@ impl Repo {
     let mut at = at.ok_or_else(unknown)?;
     if peeled || !steps.is_empty() {
       at = crate::git::peel(&mut self.store, at)?;
+      // `^{}` is whatever the tag names; a commit asked for, or a step from one, is not a tree or
+      // a file a tag names (thirty-second round: read as a commit, "cut short").
+      if (whole.ends_with("^{commit}") || !steps.is_empty()) && matches!(self.store.kind_of(&at)?, Some(Kind::Tree | Kind::Blob)) {
+        return unsupported_revision(whole, "a tag of a tree or a file, where a commit is meant");
+      }
     }
     while !steps.is_empty() {
       let digits = steps[1..].find(|c: char| !c.is_ascii_digit()).map_or(steps.len(), |i| i + 1);
@@ -7661,6 +7670,16 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
     }
     limited = Some(changes);
   }
+  // What a tag names may be a file, which Git shows after the tag, or a directory, which nv does
+  // not show: refused before anything is said (thirty-second round: read as a commit, "cut short").
+  let peeled = if tag { Some(crate::git::peel(&mut repo.store, named)?) } else { None };
+  let target = match peeled {
+    Some(peeled) => repo.store.kind_of(&peeled)?,
+    None => None,
+  };
+  if target == Some(Kind::Tree) {
+    return unsupported("show` of a tag of a directory");
+  }
   if tag {
     // The tag first, as Git writes one, then the commit it names.
     let bytes = repo.store.get(&named)?.ok_or_else(|| "a tag is missing from the store".to_string())?;
@@ -7677,6 +7696,12 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
     // A tag that says nothing has no line of its own (fourth pass: a blank one was printed).
     if !message.trim_end().is_empty() {
       println!("{}", message.trim_end());
+    }
+    // A file it names follows as it is, with no line between.
+    if let (Some(Kind::Blob), Some(peeled)) = (target, peeled) {
+      let file = repo.blob(&peeled)?;
+      out(&file);
+      return Ok(0);
     }
     // A line between the tag and its commit in Git's own format, and in one given as `format:`,
     // which puts a line between what it shows (twenty-second round: none with `format:`).
@@ -9583,35 +9608,25 @@ fn fsck(mut repo: Repo) -> Res<i32> {
   let (_, mut wrong) = repo.store.check()?;
   let mut tips: Vec<Id> = ["heads", "tags", "remotes/origin"].iter().flat_map(|p| repo.store.refs_under(p)).map(|(_, id)| id).collect();
   tips.extend(repo.ws.head);
-  for tip in &mut tips {
-    match crate::git::peel(&mut repo.store, *tip) {
-      Ok(commit) => *tip = commit,
-      Err(e) => wrong.push(format!("tag {}: {e}", hex(tip))),
+  // A ref, or a tag, may name a tree or a file, as Git's may (thirty-second round: read as a
+  // commit, and a sound store called corrupt): its directories are looked through as a commit's.
+  let mut dirs: Vec<Id> = Vec::new();
+  let mut todo = Vec::new();
+  for tip in tips {
+    match crate::git::peel(&mut repo.store, tip) {
+      Ok(named) => match repo.store.kind_of(&named)? {
+        Some(Kind::Tree) => dirs.push(named),
+        Some(Kind::Blob) => {}
+        _ => todo.push(named),
+      },
+      Err(e) => wrong.push(format!("tag {}: {e}", hex(&tip))),
     }
   }
   let mut commits = std::collections::HashSet::new();
   let mut trees = std::collections::HashSet::new();
-  let mut todo = tips;
-  while let Some(id) = todo.pop() {
-    if !commits.insert(id) {
-      continue;
-    }
-    let commit = match Commit::load(&mut repo.store, &id) {
-      Ok(commit) => commit,
-      Err(e) => {
-        wrong.push(format!("commit {}: {e}", hex(&id)));
-        continue;
-      }
-    };
-    todo.extend(commit.parents.iter().copied());
-    // Every directory of the commit's tree, once per directory however many commits share it.
-    let mut dirs: Vec<Id> = match root_of(&mut repo.store, &id) {
-      Ok(root) => root.into_iter().collect(),
-      Err(e) => {
-        wrong.push(format!("commit {}: its tree cannot be derived: {e}", hex(&id)));
-        continue;
-      }
-    };
+  // Directories first, those of a tree a ref names and then those of each commit in turn, each
+  // once however many commits share it.
+  loop {
     while let Some(dir) = dirs.pop() {
       if !trees.insert(dir) {
         continue;
@@ -9630,6 +9645,22 @@ fn fsck(mut repo: Repo) -> Res<i32> {
         }
         Err(e) => wrong.push(format!("tree {}: {e}", hex(&dir))),
       }
+    }
+    let Some(id) = todo.pop() else { break };
+    if !commits.insert(id) {
+      continue;
+    }
+    let commit = match Commit::load(&mut repo.store, &id) {
+      Ok(commit) => commit,
+      Err(e) => {
+        wrong.push(format!("commit {}: {e}", hex(&id)));
+        continue;
+      }
+    };
+    todo.extend(commit.parents.iter().copied());
+    match root_of(&mut repo.store, &id) {
+      Ok(root) => dirs.extend(root),
+      Err(e) => wrong.push(format!("commit {}: its tree cannot be derived: {e}", hex(&id))),
     }
   }
   for problem in &wrong {

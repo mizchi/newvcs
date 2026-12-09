@@ -273,6 +273,12 @@ Where it is not Git even inside those commands:
   nv (`AD`), as any file beyond a link is. Git cannot look through the
   loop, says so, and keeps the file staged (`A `), and `commit -a` commits
   it.
+- A tag Git made of a file or a directory is taken in, listed, checked
+  by `fsck` and, of a file, shown as Git shows it; where a command would
+  read it as a commit (`log`, `diff`, `merge`, `checkout -b`, `^{commit}`,
+  a step back from it) or show a directory it names, nv refuses
+  (thirty-second round: read as a commit, "cut short", and a sound store
+  called corrupt by `fsck`).
 - A tag of a tag, the lines of `show` of a merge whose files differ from
   each of its parents (Git's combined diff: their names, with
   `--name-only`, `--name-status` or `--stat`, are shown as Git shows
