@@ -1082,11 +1082,21 @@ fn push_on(
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
+  let mut ids: Vec<Id> = Vec::new();
   let mut at = ws.base;
   while let Some(id) = at.filter(|id| Some(*id) != until) {
     let commit = Commit::load(store, &id)?;
     at = commit.parents.first().copied();
     chain.push(commit);
+    ids.push(id);
+  }
+  // A ref begun here begins on what came from a ref the workspace followed before: that is not
+  // made here, and is not carried to it as the workspace's (thirtieth round).
+  if !known {
+    ids.reverse();
+    if let Some(at) = workspace::from_another_ref(store, ws, &ids)? {
+      chain.truncate(ids.len() - 1 - at);
+    }
   }
   if chain.is_empty() {
     // Where it was found to stand is kept: the sync that follows starts from it, and keeps only
@@ -2494,7 +2504,8 @@ fn settled_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<b
   if settled.is_empty() || without_settled(&own.rest) != without_settled(&landed.rest) || own.changes.len() != landed.changes.len() {
     return Ok(false);
   }
-  let names = |path: &[u8]| settled.iter().any(|line| *line == path || line.strip_prefix(path).is_some_and(|rest| rest.starts_with(b" with ")));
+  let names =
+    |path: &[u8]| settled.iter().any(|line| *line == path || line.strip_prefix(path).is_some_and(|rest| rest.starts_with(b" with ")));
   let own_below = match own.parents.first() {
     Some(parent) => root_of(store, parent)?,
     None => None,

@@ -7669,3 +7669,40 @@ fn a_fork_knows_the_commit_its_parent_settled_and_pushed_for_its_own() {
   assert_eq!(code, 0, "{pending}");
   assert!(pending.contains("b's own") && !pending.contains(" c1 "), "{pending}");
 }
+
+/// Thirtieth round: a workspace that synced another writer's commit on `main` and was pointed at a
+/// ref that did not exist yet took that commit for one made here: `nv pending` listed it and `nv
+/// push` carried it to the new ref, though the workspace had made no commit at all. Pointed at a
+/// ref that exists, `pending` listed it too. What came from a ref the workspace followed before is
+/// not made here, wherever it is pushed; a new ref begins on it.
+#[test]
+fn a_commit_fetched_from_one_ref_is_not_pending_for_another() {
+  let Some((root, url)) = shared_file("pending-other-ref") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo one > a/a.txt && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null \
+     && $NV push a >/dev/null 2>&1 && $NV clone {url} main y >/dev/null && $NV remote y {url} alt >/dev/null \
+     && echo y1 > y/y.txt && $NV commit y y1 >/dev/null && $NV push y >/dev/null 2>&1 \
+     && $NV clone {url} main x >/dev/null && echo x1 > x/x.txt && $NV commit x x1 >/dev/null && $NV push x >/dev/null 2>&1 \
+     && $NV sync a >/dev/null && $NV remote a {url} new >/dev/null"
+  ));
+  // A ref that is not there yet: nothing was made here, and nothing is pushed.
+  let pending = run("$NV pending a");
+  assert!(!pending.contains("x1"), "{pending}");
+  let (_, said) = script(&root, "$NV push a");
+  assert!(!said.contains("pushed 1 commit"), "{said}");
+  // A commit made here goes there alone, on what it stands on.
+  run("echo a1 > a/a1.txt && $NV commit a a1 >/dev/null");
+  let pending = run("$NV pending a");
+  assert!(pending.contains("a1") && !pending.contains("x1"), "{pending}");
+  let said = run("$NV push a");
+  assert!(said.contains("pushed 1 commit"), "{said}");
+  // A ref that is there, and does not have main's commit: not listed as made here either.
+  run(&format!("echo a2 > a/a2.txt && $NV commit a a2 >/dev/null && $NV remote a {url} alt >/dev/null"));
+  let pending = run("$NV pending a");
+  assert!(!pending.contains("x1"), "{pending}");
+}

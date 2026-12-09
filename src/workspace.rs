@@ -3448,6 +3448,42 @@ pub fn refs_seen(ws: &Workspace) -> Vec<(String, String, Id, u64)> {
     .collect()
 }
 
+/// Of `chain`, commits of the workspace's line oldest first, the newest that is in the history of
+/// a ref the workspace followed before, as it last saw that ref, and that it did not commit
+/// itself: it, and all below it, came from there and were not made here. For a workspace not yet placed on the ref it follows, which
+/// otherwise takes everything since it was made for its own (thirtieth round: pointed at a ref
+/// that did not exist yet, a workspace that had made nothing listed another writer's commit,
+/// synced from `main`, as pending, and its push carried it to the new ref).
+pub fn from_another_ref(store: &mut Store, ws: &Workspace, chain: &[Id]) -> Result<Option<usize>> {
+  if chain.is_empty() {
+    return Ok(None);
+  }
+  // What the workspace committed itself is its own wherever it was pushed before.
+  let made: std::collections::HashSet<String> =
+    ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+  let place: std::collections::HashMap<Id, usize> =
+    chain.iter().enumerate().filter(|(_, id)| !made.contains(&hex(*id))).map(|(at, id)| (*id, at)).collect();
+  let current = followed(ws);
+  let mut newest: Option<usize> = None;
+  for (url, name, tip, _) in refs_seen(ws) {
+    if (url.as_str(), name.as_str()) == current {
+      continue;
+    }
+    // Down that ref's history, as far as the store has it, to the first commit of the line: the
+    // newest the two share.
+    let (mut at, mut walked) = (Some(tip), 0);
+    while let Some(id) = at.filter(|_| walked < 100_000) {
+      if let Some(found) = place.get(&id) {
+        newest = newest.max(Some(*found));
+        break;
+      }
+      at = if store.contains(&id) { Commit::parents_of(store, &id)?.first().copied() } else { None };
+      walked += 1;
+    }
+  }
+  Ok(newest)
+}
+
 /// The server and the ref the workspace follows, as `landed_apart` names them.
 fn followed(ws: &Workspace) -> (&str, &str) {
   (ws.remote.as_deref().unwrap_or("-"), ws.remote_ref.as_deref().unwrap_or("-"))
@@ -4383,6 +4419,13 @@ struct Spent {
 /// last saw it, or, for one that never saw it, since the commit it was made at.
 pub fn pending(store: &mut Store, ws: &Workspace) -> Result<Vec<(Id, Commit)>> {
   let mut chain = pending_of(store, ws.base, ws.pushed, ws.start)?;
+  // Not yet placed on its ref: what came from a ref it followed before is not made here.
+  if ws.pushed.is_none() {
+    let ids: Vec<Id> = chain.iter().map(|(id, _)| *id).collect();
+    if let Some(at) = from_another_ref(store, ws, &ids)? {
+      chain.drain(..=at);
+    }
+  }
   // What a push landed, and the workspace has not caught up with, is pushed all the same.
   if let Some(landed) = landed_apart_commit(ws)
     && let Some(at) = chain.iter().position(|(id, _)| *id == landed)
