@@ -3569,7 +3569,7 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
   }
   if let Some(command) = taken_half(ws) {
     return Err(format!(
-      "a `nv {command}` was cut short while it was writing files here: `nv {command}` again (or any `nv link`, `nv unlink` or `nv links <dir> update`) finishes it, and nothing is recorded until then"
+      "a `nv {command}` was cut short while it was writing files here: `nv {command}` again (or any `nv link`, `nv unlink` or `nv links <dir> --update`) finishes it, and nothing is recorded until then"
     ));
   }
   if let Some(command) = moved_half(ws) {
@@ -7473,7 +7473,22 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
 /// workspace and record them as a snapshot, as if they had been made here.
 /// Refused, with nothing touched, if one of those files was changed here.
 pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>, author: &str, command: &str) -> Result<Id> {
-  let written = applied(store, ws, &changes, false)?;
+  // In nv's words: Git's are for what `nv git` answers as Git (thirtieth round: `nv unlink` was
+  // refused with "Your local changes to the following files would be overwritten").
+  let verb = command.split_whitespace().next().unwrap_or("link");
+  let written = applied(store, ws, &changes, false).map_err(|why| {
+    let listed = |said: &str| said.split_once(":\n\t").map(|(_, list)| list.split("\n\t").collect::<Vec<_>>().join(", "));
+    if why.starts_with("Your local changes") {
+      format!(
+        "`nv {verb}` would write over changes made here to: {}. Nothing was touched: commit them, or put them back, first",
+        listed(&why).unwrap_or_default()
+      )
+    } else if why.starts_with("The following untracked") {
+      format!("these are not tracked, and stand where `nv {verb}` has to write: {}. Nothing was touched", listed(&why).unwrap_or_default())
+    } else {
+      why
+    }
+  })?;
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // The state the files are going to before the first of them is written: killed in between,
@@ -7486,6 +7501,7 @@ pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>,
   ws.log("snapshot", &id)?;
   ws.head = Some(id);
   ws.save()?;
+  crate::limits::die_at("take-head");
   index.save()?;
   std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
   Ok(id)
@@ -7519,8 +7535,12 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
     Some(&"-") => None,
     field => Some(id(field).ok_or_else(not_ours)?),
   };
-  if ws.head != Some(target) {
-    if ws.head != was {
+  // Killed once it said where the workspace is and before its index was written, the files are
+  // what the change makes and the index does not know them: they are looked at again, not taken
+  // for changes made here (thirtieth round: `nv link` again, as the note advised, was refused for
+  // "changes made here that linking would write over", the link's own files).
+  {
+    if ws.head != Some(target) && ws.head != was {
       return Err(format!(
         "{} says a change was being written onto {}, and the workspace is on {}: look at it, and remove it to go on from the files as they are",
         taking(ws).display(),
@@ -7575,9 +7595,11 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
         kept.join(", ")
       );
     }
-    ws.log("snapshot", &target)?;
-    ws.head = Some(target);
-    ws.save()?;
+    if ws.head != Some(target) {
+      ws.log("snapshot", &target)?;
+      ws.head = Some(target);
+      ws.save()?;
+    }
     placed.into_index(&mut index);
     index.save()?;
   }
