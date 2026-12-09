@@ -1,5 +1,6 @@
 //! Line endings, as `.gitattributes` asks for them: `text`, `text=auto`,
-//! `eol=lf`, `eol=crlf`, `-text` and `binary`. A file whose rules say CRLF
+//! `eol=lf`, `eol=crlf`, `-text` and `binary`, and the older `crlf`, `-crlf` and
+//! `crlf=input` (thirtieth round: passed over, and other bytes stored). A file whose rules say CRLF
 //! is written to a workspace with CRLF and read back as LF, so that what is
 //! stored is what Git would store. Where Git shares the directory, its own
 //! `.git/info/attributes` and the user's attributes file are asked as well,
@@ -48,11 +49,13 @@ enum Said {
   Other,
 }
 
-/// An attribute that bears on line endings: `text`, `eol`, or a macro that may set them.
+/// An attribute that bears on line endings: `text`, `eol`, `crlf` (Git's older spelling of
+/// `text`, asked where `text` says nothing Git understands), or a macro that may set them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Name {
   Text,
   Eol,
+  Crlf,
   /// A macro, by its place in `Macros`.
   Macro(usize),
 }
@@ -99,6 +102,7 @@ impl Macros {
       let name = match assignment.name.as_str() {
         "text" => Name::Text,
         "eol" => Name::Eol,
+        "crlf" => Name::Crlf,
         other => match self.names.iter().position(|n| n == other) {
           Some(at) => Name::Macro(at),
           None => continue,
@@ -109,8 +113,8 @@ impl Macros {
         StateRef::Unset => Said::Unset,
         StateRef::Unspecified => Said::Unspecified,
         StateRef::Value(value) => match (name, value.as_bstr().as_bytes()) {
-          (Name::Text, b"auto") => Said::Auto,
-          (Name::Text, b"input") => Said::Input,
+          (Name::Text | Name::Crlf, b"auto") => Said::Auto,
+          (Name::Text | Name::Crlf, b"input") => Said::Input,
           (Name::Eol, b"crlf") => Said::Crlf,
           (Name::Eol, b"lf") => Said::Lf,
           _ => Said::Other,
@@ -147,6 +151,7 @@ fn rules(bytes: &[u8], macros: &Macros) -> Vec<Rule> {
 struct Filled {
   text: Option<Said>,
   eol: Option<Said>,
+  crlf: Option<Said>,
   /// The macros said, by place: the first 64 in bits, more in a list made when there are any.
   macros: u64,
   more: Vec<usize>,
@@ -157,6 +162,7 @@ impl Filled {
     match name {
       Name::Text => self.text.is_some(),
       Name::Eol => self.eol.is_some(),
+      Name::Crlf => self.crlf.is_some(),
       Name::Macro(at) if at < 64 => self.macros & (1 << at) != 0,
       Name::Macro(at) => self.more.contains(&at),
     }
@@ -169,6 +175,7 @@ impl Filled {
     match name {
       Name::Text => self.text = Some(said),
       Name::Eol => self.eol = Some(said),
+      Name::Crlf => self.crlf = Some(said),
       Name::Macro(at) => {
         if at < 64 {
           self.macros |= 1 << at;
@@ -470,7 +477,10 @@ impl Eols {
     if let (false, Some(macros)) = (self.above.is_empty(), &self.macros) {
       ask(&self.above, path, &mut filled, macros);
     }
-    while !(filled.text.is_some() && filled.eol.is_some()) {
+    // `text` that says something Git understands is the answer; anything else (nothing, `!text`,
+    // a value Git does not know) is `crlf`'s to answer, as in Git's `convert_attrs`.
+    let decided = |said: Option<Said>| matches!(said, Some(Said::Set | Said::Unset | Said::Auto | Said::Input));
+    while !(filled.eol.is_some() && (decided(filled.text) || filled.crlf.is_some())) {
       let (dir, relative) = match ends.pop() {
         Some(end) => (&path[..end], &path[end + 1..]),
         None => (&path[..0], path),
@@ -488,11 +498,13 @@ impl Eols {
       Some(Said::Lf) => Some(false),
       _ => None,
     };
-    match (filled.text, crlf) {
+    let text = if decided(filled.text) { filled.text } else { filled.crlf.filter(|said| decided(Some(*said))) };
+    match (text, crlf) {
       (Some(Said::Unset), _) => How::AsIs,
       (Some(Said::Auto), crlf) => How::Text { auto: true, crlf: crlf.unwrap_or(self.text_crlf) },
       (Some(Said::Set), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(self.text_crlf) },
-      (Some(Said::Input), _) => How::Text { auto: false, crlf: false },
+      // `text=input` (or `crlf=input`) is LF in a workspace, unless `eol` says otherwise.
+      (Some(Said::Input), crlf) => How::Text { auto: false, crlf: crlf.unwrap_or(false) },
       // `eol` alone makes a file text.
       (_, Some(crlf)) => How::Text { auto: false, crlf },
       _ => self.otherwise,
