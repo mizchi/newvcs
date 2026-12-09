@@ -363,8 +363,9 @@
   its trees to `objects.seg` and `roots.map`). The one exception is what
   is taken in from elsewhere: `since`, which builds on where the
   workspace stands, takes Git's commits in where Git moved, as every
-  command that builds does, and writes them, with what it worked out of
-  them; where the store ends in a torn record, it writes nothing and
+  command that builds does, and writes them as it goes, every few
+  megabytes, as a command that records writes them, with what it worked
+  out of them; where the store ends in a torn record, it writes nothing and
   leaves the end for a command that records to cut. Outside the store, a
   look may write what is the workspace's and not the store's, each of
   which can be worked out again: the lock file it holds the workspace
@@ -638,7 +639,8 @@
   agreed with Git. Beside Git, a restore cut short is given up, its files
   left as it and Git left them, when Git moved at all before it was
   finished, back as well as forward: by the first command that records
-  after the move (a snapshot, a mark, `nv commit`, the watcher), which
+  after the move (a snapshot, a mark, `nv commit`, the watcher, which
+  follows Git before it looks, as it starts and at each write), which
   says so and records; until then `nv status` says that it will be
   (thirty-first round: every one of them was refused, the watcher
   ended, and the advice named a restore that only gave it up).
@@ -661,7 +663,10 @@
   Git for every commit since the last nv took in; and a command killed
   between noting where it stands and saying the two agree there makes
   the next one list Git's whole tree once, to find the paths left out.
-  None of it is measured.
+  None of it is measured. The note of each commit stood on
+  (`.nv/git-stood/<id>`, a line and the paths left out) is kept for as
+  long as the workspace is, so that going back there is going back to
+  the same commit of nv's; nothing takes old ones away.
 
 - Beside Git, a file the rules leave out that the user added with
   `git add -f`, or renamed to with `git mv` where Git does not pair the

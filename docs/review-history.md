@@ -4752,6 +4752,35 @@ what was given up for the first is written down in
   edit to a file Git is told to assume unchanged, where Git commits and
   leaves the edit out (seed 2). Neither is a change of this round's.
 
+The review of the pull request (CodeRabbit), on what this round changed beside Git; each of its
+seven findings was reproduced with a test that failed first, and fixed:
+
+- Back on a commit of Git's stood on before (stood on, a raw commit on top, `git reset --hard`
+  back), nv made a second commit of its own for it, on the one after, and a mark made there was
+  refused as "from before Git moved". Each commit stood on is now noted with nv's commit for it
+  (`.nv/git-stood/<id>`), apart from the map of Git's ids, and stood on as it was
+  (`a_commit_stood_on_again_is_the_same_commit_to_nv`).
+- A follow onto a commit stood on, killed after it moved the workspace and before it noted that
+  the two agreed there, then a `git reset` back to where they last agreed: the next command took
+  nv's private commit for a move of nv's, gave it to Git and moved Git's HEAD to it, over the
+  reset. A commit made for one stood on is never a move of nv's, nor one given to Git under a name
+  (`a_follow_killed_on_a_commit_stood_on_never_gives_git_the_private_commit`).
+- A look (`since`) that took in Git's commits kept all of them in memory until it was done, where
+  the store is written every 4 MB: 15 MB of new files were 0 bytes written when it was killed
+  before the end. What is taken in is written as it goes, also by a look; what a look works out
+  from the store is still not written, nor a torn end cut
+  (`a_look_that_takes_git_in_writes_as_it_goes`).
+- A raw commit that made a file `t/.gitmodules` a link (which no tree of nv's may have) left the
+  file in nv's commit for it (`a_file_git_makes_a_name_nv_cannot_have_is_gone_from_nvs_commit`);
+  one that made the link a file again went on leaving the path out, and an edit to it was never
+  recorded nor published (`a_path_nv_left_out_is_recorded_once_git_makes_it_one_nv_can_have`).
+- `nv watch --stop`, after the watcher meant to run had died and a raw commit added `t/.NV`,
+  refused the file as new and failed, still expecting a watcher; and the watcher, started or
+  running after a restore cut short and a commit of Git's, looked against where nv stood before
+  the commit, did not give the restore up, and ended. Both follow Git before they look, as a
+  command does (`a_stop_follows_git_before_it_looks`,
+  `a_watcher_gives_up_a_restore_cut_short_once_git_moved`).
+
 ### The writers (thirty-first round)
 
 A reviewer drove many writers and forks of them against one ref with a random tester and a model

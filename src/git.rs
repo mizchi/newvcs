@@ -1869,15 +1869,31 @@ pub fn stand_in(
     } else {
       Some(u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?)
     };
+    // Whether nv's commit on `from` has the path: Git's had it, as something nv does not leave out.
+    let had = u32::from_str_radix(f[0], 8)
+      .ok()
+      .filter(|&mode| mode != 0)
+      .is_some_and(|mode| crate::manifest::unrecordable(&path, Some(mode)).is_none());
     if crate::manifest::unrecordable(&path, mode).is_some() {
       match mode {
-        Some(mode) => left.insert(path, mode),
+        Some(mode) => left.insert(path.clone(), mode),
         None => left.remove(&path),
       };
+      // What it was before, nv had, and Git's commit has no longer (a review of the thirty-first
+      // round: a file `t/.gitmodules` made a link stayed a file in nv's commit).
+      if had {
+        changes.push((path, None));
+      }
       continue;
     }
+    // A path nv left out and can have again (a link `t/.gitmodules` made a file) is nv's again,
+    // or an edit to it is never recorded (a review of the thirty-first round), and one Git
+    // removed is nobody's.
+    left.remove(&path);
     let Some(mode) = mode else {
-      changes.push((path, None));
+      if had {
+        changes.push((path, None));
+      }
       continue;
     };
     let new_oid = oid(new)?;

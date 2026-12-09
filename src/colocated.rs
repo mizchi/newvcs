@@ -808,7 +808,39 @@ pub struct Standing {
 }
 
 fn read_standing(root: &Path) -> Option<Standing> {
-  let bytes = std::fs::read(meta(root, STANDING)).ok()?;
+  parse_standing(&std::fs::read(meta(root, STANDING)).ok()?)
+}
+
+/// Each commit of Git's nv has stood on, by Git's id, noted as `git-standing` notes the one it
+/// stands on: nv's commit for it is the same each time Git is back there, and a mark made there
+/// is somewhere to go again (a review of the thirty-first round: back on a commit stood on before,
+/// nv made a second commit of its own for it, and the mark was "from before Git moved"). Apart
+/// from the map of Git's ids, which never names a commit Git does not have.
+const STOOD: &str = "git-stood";
+
+fn stood_note(root: &Path, oid: &str) -> Option<PathBuf> {
+  (matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())).then(|| meta(root, STOOD).join(oid))
+}
+
+/// How nv stood on Git's commit `oid`, where it has, and the store still has its commit for it.
+fn stood_on(store: &Store, root: &Path, oid: &str) -> Option<Standing> {
+  let standing = parse_standing(&std::fs::read(stood_note(root, oid)?).ok()?)?;
+  (standing.git == oid && store.contains(&standing.nv)).then_some(standing)
+}
+
+/// Whether nv's commit `id` is one it made for a commit of Git's it stood on: private, and never
+/// a move of nv's for Git to be brought along to, nor one to give Git (a review of the
+/// thirty-first round: a follow killed on its way, and Git reset, and the next command gave Git
+/// nv's commit and moved Git's HEAD to it). Asked only where nv's commit is not Git's.
+fn stood_in(root: &Path, id: &Id) -> bool {
+  let at = |name: String| std::fs::read(meta(root, STOOD).join(name)).ok().and_then(|bytes| parse_standing(&bytes));
+  read_standing(root).is_some_and(|standing| standing.nv == *id)
+    || std::fs::read_dir(meta(root, STOOD)).is_ok_and(|dir| {
+      dir.flatten().filter_map(|entry| entry.file_name().into_string().ok()).any(|name| at(name).is_some_and(|s| s.nv == *id))
+    })
+}
+
+fn parse_standing(bytes: &[u8]) -> Option<Standing> {
   let end = bytes.iter().position(|&b| b == b'\n')?;
   let head = std::str::from_utf8(&bytes[..end]).ok()?;
   let mut fields = head.split(' ');
@@ -828,6 +860,15 @@ fn read_standing(root: &Path) -> Option<Standing> {
 }
 
 fn write_standing(root: &Path, standing: &Standing) -> Result<()> {
+  let bytes = standing_bytes(standing);
+  if let Some(note) = stood_note(root, &standing.git) {
+    std::fs::create_dir_all(meta(root, STOOD)).map_err(|e| format!("cannot make {}: {e}", meta(root, STOOD).display()))?;
+    crate::write_whole(&note, &bytes)?;
+  }
+  crate::write_whole(&meta(root, STANDING), bytes)
+}
+
+fn standing_bytes(standing: &Standing) -> Vec<u8> {
   let mut bytes =
     format!("{} {} {}\n{}\n", standing.git, hex(&standing.nv), standing.have.as_deref().unwrap_or("-"), standing.why.replace('\n', " "))
       .into_bytes();
@@ -836,7 +877,7 @@ fn write_standing(root: &Path, standing: &Standing) -> Result<()> {
     bytes.extend_from_slice(path);
     bytes.push(0);
   }
-  crate::write_whole(&meta(root, STANDING), bytes)
+  bytes
 }
 
 /// Whether the workspace stands on a commit of Git's that nv could not take in: what it stands on,
@@ -913,6 +954,10 @@ pub fn refuse_standing(ws: &Workspace, what: &str) -> Result<()> {
 /// raw commit of `t/.NV` stopped every command of nv's there for good).
 /// The note of where it stands is the caller's to write, once the store has what it names.
 fn take_in_or_stand(store: &mut Store, root: &Path, oid: &str) -> Result<(Id, Option<Standing>)> {
+  // Stood on before, it is stood on as it was: one commit of nv's for it.
+  if let Some(standing) = stood_on(store, root, oid) {
+    return Ok((standing.nv, Some(standing)));
+  }
   let point = read_point(root).unwrap_or_default();
   let standing = read_standing(root);
   let on_standing = standing.as_ref().filter(|s| Some(&s.git) == point.git.as_ref() && Some(s.nv) == point.nv);
@@ -997,6 +1042,11 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
   {
     state = Drift::GitMoved(git_at);
   }
+  // Nor is nv's commit for one of Git's it stood on, which a follow made and did not live to
+  // write down that the two agreed there: it is private, and never given to Git.
+  else if state == Drift::NvMoved && ws.base.is_some_and(|base| store.git_of(&base).is_none() && stood_in(&root, &base)) {
+    state = Drift::GitMoved(git_at);
+  }
   match state {
     Drift::InStep => {
       // What a publishing or a follow noted is done with once the two agree, wherever they agree.
@@ -1009,11 +1059,14 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       let stood = standing(ws).is_some();
       let (id, stands) = match &oid {
         Some(oid) => {
-          let (id, stands) = take_in_or_stand(store, &root, oid)?;
+          // Written as it goes, by a look as well: what is taken in from Git is not worked out
+          // again from the store.
+          let (id, stands) = store.taking_in(|store| take_in_or_stand(store, &root, oid))?;
           (Some(id), stands)
         }
         None => (None, None),
       };
+      crate::limits::die_at("follow-taken-in");
       // A command that only looks, at a store with a torn end it may not cut, keeps what it took
       // in to itself: nothing that names it is saved, and the next command follows Git again (a
       // review of the pull request: where the workspace stands was saved naming commits the
@@ -1056,6 +1109,8 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       if let (Some(mine), Some(theirs)) = (ws.base, id)
         && Some(mine) != was
         && !holds(store, theirs, mine)?
+        // nv's commit for one of Git's it stood on did not come from a server, and is not Git's to have.
+        && !(store.git_of(&mine).is_none() && stood_in(&root, &mine))
         // Given to Git and not yet under its name, by a command that failed or was killed between
         // the two, it is in Git's objects all the same (a reviewer of the pull request: the next
         // command found it there and made no branch, and nothing named nv's commit any more).

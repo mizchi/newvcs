@@ -3182,3 +3182,135 @@ fn a_removal_the_commit_publishes_is_listed_before_it() {
   assert!(dir.join("stamp.txt").exists());
   assert_eq!(ok(&dir, "$NV status . 2>/dev/null; $NV since . base"), "");
 }
+
+/// A review of the thirty-first round: stood on, then a raw commit of Git's on top, then Git reset
+/// back to the commit stood on, and a mark made there was refused as "before Git moved": nv made a
+/// second commit of its own for the one it had stood on, on top of the one it stood on after. A
+/// commit of Git's stood on once is the same commit to nv each time Git is back there.
+#[test]
+fn a_commit_stood_on_again_is_the_same_commit_to_nv() {
+  let dir = adopted("stood-on-again");
+  ok(&dir, "mkdir -p t && echo x > t/.NV && git add -A && git commit -q -m untaken");
+  ok(&dir, "echo work >> a.txt && $NV mark . there 2>/dev/null && git checkout -q a.txt");
+  ok(&dir, "echo b > b.txt && git add b.txt && git commit -q -m above && $NV snapshot . >/dev/null 2>&1");
+  ok(&dir, "git reset -q --hard HEAD~1");
+  let restored = sh(&dir, "$NV restore . there");
+  assert!(restored.status.success(), "{}", text(&restored));
+  assert_eq!(ok(&dir, "tail -1 a.txt; git status --porcelain"), "work\n M a.txt");
+  assert_eq!(sh(&dir, "$NV check .").status.code(), Some(0));
+}
+
+/// A review of the thirty-first round: a follow onto a commit nv stands on, killed after it moved
+/// the workspace and before it noted that the two agree there; then Git reset back to where they
+/// last agreed. The next command took nv's private commit for a move of nv's, gave it to Git and
+/// moved Git's HEAD to it, over the reset. Nothing private reaches Git.
+#[test]
+fn a_follow_killed_on_a_commit_stood_on_never_gives_git_the_private_commit() {
+  let dir = adopted("stood-on-killed");
+  let agreed = ok(&dir, "git rev-parse HEAD");
+  ok(&dir, "mkdir -p t && echo x > t/.NV && git add -A && git commit -q -m untaken");
+  let out = sh(&dir, "NV_DIE_AT=follow-moved $NV snapshot .");
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
+  ok(&dir, "git reset -q --hard HEAD~1");
+  ok(&dir, "echo edit >> a.txt && $NV snapshot . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), agreed);
+  assert_eq!(ok(&dir, "git log --all --format=%s | grep -c 'nv cannot take it in' || true"), "0");
+  assert_eq!(ok(&dir, "git for-each-ref --format='%(refname)' | grep -c nv-kept || true"), "0");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "M a.txt\nin step");
+}
+
+/// A review of the thirty-first round: a look (`since`) that took in Git's commits kept every
+/// object of them in memory until it was done, where a store is written at every few megabytes:
+/// what it takes in is written as it goes, as a command that records writes it.
+#[test]
+fn a_look_that_takes_git_in_writes_as_it_goes() {
+  let dir = adopted("look-takes-in-large");
+  ok(&dir, "for n in 1 2 3; do head -c 5242880 /dev/urandom > big$n; done && git add -A && git commit -q -m large");
+  let size = |dir: &Path| ok(dir, "wc -c < .nv/store/objects.seg").parse::<u64>().unwrap();
+  let before = size(&dir);
+  let out = sh(&dir, "NV_DIE_AT=follow-taken-in $NV since . base");
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
+  assert!(size(&dir) - before > 10 << 20, "{} bytes written before the import was done", size(&dir) - before);
+  // And taken in again from where it was, as ever.
+  assert_eq!(ok(&dir, "$NV since . base; $NV check ."), "in step");
+}
+
+/// A review of the thirty-first round: a raw commit of Git's that makes a file `t/.gitmodules` a
+/// link, which no tree of nv's may have: nv's commit for it left the link out, and kept the file
+/// it had been. What Git's commit no longer has, nv's no longer has either.
+#[test]
+fn a_file_git_makes_a_name_nv_cannot_have_is_gone_from_nvs_commit() {
+  let dir = adopted("modules-made-link");
+  ok(&dir, "mkdir -p t && echo m > t/.gitmodules && git add -A && git commit -q -m modules && $NV reconcile . >/dev/null");
+  ok(&dir, "rm t/.gitmodules && ln -s ../a.txt t/.gitmodules && git add -A && git commit -q -m link");
+  let state = ok(&dir, "echo e >> a.txt && $NV snapshot . 2>/dev/null | cut -d' ' -f1");
+  let out = dir.parent().unwrap().join("colocated-modules-made-link-out");
+  let _ = std::fs::remove_dir_all(&out);
+  ok(&dir, &format!("$NV checkout .nv/store {state} {} >/dev/null", out.display()));
+  assert!(std::fs::symlink_metadata(out.join("t/.gitmodules")).is_err(), "nv's commit kept the file Git's made a link");
+  assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "one\ntwo\nthree\ne\n");
+  let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A review of the thirty-first round: a raw commit of Git's that makes a link `t/.gitmodules`
+/// (left out of what nv records) a file again: nv's commit had the file, and went on leaving the
+/// path out, so an edit to it was never recorded nor published. A path nv can have again is one
+/// it records again.
+#[test]
+fn a_path_nv_left_out_is_recorded_once_git_makes_it_one_nv_can_have() {
+  let dir = adopted("modules-link-made-file");
+  // (Git adds no new link of that name, and takes a file made one.)
+  ok(&dir, "mkdir -p t && echo m > t/.gitmodules && git add -A && git commit -q -m modules && $NV reconcile . >/dev/null");
+  ok(&dir, "rm t/.gitmodules && ln -s ../a.txt t/.gitmodules && git add -A && git commit -q -m link && $NV reconcile . >/dev/null 2>&1");
+  ok(&dir, "rm t/.gitmodules && echo m > t/.gitmodules && git add -A && git commit -q -m file && $NV reconcile . >/dev/null 2>&1");
+  ok(&dir, "echo more >> t/.gitmodules && $NV snapshot . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "M t/.gitmodules");
+  ok(&dir, "$NV commit . agent >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "agent\n\nt/.gitmodules");
+}
+
+/// A review of the thirty-first round: the watcher meant to run had died, and a raw commit of
+/// Git's added `t/.NV`. `nv watch --stop` looks at every file before it stops expecting one, and
+/// that look refused `t/.NV` as a new file, so the stop failed and a watcher was still expected.
+/// It follows Git first, as every command that records does.
+#[test]
+fn a_stop_follows_git_before_it_looks() {
+  let dir = adopted("stop-follows");
+  ok(&dir, "$NV watch . --start >/dev/null && kill -9 $(cat .nv/watch.pid) && sleep 0.2");
+  ok(&dir, "mkdir -p t && echo x > t/.NV && git add -A && git commit -q -m untaken");
+  let stopped = sh(&dir, "$NV watch . --stop");
+  assert!(stopped.status.success(), "{}", text(&stopped));
+  assert!(ok(&dir, "$NV watch . --status").contains("not watched"));
+  assert!(!dir.join(".nv/watch.expected").exists());
+}
+
+/// A review of the thirty-first round: a restore cut short, then a commit of Git's, and then the
+/// watcher, before any command of nv's in the foreground: it looked against where nv stood
+/// before Git moved, did not give the restore up, and ended. It follows Git first, as a command
+/// does, and goes on.
+#[test]
+fn a_watcher_gives_up_a_restore_cut_short_once_git_moved() {
+  for started in ["before", "after"] {
+    let dir = adopted(&format!("watcher-gives-up-{started}"));
+    let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
+    ok(&dir, "echo a3 > a.txt && echo c > c.txt && $NV snapshot . >/dev/null");
+    if started == "before" {
+      ok(&dir, "$NV watch . --start >/dev/null");
+    }
+    let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
+    assert!(common::killed(&out), "{started}: {:?} {}", out.status, text(&out));
+    ok(&dir, "git add -A && git commit -q -m 'what is on disk'");
+    if started == "after" {
+      let watched = sh(&dir, "$NV watch . --start");
+      assert!(watched.status.success(), "{started}: {}", text(&watched));
+    }
+    ok(&dir, "echo agent >> a.txt && sleep 0.3");
+    let log = || std::fs::read_to_string(dir.join(".nv/watch.log")).unwrap_or_default();
+    assert!(ok(&dir, "$NV watch . --status").contains("watched by process"), "{started}: {}", log());
+    let marked = sh(&dir, "$NV mark . after --recorded");
+    assert!(marked.status.success(), "{started}: {}", text(&marked));
+    assert!(log().contains("given up"), "{started}: {}", log());
+    ok(&dir, "$NV watch . --stop >/dev/null && $NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "agent\n\na.txt", "{started}");
+  }
+}
