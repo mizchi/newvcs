@@ -1419,6 +1419,119 @@ fn who(identity: &str) -> (&str, &str, i64, &str) {
   (name, email, rest[..digits].parse().unwrap_or(0), zone)
 }
 
+/// What a mailmap says to show for one email: a name, an email, and for the names it gives of
+/// their own, what to show for each (names in lower case, as Git compares them).
+#[derive(Default)]
+struct Mapped {
+  name: Option<String>,
+  email: Option<String>,
+  by_name: std::collections::HashMap<String, (Option<String>, Option<String>)>,
+}
+
+/// The names and emails Git shows in place of those a commit has (`.mailmap`, `mailmap.file`), as
+/// its `mailmap.c` reads and asks them: by the email, in any case, and then by the name where the
+/// map gives names of their own for that email.
+#[derive(Default)]
+struct Mailmap(std::collections::HashMap<String, Mapped>);
+
+impl Mailmap {
+  /// `read_mailmap_line`: `Name <email>`, `<new> <old>`, `Name <new> <old>` or
+  /// `Name <new> Old <old>`; a line that begins with `#` says nothing.
+  fn read(&mut self, text: &str) {
+    // `parse_name_and_email`: the name, trimmed (none where empty), the email between the first
+    // `<` and the `>` after it, and what follows, none where nothing does.
+    fn split(text: &str, empty_email: bool) -> Option<(Option<&str>, &str, Option<&str>)> {
+      let left = text.find('<')?;
+      let right = left + 1 + text[left + 1..].find('>')?;
+      if !empty_email && right == left + 1 {
+        return None;
+      }
+      let name = Some(text[..left].trim_matches(GIT_BLANK)).filter(|name| !name.is_empty());
+      Some((name, &text[left + 1..right], Some(&text[right + 1..]).filter(|rest| !rest.is_empty())))
+    }
+    for line in text.split_inclusive('\n') {
+      if line.starts_with('#') {
+        continue;
+      }
+      let Some((name1, email1, rest)) = split(line, false) else { continue };
+      let (name2, email2) = match rest.and_then(|rest| split(rest, true)) {
+        Some((name, email, _)) => (name, Some(email)),
+        None => (None, None),
+      };
+      // `add_mapping`: with one email, it is the one to look up and the map gives a name only.
+      let (new_email, old_email) = match email2 {
+        Some(old) => (Some(email1), old),
+        None => (None, email1),
+      };
+      let entry = self.0.entry(old_email.to_ascii_lowercase()).or_default();
+      match name2 {
+        None => {
+          if let Some(name) = name1 {
+            entry.name = Some(name.to_string());
+          }
+          if let Some(email) = new_email {
+            entry.email = Some(email.to_string());
+          }
+        }
+        Some(old_name) => {
+          entry.by_name.insert(old_name.to_ascii_lowercase(), (name1.map(str::to_string), new_email.map(str::to_string)));
+        }
+      }
+    }
+  }
+
+  /// `map_user`: the name and email to show for these.
+  fn map<'a>(&'a self, name: &'a str, email: &'a str) -> (&'a str, &'a str) {
+    let Some(entry) = self.0.get(&email.to_ascii_lowercase()) else { return (name, email) };
+    let (new_name, new_email) = match entry.by_name.get(&name.to_ascii_lowercase()) {
+      Some((new_name, new_email)) => (new_name.as_deref(), new_email.as_deref()),
+      None => (entry.name.as_deref(), entry.email.as_deref()),
+    };
+    (new_name.unwrap_or(name), new_email.unwrap_or(email))
+  }
+}
+
+static MAILMAP: std::sync::OnceLock<Mailmap> = std::sync::OnceLock::new();
+
+/// The mailmap of the workspace, as Git's `read_mailmap` gathers it: `.mailmap` at the top of the
+/// working tree (not a link, which Git will not follow), then the file `mailmap.file` names.
+/// `mailmap.blob` is not spoken. Read once a command; for `log` and `show` only where
+/// `log.mailmap` is not false (thirtieth round: no mailmap was read, and the names a commit has
+/// were shown where Git showed the mapped ones).
+fn read_mailmap(root: &Path, command: &str) -> Res<()> {
+  if crate::git::config_value(root, "mailmap", "blob").is_some() {
+    return unsupported(format_args!("{command}` (mailmap.blob is set, and nv reads no mailmap from a blob)"));
+  }
+  if command != "blame" && crate::git::config_value(root, "log", "mailmap").and_then(|v| crate::git::config_bool(&v)) == Some(false) {
+    let _ = MAILMAP.set(Mailmap::default());
+    return Ok(());
+  }
+  let mut map = Mailmap::default();
+  let top = root.join(".mailmap");
+  match std::fs::symlink_metadata(&top) {
+    Ok(meta) if meta.file_type().is_symlink() => {
+      eprintln!("error: unable to open mailmap at .mailmap: Too many levels of symbolic links");
+    }
+    Ok(_) => map.read(&String::from_utf8_lossy(&std::fs::read(&top).unwrap_or_default())),
+    Err(_) => {}
+  }
+  if let Some(file) = crate::git::config_value(root, "mailmap", "file").and_then(|file| crate::git::expand_user(&file)) {
+    if let Ok(bytes) = std::fs::read(root.join(file)) {
+      map.read(&String::from_utf8_lossy(&bytes));
+    }
+  }
+  let _ = MAILMAP.set(map);
+  Ok(())
+}
+
+/// The name and email to show for these, by the mailmap read (`read_mailmap`).
+fn mapped<'a>(name: &'a str, email: &'a str) -> (&'a str, &'a str) {
+  match MAILMAP.get() {
+    Some(map) => map.map(name, email),
+    None => (name, email),
+  }
+}
+
 /// A date as `git log` prints it by default, in the zone it was made in.
 fn date(seconds: i64, zone: &str) -> String {
   let sign = if zone.starts_with('-') { -1 } else { 1 };
@@ -4940,7 +5053,8 @@ fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
     if parents.len() > 1 {
       text.push_str(&format!("Merge: {}\n", short(&parents)));
     }
-    text.push_str(&format!("Author: {} <{}>\nDate:   {}\n\n", author.0, author.1, date(author.2, author.3)));
+    let (name, email) = mapped(author.0, author.1);
+    text.push_str(&format!("Author: {name} <{email}>\nDate:   {}\n\n", date(author.2, author.3)));
     // Each line of the message indented, with its tabs to every eighth column of it, as Git's
     // default format shows them (sixteenth round: printed as they were).
     for line in said.message.trim_end_matches(GIT_BLANK).lines() {
@@ -5066,6 +5180,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let all = args;
   let args = before_dashes(all);
   format_spoken(&repo.ws.root, args)?;
+  read_mailmap(&repo.ws.root, "log")?;
   let format = format_of(args);
   let separates = format_separates(args);
   // As newer Git reads a count (`strtol_i`, mizchi/newvcs#16): a whole number that fits an int,
@@ -5281,6 +5396,7 @@ fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
 /// has is the commit's. The diff is Git's choice among equally short ones, without the common
 /// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
 fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
+  read_mailmap(&repo.ws.root, "blame")?;
   let mut ranges = Vec::new();
   let mut it = args.iter();
   while let Some(&arg) = it.next() {
@@ -5443,8 +5559,8 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let oid = repo.git_oid(id)?;
     let (_, rest) = Commit::told(&mut repo.store, id)?;
     let author = told(&rest).author;
-    let (name, _, seconds, zone) = who(&author);
-    said.insert(*id, (oid, name.to_string(), iso_date(seconds, zone)));
+    let (name, email, seconds, zone) = who(&author);
+    said.insert(*id, (oid, mapped(name, email).0.to_string(), iso_date(seconds, zone)));
   }
   let widest = said.values().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
   // Names are padded to the longest as Git's `printf` pads them: by bytes. The line number's
@@ -6420,6 +6536,7 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
   // tag, was shown under one).
   let args = before_dashes(all);
   format_spoken(&repo.ws.root, args)?;
+  read_mailmap(&repo.ws.root, "show")?;
   // With no `--`, a name that is no revision but a file is a path (twentieth round: `show a`).
   // Otherwise a name is taken for a revision, so that what is wrong with it is said as it is.
   let names = positional("show", all);
