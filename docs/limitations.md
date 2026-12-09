@@ -382,18 +382,47 @@
   `user.*`), what to leave out (`core.excludesFile`), line endings
   (`core.autocrlf`, `core.eol`), the first branch's name, aliases,
   `core.hooksPath`, `commit.cleanup`, `merge.ff`, `pull.ff` and
-  `pull.rebase` set false; `core.fileMode` only from the environment, as
+  `pull.rebase` set false, `merge.suppressDest`, `core.commentChar` (one
+  ASCII character: in the message a stopped merge leaves, with a scissors
+  line under `commit.cleanup=scissors`, and in what `tag -a -m` strips),
+  and of what is printed `core.quotePath`, `diff.noprefix`, `status.short`,
+  `status.branch`, `status.showUntrackedFiles=no` and `advice.statusHints`;
+  `core.fileMode` only from the environment, as
   the repository's own file, where Git writes it true, says over the
-  user's. Configuration that changes what Git commits, or whether it
+  user's. It reads the configuration as Git's own parser does, and dies
+  of what Git dies of (a line it cannot read, a value missing where Git
+  needs one, an include too deep, a bad `GIT_CONFIG_COUNT` or
+  `GIT_CONFIG_PARAMETERS`) with Git's message and exit 128, before the
+  command does anything; a merge driver set without a value is died of
+  where Git dies of it, when the merge first merges a content. An identity
+  is made up only where Git makes one up (none for the other side when
+  `author.*` or `committer.*` is set), and a name or message that is not
+  UTF-8 is taken as Latin-1, with Git's warning. `GIT_CEILING_DIRECTORIES`
+  is read. Configuration that changes what Git commits, or whether it
   does, and that nv does not speak, refuses a command it bears on (exit
   125, nothing changed): `commit.gpgSign` (a commit, a merge that makes
-  one), `tag.gpgSign` (a tag made), `i18n.commitEncoding` other than
+  one), `tag.gpgSign` (a tag made), `tag.forceSignAnnotated` (a tag made
+  with `-m` and without `-a`), `core.ignoreCase` true on a file system that
+  tells case apart (any command that looks at the files), `i18n.commitEncoding` other than
   UTF-8, `merge.log` or `merge.summary` and `merge.conflictStyle` other
   than `merge` (a merge that makes a commit or stops), `merge.verifySignatures`
   (a merge or pull), `commit.cleanup=verbatim` or `strip` with a comment
   character Git chooses (`auto`), `pull.rebase` or `branch.<name>.rebase`
   set to rebase (a pull without `--no-rebase`), and `core.symlinks` false
-  (any command that looks at or writes the files). An alias is expanded as Git expands one (its words,
+  (any command that looks at or writes the files). So does configuration
+  that changes what Git prints, where it would: `diff.renames`,
+  `status.renames` or `merge.renames` other than true, `diff.mnemonicPrefix`,
+  `core.abbrev` other than `auto`, `log.abbrevCommit` and `format.pretty`
+  (a log or show without a format), `log.decorate` other than `auto` or
+  off, `log.date`, `log.showRoot` false, `diff.statGraphWidth`, `color.ui`,
+  `color.diff` or `color.status` set to `always`, `status.showUntrackedFiles`
+  other than `no` and `normal`, and `diff.external`; and so do the
+  variables `GIT_INDEX_FILE` (a command that reads or writes the index),
+  `GIT_LITERAL_PATHSPECS` and `GIT_NOGLOB_PATHSPECS` (a path with a
+  pattern's characters in it), `GIT_ICASE_PATHSPECS` (any path),
+  `GIT_DIFF_OPTS` (a patch) and `GIT_EXTERNAL_DIFF` (`diff`). Git's
+  warning of a `.gitattributes` line whose name is no attribute's is not
+  printed. An alias is expanded as Git expands one (its words,
   another alias, a line for the shell after `!`), from what `nv git config
   alias.<name>` set or else from the user's configuration, and never in
   place of a command of Git's own (#37). It runs no hooks: where

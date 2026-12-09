@@ -9,6 +9,12 @@
 //! count that is no number were all read past; and a key on its section's line, the old
 //! `[section.sub]` form, a byte order mark, a tab before a subsection were not read).
 
+/// What is handed each entry of a file: its key, its value (none where it has no `=`) and its line.
+pub type Each<'a> = dyn FnMut(&str, Option<&[u8]>, usize) -> Result<(), Stop> + 'a;
+
+/// A key and its value as the environment gives them (none where it gives no `=`).
+pub type Pair = (Vec<u8>, Option<Vec<u8>>);
+
 /// Why reading stopped.
 #[derive(Debug, PartialEq)]
 pub enum Stop {
@@ -180,7 +186,7 @@ fn section(s: &mut Source, name: &mut Vec<u8>) -> Result<(), ()> {
 /// The entries of a configuration file's bytes, each handed to `each` in order with its key, its
 /// value and its line. Where `each` fails, reading stops as it does in Git: an error of the entry
 /// is a bad line there.
-pub fn parse(bytes: &[u8], each: &mut dyn FnMut(&str, Option<&[u8]>, usize) -> Result<(), Stop>) -> Result<(), Stop> {
+pub fn parse(bytes: &[u8], each: &mut Each<'_>) -> Result<(), Stop> {
   // A byte order mark is passed over; part of one is no configuration.
   let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
   let mut s = Source { bytes, at: 0, eof: false, line: 1 };
@@ -307,7 +313,7 @@ fn dequoted(text: &[u8]) -> Option<(Vec<u8>, Option<&[u8]>)> {
 /// The pairs `GIT_CONFIG_PARAMETERS` holds, as Git's `parse_config_env_list` reads them: each
 /// quoted as the shell quotes, `'<key>'='<value>'` (`'<key>'=` for a key with no value), or the
 /// older `'<key>=<value>'` (`'<key>'` alone for no value). The keys are as given.
-pub fn parameters(text: &[u8]) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, EnvError> {
+pub fn parameters(text: &[u8]) -> Result<Vec<Pair>, EnvError> {
   const BOGUS: &str = "bogus format in GIT_CONFIG_PARAMETERS";
   let mut out = Vec::new();
   let mut cur = Some(text);
@@ -521,6 +527,6 @@ mod tests {
     assert_eq!(latin1_fixed(b"caf\xe9"), ("caf\u{e9}".to_string(), true));
     assert_eq!(latin1_fixed(b"\xff\xfe"), ("\u{ff}\u{fe}".to_string(), true));
     assert_eq!(latin1_fixed("é".as_bytes()), ("é".to_string(), false));
-    assert_eq!(latin1_fixed("\u{fffe}".as_bytes()).1, true);
+    assert!(latin1_fixed("\u{fffe}".as_bytes()).1);
   }
 }

@@ -387,10 +387,10 @@ fn read_config(root: &Path, strict: bool, for_remotes: bool) -> (Vec<ConfigEntry
       }
     }
   }
-  if failed.is_none() || !strict {
-    if let Err(why) = reading.environment() {
-      failed = failed.or(Some(why));
-    }
+  if (failed.is_none() || !strict)
+    && let Err(why) = reading.environment()
+  {
+    failed = failed.or(Some(why));
   }
   (reading.files, reading.env, failed)
 }
