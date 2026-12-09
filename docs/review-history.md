@@ -4119,3 +4119,51 @@ a twin directory):
   changed. A snapshot that finds nothing new now saves the index with the note and lets the note
   go (`a_commit_after_a_killed_snapshot_and_nothing_new_leaves_nothing_changed`); 0 of 40 runs
   failed after.
+
+## The twenty-ninth round
+
+The reviewer who had the server's address and nothing else, against `cf dev` on a 4-core Linux
+VM. What they found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed. The numbers are `cf dev` on that VM, with the server before and after
+each run fresh, and `workerd`'s peak resident memory over what it held before the request.
+
+The server:
+
+- **One `fetch/trees` naming one id handed back every directory below it.** The round before
+  bounded the ids a read names, not what one id expands to: a directory with 50,101 directories
+  below it, asked for twice at once by a key that may only read, took 11.9 s each and held a
+  `refs` of the same repository 4.0 s. The answer now stops after 4,096 directories, or 8 MiB
+  past the first, a level at a time, and the client asks again for the directories it still
+  lacks: 1.7 s each, and `refs` waited 0.5 s (`a read hands back at most 4,096 directories, and
+  what is below them is asked for in another`;
+  `a_linked_directory_of_more_directories_than_one_answer_holds_comes_whole`).
+- **An adoption of 20 to 31 MiB of directories was refused with workerd's words.** The
+  directories crossed to the repository's object as objects of their entries, two to three
+  times their bytes serialized, past the 32 MiB workerd lets cross. They cross now as bytes and
+  numbers, in parts of 4 MiB, those below first, each part one step of the repository; a tree
+  object of more than 31 MiB is refused (413). 31 MiB takes 23 s; 16 MiB 9.7–10.6 s, where one
+  step took 8.0–8.8 s (`an adoption of as many directories as a request may carry is taken`).
+- **Answers of commits were made whole before a byte went.** An answer to `since` of 16 commits
+  of 1 MiB (30 MiB of JSON) took 402 MB more and 1.8 s; one commit of a 30 MiB message (60 MiB of
+  JSON) 213 MB and 2.5 s; a push of 80,000 small commits 859 MB, each commit a value of its own
+  as it crossed, held decoded on both sides, and handed back to the writer that had sent it.
+  `since` and a push's answer now ask the repository for 1 MiB of commits at a time and write the
+  JSON as it is read; a push's commits cross as one value of their bytes, and those it landed as
+  sent are answered with their ids alone: 56 MB and 0.4 s, 121 MB and 0.3 s, and for a push of
+  4,096 commits 76 MB where it was 109 MB (`an answer to since is made as it is read, from pages
+  of a megabyte`; `a push hands its commits to the object as one value, and is not answered with
+  them`). A push carries 4,096 commits at most, refused (413) before its body is read, and the
+  client refuses to send more and says how to make them fewer
+  (`a push carries 4,096 commits at most, said as a whole number, and more is refused before its
+  body is read`; `a_push_of_more_commits_than_a_server_takes_is_refused_before_anything_is_sent`).
+  A large message still costs about its size several times (`docs/limitations.md`).
+- **Reads of large commits held the repository.** Four `since` of the 30 MiB answer at once held
+  a `refs` of the same repository for 6.2 s; two of the 60 MiB one, 5.1 s. With the answer made a
+  page of 1 MiB at a time, other requests go between: 0.5 s for both.
+- **What a read named was taken loosely.** `commits=1.0` was taken for one commit; a line of
+  `fetch/objects` or `fetch/trees` that was not 64 hex digits was passed over, as if it named
+  nothing the repository had; a `locate` body not a whole number of ids was cut. Each is
+  refused (400) now (`an id a read names is 64 hex digits, or 32 bytes, and anything else is
+  refused, not passed over`). A push sent again with `after=` past where it landed is answered
+  as `since` is from there, with nothing: that is what is after it, and it is written down in
+  `docs/server.md`.

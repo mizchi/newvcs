@@ -683,6 +683,8 @@
     steps of 2,048 trees, each list asked for in parts of 4,096, was
     tried and not kept: the request took 49 s, and reads still waited
     up to 8.3 s, as above.
+    The twenty-ninth round takes them in parts of 4 MiB, for workerd's
+    bound on what crosses to the object; see below.
   - `nv git add` refuses a directory named `.gitattributes` or
     `.gitmodules` (`.gitattributes/in.txt`, `lib/.gitmodules/m`), with
     Git's "invalid path", and adds nothing of what it was asked to. Git
@@ -697,3 +699,30 @@
   - A `merge=union` path where both sides added lines next to one
     neither touched can have that line twice, as Git's union merge has
     it.
+
+- What the twenty-ninth round left as it is (measured on `cf dev`, a
+  4-core Linux VM):
+  - A push carries 4,096 commits at most. The client refuses a push of
+    more before it sends anything, and says how to make them fewer
+    (`nv git reset --soft` of the newest and one commit of them); it does
+    not split the push, which lands whole or not at all. A workspace
+    that made more than 4,096 commits since it last pushed has to.
+  - A directory whose tree object is more than 31 MiB (some 650,000
+    entries with names of ten bytes) cannot be handed over: workerd does not let
+    more than 32 MiB cross to the object in one call.
+  - `adopt/trees` of more than 4 MiB is taken in parts, one step of the
+    repository each, and costs about 0.25 s more for each part than one
+    step did: 16 MiB of directories took 9.7–10.6 s, where one step took
+    8.0–8.8 s. Reads of the same repository still waited for most of it
+    on `cf dev` (4.5 s during 16 MiB, 13 s during 31 MiB), longer than
+    any part takes, as in the twenty-eighth round, for a reason not found;
+    on `cf dev` the Worker and every object share one process.
+  - A large commit costs the Worker about its own size several times
+    while it is answered: one commit of a 30 MiB message, answered by
+    `since` as 60 MiB of JSON, took `workerd` (the object included) 121
+    MB more, where a deployed Worker has 128 MB. nv makes the commit its
+    writer asks for, whatever the message, and the server does not bound
+    a message apart from the 32 MiB of a push's body.
+  - A `fetch/trees` answers with 4,096 directories or 8 MiB at most, and
+    a client that wants a directory of more asks again for what it
+    lacks: a linked directory of 5,000 directories is two requests.
