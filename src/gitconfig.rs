@@ -400,6 +400,134 @@ pub fn count(text: &str) -> Result<usize, EnvError> {
   Ok(n as usize)
 }
 
+/// Why Git could not read a number (`die_bad_number`): its words for it.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum BadNumber {
+  InvalidUnit,
+  OutOfRange,
+}
+
+impl BadNumber {
+  pub fn said(self) -> &'static str {
+    match self {
+      BadNumber::InvalidUnit => "invalid unit",
+      BadNumber::OutOfRange => "out of range",
+    }
+  }
+}
+
+/// `strtoimax(text, &end, 0)` as C reads it: leading white space, a sign, `0x` for hexadecimal
+/// and a leading `0` for octal; the number (none where there are no digits, `Err` where it does
+/// not fit) and what follows it.
+type Strtoimax<'a> = (Option<Result<i128, ()>>, &'a [u8]);
+fn strtoimax(text: &[u8]) -> Strtoimax<'_> {
+  let mut at = text.iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)).count();
+  let negative = match text.get(at) {
+    Some(b'-') => {
+      at += 1;
+      true
+    }
+    Some(b'+') => {
+      at += 1;
+      false
+    }
+    _ => false,
+  };
+  let (radix, start) = match (text.get(at), text.get(at + 1), text.get(at + 2)) {
+    (Some(b'0'), Some(b'x' | b'X'), Some(c)) if c.is_ascii_hexdigit() => (16, at + 2),
+    (Some(b'0'), ..) => (8, at),
+    _ => (10, at),
+  };
+  let len = text[start..].iter().take_while(|c| (**c as char).is_digit(radix)).count();
+  if len == 0 {
+    return (None, text);
+  }
+  let mut n: i128 = 0;
+  let mut over = false;
+  for &c in &text[start..start + len] {
+    n = n * radix as i128 + (c as char).to_digit(radix).unwrap_or(0) as i128;
+    if n > i64::MAX as i128 + 1 {
+      over = true;
+      n = i64::MAX as i128 + 1;
+    }
+  }
+  let n = if negative { -n } else { n };
+  let fits = !over && n >= i64::MIN as i128 && n <= i64::MAX as i128;
+  (Some(if fits { Ok(n) } else { Err(()) }), &text[start + len..])
+}
+
+/// `get_unit_factor`: nothing, or `k`, `m` or `g` in either case.
+fn unit_factor(end: &[u8]) -> Option<i128> {
+  match end.to_ascii_lowercase().as_slice() {
+    b"" => Some(1),
+    b"k" => Some(1 << 10),
+    b"m" => Some(1 << 20),
+    b"g" => Some(1 << 30),
+    _ => None,
+  }
+}
+
+/// A number as Git's `git_parse_signed` reads one, within `max` either way (`git_config_int` is
+/// within an `int`): a unit after it multiplies it, and anything else after it is no number.
+pub fn parse_signed(value: &[u8], max: i64) -> Result<i64, BadNumber> {
+  if value.is_empty() {
+    return Err(BadNumber::InvalidUnit);
+  }
+  let (n, end) = strtoimax(value);
+  let n = match n {
+    None => return Err(BadNumber::InvalidUnit),
+    Some(Err(())) => return Err(BadNumber::OutOfRange),
+    Some(Ok(n)) => n,
+  };
+  let factor = unit_factor(end).ok_or(BadNumber::InvalidUnit)?;
+  let n = n * factor;
+  if n > max as i128 || n < -(max as i128) - 1 {
+    return Err(BadNumber::OutOfRange);
+  }
+  Ok(n as i64)
+}
+
+/// A number as Git's `git_parse_unsigned` reads one, at most `max`: no minus sign anywhere.
+pub fn parse_unsigned(value: &[u8], max: u64) -> Result<u64, BadNumber> {
+  if value.is_empty() || value.contains(&b'-') {
+    return Err(BadNumber::InvalidUnit);
+  }
+  let (n, end) = strtoimax(value);
+  let n = match n {
+    None => return Err(BadNumber::InvalidUnit),
+    Some(Err(())) => return Err(BadNumber::OutOfRange),
+    Some(Ok(n)) => n,
+  };
+  let factor = unit_factor(end).ok_or(BadNumber::InvalidUnit)?;
+  if n * factor > max as i128 {
+    return Err(BadNumber::OutOfRange);
+  }
+  Ok((n * factor) as u64)
+}
+
+/// `git_parse_maybe_bool_text`: no value is true, an empty one false, and `true`, `yes`, `on`,
+/// `false`, `no` and `off` in any case; anything else is none of these.
+pub fn bool_text(value: Option<&[u8]>) -> Option<bool> {
+  let Some(value) = value else { return Some(true) };
+  if value.is_empty() {
+    return Some(false);
+  }
+  let is = |words: &[&str]| words.iter().any(|word| value.eq_ignore_ascii_case(word.as_bytes()));
+  if is(&["true", "yes", "on"]) {
+    Some(true)
+  } else if is(&["false", "no", "off"]) {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// `git_parse_maybe_bool`: as `bool_text`, or a number as `git_config_int` reads it, true where
+/// it is not nought (`0k` is false, `1k` true).
+pub fn maybe_bool(value: Option<&[u8]>) -> Option<bool> {
+  bool_text(value).or_else(|| value.and_then(|value| parse_signed(value, i32::MAX as i64).ok()).map(|n| n != 0))
+}
+
 /// Git's `find_invalid_utf8`: where the first byte is that does not begin a character UTF-8 may
 /// have, as Git holds it (no surrogates, nothing past U+10FFFF, no non-characters).
 fn invalid_utf8(bytes: &[u8]) -> Option<usize> {
@@ -530,6 +658,34 @@ mod tests {
     assert_eq!(canonical_key(b"Merge.MF.Driver").unwrap(), "merge.MF.driver");
     assert_eq!(canonical_key(b"username"), Err("key does not contain a section: username".to_string()));
     assert_eq!(canonical_key(b"a.1b"), Err("invalid key: a.1b".to_string()));
+  }
+
+  #[test]
+  fn numbers_and_booleans_are_read_as_git_reads_them() {
+    let int = |text: &str| parse_signed(text.as_bytes(), i32::MAX as i64);
+    assert_eq!(int("0k"), Ok(0));
+    assert_eq!(int("1k"), Ok(1024));
+    assert_eq!(int("1G"), Ok(1 << 30));
+    assert_eq!(int("0x10"), Ok(16));
+    assert_eq!(int("010"), Ok(8));
+    assert_eq!(int(" +1"), Ok(1));
+    assert_eq!(int("-1"), Ok(-1));
+    assert_eq!(int("2147483647"), Ok(i32::MAX as i64));
+    for bad in ["", "08", "1 ", "0kb", " true", "0x", "k"] {
+      assert_eq!(int(bad), Err(BadNumber::InvalidUnit), "{bad:?}");
+    }
+    for big in ["2147483648", "3000000000", "2g", "99999999999999999999999"] {
+      assert_eq!(int(big), Err(BadNumber::OutOfRange), "{big:?}");
+    }
+    assert_eq!(parse_unsigned(b"1k", u64::MAX), Ok(1024));
+    assert_eq!(parse_unsigned(b"-0", u64::MAX), Err(BadNumber::InvalidUnit));
+    let b = |text: &str| maybe_bool(Some(text.as_bytes()));
+    assert_eq!(
+      (b("0k"), b("1k"), b("Yes"), b(""), b("00"), b("0x0")),
+      (Some(false), Some(true), Some(true), Some(false), Some(false), Some(false))
+    );
+    assert_eq!((b("true "), b(" true"), b("08"), b("bogus"), b("3000000000")), (None, None, None, None, None));
+    assert_eq!(maybe_bool(None), Some(true));
   }
 
   #[test]

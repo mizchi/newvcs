@@ -398,7 +398,11 @@
   it: in the message a stopped merge leaves, with a scissors line under
   `commit.cleanup=scissors`, and in what `tag -a -m` strips),
   and of what is printed `core.quotePath`, `diff.noprefix`, `status.short`,
-  `status.branch`, `status.showUntrackedFiles=no` and `advice.statusHints`;
+  `status.branch`, `status.showUntrackedFiles=no`, `advice.statusHints`,
+  `status.displayCommentPrefix`, `diff.context`, `diff.interHunkContext`,
+  `merge.stat` (and its older name `merge.diffstat`), `advice.implicitIdentity`
+  and the names `.mailmap` and `mailmap.file` give (in `log`, `show` and
+  `blame`; `log.mailmap` false turns them off);
   `core.fileMode` only from the environment, as
   the repository's own file, where Git writes it true, says over the
   user's. It reads the configuration as Git's own parser does, and dies
@@ -420,19 +424,26 @@
   than `merge` (a merge that makes a commit or stops), `merge.verifySignatures`
   (a merge or pull), `commit.cleanup=verbatim` or `strip` with a comment
   character Git chooses (`auto`), `pull.rebase` or `branch.<name>.rebase`
-  set to rebase (a pull without `--no-rebase`), and `core.symlinks` false
+  set to rebase (a pull without `--no-rebase`), `merge.autoStash` (a
+  merge with changes to set aside), and `core.symlinks` false
   (any command that looks at or writes the files). So does configuration
   that changes what Git prints, where it would: `diff.renames`,
   `status.renames` or `merge.renames` other than true, `diff.mnemonicPrefix`,
   `core.abbrev` other than `auto`, `log.abbrevCommit` and `format.pretty`
   (a log or show without a format), `log.decorate` other than `auto` or
-  off, `log.date`, `log.showRoot` false, `diff.statGraphWidth`, `color.ui`,
-  `color.diff` or `color.status` set to `always`, `status.showUntrackedFiles`
-  other than `no` and `normal`, and `diff.external`; and so do the
+  off, `log.date`, `log.showRoot` false, `diff.statGraphWidth`,
+  `diff.statNameWidth`, `diff.orderFile`, `log.follow` (a log or show of
+  one file), `mailmap.blob`, `color.ui`, `color.diff`, `color.status` or
+  `color.branch` set to `always`, `tag.sort` and `branch.sort` other than
+  `refname`, `column.ui`, `column.branch`, `column.tag` and `column.status`
+  set to lay out in columns (a listing, or a status with untracked files),
+  `status.showUntrackedFiles` other than `no` and `normal`, and
+  `diff.external`; and so do the
   variables `GIT_INDEX_FILE` (a command that reads or writes the index),
   `GIT_LITERAL_PATHSPECS` and `GIT_NOGLOB_PATHSPECS` (a path with a
   pattern's characters in it), `GIT_ICASE_PATHSPECS` (any path),
-  `GIT_DIFF_OPTS` (a patch) and `GIT_EXTERNAL_DIFF` (`diff`). Git's
+  `GIT_DIFF_OPTS` (a patch), `GIT_EXTERNAL_DIFF` (`diff`) and
+  `GIT_PAGER_IN_USE` (what Git colours or decorates for its pager). Git's
   warning of a `.gitattributes` line whose name is no attribute's is not
   printed. An alias is expanded as Git expands one (its words,
   another alias, a line for the shell after `!`), from what `nv git config

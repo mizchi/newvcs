@@ -828,6 +828,19 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("merge.summary", "3"), "merge -q --no-edit side"),
     (("merge.conflictStyle", "diff3"), "merge -q --no-edit side"),
     (("merge.verifySignatures", "true"), "merge -q --no-edit side"),
+    (("merge.autoStash", "true"), "merge -q --no-edit side"),
+    (("mailmap.blob", "HEAD:.mailmap"), "log -1"),
+    (("tag.sort", "-refname"), "tag"),
+    (("branch.sort", "version:refname"), "branch"),
+    (("column.ui", "always"), "branch"),
+    (("column.tag", "column"), "tag -l"),
+    (("color.branch", "always"), "branch"),
+    (("column.status", "always"), "status"),
+    (("diff.orderFile", "order"), "diff --name-status HEAD~1"),
+    (("log.follow", "true"), "log --oneline -- f"),
+    (("log.follow", "yes"), "show HEAD -- f"),
+    (("diff.statNameWidth", "3"), "diff --stat"),
+    (("diff.statNameWidth", "3"), "merge -q --no-edit side"),
     (("core.symlinks", "false"), "status"),
     (("core.symlinks", "false"), "switch -q side"),
     (("commit.cleanup", "verbatim"), "commit -q -a -m x"),
@@ -856,13 +869,40 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(config.0), "{config:?} {command}: {said}");
     assert_eq!(state(), before, "{config:?} {command} changed something");
   }
+  // Git colours and decorates what it prints for the pager it started, which it tells by
+  // GIT_PAGER_IN_USE (thirtieth round: nv printed it plain).
+  for (command, config) in [
+    ("log --oneline", None),
+    ("diff", None),
+    ("status --short", None),
+    ("diff", Some(("color.diff", "auto"))),
+    ("log -1", Some(("color.ui", "never"))),
+  ] {
+    let out = sh(&format!("cd w && GIT_PAGER_IN_USE=true $NV git {command}"), &config.into_iter().collect::<Vec<_>>());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{command} {config:?}: {said}");
+    assert!(said.contains("not supported") && said.contains("GIT_PAGER_IN_USE"), "{command}: {said}");
+  }
+  let plain = sh(
+    "cd w && GIT_PAGER_IN_USE=1 $NV git diff --stat && GIT_PAGER_IN_USE=1 $NV git status --porcelain \
+     && GIT_PAGER_IN_USE=1 $NV git log -1 --format=%s && GIT_PAGER_IN_USE=0 $NV git log -1 --oneline",
+    &[("color.ui", "false")],
+  );
+  assert!(plain.status.success(), "{plain:?}");
   // Where nothing it says bears on the command, the command goes ahead.
   let signed = [("commit.gpgSign", "true")];
   let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
   assert_eq!(String::from_utf8_lossy(&forward.stdout), "three\n", "{forward:?}");
   let listed = sh(
-    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h",
-    &[("tag.gpgSign", "true"), ("core.symlinks", "true"), ("diff.renames", "true"), ("core.abbrev", "auto"), ("color.ui", "auto")],
+    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h && $NV git log --format=%h -- f g",
+    &[
+      ("tag.gpgSign", "true"),
+      ("core.symlinks", "true"),
+      ("diff.renames", "true"),
+      ("core.abbrev", "auto"),
+      ("color.ui", "auto"),
+      ("log.follow", "true"),
+    ],
   );
   assert!(listed.status.success(), "{listed:?}");
   // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.

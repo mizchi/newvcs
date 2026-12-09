@@ -4369,3 +4369,75 @@ Found on macOS in CI:
   refuses and names the byte, writing nothing. A record cut short is cut as before
   (`whole_records_behind_a_damaged_length_are_not_cut_away_as_a_torn_end`; the test that flips
   bits of the store, `what_a_reviewer_broke_in_a_fourth_round_stays_fixed`, met it on one run).
+
+### The nv git twin (thirtieth round)
+
+A reviewer ran `nv git` against real Git 2.43 in a twin directory, with Git's configuration as a
+user's files and the environment give it, and kept a reproduction of each difference. What they
+found, each with a case or a test that failed first, or written down where it is not fixed.
+
+Line endings and the index (cases 136, 138 and 139):
+
+- `crlf`, Git's older spelling of `text`, was passed over, and a file under `crlf` was stored
+  with its CRLF. It is read as Git's `convert_attrs` reads it, where `text` says nothing Git
+  understands; `text=input` with `eol=crlf` is CRLF, as in Git.
+- A staged CRLF file moved with `mv` under a rule that converts it was `AM` where Git said `A`,
+  and `commit -a` committed the converted content where Git committed what was staged. `mv`
+  carries what `add` read the file as to the new name, as Git's `rename_index_entry_at` does.
+- A rule taken away after `status` had looked at a staged file made it modified; `status` and
+  `diff` now take a staged file's times anew where they find it as staged, as Git writes its
+  refreshed index. Git decides by the second of a ctime where nv decides by the nanosecond;
+  that is written down in `docs/git.md`.
+
+The configuration (cases 137, 140 to 143):
+
+- `core.excludesFile = ~//excl` was `/excl`; `~user` was not read; a home Git cannot find, an
+  include that is a directory and an empty include path were passed over. Paths are read as
+  Git's `interpolate_path` reads them, and nv dies of what Git dies of before it does anything;
+  an excludes file that is a directory is Git's fatal error in `status` and `add` and refused in
+  the other commands that look at files.
+- Values Git cannot read (`bogus` as a boolean, `3000000000` as a number, `GIT_CONFIG_NOSYSTEM`
+  of a word) were taken or passed over; `0k` was true. Booleans and numbers are read as Git's
+  `git_parse_maybe_bool` and `git_parse_signed` read them, and a value of a key Git reads as a
+  boolean, a number or one of some words is died of, with Git's words, in the commands that read
+  it (`CHECKED` in `src/git.rs`). `status.showUntrackedFiles` is read as Git 2.46 and later read
+  it, a boolean among its words (case 141, which needs Git 2.56).
+- `merge.stat` and `merge.diffstat` false were passed over; they are read. `merge.autoStash` with
+  changes to set aside is refused (125), not answered with Git's words for local changes.
+- `init` read `init.defaultBranch` from the directory it ran in, so that an `includeIf
+  "gitdir:…"` for the repository it makes was not seen.
+
+What is printed (cases 144 to 151, and
+`configuration_nv_does_not_speak_is_refused_with_nothing_changed`):
+
+- A message of a form feed was taken for empty; to Git a blank is a space, a tab, a line feed or a
+  carriage return (case 144).
+- `.mailmap` and `mailmap.file` were not read; `log`, `show` and `blame` now show what they map
+  an author to, `log.mailmap` false turns it off, and `mailmap.blob` is refused (case 145).
+- `status.displayCommentPrefix` is spoken (case 146). `tag.sort` and `branch.sort` other than
+  `refname`, `column.*` that lays out in columns, and `color.branch=always` are refused where
+  they bear.
+- `diff.context` and `diff.interHunkContext` are spoken (case 147); `diff.orderFile`,
+  `diff.statNameWidth`, `log.follow` (a log or show of one file) and `GIT_PAGER_IN_USE` (where
+  Git colours or decorates for its pager) are refused.
+- A stat's names and blame's authors were padded by characters; they are padded by the columns
+  Git gives them, a mark that combines none and a wide character two (case 148), and a name too
+  long for its column is cut by columns as Git 2.56 cuts it (case 149, which needs Git 2.56;
+  2.43 cut bytes). The tables are made from Unicode 15.1 by Git's rule; a character newer than
+  that is one column to nv (`docs/git.md`).
+- Where the committer's address was given nowhere, Git prints ` Committer:` and advice under the
+  commit, and nv printed neither (case 150).
+- `checkout -b feat/x HEAD` with a branch `feat` names the files that differ before Git's error,
+  as Git does; from another commit, where Git has moved the files before it fails, nv still
+  moves nothing (case 151, `docs/git.md`).
+
+Not changed:
+
+- `blame`'s column for a boundary's `^`, and the score of a rename of short files with no last
+  line feed: the reviewer's Git 2.43 and nv differ where nv follows Git 2.56, checked against
+  2.56's `builtin/blame.c` and `diffcore-delta.c`; case 122 holds nv to 2.56.
+- Two failed merges, where nv is the safer side: Git 2.43 removes an untracked file standing
+  where a tracked directory was when a merge is refused for an untracked file the other side
+  adds, and under `core.autocrlf=input` writes a CRLF file staged as new back with LF as it puts
+  back what it set aside. nv leaves the user's files (`docs/git.md`).
+- The `commit -m` value ending in `m` (case 135) was fixed before this round's fixes.
