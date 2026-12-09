@@ -10,6 +10,9 @@
 # the other. A fix a configuration cannot reach is named on a line `\* Unexposed: <fix> ...` of
 # it, with the reason, and has to break nothing.
 #
+# `Fork` (mizchi/newvcs#83) is run with "held-by-ref", as nv has it since b7d911a; without the
+# fixes means without that one (`\* Before:`), where `WayOn` is broken.
+#
 # The configurations are larger than idealis's built-in search bounds and its default IR take.
 # This was run with a local build of idealis that reads them from the environment
 # (IDEALIS_IR=2, IDEALIS_MAX_STATES, IDEALIS_MAX_WORK as a 64-bit count) and evaluates to a
@@ -24,7 +27,7 @@ tlc() {
     idealis tlc -workers auto -config "$1" MC.tla
 }
 configs="$*"
-[ -n "$configs" ] || configs="Landed Back-amend Back-aside Back-before-sync SameKeys"
+[ -n "$configs" ] || configs="Landed Back-amend Back-aside Back-before-sync SameKeys Fork"
 failed=0
 for name in $configs; do
   out="$(tlc "$name.cfg" 2>&1)"
@@ -33,7 +36,10 @@ for name in $configs; do
     *"Model checking completed. No error has been found."*) echo "ok       $name: $summary" ;;
     *) echo "FAILED   $name: $(printf '%s\n' "$out" | head -1) ($summary)"; failed=$((failed + 1)) ;;
   esac
-  sed 's/^  Fixed = .*/  Fixed = {}/' "$name.cfg" > "$scratch/$name-unfixed.cfg"
+  # Without the fixes: `Fixed = {}`, or what a line `\* Before: <fixes>` names, the fixes nv had
+  # before the bug the configuration was written for.
+  before="$(sed -n 's/^\\\* Before: //p' "$name.cfg")"
+  sed "s/^  Fixed = .*/  Fixed = {$before}/" "$name.cfg" > "$scratch/$name-unfixed.cfg"
   cp MC.tla Sync.tla "$scratch/"
   out="$(cd "$scratch" && tlc "$name-unfixed.cfg" 2>&1)"
   case "$out" in

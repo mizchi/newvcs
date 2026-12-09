@@ -7924,3 +7924,65 @@ fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
   assert_eq!(code, 0, "{done}");
   assert!(done.contains("y\n"), "{done}");
 }
+
+/// mizchi/newvcs#83, found by the thirty-first round and by the model of pushing and syncing
+/// (`formal/sync`, `Fork.cfg`, whose shortest counterexample this is, at depth 19): a push
+/// killed while it waited for its answer leaves a note naming the last commit it carried. That
+/// push was refused (another writer had changed the same line); the sync after it made the
+/// workspace's two commits again on the ref's tip, and settling the file it held out made both
+/// again once more, of which only the last is logged as a commit of the workspace's own. A fork
+/// made then has all of that: the note, the commits, the log. The workspace pushes and hears so;
+/// the fork's commit then does not stand, through commits its log names, on where it last saw the
+/// ref, so its sync asks where it stands, and the answer (its own last commit, on the ref) was
+/// refused as "a commit of its own that no push of it carried", which the note says it is not;
+/// so was its push, and `restore pushed` and `restore before-sync` were refused for the note.
+/// Every way on was refused, for good.
+#[test]
+fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-fork-pushed-remade");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/fork-pushed-remade-{unique}", server.trim_end_matches('/'));
+  let (code, said) = script(
+    &root,
+    &format!(
+      r##"
+      $NV git init -q -b main a && printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n' > a/f.txt && $NV commit a init >/dev/null &&
+      $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 && $NV clone {url} main b >/dev/null 2>&1 &&
+      perl -pi -e 's/^1$/b/' b/f.txt && $NV commit b theirs >/dev/null && $NV push b >/dev/null 2>&1 &&
+      perl -pi -e 's/^1$/A/' a/f.txt && $NV commit a one >/dev/null && perl -pi -e 's/^9$/B/' a/f.txt && $NV commit a two >/dev/null
+      "##
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  // Killed once the server has answered (refused: `b` changed line 1), before it heard so.
+  let (code, said) = script(&root, "NV_DIE_AT=push-unheard $NV push a");
+  assert_eq!(code, 137, "the push is killed where it was meant to be: {said}");
+  assert!(root.join("a/.nv/pushing").exists(), "killed before it heard");
+  // The sync holds line 1 out; settling it to `a`'s own version completes `two` and makes `one`
+  // again with its own version of the file and what the settling brought in.
+  let (code, said) = script(&root, "$NV sync a");
+  assert_eq!(code, 1, "both changed line 1: {said}");
+  let (code, said) = script(&root, "printf 'A\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\nB\\n' > a/f.txt && $NV commit a");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, "$NV fork a c && $NV push a");
+  assert_eq!(code, 0, "{said}");
+  // The ref has the fork's commits as it has them: it finds where it stands and goes on.
+  let (code, said) = script(&root, "$NV sync c");
+  assert_eq!(code, 0, "{said}");
+  let (_, pending) = script(&root, "$NV pending c");
+  assert!(pending.contains("nothing committed here that is not pushed"), "{pending}");
+  let (code, said) = script(&root, "perl -pi -e 's/^5$/C/' c/f.txt && $NV commit c three && $NV push c");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("c/.nv/pushing").exists(), "a push heard back from: {said}");
+  let (code, said) = script(&root, "$NV restore c pushed");
+  assert_eq!(code, 0, "nothing to set aside, and nothing refused: {said}");
+  let (_, log) = script(&root, "cd c && $NV git log --format=%s");
+  assert_eq!(log.lines().collect::<Vec<_>>(), ["three", "two", "one", "theirs", "init"], "{log}");
+  assert_eq!(script(&root, "cat c/f.txt").1, "A\n2\n3\n4\nC\n6\n7\n8\nB\n");
+}
