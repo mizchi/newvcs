@@ -3133,3 +3133,26 @@ fn a_restore_cut_short_is_given_up_by_the_next_command_once_git_moved() {
     assert_eq!(ok(&dir, "tail -1 a.txt"), "agent", "{point}");
   }
 }
+
+/// Thirty-first round: `git rm --cached stamp.txt` and `stamp.txt` in `.gitignore`; `nv status`
+/// and `nv since <dir> base` listed only the `.gitignore`, and `nv commit` then published the
+/// removal of `stamp.txt` as well, as `git status` said it would. What they list is what the
+/// commit publishes.
+#[test]
+fn a_removal_the_commit_publishes_is_listed_before_it() {
+  let dir = adopted("listed-removal");
+  ok(&dir, "echo s > stamp.txt && git add stamp.txt && git commit -q -m stamp && $NV reconcile . >/dev/null");
+  ok(&dir, "git rm -q --cached stamp.txt && echo stamp.txt > .gitignore");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "A .gitignore\nD stamp.txt");
+  assert_eq!(ok(&dir, "$NV since . base"), "A .gitignore\nD stamp.txt");
+  // One whose removal is the user's staging and that the rules do not leave out is not published.
+  ok(
+    &dir,
+    "echo k > kept.txt && git add kept.txt && git commit -q -m kept kept.txt && $NV reconcile . >/dev/null && git rm -q --cached kept.txt",
+  );
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "A .gitignore\nD stamp.txt");
+  ok(&dir, "$NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD --format=%s --name-status"), "agent\n\nA\t.gitignore\nD\tstamp.txt");
+  assert!(dir.join("stamp.txt").exists());
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null; $NV since . base"), "");
+}

@@ -583,6 +583,22 @@ fn run(args: &[String]) -> Result<()> {
         // Where no snapshot changed the path, the last commit has what the last snapshot has.
         listed.entry(path).and_modify(|(n, ..)| *n = now).or_insert((now, old, false));
       }
+      // A file Git's index lets go of and Git's rules leave out is a removal `nv commit` publishes,
+      // whatever nv recorded of it (thirty-first round: it was not listed).
+      let dropped = newvcs::colocated::dropped_in_git(&ws)?;
+      if !dropped.is_empty() {
+        let mut store = Store::open(&ws.store)?;
+        let base = ws.base.map_or(Ok(None), |base| newvcs::commit::root_of(&mut store, &base))?;
+        for path in dropped {
+          let was = match base {
+            Some(tree) => newvcs::manifest::lookup(&mut store, tree, &path)?.filter(|e| !e.is_dir()),
+            None => None,
+          };
+          if was.is_some() {
+            listed.insert(path, (None, was, false));
+          }
+        }
+      }
       // A file Git takes for what its commit has, though its bytes are not the commit's (a clean
       // filter): what a snapshot records of it is the file, and it is nothing to publish.
       let same = if listed.is_empty() && ws.head == ws.base {

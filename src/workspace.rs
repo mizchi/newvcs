@@ -6521,6 +6521,20 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
     then.entry(path.clone()).or_insert(old);
     now.insert(path, new.map(|(mode, bytes)| Entry { mode, id: object_id(Kind::Blob, &bytes) }));
   }
+  // Against the commit, a file Git's index lets go of and its rules leave out is gone: `nv commit`
+  // publishes its removal (thirty-first round: it was not listed).
+  if ws.base == Some(state) {
+    for path in crate::colocated::dropped_in_git(ws)? {
+      let was = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|was| !was.is_dir()),
+        None => None,
+      };
+      if was.is_some() {
+        then.entry(path.clone()).or_insert(was);
+        now.insert(path, None);
+      }
+    }
+  }
   // Against the commit, a file Git takes for the commit's (a clean filter) is not a difference.
   let same = if ws.base == Some(state) { crate::colocated::SameToGit::of(&ws.root) } else { Default::default() };
   let mut out = Vec::new();

@@ -628,7 +628,10 @@ There Git is Git:
   Git's rules leave out (`git rm --cached`, then a line in `.gitignore`)
   is the exception: its removal is published with the rest, as
   `git commit` would publish it, also when it is all there is, and the
-  file stays on disk. The
+  file stays on disk. `nv status` and `nv since <dir> base` list that
+  removal before the commit publishes it (thirty-first round: they did
+  not); to say so they ask Git what is staged, once each time Git's
+  index changes, and note when nothing is. The
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was

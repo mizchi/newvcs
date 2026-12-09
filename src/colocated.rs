@@ -2160,6 +2160,23 @@ fn on_disk(root: &Path, path: &[u8]) -> Option<std::fs::Metadata> {
   std::fs::symlink_metadata(root.join(workspace::to_path(path))).ok()
 }
 
+/// Beside Git, the files whose removal `nv commit` publishes though nv recorded none: their removal
+/// is staged in Git's index (`git rm --cached`), the file is still on disk, and Git's rules leave
+/// it out, as `git commit` would publish it. `status` and `since <dir> base` list them, as the
+/// commit publishes them (thirty-first round: they listed only the `.gitignore` that made the
+/// rule). Git is asked only where its index changed since it last said nothing was staged.
+pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
+  if !shared(&ws.root) {
+    return Ok(Vec::new());
+  }
+  let (_, staged) = staged_in_git(&ws.root)?;
+  let removed: Vec<Vec<u8>> = staged.into_iter().filter(|(status, _)| status == b"D").map(|(_, path)| path).collect();
+  if removed.is_empty() {
+    return Ok(Vec::new());
+  }
+  dropped_from_git(&ws.root, removed)
+}
+
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
 fn dropped_from_git(root: &Path, removed: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
