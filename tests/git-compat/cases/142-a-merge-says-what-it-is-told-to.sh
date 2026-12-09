@@ -1,6 +1,7 @@
 # `merge.stat` false (or its older name `merge.diffstat`) has a merge say nothing of what it
 # brought: the thirtieth round's twin tester found nv printed it all the same. The last of the two
-# set is the one read. `merge.autoStash` with nothing to set aside changes nothing.
+# set is the one read. `merge.autoStash` with nothing to set aside changes nothing. What Git 2.56
+# makes of a value that is no boolean's word is in case 152.
 git init -q -b main repo && cd repo
 seq 1 10 > a && seq 1 10 > b && git add -A && git commit -q -m base && git branch feat
 seq 1 10 | sed s/^2$/main2/ > a && git commit -q -a -m main
@@ -17,7 +18,6 @@ m() { # <key> <value> [<key> <value>]: a merge of feat under them, and the branc
 }
 m merge.stat false
 m merge.diffstat no
-m merge.stat 0k
 m merge.diffstat false merge.stat true
 m merge.stat false merge.diffstat yes
 m merge.autoStash true

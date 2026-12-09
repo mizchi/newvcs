@@ -5012,6 +5012,12 @@ fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if statuses && bool_of("status", "renames").is_some_and(|on| on != Some(true)) {
     return refuse("status.renames is not true".into());
   }
+  // `merge.stat=compact` asks Git 2.56 for a stat that says what was made and removed beside each
+  // name, which nv does not draw.
+  let compact = crate::git::config_last(&root, &["merge.stat", "merge.diffstat"]).is_some_and(|v| v == "compact");
+  if matches!(command, "merge" | "pull") && compact {
+    return refuse("merge.stat is compact".into());
+  }
   if matches!(command, "merge" | "pull") && bool_of("merge", "renames").is_some_and(|on| on != Some(true)) {
     return refuse("merge.renames is not true".into());
   }
@@ -8457,9 +8463,10 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
 
 /// What a merge brought into the branch: the files that changed between where it was and where it is.
 fn brought(repo: &mut Repo, was: Id, now: Id) -> Res<()> {
-  // Not with `merge.stat` (or its older name `merge.diffstat`) false (thirtieth round: printed).
+  // Not with `merge.stat` (or its older name `merge.diffstat`) false (thirtieth round: printed),
+  // read as Git 2.56 reads it: a word of a boolean, and anything else is the stat (`0k` too).
   let stat = crate::git::config_last(&repo.ws.root, &["merge.stat", "merge.diffstat"]);
-  if stat.is_some_and(|value| crate::git::config_bool(&value) == Some(false)) {
+  if stat.is_some_and(|value| crate::gitconfig::bool_text(Some(value.as_bytes())) == Some(false)) {
     return Ok(());
   }
   let (from, to) = (root_of(&mut repo.store, &was)?, root_of(&mut repo.store, &now)?);

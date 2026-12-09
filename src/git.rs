@@ -537,7 +537,10 @@ const RENAMES: ReadAs = ReadAs::WordOrBool(&["copies", "copy"], true);
 /// The keys whose values Git reads as something it dies of where it cannot read it, and the
 /// commands that read each, as Git 2.43 was found to die of `bogus` in each (thirtieth round: nv
 /// went on, and committed): `git_default_config` for every command, the repository's settings,
-/// and what each command reads of its own. `advice.*` is in `ADVICE`.
+/// and what each command reads of its own. `advice.*` is in `ADVICE`. Where Git 2.56 reads a key
+/// otherwise, it is as 2.56 has it: `core.bigFileThreshold` is read only where Git hashes or
+/// diffs a file's content, which depends on what is on disk, and is not here; `merge.stat` and
+/// `merge.diffstat` Git dies of no value of (case 152).
 const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("core.filemode", ReadAs::Bool, Readers::Every),
   ("core.ignorecase", ReadAs::Bool, Readers::Every),
@@ -575,7 +578,6 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("core.compression", ReadAs::Int, Readers::Every),
   ("core.loosecompression", ReadAs::Int, Readers::Every),
   ("core.abbrev", ReadAs::Abbrev, Readers::Every),
-  ("core.bigfilethreshold", ReadAs::Ulong, Readers::Every),
   ("core.deltabasecachelimit", ReadAs::Ulong, Readers::Every),
   ("core.packedgitlimit", ReadAs::Ulong, Readers::Every),
   ("core.packedgitwindowsize", ReadAs::Ulong, Readers::Every),
@@ -636,8 +638,6 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("commit.verbose", ReadAs::BoolOrInt, Readers::Only(&["commit"])),
   ("commit.status", ReadAs::Bool, Readers::Only(&["commit"])),
   ("commit.gpgsign", ReadAs::Bool, Readers::Only(&["commit", "merge", "pull"])),
-  ("merge.stat", ReadAs::Bool, MERGES),
-  ("merge.diffstat", ReadAs::Bool, MERGES),
   ("merge.log", ReadAs::BoolOrInt, MERGES),
   ("merge.autostash", ReadAs::Bool, MERGES),
   ("add.ignoreerrors", ReadAs::Bool, Readers::Only(&["add"])),
@@ -777,8 +777,8 @@ fn checked_as(key: &str, command: &str) -> Option<ReadAs> {
 /// Keys Git reads as text only for some commands.
 fn text_for(command: &str) -> &'static [&'static str] {
   match command {
-    "commit" => &["commit.cleanup", "commit.template", "status.showuntrackedfiles"],
-    "status" => &["status.showuntrackedfiles"],
+    // `status.showUntrackedFiles` with no value is true to Git 2.56, and so `normal` (2.43 died).
+    "commit" => &["commit.cleanup", "commit.template"],
     "merge" | "pull" => &["commit.cleanup", "merge.conflictstyle", "merge.default", "merge.suppressdest"],
     "checkout" | "switch" => &["merge.conflictstyle"],
     "init" | "clone" => &["init.defaultbranch", "init.templatedir"],

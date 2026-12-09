@@ -1,7 +1,8 @@
 # A value Git reads as a boolean or a number is read as Git reads it (`0k` is nought, so false;
 # `1k` is 1024, so true), and one it cannot read it dies of before it does anything, in every
 # command that reads the key: the thirtieth round's twin tester found nv went on, and committed
-# where Git refused. An advice Git does not know is passed over.
+# where Git refused. An advice Git does not know is passed over. What Git 2.56 reads otherwise
+# than 2.43 is in case 152.
 git init -q -b main repo && cd repo
 echo hi > a && echo new > b && echo x > é && git add a
 cfg() { export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$1" GIT_CONFIG_VALUE_0="$2"; }
@@ -38,7 +39,6 @@ t core.safecrlf bogus
 t core.fileMode yess ls-tree HEAD
 t core.abbrev 3 rev-parse --show-toplevel
 t core.abbrev true rev-parse --show-toplevel
-t core.bigFileThreshold -1 rev-parse --show-toplevel
 t core.compression 1x rev-parse --show-toplevel
 t diff.context '' diff --cached
 t diff.context -1 diff --cached
@@ -52,7 +52,6 @@ t push.default bogus rev-parse --show-toplevel
 t branch.autoSetupRebase bogus rev-parse --show-toplevel
 t log.follow bogus log
 t blame.showRoot bogus blame a
-t merge.stat bogus merge main
 t add.ignoreErrors bogus add b
 t commit.status bogus commit -q -m first
 t core.quotePath bogus commit -q -m first
@@ -62,8 +61,6 @@ printf '[diff]\n\tcontext = x\n' > ../cfg
 GIT_CONFIG_GLOBAL=../cfg git diff --cached; echo "context in a file: $?"
 printf '[diff]\n\tcontext\n' > ../cfg
 GIT_CONFIG_GLOBAL=../cfg git diff --cached; echo "context with no value: $?"
-printf '[status]\n\tshowUntrackedFiles\n' > ../cfg
-GIT_CONFIG_GLOBAL=../cfg git status --short; echo "untracked files with no value: $?"
 GIT_CONFIG_NOSYSTEM=junk git status --short; echo "GIT_CONFIG_NOSYSTEM=junk: $?"
 GIT_CONFIG_NOSYSTEM= git status --short; echo "GIT_CONFIG_NOSYSTEM empty: $?"
 GIT_CONFIG_NOSYSTEM=0k git commit -q -m first; echo "GIT_CONFIG_NOSYSTEM=0k: $?"
