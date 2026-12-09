@@ -4177,7 +4177,10 @@ fn what_an_undo_killed_before_it_said_so_kept_has_a_name() {
   let (code, said) = run("w2", "$NV restore . before-sync");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("before-undo"), "{said}");
-  assert_eq!(run("w2", "$NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
+  // It stands on what the undone sync brought: gone back to once a sync has taken that in again.
+  let (code, said) = run("w2", "$NV restore . before-undo");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
   // A name a writer gives is not that one, nor one a file system that folds case takes for it.
   for name in ["before-undo", "BEFORE-UNDO", "Before-Sync", "PUSHED"] {
     let (code, said) = run("w2", &format!("$NV mark . {name}"));
@@ -7587,4 +7590,34 @@ fn a_commit_alike_in_all_but_its_union_lines_is_not_taken_for_ones_own() {
   run("$NV push b >/dev/null 2>&1 && $NV sync a >/dev/null");
   let ref_has = run("cat a/CHANGES.md");
   assert!(ref_has.contains("- a: added the parser") && ref_has.contains("- b: fixed the crash"), "{ref_has}");
+}
+
+/// Thirtieth round: after `nv restore <dir> before-sync`, a state on what the undone sync brought
+/// (a mark taken after it, or `before-undo`, which nv itself names) was gone back to: the ref's
+/// files came back as additions not committed, and the next commit published another writer's
+/// file as this one's. Such a state stands on commits the workspace is no longer on, and is
+/// refused, with the way to it: a sync takes the ref's commits in again, and then it is there.
+#[test]
+fn a_state_on_what_an_undone_sync_brought_is_not_gone_back_to() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("undone-sync-state");
+  assert_eq!(run("w1", "echo a1 > fa && $NV commit . 'adds fa' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "echo b1 > fb && $NV sync . >/dev/null && $NV mark . after-sync >/dev/null && $NV restore . before-sync");
+  assert_eq!(code, 0, "{said}");
+  for name in ["after-sync", "before-undo"] {
+    let (code, said) = run("w2", &format!("$NV restore . {name}"));
+    assert_ne!(code, 0, "{name}: {said}");
+    assert!(said.contains("nv sync <dir>"), "{name}: {said}");
+    assert_eq!(run("w2", "test ! -e fa && cat fb").1, "b1\n", "{name}: nothing was touched");
+  }
+  // Caught up again, the state is somewhere to go, and what it has of the ref is the ref's.
+  let (code, said) = run("w2", "$NV sync . >/dev/null && $NV restore . after-sync >/dev/null && cat fa fb && $NV status .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("a1\nb1\n") && !said.contains(" fa"), "{said}");
+  let (code, pending) = run("w2", "$NV commit . 'adds fb' >/dev/null && $NV pending .");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("fb") && !pending.contains("fa"), "{pending}");
 }

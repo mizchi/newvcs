@@ -4806,6 +4806,34 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         )
       });
     }
+    // A state on what a sync brought, that sync since undone, stands on commits the workspace is
+    // no longer on: the ref's, and its own made again on them. Its files here would be those
+    // commits' changes made again as this workspace's own, and the next commit would publish
+    // another writer's work under this one's name (thirtieth round: a mark taken after the sync,
+    // and `before-undo`, which the undo itself names, were both gone back to).
+    if !passed.is_empty()
+      && let (Some(left), Some(was)) = (Standing::left_at(ws), Standing::kept(ws))
+      && ws.base != Some(left)
+    {
+      let mut brought: std::collections::HashSet<Id> = Default::default();
+      let mut at = Some(left);
+      for _ in 0..65536 {
+        let Some(id) =
+          at.filter(|id| Some(*id) != was.pushed && Some(*id) != was.base && Some(*id) != ws.pushed && !stands_on.contains(id))
+        else {
+          break;
+        };
+        brought.insert(id);
+        at = Commit::parents_of(store, &id)?.first().copied();
+      }
+      if passed.iter().any(|id| brought.contains(id)) {
+        return Err(format!(
+          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+          store.dir.display(),
+          hex(&target)
+        ));
+      }
+    }
     // The commit the state stood on, of those the walk went past: the first that is published,
     // one this workspace committed or one of the ref's as the workspace last saw it. What lies
     // above it are snapshots.
@@ -5393,7 +5421,7 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
       std::fs::read_to_string(mark_file(ws, BEFORE_UNDO)).ok().and_then(|text| unhex(text.trim())).and_then(|b| Id::try_from(b).ok());
     let kept = kept.map_or(String::new(), |id| {
       format!(
-        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): `nv restore <dir> {BEFORE_UNDO}` goes back to it",
+        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it",
         hex(&id)
       )
     });

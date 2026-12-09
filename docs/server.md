@@ -243,7 +243,12 @@ before:
   and push then removed the other writer's work for everyone without a
   word. A reviewer followed the invitation and found that. The price is
   that a mark made before a sync is no longer somewhere to go back to;
-  and once the workspace has pushed, there is no sync left to undo.
+  and once the workspace has pushed, there is no sync left to undo. The
+  other way round holds too: once the sync is undone, a state from after
+  it (a mark, or `before-undo`, what the undo wrote over) is refused
+  until a sync takes the ref's commits in again, since its files on the
+  commits from before would be those commits made again as the writer's
+  own (thirtieth round).
 - **Nothing moves while a file is unsettled.** Until the files a sync left
   with both versions are edited and committed, `nv sync` and `nv push`
   refuse, as `git pull` does. A second sync used to forget which files
