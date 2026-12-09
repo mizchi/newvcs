@@ -801,3 +801,28 @@
   - A `fetch/trees` answers with 4,096 directories or 8 MiB at most, and
     a client that wants a directory of more asks again for what it
     lacks: a linked directory of 5,000 directories is two requests.
+
+- A fork that pushes what the workspace it was forked from has already
+  pushed is answered as that push was, since the server answers a push
+  sent again with the answer it gave: where the server had moved the
+  commits onto a newer tip, the fork is told "pushed 1 commit: 0 as they
+  were, 1 put on a newer tip", though nothing new landed. The server
+  knows it gave the answer before and does not say so; the client cannot
+  tell from the answer (thirtieth round). What landed, and where the ref
+  is, are said rightly.
+
+- A fork holding a commit its parent then pushed, where the server moved
+  that commit onto a newer tip, has its own push refused as a clash on
+  the commit's paths; `nv sync` takes the ref's commit for its own and
+  the push after it goes through. Until it asks the server, by a sync or
+  a push, `nv pending` in the fork lists the commit too: `pending` does
+  not ask.
+
+- A commit on the ref with `Settled:` lines is taken for one of this
+  workspace's own (a fork's copy of a commit its parent settled and
+  pushed) by what is alike and by lines counted: the same message,
+  author and time, the same paths, and, in each file a `Settled:` line
+  names, every line the copy added still there as many times and every
+  line it took out gone. A settling that kept all of it and also added
+  lines of its own is taken for it; one that dropped a line the copy had
+  added is not, and the copy is replayed on top, as before.

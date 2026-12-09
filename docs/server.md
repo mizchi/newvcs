@@ -192,7 +192,13 @@ before:
   (`src/union.rs`, compiled to WebAssembly in `server/merger`, so that the
   bytes are the same), and the push lands with the merged contents. `nv
   push` names the paths; the workspace is brought to what landed, and a
-  later sync knows the commits for its own though their contents differ.
+  later sync knows the commits for its own though their contents differ:
+  by the merge itself, made again on the client, each merged path being
+  what the union of exactly this workspace's content gives on what the
+  ref had below it. The same message, author, time and paths are not
+  enough: two writers who sign alike and commit in the same second are
+  common among agents, and a commit of another's taken for one's own
+  dropped one's own (thirtieth round).
   What the pusher says is checked against the ref's own history wherever
   it has one: what a path was at the base, the rules at the base. Where the
   ref has none (the path is as it was before the ref began), it is taken
@@ -237,7 +243,12 @@ before:
   and push then removed the other writer's work for everyone without a
   word. A reviewer followed the invitation and found that. The price is
   that a mark made before a sync is no longer somewhere to go back to;
-  and once the workspace has pushed, there is no sync left to undo.
+  and once the workspace has pushed, there is no sync left to undo. The
+  other way round holds too: once the sync is undone, a state from after
+  it (a mark, or `before-undo`, what the undo wrote over) is refused
+  until a sync takes the ref's commits in again, since its files on the
+  commits from before would be those commits made again as the writer's
+  own (thirtieth round).
 - **Nothing moves while a file is unsettled.** Until the files a sync left
   with both versions are edited and committed, `nv sync` and `nv push`
   refuse, as `git pull` does. A second sync used to forget which files

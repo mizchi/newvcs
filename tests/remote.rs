@@ -3293,7 +3293,8 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
 /// pushes it, the other syncs and settles the same file for a commit of its own after it. The
 /// copy's commit, its version of the file being what the ref has now, holds nothing: it goes, as
 /// Git's rebase drops a commit its settling left empty, and is not on the ref twice under one
-/// message (twenty-eighth round).
+/// message (twenty-eighth round). Since the thirtieth, the settled commit is known for the copy's
+/// own, and there is nothing to settle again.
 #[test]
 fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
   if std::env::var("NV_SERVER").is_err() {
@@ -3305,8 +3306,9 @@ fn a_commit_its_settling_leaves_empty_is_dropped_not_pushed_again() {
   sh(&root, "cp -a w1 w3");
   run("w2", "perl -pi -e 's/^2$/B2/' a.txt && $NV commit . msg-b >/dev/null && $NV push . >/dev/null");
   run("w1", "$NV sync . >/dev/null; printf '1\\nA2\\nB2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . >/dev/null && $NV push . >/dev/null");
-  run("w3", "perl -pi -e 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . >/dev/null");
-  let (code, said) = run("w3", "printf '1\\nA2\\nB2\\n3\\n4\\nF5\\n6\\n' > a.txt && $NV commit . && $NV push .");
+  // The copy knows the settled commit for its copy of msg-C (thirtieth round: it settled the
+  // file again, and the commit its settling left empty was dropped): msg-F goes on top clean.
+  let (code, said) = run("w3", "perl -pi -e 's/^5$/F5/' a.txt && $NV commit . msg-F >/dev/null && $NV sync . && $NV push .");
   assert_eq!(code, 0, "{said}");
   let (_, log) = run("w3", "$NV git log --format=%s");
   assert_eq!(log, "msg-F\nmsg-C\nmsg-b\ninit\n", "{said}");
@@ -4226,7 +4228,10 @@ fn what_an_undo_killed_before_it_said_so_kept_has_a_name() {
   let (code, said) = run("w2", "$NV restore . before-sync");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("before-undo"), "{said}");
-  assert_eq!(run("w2", "$NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
+  // It stands on what the undone sync brought: gone back to once a sync has taken that in again.
+  let (code, said) = run("w2", "$NV restore . before-undo");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV restore . before-undo >/dev/null && cat c.txt").1.trim(), "after");
   // A name a writer gives is not that one, nor one a file system that folds case takes for it.
   for name in ["before-undo", "BEFORE-UNDO", "Before-Sync", "PUSHED"] {
     let (code, said) = run("w2", &format!("$NV mark . {name}"));
@@ -5475,7 +5480,12 @@ fn a_restore_killed_half_way_is_finished_before_anything_is_recorded() {
   let (code, tip) = run("w1", "$NV sync . >/dev/null && sed -n 's/^base //p' .nv/workspace");
   assert_eq!(code, 0, "{tip}");
   let tip = tip.trim();
-  assert_eq!(run("w1", &format!("$NV restore . before-sync >/dev/null && $NV restore . {tip} >/dev/null && cat b.txt")).1, "theirs\n");
+  // Gone to after the sync was undone, the ref's commit is refused since the thirtieth round: its
+  // files on the commit from before would be the other writer's push made again as this one's.
+  let (code, said) = run("w1", &format!("$NV restore . before-sync >/dev/null && $NV restore . {tip}"));
+  assert_ne!(code, 0, "{said}");
+  // A change of the workspace's own on that commit, then, for the restore to write over.
+  assert_eq!(run("w1", "echo mine > b.txt && $NV snapshot . >/dev/null && cat b.txt").1, "mine\n");
   run("w1", "NV_DIE_AT=restore-written $NV restore . base >/dev/null 2>&1; true");
   let (code, said) = run("w1", "$NV sync .");
   assert_ne!(code, 0, "{said}");
@@ -7602,4 +7612,179 @@ fn a_clone_killed_early_is_finished_by_the_next_clone() {
   let (code, said) = script(&root, &format!("$NV git init -q -b main e && $NV clone {url} main e"));
   assert_ne!(code, 0, "{said}");
   assert!(said.contains(&format!("nv remote e {url} main")), "{said}");
+}
+
+/// Thirtieth round: two writers who sign alike each appended a line to a `merge=union` changelog
+/// and committed under one message in the same second, on different parents. The first pushed,
+/// and the server merged its line in; the second's sync took that commit for its own as the
+/// server had merged it, by its message, its author, its time and its paths, and dropped its own:
+/// its line was in no commit, on no ref and not on disk, and `pending` and `push` said there was
+/// nothing to push. A commit is taken for one's own landed only where it is what the server makes
+/// of it: its changes as they were, or each union path what the server's merge of exactly its
+/// contents gives.
+#[test]
+fn a_commit_alike_in_all_but_its_union_lines_is_not_taken_for_ones_own() {
+  let Some((root, url)) = shared_file("alike-union") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, &format!("export GIT_AUTHOR_DATE='1767225600 +0000' GIT_COMMITTER_DATE='1767225600 +0000'; {line}"));
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo '# Changes' > a/CHANGES.md && echo 'CHANGES.md merge=union' > a/.gitattributes \
+     && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 \
+     && $NV clone {url} main b >/dev/null \
+     && echo one > a/first && $NV commit a first >/dev/null && $NV push a >/dev/null 2>&1 \
+     && echo '- a: added the parser' >> a/CHANGES.md && echo '- b: fixed the crash' >> b/CHANGES.md \
+     && $NV commit b 'Update changelog' >/dev/null && $NV commit a 'Update changelog' >/dev/null && $NV push a >/dev/null 2>&1"
+  ));
+  let said = run("$NV sync b");
+  assert!(!said.contains("caught up 1 commit"), "the commit of a's is not b's own: {said}");
+  assert!(run("cat b/CHANGES.md").contains("- b: fixed the crash"), "b's line is on disk");
+  let pending = run("$NV pending b");
+  assert!(pending.contains("Update changelog"), "b's commit is not pushed: {pending}");
+  run("$NV push b >/dev/null 2>&1 && $NV sync a >/dev/null");
+  let ref_has = run("cat a/CHANGES.md");
+  assert!(ref_has.contains("- a: added the parser") && ref_has.contains("- b: fixed the crash"), "{ref_has}");
+}
+
+/// Thirtieth round: after `nv restore <dir> before-sync`, a state on what the undone sync brought
+/// (a mark taken after it, or `before-undo`, which nv itself names) was gone back to: the ref's
+/// files came back as additions not committed, and the next commit published another writer's
+/// file as this one's. Such a state stands on commits the workspace is no longer on, and is
+/// refused, with the way to it: a sync takes the ref's commits in again, and then it is there.
+#[test]
+fn a_state_on_what_an_undone_sync_brought_is_not_gone_back_to() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("undone-sync-state");
+  assert_eq!(run("w1", "echo a1 > fa && $NV commit . 'adds fa' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "echo b1 > fb && $NV sync . >/dev/null && $NV mark . after-sync >/dev/null && $NV restore . before-sync");
+  assert_eq!(code, 0, "{said}");
+  for name in ["after-sync", "before-undo"] {
+    let (code, said) = run("w2", &format!("$NV restore . {name}"));
+    assert_ne!(code, 0, "{name}: {said}");
+    assert!(said.contains("nv sync <dir>"), "{name}: {said}");
+    assert_eq!(run("w2", "test ! -e fa && cat fb").1, "b1\n", "{name}: nothing was touched");
+  }
+  // Caught up again, the state is somewhere to go, and what it has of the ref is the ref's.
+  let (code, said) = run("w2", "$NV sync . >/dev/null && $NV restore . after-sync >/dev/null && cat fa fb && $NV status .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("a1\nb1\n") && !said.contains(" fa"), "{said}");
+  let (code, pending) = run("w2", "$NV commit . 'adds fb' >/dev/null && $NV pending .");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("fb") && !pending.contains("fa"), "{pending}");
+}
+
+/// Thirtieth round: a fork holds a commit its parent had not pushed; the parent's push of it is
+/// refused, its sync leaves a file with both versions, and it settles the file, which makes the
+/// commit again with a `Settled:` line, and pushes. The fork's sync took its copy of the commit
+/// for one of its own still to put on the tip, and replayed it over the settled one: a file only
+/// the parent wrote came back holding both versions, and the settled file offered the third
+/// writer's line as "theirs" against an empty "yours". The settled commit is the fork's own,
+/// landed: the same message and author, the `Settled:` lines apart; the same changes, but for the
+/// files those lines name, where every line the commit added is there still.
+#[test]
+fn a_fork_knows_the_commit_its_parent_settled_and_pushed_for_its_own() {
+  let Some((root, url)) = shared_file("fork-settled") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    (code, said)
+  };
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main a && echo notes > a/notes.txt && $NV commit a init >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 && $NV clone {url} main x >/dev/null \
+     && echo 'f v1' > a/f && echo \"a's note\" >> a/notes.txt && $NV commit a c1 >/dev/null && $NV fork a b >/dev/null \
+     && echo \"x's note\" >> x/notes.txt && $NV commit x 'x note' >/dev/null && $NV push x >/dev/null 2>&1"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV push a");
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("$NV sync a");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run(
+    "sed -i '/^[<=>]\\{7\\}/d' a/notes.txt && $NV commit a >/dev/null && echo 'f v2' > a/f && $NV commit a c2 >/dev/null \
+     && $NV push a >/dev/null 2>&1 && echo \"b's own\" > b/fb && $NV commit b \"b's own\" >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync b");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("cat b/f").1, "f v2\n");
+  let notes = run("cat b/notes.txt").1;
+  assert!(notes.contains("x's note") && notes.contains("a's note") && !notes.contains("<<<<<<<"), "{notes}");
+  let (code, pending) = run("$NV pending b");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("b's own") && !pending.contains(" c1 "), "{pending}");
+}
+
+/// Thirtieth round: a workspace that synced another writer's commit on `main` and was pointed at a
+/// ref that did not exist yet took that commit for one made here: `nv pending` listed it and `nv
+/// push` carried it to the new ref, though the workspace had made no commit at all. Pointed at a
+/// ref that exists, `pending` listed it too. What came from a ref the workspace followed before is
+/// not made here, wherever it is pushed; a new ref begins on it.
+#[test]
+fn a_commit_fetched_from_one_ref_is_not_pending_for_another() {
+  let Some((root, url)) = shared_file("pending-other-ref") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo one > a/a.txt && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null \
+     && $NV push a >/dev/null 2>&1 && $NV clone {url} main y >/dev/null && $NV remote y {url} alt >/dev/null \
+     && echo y1 > y/y.txt && $NV commit y y1 >/dev/null && $NV push y >/dev/null 2>&1 \
+     && $NV clone {url} main x >/dev/null && echo x1 > x/x.txt && $NV commit x x1 >/dev/null && $NV push x >/dev/null 2>&1 \
+     && $NV sync a >/dev/null && $NV remote a {url} new >/dev/null"
+  ));
+  // A ref that is not there yet: nothing was made here, and nothing is pushed.
+  let pending = run("$NV pending a");
+  assert!(!pending.contains("x1"), "{pending}");
+  let (_, said) = script(&root, "$NV push a");
+  assert!(!said.contains("pushed 1 commit"), "{said}");
+  // A commit made here goes there alone, on what it stands on.
+  run("echo a1 > a/a1.txt && $NV commit a a1 >/dev/null");
+  let pending = run("$NV pending a");
+  assert!(pending.contains("a1") && !pending.contains("x1"), "{pending}");
+  let said = run("$NV push a");
+  assert!(said.contains("pushed 1 commit"), "{said}");
+  // A ref that is there, and does not have main's commit: not listed as made here either.
+  run(&format!("echo a2 > a/a2.txt && $NV commit a a2 >/dev/null && $NV remote a {url} alt >/dev/null"));
+  let pending = run("$NV pending a");
+  assert!(!pending.contains("x1"), "{pending}");
+}
+
+/// Thirtieth round: a sync that brought something, then one that brought nothing; `before-sync`
+/// was refused, as it should be (the last sync is the empty one, and undoing it takes back
+/// nothing), but the refusal said "this workspace has not synced since it was made, or has pushed
+/// since it last did", neither of which was so. It says what happened.
+#[test]
+fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("empty-sync-undo");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("has not synced since it was made"), "{said}");
+  assert_eq!(run("w1", "echo a1 > fa && $NV commit . 'adds fa' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && $NV sync .").0, 0);
+  for line in ["$NV restore . before-sync", "$NV since . before-sync"] {
+    let (code, said) = run("w2", line);
+    assert_ne!(code, 0, "{line}: {said}");
+    assert!(said.contains("brought nothing"), "{line}: {said}");
+    assert!(!said.contains("has not synced since it was made"), "{line}: {said}");
+  }
+  // Pushed since: said as that.
+  let (code, said) = run("w1", "echo a2 > fa2 && $NV commit . 'adds fa2' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run(
+    "w2",
+    "$NV sync . >/dev/null && echo b > fb && $NV commit . 'adds fb' >/dev/null && $NV push . >/dev/null && $NV restore . before-sync",
+  );
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("pushed since") && !said.contains("has not synced since it was made"), "{said}");
 }

@@ -772,3 +772,44 @@ fn a_push_after_one_unheard_says_what_it_found_and_what_it_pushed() {
   assert!(said.contains("1 commit already on the ref") && !said.contains("pushed 1 commit"), "{said}");
   assert!(said.contains("c2 by C") && !said.contains("a1 by A;") && !said.contains("; a1 by A"), "{said}");
 }
+
+/// Thirtieth round (many writers): an answer cut short on its way, or garbled, was said as "the
+/// server's answer is not JSON". It is no answer, as a 502 is: a push may have landed or not, and
+/// the next push asks which and sends nothing twice; a sync took nothing from it, and the next
+/// one asks again.
+#[test]
+fn an_answer_cut_short_is_no_answer() {
+  let Some((dir, real)) = setup("cut-answer") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  let cut_next = |lie: &Arc<Mutex<Lie>>, what: &'static str| {
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *lie.lock().unwrap() = Box::new(move |_, path, status, body| {
+      let hit = path.contains(what) && status == 200 && body.len() > 2;
+      (hit && !once.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| (200, body[..body.len() / 2].to_vec()))
+    });
+  };
+  workspace(&dir, "a", &url);
+  workspace(&dir, "b", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null");
+  cut_next(&lie, "/push/");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("may have landed") && !said.contains("not JSON"), "{said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(ok(&dir, "$NV pending a").starts_with("nothing committed here that is not pushed"), "{said}");
+  // A sync whose answer was cut takes nothing, and the next one takes it all.
+  ok(&dir, "$NV sync b >/dev/null && echo 2 > b/k2 && $NV commit b k2 >/dev/null && $NV push b >/dev/null");
+  cut_next(&lie, "/since");
+  let (code, said) = code_of(&dir, "$NV sync a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("not JSON") && said.contains("again"), "{said}");
+  assert!(!dir.join("a/k2").exists(), "{said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "$NV sync a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a/k2"), "2");
+}

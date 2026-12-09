@@ -254,8 +254,13 @@ fn not_answered(what: &str, status: u16, answer: &[u8]) -> String {
   )
 }
 
+/// An answer read whole that is not one the server gives (cut short on its way, or garbled) is no
+/// answer, as a 502 is: nothing is taken from it, and the same command again asks again
+/// (thirtieth round: it was said as "the server's answer is not JSON").
 fn json(bytes: &[u8]) -> Result<serde_json::Value> {
-  serde_json::from_slice(bytes).map_err(|e| format!("the server's answer is not JSON: {e}"))
+  serde_json::from_slice(bytes).map_err(|e| {
+    format!("the server's answer was cut short or garbled on its way ({e}), and is no answer: nothing was taken from it; the same command again asks again")
+  })
 }
 
 fn id_of(value: &serde_json::Value) -> Result<Id> {
@@ -1082,11 +1087,21 @@ fn push_on(
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
+  let mut ids: Vec<Id> = Vec::new();
   let mut at = ws.base;
   while let Some(id) = at.filter(|id| Some(*id) != until) {
     let commit = Commit::load(store, &id)?;
     at = commit.parents.first().copied();
     chain.push(commit);
+    ids.push(id);
+  }
+  // A ref begun here begins on what came from a ref the workspace followed before: that is not
+  // made here, and is not carried to it as the workspace's (thirtieth round).
+  if !known {
+    ids.reverse();
+    if let Some(at) = workspace::from_another_ref(store, ws, &ids)? {
+      chain.truncate(ids.len() - 1 - at);
+    }
   }
   if chain.is_empty() {
     // Where it was found to stand is kept: the sync that follows starts from it, and keeps only
@@ -1186,7 +1201,9 @@ fn push_on(
   if status >= 500 {
     return Err(unheard_push_said(status, &answer));
   }
-  let (answer, inlined) = with_contents(&answer, !inline.is_empty())?;
+  // Cut short or garbled, the answer is no answer either (thirtieth round).
+  let (answer, inlined) =
+    with_contents(&answer, !inline.is_empty()).map_err(|_| unheard_push_said(status, b"the answer was cut short or garbled on its way"))?;
   // Heard: refused, or landed and caught up with below. Known either way, unless catching up fails.
   let note = workspace::unheard(ws);
   let heard = || {
@@ -1334,7 +1351,10 @@ fn push_on(
   let _ = std::fs::remove_file(workspace::landed_apart(ws));
   // What was pushed stands on what the last sync brought: there is no sync left to take back, and
   // none is offered (second pass: the push said `before-sync` undid it, which then had nothing).
-  workspace::Standing::forget(ws);
+  workspace::Standing::forget(
+    ws,
+    "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+  );
   done.synced.before = None;
   Ok(done)
 }
@@ -1657,7 +1677,10 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
       // while the note's removal was kept, the push's commits would be unpushed work to amend (a
       // review of mizchi/newvcs#46).
       ws.save_durable()?;
-      workspace::Standing::forget(ws);
+      workspace::Standing::forget(
+        ws,
+        "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+      );
       let _ = std::fs::remove_file(workspace::unheard(ws));
       return Ok(());
     }
@@ -1735,7 +1758,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     // before it is no longer the one to undo (seventeenth round: `before-sync` took back what that
     // one had brought). Unless it finished one a kill cut short, which is then the last.
     if finished.is_none() {
-      workspace::Standing::forget(ws);
+      workspace::Standing::forget(ws, "the last sync brought nothing, and so takes nothing back; the one before it is no longer the last");
     }
     return Ok(Synced::default());
   }
@@ -2408,6 +2431,165 @@ fn differ_only_by_union(store: &mut Store, tree: Option<Id>, a: &[Change], b: &[
   Ok(true)
 }
 
+/// Whether `landed`, a commit whose changes are `own`'s but for the contents of paths merged by
+/// union, is what the server makes of `own` and of nothing else: each such path holds what the
+/// union merge of `own`'s content gives, on what the path was below `own` (the base the push
+/// states) and what it was below `landed` on the ref, as `mergeOnServer` merges it. Alike in its
+/// message, its author, its time and its paths, another writer's commit is not this workspace's
+/// (thirtieth round: taken for it, the workspace's own commit was dropped, its line in no commit,
+/// on no ref and not on disk).
+fn merged_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bool> {
+  let (own, landed) = (Commit::load(store, own)?, Commit::load(store, landed)?);
+  let below = |store: &mut Store, commit: &Commit| match commit.parents.first() {
+    Some(parent) => root_of(store, parent),
+    None => Ok(None),
+  };
+  let (own_below, landed_below) = (below(store, &own)?, below(store, &landed)?);
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    Ok(match root {
+      Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| e.mode & MODE_KIND == MODE_FILE),
+      None => None,
+    })
+  };
+  // Each path the server merged: its base, the ref's version before it, what was sent, what landed.
+  let mut merges: Vec<(Option<Id>, Id, Id, Id)> = Vec::new();
+  for ((path, sent), (_, made)) in own.changes.iter().zip(&landed.changes) {
+    if sent == made {
+      continue;
+    }
+    let (Some(sent), Some(made)) = (sent, made) else { return Ok(false) };
+    let Some(theirs) = at(store, landed_below, path)? else { return Ok(false) };
+    let base = at(store, own_below, path)?;
+    merges.push((base.map(|e| e.id), theirs.id, sent.id, made.id));
+  }
+  // The contents are read: those a view or a short answer did not bring are fetched first.
+  let mut missing: Vec<(Id, Option<Id>)> = Vec::new();
+  for (base, theirs, sent, _) in &merges {
+    for id in base.iter().chain([theirs, sent]) {
+      if store.get(id)?.is_none() && !missing.iter().any(|(m, _)| m == id) {
+        missing.push((*id, None));
+      }
+    }
+  }
+  if !missing.is_empty() {
+    fetch_contents(store, url, &missing)?;
+  }
+  for (base, theirs, sent, made) in merges {
+    let read = |store: &mut Store, id: &Id| -> Result<Vec<u8>> {
+      store.get(id)?.map(|bytes| bytes.to_vec()).ok_or_else(|| format!("the content {} is not in the store", hex(id)))
+    };
+    let base = match base {
+      Some(id) => read(store, &id)?,
+      None => Vec::new(),
+    };
+    let (theirs, sent) = (read(store, &theirs)?, read(store, &sent)?);
+    if object_id(Kind::Blob, &crate::union::merge_union(&base, &sent, &theirs)) != made {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
+/// A commit's header and message without its `Settled:` lines, and the blank lines they leave at
+/// its end.
+fn without_settled(rest: &[u8]) -> Vec<u8> {
+  let mut kept: Vec<&[u8]> = rest.split(|b| *b == b'\n').filter(|line| !line.starts_with(b"Settled: ")).collect();
+  while kept.last().is_some_and(|line| line.is_empty()) {
+    kept.pop();
+  }
+  kept.join(&b'\n')
+}
+
+/// The contents of a commit's changes that differ from another's: what each path held below the
+/// first, the first's, the second's.
+type Differing = Vec<(Option<Id>, Id, Id)>;
+
+/// Whether `landed` is `own` made again by a writer who settled files a sync left with both
+/// versions (`nv commit` with no message, which adds a `Settled:` line for each), and pushed: the
+/// same header and message but for those lines, the same changes but for the files they name, and
+/// in each of those every line `own` added there still. A workspace forked before its parent
+/// settled the commit holds it as it was made (thirtieth round: the fork put it on the tip again,
+/// over the settled one, and a file only the parent wrote came back holding both versions). A
+/// commit of another writer's that is alike in all that holds this workspace's lines already.
+fn settled_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bool> {
+  let (own, landed) = (Commit::load(store, own)?, Commit::load(store, landed)?);
+  let settled: Vec<&[u8]> = landed.rest.split(|b| *b == b'\n').filter_map(|line| line.strip_prefix(b"Settled: ")).collect();
+  if settled.is_empty() || without_settled(&own.rest) != without_settled(&landed.rest) || own.changes.len() != landed.changes.len() {
+    return Ok(false);
+  }
+  let names =
+    |path: &[u8]| settled.iter().any(|line| *line == path || line.strip_prefix(path).is_some_and(|rest| rest.starts_with(b" with ")));
+  let own_below = match own.parents.first() {
+    Some(parent) => root_of(store, parent)?,
+    None => None,
+  };
+  let mut differing: Differing = Vec::new();
+  for ((path, sent), (other, made)) in own.changes.iter().zip(&landed.changes) {
+    if path != other {
+      return Ok(false);
+    }
+    if sent == made {
+      continue;
+    }
+    let file = |e: &Option<Entry>| e.filter(|e| e.mode & MODE_KIND == MODE_FILE);
+    let (Some(sent), Some(made)) = (file(sent), file(made)) else { return Ok(false) };
+    if !names(path) {
+      return Ok(false);
+    }
+    let base = match own_below {
+      Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| e.mode & MODE_KIND == MODE_FILE).map(|e| e.id),
+      None => None,
+    };
+    differing.push((base, sent.id, made.id));
+  }
+  let mut missing: Vec<(Id, Option<Id>)> = Vec::new();
+  for (base, sent, made) in &differing {
+    for id in base.iter().chain([sent, made]) {
+      if store.get(id)?.is_none() && !missing.iter().any(|(m, _)| m == id) {
+        missing.push((*id, None));
+      }
+    }
+  }
+  if !missing.is_empty() {
+    fetch_contents(store, url, &missing)?;
+  }
+  let read = |store: &mut Store, id: &Id| -> Result<Vec<u8>> {
+    store.get(id)?.map(|bytes| bytes.to_vec()).ok_or_else(|| format!("the content {} is not in the store", hex(id)))
+  };
+  let count = |bytes: &[u8]| {
+    let mut counts: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+    for line in bytes.split(|b| *b == b'\n') {
+      *counts.entry(line.to_vec()).or_default() += 1;
+    }
+    counts
+  };
+  for (base, sent, made) in differing {
+    let base = match base {
+      Some(id) => read(store, &id)?,
+      None => Vec::new(),
+    };
+    let (sent, made) = (read(store, &sent)?, read(store, &made)?);
+    if [&base, &sent, &made].iter().any(|bytes| bytes.contains(&0)) {
+      return Ok(false);
+    }
+    let (base, sent, made) = (count(&base), count(&sent), count(&made));
+    let of = |counts: &std::collections::HashMap<Vec<u8>, usize>, line: &Vec<u8>| counts.get(line).copied().unwrap_or(0);
+    // What it added is there; and what it took out is not there as often as it was.
+    for (line, n) in &sent {
+      let added = n.saturating_sub(of(&base, line));
+      if added > 0 && of(&made, line) < added {
+        return Ok(false);
+      }
+    }
+    for (line, n) in &base {
+      if of(&sent, line) < *n && of(&made, line) >= *n {
+        return Ok(false);
+      }
+    }
+  }
+  Ok(true)
+}
+
 /// Whether the `.gitattributes` files of a tree give `path` the union merge. A rules file is a
 /// regular file: a link is none, nor is what it leads to read.
 fn union_in_tree(store: &mut Store, tree: Option<Id>, path: &[u8]) -> Result<bool> {
@@ -2506,8 +2688,9 @@ fn arrive_from(
           rest == wanted.0
             && (changes == wanted.1 || {
               let landed_with = root(store, Some(candidate))?;
-              differ_only_by_union(store, landed_with, &changes, &wanted.1)?
+              differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
             })
+            || settled_from(store, url, own, &candidate)?
         } {
           matched = Some((*own, candidate));
           count += 1;

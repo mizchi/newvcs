@@ -1118,6 +1118,13 @@ fn run(args: &[String]) -> Result<()> {
       let chain = workspace::pending(&mut store, &ws)?;
       if chain.is_empty() {
         println!("nothing committed here that is not pushed");
+        // Nothing, because what it has came from a ref it followed before (thirtieth round): it
+        // has still to ask where it stands on this one.
+        if ws.pushed.or(ws.start).is_none() && ws.remote.is_some() && ws.base.is_some() {
+          println!(
+            "(this workspace has not yet asked where it stands on its ref: what it has from a ref it followed before is not its own, and `nv sync` or `nv push` asks)"
+          );
+        }
       }
       if ws.pushed.or(ws.start).is_none() && !chain.is_empty() {
         // A ref named but not yet asked about is not no ref: `nv remote` to another address leaves

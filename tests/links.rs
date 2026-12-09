@@ -230,6 +230,51 @@ fn a_link_killed_while_it_writes_is_not_committed_half_written() {
   assert!(ok(&dir, "git -C app show main:nv.links").contains("vendor/lib"));
 }
 
+/// Thirtieth round: `nv link` killed once it had said where the workspace is and before its index
+/// was written left a note that said `nv link ...` again finishes it. Run again, it was refused:
+/// the link's own files, which the index did not know, were "changes made here that linking would
+/// write over", and the note was gone. The way the note names finishes it, and so do the others.
+#[test]
+fn a_link_killed_before_its_index_is_written_is_finished_as_the_note_says() {
+  for again in ["$NV link work vendor/lib /mizchi/lib src", "$NV links work --update", "$NV unlink work vendor/lib"] {
+    let dir = two_repositories("killed-index");
+    let _ = sh(&dir, "NV_DIE_AT=take-head $NV link work vendor/lib /mizchi/lib src");
+    let said = String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).into_owned();
+    assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
+    assert!(!said.contains("links <dir> update"), "the flag is `--update`: {said}");
+    let done = sh(&dir, again);
+    assert!(done.status.success(), "{again}: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    let status = sh(&dir, "$NV status work");
+    let said = format!("{}{}", String::from_utf8_lossy(&status.stdout), String::from_utf8_lossy(&status.stderr));
+    assert!(!said.contains("cut short"), "{again}: {said}");
+    if !again.contains("unlink") {
+      assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{again}: {}", ok(&dir, "$NV links work"));
+    }
+    ok(&dir, "$NV commit work 'link the library' >/dev/null");
+  }
+}
+
+/// Thirtieth round: `nv unlink` was refused in Git's words ("Your local changes to the following
+/// files would be overwritten"). nv's own commands speak in nv's, and still touch nothing.
+#[test]
+fn link_and_unlink_refuse_in_nvs_words() {
+  let dir = two_repositories("refuse-words");
+  ok(&dir, "$NV link work vendor/lib /mizchi/lib src && $NV commit work 'link' >/dev/null && echo '# mine' >> work/nv.links");
+  let out = sh(&dir, "$NV unlink work vendor/lib");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("nv unlink") && said.contains("nv.links") && said.contains("Nothing was touched"), "{said}");
+  assert!(!said.contains("Your local changes") && !said.contains("would be overwritten"), "{said}");
+  assert_eq!(ok(&dir, "tail -1 work/nv.links"), "# mine");
+  ok(&dir, "sed -i '$d' work/nv.links && mkdir -p work/vendor/other && echo stray > work/vendor/other/a.rs");
+  let out = sh(&dir, "$NV link work vendor/other /mizchi/lib src");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("vendor/other"), "{said}");
+  assert!(!said.contains("untracked working tree") && !said.contains("would be overwritten"), "{said}");
+  assert_eq!(ok(&dir, "cat work/vendor/other/a.rs"), "stray");
+}
+
 #[test]
 fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
   // The twenty-seventh round: a workspace of one directory linked into it, and wrote the list of
