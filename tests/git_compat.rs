@@ -837,6 +837,8 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("color.branch", "always"), "branch"),
     (("column.status", "always"), "status"),
     (("diff.orderFile", "order"), "diff --name-status HEAD~1"),
+    (("log.follow", "true"), "log --oneline -- f"),
+    (("log.follow", "yes"), "show HEAD -- f"),
     (("diff.statNameWidth", "3"), "diff --stat"),
     (("diff.statNameWidth", "3"), "merge -q --no-edit side"),
     (("core.symlinks", "false"), "status"),
@@ -872,8 +874,15 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
   assert_eq!(String::from_utf8_lossy(&forward.stdout), "three\n", "{forward:?}");
   let listed = sh(
-    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h",
-    &[("tag.gpgSign", "true"), ("core.symlinks", "true"), ("diff.renames", "true"), ("core.abbrev", "auto"), ("color.ui", "auto")],
+    "cd w && $NV git tag -l && $NV git status --porcelain && $NV git log -1 --format=%h && $NV git log --format=%h -- f g",
+    &[
+      ("tag.gpgSign", "true"),
+      ("core.symlinks", "true"),
+      ("diff.renames", "true"),
+      ("core.abbrev", "auto"),
+      ("color.ui", "auto"),
+      ("log.follow", "true"),
+    ],
   );
   assert!(listed.status.success(), "{listed:?}");
   // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.

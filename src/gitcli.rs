@@ -5316,6 +5316,7 @@ fn log(mut repo: Repo, args: &[&str]) -> Res<i32> {
     Some(_) => revisions_and_paths(&repo, "log", all)?,
     None => revisions_then_paths(&mut repo, positional("log", args))?,
   };
+  follows_unspoken(&repo, "log", within.as_deref())?;
   let from = match revisions[..] {
     [] => None,
     [from] => Some(from),
@@ -6493,6 +6494,16 @@ fn names_of(within: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// What comes before `--` (the revisions) and, where there is one, the paths after it, from the
 /// top of the tree. A path is a name, of a file or a directory: Git's patterns and its magic
 /// (`*.txt`, `:(exclude)...`) are not spoken.
+/// `log.follow` has Git follow one file given alone across its renames, as `--follow` does,
+/// which nv does not speak (thirtieth round: it was passed over).
+fn follows_unspoken(repo: &Repo, command: &str, within: Option<&[Vec<u8>]>) -> Res<()> {
+  let follows = || crate::git::config_value(&repo.ws.root, "log", "follow").and_then(|v| crate::git::config_bool(&v)) == Some(true);
+  if within.is_some_and(|paths| paths.len() == 1) && follows() {
+    return unsupported(format_args!("{command}` of one file with log.follow set (following it across renames)"));
+  }
+  Ok(())
+}
+
 fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<(Vec<&'a str>, Option<Paths>)> {
   let Some(at) = args.iter().position(|a| *a == "--") else { return Ok((positional(command, args), None)) };
   let mut paths = Vec::new();
@@ -6643,6 +6654,7 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
     true => revisions_then_paths(&mut repo, names)?,
     false => revisions_and_paths(&repo, "show", all)?,
   };
+  follows_unspoken(&repo, "show", within.as_deref())?;
   let spec = match revisions[..] {
     [] => "HEAD",
     [spec] => spec,
