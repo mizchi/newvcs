@@ -91,21 +91,33 @@ test("a ref started on a commit holds what the commit holds, and is checked agai
   await refused(repo, "main", [commit(tip, [["readme", "d\n"]])], ["d\n"], /`README`/, "`readme` on main, after a ref started on it removed `README`");
 });
 
-test("a ref is started on a commit one of the repository's refs has, on history the server was never given, or on nothing", async () => {
+test("a ref is started on a commit one of the repository's refs has, or on nothing, and never on a commit the repository was not given", async () => {
   const repo = fresh();
   const other = fresh();
   const theirs = await landed(other, "main", [commit(null, [["x", "x\n"]])], ["x\n"]);
   await landed(repo, "main", [commit(null, [["c", "1\n"]])], ["1\n"]);
-  // History the server was never given (a workspace's commits imported from Git), or another
-  // repository's, which knowing the id of is not having: the ref begins on it, as `nv push` says,
-  // and nobody without that history can take the ref (`nv clone` is refused).
+  // A commit the repository was never given (made up, or imported from Git and not pushed), or
+  // another repository's, which knowing the id of is not having: what it holds is not known here,
+  // and a ref begun on it would be checked against nothing. Refused as a push to a ref that never
+  // was at the commit it stands on is (round 32: a ref begun so took the removal of a path nobody
+  // set, and `config/production.ENV` beside another repository's `config/Production.env`).
   for (const [ref, parent] of [
     ["imported", new Uint8Array(32).fill(0xab)],
     ["foreign", theirs],
   ] as const) {
-    await landed(repo, ref, [commit(parent, [["g", "g\n"]])], ["g\n"]);
+    const pushed = await push(repo, ref, [commit(parent, [["g", "g\n"]])], ["g\n"]);
+    assert.equal(pushed.status, 409, `${ref}: ${JSON.stringify(pushed.answer)}`);
+    assert.equal(pushed.answer.status, "unknown-base", ref);
+    assert.equal((await call(`${repo}/refs/${ref}`)).status, 404, `${ref} was started`);
     assert.equal((await call(`${repo}/commits/${Buffer.from(parent).toString("hex")}`)).status, 404, "the commit it begins on is not handed out");
   }
+  // Nor is a commit named first and given after (round 32): `g` begun on G, which sets `A`, before
+  // G was pushed; G then pushed to `h`; and `g`, whose first commit set `a`, held both.
+  const g = commit(null, [["A", "upper\n"]]);
+  const begun = await push(repo, "g", [commit(idOf(g), [["a", "lower\n"]])], ["lower\n"]);
+  assert.equal(begun.answer.status, "unknown-base", JSON.stringify(begun.answer));
+  await landed(repo, "h", [g], ["upper\n"]);
+  await refused(repo, "g", [commit(idOf(g), [["a", "lower\n"]])], ["lower\n"], /`A`, which macOS and Windows take for `a`/, "`a` beside the `A` of G, once G is on a ref");
   // A commit kept aside, refused for a clash, is on no ref: nothing says what its tree is.
   const base = await tipOf(repo, "main");
   await landed(repo, "main", [commit(base, [["c", "2\n"]])], ["2\n"]);
@@ -117,6 +129,29 @@ test("a ref is started on a commit one of the repository's refs has, on history 
   await landed(repo, "on-aside", [aside], ["3\n"]);
   // And from nothing, as ever; a removal there is of nothing it holds.
   await refused(repo, "fresh", [commit(null, [["zz", null]])], [], /removes `zz`, which the ref does not have/, "a removal on a ref started from nothing");
+});
+
+test("a commit put on a newer tip is put there unsigned, as Git's rebase puts it", async () => {
+  // Round 32: a signed commit the server put on a newer tip kept its `gpgsig`, made over another
+  // parent and tree, and Git called the signature bad.
+  const repo = fresh();
+  const base = await landed(repo, "main", [commit(null, [["a", "a\n"]])], ["a\n"]);
+  await landed(repo, "main", [commit(base, [["b", "b\n"]])], ["b\n"]);
+  const header = "author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n";
+  const signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAAB\n -----END PGP SIGNATURE-----\n";
+  const signed = (parent: Uint8Array, path: string) =>
+    encode({ parents: [parent], rest: text(`${header}${signature}encoding UTF-8\n\nsigned ${path}\n`), changes: [{ path: text(path), entry: { mode: 0o100644, id: blobIdOf(text(`${path}\n`)) } }] });
+  const bytesOf = async (id: string) => new Uint8Array(await (await call(`${repo}/commits/${id}`)).arrayBuffer());
+  const moved = await push(repo, "main", [signed(base, "q")], ["q\n"]);
+  assert.equal(moved.answer.status, "rebased", JSON.stringify(moved.answer));
+  const rest = new TextDecoder().decode(await bytesOf(moved.answer.commit!));
+  assert.ok(!rest.includes("gpgsig") && !rest.includes("SIGNATURE") && !rest.includes("iQEzBAAB"), rest);
+  assert.ok(rest.includes(`${header}encoding UTF-8\n\nsigned q\n`), rest);
+  // Taken as it was sent, it is as it was signed.
+  const tip = await tipOf(repo, "main");
+  const kept = await push(repo, "main", [signed(tip, "r")], ["r\n"]);
+  assert.equal(kept.answer.status, "updated", JSON.stringify(kept.answer));
+  assert.ok(new TextDecoder().decode(await bytesOf(kept.answer.commit!)).includes(signature));
 });
 
 test("a ref started on a commit the other ref has since gone past holds that commit's tree, not the other's tip", async () => {

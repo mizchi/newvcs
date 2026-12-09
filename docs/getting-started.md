@@ -314,25 +314,28 @@ nv push alice
   2  git d102f3f  nv 4740bd06396c  Add a script that greets the world  (conditions not run on it)
        A main.py
 pushed 2 commits: 2 as they were, 0 put on a newer tip; `main` on http://localhost:8799/dog/hello-walk-b is now at d102f3f
-`main` begins on e733af4aa80fafd32efc4830293c8438680667c4, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)
-2 file contents sent; nothing else came from the ref in 1042 ms
+`main` was given the 1 commit of history this workspace stands on first, which the server did not have (from Git, or from another repository): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole
+4 file contents sent; nothing else came from the ref in 332 ms
 ```
 
-The line that begins `` `main` begins on `` matters. The commits imported from Git are not sent: the
-ref starts on top of them. So a second workspace cannot be made with
-`nv clone`, which says so:
+The commit imported from Git went first, with its two files: a ref begins
+on a commit the server has, or on nothing. (Since the thirty-second
+round; before, the ref began on top of the imported commit, and `nv
+clone` was refused. The push's last three lines, and the clone's, are
+from a run of the same steps against a local `cf dev`, with this page's
+ids put back.) So anyone can take the ref from the server alone:
 
 ```bash
 nv clone http://localhost:8799/dog/hello-walk-b main carol
 ```
 
 ```
-`main` was started on top of commit 99b59f979018, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.
-Sync a workspace of a store that has that history and that commit's files: nv checkout <store> 99b59f979018282b6dce9ecf191e32785e7690be8f192b9561543e36a4a772fe <dir>; nv remote <dir> http://localhost:8799/dog/hello-walk-b main; nv sync <dir>. History from Git is in a store made with nv import <git-repo> <store>; history taken from another repository is in the store of a workspace that stood on that commit, such as the one that began `main` here. A new clone of the other repository holds the files of its ref as they are now, and may lack that commit's.
+caught up 3 commits: 3 files written, 0 removed, 4 contents fetched, 0 changes outside the view left alone into carol in 85 ms
 ```
 
-Do what it says. Here the store already has that history, so the second
-workspace, `bob`, is checked out of it and synced:
+A workspace of a store that has the history joins the ref without
+fetching it. The second workspace, `bob`, is checked out of the store
+and synced:
 
 ```bash
 nv checkout store HEAD bob

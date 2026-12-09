@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { blobIdOf, encode, type Commit } from "../src/commit.ts";
+import { blobIdOf, encode, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
@@ -172,6 +172,33 @@ test("a parameter the operation does not take is refused, not passed over", asyn
   assert.equal((await call(`${repo}/log/main?after=0`)).status, 200);
 });
 
+test("a value an operation does not take is refused, and so is a position past the ref's end", async () => {
+  // Round 32: `stated=yes` was taken for no statement and `z=2` for none, and `after=4294967297`
+  // was taken by a push and a log of a ref at position 1.
+  const repo = fresh();
+  for (const query of ["&stated=yes", "&stated=", "&z=2"]) {
+    const pushed = await call(`${repo}/push/main?commits=1${query}`, { method: "POST", body: frame([commit(null, [["a", file("v\n")]]), joined([Uint8Array.of(0), text("v\n")])]) });
+    assert.equal(pushed.status, 400, `${query}: ${await pushed.text()}`);
+  }
+  assert.equal((await call(`${repo}/fetch/main?z=yes`, { method: "POST", body: "" })).status, 400);
+  assert.equal((await call(`${repo}/refs/main`)).status, 404);
+  const first = await push(repo, "main", [commit(null, [["a", file("v\n")]])], ["v\n"]);
+  assert.equal(first.status, 200, JSON.stringify(first.answer));
+  const tip = Uint8Array.from(Buffer.from(first.answer.commit!, "hex"));
+  const past = await push(repo, "main", [commit(tip, [["b", file("w\n")]])], ["w\n"], "&after=4294967297");
+  assert.equal(past.status, 400, JSON.stringify(past.answer));
+  assert.match(past.answer.error ?? "", /past the end/);
+  assert.equal((await call(`${repo}/refs/main`)).status, 200);
+  assert.equal(((await (await call(`${repo}/refs/main`)).json()) as { seq: number }).seq, 1, "a push past the ref's end moved it");
+  for (const asked of ["log/main?after=2", "since/main?after=2", "log/main?after=4294967297"]) {
+    const response = await call(`${repo}/${asked}`);
+    assert.equal(response.status, 400, `${asked}: ${await response.text()}`);
+  }
+  // At the end, and before it, as ever.
+  for (const asked of ["log/main?after=1", "since/main?after=1", "log/main?after=-1"]) assert.equal((await call(`${repo}/${asked}`)).status, 200, asked);
+  assert.equal((await push(repo, "main", [commit(tip, [["b", file("w\n")]])], ["w\n"], "&after=1&stated=0")).status, 200);
+});
+
 test("a request bears one key", async () => {
   const response = await call(`${fresh()}/refs/main`, {}, [
     ["authorization", `Bearer ${KEY}`],
@@ -196,4 +223,67 @@ test("the directories a push names are bounded, each counted once a commit", asy
   // The same paths in one directory chain they share are a directory each, counted once.
   const shared: [string, Entry][] = Array.from({ length: 70 }, (_, i) => [`${deep}f${i}`, file("d\n")]);
   assert.equal((await push(repo, "main", [commit(null, shared)], ["d\n"])).status, 200);
+});
+
+test("a content written by itself is stored once, and never where its bytes are not its id", async () => {
+  // Thirty-second round: a write whose bytes did not hash to its id was written whole, under a
+  // name of its own, and then deleted; one that did was written twice, there and under its id.
+  const writes: string[] = [];
+  const put = kept.put;
+  kept.put = async (key: string, value: Parameters<typeof put>[1]) => {
+    const done = await put(key, value);
+    writes.push(key);
+    return done;
+  };
+  try {
+    const repo = fresh();
+    const body = "large\n".repeat(50_000);
+    const id = hexOf(blobIdOf(text(body)));
+    const other = id.replace(/^./, (c) => (c === "0" ? "1" : "0"));
+    const wrong = await call(`${repo}/objects/${other}`, { method: "PUT", body: text(body) }, [
+      ["authorization", `Bearer ${KEY}`],
+      ["content-length", String(text(body).length)],
+    ]);
+    assert.equal(wrong.status, 400, await wrong.text());
+    assert.deepEqual(writes, [], "bytes that are not their id were stored");
+    assert.ok([...kept.objects.keys()].every((k) => !k.startsWith("uploads/") && k !== `objects/${other}`), "an upload was left behind");
+    assert.equal((await putting(repo, body)).status, 204);
+    assert.deepEqual(writes, [`objects/${id}`], "written once, under its id");
+    assert.equal(await (await call(`${repo}/objects/${id}`)).text(), body);
+    // Written again by another repository: the bytes are checked, and not stored again.
+    assert.equal((await putting(fresh(), body)).status, 204);
+    assert.deepEqual(writes, [`objects/${id}`]);
+  } finally {
+    kept.put = put;
+  }
+});
+
+test("what one push carries is bounded: 100,000 paths, and a commit's header and message of 1 MiB", async () => {
+  // Round 32: one commit of 300,000 paths held the server 44.7 s, and one with a message of 30 MiB
+  // 19.9 s, every other request waiting behind it.
+  const repo = fresh();
+  const before = packs();
+  const many = (n: number, from = 0): [string, Entry][] => Array.from({ length: n }, (_, i) => [`d${(from + i) % 100}/f${from + i}`, file("p\n")]);
+  // Timed from when the commit is made: refused before it is decoded, where taking it would be
+  // seconds of a request others wait behind.
+  const widest = commit(null, many(100_001));
+  let started = performance.now();
+  const wide = await push(repo, "main", [widest], ["p\n"]);
+  assert.equal(wide.status, 413, JSON.stringify(wide.answer));
+  assert.match(wide.answer.error ?? "", /100,000 paths/);
+  assert.ok(performance.now() - started < 3_000, `refused after ${performance.now() - started} ms`);
+  // Counted over the push, not the commit: two of 50,001 are as many.
+  const halves = commit(null, many(50_001));
+  const second = encode({ parents: [idOf(halves)], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"), changes: many(50_001, 50_001).map(([path, entry]) => ({ path: text(path), entry })) });
+  assert.equal((await push(repo, "main", [halves, second], ["p\n"])).status, 413);
+  const said = (size: number) => text(`author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\n${"m".repeat(size)}\n`);
+  started = performance.now();
+  const long = await push(repo, "main", [encode({ parents: [], rest: said(1 << 20), changes: [{ path: text("a"), entry: file("p\n") }] })], ["p\n"]);
+  assert.equal(long.status, 413, JSON.stringify(long.answer));
+  assert.match(long.answer.error ?? "", /1 MiB/);
+  assert.ok(performance.now() - started < 3_000, `refused after ${performance.now() - started} ms`);
+  assert.equal(packs(), before, "refused, and its contents were written to the bucket");
+  assert.equal((await call(`${repo}/refs/main`)).status, 404);
+  // At the bounds, taken.
+  assert.equal((await push(repo, "main", [encode({ parents: [], rest: said((1 << 20) - 100), changes: [{ path: text("a"), entry: file("p\n") }] })], ["p\n"])).status, 200);
 });

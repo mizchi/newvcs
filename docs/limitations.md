@@ -762,21 +762,21 @@
     not hold, and is still decoded whole first: 200,000 of them (2.4 MB)
     hold the repository for 1.4 s on node and 2.5 s on workerd (`cf dev`, a
     4-core Linux VM). A body may be 32 MiB.
-  - A ref started on a parent the server never held (history imported
-    from Git), or before the server kept every spelling of a ref, takes
-    a removal of a path it does not hold, and its first push may set a
-    name beside one the parent has that a case-folding file system
-    takes for it: what it holds is spelled from its first push on. nv
-    starts a ref from its root, or on a commit Git made; a key that may
-    write can start one from its root, on a commit a ref of the
-    repository holds, or on one the repository was never given, and what
-    it starts is its own ref, not one another writer is on. On a commit
-    the repository has on none of its refs (a push kept aside as a
-    conflict) it cannot: that push is refused (400), and the commit
-    itself may start the ref (a review of the thirty-first round's pull
-    request: this said "anywhere"). One started on a commit another ref of the
-    repository holds (twenty-sixth round) is checked against that
-    commit's tree since the thirty-first round (`docs/server.md`).
+  - A ref started before the server kept every spelling of a ref takes
+    a removal of a path it does not hold, and may hold a name beside one
+    its parent has that a case-folding file system takes for it: what it
+    holds is spelled from its first push on. A ref begins on a commit one
+    of the repository's refs holds, and is then checked against that
+    commit's tree (thirty-first round), or on nothing. One begun on a
+    commit the repository was never given is refused as `unknown-base`
+    (409), as a push to a ref that never was at its base is: until the
+    thirty-second round it began there, checked against nothing, and
+    took `a` beside the `A` of a commit named first and pushed to another
+    ref after. On a commit the repository has on none of its refs (a
+    push kept aside as a conflict) it cannot begin either: that push is
+    refused (400), and the commit itself may start the ref. Refs begun
+    on history the server was never given before the thirty-second round
+    are left as they are.
   - `nv git` writes nothing over an ignored file to make way, where Git
     takes ignored files as expendable: `switch`, `merge` and
     `reset --hard` to a commit that tracks a file where an ignored one
@@ -909,7 +909,8 @@
     `since` as 60 MiB of JSON, took `workerd` (the object included) 121
     MB more, where a deployed Worker has 128 MB. nv makes the commit its
     writer asks for, whatever the message, and the server does not bound
-    a message apart from the 32 MiB of a push's body.
+    a message apart from the 32 MiB of a push's body. (Since the
+    thirty-second round it does: 1 MiB, below.)
   - A `fetch/trees` answers with 4,096 directories or 8 MiB at most, and
     a client that wants a directory of more asks again for what it
     lacks: a linked directory of 5,000 directories is two requests.
@@ -959,16 +960,30 @@
   landed as it was sent. Until then `restore pushed` is refused, and a
   sync that stops at a file that cannot be merged says that `nv push`
   comes first (thirty-first round).
-- A ref begun on history the server was never given (from Git, or from
-  another repository) cannot be taken from the server alone. The way on
-  is a store that has that commit's files: one made by `nv import`, or
-  the store of a workspace that stood on the commit. A new `nv clone` of
-  the other repository is one where the commit is still that ref's tip,
-  and may not be where it is older: a clone holds its ref's files as they
-  are at the tip, and the contents of a file the ref removed since, of
-  1 MiB or more, never come with its commits, so its checkout of that
-  commit is refused for the content (a review of the thirty-first round's
-  pull request). Nothing fetches an older commit's contents on its own.
+- A push that starts a ref from a workspace on history the server does
+  not have (imported from Git, or taken from another repository) gives
+  the ref that history first, from its first commit (thirty-second
+  round): every content every commit of it names, a push of at most 4,096
+  commits and 100,000 paths at a time, the last of them with the
+  workspace's own commits. For a history of many years that is what
+  `git push` of it to an empty remote is, and it is done once. What
+  does not fit in one push goes ahead in pushes of its own, which are
+  not undone if a later one fails; another writer that starts the same
+  ref meanwhile is told apart, and the push stops there, saying so.
+  - History with a merge in it is not one line, and a ref holds one: the
+    push is refused before anything is sent, and `nv push --flatten`
+    sends each merge as one commit on its first parent. The ref then
+    has other ids than Git's history for those commits and the ones
+    after them, as for any flattened push.
+  - A workspace whose store lacks a content its history names (a clone
+    of another repository, which holds the contents of its ref's tip,
+    and not those of 1 MiB or more that the ref removed before) cannot
+    give that history to another repository: the push says which content
+    and sends nothing. Nothing fetches an older commit's contents on its
+    own.
+  - A ref begun on history the server was never given before the
+    thirty-second round still cannot be taken from the server alone; the
+    way on is a store that has that commit's files, as `nv clone` says.
 
 - What the thirtieth round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):
@@ -1011,7 +1026,8 @@
     inside its transaction. On `cf dev` every repository shares the one
     thread, and a `refs` of another repository waited 7.8 s behind a
     push of 100,000 paths; deployed, other repositories' objects are
-    apart, which was not measured.
+    apart, which was not measured. (Since the thirty-second round a push
+    changes 100,000 paths at most, below.)
   - What a push names is checked before the bucket is written where it
     costs one question of the repository; what is checked only as the
     push lands (a name beside one the ref has, a directory whose files
@@ -1019,3 +1035,51 @@
   - `a\b` is one name, beside the directory `a` and its `b`, on the
     server and on the client, which Windows takes for one path. nv does
     not run on Windows, and Git on Linux takes both.
+
+- What the thirty-second round left as it is, on the server (measured on
+  `cf dev`, a 4-core Linux VM shared with other servers, load 8 to 11):
+  - A push changes at most 100,000 paths over all its commits, and a
+    commit's header and message are at most 1 MiB; past either the push
+    is refused (413) before anything of it is decoded. Git bounds
+    neither. A workspace whose commits not yet pushed change more paths
+    than that, or one commit that does, or a commit with a longer
+    message, cannot push them: the server's refusal says so, and nothing
+    lands. The client does not split a workspace's own commits into
+    several pushes, which would land part of them; history it gives a
+    new ref first is split, a push of at most 100,000 paths at a time,
+    and a single commit of history past either bound cannot be given.
+    Pushing part of the work, and the rest after it, is the way on.
+  - Within the bound a push still holds its repository, and on `cf dev`
+    every other request, for as long as its paths take: 100,000 paths in
+    6.2 to 9.6 s, a small `refs` of another repository waiting as long
+    (10.5 to 14.5 s before the round). The cost a path is the
+    statements that write it and the commit decoded twice, about 62 to
+    96 µs; what was 0.6 s for each MiB of message was its id, hashed
+    five times by BLAKE3 in JavaScript, now once by the compiled hash.
+    Making a path cost less than a statement's share, or letting others
+    go first inside the repository's transaction, was not done.
+  - A content sent by itself is at most 4 GiB, the most a file nv records
+    may be, and is bounded otherwise only by the time its body may take
+    (30 s and a second for each 256 KiB). Its bytes go into the bucket
+    under the id they claim, and a write whose bytes do not hash to it
+    fails before its end, which the bucket does not keep. `cf dev`'s
+    local bucket keeps the bytes of such a write on disk all the same,
+    under no name (64 MiB for a wrong id of 64 MiB); that is the local
+    simulation's, and was not measured deployed.
+  - Answers are not bounded by size, but each is made as it is read: a
+    `fetch/objects` names 4,096 contents at most, each the repository's
+    to hand over, so 960 MiB of contents of 16 MiB is what
+    asking for them one at a time would be, and memory is bounded in
+    each isolate (32 MiB of contents unpacked). nv's client asks with
+    `z=1` and is handed contents as they are kept. A commit is still
+    hex in the JSON of `since` and of a push's answer, twice its bytes;
+    it is now at most 1 MiB of message and 100,000 paths, so one commit
+    is some MiB of JSON at most (one of 100,000 paths, 5.2 MiB, is 10.4
+    MiB of it). Sending commits as bytes would change
+    what client and server speak, and was not done.
+  - A commit put on a newer tip by the server is put there without its
+    signature (`gpgsig`, `gpgsig-sha256`). One a sync makes again on top
+    of what it brought in keeps its signature as it was, over another
+    parent, as before; Git's rebase would drop it. The client knows its
+    commits on the ref by their header and message, the signature left
+    out. A commit's other parents are kept as they are.

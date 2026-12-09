@@ -71,23 +71,28 @@ VARIABLES
   unsettled, \* [W -> files a sync left with both versions in]
   edits,     \* [W -> lines written so far]
   commits,   \* [W -> commits made so far]
-  waiting,   \* [W -> the push it waits to hear about, or None]
+  waiting,   \* [W -> the push it waits to hear about (what it sent, or for the push of a note sent
+             \*  again, <<"again", what that push sent, where the workspace found it stands>>), or None]
   net,       \* pushes sent and not yet taken by the server
   replies,   \* the server's answers, to workspaces that still wait for them
   wrote,     \* {[n, over]}: each write, and the writes its writer saw it replace
   committed, \* {<<writer, p, l, value>>}: what was in a commit when it was made
   kept,      \* [W -> values recorded and set aside by going back, under an id nv names]
-  standing,  \* [W -> what `before-sync` goes back to, or None]
+  standing,  \* [W -> what `before-sync` goes back to, [was, left, note], or None]
   unheard,   \* [W -> how many commits a push not heard back from carried; 0 for none]
   ar,        \* [W -> an arrival under way, or None]
   alive,     \* [W -> whether the workspace is there: a fork is once it is made]
   own,       \* [W -> ids of the commits its log names as its own (`commit` in `.nv/oplog`)]
   noted,     \* [W -> the last commit the note of a push not heard back from names, or None]
   incomplete, \* [W -> the commit a sync held files out of, [at, paths, tip], or None]
-  shared     \* the writes made before a fork: the fork's and its parent's alike
+  shared,    \* the writes made before a fork: the fork's and its parent's alike
+  request,   \* [W -> what the push the note is of sent, <<chain, base>> (the note's count, last commit
+             \*  and position), or None]
+  cut        \* [W -> the tip a sync's arrival was going to when a kill cut it short (`.nv/arriving`),
+             \*  which the next sync or push finishes; 0 for none]
 
 vars == <<hist, landed, seen, chain, disk, unsettled, edits, commits, waiting, net, replies, wrote, committed, kept, standing, unheard, ar,
-          alive, own, noted, incomplete, shared>>
+          alive, own, noted, incomplete, shared, request, cut>>
 
 Start == [p \in P |-> [l \in L |-> V0]]
 NoCh == [p \in {} |-> Start[p]]
@@ -184,14 +189,15 @@ HeardAt(w, at) == noted[w] # None /\ noted[w] \in Line(hist[at].id)
 Calm == \A w \in W : ar[w] = None
 
 \* Its own commits the ref has, in order (`own_landed`, `own_on_ref`), and the trees it stands on.
-\* `common` is where it last saw the ref, `mine` what it published since.
-Begin(w, tip, common, mine) ==
+\* `common` is where it last saw the ref, `mine` what it published since. `how` is what began it: a
+\* "sync", a "push" heard to have landed, or the "resume" of a sync's arrival a kill cut short.
+Begin(w, tip, common, mine, how) ==
   LET refs == SubSeq(hist, common + 1, tip)
       i1 == IF Len(mine) >= 1 THEN FirstFrom(refs, mine[1], 1) ELSE 0
       i2 == IF i1 > 0 /\ Len(mine) >= 2 THEN FirstFrom(refs, mine[2], i1 + 1) ELSE 0
       count == IF i1 = 0 THEN 0 ELSE IF i2 = 0 THEN 1 ELSE 2
       ct == hist[common].tree
-  IN ar' = [ar EXCEPT ![w] = [stage |-> 2, tip |-> tip, count |-> count,
+  IN ar' = [ar EXCEPT ![w] = [stage |-> 2, how |-> how, tip |-> tip, count |-> count,
                               own |-> UNION {Pairs(refs[IF k = 1 THEN i1 ELSE i2].ch) : k \in 1..count},
                               ct |-> ct, tt |-> hist[tip].tree, base |-> IF mine = <<>> THEN ct ELSE mine[Len(mine)].tree,
                               pf |-> IF count = 0 THEN ct ELSE LeftBy(refs[IF count = 1 THEN i1 ELSE i2], mine[count]),
@@ -287,11 +293,20 @@ Files(w) ==
      /\ chain' = [chain EXCEPT ![w] = new]
      /\ unsettled' = [unsettled EXCEPT ![w] = bothP]
      /\ seen' = [seen EXCEPT ![w] = a.tip]
-     /\ standing' = [standing EXCEPT ![w] = [was |-> a.was, left |-> new]]
      \* Found on the ref, as many as the push carried or its last: the push not heard back from landed.
+     \* Its note goes, and is kept with what `before-sync` goes back to, which puts it back
+     \* (`Standing::found_push_landed`): back before this arrival, the push is one not heard back
+     \* from again. An arrival that found no note keeps none. (Kept only where `before-sync` can
+     \* read it: elsewhere it would only make states apart that nothing tells apart.)
      /\ LET found == unheard[w] > 0 /\ (a.count >= unheard[w] \/ (Remade /\ a.ownId # None /\ a.ownId = noted[w]))
         IN /\ unheard' = [unheard EXCEPT ![w] = IF found THEN 0 ELSE @]
            /\ noted' = [noted EXCEPT ![w] = IF found THEN None ELSE @]
+           /\ request' = [request EXCEPT ![w] = IF found THEN None ELSE @]
+           /\ standing' = [standing EXCEPT ![w] =
+                \* Finishing an arrival a kill cut short keeps nothing anew: what `before-sync` goes
+                \* back to was kept before the kill (`arrive_from`, `resuming`).
+                [was |-> IF a.how = "resume" THEN standing[w].was ELSE a.was, left |-> new,
+                 note |-> IF found /\ "before-sync" \in GoingBack THEN [unheard |-> unheard[w], noted |-> noted[w], request |-> request[w]] ELSE None]]
      /\ own' = IF Remade THEN [own EXCEPT ![w] = @ \cup {new[k].id : k \in 1..Len(new)}] ELSE own
      /\ incomplete' = [incomplete EXCEPT ![w] =
           IF Remade /\ a.uns # {} /\ new # <<>> THEN [at |-> IF replayed THEN rp.owner ELSE 1, paths |-> a.uns, tip |-> a.tipId] ELSE None]
@@ -299,10 +314,51 @@ Files(w) ==
 
 Arriving(w) ==
   /\ ar[w] # None
-  /\ \/ ar[w].stage = 2 /\ Sides(w) /\ UNCHANGED <<seen, chain, disk, unsettled, standing, unheard, noted, own, incomplete>>
-     \/ ar[w].stage = 3 /\ Commits(w) /\ UNCHANGED <<seen, chain, disk, unsettled, standing, unheard, noted, own, incomplete>>
+  /\ \/ ar[w].stage = 2 /\ Sides(w) /\ UNCHANGED <<seen, chain, disk, unsettled, standing, unheard, noted, own, incomplete, request>>
+     \/ ar[w].stage = 3 /\ Commits(w) /\ UNCHANGED <<seen, chain, disk, unsettled, standing, unheard, noted, own, incomplete, request>>
      \/ ar[w].stage = 4 /\ Files(w)
-  /\ UNCHANGED <<hist, landed, edits, commits, waiting, net, replies, wrote, committed, kept, alive, shared>>
+  /\ UNCHANGED <<hist, landed, edits, commits, waiting, net, replies, wrote, committed, kept, alive, shared, cut>>
+
+\* With `Remade`: a sync killed in its arrival once it has kept what `before-sync` goes back to and
+\* noted the arrival (`arrive-noted`, `arrive-removed`, `arrive-written`), before the workspace stands
+\* where it went. What `before-sync` goes back to is the workspace before this sync, with no note of a
+\* push in it (`Standing::keep`); the workspace stands where it stood. The same of an arrival that was
+\* finishing one cut short, which keeps what was kept. Not in it: a kill in the arrival after a push
+\* heard to have landed. Without `Remade` an arrival finished later comes out as it would have at once
+\* (it reads only its own workspace, and nothing else is done in it meanwhile), and nothing reads the
+\* difference, since there a sync that brings nothing is left out (`Sync`).
+KillArriving(w) ==
+  /\ Remade
+  /\ ar[w] # None
+  /\ ar[w].stage = 4
+  /\ ar[w].how \in {"sync", "resume"}
+  /\ ar' = [ar EXCEPT ![w] = None]
+  /\ cut' = [cut EXCEPT ![w] = ar[w].tip]
+  /\ standing' = IF ar[w].how = "sync" THEN [standing EXCEPT ![w] = [was |-> ar[w].was, left |-> <<>>, note |-> None]] ELSE standing
+  /\ UNCHANGED <<hist, landed, seen, chain, disk, unsettled, edits, commits, waiting, net, replies, wrote, committed, kept, unheard,
+                 alive, own, noted, incomplete, shared, request>>
+
+\* With `Remade`: the next `nv sync` or `nv push` finishes an arrival a kill cut short, before anything
+\* else (`resume`). Where the workspace stands is asked again as a sync asks it (refused where the answer
+\* is), and the arrival is worked out again from there, to the tip it was going to, from what the
+\* workspace had recorded. It keeps nothing anew for `before-sync` (`Files`). The rest of the command is
+\* one of its own here, as after a kill once the arrival is finished; and a sync that went on to find
+\* nothing more would keep what `before-sync` goes back to, as this does: the arrival it finished is the
+\* last (`sync_on`, "unless it finished one a kill cut short"). Not in it: a place found above the tip
+\* the arrival was going to.
+Resume(w) ==
+  /\ Remade
+  /\ alive[w] /\ waiting[w] = None /\ Calm
+  /\ cut[w] # 0
+  /\ Asked(w, ~WalkStands(w))
+  /\ \E pl \in {Place(w, ~WalkStands(w))} :
+       /\ pl.seen <= cut[w]
+       /\ seen' = [seen EXCEPT ![w] = pl.seen]
+       /\ chain' = [chain EXCEPT ![w] = pl.chain]
+       /\ Begin(w, cut[w], pl.seen, pl.chain, "resume")
+  /\ cut' = [cut EXCEPT ![w] = 0]
+  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, waiting, net, replies, wrote, committed, kept, standing, unheard,
+                 alive, own, noted, incomplete, shared, request>>
 
 ---------------------------------------------------------------------------
 
@@ -329,8 +385,13 @@ Init ==
   /\ own = [w \in W |-> {}]
   /\ noted = [w \in W |-> None]
   /\ incomplete = [w \in W |-> None]
+  /\ request = [w \in W |-> None]
+  /\ cut = [w \in W |-> 0]
 
-Idle(w) == alive[w] /\ waiting[w] = None /\ Calm
+\* Where a sync's arrival was cut short, only `Resume` goes on: nothing is recorded until it is finished
+\* (`interrupted`), and a sync or a push finishes it first. (The writer may edit the files meanwhile, which
+\* the finished arrival carries; here the writer writes nothing until then.)
+Idle(w) == alive[w] /\ waiting[w] = None /\ Calm /\ cut[w] = 0
 
 \* With "unheard-guard": nothing goes back past a push that may have landed unheard, nor makes its commits again.
 Heard(w) == "unheard-guard" \notin Fixed \/ unheard[w] = 0
@@ -353,7 +414,7 @@ Edit(w, p, l) ==
   /\ Idle(w)
   /\ edits[w] < MaxEdits[w]
   /\ Write(w, p, l, <<w, edits[w] + 1>>)
-  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete>>
+  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete, request, cut>>
 
 \* A writer changes a line back to what the ref had where the workspace last saw it.
 ChangeBack(w, p, l) ==
@@ -364,7 +425,7 @@ ChangeBack(w, p, l) ==
   /\ ~IsMark(disk[w][p][l])
   /\ disk[w][p][l].c # hist[seen[w]].tree[p][l].c
   /\ Write(w, p, l, hist[seen[w]].tree[p][l].c)
-  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete>>
+  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete, request, cut>>
 
 \* With `Remade`: a line holding both versions settled by taking one of them as it is (`side` 2 for
 \* the workspace's own, 3 for the ref's), which is the same content in every workspace that does so.
@@ -374,7 +435,7 @@ Take(w, p, l, side) ==
   /\ edits[w] < MaxEdits[w]
   /\ IsMark(disk[w][p][l])
   /\ Write(w, p, l, disk[w][p][l].c[side])
-  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete>>
+  /\ UNCHANGED <<hist, landed, seen, chain, commits, waiting, net, replies, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete, request, cut>>
 
 Record(w, ch) == {<<w, p, l, ch[p][l]>> : p \in DOMAIN ch, l \in L}
 
@@ -394,7 +455,7 @@ Commit(w) ==
         /\ committed' = committed \cup Record(w, ch)
         /\ own' = IF Remade THEN [own EXCEPT ![w] = @ \cup {id}] ELSE own
   /\ commits' = [commits EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted, incomplete>>
+  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted, incomplete, request, cut>>
 
 \* With `Remade`: `nv commit` with no message once the files a sync held out of a commit are settled
 \* (`complete_settling`, `commit_state`). The settling completes the commit they were held out of,
@@ -446,7 +507,7 @@ Complete(w) ==
         /\ own' = [own EXCEPT ![w] = @ \cup {new[Len(new)].id}]
   /\ incomplete' = [incomplete EXCEPT ![w] = None]
   /\ commits' = [commits EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted>>
+  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted, request, cut>>
 
 \* `nv git commit --amend`: the last commit published here and not pushed, made again with what
 \* the files are now. Refused where there is none (on the ref's own commit after a sync).
@@ -473,7 +534,7 @@ Amend(w) ==
         /\ committed' = committed \cup Record(w, ch)
         /\ own' = IF Remade THEN [own EXCEPT ![w] = @ \cup {id}] ELSE own
   /\ commits' = [commits EXCEPT ![w] = @ + 1]
-  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted, incomplete>>
+  /\ UNCHANGED <<hist, landed, seen, disk, unsettled, edits, waiting, net, replies, wrote, kept, standing, ar, unheard, alive, shared, noted, incomplete, request, cut>>
 
 \* `nv restore <dir> pushed`: to the ref as last seen, everything else recorded under an id.
 SetAside(w) ==
@@ -487,10 +548,12 @@ SetAside(w) ==
   /\ disk' = [disk EXCEPT ![w] = hist[seen[w]].tree]
   /\ unsettled' = [unsettled EXCEPT ![w] = {}]
   /\ incomplete' = [incomplete EXCEPT ![w] = None]
-  /\ UNCHANGED <<hist, landed, seen, edits, commits, waiting, net, replies, wrote, committed, standing, ar, unheard, alive, shared, own, noted>>
+  /\ UNCHANGED <<hist, landed, seen, edits, commits, waiting, net, replies, wrote, committed, standing, ar, unheard, alive, shared, own, noted, request, cut>>
 
 \* `nv restore <dir> before-sync`: what is on disk recorded, then the workspace as it was before
-\* the last sync, refused if it committed since. A push forgets it.
+\* the last sync, refused if it committed since. A push forgets it. A note of a push not heard back
+\* from that the sync's arrival found landed, and took away, comes back with it (`restore_before_sync`
+\* writes `before-sync-pushing` back as the note): its commits are not taken for unpushed work.
 BeforeSync(w) ==
   /\ "before-sync" \in GoingBack
   /\ Heard(w)
@@ -503,29 +566,56 @@ BeforeSync(w) ==
   /\ disk' = [disk EXCEPT ![w] = standing[w].was.disk]
   /\ unsettled' = [unsettled EXCEPT ![w] = {}]
   /\ incomplete' = [incomplete EXCEPT ![w] = standing[w].was.inc]
-  /\ UNCHANGED <<hist, landed, edits, commits, waiting, net, replies, wrote, committed, standing, ar, unheard, alive, shared, own, noted>>
+  /\ LET note == standing[w].note
+     IN /\ unheard' = [unheard EXCEPT ![w] = IF note = None THEN @ ELSE note.unheard]
+        /\ noted' = [noted EXCEPT ![w] = IF note = None THEN @ ELSE note.noted]
+        /\ request' = [request EXCEPT ![w] = IF note = None THEN @ ELSE note.request]
+  /\ UNCHANGED <<hist, landed, edits, commits, waiting, net, replies, wrote, committed, standing, ar, alive, shared, own, cut>>
 
 \* `nv push`: the chain and where the workspace last saw the ref, in one request. With `Remade`, where
 \* the workspace stands is asked first (`find_place`), where a push of its was not heard back from or
 \* its commit does not stand on what it last saw; and the push is refused where the answer is.
+\* With `Remade`, as `push_on` goes on from there:
+\* - A push not heard back from whose last commit is on the line of where the workspace stands
+\*   landed (`landed_unheard`): its note goes, and so does what `before-sync` goes back to.
+\* - Otherwise, while the note is there, the push it is of is sent again as it was sent, before
+\*   anything else is (`ask_again`), whatever is left to push now; what comes of it is in `Hear`.
+\*   The place found is not kept yet: `ask_again` comes before the workspace says where it stands.
+\* - Then what is left: sent where there is some, and the place found kept where there is none
+\*   (the sync `push_on` makes then is a `Sync` of its own here).
 Push(w) ==
   /\ Idle(w)
   /\ unsettled[w] = {}
   /\ incomplete[w] = None
   /\ LET asks == Remade /\ (noted[w] # None \/ ~WalkStands(w))
-         pl == Place(w, asks)
+     IN Asked(w, asks)
+  \* Each worked out once (`\E x \in {e}`): idealis works a LET out again wherever it is named.
+  /\ \E pl \in {Place(w, Remade /\ (noted[w] # None \/ ~WalkStands(w)))} :
+     \E heard \in {Remade /\ HeardAt(w, pl.seen)} :
+     LET again == noted[w] # None /\ ~heard
          sent == <<pl.chain, pl.seen>>
-     IN /\ Asked(w, asks)
-        /\ pl.chain # <<>>
-        /\ seen' = [seen EXCEPT ![w] = pl.seen]
-        /\ chain' = [chain EXCEPT ![w] = pl.chain]
-        /\ net' = net \cup {[w |-> w, chain |-> pl.chain, base |-> pl.seen, sent |-> sent]}
-        /\ waiting' = [waiting EXCEPT ![w] = sent]
-        /\ unheard' = IF "unheard-guard" \in Fixed THEN [unheard EXCEPT ![w] = Len(pl.chain)] ELSE unheard
-        /\ noted' = IF Remade /\ "unheard-guard" \in Fixed THEN [noted EXCEPT ![w] = pl.chain[Len(pl.chain)].id] ELSE noted
-  \* With "push-forgets", what a sync made is not undone once a push of it is sent: it may land unheard.
-  /\ standing' = IF "push-forgets" \in Fixed THEN [standing EXCEPT ![w] = None] ELSE standing
-  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, replies, wrote, committed, kept, ar, alive, shared, own, incomplete>>
+         ticket == <<"again", request[w], pl>>
+     IN /\ IF again
+           THEN /\ net' = net \cup {[w |-> w, chain |-> request[w][1], base |-> request[w][2], sent |-> request[w], ticket |-> ticket]}
+                /\ waiting' = [waiting EXCEPT ![w] = ticket]
+                /\ UNCHANGED <<seen, chain, unheard, noted, request, standing>>
+           ELSE /\ seen' = [seen EXCEPT ![w] = pl.seen]
+                /\ chain' = [chain EXCEPT ![w] = pl.chain]
+                /\ IF pl.chain # <<>>
+                   THEN /\ net' = net \cup {[w |-> w, chain |-> pl.chain, base |-> pl.seen, sent |-> sent, ticket |-> sent]}
+                        /\ waiting' = [waiting EXCEPT ![w] = sent]
+                        /\ unheard' = IF "unheard-guard" \in Fixed THEN [unheard EXCEPT ![w] = Len(pl.chain)] ELSE unheard
+                        /\ noted' = IF Remade /\ "unheard-guard" \in Fixed THEN [noted EXCEPT ![w] = pl.chain[Len(pl.chain)].id] ELSE noted
+                        /\ request' = IF Remade /\ "unheard-guard" \in Fixed THEN [request EXCEPT ![w] = sent] ELSE request
+                   ELSE \* Nothing to push: only where it learnt something.
+                        /\ pl.seen # seen[w] \/ heard
+                        /\ unheard' = [unheard EXCEPT ![w] = IF heard THEN 0 ELSE @]
+                        /\ noted' = [noted EXCEPT ![w] = IF heard THEN None ELSE @]
+                        /\ request' = [request EXCEPT ![w] = IF heard THEN None ELSE @]
+                        /\ UNCHANGED <<net, waiting>>
+                \* With "push-forgets", what a sync made is not undone once a push of it is sent: it may land unheard.
+                /\ standing' = IF heard \/ ("push-forgets" \in Fixed /\ pl.chain # <<>>) THEN [standing EXCEPT ![w] = None] ELSE standing
+  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, replies, wrote, committed, kept, ar, alive, shared, own, incomplete, cut>>
 
 \* A workspace killed while it waits: what it sent may still land, and it never hears so.
 Kill(w) ==
@@ -534,10 +624,13 @@ Kill(w) ==
   /\ waiting' = [waiting EXCEPT ![w] = None]
   /\ replies' = {r \in replies : r.w # w}
   /\ UNCHANGED <<hist, landed, seen, chain, disk, unsettled, edits, commits, net, wrote, committed, kept, standing, ar, unheard,
-                 alive, shared, own, noted, incomplete>>
+                 alive, shared, own, noted, incomplete, request, cut>>
 
+\* To the request the workspace waits for: a push sent again is another request than its first sending.
 Answer(r, status, pos) ==
-  replies' = IF waiting[r.w] = r.sent THEN replies \cup {[w |-> r.w, sent |-> r.sent, status |-> status, pos |-> pos]} ELSE replies
+  replies' = IF waiting[r.w] = r.ticket
+             THEN replies \cup {[w |-> r.w, sent |-> r.sent, ticket |-> r.ticket, status |-> status, pos |-> pos]}
+             ELSE replies
 
 \* The server takes one push.
 Serve(r) ==
@@ -565,58 +658,99 @@ Serve(r) ==
                      /\ hist' = hist \o new
                      /\ landed' = landed \cup {<<r.sent, Len(hist) + n>>}
                      /\ Answer(r, "ok", Len(hist) + n)
-  /\ UNCHANGED <<seen, chain, disk, unsettled, edits, commits, waiting, wrote, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete>>
+  /\ UNCHANGED <<seen, chain, disk, unsettled, edits, commits, waiting, wrote, committed, kept, standing, ar, unheard, alive, shared, own, noted, incomplete, request, cut>>
 
 \* The answer to a push: landed, and the workspace arrives where it landed, and forgets what it
-\* could have undone; or refused, and nothing changes.
+\* could have undone; or refused, and nothing changes. Either way the note goes.
+\*
+\* The answer to a push sent again as it was sent (`ask_again`), with where the workspace found it
+\* stands before sending it:
+\* - Refused: it never lands, the first sending neither, and the note goes. The command goes on
+\*   from the place it found, to send what is left there or, with nothing left, to keep the place.
+\* - Landed, and its last commit still the workspace's, above that place (`holds_commit`): where the
+\*   workspace stands is asked again, and found there, the push landed (`landed_unheard`).
+\* - Landed, as commits the workspace has since made again: the note goes, as `note_landed_apart`
+\*   takes it away. `push_on` then syncs before it pushes what is left; here a push may come first.
+HearAgain(w, r) ==
+  \E pl \in {Place(w, TRUE)} :
+  \E found \in {Asked(w, TRUE)} :
+  \E heard \in {found /\ HeardAt(w, pl.seen)} :
+  LET place == r.ticket[3]
+      holds == \E k \in 1..Len(place.chain) : place.chain[k].id = noted[w]
+  IN /\ ar' = ar
+     /\ IF r.status = "ok" /\ holds
+        THEN /\ seen' = [seen EXCEPT ![w] = IF found THEN pl.seen ELSE @]
+             /\ chain' = [chain EXCEPT ![w] = IF found THEN pl.chain ELSE @]
+             /\ unheard' = [unheard EXCEPT ![w] = IF heard THEN 0 ELSE @]
+             /\ noted' = [noted EXCEPT ![w] = IF heard THEN None ELSE @]
+             /\ request' = [request EXCEPT ![w] = IF heard THEN None ELSE @]
+             /\ standing' = [standing EXCEPT ![w] = IF heard THEN None ELSE @]
+        ELSE /\ seen' = [seen EXCEPT ![w] = place.seen]
+             /\ chain' = [chain EXCEPT ![w] = place.chain]
+             /\ unheard' = [unheard EXCEPT ![w] = 0]
+             /\ noted' = [noted EXCEPT ![w] = None]
+             /\ request' = [request EXCEPT ![w] = None]
+             /\ UNCHANGED standing
+
 Hear(w) ==
   /\ Calm
   /\ \E r \in replies :
-       /\ r.w = w /\ r.sent = waiting[w]
+       /\ r.w = w /\ r.ticket = waiting[w]
        /\ replies' = replies \ {r}
        /\ waiting' = [waiting EXCEPT ![w] = None]
-       /\ IF r.status = "ok"
-          THEN Begin(w, r.pos, seen[w], chain[w]) /\ standing' = [standing EXCEPT ![w] = None]
-          ELSE UNCHANGED <<ar, standing>>
-       /\ unheard' = [unheard EXCEPT ![w] = 0]
-       /\ noted' = [noted EXCEPT ![w] = None]
-  /\ UNCHANGED <<hist, landed, seen, chain, disk, unsettled, edits, commits, net, wrote, committed, kept, alive, shared, own, incomplete>>
+       /\ IF r.ticket = r.sent
+          THEN /\ IF r.status = "ok"
+                  THEN Begin(w, r.pos, seen[w], chain[w], "push") /\ standing' = [standing EXCEPT ![w] = None]
+                  ELSE UNCHANGED <<ar, standing>>
+               /\ unheard' = [unheard EXCEPT ![w] = 0]
+               /\ noted' = [noted EXCEPT ![w] = None]
+               /\ request' = [request EXCEPT ![w] = None]
+               /\ UNCHANGED <<seen, chain>>
+          ELSE HearAgain(w, r)
+  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, net, wrote, committed, kept, alive, shared, own, incomplete, cut>>
 
 \* `nv sync`: refused while a file holds a sync's markers, or one is settled and not yet committed.
 \* With `Remade`, where the workspace stands is asked first where its commit does not stand, through
 \* commits its log names, on what it last saw; refused where the answer is; and a push not heard back
-\* from whose last commit is where it stands landed (`landed_unheard`).
+\* from whose last commit is where it stands landed (`landed_unheard`). A sync that brings nothing
+\* leaves nothing to undo: what `before-sync` would go back to is forgotten (`Standing::forget`, "the
+\* last sync brought nothing"). nv keeps it where the sync finished an arrival a kill cut short,
+\* which is then the last: that sync is `Resume` here, which forgets nothing.
 Sync(w) ==
   /\ Idle(w)
   /\ unsettled[w] = {}
   /\ incomplete[w] = None
   /\ IF ~Remade
+     \* Without `Remade`, a sync that brings nothing is left out: all it does is forget what
+     \* `before-sync` would go back to, which takes an option away and changes nothing an invariant
+     \* reads. (`WayOn`, which reads it, is checked with `Remade` only.)
      THEN /\ Tip > seen[w]
-          /\ Begin(w, Tip, seen[w], chain[w])
-          /\ UNCHANGED <<seen, chain, standing, unheard, noted>>
-     ELSE LET asks == ~WalkStands(w)
-              pl == Place(w, asks)
-              heard == HeardAt(w, pl.seen)
-          IN /\ Asked(w, asks)
-             /\ Tip > pl.seen \/ pl.seen # seen[w] \/ heard
+          /\ Begin(w, Tip, seen[w], chain[w], "sync")
+          /\ UNCHANGED <<seen, chain, standing, unheard, noted, request>>
+     ELSE /\ Asked(w, ~WalkStands(w))
+          /\ \E pl \in {Place(w, ~WalkStands(w))} :
+             \E heard \in {HeardAt(w, pl.seen)} :
+             /\ Tip > pl.seen \/ pl.seen # seen[w] \/ heard \/ standing[w] # None
              /\ seen' = [seen EXCEPT ![w] = pl.seen]
              /\ chain' = [chain EXCEPT ![w] = pl.chain]
              /\ unheard' = [unheard EXCEPT ![w] = IF heard THEN 0 ELSE @]
              /\ noted' = [noted EXCEPT ![w] = IF heard THEN None ELSE @]
+             /\ request' = [request EXCEPT ![w] = IF heard THEN None ELSE @]
              /\ IF Tip > pl.seen
-                THEN Begin(w, Tip, pl.seen, pl.chain) /\ standing' = IF heard THEN [standing EXCEPT ![w] = None] ELSE standing
+                THEN Begin(w, Tip, pl.seen, pl.chain, "sync") /\ standing' = IF heard THEN [standing EXCEPT ![w] = None] ELSE standing
                 \* Nothing came: there is no sync to undo.
                 ELSE ar' = ar /\ standing' = [standing EXCEPT ![w] = None]
-  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, waiting, net, replies, wrote, committed, kept, alive, shared, own, incomplete>>
+  /\ UNCHANGED <<hist, landed, disk, unsettled, edits, commits, waiting, net, replies, wrote, committed, kept, alive, shared, own, incomplete, cut>>
 
 \* `nv fork`: a second workspace with everything the first has, its `.nv` included: what it published
 \* and has not pushed, its files, where it last saw the ref, its log, what `before-sync` goes back to,
-\* and the note of a push not heard back from. Made while nothing runs in the first (it takes its lock).
+\* the note of a push not heard back from, and an arrival a kill cut short (`.nv/arriving`), which
+\* each then finishes. Made while nothing runs in the first (it takes its lock).
 Fork(f) ==
   /\ f \in Forks
   /\ ~alive[f]
   /\ LET w == ForkOf[f]
-     IN /\ Idle(w)
+     IN /\ alive[w] /\ waiting[w] = None /\ Calm
         /\ alive' = [alive EXCEPT ![f] = TRUE]
         /\ seen' = [seen EXCEPT ![f] = seen[w]]
         /\ chain' = [chain EXCEPT ![f] = chain[w]]
@@ -628,13 +762,15 @@ Fork(f) ==
         /\ noted' = [noted EXCEPT ![f] = noted[w]]
         /\ own' = [own EXCEPT ![f] = own[w]]
         /\ incomplete' = [incomplete EXCEPT ![f] = incomplete[w]]
+        /\ request' = [request EXCEPT ![f] = request[w]]
+        /\ cut' = [cut EXCEPT ![f] = cut[w]]
         /\ shared' = shared \cup {x.n : x \in wrote}
   /\ UNCHANGED <<hist, landed, edits, commits, waiting, net, replies, wrote, committed, ar>>
 
 Next ==
   \/ \E w \in W, p \in P, l \in L : Edit(w, p, l) \/ ChangeBack(w, p, l) \/ Take(w, p, l, 2) \/ Take(w, p, l, 3)
   \/ \E w \in W : Commit(w) \/ Complete(w) \/ Amend(w) \/ SetAside(w) \/ BeforeSync(w)
-  \/ \E w \in W : Push(w) \/ Kill(w) \/ Hear(w) \/ Sync(w) \/ Arriving(w)
+  \/ \E w \in W : Push(w) \/ Kill(w) \/ Hear(w) \/ Sync(w) \/ Arriving(w) \/ KillArriving(w) \/ Resume(w)
   \/ \E f \in Forks : Fork(f)
   \/ \E r \in net : Serve(r)
 
@@ -703,11 +839,13 @@ LandsOnce ==
 \* A workspace with nothing under way (no arrival, no push waiting for its answer, no file left with
 \* both versions or settled and not committed, where `nv commit` is the way on) has a way on: at least
 \* one of `nv sync`, `nv push`, `restore pushed` and `restore before-sync` is accepted. Accepted is
-\* the guard the code has passing, not that the command changes anything.
+\* the guard the code has passing, not that the command changes anything. Where an arrival was cut
+\* short, a sync or a push first finishes it, asking where the workspace stands as a sync asks (which
+\* the push's own asking implies), and the two restores are refused (`interrupted`).
 SyncAccepted(w) == Asked(w, ~WalkStands(w))
 PushAccepted(w) == Asked(w, noted[w] # None \/ ~WalkStands(w))
-AsideAccepted(w) == Heard(w)
-BeforeSyncAccepted(w) == Heard(w) /\ standing[w] # None /\ chain[w] = standing[w].left
+AsideAccepted(w) == Heard(w) /\ cut[w] = 0
+BeforeSyncAccepted(w) == Heard(w) /\ cut[w] = 0 /\ standing[w] # None /\ chain[w] = standing[w].left
 WayOn ==
   \A w \in W :
     (alive[w] /\ Calm /\ waiting[w] = None /\ unsettled[w] = {} /\ incomplete[w] = None) =>

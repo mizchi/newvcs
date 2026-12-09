@@ -425,6 +425,22 @@ const UNPACK_RATIO: usize = 32;
 
 /// How many commits a server takes in one push (`PUSH_COMMITS_MAX`, `server/src/index.ts`).
 const PUSH_COMMITS_MAX: usize = 4096;
+/// How many paths a server takes changed in one push, over all its commits (`PUSH_PATHS_MAX`).
+const PUSH_PATHS_MAX: usize = 100_000;
+
+/// How many of `commits`, in the order given, go in one push: at least `whole` of them, and then as
+/// many as a server takes in one push, by their number and by the paths they change.
+fn within_a_push<'a>(commits: impl Iterator<Item = &'a Commit>, whole: usize) -> usize {
+  let (mut taken, mut paths) = (0, 0);
+  for commit in commits {
+    let more = paths + commit.changes.len();
+    if taken >= whole && (taken + 1 > PUSH_COMMITS_MAX || more > PUSH_PATHS_MAX) {
+      break;
+    }
+    (taken, paths) = (taken + 1, more);
+  }
+  taken
+}
 
 /// How hard a content is compressed for a push: the level the local store uses, where a
 /// megabyte takes three milliseconds.
@@ -891,9 +907,10 @@ pub struct Pushed {
   pub landed: Vec<Id>,
   /// The other parents of the merges sent as one commit on their first parent (`--flatten`).
   pub flattened: Vec<Id>,
-  /// The commit a ref this push started begins on, where the server was not given it: the
-  /// workspace stood on history from elsewhere (imported from Git), and sent what it made since.
-  pub begun_on: Option<Id>,
+  /// Commits of the history the workspace stands on that a ref this push started was given first:
+  /// the server did not have them (history imported from Git, or taken from another repository),
+  /// and a ref begins on a commit the repository has, or on nothing (thirty-second round).
+  pub history: usize,
   pub synced: Synced,
 }
 
@@ -1194,24 +1211,51 @@ fn push_on(
     done.synced.finished = false;
     return Ok(done);
   }
+  // A ref begins on a commit the repository has, or on nothing: one begun on a commit the server
+  // was never given would be checked against nothing (thirty-second round). Where the workspace
+  // stands on history from elsewhere (imported from Git, or taken from another repository), that
+  // history goes with the push, from its first commit, and the ref begins on nothing.
+  let mut history = 0;
+  if !known
+    && let Some(base) = chain.last().and_then(|commit| commit.parents.first().copied())
+    && !server_has(&url, &base)?
+  {
+    let mut at = Some(base);
+    while let Some(id) = at {
+      let commit = Commit::load(store, &id).map_err(|why| {
+        format!(
+          "the ref would begin on {}, which the server does not have, and its history is not in this store to send: {why}",
+          &hex(&id)[..12]
+        )
+      })?;
+      at = commit.parents.first().copied();
+      chain.push(commit);
+      history += 1;
+    }
+  }
+  let own_commits = chain.len() - history;
+  done.history = history;
   // A server takes so many commits in one push (`PUSH_COMMITS_MAX`, `server/src/index.ts`), and
-  // a push lands whole: more are made fewer here, by the writer, before anything is sent.
-  if chain.len() > PUSH_COMMITS_MAX {
-    let (n, newest) = (chain.len(), chain.len() - PUSH_COMMITS_MAX + 1);
+  // a push lands whole: more are made fewer here, by the writer, before anything is sent. The
+  // history the workspace stands on is not the writer's to make fewer: what of it does not fit
+  // goes ahead, in pushes of its own.
+  if own_commits > PUSH_COMMITS_MAX {
+    let (n, newest) = (own_commits, own_commits - PUSH_COMMITS_MAX + 1);
     return Err(format!(
       "{n} commits are not pushed, and a push carries {PUSH_COMMITS_MAX} at most. Nothing was sent.\nMake the newest of them fewer: `nv git reset --soft HEAD~{newest}` makes the {newest} newest one change to commit, `nv git commit` commits it, and the push then carries {PUSH_COMMITS_MAX}."
     ));
   }
   // A file holding both versions between a sync's markers is not published, however it was
   // committed (with `nv git commit` after a restore, the sync's own note is gone).
-  for commit in &chain {
+  // Of the workspace's own commits: the history it stands on was made elsewhere, as it is.
+  for commit in &chain[..own_commits] {
     for (path, entry) in &commit.changes {
       let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK) else { continue };
       let Some(bytes) = store.get(&entry.id)? else { continue };
       if crate::drivers::holds_both(&ws.root, path, &bytes) {
         // A commit after it does not take the markers out of the one that has them: the commits
         // not pushed are made one again, with the file settled.
-        let back = chain.len();
+        let back = own_commits;
         return Err(format!(
           "`{}` has lines that are the markers a sync writes where it cannot merge, in a commit not pushed yet. Nothing was sent.\nIf a sync left them, a commit on top does not take them out. Commit again, with the file settled: `nv git reset --soft HEAD~{back}` (what the {back} not pushed made becomes changes to commit), edit the file to what it should be, `nv git add` it, `nv git commit`, and push again. {}",
           String::from_utf8_lossy(path),
@@ -1222,10 +1266,18 @@ fn push_on(
   }
   // A ref is one line of commits. A merge has a second parent the ref would not have, and whoever
   // synced it could not read its history.
-  if let Some(merge) = chain.iter().find(|commit| commit.parents.len() > 1).filter(|_| !flatten) {
-    let said = String::from_utf8_lossy(&merge.rest).lines().last().unwrap_or_default().to_string();
+  if let Some(at) = chain.iter().position(|commit| commit.parents.len() > 1).filter(|_| !flatten) {
+    let said = String::from_utf8_lossy(&chain[at].rest).lines().last().unwrap_or_default().to_string();
+    // One of the history the ref is to be given, which nobody here made.
+    let given = if at >= own_commits {
+      format!(
+        " It is in the history this workspace stands on ({history} commits), which the server does not have and a ref begun here is given first, as a ref begins on a commit the repository has or on nothing."
+      )
+    } else {
+      String::new()
+    };
     return Err(format!(
-      "the commit \"{said}\" is a merge of two lines of commits, and a ref holds one line: it cannot be pushed as it is.\nNothing was sent. `nv push <dir> --flatten` sends it as one commit on its first parent: the same changes under the same message, and the commits of the line it merged not in the ref's history."
+      "the commit \"{said}\" is a merge of two lines of commits, and a ref holds one line: it cannot be pushed as it is.{given}\nNothing was sent. `nv push <dir> --flatten` sends it as one commit on its first parent: the same changes under the same message, and the commits of the line it merged not in the ref's history."
     ));
   }
   chain.reverse();
@@ -1249,6 +1301,14 @@ fn push_on(
     store.flush()?;
   }
   done.flattened = merged_lines;
+  // The history that does not fit in the push goes ahead of it, from its first commit, a push at
+  // a time; the push then stands on the last of them.
+  let ahead = chain.len() - within_a_push(chain.iter().rev(), own_commits);
+  if ahead > 0 {
+    let (tip, seq) = send_ahead(store, ws, &url, &name, &chain[..ahead], &mut done)?;
+    chain.drain(..ahead);
+    (ws.pushed, ws.seq) = (Some(tip), seq);
+  }
   // A workspace starting a ref may find, by the time its push arrives, that
   // another started it first. Either way the ref and this workspace agree on
   // the commit this work was made on.
@@ -1293,16 +1353,12 @@ fn push_on(
   let furthest = furthest_step(&answer);
   let found_again = given_again(&answer);
   match answer["status"].as_str() {
-    _ if found_again => done.found += chain.len(),
+    _ if found_again => done.found += own_commits,
     Some("updated") => {
-      done.updated += chain.len();
-      // A ref that was not there begins where the first commit sent says it does.
-      if !known {
-        done.begun_on = chain.first().and_then(|commit| commit.parents.first().copied());
-      }
+      done.updated += own_commits;
     }
     Some("rebased") => {
-      done.rebased += chain.len();
+      done.rebased += own_commits;
       done.merged_on_server = answer["merged"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect();
     }
     Some("conflict") => {
@@ -1334,6 +1390,14 @@ fn push_on(
         paths.join(", "),
         remade.unwrap_or_default()
       ));
+    }
+    // A ref that is not there: the server has not the commit the push would begin it on, though it
+    // said it had (thirty-second round: a ref begins on a commit the repository has, or on nothing).
+    Some("unknown-base") if !known => {
+      heard();
+      return Err(
+        "the server does not have the commit this push would begin the ref on, though it said it had: nothing was pushed, and the same push again asks anew".to_string(),
+      );
     }
     Some("unknown-base") => {
       heard();
@@ -1545,6 +1609,64 @@ fn given_again(answer: &serde_json::Value) -> bool {
     && furthest_step(answer).is_some_and(|(seq, _)| seq > answer["seq"].as_u64().unwrap_or(u64::MAX))
 }
 
+/// Whether the repository at `url` has the commit `id`: one a ref may begin on, unless it is a push
+/// kept aside, which the push is then refused for.
+fn server_has(url: &str, id: &Id) -> Result<bool> {
+  let (status, answer) = send(("GET", &format!("{url}/commits/{}", hex(id))), None)?;
+  match status {
+    200 => Ok(true),
+    404 => Ok(false),
+    _ => Err(not_answered("whether it has the commit the ref would begin on", status, &answer)),
+  }
+}
+
+/// Send `history`, oldest first, ahead of a push that starts a ref: the commits the workspace
+/// stands on that the server does not have and that do not fit in the push, a push of at most
+/// `PUSH_COMMITS_MAX` at a time, from the first commit of the history. Where the ref then stands:
+/// the last of them, and its position. Nothing of the workspace changes: sent again (the answer
+/// lost, or the command killed), a push of the same commits gets the answer it got, and the next
+/// `nv push` finds where the workspace stands on the ref as for any other.
+fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history: &[Commit], done: &mut Pushed) -> Result<(Id, u64)> {
+  let mut at: Option<(Id, u64)> = None;
+  let mut rest = history;
+  while !rest.is_empty() {
+    let (part, after) = rest.split_at(within_a_push(rest.iter(), 0).max(1));
+    rest = after;
+    let mut sending = Pushed::default();
+    let (body, stated) = push_body(store, ws, url, part, &mut sending)?;
+    let stated_flag = if stated { "&stated=1" } else { "" };
+    let (status, answer) = send(("POST", &format!("{url}/push/{name}?commits={}{stated_flag}&z=1", part.len())), Some(&body))?;
+    if status >= 500 {
+      return Err(unheard_push_said(status, &answer));
+    }
+    let answer = json(&answer)?;
+    let last = object_id(Kind::Commit, &part.last().expect("a part carries a commit").encode());
+    let landed = match answer["status"].as_str() {
+      Some("updated") => id_of(&answer["commit"])?,
+      _ => {
+        return Err(format!(
+          "the server refused the history this workspace stands on, sent ahead of the push as a ref begins on a commit the repository has or on nothing ({} of its {} commits taken before): {answer}",
+          at.map_or(0, |(_, seq)| seq),
+          history.len()
+        ));
+      }
+    };
+    // Taken as it was sent, or it is not this history: another writer started the ref meanwhile.
+    if landed != last {
+      return Err(format!(
+        "the ref `{name}` took other commits while the history this workspace stands on was sent ahead of the push: it is at {}, where {} was sent. Nothing of this workspace changed; `nv sync` takes the ref as it is",
+        &hex(&landed)[..12],
+        &hex(&last)[..12]
+      ));
+    }
+    done.contents_sent += sending.contents_sent;
+    done.large_sent += sending.large_sent;
+    done.adopted += sending.adopted;
+    at = Some((landed, answer["seq"].as_u64().unwrap_or(0)));
+  }
+  at.ok_or_else(|| "no history to send ahead".to_string())
+}
+
 /// Whether `wanted` is on the first-parent line from `from` down to (not into) `until`.
 fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id) -> Result<bool> {
   let mut at = from;
@@ -1602,6 +1724,16 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
   merge_with.sort_unstable();
   merge_with.dedup();
   done.sent_for_merge = merge_with.len();
+  // Every one of them here before any is sent: a large one goes ahead by itself.
+  for id in named.iter().chain(&merge_with) {
+    if store.contains(id) || store.get(id)?.is_some() {
+      continue;
+    }
+    return Err(format!(
+      "the content {} that a commit to be pushed names is not in this store, and cannot be given to the server (a clone holds the contents of its ref's tip; those of 1 MiB or more that the ref had removed before are not handed over with its commits). Nothing was sent",
+      &hex(id)[..12]
+    ));
+  }
   let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
   // By itself and ahead of the push: it is streamed into the bucket and never passes through the
   // object that orders the ref, which could not hold it.
@@ -2803,7 +2935,7 @@ fn arrive_from(
         from_ref += 1;
         if candidate == *own || {
           let (rest, changes) = key(store, &candidate)?;
-          rest == wanted.0
+          crate::commit::unsigned(&rest) == crate::commit::unsigned(&wanted.0)
             && (changes == wanted.1 || {
               let landed_with = root(store, Some(candidate))?;
               differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
@@ -3906,6 +4038,25 @@ fn landed_though_refused(ws: &Workspace, resuming: bool, own_landed: Option<(Id,
 #[cfg(test)]
 mod tests {
   use super::proxy_for;
+
+  /// History sent ahead of a push goes in pushes the server takes (`PUSH_COMMITS_MAX`,
+  /// `PUSH_PATHS_MAX` in `server/src/index.ts`), by commits and by paths; what the workspace made
+  /// itself goes whole, and the server says if it is too much.
+  #[test]
+  fn history_goes_in_pushes_the_server_takes() {
+    let commit = |paths: usize| crate::commit::Commit {
+      parents: vec![],
+      rest: vec![],
+      changes: (0..paths).map(|i| (format!("f{i}").into_bytes(), None)).collect(),
+    };
+    let small: Vec<_> = (0..5000).map(|_| commit(1)).collect();
+    assert_eq!(super::within_a_push(small.iter(), 0), 4096);
+    assert_eq!(super::within_a_push(small.iter(), 4500), 4500);
+    let wide: Vec<_> = (0..4).map(|_| commit(40_000)).collect();
+    assert_eq!(super::within_a_push(wide.iter(), 0), 2);
+    assert_eq!(super::within_a_push(wide.iter(), 3), 3);
+    assert_eq!(super::within_a_push([commit(100_001)].iter(), 0), 0);
+  }
 
   /// The server reads what a client compressed with the client's own decoder, at the same
   /// version (`server/unpacker`): a decoder written apart took frames this client refused, and a
