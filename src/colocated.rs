@@ -730,6 +730,12 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
   if let Some(lock) = lock_said(root) {
     said = format!("{said}\n{lock}");
   }
+  // A command cut short while it wrote files stops every command that records until it is
+  // finished: said here too, as `status` says it (thirty-second round: a restore cut by SIGTERM,
+  // every snapshot and commit refused, and `check` said only "in step").
+  if let Err(why) = workspace::interrupted(&ws) {
+    said = format!("{said}\n{why}");
+  }
   Ok((code, said))
 }
 

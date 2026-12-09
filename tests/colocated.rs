@@ -1463,6 +1463,24 @@ fn what_a_killed_commit_left_is_said_as_it_is() {
   assert!(checked.contains("after Git made its commit") && !checked.contains("no commit"), "{checked}");
 }
 
+/// Thirty-second round, the random tester run on the fixes: a restore cut short (a SIGTERM),
+/// then every snapshot, mark, commit and other restore refused until it was finished, while
+/// `nv check` said only "in step". It says what is cut short, and what finishes it.
+#[test]
+fn check_says_what_was_cut_short() {
+  let dir = adopted("check-cut-short");
+  let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
+  ok(&dir, "echo a3 > a.txt");
+  let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
+  let checked = sh(&dir, "$NV check .");
+  assert_eq!(checked.status.code(), Some(0), "{}", text(&checked));
+  let said = text(&checked);
+  assert!(said.starts_with("in step\n") && said.contains("cut short") && said.contains("finishes it"), "{said}");
+  ok(&dir, &format!("$NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "$NV check ."), "in step");
+}
+
 /// A path a commit held back (its removal staged by the user with `git rm --cached`, its file
 /// edited) stays reported: the next `--recorded` commit names it again, and once the user adds it
 /// back, publishes it (seventeenth round: it said there was nothing to commit, and the way on it
