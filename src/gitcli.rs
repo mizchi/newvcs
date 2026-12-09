@@ -2627,7 +2627,9 @@ fn cleaned_message(message: &str) -> String {
 /// round: nv made one of `-F` a file that held one). Asked once there is known to be something
 /// to commit, as Git asks (thirteenth round).
 fn message_refused(message: &str) -> Option<Fail> {
-  let signed_off_only = message.lines().all(|line| line.starts_with("Signed-off-by: ") || line.trim_ascii().is_empty());
+  // Blank as Git's `isspace` has it: not a form feed or a vertical tab (thirtieth round: a message
+  // of a form feed was taken for empty).
+  let signed_off_only = message.split('\n').all(|line| line.starts_with("Signed-off-by: ") || line.trim_matches(GIT_BLANK).is_empty());
   if message.is_empty() || signed_off_only {
     return Some(Fail { code: 1, message: "Aborting commit due to empty commit message.".into() });
   }
@@ -4031,7 +4033,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
     match (mode, target) {
       ("--hard", Some(target)) => {
         let message = told(&Commit::load(&mut repo.store, &target)?.rest).message;
-        let subject = message.lines().take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
+        let subject = message.lines().take_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).collect::<Vec<_>>().join(" ");
         println!("HEAD is now at {} {subject}", &repo.git_oid(&target)?[..abbrev()]);
       }
       ("--mixed", _) => report_unstaged(&repo, false)?,
@@ -4384,7 +4386,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
       "[{branch}{} {}] {}",
       if made.parents.is_empty() && !amend { " (root-commit)" } else { "" },
       &oid[..abbrev()],
-      message.lines().take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")
+      message.lines().take_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).collect::<Vec<_>>().join(" ")
     );
     // Who wrote it, when that is not who commits it; and when, when the commit is one being redone.
     let said = told(&made.rest);
@@ -4962,10 +4964,10 @@ fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
       Some('P') => line.push_str(&parents.join(" ")),
       Some('p') => line.push_str(&short(&parents)),
       // The subject is the first paragraph, on one line; the body is what follows it.
-      Some('s') => line.push_str(&said.message.lines().take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")),
+      Some('s') => line.push_str(&said.message.lines().take_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).collect::<Vec<_>>().join(" ")),
       Some('B') => line.push_str(&(said.message.trim_end_matches(GIT_BLANK).to_string() + "\n")),
       Some('b') => {
-        let body: Vec<&str> = said.message.lines().skip_while(|l| !l.trim().is_empty()).skip_while(|l| l.trim().is_empty()).collect();
+        let body: Vec<&str> = said.message.lines().skip_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).skip_while(|l| l.trim_matches(GIT_BLANK).is_empty()).collect();
         if !body.is_empty() {
           line.push_str(&(body.join("\n").trim_end_matches(GIT_BLANK).to_string() + "\n"));
         }
