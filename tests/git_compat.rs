@@ -859,6 +859,16 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("format.pretty", "oneline"), "log -1"),
     (("color.ui", "always"), "diff"),
     (("color.status", "always"), "status"),
+    // Thirty-first round: each was read as though it were not set.
+    (("merge.renormalize", "true"), "merge -q --no-edit side"),
+    (("core.ignoreStat", "true"), "add f"),
+    (("core.ignoreStat", "true"), "status"),
+    (("attr.tree", "HEAD"), "add f"),
+    (("attr.tree", "HEAD"), "diff"),
+    (("blame.date", "short"), "blame HEAD -- f"),
+    (("blame.showEmail", "true"), "blame HEAD -- f"),
+    (("blame.blankBoundary", "true"), "blame HEAD -- f"),
+    (("blame.showRoot", "true"), "blame HEAD -- f"),
   ]
   .into_iter()
   // Only a file system that tells case apart has nv refuse core.ignoreCase.
@@ -957,6 +967,9 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("GIT_ICASE_PATHSPECS", "1"), "add G.C"),
     (("GIT_DIFF_OPTS", "-u1"), "diff"),
     (("GIT_EXTERNAL_DIFF", "echo"), "diff"),
+    (("GIT_ATTR_SOURCE", "HEAD"), "add f"),
+    (("GIT_ATTR_SOURCE", "HEAD"), "status"),
+    (("GIT_TEMPLATE_DIR", "."), "init -q ../made"),
   ] {
     let out = sh(&format!("cd w && $NV git {command}"), &[var]);
     let said = String::from_utf8_lossy(&out.stderr);
@@ -964,9 +977,41 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(var.0), "{var:?} {command}: {said}");
     assert_eq!(state(), before, "{var:?} {command} changed something");
   }
+  assert!(!dir.join("made").exists(), "a refused init made the repository");
   // A path with nothing a pattern has means the same to every reading of it.
   let literal = sh("cd w && $NV git add g.c && $NV git status --porcelain", &[("GIT_LITERAL_PATHSPECS", "1")]);
   assert_eq!(String::from_utf8_lossy(&literal.stdout), " M f\nA  g.c\n", "{literal:?}");
+}
+
+/// A command refused writes nothing first: not the merged files of a merge refused for a
+/// conflict nv does not settle as Git, or because Git would record the conflict (`rerere`), and
+/// not the note of which directory the index is about (thirty-first round: the store grew, and
+/// `.nv/index.root` appeared, under refusals).
+#[test]
+fn a_refused_merge_or_removal_writes_nothing() {
+  let sh = nv_sh("refused-writes-nothing");
+  let snap = "find .nv -type f ! -name lock | LC_ALL=C sort | xargs sha1sum";
+  let (code, said) = sh(&format!(
+    r#"set -e
+$NV git init -q -b main w && cd w
+printf '1\n2\n3\n' > a && echo s > x && $NV git add a x && $NV git commit -q -m base
+$NV git checkout -q -b g && printf '1\n2\nG\n' > a && $NV git commit -q -a -m g
+$NV git checkout -q -b h main && echo h > y && $NV git add y && $NV git commit -q -m h
+$NV git checkout -q main && printf 'M\n2\nC\n' > a && echo m > y && $NV git add -A && $NV git commit -q -m m
+{snap} > ../before
+set +e
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=rerere.enabled GIT_CONFIG_VALUE_0=true $NV git merge g; echo "rerere $?"
+$NV git merge h; echo "add/add $?"
+{snap} > ../after && cmp ../before ../after && echo "store as it was"
+cd .. && $NV git init -q -b main e && cd e && echo a > a && ls -a .nv > ../listed
+$NV git rm --cached -r a '*star'; echo "rm $?"
+ls -a .nv | grep -vx lock | cmp - ../listed && echo "nothing noted"
+"#
+  ));
+  assert_eq!(code, Some(0), "{said}");
+  for line in ["rerere 125", "add/add 125", "store as it was", "rm 125", "nothing noted"] {
+    assert!(said.lines().any(|l| l == line), "{line}: {said}");
+  }
 }
 
 /// What `add` read a file as vouches for it at the commit only in the boot of the machine it was

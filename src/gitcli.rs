@@ -312,6 +312,9 @@ struct Repo {
   /// Whether a look found a file as Git's index has it whose times Git's index had and no longer
   /// held: what makes Git's `diff` write its index (`skip_stat_unmatch`).
   stale: std::cell::Cell<bool>,
+  /// Whether a look found the workspace's index not yet said to be about this directory
+  /// (`Looked::unnoted`): said where Git writes its index, and not by a command that refuses.
+  unnoted: std::cell::Cell<bool>,
   /// Paths this command noted as read (`stage`, `mv`): not looked at again when it writes.
   noted_now: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
   /// The index as the command found it (`git-staged`), to tell whether it changed.
@@ -391,6 +394,21 @@ fn own_place(path: &[u8]) -> bool {
   first.eq_ignore_ascii_case(b".nv") || first.eq_ignore_ascii_case(b".git")
 }
 
+/// Whether a path is inside nv's own directory, or Git's, in the workspace at `root`: as named,
+/// or under a name the file system takes for it.
+fn own_place_here(root: &Path, path: &[u8]) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  let first = path.split(|&b| b == b'/').next().unwrap_or_default();
+  if first == b".nv" || first == b".git" {
+    return true;
+  }
+  let same = |own: &str| {
+    let (named, own) = (std::fs::metadata(root.join(std::ffi::OsStr::from_bytes(first))), std::fs::metadata(root.join(own)));
+    matches!((named, own), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+  };
+  own_place(path) && (same(".nv") || same(".git"))
+}
+
 impl Repo {
   /// The path an argument names, for a command that takes paths of the tree only.
   /// Git's refusal of a path above the top of the tree: named with the argument it came in, but
@@ -462,6 +480,7 @@ impl Repo {
           refreshed: Default::default(),
           found_as_indexed: Default::default(),
           stale: Default::default(),
+          unnoted: Default::default(),
           noted_now: Default::default(),
           staged_then: std::fs::read(dir.join(".nv").join("git-staged")).unwrap_or_default(),
         });
@@ -823,6 +842,9 @@ impl Repo {
       true
     });
     workspace::note_found(&self.ws, &settled)?;
+    if self.unnoted.take() {
+      workspace::note_place(&self.ws)?;
+    }
     let racy = notes.values().any(|k| k.mtime != 0 && seconds(k.mtime) >= written);
     if notes != before || (racy && written < now) {
       self.write_notes(&notes, now)?;
@@ -1237,6 +1259,9 @@ impl Repo {
     // look found only where the command writes it (`index_written`).
     let (found, looked) = workspace::status_at_unsaved(&self.ws, tracked, under_)?;
     self.line_endings.borrow_mut().extend(looked.line_endings);
+    if looked.unnoted {
+      self.unnoted.set(true);
+    }
     let mut noted = self.found_as_indexed.borrow_mut();
     for (path, known, stale) in looked.unsaved {
       if stale {
@@ -2490,6 +2515,24 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
       "{command}` (core.symlinks is false: Git would check a link out as a file holding its target, and nv makes the link)"
     ));
   }
+  // Git takes the files it adds as unchanged from then on, whatever is done to them
+  // (`core.ignoreStat`, which marks them `assume-unchanged`); nv looks (thirty-first round).
+  if looks_at_files.contains(&command) && switched_on(&root, "core", "ignorestat") {
+    return unsupported(format_args!("{command}` (core.ignoreStat is set: Git would take the files it adds as unchanged from then on)"));
+  }
+  // The attributes Git reads from a tree in place of the files' (`attr.tree`, and
+  // `GIT_ATTR_SOURCE` over it): how a file is stored, compared and merged (thirty-first round: nv
+  // read the `.gitattributes` on disk, and stored other bytes).
+  let attr_source = std::env::var_os("GIT_ATTR_SOURCE")
+    .map(|_| "GIT_ATTR_SOURCE".to_string())
+    .or_else(|| crate::git::config_value(&root, "attr", "tree").map(|_| "attr.tree".to_string()));
+  if let Some(source) = attr_source
+    && (looks_at_files.contains(&command)
+      || command == "show"
+      || (command == "log" && args.iter().any(|a| matches!(*a, "-p" | "-u" | "--patch" | "--stat" | "--numstat" | "--shortstat"))))
+  {
+    return unsupported(format_args!("{command}` ({source} is set: Git would read the attributes from a tree, and nv reads the files')"));
+  }
   // Where the file system tells case apart, core.ignoreCase=true has Git take `a.txt` for the
   // tracked `A.txt`; nv tells names apart as the file system does (twenty-ninth round: it staged a
   // second file). Where the file system folds case, nv folds too, as Git does there.
@@ -2523,7 +2566,17 @@ fn unspoken_in_a_merge(repo: &Repo, name: &str) -> Res<()> {
   if let Some(style) = crate::git::config_value(root, "merge", "conflictstyle").filter(|style| style != "merge") {
     return unsupported(format_args!("merge {name}` (merge.conflictStyle is {style}: Git would mark what met otherwise)"));
   }
+  // Each side's files are put through the rules of line endings before they are merged.
+  if switched_on(root, "merge", "renormalize") {
+    return unsupported(format_args!("merge {name}` (merge.renormalize is set: Git would merge the files as its rules store them)"));
+  }
   Ok(())
+}
+
+/// Whether Git records conflicts and settles them as before (`rerere.enabled`): where it is not
+/// set, Git does so in a repository that has a directory for it, which nv never makes.
+fn rerere_enabled(root: &Path) -> bool {
+  switched_on(root, "rerere", "enabled")
 }
 
 /// Git's refusal of `git pull --rebase` over changes not committed to the files it tracks, or
@@ -3113,6 +3166,7 @@ fn init(at: &Path, args: &[&str]) -> Res<i32> {
   if !ref_name_ok(branch) || branch == "HEAD" {
     return fatal(128, format!("fatal: invalid initial branch name: '{branch}'"));
   }
+  templated(&root, "init")?;
   std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
   if root.join(".nv").join("workspace").exists() {
     return unsupported("init` in a directory that already has a repository");
@@ -3124,6 +3178,32 @@ fn init(at: &Path, args: &[&str]) -> Res<i32> {
     println!("Initialized empty nv repository in {}/.nv/", full.display());
   }
   Ok(0)
+}
+
+/// Git copies a template into the repository it makes (`init.templateDir`, `GIT_TEMPLATE_DIR`):
+/// hooks that run at a commit, rules of what is left out, configuration. nv makes no such files,
+/// and a repository made from a template that has any is refused before anything is made
+/// (thirty-first round: the template's `pre-commit` refused Git's commit and nv committed, and
+/// its `info/exclude` left out a file nv added).
+fn templated(root: &Path, command: &str) -> Res<()> {
+  let named = match std::env::var_os("GIT_TEMPLATE_DIR") {
+    Some(dir) => Some(("GIT_TEMPLATE_DIR", dir.to_string_lossy().into_owned())),
+    None => crate::git::config_value(root, "init", "templatedir")
+      .and_then(|dir| crate::git::expand_user(&dir))
+      .map(|dir| ("init.templateDir", dir)),
+  };
+  let Some((by, dir)) = named.filter(|(_, dir)| !dir.is_empty()) else { return Ok(()) };
+  match std::fs::read_dir(&dir).map(|mut listed| listed.next().is_some()) {
+    Ok(true) => {
+      return unsupported(format_args!(
+        "{command}` with a template ({by} names {dir}, and nv makes the repository without what Git would copy from it)"
+      ));
+    }
+    Ok(false) => {}
+    // Git copies nothing from what is not a directory it can list, and says so.
+    Err(_) => eprintln!("warning: templates not found in {dir}"),
+  }
+  Ok(())
 }
 
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.
@@ -3208,6 +3288,7 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
+  templated(&root, "clone")?;
   let was_there = root.exists();
   let done = cloned(&root, &origin);
   if done.is_err() {
@@ -3584,7 +3665,10 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
   }
   // What is nv's own is not a file of the tree, as `.git` is not to Git: named, it is passed over.
-  let given: Vec<&str> = plain.into_iter().filter(|a| !own_place(&repo.rooted(a))).collect();
+  // A name that only folds to one of them where the file system does not is a directory like
+  // any other, whose files no tree may have (thirty-first round: `add .GIT` said nothing was
+  // specified, where Git says the path is invalid).
+  let given: Vec<&str> = plain.into_iter().filter(|a| !own_place_here(&repo.ws.root, &repo.rooted(a))).collect();
   let mut paths: Vec<Vec<u8>> = given.iter().map(|a| repo.inside(a)).collect::<Res<_>>()?;
   // A name written with a slash at its end is a directory's to Git: it takes what is below it,
   // and never the file of that name (twenty-fifth round: `add d/`, with `d` a tracked file made
@@ -5786,8 +5870,80 @@ fn markers_refused(repo: &mut Repo, changes: &[Change]) -> Res<Option<Fail>> {
 /// does for a whole file, and a line from another name is shown with that name. What no parent
 /// has is the commit's. The diff is Git's choice among equally short ones, without the common
 /// tail Git leaves out of a diff with no context (`textdiff::changed_without_context`).
+/// What `blame` reads of the configuration before it blames anything: a date format Git does not
+/// know, and a list of commits to pass over that it cannot open, are died of as Git dies of them
+/// (`parse_date_format`, `build_ignorelist`); a format other than the one nv writes, commits to
+/// pass over, or a column written otherwise, are refused (thirty-first round: nv blamed as
+/// though none was set).
+fn blame_configured(root: &Path) -> Res<()> {
+  if let Some(given) = crate::git::config_value(root, "blame", "date") {
+    // `auto:` is its format where the output is a terminal, and the default where it is not.
+    let format = match given.strip_prefix("auto:") {
+      Some(format) if std::io::IsTerminal::is_terminal(&std::io::stdout()) => format,
+      Some(_) => "default",
+      None if given == "local" => "default-local",
+      None => given.as_str(),
+    };
+    let types = [
+      "relative",
+      "iso8601-strict",
+      "iso-strict",
+      "iso8601",
+      "iso",
+      "rfc2822",
+      "rfc",
+      "short",
+      "default",
+      "human",
+      "raw",
+      "unix",
+      "format",
+    ];
+    let Some(kind) = types.into_iter().find(|kind| format.starts_with(kind)) else {
+      return fatal(128, format!("fatal: unknown date format {format}"));
+    };
+    let rest = &format[kind.len()..];
+    let rest = rest.strip_prefix("-local").unwrap_or(rest);
+    if kind == "format" && !rest.starts_with(':') {
+      return fatal(128, format!("fatal: date format missing colon separator: {format}"));
+    }
+    if kind != "format" && !rest.is_empty() {
+      return fatal(128, format!("fatal: unknown date format {format}"));
+    }
+    if !matches!(format, "iso" | "iso8601") {
+      return unsupported(format_args!("blame` (blame.date is {given}, and nv writes the date as Git does without it)"));
+    }
+  }
+  // An empty value forgets the files named before it, which Git keeps in the order of their
+  // names: it comes first, and forgets none.
+  let mut listing = false;
+  for name in crate::git::config_values(root, "blame", "ignorerevsfile").into_iter().flatten() {
+    if name.is_empty() {
+      continue;
+    }
+    let path = crate::git::expand_user(&name).map(|path| root.join(path));
+    let Some(text) = path.and_then(|path| std::fs::read(path).ok()) else {
+      return fatal(128, format!("fatal: could not open object name list: {name}"));
+    };
+    listing |= text.split(|b| *b == b'\n').any(|line| {
+      let line = line.split(|b| *b == b'#').next().unwrap_or_default();
+      !line.trim_ascii().is_empty()
+    });
+  }
+  if listing {
+    return unsupported("blame` (blame.ignoreRevsFile names commits to pass over, and nv passes over none)");
+  }
+  for key in ["showEmail", "blankBoundary", "showRoot"] {
+    if switched_on(root, "blame", &key.to_ascii_lowercase()) {
+      return unsupported(format_args!("blame` (blame.{key} is set, and nv writes what Git writes without it)"));
+    }
+  }
+  Ok(())
+}
+
 fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   read_mailmap(&repo.ws.root, "blame")?;
+  blame_configured(&repo.ws.root)?;
   let mut ranges = Vec::new();
   let mut it = args.iter();
   while let Some(&arg) = it.next() {
@@ -8247,6 +8403,9 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   // A merge commit is to be made, or a merge to stop for someone to settle: what the
   // configuration says of either and nv does not speak is refused here, with nothing written.
+  if let Some(message) = crate::git::merge_options_failure(&repo.ws.root) {
+    return Err(Fail { code: 128, message });
+  }
   unspoken_in_a_merge(&repo, name)?;
   let (from, our_root, their_root) =
     (root(&mut repo.store, base)?, root(&mut repo.store, Some(ours))?, root(&mut repo.store, Some(theirs))?);
@@ -8328,6 +8487,9 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mut marked_mode: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
   // Files not merged line by line, changed on both sides: ours stays, and the file is to settle.
   let mut kept_whole: Vec<Vec<u8>> = Vec::new();
+  // What merged cleanly, stored only once nothing is left to refuse the merge for (thirty-first
+  // round: a merge refused for a conflict nv does not keep had appended the merged files).
+  let mut merged_bytes: Vec<(Vec<u8>, Id)> = Vec::new();
   for (path, theirs) in &mut their_changes {
     let Some((_, ours)) = our_changes.iter().find(|(p, _)| p == path) else { continue };
     let base = match from {
@@ -8386,7 +8548,11 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
           Some(bytes)
         };
         match content {
-          Some(bytes) => Some(Entry { mode, id: repo.store.put(Kind::Blob, &bytes, Some(ours.id))? }),
+          Some(bytes) => {
+            let id = crate::store::object_id(Kind::Blob, &bytes);
+            merged_bytes.push((bytes, ours.id));
+            Some(Entry { mode, id })
+          }
           None => None,
         }
       }
@@ -8400,6 +8566,14 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if !conflicts.is_empty() {
     // Only lines that met within a text file can be left for someone to settle.
     return unsupported(format_args!("merge {name}` (a conflict that is not between lines of text: {})", conflicts.join(", ")));
+  }
+  // Git records what met and settles it as it was settled before (`rerere`), which nv does not:
+  // a merge that stops is refused there, before anything is written.
+  if !marked.is_empty() && rerere_enabled(&repo.ws.root) {
+    return unsupported(format_args!("merge {name}` (rerere.enabled is set: Git would record the conflict, or settle it as before)"));
+  }
+  for (bytes, like) in merged_bytes {
+    repo.store.put(Kind::Blob, &bytes, Some(like))?;
   }
   // Git says so for each file it had to merge, whether or not it was asked to be quiet; once it
   // knows the merge can be made, and not when it refuses to start.

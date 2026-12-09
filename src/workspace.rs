@@ -2165,6 +2165,9 @@ pub struct Looked {
   /// believed): what a command that writes Git's index refreshes, and `nv git diff` only where
   /// one held times that no longer did, as Git's `diff` refreshes its index only then.
   pub unsaved: Vec<(Vec<u8>, crate::index::Indexed, bool)>,
+  /// A look that left the index unsaved found it not yet noted as about this directory
+  /// (`index.root`): noted by `note_place` where the caller writes what it found.
+  pub unnoted: bool,
 }
 
 /// Why what is at a path is not known.
@@ -2704,6 +2707,12 @@ pub fn status_at_unsaved(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Re
 
 /// Put in the index these notes of files found as it has them (`Looked::unsaved`), each only where
 /// the index still has that entry for the path.
+/// Say that the index is about the files of this directory, where a look that saved nothing
+/// found it not yet said (`Looked::unnoted`), once what the look found is noted.
+pub fn note_place(ws: &Workspace) -> Result<()> {
+  note_here(&ws.root)
+}
+
 pub fn note_found(ws: &Workspace, found: &[(Vec<u8>, Indexed)]) -> Result<()> {
   if found.is_empty() {
     return Ok(());
@@ -3394,7 +3403,11 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, 
     index.save()?;
   }
   if !same_place {
-    crate::write_whole(&noted, here)?;
+    if save {
+      crate::write_whole(&noted, here)?;
+    } else {
+      looked.unnoted = true;
+    }
   }
   // The files known to have another name: those found so now, and those found before that still
   // have one. A command that trusts reported writes looks at each of them (mizchi/newvcs#23).

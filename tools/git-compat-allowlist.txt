@@ -153,3 +153,4 @@
 152-values-git-2-56-reads-otherwise.sh
 153-what-git-writes-of-its-index-and-when.sh
 154-a-fetch-moves-no-tag-it-has.sh
+155-values-git-dies-of-given-true.sh
