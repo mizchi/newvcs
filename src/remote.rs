@@ -2017,7 +2017,6 @@ fn note_arrived(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>) -> Result
 /// fourth word of its line. An arrival finished after a kill looks for the markers it wrote,
 /// whatever length the attributes give the path by then.
 fn note_arrived_as(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>, markers: Option<usize>) -> Result<()> {
-  use std::io::Write;
   let line = match (entry, markers) {
     (Some((mode, id)), Some(markers)) => format!("{} {mode:o} {} {markers}\n", hex(path), hex(&id)),
     (Some((mode, id)), None) => format!("{} {mode:o} {}\n", hex(path), hex(&id)),
@@ -2027,7 +2026,7 @@ fn note_arrived_as(ws: &Workspace, path: &[u8], entry: Option<(u32, Id)>, marker
     .append(true)
     .create(true)
     .open(arrived_files(ws))
-    .and_then(|mut file| file.write_all(line.as_bytes()))
+    .and_then(|mut file| crate::append_whole(&mut file, line.as_bytes()))
     .map_err(|e| format!("cannot note what the sync wrote: {e}"))
 }
 

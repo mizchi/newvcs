@@ -3215,3 +3215,40 @@ fn a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept
   let shown = ok(&dir, &format!("rm -rf {to} && $NV checkout .nv/store {kept} {to} >/dev/null && cat {to}/a.txt; rm -rf {to}"));
   assert_eq!(shown, "late", "the state the restore says it kept has the edit: {said}");
 }
+
+/// Twenty-ninth round: a commit whose write of the index's log failed part-way (a full disk,
+/// here a limit on how long a file may grow) left the part it wrote, and the next command
+/// appended after it. Torn after five bytes, the record after it was read as a path nobody had
+/// (`D "\002\010\000\000\000d/f"`) and every later commit refused it; torn after three, the
+/// records after it were not read and a committed file was called changed. A write that fails
+/// leaves the log as it was, and one torn by a kill is cut by the next that appends.
+#[test]
+fn an_index_write_that_fails_part_way_leaves_the_log_as_it_was() {
+  if code_of(Path::new("."), "python3 -c 'import resource'").0 != 0 {
+    return;
+  }
+  for torn in [3, 5, 40] {
+    let dir = workspace(&format!("index-torn-{torn}"));
+    ok(&dir, "for k in 1 2 3 4 5 6; do echo v$k >> a.txt; $NV commit . c$k > /dev/null; done");
+    let limited = format!(
+      "n=$(wc -c < .nv/index.log) && python3 -c 'import resource, os, signal, sys; L = int(sys.argv[1]); \
+       signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (L, L)); \
+       os.execv(sys.argv[2], sys.argv[2:])' $((n + {torn})) $NV commit . torn"
+    );
+    let (code, said) = code_of(&dir, &format!("echo again >> b.txt && {limited}"));
+    assert_ne!(code, 0, "the limit was meant to stop the write ({torn}): {said}");
+    assert!(said.contains("cannot write the workspace index"), "{said}");
+    ok(&dir, "echo more >> d/x.txt && $NV commit . next");
+    assert_eq!(ok(&dir, "$NV status . | { grep -v '^looked' || true; }"), "", "torn after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git diff --stat"), "", "torn after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git show --stat --format=%s HEAD | grep -v '^ [0-9]* file'"), "next\n\n b.txt   | 1 +\n d/x.txt | 1 +");
+    // Torn by a kill, which nothing cuts back: the next command that appends cuts it.
+    let log = std::fs::read(dir.join(".nv/index.log")).unwrap();
+    let mut torn_log = log.clone();
+    torn_log.extend_from_slice(&[2, 8, 0, 0, 0, b'd', b'/', b'f'][..torn.min(8)]);
+    std::fs::write(dir.join(".nv/index.log"), &torn_log).unwrap();
+    ok(&dir, "echo last >> a.txt && $NV commit . last && echo later >> b.txt && $NV commit . later");
+    assert_eq!(ok(&dir, "$NV status . | { grep -v '^looked' || true; }"), "", "torn by a kill after {torn} bytes");
+    assert_eq!(ok(&dir, "$NV git diff --stat"), "", "torn by a kill after {torn} bytes");
+  }
+}

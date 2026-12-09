@@ -595,7 +595,7 @@ impl Workspace {
   /// nothing names. A record is one write; a kill can still tear the last one, and the next
   /// record then starts on a line of its own, leaving the torn one to name nothing.
   pub(crate) fn log(&self, what: &str, id: &Id) -> Result<()> {
-    use std::io::{Read, Seek, Write};
+    use std::io::{Read, Seek};
     let path = self.root.join(META).join("oplog");
     let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
     let mut record = format!("{} {what} {}\n", now_nanos() / 1_000_000, hex(id));
@@ -603,7 +603,7 @@ impl Workspace {
     if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
       record.insert(0, '\n');
     }
-    file.write_all(record.as_bytes()).map_err(|e| e.to_string())
+    crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
   }
 
   /// The log on the disk, what was appended to it so far: before a file that is about to name
@@ -746,7 +746,6 @@ impl Workspace {
   /// Note paths to be looked at by the next command that trusts reported writes: ones nv knows of
   /// itself (they were recorded and are no longer), which need not be paths a writer may report.
   pub(crate) fn note(&self, paths: &[Vec<u8>]) -> Result<()> {
-    use std::io::Write;
     if paths.is_empty() {
       return Ok(());
     }
@@ -761,7 +760,7 @@ impl Workspace {
       if !same_file(&file, &journal) {
         continue;
       }
-      return file.write_all(&all).map_err(|e| e.to_string());
+      return crate::append_whole(&mut file, &all).map_err(|e| e.to_string());
     }
   }
 
@@ -3704,12 +3703,11 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   store.flush()?;
   // Named only once the bytes it names are in the store.
   if !as_written.is_empty() {
-    use std::io::Write;
     std::fs::File::options()
       .append(true)
       .create(true)
       .open(as_written_note(ws))
-      .and_then(|mut file| file.write_all(&as_written))
+      .and_then(|mut file| crate::append_whole(&mut file, &as_written))
       .map_err(|e| e.to_string())?;
   }
   ws.log("snapshot", &id)?;
@@ -3935,8 +3933,7 @@ fn outlived_notes<'a>(ws: &Workspace, found: impl IntoIterator<Item = (&'a [u8],
     }
   }
   if !back.is_empty() {
-    use std::io::Write;
-    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| file.write_all(&back));
+    let _ = std::fs::File::options().append(true).open(&note).and_then(|mut file| crate::append_whole(&mut file, &back));
   }
 }
 
