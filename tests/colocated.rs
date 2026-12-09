@@ -2390,6 +2390,39 @@ chmod +x .git/hooks/pre-commit"#,
   assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
 
+/// A reviewer of the pull request, after the test above: the hook's own commit changed one of nv's
+/// paths, to bytes of its own, and then refused Git's. Git refused (exit 1, as a hook's refusal
+/// always is); a commit Git made and then failed after is one it died after (exit 128).
+#[test]
+fn a_hook_s_own_commit_of_nv_s_path_under_nv_s_subject_is_not_nv_s() {
+  let dir = adopted("hook-same-subject-path");
+  ok(
+    &dir,
+    r#"cat > .git/hooks/pre-commit <<'H'
+#!/bin/sh
+idx="$(git rev-parse --git-dir)/hook-index"
+GIT_INDEX_FILE="$idx" git read-tree HEAD
+oid=$(echo 'hook change' | git hash-object -w --stdin)
+GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$oid,a.txt"
+GIT_INDEX_FILE="$idx" git -c core.hooksPath=/dev/null commit -q -m agent
+rm -f "$idx"
+exit 1
+H
+chmod +x .git/hooks/pre-commit"#,
+  );
+  let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent; echo \"exit $?\"");
+  let said = text(&out);
+  ok(&dir, "rm .git/hooks/pre-commit");
+  assert!(!said.contains("exit 0"), "{said}");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), "hook change", "{said}");
+  // Git's index was not made nv's: it still has a.txt as it was before the hook's commit.
+  assert_eq!(ok(&dir, "git status --porcelain"), "MM a.txt", "{said}");
+  // As Git leaves it: the hook's commit stands, and the index has what was there before it.
+  ok(&dir, "git reset -q -- a.txt && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt"), ok(&dir, "cat a.txt"));
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
 /// A reviewer of the pull request: a hook took nv's path out of the commit and staged its own, and
 /// the publishing was killed once Git had moved HEAD. The next command told the commit from a
 /// user's by the paths nv gave it, found none of them in it, and left Git's index from before the
@@ -2471,6 +2504,26 @@ fn a_signal_as_the_step_starts_leaves_git_s_index_locked_until_the_step_is_done(
   assert_eq!(git, nv);
 }
 
+/// A reviewer of the pull request: a signal that came after the step began handing signals to
+/// Git, and before Git was started, was handed to nothing, and Git then made the commit, where an
+/// interrupted `git commit` makes none.
+#[test]
+fn a_signal_before_the_step_starts_git_stops_the_commit() {
+  let dir = adopted("signal-before-git");
+  let before = ok(&dir, "git rev-parse HEAD");
+  let said = ok(
+    &dir,
+    "echo agent >> a.txt && (NV_PAUSE_AT=step-gentle $NV commit . agent > ../signal-before-git-said 2>&1 & nv=$!; sleep 0.7; \
+     kill -TERM $nv; wait $nv; echo exit $?; cat ../signal-before-git-said)",
+  );
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "Git committed after the signal: {said}");
+  assert!(!dir.join(".git/index.lock").exists(), "{said}");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  let (git, nv) = heads(&dir);
+  assert_eq!(git, nv);
+  assert_eq!(ok(&dir, "git status --porcelain"), "M a.txt", "{said}");
+}
+
 /// A reviewer of the pull request: the refusal of a commit that would take a path staged where a
 /// file became a directory out of Git's index was made before Git's rules left out what nv had
 /// recorded under it; a path Git leaves out is not committed, and refused nothing.
@@ -2519,4 +2572,31 @@ fn a_new_file_the_rules_leave_out_before_it_is_committed_is_not_waiting_to_be() 
   ok(&dir, "$NV restore . had >/dev/null");
   assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
   assert_eq!(ok(&dir, "cat f2"), "edited");
+}
+
+/// A review of the pull request: a command that only looks leaves a torn end of the store as it
+/// found it, and so keeps what it worked out to itself. Following Git's commits there, it saved
+/// where the workspace stands and where it last agreed with Git, naming commits whose objects it
+/// then dropped (a few commits); or, with enough of them, the store's index named objects the
+/// segment never had (over 512). Either way the next command could not read the store. A look
+/// that cannot write what it follows leaves it to be followed again.
+#[test]
+fn following_git_while_only_looking_at_a_torn_store_leaves_it_readable() {
+  for (name, commits) in [("follow-torn-few", 1), ("follow-torn-many", 200)] {
+    let dir = adopted(name);
+    ok(&dir, &format!("for i in $(seq 1 {commits}); do echo $i > f$i.txt; git add f$i.txt; git commit -q -m c$i; done"));
+    let seg = dir.join(".nv/store/objects.seg");
+    let mut torn = std::fs::read(&seg).unwrap();
+    torn.extend_from_slice(b"TORN");
+    std::fs::write(&seg, &torn).unwrap();
+    let out = sh(&dir, "$NV pending .");
+    assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::read(&seg).unwrap() == torn, "{name}: a look changed the store's segment");
+    // Readable as it is, by a look and by a command that records (which cuts the torn end), and
+    // whole once that is done.
+    let out = sh(&dir, "$NV pending .");
+    assert!(out.status.success(), "{name}, looked at again: {}", String::from_utf8_lossy(&out.stderr));
+    ok(&dir, "echo more > a.txt && $NV snapshot . >/dev/null && $NV verify .nv/store >/dev/null");
+    assert_eq!(ok(&dir, "$NV git log --format=%s -1"), format!("c{commits}"), "{name}");
+  }
 }

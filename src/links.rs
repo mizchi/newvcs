@@ -180,6 +180,9 @@ pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: 
     return Err(format!("`{path}` has changes made here that linking would write over: commit or discard them first"));
   }
   let here = standing(store, ws, path)?;
+  // Its names are held to what a commit's may be before any of its files is written: on a file
+  // system that takes `Case` and `case` for one, one would be written through the other.
+  workspace::refuse_folded_in_set(store, path.as_bytes(), theirs, "link it again")?;
   let paths = diff(store, here, Some(theirs))?.len();
   // One change, whatever the directory holds: this path is that directory.
   let mut changes: Vec<Change> = vec![(path.as_bytes().to_vec(), Some(Entry { mode: MODE_DIR, id: theirs }))];

@@ -459,8 +459,17 @@ impl Workspace {
 
   /// Point the workspace at a server's repository and ref.
   pub fn set_remote(&mut self, url: &str, name: &str) -> Result<()> {
+    let elsewhere = self.remote.as_deref() != Some(url) || self.remote_ref.as_deref() != Some(name);
     (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), None, 0);
-    self.save()
+    self.save()?;
+    // What a push landed on the ref this workspace followed is nothing of another's: kept, it
+    // would hide the commit from `pending` and stand for where the workspace is on the new ref
+    // (a review of the pull request). After the head, so that a kill between leaves the note
+    // to a workspace that asks where it stands anyway.
+    if elsewhere {
+      let _ = std::fs::remove_file(landed_apart(self));
+    }
+    Ok(())
   }
 
   /// Take a new state arrived at by `remote::sync`.
@@ -541,8 +550,11 @@ impl Workspace {
   pub fn index_ahead(&self) -> bool {
     // A snapshot notes it too, and stages nothing: what was staged stays staged.
     self.head == self.base
-      && std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD))
-        .is_ok_and(|text| self.head.is_some_and(|head| text.lines().next().and_then(unhex).is_some_and(|id| id == head)))
+      && std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD)).is_ok_and(|text| {
+        self
+          .head
+          .is_some_and(|head| text.lines().next().and_then(|line| line.split(' ').next()).and_then(unhex).is_some_and(|id| id == head))
+      })
   }
 
   pub fn load_index(&self) -> Index {
@@ -553,23 +565,20 @@ impl Workspace {
     // A commit killed after the head and before the index noted what the index is to say: taken
     // as said while the head is that commit. The entries are the commit's, whenever it is the head.
     if let Ok(text) = std::fs::read_to_string(self.root.join(META).join(INDEX_AHEAD)) {
-      let mut lines = text.lines();
-      if self.head.is_some_and(|head| lines.next().and_then(unhex).is_some_and(|id| id == head)) {
-        for line in lines {
-          let mut fields = line.split(' ');
-          let Some(path) = fields.next().and_then(unhex) else { continue };
-          let entry = match (fields.next().and_then(|m| u32::from_str_radix(m, 8).ok()), fields.next().and_then(unhex)) {
-            (Some(mode), Some(id)) => Id::try_from(id).ok().map(|id| Entry { mode, id }),
-            _ => None,
-          };
-          match entry {
-            Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
-              index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
-            }
-            Some(_) => {}
-            None if index.get(&path).is_some() => index.remove(&path),
-            None => {}
+      for line in ahead_lines(&text, self.head) {
+        let mut fields = line.split(' ');
+        let Some(path) = fields.next().and_then(unhex) else { continue };
+        let entry = match (fields.next().and_then(|m| u32::from_str_radix(m, 8).ok()), fields.next().and_then(unhex)) {
+          (Some(mode), Some(id)) => Id::try_from(id).ok().map(|id| Entry { mode, id }),
+          _ => None,
+        };
+        match entry {
+          Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
+            index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
           }
+          Some(_) => {}
+          None if index.get(&path).is_some() => index.remove(&path),
+          None => {}
         }
       }
     }
@@ -3658,7 +3667,8 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     }
     changes.push((path, entry));
   }
-  let entries = carried_ahead(ws, &changes) + &index_ahead_entries(&changes);
+  let carried = carried_ahead(ws, &changes);
+  let entries = carried.clone() + &index_ahead_entries(&changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // Named only once the bytes it names are in the store.
@@ -3676,7 +3686,8 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   // not know of a file the head has, and its going would never be seen (twenty-fourth round). What
   // the index is to say is noted first, as a commit notes it (`load_index`).
   let ahead = ws.root.join(META).join(INDEX_AHEAD);
-  crate::write_whole(&ahead, format!("{}\n{entries}", hex(&id)))?;
+  crate::write_whole(&ahead, format!("{}{entries}", ahead_head(ws, &id, &carried)))?;
+  crate::limits::die_at("snapshot-ahead-noted");
   ws.head = Some(id);
   ws.save()?;
   crate::limits::die_at("snapshot-head-saved");
@@ -3974,12 +3985,41 @@ fn refuse_folded_twins(store: &mut Store, from: Option<Id>, to: Option<Id>, chan
   }
   for dir in dirs {
     if let Some((a, b)) = crate::manifest::dir_twins(store, to, &dir)? {
-      return Err(format!(
-        "`{}` and `{}` are names a file system that does not tell case or composed characters apart (macOS, Windows) takes for one: a commit that has both cannot be checked out there, and the server refuses it. Rename or remove one of them, then commit. Nothing was committed.",
-        String::from_utf8_lossy(&a),
-        String::from_utf8_lossy(&b)
-      ));
+      return Err(folded_refusal(&a, &b, "commit"));
     }
+  }
+  // A directory set whole is looked in all the way down, wherever it stands: its names are
+  // committed as much as a file's (a review of the pull request: a link to a directory with
+  // `Case` and `case` in it was committed, and every push of it refused).
+  for (path, entry) in changes {
+    if let Some(entry) = entry.filter(|e| e.is_dir()) {
+      refuse_folded_in_set(store, path, entry.id, "commit")?;
+    }
+  }
+  Ok(())
+}
+
+fn folded_refusal(a: &[u8], b: &[u8], what: &str) -> String {
+  format!(
+    "`{}` and `{}` are names a file system that does not tell case or composed characters apart (macOS, Windows) takes for one: a commit that has both cannot be checked out there, and the server refuses it. Rename or remove one of them, then {what}. Nothing was committed.",
+    String::from_utf8_lossy(a),
+    String::from_utf8_lossy(b)
+  )
+}
+
+/// No two names below a directory set whole at `path` that a file system which does not tell
+/// case or composed characters apart takes for one. A tree is looked over once: that it has no
+/// such names is noted beside the store's copy of it, as a checkout notes it.
+pub fn refuse_folded_in_set(store: &mut Store, path: &[u8], id: Id, what: &str) -> Result<()> {
+  let noted = store.dir.join("trees").join(format!("{}.names-checked", hex(&id)));
+  if noted.exists() {
+    return Ok(());
+  }
+  if let Some((a, b)) = crate::manifest::folded_twins(store, id, path)? {
+    return Err(folded_refusal(&a, &b, what));
+  }
+  if std::fs::create_dir_all(store.dir.join("trees")).is_ok() {
+    let _ = std::fs::write(&noted, b"");
   }
   Ok(())
 }
@@ -4974,6 +5014,7 @@ fn restore_noted(
   }
   // The note there and nothing written yet, whether this restore wrote it or is finishing from it.
   crate::limits::die_at(if undo.is_some() { "undo-noted" } else { "restore-noted" });
+  crate::limits::pause_at(if undo.is_some() { "undo-noted" } else { "restore-noted" });
   // An undo finished from what was recorded writes over what is on disk without looking at it
   // first. A file there that is neither what the undo went from nor what it goes to was edited
   // after the undo was cut short: recorded first, on what it went from, and named as kept (fourth
@@ -5007,11 +5048,9 @@ fn restore_noted(
     // And a file the restore has nothing to write at, edited since it was cut short: recorded as
     // well, in what is kept, and left as it is, a change on top of the state (twenty-fourth round:
     // the edit was left on disk in no state, though the restore said what was on disk was kept).
+    let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(changed, _)| changed.as_slice()).collect();
     for (path, now, _) in status(ws, look)?.0 {
-      if !in_view(&ws.prefixes, &path, false)
-        || changes.iter().any(|(changed, _)| *changed == path)
-        || link_on_the_way(&ws.root, &path).is_some()
-      {
+      if !in_view(&ws.prefixes, &path, false) || changing.contains(path.as_slice()) || link_on_the_way(&ws.root, &path).is_some() {
         continue;
       }
       let had = match from {
@@ -5046,13 +5085,7 @@ fn restore_noted(
       ws.log("snapshot", &id)?;
       // The undo goes on from that state now: killed again, the next run starts from it, and
       // names it (fifth pass: it named the first run's, which did not have the edit).
-      if let Ok(text) = std::fs::read_to_string(&note_file) {
-        let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-        if fields.len() >= 3 {
-          fields[2] = hex(&id);
-          crate::write_durable(&note_file, format!("{}\n", fields.join(" ")))?;
-        }
-      }
+      name_kept_in_note(&note_file, &id)?;
       done.kept = Some(id);
     }
     // The state kept was named in the log by the first run, and the note made durable after it;
@@ -5090,6 +5123,10 @@ fn restore_noted(
       store.durable()?;
       ws.log("snapshot", &id)?;
       ws.sync_log()?;
+      // And the note names it, before the file is written over: killed after, the restore
+      // finished from the note says this state is what was kept, not the one before the edit (a
+      // review of the pull request), as a run that finds an edit made after a kill does.
+      name_kept_in_note(&note_file, &id)?;
       done.kept = Some(id);
     }
     match entry {
@@ -5139,11 +5176,18 @@ fn restore_noted(
   // the state it stood on (`formal/crash`, the weak file system).
   ws.save_durable()?;
   index.save()?;
+  // A state that stands on another commit may have files with both versions in them, as when it
+  // was recorded: noted as to be settled before the note goes, so that a kill between leaves them
+  // held (a review of the pull request: noted only after, a push could go out without them).
+  if undo.is_none() && stand_on.is_some() {
+    unsettled_again(store, ws)?;
+  }
   // Where the workspace is, said: an undo of a catching-up takes its note away once the rest of
   // it is done too.
   if undo.is_none() {
     let _ = std::fs::remove_file(&note_file);
   }
+  crate::limits::die_at("restore-done");
   if !stuck.is_empty() {
     return Err(format!(
       "restored, except that these could not be removed and are still there: {}\n{} files written, {} removed",
@@ -6516,7 +6560,8 @@ pub fn commit_entries_as(
   // back as that commit's (seventeenth round). What the index is to say is noted first, and taken
   // as said by whoever opens the index while the head is this commit (`load_index`).
   let ahead = ws.root.join(META).join(INDEX_AHEAD);
-  crate::write_whole(&ahead, format!("{}\n{}{}", hex(&id), carried_ahead(ws, &index_changes), index_ahead_entries(&index_changes)))?;
+  let carried = carried_ahead(ws, &index_changes);
+  crate::write_whole(&ahead, format!("{}{carried}{}", ahead_head(ws, &id, &carried), index_ahead_entries(&index_changes)))?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   crate::limits::die_at("commit-head-saved");
@@ -6552,8 +6597,48 @@ fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[
   Ok(Some(Entry { mode, id }))
 }
 
+/// The state a restore or an undo has kept of what was on disk, named in its note in place of the
+/// one named there, so that a run that finishes from the note names it too.
+fn name_kept_in_note(note_file: &Path, id: &Id) -> Result<()> {
+  if let Ok(text) = std::fs::read_to_string(note_file) {
+    let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if fields.len() >= 3 {
+      fields[2] = hex(id);
+      crate::write_durable(note_file, format!("{}\n", fields.join(" ")))?;
+    }
+  }
+  Ok(())
+}
+
 /// Where a commit notes the entries the index is to have once the head is the commit.
 const INDEX_AHEAD: &str = "index-ahead";
+
+/// The lines of an `index-ahead` note that stand while `head` is the head. The first line names
+/// the commit the note is for; where the note carried lines of one that was the head's, it names
+/// that head too and how many of its lines come first, which stand while the head is still that
+/// one (a reviewer of the pull request: killed after the note and before the head moved, the
+/// note of the head before was gone, and a file only it had was forgotten).
+fn ahead_lines(text: &str, head: Option<Id>) -> Vec<&str> {
+  let Some(head) = head else { return Vec::new() };
+  let mut lines = text.lines();
+  let first = lines.next().unwrap_or("");
+  let mut fields = first.split(' ');
+  if fields.next().and_then(unhex).is_some_and(|id| id == head) {
+    return lines.collect();
+  }
+  match (fields.next().and_then(unhex), fields.next().and_then(|n| n.parse::<usize>().ok())) {
+    (Some(was), Some(carried)) if was == head => lines.take(carried).collect(),
+    _ => Vec::new(),
+  }
+}
+
+/// The first line of an `index-ahead` note for `id`, with what it carried of the head's.
+fn ahead_head(ws: &Workspace, id: &Id, carried: &str) -> String {
+  match ws.head {
+    Some(was) if !carried.is_empty() => format!("{} {} {}\n", hex(id), hex(&was), carried.lines().count()),
+    _ => format!("{}\n", hex(id)),
+  }
+}
 
 /// The lines a new `index-ahead` note keeps of the one there, while that one is still the head's
 /// and so taken as said by the index (`load_index`): its entries no look has saved to the index
@@ -6561,13 +6646,9 @@ const INDEX_AHEAD: &str = "index-ahead";
 /// killed as the first was noted only its own, and the first's new file was forgotten).
 fn carried_ahead(ws: &Workspace, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
   let Ok(text) = std::fs::read_to_string(ws.root.join(META).join(INDEX_AHEAD)) else { return String::new() };
-  let mut lines = text.lines();
-  if !ws.head.is_some_and(|head| lines.next().and_then(unhex).is_some_and(|id| id == head)) {
-    return String::new();
-  }
   let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
   let mut kept = String::new();
-  for line in lines {
+  for line in ahead_lines(&text, ws.head) {
     if line.split(' ').next().and_then(unhex).is_some_and(|path| !changing.contains(path.as_slice())) {
       kept.push_str(line);
       kept.push('\n');
@@ -6726,11 +6807,15 @@ impl Move {
         ["head", "-"] => planned.head = None,
         ["head", id] => planned.head = Some(id_of(id)?),
         ["file", path, was, after] => {
+          let was = entry_of(was)?;
           let becomes = match after {
             "-" => Becomes::Gone,
             "u" => Becomes::Untracked,
-            // Noted by a build that wrote the bytes with the mode the file had: a file, as most are.
-            _ if after.starts_with("b:") && !after[2..].contains(':') => Becomes::Bytes(Entry { mode: 0o100644, id: id_of(&after[2..])? }),
+            // Noted by a build that wrote the bytes with the mode the file had: that mode, or a
+            // file's where there was none (a review of the pull request: an executable lost its bit).
+            _ if after.starts_with("b:") && !after[2..].contains(':') => {
+              Becomes::Bytes(Entry { mode: was.map_or(0o100644, |(mode, _)| mode), id: id_of(&after[2..])? })
+            }
             _ if after.starts_with("b:") => {
               let (mode, id) = entry_of(&after[2..])??;
               Becomes::Bytes(Entry { mode, id })
@@ -6744,7 +6829,7 @@ impl Move {
               Becomes::File(Entry { mode, id })
             }
           };
-          planned.files.push((unhex(path)?, entry_of(was)?, becomes));
+          planned.files.push((unhex(path)?, was, becomes));
         }
         ["meta", name, bytes] => {
           let bytes = match bytes {
@@ -7543,6 +7628,18 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A review of the pull request: a note of a move written by a build that noted bytes to write
+  /// without their mode (`b:<id>`) was read back with a plain file's mode, and the finishing of the
+  /// move took away an executable's bit. The mode is the one the file had.
+  #[test]
+  fn a_note_of_bytes_without_a_mode_keeps_the_mode_the_file_had() {
+    let id = hex(&[7u8; 32]);
+    let text = format!("{}\nfile {} 100755:{id} b:{id}\nfile {} - b:{id}\nend\n", hex(b"merge"), hex(b"run.sh"), hex(b"new.txt"));
+    let planned = Move::read(&text).expect("a whole note");
+    let modes: Vec<Becomes> = planned.files.iter().map(|(_, _, becomes)| *becomes).collect();
+    assert_eq!(modes, [Becomes::Bytes(Entry { mode: 0o100755, id: [7; 32] }), Becomes::Bytes(Entry { mode: 0o100644, id: [7; 32] })]);
+  }
 
   /// A reviewer of the pull request: a file `git add` read, then changed before it was staged, was
   /// noted as read by the times it had when staged, and the commit took the old bytes for it.

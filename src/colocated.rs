@@ -774,6 +774,14 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
         Some(oid) => Some(take_in(store, &root, oid)?),
         None => None,
       };
+      // A command that only looks, at a store with a torn end it may not cut, keeps what it took
+      // in to itself: nothing that names it is saved, and the next command follows Git again (a
+      // review of the pull request: where the workspace stands was saved naming commits the
+      // store never had).
+      store.flush()?;
+      if store.withheld() {
+        return Ok(None);
+      }
       // A commit a publishing of nv's made, and did not live to take in: the workspace's own, as
       // it would have been, wherever it was made, as long as it is on the line Git is on now. The
       // note names the very commit, which nothing but that publishing made (model of the commit
@@ -2048,6 +2056,7 @@ pub fn publish_step(args: &[String]) -> i32 {
   }
   let log_from = log_mark(dir);
   crate::limits::interrupt_children_on_signals();
+  crate::limits::pause_at("step-gentle");
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
   // Whether Git ended of itself and said it made no commit: then it made none, whatever HEAD's log
@@ -2064,9 +2073,13 @@ pub fn publish_step(args: &[String]) -> i32 {
     }
   };
   let (_, after) = git_head(dir);
+  // A commit Git made and then failed after is one it died after (exit 128, "unable to write new
+  // index file"); a hook's refusal is exit 1, and a commit made meanwhile under the same subject
+  // is the hook's, whatever paths it changed (a reviewer of the pull request).
   let made = if refused {
     after
       .as_deref()
+      .filter(|_| code == 128)
       .and_then(|after| made_before_failing(dir, before, log_from, after, message))
       .filter(|made| changed_what_nv_gave(dir, made))
   } else {

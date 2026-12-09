@@ -613,6 +613,12 @@ impl Store {
   /// that the next open has nothing to scan.
   pub fn checkpoint(&mut self) -> Result<()> {
     self.flush()?;
+    // What a command that only looks kept to itself (a torn end it may not cut) is not in the
+    // segment, and nothing on the disk may name it: an index of slots the segment never had is
+    // a store whose reads fail (a review of the pull request).
+    if self.withheld() {
+      return Ok(());
+    }
     self.checkpoint_git()?;
     self.checkpoint_roots()?;
     if self.index.is_empty() && self.sorted.is_some() {
@@ -787,6 +793,12 @@ impl Store {
     self.flushed += taken;
     self.unread = len - self.flushed;
     Ok(())
+  }
+
+  /// Whether something is still waiting to be written after a flush: a command that only looks
+  /// and found a torn end keeps what it worked out to itself, and saves nothing that names it.
+  pub fn withheld(&self) -> bool {
+    !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty())
   }
 
   /// Append what is waiting. One process at a time, each after whatever the
@@ -1292,10 +1304,10 @@ impl Drop for Store {
     if self.index.len() >= CHECKPOINT_AT {
       let _ = self.checkpoint();
     }
-    if self.git.as_ref().is_some_and(|ids| ids.added && ids.of.len() >= GIT_CHECKPOINT_AT) {
+    if !self.withheld() && self.git.as_ref().is_some_and(|ids| ids.added && ids.of.len() >= GIT_CHECKPOINT_AT) {
       let _ = self.checkpoint_git();
     }
-    if self.roots_added > 0 && self.roots.len() >= ROOTS_CHECKPOINT_AT {
+    if !self.withheld() && self.roots_added > 0 && self.roots.len() >= ROOTS_CHECKPOINT_AT {
       let _ = self.checkpoint_roots();
     }
   }

@@ -173,6 +173,14 @@
   platform: a repository with `README` and `readme` cannot be pushed,
   though Git on Linux holds it. nv checks a tree for such names once,
   the first time it is checked out on a file system that folds them.
+- A name that an earlier build recorded and this one holds no tree may
+  have (`‥`, which folds to `..`, refused since the twenty-fifth round) is
+  not taken back: a commit or tree with it is refused where it is decoded,
+  so a state that has it cannot be checked out, and its removal cannot be
+  recorded either, being a change to a path no tree may have. There is no
+  migration, and no way on in nv for a history that has such a name; a
+  Git history that has one is refused where it is imported, as a server
+  refuses a push of it.
 - Each request to a server is made on a new connection, and over https
   pays for TLS again ([Over a network](performance.md#over-a-network)): a
   connection kept for the next request would be read and written with no

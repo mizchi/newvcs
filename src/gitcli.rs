@@ -3859,9 +3859,24 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     identity(&repo, "AUTHOR")?;
   }
   // With -a every tracked file goes in as it is on disk, which settles the ones a merge left unsettled.
-  // What -a changes in the notes of a stop is put back should no commit come of it.
-  let notes_before: Vec<(PathBuf, Option<Vec<u8>>)> =
-    ["git-staged", "git-unmerged", "git-settled"].iter().map(|name| (repo.meta(name), std::fs::read(repo.meta(name)).ok())).collect();
+  // What -a changes in the notes of a stop, and in what `add` noted of the files it read, is put
+  // back should no commit come of it (review of the pull request: a message refused after `-a`
+  // kept what the staging had read).
+  let notes_before: Vec<(PathBuf, Option<Vec<u8>>)> = ["git-staged", "git-unmerged", "git-settled", "git-read-as"]
+    .iter()
+    .map(|name| (repo.meta(name), std::fs::read(repo.meta(name)).ok()))
+    .collect();
+  let notes_back = |notes: &[(PathBuf, Option<Vec<u8>>)]| -> Res<()> {
+    for (path, was) in notes {
+      match was {
+        Some(bytes) => crate::write_whole(path, bytes)?,
+        None => {
+          let _ = std::fs::remove_file(path);
+        }
+      }
+    }
+    Ok(())
+  };
   if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some()) {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some() || state.unmerged)?;
@@ -3893,17 +3908,6 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let committer = identity(&repo, "COMMITTER")?;
     let message = messages.first().map(|m| cleaned_message(m));
     let reword = message.as_deref().map(|m| (m, committer.as_str()));
-    let notes_back = |notes: &[(PathBuf, Option<Vec<u8>>)]| -> Res<()> {
-      for (path, was) in notes {
-        match was {
-          Some(bytes) => crate::write_whole(path, bytes)?,
-          None => {
-            let _ = std::fs::remove_file(path);
-          }
-        }
-      }
-      Ok(())
-    };
     // Those after it are made again one for one: what it became is as far from the end.
     let chain = workspace::pending(&mut repo.store, &repo.ws)?;
     let after =
@@ -3989,6 +3993,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // commit` does not publish it (the oracle of formal/stop: `commit -a` published them).
   if let Some(refusal) = markers_refused(&mut repo, &changes)? {
     repo.set_staged(&staged_before)?;
+    notes_back(&notes_before)?;
     return Err(refusal);
   }
   if changes.is_empty() && !allow_empty && !amend && merging.is_none() {
@@ -4007,11 +4012,13 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // What `status` calls "No commits yet", a commit that finds nothing calls the commit it is not.
     let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("\nNo commits yet\n", "\nInitial commit\n", 1);
     repo.set_staged(&staged_before)?;
+    notes_back(&notes_before)?;
     out(said.as_bytes());
     return Ok(1);
   }
   if let Some(refusal) = message_refused(&message) {
     repo.set_staged(&staged_before)?;
+    notes_back(&notes_before)?;
     return Err(refusal);
   }
   // An amended commit keeps who wrote it and when; who commits it is whoever is here now.

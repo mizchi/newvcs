@@ -891,3 +891,38 @@ fn what_add_read_a_file_as_is_not_believed_in_another_boot() {
   assert_eq!(mtime(b"b.txt"), 0, "a file read in another boot is not vouched for");
   assert_eq!(sh("$NV git status --porcelain && $NV git log --format=%s"), "two\none\n");
 }
+
+/// A review of the pull request: `commit -a` with a message Git refuses (a NUL in it) staged every
+/// file first, and what that staging noted of the files it read was kept when the commit was
+/// refused. Git stages `-a` in an index of its own and keeps it only for a commit: nothing of it
+/// is left behind, neither what is staged nor what was read.
+#[test]
+fn a_commit_all_refused_for_its_message_leaves_what_add_read_as_it_was() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("commit-all-nul");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && echo a > a.txt && echo b > b.txt && $NV git add a.txt b.txt && $NV git commit -q -m one && echo staged > a.txt && $NV git add a.txt",
+  );
+  assert_eq!(code, 0, "{said}");
+  let read_as = std::fs::read(dir.join(".nv/git-read-as")).unwrap_or_default();
+  let (code, said) = sh("echo edited > b.txt && printf 'two\\0x\\n' > ../commit-all-nul.msg && $NV git commit -a -F ../commit-all-nul.msg");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("a NUL byte in commit log message not allowed"), "{said}");
+  assert_eq!(std::fs::read(dir.join(".nv/git-read-as")).unwrap_or_default(), read_as, "what add read is as it was");
+  assert_eq!(sh("$NV git status --porcelain").1, "M  a.txt\n M b.txt\n");
+}

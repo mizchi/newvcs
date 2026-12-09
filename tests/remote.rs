@@ -6808,6 +6808,62 @@ fn a_restore_that_puts_both_versions_back_holds_the_push() {
   assert_eq!(said, "1\nA and B\n3\n4\n5\n6\nnew\n");
 }
 
+/// A review of the pull request: the restore of a state with both versions in a file noted them
+/// as unsettled only once it had returned, after its own note was gone. Killed between, nothing
+/// said they were to be settled, and the push went out without the file. They are noted inside
+/// the restore, before its note goes.
+#[test]
+fn a_restore_killed_as_it_ends_holds_the_push_for_both_versions() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-mark-unsettled-killed");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/mark-unsettled-killed-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main a && printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a/s.txt && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
+     && $NV clone $URL main b >/dev/null \
+     && perl -pi -e 's/^2$/A/' a/s.txt && $NV commit a a1 >/dev/null && $NV push a >/dev/null \
+     && perl -pi -e 's/^2$/B/' b/s.txt && echo new > b/other.txt && $NV commit b b1 >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync b");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run("$NV mark b m >/dev/null && printf '1\\nA and B\\n3\\n4\\n5\\n6\\n' > b/s.txt && $NV commit b");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("NV_DIE_AT=restore-done $NV restore b m");
+  assert_eq!(code, 137, "the restore is killed where it was meant to be: {said}");
+  assert!(run("cat b/s.txt").1.contains("<<<<<<<"), "the mark had the markers");
+  let (code, said) = run("$NV push b");
+  assert_ne!(code, 0, "a push went ahead with both versions on disk: {said}");
+  assert!(said.contains("both versions"), "{said}");
+  // Settled again and committed, the change to the file is published with the rest.
+  let (code, said) = run("printf '1\\nA and B\\n3\\n4\\n5\\n6\\n' > b/s.txt && $NV commit b 'b1 settled' >/dev/null && $NV push b");
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = run("$NV sync a >/dev/null && cat a/s.txt a/other.txt");
+  assert_eq!(said, "1\nA and B\n3\n4\n5\n6\nnew\n");
+}
+
 /// Twenty-fourth round: a push that landed and was killed while it caught up with the ref
 /// (`arrive-head`) left its note of a push not heard back from for good: the next push said there
 /// was nothing to push and kept it, and every push and `restore pushed` after it was refused for
@@ -6873,7 +6929,8 @@ fn a_directory_made_a_file_after_a_push_that_landed_unheard_is_taken_in() {
   let (_root, run) = two_writers("unheard-dir-file");
   assert_eq!(run("w1", "mkdir d && echo q > d/q.txt && $NV commit . q >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null && echo z > d/z.txt && $NV commit . z >/dev/null").0, 0);
-  run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  // Killed where the push was sent and its answer not yet heard: nothing after that point ran.
+  assert_eq!(run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
   assert_eq!(
     run(
       "w1",
@@ -6904,7 +6961,8 @@ fn a_directory_made_a_file_arriving_after_a_kill_and_an_edit_lists_each_removal_
   let (_root, run) = two_writers("unheard-dir-file-killed");
   assert_eq!(run("w1", "mkdir d && echo q > d/q.txt && $NV commit . q >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null && echo z > d/z.txt && $NV commit . z >/dev/null").0, 0);
-  run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  // Killed where the push was sent and its answer not yet heard: nothing after that point ran.
+  assert_eq!(run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
   assert_eq!(
     run(
       "w1",
@@ -6963,7 +7021,8 @@ fn a_push_found_landed_by_a_sync_that_stopped_lets_the_work_be_set_aside() {
   let (_root, run) = two_writers("unheard-unmergeable");
   assert_eq!(run("w1", "echo x2 >> a.txt && $NV commit . w1-x >/dev/null").0, 0);
   assert_eq!(run("w2", "echo c > c.txt && $NV commit . c >/dev/null && $NV push . >/dev/null").0, 0);
-  run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  // Killed where the push was sent and its answer not yet heard: nothing after that point ran.
+  assert_eq!(run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
   assert_eq!(
     run("w2", "$NV sync . >/dev/null && printf '\\0\\1binary' > b.txt && $NV commit . binary >/dev/null && $NV push . >/dev/null").0,
     0
@@ -6978,7 +7037,9 @@ fn a_push_found_landed_by_a_sync_that_stopped_lets_the_work_be_set_aside() {
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 0, "{said}");
   // The commit that landed is on the ref and on disk; the one after it is kept, and only it.
-  assert_eq!(run("w1", "tail -1 a.txt && test -f c.txt && od -c b.txt | head -1").1.lines().next(), Some("x2"));
+  let (code, said) = run("w1", "tail -1 a.txt && cat c.txt && printf '\\0\\1binary' | cmp - b.txt && echo binary as sent");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said.lines().collect::<Vec<_>>(), ["x2", "c", "binary as sent"], "{said}");
   let kept = kept.expect(&said);
   let (_, shown) = run("w1", &format!("rm -rf ../kept && $NV checkout .nv/store {kept} ../kept >/dev/null && cat ../kept/b.txt"));
   assert!(shown.contains("b by w1"), "{shown}");
@@ -7181,4 +7242,114 @@ fn a_fork_pushing_what_its_parent_landed_says_it_was_there_already() {
   assert_eq!((done.updated, done.rebased, done.found), (0, 0, 1));
   assert_eq!(bob.ws.pushed, cat.ws.pushed, "the ref's tip as the fork knows it");
   assert_eq!(bob.read("c.txt").as_deref(), Some("one\ntwo\n"));
+}
+
+/// A review of the pull request: a sync that found a push not heard back from on the ref, and was
+/// then refused for a name the ref has under another spelling, left the push "not heard back
+/// from". The refusal names `nv restore <dir> pushed` as the way on, which a push that may have
+/// landed refuses, and every sync after said the same. Found landed, it is noted so, whatever
+/// the arrival is refused for.
+#[test]
+fn a_push_found_landed_by_a_sync_refused_for_a_spelling_can_be_set_aside() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-then-spelling");
+  // Another writer first, so that the server puts the push on top of theirs: on the ref it is
+  // another commit than the one sent.
+  assert_eq!(run("w1", "echo up > README && $NV commit . up >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo z > z.txt && $NV commit . z >/dev/null").0, 0);
+  assert_eq!(run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
+  assert_eq!(run("w2", "echo low > readme && $NV commit . low >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("restore <dir> pushed"), "{said}");
+  let (code, said) = run("w2", "$NV restore . pushed");
+  assert_eq!(code, 0, "the way the refusal names is open: {said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && cat z.txt README && test ! -e readme");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "z\nup\n");
+}
+
+/// A review of the pull request: a merge pushed with `--flatten` landed unheard, and the sync that
+/// found it stopped at a file that does not merge. The note of what landed named the commit as it
+/// was sent, which is on no line of this workspace's, so `nv pending` still listed the merge as
+/// not pushed. What is noted is the workspace's own commit.
+#[test]
+fn a_flattened_push_found_landed_by_a_refused_sync_is_not_pending() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-flatten-clash");
+  let merged = "$NV git switch -q -c side && echo s > side.txt && $NV git add side.txt && $NV git commit -qm 'on side' \
+    && $NV git switch -q main && echo m > main.txt && $NV git add main.txt && $NV git commit -qm 'on main' \
+    && $NV git merge -q side -m 'Merge side'";
+  // Another writer first, so that the server puts the push on top of theirs.
+  assert_eq!(run("w1", "printf '\\0by w1' > b.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", merged).0, 0);
+  assert_eq!(
+    run("w2", "NV_DIE_AT=push-unheard $NV push . --flatten >/dev/null 2>&1").0,
+    137,
+    "the push is killed where it was meant to be"
+  );
+  // A file that does not merge as text: the arrival is refused, not left with both versions.
+  assert_eq!(run("w2", "printf '\\0by w2' > b.txt && $NV git commit -qam w2").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cannot be merged as text"), "{said}");
+  let (code, pending) = run("w2", "$NV pending .");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("w2") && !pending.contains("Merge side") && !pending.contains("on main"), "{pending}");
+}
+
+/// A review of the pull request: an arrival finished after a kill, over a file edited since that
+/// the ref had removed, said to take the ref's with `nv git restore <path>`, which puts back the
+/// index and leaves the file. Where the ref removed it, the way to take the ref's is to remove it.
+#[test]
+fn a_file_the_ref_removed_and_edited_while_a_sync_was_cut_short_is_told_how_to_go() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("stood-over-removed");
+  assert_eq!(run("w1", "$NV git rm -q b.txt && $NV git commit -qm gone && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1").0, 137, "the sync is killed where it was meant to be");
+  assert_eq!(run("w2", "echo edited > b.txt").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("b.txt") && said.contains("git rm"), "{said}");
+  assert_eq!(run("w2", "cat b.txt").1, "edited\n");
+}
+
+/// A review of the pull request: a merge pushed with `--flatten` landed on top of another writer's
+/// commit and was not heard back from; a commit after it, and the push sent again with
+/// `--flatten`, heard that the first had landed, took the note of it away as if the workspace knew,
+/// and sent the landed merge again with the new commit, which met itself on the ref. What landed
+/// is caught up with first.
+#[test]
+fn a_flattened_push_that_landed_unheard_is_caught_up_with_before_the_next() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-flatten-again");
+  assert_eq!(run("w1", "echo w1 > w1.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let merged = "$NV git switch -q -c side && echo s > side.txt && $NV git add side.txt && $NV git commit -qm 'on side' \
+    && $NV git switch -q main && echo m > main.txt && $NV git add main.txt && $NV git commit -qm 'on main' \
+    && $NV git merge -q side -m 'Merge side'";
+  assert_eq!(run("w2", merged).0, 0);
+  assert_eq!(
+    run("w2", "NV_DIE_AT=push-unheard $NV push . --flatten >/dev/null 2>&1").0,
+    137,
+    "the push is killed where it was meant to be"
+  );
+  assert_eq!(run("w2", "echo after > after.txt && $NV git add after.txt && $NV git commit -qm after").0, 0);
+  let (code, said) = run("w2", "$NV push . --flatten");
+  assert_eq!(code, 0, "{said}");
+  let (code, log) = run("w1", "$NV sync . >/dev/null && cat side.txt main.txt after.txt && $NV git log --format=%s");
+  assert_eq!(code, 0, "{log}");
+  assert_eq!(log.matches("Merge side").count(), 1, "{log}");
+  assert!(log.starts_with("s\nm\nafter\nafter\n"), "{log}");
 }

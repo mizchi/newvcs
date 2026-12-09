@@ -227,3 +227,20 @@ fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
   assert!(listed.contains("e/v\t") && listed.contains("d/v\t"), "{listed}");
   assert_eq!(ok(&dir, "git -C app rev-parse part:d/v"), ok(&dir, "git -C lib rev-parse main:src"));
 }
+
+/// A review of the pull request: a directory set whole by a link was looked in only where it
+/// stands, not inside. A library whose directory has both `Case` and `case` (Git on Linux takes
+/// both) was linked and committed, and every push of it was refused by the server's decoder.
+/// What a link sets is held to what any commit's names are, once per directory set.
+#[test]
+fn a_link_to_a_directory_with_names_that_fold_together_is_refused() {
+  let dir = two_repositories("folded-twins");
+  ok(&dir, "cd lib && mkdir -p src/deep/x && echo a > src/deep/x/Case && echo b > src/deep/x/case && git add -A && git commit -q -m twins");
+  ok(&dir, "$NV import lib store >/dev/null && $NV name store /mizchi/lib $(git -C lib rev-parse HEAD)");
+  let before = ok(&dir, "cd work && $NV git rev-parse HEAD");
+  let out = sh(&dir, "cd work && $NV link . vendor/lib /mizchi/lib src");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("Case") && said.contains("case"), "{said}");
+  assert_eq!(ok(&dir, "cd work && $NV git rev-parse HEAD"), before, "nothing was committed");
+}

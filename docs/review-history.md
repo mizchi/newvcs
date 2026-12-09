@@ -4039,7 +4039,52 @@ a twin directory):
   hook's own commit under nv's subject, made on a second index before the hook refused Git's, was
   taken for the commit Git made and then failed after; that one must change one of the paths nv
   gave Git (`a_hook_s_own_commit_under_nv_s_subject_is_not_nv_s`). The tests' `sed -i` (GNU only)
-  is Perl's `-i`, which macOS has too.
+  is Perl's `-i`, which macOS has too. `nv git commit -a` with a message Git refuses (a NUL in
+  it) put the staging back but kept what that staging had noted of the files it read; that note
+  goes back with it (`a_commit_all_refused_for_its_message_leaves_what_add_read_as_it_was`). A
+  directory set whole by a link was looked in only where it stood, so a library with `Case` and
+  `case` in one directory was linked and committed, and every push of it refused; its names are
+  held to a commit's before any of its files is written, once per tree (the note a checkout
+  keeps beside the tree), and again at commit
+  (`a_link_to_a_directory_with_names_that_fold_together_is_refused`). A sync that found a push
+  not heard back from on the ref, put there on top of someone else's commit, and was then
+  refused for a name the ref spells otherwise, left the push "not heard back from", so the
+  `restore pushed` its refusal named was refused; and where the push was a merge sent with
+  `--flatten` and the refusal was for a file that does not merge, the note of what landed named
+  the commit as sent, which no line of the workspace's has, so `nv pending` still listed the
+  merge. Both refusals note the push as landed, by the workspace's own commit
+  (`a_push_found_landed_by_a_sync_refused_for_a_spelling_can_be_set_aside`,
+  `a_flattened_push_found_landed_by_a_refused_sync_is_not_pending`). Three tests that could pass
+  without what they test: a kill that did not happen, a file not checked, a directory left by an
+  earlier run.
+- From the second part of that review: a command that only looks, following commits Git made on a
+  store with a torn end, wrote the store's checkpoints over what it had withheld, and the next
+  command could not read the store; nothing is checkpointed while appends are withheld
+  (`following_git_while_only_looking_at_a_torn_store_leaves_it_readable`). The note of what
+  landed outlived `nv remote` to another ref, so a commit never pushed there was taken as pushed
+  (`what_landed_on_one_ref_is_not_taken_as_pushed_to_another`). A restore that put both versions
+  of a file back, killed as it ended, left nothing to hold the next push
+  (`a_restore_killed_as_it_ends_holds_the_push_for_both_versions`); one killed after keeping an
+  edit saved while it wrote named the state from before the edit as what it kept
+  (`a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept`); a note from
+  an older build with a file's bytes and no mode made the file plain where it had been executable
+  (`a_note_of_bytes_without_a_mode_keeps_the_mode_the_file_had`). A file the ref removed and the
+  writer edited, while a sync was cut short, was named with no way on; it is told that
+  `nv git rm` takes the removal
+  (`a_file_the_ref_removed_and_edited_while_a_sync_was_cut_short_is_told_how_to_go`). A push sent
+  with `--flatten` and asked again after it landed unheard, rebased by the server, was not caught
+  up with before the next push (`a_flattened_push_that_landed_unheard_is_caught_up_with_before_the_next`).
+  Beside Git, a signal that came after the committing step began handing signals to Git and
+  before Git started was handed to nothing, and Git made the commit
+  (`a_signal_before_the_step_starts_git_stops_the_commit`). A hook's own commit under nv's
+  subject that changed one of nv's paths, made before the hook refused Git's, was still taken for
+  nv's; a commit Git made and then failed after is one it died after (exit 128), never one a hook
+  refused (exit 1) (`a_hook_s_own_commit_of_nv_s_path_under_nv_s_subject_is_not_nv_s`). A second
+  snapshot killed after noting what the index is to say, and before the head moved, left a note
+  for a head that never was, and the first's new file was forgotten; the note says which head it
+  carried lines of, and those lines stand while the head is still that one
+  (`a_second_snapshot_killed_before_the_head_moved_forgets_no_file`). The paths a restore checks
+  against what it changes are looked up in a set, not a list.
 - Not reproduced on this build: `nv commit` printing the id of a developer's commit made at the
   same moment (900 tries, none), and Git's index lock left by a killed `nv commit` (12 kills,
   none). A `merge=union` path that both sides left a line of untouched in can have it twice:

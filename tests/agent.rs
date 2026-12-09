@@ -3039,6 +3039,22 @@ fn two_snapshots_killed_before_their_index_forget_no_file() {
   assert_eq!(ok(&dir, "$NV status ."), "");
 }
 
+/// A reviewer of the pull request: a second snapshot killed after it noted what the index is to
+/// say and before the head moved left a note that names the snapshot the head did not become; the
+/// note of the first, which the head still is, was gone, and the first's new file was forgotten,
+/// its going never seen.
+#[test]
+fn a_second_snapshot_killed_before_the_head_moved_forgets_no_file() {
+  let dir = workspace("killed-before-head");
+  let (code, said) = code_of(&dir, "echo xxxx > xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  let (code, said) = code_of(&dir, "echo yyyy > yyyy && $NV record . yyyy && NV_DIE_AT=snapshot-ahead-noted $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "rm xxxx && $NV commit . three >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt\nyyyy");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
 /// A reviewer of the pull request: what a restore checks for conflict markers was read through a
 /// link. One to a FIFO waited for ever; one to `/dev/zero` grew until memory ran out. A link is
 /// looked at as a link.
@@ -3069,13 +3085,17 @@ fn an_edit_made_while_a_restore_was_cut_short_is_kept() {
   assert_eq!(ok(&dir, "cat a.txt b.txt"), "a2\nedited meanwhile", "the restore puts back the state's files, and leaves the edit");
   let named = ok(&dir, "$NV log . | awk '{print $3}' | sort -u");
   let mut found = false;
-  for id in named.lines() {
+  for (n, id) in named.lines().enumerate() {
+    // A destination of this run's own, and the checkout's word that it made it, before what is in
+    // it counts (a review of the pull request: a directory left by an earlier run was refused,
+    // and its stale file read as found).
+    let to = format!("../restore-cut-co-{}-{n}", std::process::id());
     let back = sh_with(
       &dir,
-      &format!("$NV checkout .nv/store {id} ../restore-cut-co >/dev/null 2>&1; cat ../restore-cut-co/b.txt; rm -rf ../restore-cut-co"),
+      &format!("rm -rf {to} && $NV checkout .nv/store {id} {to} >/dev/null 2>&1 && cat {to}/b.txt; s=$?; rm -rf {to}; exit $s"),
       "",
     );
-    if String::from_utf8_lossy(&back.stdout) == "edited meanwhile\n" {
+    if back.status.success() && String::from_utf8_lossy(&back.stdout) == "edited meanwhile\n" {
       found = true;
     }
   }
@@ -3111,4 +3131,39 @@ fn a_fork_killed_while_it_copies_stops_copying() {
   if half {
     assert!(text(&again).contains("not a workspace"), "{}", text(&again));
   }
+}
+
+/// A review of the pull request: the note of a push that landed, kept after its catching up was
+/// refused, outlived `nv remote` to another ref. There it hid the commit from `nv pending`, though
+/// the new ref had never seen it. A ref of its own is asked about afresh.
+#[test]
+fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another() {
+  let dir = workspace("landed-other-ref");
+  ok(&dir, "echo c > c.txt && $NV commit . c >/dev/null");
+  ok(&dir, "awk '/^base /{print $2}' .nv/workspace > .nv/landed-apart");
+  assert!(ok(&dir, "$NV pending .").contains("nothing committed here"), "the note stands for what landed");
+  ok(&dir, "$NV remote . http://127.0.0.1:9/o/elsewhere main >/dev/null");
+  let pending = ok(&dir, "$NV pending .");
+  assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
+  assert!(!dir.join(".nv/landed-apart").exists());
+}
+
+/// A review of the pull request: a file saved while a restore was writing was kept before it was
+/// written over, but the restore's note still named the state from before; killed after, the
+/// restore finished from the note said that older state was what it kept, and the edit was in
+/// none it named. The note names the state that has the edit.
+#[test]
+fn a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept() {
+  let dir = workspace("restore-late-edit-killed");
+  ok(&dir, "echo a2 > a.txt && $NV mark . s1 >/dev/null && echo a3 > a.txt && $NV mark . s2 >/dev/null");
+  let _ = code_of(
+    &dir,
+    "(NV_PAUSE_AT=restore-noted NV_DIE_AT=restore-written $NV restore . s1 >/dev/null 2>&1 & sleep 1; echo late > a.txt; wait)",
+  );
+  assert_eq!(ok(&dir, "cat a.txt"), "a2", "the restore wrote over the edit, and was killed after");
+  let said = ok(&dir, "$NV restore . s1 2>&1");
+  let kept = said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect(&said).to_string();
+  let to = format!("../late-edit-kept-{}", std::process::id());
+  let shown = ok(&dir, &format!("rm -rf {to} && $NV checkout .nv/store {kept} {to} >/dev/null && cat {to}/a.txt; rm -rf {to}"));
+  assert_eq!(shown, "late", "the state the restore says it kept has the edit: {said}");
 }

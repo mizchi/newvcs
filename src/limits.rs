@@ -161,6 +161,14 @@ pub fn run_noting(
       drop(running);
       wait_to_be_stopped();
     }
+    // A step whose signal came before this child was known has handed it to nothing: the child is
+    // not started, as Git interrupted before it began makes nothing (a reviewer of the pull
+    // request: the commit was made all the same). One that comes once the child is in the list
+    // reaches it.
+    let signal = STOPPING.load(std::sync::atomic::Ordering::SeqCst);
+    if signal != 0 && GENTLE.load(std::sync::atomic::Ordering::SeqCst) {
+      return Err(format!("{what} was not started: interrupted (signal {signal})"));
+    }
     let child = command.spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
     running.push((child.id() as i32, before.clone()));
     child

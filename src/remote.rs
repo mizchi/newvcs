@@ -1299,7 +1299,13 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     // (an arrival cut short and finished): heard back from all the same, and the note goes
     // (twenty-fourth round: it stayed, every push said the last was not heard back from, and
     // `restore pushed` was refused for good).
+    // Or landed as another commit than any on this workspace's line (a merge sent flattened): not
+    // caught up with either way. Noted as a push that landed apart, the push that follows catches
+    // up first, as a sync knows its own commits by what they are, and that catching up takes the
+    // note away (a review of the pull request: forgotten, the landed merge was sent again with
+    // what followed it, and met itself on the ref). The note first, then the other goes.
     Some("updated" | "rebased") => {
+      crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
     _ => {}
@@ -2697,6 +2703,7 @@ fn arrive_from(
     }
   }
   if !spelled.is_empty() {
+    landed_though_refused(ws, resuming, own_landed)?;
     let pairs = spelled.iter().map(|(theirs, mine)| format!("`{theirs}` and your `{mine}`")).collect::<Vec<_>>().join(", ");
     return Err(format!(
       "the ref has {pairs}: names macOS and Windows take for one, which no server takes in one tree. Nothing was touched. Set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again under another name."
@@ -2759,7 +2766,12 @@ fn arrive_from(
     let mut cannot_merge = |path: &Vec<u8>| {
       if resuming {
         outcome.insert(path.clone(), Outcome::Pending(*now));
-        done.stood_over.push(name(path));
+        // Where the ref removed it, taking the ref's is removing it: `restore` would put back the
+        // index and leave the file (a review of the pull request).
+        done.stood_over.push(match new {
+          None => format!("{} (removed on the ref: `nv git rm <path>` takes that)", name(path)),
+          Some(_) => name(path),
+        });
       } else {
         clash.push(name(path));
       }
@@ -2829,18 +2841,7 @@ fn arrive_from(
   if !clash.is_empty() {
     clash.sort();
     clash.dedup();
-    // A push not heard back from that this arrival found on the ref landed, though the arrival
-    // goes no further: noted as one that landed and has not been caught up with, which is what it
-    // is (twenty-fifth round: left "not heard back from", the setting aside the refusal names was
-    // refused for it). The note first, then the other goes: killed between, both say no less.
-    if !resuming
-      && let Some((sent, last)) = workspace::unheard_push(ws)
-      && let Some((own, _, count)) = own_landed
-      && (count >= sent || own == last)
-    {
-      crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
-      let _ = std::fs::remove_file(workspace::unheard(ws));
-    }
+    landed_though_refused(ws, resuming, own_landed)?;
     // A path the ref took away is no file to make what the ref has: said, with where its content
     // went, where the ref has it under another name (twenty-seventh round: a file moved on the ref
     // and edited here was refused as text that does not merge, and the way on dropped the edit).
@@ -3434,6 +3435,27 @@ compared
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(done)
+}
+
+/// A push not heard back from that an arrival found on the ref landed, though the arrival goes no
+/// further: noted as one that landed and has not been caught up with, which is what it is
+/// (twenty-fifth round: left "not heard back from", the setting aside the refusal names was refused
+/// for it). Whatever the arrival is refused for: a name the ref has under another spelling as much
+/// as a file that does not merge (a review of the pull request: the first left the note, and the
+/// way on it named refused). The commit noted is this workspace's own, as it is on its line of
+/// commits, not the one sent: a merge flattened was sent as another commit, which `pending` and
+/// `restore pushed` would not find. The note first, then the other goes: killed between, both say
+/// no less.
+fn landed_though_refused(ws: &Workspace, resuming: bool, own_landed: Option<(Id, Id, usize)>) -> Result<()> {
+  if !resuming
+    && let Some((sent, last)) = workspace::unheard_push(ws)
+    && let Some((own, on_ref, count)) = own_landed
+    && (count >= sent || own == last || on_ref == last)
+  {
+    crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&own)))?;
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+  }
+  Ok(())
 }
 
 #[cfg(test)]
