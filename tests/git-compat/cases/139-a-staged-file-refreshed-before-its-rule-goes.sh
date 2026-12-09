@@ -5,7 +5,7 @@
 # file's CRLF where Git committed what was staged (another commit id).
 git init -q -b main repo && cd repo
 printf '* text=auto\n' > .gitattributes
-printf 'a\r\nb\r\n' > f && printf 'c\r\nd\r\n' > g && touch -d @1000000000 f g
+printf 'a\r\nb\r\n' > f && printf 'c\r\nd\r\n' > g && touch -t 200109090146.40 f g
 git add -A
 chmod 644 f && git status --porcelain
 chmod 644 g && git diff --stat

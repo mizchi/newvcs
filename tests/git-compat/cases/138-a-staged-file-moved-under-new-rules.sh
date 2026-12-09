@@ -4,8 +4,8 @@
 # thirtieth round's twin tester found nv read the moved file again under the new rule: `AM`
 # where Git said `A`, and `commit -a` stored other bytes (another commit id).
 git init -q -b main repo && cd repo
-printf 'x\r\ny\r\n' > c.bin && touch -d @1000000000 c.bin
-mkdir d && printf 'p\r\nq\r\n' > d/f.bin && touch -d @1000000000 d/f.bin
+printf 'x\r\ny\r\n' > c.bin && touch -t 200109090146.40 c.bin
+mkdir d && printf 'p\r\nq\r\n' > d/f.bin && touch -t 200109090146.40 d/f.bin
 git add c.bin d
 git mv c.bin B.txt
 git mv d e
@@ -16,6 +16,6 @@ git rev-parse HEAD
 git ls-tree -r HEAD
 git status --porcelain
 # One edited after it was added is modified under its new name.
-printf 'g\r\n' > g && git add g && printf 'g2\r\n' > g && touch -d @1000000000 g
+printf 'g\r\n' > g && git add g && printf 'g2\r\n' > g && touch -t 200109090146.40 g
 git mv g g.txt
 git status --porcelain
