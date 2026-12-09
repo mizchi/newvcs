@@ -1599,7 +1599,11 @@ fn what_an_eleventh_reviewer_found_in_syncing_stays_fixed() {
         .env("GIT_COMMITTER_EMAIL", "c@example.com")
         .env("GIT_CONFIG_GLOBAL", "/dev/null"),
     );
-    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    // A signal is reported as a shell reports it, 128 and its number, so that a command killed in
+    // the shell's own place is 137 as one the shell waited for: a kill and nothing else.
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or_else(|| out.status.signal().map(|signal| 128 + signal)).unwrap_or(-1);
+    (code, format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
   };
   // After a sync that left a conflict, the commit there is the ref's, made by someone else: amending
   // it would put this workspace's resolution in that writer's commit, and a later sync would take
@@ -7962,9 +7966,9 @@ fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
   assert_eq!(code, 0, "{said}");
   // Killed once the server has answered (refused: `b` changed line 1), before it heard so.
   let (code, said) = script(&root, "NV_DIE_AT=push-unheard $NV push a");
-  // The shell's 137 where it waited for the push, or no code at all (-1) where it ran the push
-  // in its own place and was killed itself, as `common::killed` takes either.
-  assert!(code == 137 || code == -1, "the push is killed where it was meant to be ({code}): {said}");
+  // SIGKILL, whether the shell waited for the push or ran it in its own place (`script` reports
+  // a signal as 128 and its number), as `common::killed` takes it; any other end is not the kill.
+  assert_eq!(code, 137, "the push is killed where it was meant to be ({code}): {said}");
   assert!(root.join("a/.nv/pushing").exists(), "killed before it heard");
   // The sync holds line 1 out; settling it to `a`'s own version completes `two` and makes `one`
   // again with its own version of the file and what the settling brought in.
