@@ -7876,3 +7876,51 @@ fn a_clone_of_a_ref_begun_on_another_repositorys_history_says_so() {
   assert!(!said.contains("history imported from a Git repository"), "{said}");
   assert!(said.contains("another repository"), "{said}");
 }
+
+/// A review of the pull request (CodeRabbit): the advice for a ref begun on another repository's
+/// history said a new `nv clone` of that repository makes a store that has it. A clone holds the
+/// contents of the ref's tip, not of every commit: where the other ref had since removed a file
+/// that is not handed over with its commits (1 MiB or more), the checkout the advice names was
+/// refused for the file's content, and the way on ended there. The advice names the store of a
+/// workspace that stood on that commit, and that way works.
+#[test]
+fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-begun-elsewhere-big");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let server = server.trim_end_matches('/');
+  let (a, b) = (format!("{server}/t/begun-big-a-{unique}"), format!("{server}/t/begun-big-b-{unique}"));
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main w && echo x > w/a.txt && head -c 2000000 /dev/urandom > w/big.bin && $NV commit w first >/dev/null &&
+       $NV remote w {a} main >/dev/null && $NV push w >/dev/null 2>&1 &&
+       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v >/dev/null 2>&1 &&
+       rm w/big.bin && $NV commit w gone >/dev/null && $NV push w >/dev/null 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
+  assert_eq!(code, 2, "{said}");
+  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default().to_string();
+  assert_eq!(rev.len(), 64, "{said}");
+  // A new clone of the other repository holds its tip's contents: not a store the advice may name.
+  let (code, fresh) = script(&root, &format!("$NV clone {a} main c >/dev/null 2>&1 && $NV checkout c/.nv/store {rev} x"));
+  assert_ne!(code, 0, "{fresh}");
+  assert!(!said.contains("nv clone <url> <ref> <dir> makes one"), "the advice names a store that lacks the files: {said}");
+  // The store of the workspace that stood on that commit, as the advice says.
+  assert!(said.contains("stood on that commit"), "{said}");
+  let (code, done) = script(
+    &root,
+    &format!(
+      "$NV checkout v/.nv/store {rev} y >/dev/null && $NV remote y {b} main >/dev/null && $NV sync y && cat y/b.txt && cmp y/big.bin v/big.bin"
+    ),
+  );
+  assert_eq!(code, 0, "{done}");
+  assert!(done.contains("y\n"), "{done}");
+}
