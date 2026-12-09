@@ -5090,3 +5090,79 @@ Not changed: an empty `blame.ignoreRevsFile` after one that names commits clears
 2.43, which keeps the files in the order of their names, so that the empty one comes first
 (`git -c blame.ignoreRevsFile=revs -c blame.ignoreRevsFile= blame` passes over the commits
 `revs` names); nv refuses there, as for any list that names commits.
+
+## The thirty-second round
+
+### The server (thirty-second round)
+
+Found by the reviewer who had the server's address and a key and nothing else (mizchi/newvcs#89),
+against `cf dev` on a 4-core Linux VM shared with other servers. The numbers are `cf dev` on that
+VM, load 8 to 11, the code before and after run in turn:
+
+- **A new ref began on a commit the repository was never given, checked against nothing.** A
+  first push whose parent was 32 random bytes was taken; `log` listed an id `commits/<id>`
+  answered 404 for. On such a ref a removal of a path nobody set was taken, and so was `a`
+  beside `A`: commit G set `A` and was not pushed, ref `g` began on G with `a`, and G was then
+  pushed to ref `h`; `g` held both. Another repository's commit as the base did the same
+  across repositories. A ref now begins on a commit one of the repository's refs has, or on
+  nothing: anything else is `unknown-base` (409), as for a ref that exists (`a ref is started on
+  a commit one of the repository's refs has, or on nothing, and never on a commit the
+  repository was not given`; and in `server/test/hostile.ts`). The client could no longer start
+  a ref on history imported from Git, so it gives the ref that history first: it asks whether
+  the server has the commit it stands on, and where not, sends every commit below it with the
+  contents they name, in pushes the server takes (4,096 commits, 100,000 paths), the last with
+  its own commits; a merge there is refused unless `--flatten`, and a store that lacks a
+  content of that history says which and sends nothing
+  (`a_push_that_starts_a_ref_on_history_the_server_lacks_gives_it_that_history`,
+  `history_from_elsewhere_with_a_merge_is_flattened_or_not_sent`,
+  `a_ref_begun_on_another_repositorys_history_is_given_that_history`,
+  `a_ref_begun_on_another_repositorys_history_is_given_its_large_files`,
+  `history_goes_in_pushes_the_server_takes`). `nv clone` of such a ref now works, where it was
+  refused: `docs/getting-started.md` shows it. With the ref knowing what it holds from its first
+  commit, the server refused a push the client had always made: a settling that completed a
+  commit with a file it added and then moved (`git mv`) said it removed the old name, which the
+  commit's parent never had. Such a path is now left out of the commit
+  (`a_commit_given_no_message_completes_the_commit_a_settling_belongs_to`, which failed
+  against the stricter server). The tests that counted the contents of a first push now count
+  the imported commit's files too.
+- **One push held every other request.** One commit of 300,000 paths held the server for 33.9 to
+  40.3 s, a `refs` of another repository waiting as long; one with a message of 30 MiB, 13.9 to
+  19.1 s. A commit's id was hashed five times by BLAKE3 in JavaScript, 0.6 s a MiB of message:
+  it is hashed once by the compiled hash, and a commit of 100,000 paths now takes 6.2 to 9.6 s
+  where it took 10.5 to 14.5 s, 62 to 96 µs a path, as `AGENTS.md` has it. And what a push
+  carries is bounded, looked at in the commits' bytes before any is decoded: 100,000 paths
+  over all its commits, and 1 MiB of a commit's header and message; past either it is refused
+  (413) in 0.1 to 0.7 s, a `refs` waiting 0.6 s at most (`what one push carries is bounded:
+  100,000 paths, and a commit's header and message of 1 MiB`). Within the bound a push still
+  holds the others for as long as its paths take; written down in `docs/server.md` and
+  `docs/limitations.md`, with Git's lack of either bound. Three tests of answers of large
+  commits push commits of just under 1 MiB, more of them, in place of 2 and 4 MiB.
+- **A content with a wrong id was written whole and then deleted.** `PUT objects/<id>` wrote
+  the bytes under a name of their own, hashed them on the way, and then copied them to their
+  id or removed them: 512 MiB with a wrong id cost 33.8 s and 521 MiB of disk at its peak, and a
+  right id was written twice. The bytes now go under the id they claim, the last piece held
+  back until the hash is known; bytes that do not hash to it fail the write before its end,
+  and the bucket does not keep it. A content the bucket has is read through, checked, and not
+  written again (`a content written by itself is stored once, and never where its bytes are not
+  its id`). Contents of 8 and 15 MiB are written in 393 and 531 ms where they took 868 and
+  1,238; a wrong id of 64 MiB is refused in 2.6 to 3.0 s where it took 3.4 to 3.6. `cf dev`'s
+  local bucket keeps the bytes of a failed write on disk under no name; written down. The
+  bound stays 4 GiB, the most a file nv records may be: the 16 MB is what a frame may unpack
+  to, and a large file goes by itself because it is large.
+- **Answers far past 32 MiB.** A `fetch/objects` of 60 contents of 16 MiB was 960 MiB without
+  `z`, streamed. Not changed: an answer names 4,096 contents at most, each the repository's to
+  hand over, is made as it is read, and holds 32 MiB of contents unpacked in an
+  isolate; it is as many GETs. A commit is still hex in JSON, now 1 MiB of message and 100,000
+  paths at most; sending it as bytes would change what both sides speak. Written down.
+- **A commit put on a newer tip kept its `gpgsig`**, made over another parent and tree, which
+  Git calls bad. The server now drops `gpgsig` and `gpgsig-sha256`, as Git's rebase does, also
+  where it merges a file; a commit that lands as sent keeps its signature. The client knows its
+  commits on the ref by header and message with the signature left out (`a commit put on a
+  newer tip is put there unsigned, as Git's rebase puts it`;
+  `a_commit_unsigned_keeps_all_but_its_signature`). A sync that makes the workspace's commits
+  again on top still keeps theirs; written down.
+- **Smaller things.** `z` and `stated` took any value (`stated=yes` was off): they are 1 or 0,
+  and anything else is refused (400). `after` past the ref's end was taken by `push`, `since`
+  and `log`; it is refused (400) (`a value an operation does not take is refused, and so is a
+  position past the ref's end`). That a commit of 100,000 paths took 25 to 33 MB of disk
+  (the repository's rows for each path, on `cf dev`) was not looked at.
