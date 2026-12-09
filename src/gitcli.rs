@@ -5010,6 +5010,23 @@ fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if statuses && always("color", "status") {
     return refuse("color.status is always".into());
   }
+  // Git sets GIT_PAGER_IN_USE for the pager it starts, and what it prints there it colours, and
+  // decorates, as it would on a terminal (thirtieth round: nv printed plain text).
+  let own = match command {
+    "status" | "commit" => "status",
+    "branch" => "branch",
+    _ => "diff",
+  };
+  let plain =
+    |key: &str| value("color", key).is_some_and(|v| matches!(crate::git::config_bool(&v), Some(false)) || v.eq_ignore_ascii_case("never"));
+  let porcelain = statuses && given(&["--porcelain", "-z"]);
+  if colours && !porcelain && crate::git::env_true("GIT_PAGER_IN_USE") && !plain(own) && (value("color", own).is_some() || !plain("ui")) {
+    return refuse("GIT_PAGER_IN_USE is set, which colours what Git prints".into());
+  }
+  let undecorated = value("log", "decorate").is_some_and(|v| !decorates(&v) && !v.eq_ignore_ascii_case("auto"));
+  if logs && !given(&["--format", "--pretty"]) && !undecorated && crate::git::env_true("GIT_PAGER_IN_USE") {
+    return refuse("GIT_PAGER_IN_USE is set, which has Git decorate what it shows".into());
+  }
   // What lists branches or tags (thirtieth round: each of these was passed over).
   let names = positional(command, args);
   let lists = match command {

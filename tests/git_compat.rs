@@ -869,6 +869,26 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(config.0), "{config:?} {command}: {said}");
     assert_eq!(state(), before, "{config:?} {command} changed something");
   }
+  // Git colours and decorates what it prints for the pager it started, which it tells by
+  // GIT_PAGER_IN_USE (thirtieth round: nv printed it plain).
+  for (command, config) in [
+    ("log --oneline", None),
+    ("diff", None),
+    ("status --short", None),
+    ("diff", Some(("color.diff", "auto"))),
+    ("log -1", Some(("color.ui", "never"))),
+  ] {
+    let out = sh(&format!("cd w && GIT_PAGER_IN_USE=true $NV git {command}"), &config.into_iter().collect::<Vec<_>>());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{command} {config:?}: {said}");
+    assert!(said.contains("not supported") && said.contains("GIT_PAGER_IN_USE"), "{command}: {said}");
+  }
+  let plain = sh(
+    "cd w && GIT_PAGER_IN_USE=1 $NV git diff --stat && GIT_PAGER_IN_USE=1 $NV git status --porcelain \
+     && GIT_PAGER_IN_USE=1 $NV git log -1 --format=%s && GIT_PAGER_IN_USE=0 $NV git log -1 --oneline",
+    &[("color.ui", "false")],
+  );
+  assert!(plain.status.success(), "{plain:?}");
   // Where nothing it says bears on the command, the command goes ahead.
   let signed = [("commit.gpgSign", "true")];
   let forward = sh("cd w && $NV git switch -q side && $NV git merge -q ahead && $NV git log -1 --format=%s", &signed);
