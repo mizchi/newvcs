@@ -1294,8 +1294,11 @@ pub(crate) fn unplace(root: &Path, path: &[u8]) -> bool {
     return true;
   }
   let dest = root.join(to_path(path));
-  // Gone already is as good as removed; still there afterwards is not.
-  let _ = std::fs::remove_file(&dest);
+  // Gone already is as good as removed; still there afterwards is not. A submodule's directory
+  // goes where nothing is in it, as Git removes it (`rmdir_or_warn`), and stays where something is.
+  if std::fs::remove_file(&dest).is_err() {
+    let _ = std::fs::remove_dir(&dest);
+  }
   let removed = std::fs::symlink_metadata(&dest).is_err();
   crate::limits::die_at("unplace-file");
   // The directories it leaves empty go too, but not the one the command was run from, nor one
@@ -2353,8 +2356,13 @@ fn beyond_link(root: &Path, path: &[u8], known: &mut crate::store::PathMap<bool>
 }
 
 fn compare(ws: &Workspace, path: &[u8], known: Option<&Indexed>, found: &mut Compared, eols: &mut Eols, ctimes: Ctimes) -> Result<()> {
-  if known.is_some_and(|k| k.entry.mode == MODE_GITLINK) {
-    // A submodule's directory is not ours to track.
+  if let Some(k) = known.filter(|k| k.entry.mode == MODE_GITLINK) {
+    // A submodule's directory is not ours to track; nothing at all at its name is the submodule
+    // gone, as Git has it (thirty-second round: nv saw no change).
+    found.looked.stats += 1;
+    if std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+      found.out.push((path.to_vec(), None, Some(k.entry)));
+    }
     return Ok(());
   }
   // The file's whole path, in a buffer the thread keeps from one file to the next: nothing is

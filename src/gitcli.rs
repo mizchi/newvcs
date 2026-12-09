@@ -987,6 +987,18 @@ impl Repo {
     path.trim_matches('/').as_bytes().to_vec()
   }
 
+  /// Git's id of the commit of another repository (a gitlink) that `<rev>:<path>` names, if it
+  /// names one: what `rev-parse` prints of it, and what other commands find is in no store here
+  /// (thirty-second round: it was "not in 'HEAD'").
+  fn gitlink_named(&mut self, spec: &str) -> Option<String> {
+    let (rev, path) = spec.split_once(':').filter(|(rev, _)| !rev.is_empty())?;
+    let commit = self.resolve(rev).ok()?;
+    let path = self.rooted_from_top(path);
+    let root = root_of(&mut self.store, &commit).ok()??;
+    let entry = crate::manifest::lookup(&mut self.store, root, &path).ok()??;
+    (entry.mode == MODE_GITLINK).then(|| hex(&entry.id[..20]))
+  }
+
   /// Git's id of any object: a commit, a tag, a directory or a file.
   fn object_oid(&mut self, id: &Id) -> Res<String> {
     Ok(match self.store.kind_of(id)? {
@@ -1166,6 +1178,9 @@ impl Repo {
       }
       return match crate::manifest::lookup(&mut self.store, root, &path)? {
         Some(entry) if entry.mode != crate::manifest::MODE_GITLINK => Ok(entry.id),
+        // Another repository's commit is named, and is in no store here: Git finds its id and
+        // then no object (`gitlink_named` has the id, for the commands that print it).
+        Some(_) => Err(Fail { code: 128, message: format!("fatal: bad object {spec}") }),
         // As Git tells the two apart: a file the work tree has and the commit has not.
         _ if std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() => {
           Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
@@ -1384,6 +1399,11 @@ impl Repo {
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
         (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
+        // Another repository's commit is not read from its directory: there is as staged, gone
+        // is gone (thirty-second round: a gitlink staged by `reset --soft` was taken for gone).
+        (_, Some(staged)) if staged.mode == MODE_GITLINK => {
+          (None, std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok())
+        }
         // As Git's index believes it is by its times, whatever its rules now store of it.
         (_, Some(staged)) if self.believes(&notes, &path, staged) => (None, true),
         (_, Some(staged)) => match stored(&path, Some(staged.id)) {
@@ -1406,6 +1426,17 @@ impl Repo {
 
   fn blob(&mut self, id: &Id) -> Res<std::sync::Arc<Vec<u8>>> {
     Ok(self.store.get(id)?.ok_or_else(|| "a blob is missing from the store".to_string())?)
+  }
+
+  /// What a diff reads of an entry: a file's bytes, or, for another repository's commit (a
+  /// gitlink), which no store here has, the line Git's diff reads in its place
+  /// (`diff_populate_gitlink`). Thirty-second round: a gitlink was read as a blob, and every
+  /// look at a commit that has one died of "a blob is missing from the store".
+  fn content(&mut self, entry: &Entry) -> Res<std::sync::Arc<Vec<u8>>> {
+    if entry.mode == MODE_GITLINK {
+      return Ok(std::sync::Arc::new(format!("Subproject commit {}\n", hex(&entry.id[..20])).into_bytes()));
+    }
+    self.blob(&entry.id)
   }
 }
 
@@ -5387,10 +5418,10 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
     states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?))).collect();
   let (mut before, mut after) = (Vec::new(), Vec::new());
   for (_, entry) in &gone {
-    before.push(repo.blob(&entry.id)?);
+    before.push(repo.content(entry)?);
   }
   for (_, entry) in &came {
-    after.push(repo.blob(&entry.id)?);
+    after.push(repo.content(entry)?);
   }
   // As a diff reads them, the attributes of each side's path, where there can be a pair.
   let marked = match gone.is_empty() || came.is_empty() {
@@ -5852,6 +5883,10 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       (_, None) => println!("HEAD"),
     },
     ["--short", spec] => {
+      if let Some(oid) = repo.gitlink_named(spec) {
+        println!("{}", &oid[..abbrev()]);
+        return Ok(0);
+      }
       let id = repo.resolve_any(spec)?;
       println!("{}", &repo.git_oid(&id)?[..abbrev()]);
     }
@@ -5900,6 +5935,10 @@ fn rev_parse_one(repo: &mut Repo, spec: &str) -> Res<()> {
       println!("{}", repo.tree_oid(root)?);
     }
     None => {
+      if let Some(oid) = repo.gitlink_named(spec) {
+        println!("{oid}");
+        return Ok(());
+      }
       let id = repo.resolve_any(spec).inspect_err(|refusal| {
         if refusal.code == 128 {
           println!("{spec}");
@@ -6399,6 +6438,14 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     })
   };
   let shown_path = String::from_utf8_lossy(&path).into_owned();
+  // Blamed as it is on disk, a gitlink is a directory there, which Git does not blame
+  // (thirty-second round: "no such path").
+  if named.is_none()
+    && let Some(root) = root_of(&mut repo.store, &start)?
+    && lookup(&mut repo.store, root, &path)?.is_some_and(|e| e.mode == MODE_GITLINK)
+  {
+    return fatal(128, format!("fatal: unsupported file type {shown_path}"));
+  }
   let Some(blob) = file_at(&mut repo.store, &start, &path)? else {
     return fatal(128, format!("fatal: no such path '{shown_path}' in {}", named.unwrap_or("HEAD")));
   };
@@ -6832,8 +6879,10 @@ fn rename_pairs(removed: &[Moved], added: &[Moved]) -> Vec<(usize, usize, u32)> 
 }
 
 fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
-  let bytes = repo.store.get(&entry.id)?.ok_or_else(|| "a blob is missing from the store".to_string())?;
-  Ok(Side { mode: entry.mode, bytes, oid: repo.blob_oid(&entry.id)?, on_disk: false })
+  let bytes = repo.content(&entry)?;
+  // A gitlink's id is the commit's it names, Git's own.
+  let oid = if entry.mode == MODE_GITLINK { hex(&entry.id[..20]) } else { repo.blob_oid(&entry.id)? };
+  Ok(Side { mode: entry.mode, bytes, oid, on_disk: false })
 }
 
 /// The changes the attributes say are not shown as lines, marked so (`FileChange::binary`), as
@@ -7805,6 +7854,9 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // `.` is the directory the command was run in, listed: the same as no path at all.
   let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "."));
   let top = if by_path {
+    if repo.gitlink_named(spec).is_some() {
+      return fatal(128, "fatal: not a tree object");
+    }
     let id = repo.resolve_any(spec)?;
     if repo.store.kind_of(&id)? != Some(Kind::Tree) {
       return fatal(128, "fatal: not a tree object");
@@ -7918,6 +7970,14 @@ fn cat_file(mut repo: Repo, args: &[&str]) -> Res<i32> {
       Ok(named) => named,
       // What nv does not look for is refused here as everywhere (second pass).
       Err(refusal) if refusal.code == UNSUPPORTED => return Err(refusal),
+      // Another repository's commit, which Git names and has not (thirty-second round).
+      Err(_) if repo.gitlink_named(spec).is_some() => {
+        return match *mode {
+          "-e" => fatal(1, ""),
+          "-t" => fatal(128, "fatal: git cat-file: could not get object info"),
+          _ => Err(missing()),
+        };
+      }
       Err(_) => unhex(spec).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid)).ok_or_else(missing)?,
     }
   };

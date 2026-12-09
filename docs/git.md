@@ -258,7 +258,15 @@ Where it is not Git even inside those commands:
   is a file now as `D` where Git says `M`; `log -- .`, run in a directory
   that was a file, lists the commit that changed the file.
 - A directory with a Git repository of its own inside is left alone: Git
-  would record it as a submodule. A `.git` that Git could not open as a
+  would record it as a submodule. Another repository's commit that a
+  tree from Git holds (a gitlink, mode 160000) is shown as Git shows it:
+  a diff reads it as the line `Subproject commit <id>`, `rev-parse
+  <rev>:<path>` prints its id, `cat-file` and `show` of it find no object,
+  and its directory is not looked into: there, it is as committed, and
+  gone, it is removed, as to Git (thirty-second round: every look at a
+  commit with one died of "a blob is missing from the store"). `log` and
+  `diff` given `<rev>:<path>` of one say "ambiguous argument" where Git
+  says "bad object", with the same exit code. A `.git` that Git could not open as a
   repository (an empty directory, a file that names nothing) does not make
   one, as it does not to Git.
 - A staged file under a directory that became a link to itself is gone to
