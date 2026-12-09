@@ -148,3 +148,4 @@
 148-columns-as-git-counts-them.sh
 149-a-long-name-cut-by-columns.sh
 150-a-committer-made-up.sh
+151-a-branch-in-the-way-found-late.sh

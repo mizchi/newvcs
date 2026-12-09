@@ -7696,7 +7696,16 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       })?),
       _ => return unsupported(format_args!("{command} {}", args.join(" "))),
     };
-    repo.new_ref("heads", name)?;
+    // A name that another branch's stands in the way of is found by Git only as it writes the
+    // branch, after it has gone to where it starts and named the files that differ: from where
+    // HEAD is, that is the files named and no more (thirtieth round: nv named none). From
+    // elsewhere Git has moved the files by then, and nv moves nothing.
+    if let Err(refusal) = repo.new_ref("heads", name) {
+      if !plain.is_empty() && start == repo.ws.head && ref_name_ok(name) && name != "HEAD" && repo.branch_tip(name).is_none() {
+        carried(&mut repo)?;
+      }
+      return Err(refusal);
+    }
     if repo.branch_tip(name).is_some() {
       return fatal(128, format!("fatal: a branch named '{name}' already exists"));
     }
