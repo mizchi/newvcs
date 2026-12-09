@@ -76,6 +76,30 @@ const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattr
 /// to merge and send again; what is kept here is for whoever wants to see what was refused, and
 /// a ref with writers at work all day refuses all day.
 const ASIDE = 64;
+/// How many bytes of the paths a refused push clashed on are kept with it, as JSON: the first of
+/// them, and how many there were. All of them are in its commits, which are kept too; what a ref
+/// keeps aside is then 64 pushes of 64 KiB at most, one value however many paths each clashed on
+/// (round 30: seven refusals on 5,000 paths of 1 KB each were past the 32 MiB that may cross from
+/// here, and `divergent` was workerd's error until 64 newer refusals pushed them out; one on more
+/// than 2 MB of paths was past what a row holds).
+export const ASIDE_PATHS_MAX = 64 << 10;
+/// How many commits of a ref's history one answer from here lists (`log`): a page of the answer,
+/// well under what may cross, however long the history is.
+export const LOG_PAGE = 8192;
+
+/// The first of `paths` that fit in `ASIDE_PATHS_MAX` bytes as JSON, at least one.
+function keptOf(paths: string[]): string[] {
+  const kept: string[] = [];
+  let size = 2;
+  for (const path of paths) {
+    const more = JSON.stringify(path).length + 1;
+    if (kept.length > 0 && size + more > ASIDE_PATHS_MAX) break;
+    // One path is 1,024 bytes at most, and so well under the bound by itself.
+    kept.push(path);
+    size += more;
+  }
+  return kept;
+}
 /// The most of a commit one row holds: a Durable Object's SQLite takes a row of 2 MB at most, and
 /// a commit may be larger (twenty-third round: one of 4 MB was refused by SQLite, with its words).
 /// The rest is in `commit_parts`, in order.
@@ -410,7 +434,7 @@ export class Repo extends DurableObject<Env> {
           this.putCommit(idOf(bytes), bytes);
           sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
         }
-        sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify(clash));
+        sql.exec("INSERT INTO divergent (ref, id, onto, paths) VALUES (?, ?, ?, ?)", ref, sent, tip, JSON.stringify({ paths: keptOf(clash), clashes: clash.length }));
         // And the oldest make way: a ref whose writers are refused all day does not grow by it.
         const old = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM divergent WHERE ref = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?", ref, ASIDE).toArray();
         for (const row of old) this.dropAside(ref, new Uint8Array(row.id));
@@ -961,16 +985,31 @@ export class Repo extends DurableObject<Env> {
     return null;
   }
 
-  log(ref: string, after: number): { seq: number; id: string }[] {
+  /// The commits of the ref's history after position `after` up to `upto`, `limit` of them at
+  /// most (`LOG_PAGE`): the Worker asks again from the last of them for the rest.
+  log(ref: string, after: number, upto = Number.MAX_SAFE_INTEGER, limit = LOG_PAGE): { seq: number; id: string }[] {
     this.schema();
-    const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer }>("SELECT seq, id FROM history WHERE ref = ? AND seq > ? ORDER BY seq", ref, after);
+    const rows = this.ctx.storage.sql.exec<{ seq: number; id: ArrayBuffer }>(
+      "SELECT seq, id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+      ref,
+      after,
+      upto,
+      Math.max(1, Math.min(limit, LOG_PAGE)),
+    );
     return rows.toArray().map((r) => ({ seq: r.seq, id: hex(new Uint8Array(r.id)) }));
   }
 
-  divergent(ref: string): { id: string; onto: string; paths: string[] }[] {
+  /// The pushes the ref keeps aside, oldest first: each with the first of the paths it clashed on
+  /// and how many there were. One kept before only the first were kept has all of them in its row,
+  /// and is answered as the others are.
+  divergent(ref: string): { id: string; onto: string; paths: string[]; clashes: number }[] {
     this.schema();
     const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);
-    return rows.toArray().map((r) => ({ id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: JSON.parse(r.paths) }));
+    return rows.toArray().map((r) => {
+      const kept = JSON.parse(r.paths) as string[] | { paths: string[]; clashes: number };
+      const [paths, clashes] = Array.isArray(kept) ? [kept, kept.length] : [kept.paths, kept.clashes];
+      return { id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: keptOf(paths), clashes };
+    });
   }
 
   commit(id: Uint8Array): Uint8Array | null {

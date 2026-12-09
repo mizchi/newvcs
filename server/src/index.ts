@@ -92,7 +92,7 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Attested, enough, type Landed, Repo, type Placed, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
@@ -285,6 +285,29 @@ async function* stepsOf(
       yield step;
     }
   }
+}
+
+/// How many commits of a log one part of its answer writes, of a page from the repository.
+const LOG_PART = 512;
+
+/// The answer to `log`: `[{"seq":N,"id":"…"},…]`, the commits after `after` up to `upto` (where
+/// the ref was when it was asked), asked of the repository a page at a time as the answer is read
+/// (round 30: the whole history as one value from the object, past what may cross at some
+/// 400,000 commits).
+async function* logJson(repo: DurableObjectStub<Repo>, ref: string, after: number, upto: number): AsyncGenerator<Uint8Array> {
+  yield encoder.encode("[");
+  let any = false;
+  for (let at = after; at < upto; ) {
+    const page = await repo.log(ref, at, upto, LOG_PAGE);
+    if (page.length === 0) break;
+    for (let i = 0; i < page.length; i += LOG_PART) {
+      const part = page.slice(i, i + LOG_PART).map((r) => `{"seq":${r.seq},"id":"${r.id}"}`);
+      yield encoder.encode((any ? "," : "") + part.join(","));
+      any = true;
+    }
+    at = page[page.length - 1]!.seq;
+  }
+  yield encoder.encode("]");
 }
 
 /// How many bytes a stream of small parts gathers before it hands them on: a part for each commit
@@ -1346,7 +1369,11 @@ export default {
         const head = await repo.head(arg);
         return head ? json(head) : json({ error: "no such ref" }, 404);
       }
-      if (what === "log") return json(await repo.log(arg, after ?? 0));
+      if (what === "log") {
+        const head = await repo.head(arg);
+        if (!head) return json([]);
+        return new Response(streamOf(logJson(repo, arg, after ?? 0, head.seq)), { headers: { "content-type": "application/json" } });
+      }
       if (what === "storage") return json(await repo.storage());
       if (what === "divergent") return json(await repo.divergent(arg));
       if (what === "commits") {

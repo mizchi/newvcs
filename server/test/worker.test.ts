@@ -400,3 +400,75 @@ test("a push carries 4,096 commits at most, said as a whole number, and more is 
   const taken = await ask("/o/r/push/main?after=1&commits=4096", { method: "POST", body: cat(...mine.slice(0, 4096).flatMap((c) => [u32(c.length), c])) });
   assert.equal(taken.status, 200);
 });
+
+test("a push refused on more paths than a row holds is kept aside, and what is kept aside is answered whole", async () => {
+  // Round 30: each refused push kept every path it clashed on, and `divergent/<ref>` handed all
+  // the pushes kept aside back as one value. Seven refusals on 5,000 paths of 1 KB each were past
+  // the 32 MiB that may cross from the object, and the answer was workerd's error until 64 newer
+  // refusals had pushed them out; one refusal of more than a row holds (2 MB) was SQLite's error.
+  const { ask, returned } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const paths = Array.from({ length: 3000 }, (_, i) => `${`${"d".repeat(200)}/`.repeat(4)}${String(i).padStart(8, "0")}${"n".repeat(180)}`);
+  const landed = commit(idOf(first), paths.map((p) => [p, content] as [string, Uint8Array]), "landed");
+  const pushedLanded = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(landed) });
+  assert.equal(pushedLanded.status, 200, await pushedLanded.clone().text());
+  const other = text("o\n");
+  const refusedIds: string[] = [];
+  for (let k = 0; k < 12; k++) {
+    const mine = commit(idOf(first), paths.map((p) => [p, other] as [string, Uint8Array]), `refused ${k}`);
+    const answer = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(mine, other) });
+    assert.equal(answer.status, 409, await answer.clone().text());
+    // The pusher is told every path it clashed on.
+    assert.equal(((await answer.json()) as { paths: string[] }).paths.length, paths.length);
+    refusedIds.push(hex(idOf(mine)));
+  }
+  returned.clear();
+  const answer = await ask("/o/r/divergent/main");
+  assert.equal(answer.status, 200, await answer.clone().text());
+  const aside = (await answer.json()) as { id: string; onto: string; paths: string[]; clashes: number }[];
+  assert.deepEqual(aside.map((a) => a.id), refusedIds);
+  for (const a of aside) {
+    assert.equal(a.clashes, paths.length);
+    assert.ok(a.paths.length > 0 && a.paths.length < paths.length);
+    assert.deepEqual(a.paths, paths.slice(0, a.paths.length));
+    assert.ok(JSON.stringify(a.paths).length <= 64 * 1024);
+  }
+  assert.ok((returned.get("divergent") ?? 0) < 2 * 1024 * 1024, `divergent handed back ${returned.get("divergent")} bytes in one call`);
+});
+
+test("a log is answered as it is read, from pages of the history", async () => {
+  // Round 30: `log/<ref>` answered the whole history after `after` as one value from the object:
+  // 2.8 MB for 32,769 commits, and so past the 32 MiB that may cross at some 400,000.
+  const { ask, calls, returned } = server();
+  const content = text("a\n");
+  const first = commit(null, [["a", content]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
+  const ids = [hex(idOf(first))];
+  let parent = idOf(first);
+  for (let p = 0; p < 3; p++) {
+    const mine: Uint8Array[] = [];
+    for (let i = 0; i < 4096; i++) {
+      const c = commit(parent, [["a", content]], `c ${p} ${i}`);
+      mine.push(c);
+      parent = idOf(c);
+      ids.push(hex(parent));
+    }
+    const pushed = await ask(`/o/r/push/main?after=${1 + p * 4096}&commits=4096`, { method: "POST", body: cat(...mine.flatMap((c) => [u32(c.length), c])) });
+    assert.equal(pushed.status, 200);
+  }
+  for (const after of [-1, 0, 5000, ids.length]) {
+    calls.clear();
+    returned.clear();
+    const answer = await ask(`/o/r/log/main?after=${after}`);
+    assert.equal(answer.status, 200);
+    const log = (await answer.json()) as { seq: number; id: string }[];
+    const from = Math.max(after, 0);
+    assert.deepEqual(log.map((l) => l.id), ids.slice(from));
+    assert.deepEqual(log.map((l) => l.seq), ids.slice(from).map((_, i) => from + 1 + i));
+    if (ids.length - from > 8192) assert.ok((calls.get("log") ?? 0) >= 2, "the history is asked for a page at a time");
+    assert.ok((returned.get("log") ?? 0) < 1024 * 1024, `log handed back ${returned.get("log")} bytes in one call`);
+  }
+  assert.deepEqual(await (await ask("/o/r/log/nothing")).json(), []);
+});
