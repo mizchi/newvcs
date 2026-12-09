@@ -771,7 +771,12 @@ There Git is Git:
   command killed on its way left. The watcher, and `nv watch --stop`,
   follow Git before they look, as a command does. Before the
   thirty-first round, one raw commit of `t/.NV` stopped every command of
-  nv's in the directory for good, and adopting it again failed.
+  nv's in the directory for good, and adopting it again failed. A file
+  of such a name that Git has in its index and not in its commit
+  (`git reset --soft` of the commit that added it) is Git's in the same
+  way: left out of what nv records, never written or removed by nv, and
+  left staged by `nv commit`; `nv status` says so. Before the
+  thirty-second round every command that records refused it.
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then

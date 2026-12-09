@@ -641,6 +641,12 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(standing) = newvcs::colocated::standing(&ws) {
         eprintln!("nv: {}", newvcs::colocated::standing_short(&standing));
       }
+      if !looked.left_to_git.is_empty() {
+        eprintln!("nv: {}", newvcs::colocated::left_to_git_said(&looked.left_to_git));
+      }
+      if !looked.unnameable.is_empty() {
+        eprintln!("nv: {}", newvcs::colocated::unnameable_said(&looked.unnameable));
+      }
       // What is recorded and waits only to be published is said, and what publishes it: of the
       // list, or, listing only what no snapshot has, besides it.
       if ws.head != ws.base {

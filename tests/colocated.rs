@@ -3095,6 +3095,64 @@ fn a_git_commit_nv_cannot_take_in_is_stood_on_and_nv_goes_on() {
   }
 }
 
+/// Thirty-second round: `git reset --soft HEAD~1` of a commit that added a name nv refuses
+/// (`t/.NV`, a 1,025-byte path) left the file staged in Git's index; `nv check` said "in step",
+/// and snapshot, mark, commit and restore refused the file as a new one, and the watcher ended as
+/// it started. Git has it, in its index: it is Git's, as the paths of a commit nv stands on are.
+/// nv leaves it out of what it records, never writes or removes it, leaves it staged when it
+/// publishes, and says so; Git's commit of it is stood on as any is.
+#[test]
+fn a_name_nv_cannot_have_staged_in_git_is_left_to_git() {
+  for (case, make, said_of, top) in UNTAKEN {
+    // macOS opens no path of more than 1,024 bytes (`PATH_MAX`), so neither Git nor nv meets one there.
+    if cfg!(target_os = "macos") && case == "long" {
+      continue;
+    }
+    let dir = adopted(&format!("untaken-staged-{case}"));
+    ok(&dir, &format!("{make} && git add -A && git commit -q -m untaken && $NV reconcile . >/dev/null 2>&1"));
+    ok(&dir, "git reset -q --soft HEAD~1 && $NV mark . there >/dev/null");
+    let staged = "git diff --cached --name-only | wc -l";
+    assert_eq!(ok(&dir, staged), "1", "{case}");
+    // Recording goes on, and the file is not among what nv records.
+    let snapped = sh(&dir, "echo work >> a.txt && $NV snapshot .");
+    assert!(snapped.status.success(), "{case}: {}", text(&snapped));
+    let looked = sh(&dir, "$NV status .");
+    assert_eq!(String::from_utf8_lossy(&looked.stdout).trim(), "M a.txt", "{case}");
+    assert!(text(&looked).contains(said_of) && text(&looked).contains("staged in Git's index"), "{case}: {}", text(&looked));
+    assert_eq!(ok(&dir, "$NV since . base"), "M a.txt", "{case}");
+    let marked = sh(&dir, "$NV mark . work");
+    assert!(marked.status.success(), "{case}: {}", text(&marked));
+    // A restore leaves it as it is, staged.
+    let restored = sh(&dir, "$NV restore . there");
+    assert!(restored.status.success(), "{case}: {}", text(&restored));
+    assert_eq!(ok(&dir, &format!("git status --porcelain | grep -v '^A ' ; {staged}")), "1", "{case}");
+    ok(&dir, "$NV restore . work >/dev/null");
+    // The watcher runs, and what it records is recorded.
+    let watching = sh(&dir, "$NV watch . --start");
+    assert!(watching.status.success(), "{case}: {}", text(&watching));
+    ok(&dir, "echo n > n.txt && $NV snapshot . --recorded >/dev/null && $NV watch . --stop >/dev/null");
+    // Published by Git, without it: the user's staging stays the user's.
+    let committed = sh(&dir, "$NV commit . agent");
+    assert!(committed.status.success(), "{case}: {}", text(&committed));
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only"), "agent\n\na.txt\nn.txt", "{case}");
+    assert_eq!(ok(&dir, &format!("git status --porcelain | grep -v '^A ' ; {staged}")), "1", "{case}");
+    assert_eq!(ok(&dir, "$NV check ."), "in step", "{case}");
+    // Git's commit of it is stood on, and nv goes on.
+    ok(&dir, "git commit -q -m 'untaken again'");
+    let after = sh(&dir, "echo more >> a.txt && $NV snapshot .");
+    assert!(after.status.success() && text(&after).contains("cannot take in"), "{case}: {}", text(&after));
+    assert_eq!(ok(&dir, "git status --porcelain; git ls-files | wc -l"), "M a.txt\n4", "{case}");
+    // Taken out of Git's index and of its commit (`git rm --cached`, `--amend`), it is a new file
+    // Git does not have, which recording refuses as anywhere: a look says so, and how to get past it.
+    ok(&dir, &format!("git rm -rq --cached {top} && git commit -q --amend --allow-empty -m 'without it' && $NV reconcile . >/dev/null"));
+    let looked = text(&sh(&dir, "$NV status ."));
+    assert!(looked.contains(said_of) && looked.contains("not in Git's index") && looked.contains(".nv/exclude"), "{case}: {looked}");
+    let refused = sh(&dir, "$NV snapshot .");
+    assert_eq!(refused.status.code(), Some(2), "{case}: {}", text(&refused));
+    ok(&dir, &format!("echo \"{top}/\" >> .nv/exclude && $NV snapshot . >/dev/null 2>&1 && $NV check ."));
+  }
+}
+
 /// Thirty-first round: adopting again, after `adopt --undo`, failed on the same commit; so does
 /// adopting a repository whose history has such a name. It is stood on, as a command stands on it.
 #[test]

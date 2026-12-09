@@ -895,6 +895,34 @@ pub fn left_out_of_git(ws: &Workspace) -> Option<std::collections::HashSet<Vec<u
   standing(ws).map(|standing| standing.left_out.into_iter().map(|(path, _)| path).collect())
 }
 
+/// Paths named in a line: the first four, and how many more.
+fn named_in_a_line(paths: &[Vec<u8>]) -> (String, &'static str, &'static str) {
+  let named: Vec<String> = paths.iter().take(4).map(|path| format!("`{}`", String::from_utf8_lossy(path))).collect();
+  let more = if paths.len() > named.len() { format!(" and {} more", paths.len() - named.len()) } else { String::new() };
+  let (is, it) = if paths.len() == 1 { ("is", "it") } else { ("are", "them") };
+  (format!("{}{more}", named.join(", ")), is, it)
+}
+
+/// What `status` says of the files of a name no tree of nv's may have that Git's index has
+/// (`Looked::left_to_git`).
+pub fn left_to_git_said(paths: &[Vec<u8>]) -> String {
+  let (named, is, it) = named_in_a_line(paths);
+  format!(
+    "{named} {is} staged in Git's index with a name no tree of nv's may have (one a file system takes for `.git` or `.nv`, or a path past {} bytes): nv leaves {it} to Git. It records nothing of {it}, never writes or removes {it}, and `nv commit` leaves {it} staged. `git commit` commits {it}, and nv then stands on that commit without taking in its history, which stops `nv push` and `nv sync` until the name is out of the history. For nv to record {it}, rename {it} with `git mv`.",
+    crate::manifest::MAX_PATH,
+  )
+}
+
+/// What `status` says of the files of such a name that Git's index does not have
+/// (`Looked::unnameable`): every command that records refuses them.
+pub fn unnameable_said(paths: &[Vec<u8>]) -> String {
+  let (named, is, it) = named_in_a_line(paths);
+  format!(
+    "{named} {is} not in Git's index and {is} named as no tree of nv's may have (one a file system takes for `.git` or `.nv`, or a path past {} bytes): snapshots, marks, restores and `nv commit` refuse {it}, and record nothing, until {it} {is} renamed, removed, or left out with a line in `.gitignore` (or in `.nv/exclude`, which is this workspace's alone).",
+    crate::manifest::MAX_PATH,
+  )
+}
+
 /// What is said of standing on Git's commit without its history, by `check`, `status` and the
 /// command that began to.
 pub fn standing_said(standing: &Standing) -> String {

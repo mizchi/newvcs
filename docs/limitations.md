@@ -680,8 +680,18 @@
   `publish`, `export`, `link`, `unlink`, `links --update` and `rebuild`
   refuse. The paths nv cannot have are Git's alone: nv does not record
   an edit to one, `nv commit` does not publish it (Git's `git commit -a`
-  would), and a restore leaves it as it is. A new file of such a name
-  that Git does not have stops a snapshot, as anywhere. A state recorded
+  would), and a restore leaves it as it is. So is a file of such a name
+  that Git has in its index and not in its commit (staged again by a
+  `git reset --soft` of the commit that added it): nv records nothing of
+  it, never writes or removes it, `nv commit` leaves it staged, and
+  `nv status` says so (thirty-second round: snapshot, mark, commit and
+  restore refused it as a new file, and the watcher ended, while
+  `nv check` said "in step"). Telling it apart costs a look one
+  `git ls-files` of those paths, and only a look that finds one. A new
+  file of such a name that Git does not have (taken out of Git with
+  `git rm --cached`) stops a snapshot, as anywhere, until it is renamed,
+  removed or left out by a rule; `nv status` says so, and `nv check`,
+  which looks at no file, does not. A state recorded
   before Git went to that commit is somewhere to go, as any is, only
   once Git is back where the state stood. Following Git while standing
   costs one `git merge-base` and one `git diff-tree` of the two
