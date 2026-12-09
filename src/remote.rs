@@ -1064,9 +1064,17 @@ fn push_on(
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   *finished = resume(store, ws, &url, author)?;
+  let mut done = Pushed::default();
+  // Where finishing it left files with both versions, that is this command's doing, and said as
+  // what it did: nothing is pushed until they are settled (thirty-second round: refused for
+  // markers "from the last sync", the push had written them, and the files around them, unsaid).
+  if let Some(stopped) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
+    stopped.ref_ahead = ref_ahead(ws, &url, &name)?;
+    done.synced = Synced::default().after(finished.take());
+    return Ok(done);
+  }
   settled(store, ws)?;
   not_left_empty(store, ws)?;
-  let mut done = Pushed::default();
   // The last push was not heard back from, and may have landed: where the workspace stands is
   // asked for, not taken from what it last heard, so that what landed is not sent again (the
   // oracle of formal/stop: a workspace that had synced sent it again, and could be killed before
@@ -1703,6 +1711,9 @@ pub struct Synced {
   pub stood_over: Vec<String>,
   /// Of those, the ones the ref removed: taking the ref's is removing the file.
   pub stood_over_removed: Vec<String>,
+  /// Where the command stopped at files an arrival cut short left with both versions: how many
+  /// commits the ref has gone on past where that arrival went, which it did not bring.
+  pub ref_ahead: usize,
 }
 
 impl Synced {
@@ -1730,6 +1741,7 @@ impl Synced {
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
     all.stood_over.extend(self.stood_over);
     all.stood_over_removed.extend(self.stood_over_removed);
+    all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
     all
   }
 }
@@ -1799,7 +1811,8 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // An arrival a kill cut short is finished first, and where it leaves files with both versions,
   // that is what this sync did.
   *finished = resume(store, ws, &url, author)?;
-  if finished.as_ref().is_some_and(|done| !done.conflicts.is_empty()) {
+  if let Some(done) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
+    done.ref_ahead = ref_ahead(ws, &url, &name)?;
     return Ok(Synced::default());
   }
   settled(store, ws)?;
@@ -1860,6 +1873,23 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // Those of the ref's commits since the workspace last looked that are not its own, landed.
   done.commits = came.saturating_sub(done.own_landed);
   Ok(done)
+}
+
+/// How many commits the ref has past where the workspace now stands on it: said where a command
+/// stops at files an arrival it finished left with both versions, short of the ref's tip
+/// (thirty-second round: nothing said the ref had gone on). One request, of where the ref is.
+fn ref_ahead(ws: &Workspace, url: &str, name: &str) -> Result<usize> {
+  let (status, answer) = send(("GET", &format!("{url}/refs/{name}")), None)?;
+  if status != 200 {
+    return Ok(0);
+  }
+  let answer = json(&answer)?;
+  let tip = id_of(&answer["tip"]).ok();
+  let seq = answer["seq"].as_u64().unwrap_or(0);
+  if tip.is_none() || tip == ws.pushed || seq <= ws.seq {
+    return Ok(0);
+  }
+  Ok(usize::try_from(seq - ws.seq).unwrap_or(usize::MAX))
 }
 
 /// For a workspace with no commit, which takes a ref from its first commit: the commits come into

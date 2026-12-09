@@ -8083,3 +8083,66 @@ fn a_push_sent_again_after_a_sync_says_it_pushed() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("nothing to push"), "{said}");
 }
+
+/// Thirty-second round: a sync killed once it had noted what it would write, and `nv push`: the
+/// push finished the sync, which wrote the ref's file and another with both versions, and was
+/// then refused for markers "from the last sync", with nothing said of what it had written. It
+/// says that it finished the sync, what that wrote and left, and that nothing was pushed.
+#[test]
+fn a_push_that_finishes_a_sync_cut_short_says_what_it_wrote() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("push-finishes-sync");
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/B2/' a.txt && $NV commit . 'w2 changes a' >/dev/null").0, 0);
+  assert_eq!(
+    run("w1", "perl -pi -e 's/^2$/A2/' a.txt && echo w1 > b.txt && $NV commit . 'w1 changes a and b' >/dev/null && $NV push . >/dev/null")
+      .0,
+    0
+  );
+  assert_eq!(run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert_eq!(run("w2", "cat b.txt").1, "x\n", "killed before it wrote");
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("nothing was pushed") && said.contains("finished the sync that was cut short"), "{said}");
+  assert!(said.contains("files written") && said.contains("both sides changed the same lines of: a.txt"), "{said}");
+  assert!(!said.contains("from the last sync"), "{said}");
+  assert_eq!(run("w2", "cat b.txt").1, "w1\n");
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "w1 changes a and b\ninit\n", "nothing was pushed");
+  // The undo it names is there.
+  let (code, said) = run("w2", "$NV restore . before-sync >/dev/null && cat b.txt");
+  assert_eq!((code, said.as_str()), (0, "x\n"));
+}
+
+/// Thirty-second round: the catching-up a push began, killed before it wrote the ref's files; a
+/// file the ref changed edited meanwhile, and the ref gone on. `nv sync` finished the catching-up
+/// cut short, stopped at the edited file with both versions, short of the ref's tip, and nothing
+/// said the ref had gone on. It says so, and what takes it in.
+#[test]
+fn a_sync_that_finishes_one_cut_short_says_the_ref_has_gone_on() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("finished-short-of-tip");
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/A2/' a.txt && $NV commit . one >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo b2 > b.txt && $NV commit . two >/dev/null").0, 0);
+  assert_eq!(run("w2", "NV_DIE_AT=arrive-removed $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert_eq!(run("w2", "cat a.txt").1, "1\n2\n3\n4\n5\n6\n", "killed before it wrote the ref's file");
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/B2/' a.txt").0, 0);
+  assert_eq!(
+    run("w1", "$NV sync . >/dev/null && perl -pi -e 's/^5$/A5/' a.txt && $NV commit . three >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("both sides changed the same lines of: a.txt"), "{said}");
+  assert!(said.contains("the ref has 1 commit more since") && said.contains("`nv sync <dir>` takes it in"), "{said}");
+  // Settled and committed, the sync named takes it in.
+  let (code, said) =
+    run("w2", "printf '1\\nA2B2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . settled >/dev/null && $NV sync . && cat a.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("1\nA2B2\n3\n4\nA5\n6\n"), "{said}");
+}

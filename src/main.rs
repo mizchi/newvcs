@@ -1714,6 +1714,10 @@ fn run(args: &[String]) -> Result<()> {
           describe(&done.synced, &ws.root),
           ms(started)
         );
+      } else if landed == 0 && done.found == 0 && done.contents_sent == 0 && !done.synced.conflicts.is_empty() {
+        // Nothing went out: what the command did is what the catching-up did (thirty-second round:
+        // a push that finished a sync cut short wrote files with both versions, and did not say so).
+        println!("nothing was pushed: {} in {:.0} ms", describe(&done.synced, &ws.root), ms(started));
       } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
@@ -2065,6 +2069,15 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal",
       s.stood_over_removed.join(", ")
+    ));
+  }
+  // Finished, a sync cut short goes as far as it was going when it began: where the ref went on
+  // since, that is said, with what takes it in (thirty-second round: it stopped short unsaid).
+  if s.ref_ahead > 0 {
+    text.push_str(&format!(
+      "\nthe sync finished goes to where the ref was when it began, and the ref has {} more since, not taken in: once the files above are settled and committed, `nv sync <dir>` takes {} in",
+      counted(s.ref_ahead, "commit"),
+      if s.ref_ahead == 1 { "it" } else { "them" }
     ));
   }
   if s.before.is_some() {
