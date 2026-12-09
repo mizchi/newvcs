@@ -3189,8 +3189,9 @@ fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another_after_a_kill() {
   ok(&dir, "echo c > c.txt && $NV commit . c >/dev/null");
   ok(&dir, "awk '/^base /{print $2}' .nv/workspace > .nv/landed-apart");
   assert!(ok(&dir, "$NV pending .").contains("nothing committed here"), "the note stands for what landed");
-  let (code, said) = code_of(&dir, "NV_DIE_AT=remote-set $NV remote . http://127.0.0.1:9/o/elsewhere main");
-  assert_eq!(code, 137, "killed where it was meant to be: {said}");
+  // Its code said by the shell, which waits for it (one that runs it in its own place is killed with it).
+  let (_, said) = code_of(&dir, "NV_DIE_AT=remote-set $NV remote . http://127.0.0.1:9/o/elsewhere main; echo \"exit $?\"");
+  assert!(said.contains("exit 137"), "killed where it was meant to be: {said}");
   let pending = ok(&dir, "$NV pending .");
   assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
 }
