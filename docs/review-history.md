@@ -4802,6 +4802,13 @@ instead, as said above.
 - **A clone of a ref begun on history from another repository said "imported from a Git
   repository".** It says the history came from elsewhere, from Git or from another repository,
   and the way on fits both (`a_clone_of_a_ref_begun_on_another_repositorys_history_says_so`).
+- **That way on named a store that lacks the files** (a review of the pull request, CodeRabbit).
+  It said a new `nv clone` of the other repository makes a store with that history. A clone
+  holds the contents of its ref's tip: where that ref had since removed a file of 1 MiB or more,
+  the checkout of the commit the advice names was refused ("blob ... is not in the store"), and
+  the way ended there. The advice now names the store of a workspace that stood on that commit,
+  and says why a new clone is not one
+  (`the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said`).
 
 Left, in `docs/limitations.md`:
 
@@ -4810,6 +4817,8 @@ Left, in `docs/limitations.md`:
   another's.
 - A push not heard back from whose commits a sync has since made again is heard back from by
   `nv push`, not by `nv sync`.
+- A ref begun on another repository's history is taken only through a store that has that
+  commit's files; nothing fetches an older commit's contents from the other repository.
 
 ### The server (thirty-first round)
 

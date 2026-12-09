@@ -907,6 +907,15 @@
   landed as it was sent. Until then `restore pushed` is refused, and a
   sync that stops at a file that cannot be merged says that `nv push`
   comes first (thirty-first round).
+- A ref begun on history the server was never given (from Git, or from
+  another repository) cannot be taken from the server alone. The way on
+  is a store that has that commit's files: one made by `nv import`, or
+  the store of a workspace that stood on the commit. A new `nv clone` of
+  the other repository is not one: a clone holds its ref's files as they
+  are at the tip, and the contents of a file the ref removed since, of
+  1 MiB or more, never come with its commits, so its checkout of that
+  commit is refused for the content (a review of the thirty-first round's
+  pull request). Nothing fetches an older commit's contents on its own.
 
 - What the thirtieth round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):

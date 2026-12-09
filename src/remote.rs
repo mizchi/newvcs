@@ -1817,7 +1817,7 @@ fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::
     first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
   if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
     return Err(format!(
-      "`{name}` was started on top of commit {}, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nSync a workspace of a store that has that history: nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>. A store of history from Git is made with nv import <git-repo> <store>; one that took it from another repository is that workspace's (nv clone <url> <ref> <dir> makes one).",
+      "`{name}` was started on top of commit {}, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nSync a workspace of a store that has that history and that commit's files: nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>. History from Git is in a store made with nv import <git-repo> <store>; history taken from another repository is in the store of a workspace that stood on that commit, such as the one that began `{name}` here. A new clone of the other repository holds the files of its ref as they are now, and may lack that commit's.",
       &hex(&parent)[..12],
       hex(&parent)
     ));
