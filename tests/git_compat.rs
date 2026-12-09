@@ -805,7 +805,7 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     common::bounded(&mut command)
   };
   let setup = "git init -q -b main o && cd o && echo 1 > f && git add f && git commit -q -m one && cd .. \
-    && $NV git clone -q o w && cd w && git -C ../o commit -q --allow-empty -m upstream \
+    && $NV git clone -q o w && cd w && git -C ../o commit -q --allow-empty -m upstream && git -C ../o tag up \
     && $NV git switch -q -c side && echo 2 > g && $NV git add g && $NV git commit -q -m two \
     && $NV git switch -q -c ahead && echo 3 > h && $NV git add h && $NV git commit -q -m three \
     && $NV git switch -q main && echo 4 > i && $NV git add i && $NV git commit -q -m four && ln -s f lnk && echo 5 >> f";
@@ -868,7 +868,8 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     // Thirty-first round: each was read as though it were not set.
     (("merge.renormalize", "true"), "merge -q --no-edit side"),
     // A pull whose merge is refused leaves origin's branches where they were (a review of the
-    // thirty-first round's pull request: `origin/main` had moved).
+    // thirty-first round's pull request: `origin/main` had moved), and takes back origin's tag
+    // `up`, which its fetch made to say it.
     (("merge.renormalize", "true"), "pull -q --no-rebase"),
     (("commit.gpgSign", "true"), "pull --no-rebase"),
     (("core.ignoreStat", "true"), "add f"),
@@ -1201,4 +1202,32 @@ fn what_git_2_56_says_is_said_beside_an_older_git() {
   assert_eq!(sh(&format!("{given} $NV git branch")), (0, "* main\n".to_string()));
   let (code, said) = sh(&format!("{given} $NV git status --short"));
   assert_eq!((code, said.as_str()), (128, "fatal: bad numeric config value 'true' for 'core.maxtreedepth': invalid unit\n"));
+}
+
+/// A tag a fetch takes is said to be new only where the fetch made it (a review of the
+/// thirty-first round's pull request: the line was said before the tag was written, and the write
+/// went over a tag made in the meantime by another workspace on the store). Here the tag is made
+/// between the fetch's look and its write, as the other workspace would make it.
+#[test]
+fn a_fetch_says_a_tag_is_new_only_where_it_made_it() {
+  let sh = nv_sh("fetch-tag-made-between");
+  let (code, said) = sh(
+    r#"set -e
+git init -q -b main up && cd up && echo a > f && git add f && git commit -q -m one && cd ..
+$NV git clone -q up w
+(cd up && echo b >> f && git commit -q -a -m two && git tag later && git tag other)
+cd w
+(NV_PAUSE_AT=fetch-tags-looked $NV git fetch 2> ../fetched) & sleep 1
+mkdir -p .nv/store/refs/tags && cp .nv/store/refs/heads/main .nv/store/refs/tags/later
+wait
+cat ../fetched
+echo "later is $($NV git log -1 --format=%s later)"
+echo "other is $($NV git log -1 --format=%s other)"
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("later is one"), "the tag made here stays: {said}");
+  assert!(said.contains("other is two"), "{said}");
+  assert!(!said.lines().any(|l| l.contains("[new tag]") && l.contains("later")), "a tag the fetch did not make is not said: {said}");
+  assert!(said.lines().any(|l| l.contains("[new tag]") && l.contains("other")), "{said}");
 }
