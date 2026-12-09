@@ -4119,3 +4119,57 @@ a twin directory):
   changed. A snapshot that finds nothing new now saves the index with the note and lets the note
   go (`a_commit_after_a_killed_snapshot_and_nothing_new_leaves_nothing_changed`); 0 of 40 runs
   failed after.
+
+## The twenty-ninth round
+
+What reviewers found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed.
+
+Beside Git (a random tester with Git's hooks in it, kills of `nv commit` and of everything it
+started; `tests/colocated.rs`):
+
+- **A developer's commit landing as nv's step started was taken for nv's.** A plain `git
+  commit` lets go of Git's index before its pre-commit hook runs; landing in that moment, it
+  was the first commit in HEAD's log after nv's mark, so nv printed its id and brought Git's
+  index up to it, behind HEAD for nv's file (`MM f`), for the developer's next commit to
+  revert. Git's commit now runs without `-q`, and the summary it prints last (`[branch id]
+  subject`) names the commit it made (0 of 45 tries after;
+  `a_developer_s_commit_landing_as_nv_s_starts_is_not_taken_for_nv_s`).
+- **A commit a post-commit hook made was staged for removal.** With something of the user's
+  staged (`--only`), Git's index was brought up to nv's commit, so the file the hook added and
+  committed after it stood as removed, for the next `git commit` to remove. The index Git wrote
+  after its commit, with what hooks staged and committed after it, now takes the place of Git's
+  in a `--only` commit as in the others, and what a pre-commit hook added to the commit is
+  brought into it
+  (`a_post_commit_hook_s_commit_stays_in_git_s_index_beside_the_user_s_staging`).
+- **A post-commit hook that amended the commit** left Git's index at nv's commit, with the
+  pre-commit hook's line staged that Git alone leaves unstaged. Same fix
+  (`a_post_commit_amend_leaves_git_s_index_as_git_leaves_it`, against Git alone in a twin).
+- **A pre-commit hook that committed nv's change itself** left Git's index behind HEAD and nv
+  saying there was nothing to commit. A refused commit is nv's when the one commit since nv's
+  mark holds nothing but nv's paths, as the files are; nv says so and brings the index up to it
+  (`a_pre_commit_hook_s_commit_of_nv_s_change_is_nv_s`).
+- **A hook's own commit was taken for nv's after a kill, and a restore then undid it.** With
+  `nv commit` killed, Git died of SIGPIPE writing why it failed, and the step, hearing no
+  failure, took the hook's commit (another message, other paths) for its Git's; a restore to a
+  state from before then published the removal of the hook's file. The step now ignores
+  SIGPIPE and hears Git's output itself; where Git was stopped and said nothing, nv's commit is
+  the first since the mark under nv's message, or of nothing but nv's paths as the files are,
+  in the step and in the command that finishes a killed one
+  (`a_hook_s_own_commit_when_nv_commit_was_killed_is_not_nv_s`).
+- **The same, interrupted (Ctrl-C) or killed with the user's staging**, dropped the user's
+  `git add` and `git rm` (`A new` became `?? new`). Same fix
+  (`a_hook_s_own_commit_when_nv_commit_was_interrupted_leaves_the_user_s_staging`).
+- **What a post-commit hook staged and committed was lost when everything was killed.** The
+  hook's `git add` went to nv's index, which the next command dropped, leaving the hook's file
+  staged for removal. The note of the commit names that index now, and the next command puts
+  it in Git's place when Git wrote it (`a_killed_commit_leaves_what_a_post_commit_hook_staged`).
+- Written down, not fixed (`docs/limitations.md`): `nv commit` killed with everything it
+  started after Git moved the branch and before nv's index took Git's place leaves Git's index
+  behind and `.git/index.lock` in place, and removing the lock by hand, as Git says, lets the
+  next `git commit` take nv's change back out; SIGKILL of `nv commit` alone while it prepares
+  leaves the lock too. The lock now says to run `nv reconcile .`, which repairs both. A
+  pre-commit hook's commit of nothing but nv's paths, under its own message, stays nv's
+  commit after a kill, as the twenty-eighth round has it.
+- Measured on 17,000 files (`docs/performance.md`): `nv commit --recorded` and `--tracked`
+  beside Git did not move.

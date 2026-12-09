@@ -697,3 +697,26 @@
   - A `merge=union` path where both sides added lines next to one
     neither touched can have that line twice, as Git's union merge has
     it.
+
+- What the twenty-ninth round left as it is, beside Git:
+  - `nv commit` killed with every process it started (a SIGKILL of its
+    process group, a machine that stops) after Git moved the branch and
+    before nv's index took the place of Git's, a post-commit hook still
+    running, leaves Git's index behind the commit and `.git/index.lock`
+    in place; so does SIGKILL of `nv commit` alone while it prepares,
+    before Git is started (the lock then over an index nothing changed).
+    Git refuses to write its index and says to remove the lock. The lock
+    says nv holds it and to run `nv reconcile .`, which brings the index
+    up to the commit and removes it, as any command of nv's in the
+    directory does. Removed by hand instead, the next `git commit` takes
+    nv's change back out, as it would after Git itself was killed at that
+    point: the files say nv's change and the index the commit before it.
+    Not fixed: nothing of nv's may write Git's index before a commit
+    exists, nor wrap Git's commit to stay alive with it.
+  - A commit a pre-commit hook makes from the index nv handed Git, of
+    nothing but nv's paths as the files are, is nv's commit, under the
+    hook's message, also when nv was killed while the hook ran: the next
+    command says it took in "the commit an earlier `nv commit` made".
+    It holds what nv was publishing, and nothing else tells it apart
+    (twenty-eighth round's rule). A hook's commit of anything else is
+    not taken for nv's.

@@ -584,6 +584,20 @@ sync, are still somewhere `nv restore` goes (sixteenth round: taken for
 Git's, it put every one of them out of reach); one from before the last
 sync is not, as anywhere, and `before-sync` is how a sync is undone.
 
+Which commit is nv's is what Git says: the line `git commit` prints last
+(`[main 1a2b3c4] subject`) names it, and a commit a developer or a hook
+made in the meantime is not taken for it. Where Git said nothing (it was
+stopped, or the step was killed), nv's commit is the first since the step
+began under nv's message, or one of nothing but nv's paths as the files
+are. A commit Git refused, after a pre-commit hook committed nv's paths
+itself from the index it was handed, is nv's on the same terms. Git's
+index after the commit is the one Git wrote: Git writes the index it was
+handed, with what post-commit hooks staged, committed or amended, and that
+takes the place of Git's, as it would in a `git commit` the user ran;
+where Git did not write it, Git's index is brought up to the commit. Killed
+before that, the next nv command, or `nv reconcile .`, does it from the
+note (`.nv/git-publishing`), which names that index.
+
 Killing `nv commit` at a random moment a hundred times, in a test, leaves
 Git's history and `fsck` clean every time, and the next `nv commit`
 publishes what was left. The content is staged before it is committed for

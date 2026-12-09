@@ -470,6 +470,40 @@ import gives; and starting nv again for the commit's step, which is what
 lets a commit made by a killed command be taken in whole (see
 [Safety](safety.md)).
 
+The twenty-ninth round changed what the commit's step does around Git's
+commit, not how many Git commands it starts where nothing of the user's is
+staged. The step, in order: it notes what it is about to do
+(`.nv/git-publishing`, now with the name of nv's own index), keeps a second
+name for that index (a hard link, so that it can tell afterwards whether
+Git wrote a new one), and runs `git commit` without `-q`, its output read
+by two threads, so that the line Git prints last (`[branch id] subject`)
+says which commit is Git's; the commit is taken from the `log` it read
+already, and `rev-parse` is asked only where the id is not in it. Then it
+notes what was published, and where Git wrote nv's index (`--include`,
+`--only`), that index, hooks' staging and all, is renamed over Git's;
+otherwise Git's index is brought up to the commit as before. With
+`--only` (the user has something staged), one `diff-tree` asks what the
+commit changed besides nv's paths, and only where there is something does
+a `diff-index` and a `reset` follow. Killed at any of these points, the
+next nv command finds the note and finishes from it.
+
+Same generated tree (17,000 files, 850 directories, no filter), three
+files edited (and, for `--recorded`, reported) before each run, the binary
+before and after in one `hyperfine` run, 30 runs each, medians of wall
+time, three runs of the whole; this VM was slower that day than in the
+table above, so only numbers from one run compare:
+
+| | before | after | Git (`commit -qam`) |
+| --- | ---: | ---: | ---: |
+| `nv commit --recorded` | 60.1 / 58.1 / 51.3 ms | 57.7 / 56.2 / 52.2 ms | 30.0 / 28.3 / 28.0 ms |
+| `nv commit --tracked` | 61.5 / 65.7 / 62.9 ms | 62.3 / 63.6 / 63.2 ms | |
+
+A fourth run, the binary built again from the commit, on a busier VM:
+66.8 against 62.9 ms (`--recorded`), 80.5 against 80.8 (`--tracked`), Git
+31.3. Nothing moved beyond the noise: the summary Git now prints is a diff
+of the three paths the commit changed, and the link and two stats are
+microseconds.
+
 ## `nv git` against Git on the same commands
 
 The commands of mizchi/newvcs#57, on 5,000 files in 250 directories and 43
