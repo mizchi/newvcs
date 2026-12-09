@@ -192,6 +192,9 @@ impl From<String> for Fail {
 /// See `Repo::staged`.
 pub(crate) type Staged = std::collections::BTreeMap<Vec<u8>, Option<Entry>>;
 
+/// Git's index's stat data of the files nv keeps it of, and when it was written (`Repo::notes`).
+type Notes = (std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>, u64);
+
 /// One path in the three places Git compares: the last commit, the index
 /// (what a commit would record), and the working tree.
 struct State {
@@ -300,13 +303,46 @@ struct Repo {
   /// When the first look at the files began: what a command stages was read then, and a file
   /// changed since is not taken as what was read (`noted_as_read`).
   looked_from: std::cell::Cell<u128>,
-  /// Staged files a look found as they were staged, though no longer as `add` noted them by
-  /// their size and times: noted anew by a command that refreshes Git's index (`refresh_read_as`).
+  /// Noted files a look found as noted, though not believed by their size and times (changed in
+  /// them, or too new to Git's index): noted anew where Git writes its index (`index_written`).
   refreshed: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>>,
+  /// Files of the workspace's index a look read and found as it has them (`Looked::unsaved`):
+  /// noted there where Git writes its index, and not where it does not.
+  found_as_indexed: std::cell::RefCell<Vec<(Vec<u8>, crate::index::Indexed)>>,
+  /// Whether a look found a file as Git's index has it whose times Git's index had and no longer
+  /// held: what makes Git's `diff` write its index (`skip_stat_unmatch`).
+  stale: std::cell::Cell<bool>,
+  /// Paths this command noted as read (`stage`, `mv`): not looked at again when it writes.
+  noted_now: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
+  /// The index as the command found it (`git-staged`), to tell whether it changed.
+  staged_then: Vec<u8>,
 }
 
 fn out(bytes: &[u8]) {
   crate::output::say(bytes);
+}
+
+/// Whether a command may take a lock it does not need, `GIT_OPTIONAL_LOCKS`, which Git reads as a
+/// boolean and dies of where it is none.
+fn optional_locks() -> Res<bool> {
+  match std::env::var("GIT_OPTIONAL_LOCKS") {
+    Err(_) => Ok(true),
+    Ok(value) => match crate::git::config_bool(&value) {
+      Some(locks) => Ok(locks),
+      None => fatal(128, format!("fatal: bad boolean environment value '{value}' for 'GIT_OPTIONAL_LOCKS'")),
+    },
+  }
+}
+
+/// Whole seconds of a time in nanoseconds since 1970.
+fn seconds(nanos: u128) -> u64 {
+  u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)
+}
+
+/// Whether Git's index, written in the second `written`, believes a note by its times: one made of
+/// a file that changed in an earlier second (Git compares whole seconds, `is_racy_stat`).
+fn settled_by(known: &crate::index::Indexed, written: u64) -> bool {
+  known.mtime != 0 && seconds(known.mtime) < written
 }
 
 /// A command killed between moving the workspace to a new commit and moving its branch there
@@ -424,6 +460,10 @@ impl Repo {
           line_endings: Default::default(),
           looked_from: Default::default(),
           refreshed: Default::default(),
+          found_as_indexed: Default::default(),
+          stale: Default::default(),
+          noted_now: Default::default(),
+          staged_then: std::fs::read(dir.join(".nv").join("git-staged")).unwrap_or_default(),
         });
       }
       match dir.parent() {
@@ -633,18 +673,41 @@ impl Repo {
   /// (`Index::of_another_boot`): what the file system said of a file before the machine went down
   /// may have been on the disk without its bytes (twenty-eighth round: the note said nothing of
   /// when it was written, and vouched for a file across a crash).
+  ///
+  /// The notes are Git's index's stat data of the files that differ from HEAD, and of files of
+  /// HEAD's that Git's index does not yet believe (`index_written`). With them is when Git's index
+  /// was last written, in whole seconds: a note of a file that changed in that second or after is
+  /// not believed, and the file is read, as Git reads a racily clean entry (thirty-first round).
   fn read_as(&self) -> std::collections::BTreeMap<Vec<u8>, crate::index::Indexed> {
-    let text = std::fs::read_to_string(self.meta("git-read-as")).unwrap_or_default();
+    self.notes().0
+  }
+
+  /// `read_as`, and when Git's index was last written, in seconds since 1970.
+  fn notes(&self) -> Notes {
+    let file = self.meta("git-read-as");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
     let mut noted = std::collections::BTreeMap::new();
     let mut lines = text.lines().peekable();
     let then = lines.peek().and_then(|line| line.strip_prefix("boot ")).map(str::to_string);
     if then.is_some() {
       lines.next();
     }
+    // Written by an nv that did not say when: when the note was written.
+    let written = match lines.peek().and_then(|line| line.strip_prefix("written ")).map(str::parse::<u64>) {
+      Some(Ok(seconds)) => {
+        lines.next();
+        seconds
+      }
+      _ => std::fs::metadata(&file)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs()),
+    };
     if let Some(now) = crate::boot_id()
       && then.as_deref() != Some(now.as_str())
     {
-      return noted;
+      return (noted, written);
     }
     for line in lines {
       let mut fields = line.split(' ');
@@ -662,24 +725,121 @@ impl Repo {
       };
       noted.insert(path, crate::index::Indexed { entry: Entry { mode, id }, size, mtime, ctime });
     }
-    noted
+    (noted, written)
   }
 
-  /// What a look found of staged files as they were staged (`refreshed`), noted as what `add` read
-  /// them as, as Git's `status` and `diff` write the stat data they refreshed into its index.
-  fn refresh_read_as(&self) -> Res<()> {
+  /// Whether Git's index believes, by its stat data, that the file at `path` is `entry`: noted
+  /// so, still as noted, and noted as changed before the second Git's index was written in.
+  fn believes(&self, notes: &Notes, path: &[u8], entry: Entry) -> bool {
+    notes.0.get(path).is_some_and(|k| {
+      k.entry == entry
+        && settled_by(k, notes.1)
+        && workspace::still_as(&self.ws.root, &self.ws.root.join(std::ffi::OsStr::from_bytes(path)), k)
+    })
+  }
+
+  /// Whether the file at `path`, read as its rules of line endings store it now, is `entry`.
+  fn reads_as(&self, path: &[u8], entry: Entry) -> bool {
+    match on_disk_as_is(&self.ws.root, path) {
+      Some((mode, bytes)) if mode == entry.mode => {
+        let stored = match mode {
+          MODE_LINK => None,
+          _ => crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir).to_store_at(path, &bytes, Some(entry.id)),
+        };
+        crate::store::object_id(Kind::Blob, stored.as_deref().unwrap_or(&bytes)) == entry.id
+      }
+      _ => false,
+    }
+  }
+
+  /// Git writes its index here. Of what it notes, files read and found as it has them are noted
+  /// with their times now (`refreshed`, `found_as_indexed`); a file noted as changed in the second
+  /// the index was last written or after (racily clean), and not looked at by this command, is
+  /// read now, and where it is no longer what is noted it is never again believed by its times
+  /// (Git's `ce_smudge_racily_clean_entry`). The index's time is then now: a file that last
+  /// changed in an earlier second is believed from here on. Notes of HEAD's files go to the
+  /// workspace's index once believed. `always`: whether Git writes its index whatever changed;
+  /// otherwise only where something did (`SKIP_IF_UNCHANGED`).
+  fn index_written(&self, always: bool) -> Res<()> {
+    let (mut notes, written) = self.notes();
+    let before = notes.clone();
     let refreshed = self.refreshed.take();
-    if refreshed.is_empty() {
+    let found = self.found_as_indexed.take();
+    let noted_now = self.noted_now.take();
+    let changed = !refreshed.is_empty()
+      || !found.is_empty()
+      || !noted_now.is_empty()
+      || std::fs::read(self.meta("git-staged")).unwrap_or_default() != self.staged_then;
+    if !always && !changed {
       return Ok(());
     }
-    let mut read_as = self.read_as();
-    read_as.extend(refreshed);
-    self.set_read_as(&read_as)
+    let now = seconds(workspace::now_nanos());
+    let full = |path: &[u8]| self.ws.root.join(std::ffi::OsStr::from_bytes(path));
+    for (path, known) in notes.iter_mut() {
+      if noted_now.contains(path) || refreshed.contains_key(path) || (known.mtime != 0 && seconds(known.mtime) < written) {
+        continue;
+      }
+      // Noted with no time (it changed within moments of being read): noted again where it is
+      // what was noted, as Git takes a racily clean file that is.
+      if known.mtime == 0 {
+        let began = workspace::now_nanos();
+        if self.reads_as(path, known.entry) {
+          *known = workspace::noted_as_read(&full(path), known.entry, began);
+        }
+      } else if workspace::still_as(&self.ws.root, &full(path), known) && !self.reads_as(path, known.entry) {
+        known.mtime = 0;
+      }
+    }
+    notes.extend(refreshed);
+    let staged = self.staged();
+    let index = self.ws.load_index();
+    let mut settled = Vec::new();
+    for (path, known) in found {
+      if staged.contains_key(&path) || known.mtime == 0 {
+        continue;
+      }
+      if seconds(known.mtime) < now {
+        notes.remove(&path);
+        settled.push((path, known));
+      } else {
+        notes.insert(path, known);
+      }
+    }
+    // A note of a file of HEAD's is kept while Git's index does not yet believe it, and the file
+    // is as noted; believed, it is the workspace's index's to say.
+    notes.retain(|path, known| {
+      match staged.get(path) {
+        Some(entry) => return *entry == Some(known.entry),
+        None if index.get(path).map(|i| i.entry) != Some(known.entry) => return false,
+        None => {}
+      }
+      if known.mtime == 0 || !workspace::still_as(&self.ws.root, &full(path), known) {
+        return false;
+      }
+      if seconds(known.mtime) < now {
+        settled.push((path.clone(), *known));
+        return false;
+      }
+      true
+    });
+    workspace::note_found(&self.ws, &settled)?;
+    let racy = notes.values().any(|k| k.mtime != 0 && seconds(k.mtime) >= written);
+    if notes != before || (racy && written < now) {
+      self.write_notes(&notes, now)?;
+    }
+    Ok(())
   }
 
+  /// Notes of what files were staged as (`read_as`), written by a command as it stages them; when
+  /// Git's index was written is said by `index_written`.
   fn set_read_as(&self, noted: &std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>) -> Res<()> {
+    self.write_notes(noted, self.notes().1)
+  }
+
+  fn write_notes(&self, noted: &std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>, written: u64) -> Res<()> {
     let boot = crate::boot_id().map(|now| format!("boot {now}\n")).unwrap_or_default();
     let text: String = std::iter::once(boot)
+      .chain(std::iter::once(format!("written {written}\n")))
       .chain(
         noted.iter().map(|(path, k)| format!("{} {} {} {} {:o} {}\n", hex(path), k.size, k.mtime, k.ctime, k.entry.mode, hex(&k.entry.id))),
       )
@@ -1073,8 +1233,18 @@ impl Repo {
     if self.looked_from.get() == 0 {
       self.looked_from.set(workspace::now_nanos());
     }
-    let (found, looked) = workspace::status_at(&self.ws, tracked, under_)?;
+    // What the workspace's index notes of the files is left as it was: Git's index notes what a
+    // look found only where the command writes it (`index_written`).
+    let (found, looked) = workspace::status_at_unsaved(&self.ws, tracked, under_)?;
     self.line_endings.borrow_mut().extend(looked.line_endings);
+    let mut noted = self.found_as_indexed.borrow_mut();
+    for (path, known, stale) in looked.unsaved {
+      if stale {
+        self.stale.set(true);
+      }
+      noted.push((path, known));
+    }
+    drop(noted);
     self.states_of(found, under_)
   }
 
@@ -1117,15 +1287,12 @@ impl Repo {
     // file is what was staged, as Git takes it from the stat data of its index, whatever the rules
     // of line endings have become since (twenty-fourth round: read again under rules changed after
     // the add, it was listed `AM` and `commit -a` stored other bytes).
-    let read_as = if staged.is_empty() { Default::default() } else { self.read_as() };
+    // So is a file of HEAD's that Git's index noted and the workspace's index does not believe.
+    let notes = self.notes();
     // Where the working tree differs from the last commit.
     for (path, new, old) in found {
       let in_index = staged.get(&path).copied().unwrap_or(old);
-      let as_added = |entry: Entry| {
-        read_as.get(&path).is_some_and(|k| {
-          k.entry == entry && workspace::still_as(&self.ws.root, &self.ws.root.join(std::ffi::OsStr::from_bytes(&path)), k)
-        })
-      };
+      let as_added = |entry: Entry| self.believes(&notes, &path, entry);
       // Taken out of the index (moved, `rm --cached`) and there on disk as something else, where
       // the rules now leave it out: a file Git does not track and ignores, as one the look did not
       // report is below (fifteenth round: listed as untracked, and added by `add -A`). Staged
@@ -1138,13 +1305,16 @@ impl Repo {
             // As staged, by its content under the rules as they are: Git's index takes the file's
             // stat data anew, and a rule changed later does not make it modified (thirtieth
             // round: nv read it again under the changed rule, and `commit -a` stored other bytes).
-            if staged_here && !as_added(entry) {
+            if (staged_here || notes.0.get(&path).is_some_and(|k| k.entry == entry)) && !as_added(entry) {
               let full = self.ws.root.join(std::ffi::OsStr::from_bytes(&path));
+              if notes.0.get(&path).is_some_and(|k| k.mtime != 0 && !workspace::still_as(&self.ws.root, &full, k)) {
+                self.stale.set(true);
+              }
               self.refreshed.borrow_mut().insert(path.clone(), workspace::noted_as_read(&full, entry, self.looked_from.get()));
             }
             true
           } else {
-            staged_here && as_added(entry)
+            as_added(entry)
           }
         }
         (None, None) => true,
@@ -1181,6 +1351,8 @@ impl Repo {
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
         (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
+        // As Git's index believes it is by its times, whatever its rules now store of it.
+        (_, Some(staged)) if self.believes(&notes, &path, staged) => (None, true),
         (_, Some(staged)) => match stored(&path, Some(staged.id)) {
           Some((mode, bytes)) if mode == staged.mode && crate::store::object_id(Kind::Blob, &bytes) == staged.id => (None, true),
           other => (other, false),
@@ -3301,6 +3473,7 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
           path.clone(),
           workspace::noted_as_read(&repo.ws.root.join(std::ffi::OsStr::from_bytes(path)), entry, repo.looked_from.get()),
         );
+        repo.noted_now.borrow_mut().insert(path.clone());
         Some(entry)
       }
       None if state.disk_is_index => state.index,
@@ -3331,7 +3504,9 @@ fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, p
   if repo.notes_unmerged() || workspace::stopped_at(&repo.ws.root).is_some() {
     repo.set_unmerged(&unmerged)?;
   }
-  read_as.retain(|path, _| staged.contains_key(path));
+  // A note of a path no longer staged is of a file of HEAD's now, or of nothing: which, is for
+  // the write of the index to say (`index_written`).
+  read_as.retain(|path, known| staged.get(path).is_none_or(|entry| *entry == Some(known.entry)));
   repo.set_read_as(&read_as)?;
   repo.set_staged(&staged)
 }
@@ -3586,6 +3761,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if staged.len() != before {
     repo.set_staged(&staged)?;
   }
+  repo.index_written(false)?;
   if !ignored.is_empty() {
     // Git 2.43's words, whose way of turning the hint off works in every Git since (and here).
     let hint = if advised(&repo, "addIgnoredFile") {
@@ -3734,6 +3910,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     }
   }
   repo.set_staged(&staged)?;
+  repo.index_written(false)?;
   Ok(0)
 }
 
@@ -3869,6 +4046,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       let began = workspace::now_nanos();
       if workspace::still_as(&repo.ws.root, &full(&moved), &known) {
         read_as.insert(moved.clone(), known);
+        repo.noted_now.borrow_mut().insert(moved.clone());
       } else if let Some((mode, bytes)) = on_disk_as_is(&repo.ws.root, &moved)
         && mode == entry.mode
       {
@@ -3882,6 +4060,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
         };
         if crate::store::object_id(Kind::Blob, stored.as_deref().unwrap_or(&bytes)) == entry.id {
           read_as.insert(moved.clone(), workspace::noted_as_read(&full(&moved), entry, began));
+          repo.noted_now.borrow_mut().insert(moved.clone());
         }
       }
     }
@@ -3895,6 +4074,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   read_as.retain(|path, _| staged.contains_key(path));
   repo.set_read_as(&read_as)?;
   repo.set_staged(&staged)?;
+  repo.index_written(false)?;
   Ok(0)
 }
 
@@ -3951,9 +4131,12 @@ fn restore(mut repo: Repo, args: &[&str]) -> Res<i32> {
       return fatal(1, unmatched.join("\n"));
     }
     unstage(&repo, &paths)?;
+    repo.index_written(true)?;
     return Ok(0);
   }
-  put_back(&mut repo, &given, &paths, "restore").map(|_| 0)
+  put_back(&mut repo, &given, &paths, "restore")?;
+  repo.index_written(true)?;
+  Ok(0)
 }
 
 /// The paths the index has now: HEAD's files and what was added, less what was taken out. A path
@@ -4088,6 +4271,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     unstage(&repo, &paths)?;
     report_unstaged(&repo, quiet(args))?;
+    repo.index_written(true)?;
     return Ok(0);
   }
   let before = repo.ws.head;
@@ -4216,6 +4400,10 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       ("--mixed", _) => report_unstaged(&repo, false)?,
       _ => {}
     }
+  }
+  // `--soft` leaves Git's index as it was.
+  if mode != "--soft" {
+    repo.index_written(true)?;
   }
   Ok(0)
 }
@@ -4514,6 +4702,15 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?).replacen("\nNo commits yet\n", "\nInitial commit\n", 1);
     repo.set_staged(&staged_before)?;
     notes_back(&notes_before)?;
+    // Git's commit has refreshed its index and written it, unless it staged with `-a` in an index
+    // of its own, which it lets go of.
+    if all {
+      repo.noted_now.take();
+      repo.refreshed.take();
+      repo.found_as_indexed.take();
+    } else {
+      repo.index_written(false)?;
+    }
     out(said.as_bytes());
     return Ok(1);
   }
@@ -4532,13 +4729,33 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let (message, message_fixed) = crate::gitconfig::latin1_fixed(message.as_bytes());
   let rest = format!("author {author}\ncommitter {committer}\n\n{message}\n").into_bytes();
   // An amend is one commit in place of the one before, made and named in one step.
+  // Git's commit refreshes its index as it writes it: a staged file its index does not believe by
+  // its times (noted in the second the index was written, say) is read, and noted anew where it is
+  // still what was staged (thirty-first round: nv carried the note of a file added in the second it
+  // was written as one not believed, and an attribute changed after the commit made it modified,
+  // where Git had it as committed).
+  let began = workspace::now_nanos();
+  let notes = repo.notes();
+  for (path, entry) in &changes {
+    if let Some(entry) = *entry
+      && notes.0.get(path).is_some_and(|k| k.entry == entry)
+      && !repo.believes(&notes, path, entry)
+      && repo.reads_as(path, entry)
+    {
+      let full = repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
+      repo.refreshed.borrow_mut().insert(path.clone(), workspace::noted_as_read(&full, entry, began));
+    }
+  }
   let id = {
-    let read_as = repo.read_as();
+    let mut read_as = notes.0;
+    read_as.extend(repo.refreshed.borrow().iter().map(|(path, known)| (path.clone(), *known)));
     let root = repo.ws.root.clone();
+    let now = seconds(workspace::now_nanos());
+    // Believed by Git's index once it is written now: what changed in this very second is not.
     let believed = |path: &[u8], entry: Entry| {
       read_as
         .get(path)
-        .filter(|k| k.entry == entry && workspace::still_as(&root, &root.join(std::ffi::OsStr::from_bytes(path)), k))
+        .filter(|k| k.entry == entry && settled_by(k, now) && workspace::still_as(&root, &root.join(std::ffi::OsStr::from_bytes(path)), k))
         .copied()
     };
     workspace::commit_entries_as(
@@ -4555,6 +4772,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   repo.end_merge();
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
+  repo.index_written(false)?;
   let oid = repo.git_oid(&id)?;
   if !silent {
     let made = Commit::load(&mut repo.store, &id)?;
@@ -4718,7 +4936,12 @@ fn status(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return unsupported("status` of named paths");
   }
   let (mut lines, mut untracked) = status_lines(&mut repo)?;
-  repo.refresh_read_as()?;
+  // Git's `status` writes what it refreshed into its index where it may take the index's lock, and
+  // `GIT_OPTIONAL_LOCKS=0` says it may not (thirty-first round: nv noted the files' times anew
+  // there too, and a rule changed afterwards left as staged what Git found modified).
+  if optional_locks()? {
+    repo.index_written(true)?;
+  }
   // What a workspace of part of the tree cannot record is said, as `nv status` says it, on the
   // errors (twenty-seventh round: "working tree clean" beside a new file outside the view).
   let outside = workspace::outside_view(&repo.ws);
@@ -6697,9 +6920,12 @@ fn diff_command(mut repo: Repo, args: &[&str]) -> Res<i32> {
     [] => on_disk(&mut repo, cached, within)?,
     _ => return unsupported("diff` with this combination of revisions and paths"),
   };
-  // Of the files against the index, Git writes what it refreshed into its index, as `status` does.
-  if revisions.is_empty() && !cached {
-    repo.refresh_read_as()?;
+  // Against the files, Git's `diff` refreshes its index and writes it only where it found a file
+  // whose times its index had and that is as it has it all the same (`skip_stat_unmatch`); a file
+  // its index merely does not believe yet is read, and left so (thirty-first round: nv noted it
+  // anew, and a rule changed afterwards left it as staged where Git found it modified).
+  if revisions.len() <= 1 && !cached && repo.stale.get() {
+    repo.index_written(true)?;
   }
   let changes: Vec<FileChange> = match filter {
     Some(letters) => changes.into_iter().filter(|c| c.letter().chars().next().is_some_and(|l| letters.contains(l))).collect(),
@@ -7621,6 +7847,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if !has(args, "--") {
       say(format!("Updated {before} path{} from the index", if before == 1 { "" } else { "s" }));
     }
+    repo.index_written(true)?;
     return Ok(0);
   }
   // A branch is not gone to, or made, in the middle of a merge; but `checkout -b <name>` makes one
@@ -7748,6 +7975,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       carried(&mut repo)?;
     }
     say(format!("Switched to a new branch '{name}'"));
+    repo.index_written(true)?;
     return Ok(0);
   }
   let [name] = plain[..] else { return unsupported(format_args!("{command} {}", args.join(" "))) };
@@ -7779,6 +8007,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
       println!("branch '{name}' set up to track 'origin/{name}'.");
     }
     say(format!("Switched to a new branch '{name}'"));
+    repo.index_written(true)?;
     return Ok(0);
   }
   let Some(tip) = repo.branch_tip(name) else {
@@ -7798,6 +8027,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   carry(&mut repo, planned)?;
   carried(&mut repo)?;
   say(if already { format!("Already on '{name}'") } else { format!("Switched to branch '{name}'") });
+  repo.index_written(true)?;
   Ok(0)
 }
 
@@ -8004,6 +8234,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       println!("Updating {}..{}\nFast-forward{ignored}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
       brought(&mut repo, ours, theirs)?;
     }
+    repo.index_written(false)?;
     return Ok(0);
   }
   if has(args, "--ff-only") {
@@ -8302,6 +8533,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));
     carry(&mut repo, planned)?;
     println!("Automatic merge failed; fix conflicts and then commit the result.");
+    repo.index_written(false)?;
     return Ok(1);
   }
   // A tracked file the merge has to write that was changed here and not committed: Git will not
@@ -8369,6 +8601,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     println!("Merge made by the 'ort' strategy.");
     brought(&mut repo, ours, id)?;
   }
+  repo.index_written(false)?;
   Ok(0)
 }
 

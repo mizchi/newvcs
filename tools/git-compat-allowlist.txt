@@ -151,3 +151,4 @@
 150-a-committer-made-up.sh
 151-a-branch-in-the-way-found-late.sh
 152-values-git-2-56-reads-otherwise.sh
+153-what-git-writes-of-its-index-and-when.sh
