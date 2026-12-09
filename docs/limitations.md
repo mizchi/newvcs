@@ -374,7 +374,8 @@
   (`index.log`), what a file is as written against what was recorded of
   it under line endings Git converts (`as-written`, from which an entry a
   look found outlived is dropped), where the index was written
-  (`index.root`), whether Git's index had anything staged (`git-nothing-staged`),
+  (`index.root`), whether Git's index had anything staged, and what it had staged as
+  removed (`git-nothing-staged`, `git-removals-staged`),
   and, under `nv git`, the note of snapshots set aside to show them as
   Git would (`folded`), which nv's own commands take up again.
   `since --recorded` starts a watcher that should be running. None of it

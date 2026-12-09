@@ -2164,18 +2164,45 @@ fn on_disk(root: &Path, path: &[u8]) -> Option<std::fs::Metadata> {
 /// is staged in Git's index (`git rm --cached`), the file is still on disk, and Git's rules leave
 /// it out, as `git commit` would publish it. `status` and `since <dir> base` list them, as the
 /// commit publishes them (thirty-first round: they listed only the `.gitignore` that made the
-/// rule). Git is asked only where its index changed since it last said nothing was staged.
+/// rule). Git is asked what is staged only where its index changed since it was last asked: what
+/// it said is noted with the index file as the file system has it (`.nv/git-removals-staged`),
+/// and asking costs a look at the tree like a seventh of a `status`.
 pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
   if !shared(&ws.root) {
     return Ok(Vec::new());
   }
-  let (_, staged) = staged_in_git(&ws.root)?;
-  let removed: Vec<Vec<u8>> = staged.into_iter().filter(|(status, _)| status == b"D").map(|(_, path)| path).collect();
+  let noted = meta(&ws.root, REMOVALS_STAGED);
+  let stamp = index_stamp(&ws.root);
+  let said = std::fs::read(&noted).ok().and_then(|bytes| {
+    let end = bytes.iter().position(|&b| b == b'\n')?;
+    (stamp.as_ref().is_some_and(|stamp| stamp.as_bytes() == &bytes[..end]))
+      .then(|| bytes[end + 1..].split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect::<Vec<_>>())
+  });
+  let removed = match said {
+    Some(removed) => removed,
+    None => {
+      let (asked, staged) = staged_in_git(&ws.root)?;
+      let removed: Vec<Vec<u8>> = staged.into_iter().filter(|(status, _)| status == b"D").map(|(_, path)| path).collect();
+      // Noted from before Git was asked: an index Git changed since is another, and asked about.
+      if let Some(stamp) = stamp.filter(|_| asked) {
+        let mut bytes = format!("{stamp}\n").into_bytes();
+        for path in &removed {
+          bytes.extend_from_slice(path);
+          bytes.push(0);
+        }
+        let _ = crate::write_whole(&noted, bytes);
+      }
+      removed
+    }
+  };
   if removed.is_empty() {
     return Ok(Vec::new());
   }
   dropped_from_git(&ws.root, removed)
 }
+
+/// What Git's index had staged as removed when it was last asked, by `dropped_in_git`.
+const REMOVALS_STAGED: &str = "git-removals-staged";
 
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
