@@ -7554,3 +7554,37 @@ fn a_clone_killed_early_is_finished_by_the_next_clone() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains(&format!("nv remote e {url} main")), "{said}");
 }
+
+/// Thirtieth round: two writers who sign alike each appended a line to a `merge=union` changelog
+/// and committed under one message in the same second, on different parents. The first pushed,
+/// and the server merged its line in; the second's sync took that commit for its own as the
+/// server had merged it, by its message, its author, its time and its paths, and dropped its own:
+/// its line was in no commit, on no ref and not on disk, and `pending` and `push` said there was
+/// nothing to push. A commit is taken for one's own landed only where it is what the server makes
+/// of it: its changes as they were, or each union path what the server's merge of exactly its
+/// contents gives.
+#[test]
+fn a_commit_alike_in_all_but_its_union_lines_is_not_taken_for_ones_own() {
+  let Some((root, url)) = shared_file("alike-union") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, &format!("export GIT_AUTHOR_DATE='1767225600 +0000' GIT_COMMITTER_DATE='1767225600 +0000'; {line}"));
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo '# Changes' > a/CHANGES.md && echo 'CHANGES.md merge=union' > a/.gitattributes \
+     && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 \
+     && $NV clone {url} main b >/dev/null \
+     && echo one > a/first && $NV commit a first >/dev/null && $NV push a >/dev/null 2>&1 \
+     && echo '- a: added the parser' >> a/CHANGES.md && echo '- b: fixed the crash' >> b/CHANGES.md \
+     && $NV commit b 'Update changelog' >/dev/null && $NV commit a 'Update changelog' >/dev/null && $NV push a >/dev/null 2>&1"
+  ));
+  let said = run("$NV sync b");
+  assert!(!said.contains("caught up 1 commit"), "the commit of a's is not b's own: {said}");
+  assert!(run("cat b/CHANGES.md").contains("- b: fixed the crash"), "b's line is on disk");
+  let pending = run("$NV pending b");
+  assert!(pending.contains("Update changelog"), "b's commit is not pushed: {pending}");
+  run("$NV push b >/dev/null 2>&1 && $NV sync a >/dev/null");
+  let ref_has = run("cat a/CHANGES.md");
+  assert!(ref_has.contains("- a: added the parser") && ref_has.contains("- b: fixed the crash"), "{ref_has}");
+}

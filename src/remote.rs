@@ -2408,6 +2408,65 @@ fn differ_only_by_union(store: &mut Store, tree: Option<Id>, a: &[Change], b: &[
   Ok(true)
 }
 
+/// Whether `landed`, a commit whose changes are `own`'s but for the contents of paths merged by
+/// union, is what the server makes of `own` and of nothing else: each such path holds what the
+/// union merge of `own`'s content gives, on what the path was below `own` (the base the push
+/// states) and what it was below `landed` on the ref, as `mergeOnServer` merges it. Alike in its
+/// message, its author, its time and its paths, another writer's commit is not this workspace's
+/// (thirtieth round: taken for it, the workspace's own commit was dropped, its line in no commit,
+/// on no ref and not on disk).
+fn merged_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bool> {
+  let (own, landed) = (Commit::load(store, own)?, Commit::load(store, landed)?);
+  let below = |store: &mut Store, commit: &Commit| match commit.parents.first() {
+    Some(parent) => root_of(store, parent),
+    None => Ok(None),
+  };
+  let (own_below, landed_below) = (below(store, &own)?, below(store, &landed)?);
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    Ok(match root {
+      Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| e.mode & MODE_KIND == MODE_FILE),
+      None => None,
+    })
+  };
+  // Each path the server merged: its base, the ref's version before it, what was sent, what landed.
+  let mut merges: Vec<(Option<Id>, Id, Id, Id)> = Vec::new();
+  for ((path, sent), (_, made)) in own.changes.iter().zip(&landed.changes) {
+    if sent == made {
+      continue;
+    }
+    let (Some(sent), Some(made)) = (sent, made) else { return Ok(false) };
+    let Some(theirs) = at(store, landed_below, path)? else { return Ok(false) };
+    let base = at(store, own_below, path)?;
+    merges.push((base.map(|e| e.id), theirs.id, sent.id, made.id));
+  }
+  // The contents are read: those a view or a short answer did not bring are fetched first.
+  let mut missing: Vec<(Id, Option<Id>)> = Vec::new();
+  for (base, theirs, sent, _) in &merges {
+    for id in base.iter().chain([theirs, sent]) {
+      if store.get(id)?.is_none() && !missing.iter().any(|(m, _)| m == id) {
+        missing.push((*id, None));
+      }
+    }
+  }
+  if !missing.is_empty() {
+    fetch_contents(store, url, &missing)?;
+  }
+  for (base, theirs, sent, made) in merges {
+    let read = |store: &mut Store, id: &Id| -> Result<Vec<u8>> {
+      store.get(id)?.map(|bytes| bytes.to_vec()).ok_or_else(|| format!("the content {} is not in the store", hex(id)))
+    };
+    let base = match base {
+      Some(id) => read(store, &id)?,
+      None => Vec::new(),
+    };
+    let (theirs, sent) = (read(store, &theirs)?, read(store, &sent)?);
+    if object_id(Kind::Blob, &crate::union::merge_union(&base, &sent, &theirs)) != made {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
 /// Whether the `.gitattributes` files of a tree give `path` the union merge. A rules file is a
 /// regular file: a link is none, nor is what it leads to read.
 fn union_in_tree(store: &mut Store, tree: Option<Id>, path: &[u8]) -> Result<bool> {
@@ -2506,7 +2565,7 @@ fn arrive_from(
           rest == wanted.0
             && (changes == wanted.1 || {
               let landed_with = root(store, Some(candidate))?;
-              differ_only_by_union(store, landed_with, &changes, &wanted.1)?
+              differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
             })
         } {
           matched = Some((*own, candidate));

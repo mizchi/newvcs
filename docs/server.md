@@ -192,7 +192,13 @@ before:
   (`src/union.rs`, compiled to WebAssembly in `server/merger`, so that the
   bytes are the same), and the push lands with the merged contents. `nv
   push` names the paths; the workspace is brought to what landed, and a
-  later sync knows the commits for its own though their contents differ.
+  later sync knows the commits for its own though their contents differ:
+  by the merge itself, made again on the client, each merged path being
+  what the union of exactly this workspace's content gives on what the
+  ref had below it. The same message, author, time and paths are not
+  enough: two writers who sign alike and commit in the same second are
+  common among agents, and a commit of another's taken for one's own
+  dropped one's own (thirtieth round).
   What the pusher says is checked against the ref's own history wherever
   it has one: what a path was at the base, the rules at the base. Where the
   ref has none (the path is as it was before the ref began), it is taken
