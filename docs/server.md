@@ -258,18 +258,32 @@ before:
   it (a mark, or `before-undo`, what the undo wrote over) is refused
   until a sync takes the ref's commits in again, since its files on the
   commits from before would be those commits made again as the writer's
-  own (thirtieth round).
+  own (thirtieth round); and once the ref has gone on past where that sync
+  left it, such a state is from before the last catching-up, and only its
+  files are to be had, in a directory of their own (`nv checkout`). What
+  was written after a sync was killed and before the sync that finished it
+  is the writer's from before that sync: undoing it keeps it (thirty-second
+  round: it was removed, kept only as `before-undo`).
 - **Nothing moves while a file is unsettled.** Until the files a sync left
   with both versions are edited and committed, `nv sync` and `nv push`
   refuse, as `git pull` does. A second sync used to forget which files
-  those were, and the next commit and push published the markers.
+  those were, and the next commit and push published the markers. A push
+  that catches up on the way stops where the catching-up leaves such a
+  file: what it sent before, a push not heard back from sent again, is on
+  the ref, and nothing after it goes. No undo of that catching-up is
+  offered, since going back to before it would have the workspace forget
+  what it knows landed (thirty-second round).
 - **A merge keeps what each side did to a file's mode** as well as to its
   text: one side making a file executable and the other editing it gives
   an executable file with the edit.
 - **A sync that is killed is finished by the next one.** Before it writes
   the first file it notes which tip it is arriving at (`.nv/arriving`);
   whoever finds the note completes that arrival from what is recorded,
-  rather than taking half-written files for the workspace's own work. Forty
+  rather than taking half-written files for the workspace's own work, and
+  says that it did, and what it wrote. It goes to where the ref was when the
+  killed one began: where it stops there at a file with both versions, it
+  says how many commits the ref has past that, for `nv sync` once the file
+  is settled (thirty-second round). Forty
   pushes killed at a random moment each, with another writer moving the
   ref in between, all recover by `nv push || (nv sync && nv push)`.
 - **`nv export` after a sync fetches what it lacks.** A sync brings the

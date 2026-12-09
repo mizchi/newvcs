@@ -535,7 +535,23 @@
 - A state set aside by `nv restore <dir> pushed` holds the commits that
   were not pushed: restoring it puts the workspace back on them, its last
   commit included, as it was before it set them aside, and an amended
-  commit set aside comes back as it was set aside.
+  commit set aside comes back as it was set aside. A state gone back to
+  that does not stand on the commit the workspace stands on (one recorded
+  before a commit made since, or an older commit) is its files on that
+  commit, under an id of its own, which `nv restore` names: what is set
+  aside after it has the commit.
+- A state on what an undone sync brought (`before-undo` among them) is
+  gone back to only after a sync has taken the ref's commits in again,
+  and only while the ref is still where the undone sync left it. Once the
+  ref has gone on, the state is from before the last catching-up, and its
+  files are had only in a directory of their own (`nv checkout <store>
+  <state> <new-dir>`), to copy from by hand: nothing merges a state's
+  own changes onto a newer tip.
+- `nv push` after a push not heard back from sends that push again first,
+  and a commit made since goes after it only once the catching-up the
+  landing calls for is done: where that catching-up leaves a file with
+  both versions, what was sent again is on the ref and the rest waits.
+  There is no `before-sync` for that catching-up, as for any a push makes.
 - After `nv sync` stops, Git's verbs go on as at a `pull --rebase` that
   stopped: `git add` the settled file and `git rebase --continue`, or
   `git commit -m <message>`; while a file is not yet added both refuse,
