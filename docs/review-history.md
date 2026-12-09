@@ -5149,7 +5149,7 @@ Git's index, is Git's and no reason to refuse. Every episode that ended in a fin
 at: the model's refusal for such a staged name (11, each one passing on replay with the model
 told); a lock a killed `nv commit` left taken away by the next snapshot or reconcile, which the
 tester counts as a change to Git (2); and refusals of `nv commit` the model does not have, each
-written down where it is made and each also on 1b44e46: a removal staged by the user with the
+written down where it is made, and the same on 1b44e46 where they replay: a removal staged by the user with the
 file still on disk (3), a path staged where a file became a directory (1), a restore cut short
 (1, which gave the `check` change above), and a file Git's index has staged in part (1). Raw Git
 behaved as in the twin in every comparison.
