@@ -2511,7 +2511,7 @@ fn cleaned(message: &str) -> String {
 
 /// What a line begins with that `commit.cleanup=strip` takes for a comment, once the command has
 /// read the configuration (`read_cleanup`); `None` where only blank space is cleaned off.
-static COMMENTED: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
+static COMMENTED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 /// How `commit.cleanup` has Git clean a message a commit is made with, where no editor runs (as
 /// none does here): `strip` takes out every line that begins with `core.commentChar` (`#`) as
@@ -2523,10 +2523,12 @@ fn read_cleanup(repo: &Repo, command: &str) -> Res<()> {
   let mode = crate::git::configured(&repo.ws.root, "commit", "cleanup", || repo.config("commit.cleanup"));
   let commented = match mode.as_deref() {
     None | Some("default" | "whitespace" | "scissors") => None,
-    Some("strip") => match crate::git::config_value(&repo.ws.root, "core", "commentchar").as_deref() {
-      None => Some('#'),
-      Some(one) if one.len() == 1 && !one.eq_ignore_ascii_case("auto") => one.chars().next(),
-      Some(other) => return unsupported(format_args!("{command}` (commit.cleanup=strip with core.commentChar={other})")),
+    Some("strip") => match crate::git::comment_string(&repo.ws.root) {
+      None => Some("#".to_string()),
+      Some(auto) if auto.eq_ignore_ascii_case("auto") => {
+        return unsupported(format_args!("{command}` (commit.cleanup=strip with core.commentChar={auto})"));
+      }
+      Some(mark) => Some(mark),
     },
     Some("verbatim") => return unsupported(format_args!("{command}` (commit.cleanup=verbatim, which keeps a message exactly as given)")),
     Some(other) => return fatal(128, format!("fatal: Invalid cleanup mode {other}")),
@@ -2558,20 +2560,21 @@ fn into_branch(root: &Path, branch: Option<&str>) -> String {
   if suppressed { String::new() } else { format!(" into {branch}") }
 }
 
-/// The character a line of a message begins with to be a comment (`core.commentChar`): `#`
-/// unless one is set; `auto`, which has Git choose one when it writes a message for an editor,
-/// is `#` where it writes none.
-fn comment_char(root: &Path) -> u8 {
-  match crate::git::config_value(root, "core", "commentchar") {
-    Some(one) if one.len() == 1 => one.as_bytes()[0],
-    _ => b'#',
+/// What a line of a message begins with to be a comment (`core.commentChar` or
+/// `core.commentString`, of any length as Git 2.45 and later take it): `#` unless one is set;
+/// `auto`, which has Git choose one when it writes a message for an editor, is `#` where it
+/// writes none.
+fn comment_string(root: &Path) -> String {
+  match crate::git::comment_string(root) {
+    Some(mark) if !mark.eq_ignore_ascii_case("auto") => mark,
+    _ => "#".to_string(),
   }
 }
 
 /// A message a commit is made with, cleaned as Git cleans it (`read_cleanup`).
 fn cleaned_message(message: &str) -> String {
-  match COMMENTED.get().copied().flatten() {
-    Some(mark) => cleaned(&message.split('\n').filter(|line| !line.starts_with(mark)).collect::<Vec<_>>().join("\n")),
+  match COMMENTED.get().cloned().flatten() {
+    Some(mark) => cleaned(&message.split('\n').filter(|line| !line.starts_with(mark.as_str())).collect::<Vec<_>>().join("\n")),
     None => cleaned(message),
   }
 }
@@ -2595,7 +2598,7 @@ fn message_refused(message: &str) -> Option<Fail> {
 /// Whether a message read off something already made (the commit amended, a merge's own) is
 /// cleaned again: only where comments are taken out, which they may hold.
 fn cleaned_again(message: String) -> String {
-  if COMMENTED.get().copied().flatten().is_some() { cleaned_message(&message) } else { message }
+  if COMMENTED.get().is_some_and(Option::is_some) { cleaned_message(&message) } else { message }
 }
 
 /// Whether Git would take this as the name of a branch or a tag (`git check-ref-format`).
@@ -6963,8 +6966,8 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
           // round: a blank message or runs of empty lines made another tag object than Git's).
           // A comment is a line that begins with `core.commentChar` (twenty-ninth round: `#`
           // whatever it was).
-          let mark = comment_char(&repo.ws.root) as char;
-          let stripped: String = message.lines().filter(|line| !line.starts_with(mark)).map(|line| format!("{line}\n")).collect();
+          let mark = comment_string(&repo.ws.root);
+          let stripped: String = message.lines().filter(|line| !line.starts_with(mark.as_str())).map(|line| format!("{line}\n")).collect();
           let message = cleaned(&stripped);
           let message = if message.is_empty() { String::new() } else { format!("{message}\n") };
           let tagger = identity(&repo, "COMMITTER")?;
@@ -7824,13 +7827,13 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     // By `core.commentChar`, and after Git's scissors where `commit.cleanup` is `scissors` and the
     // merge was not told to leave the editor out (Git asks as if it might run one: twenty-ninth
     // round, neither was followed).
-    let mark = comment_char(&repo.ws.root);
+    let mark = comment_string(&repo.ws.root);
     let mut noted = Vec::new();
     for (path, _) in &marked {
       let mut line = b"\t".to_vec();
       line.extend_from_slice(path);
       for part in line.split(|&byte| byte == b'\n') {
-        noted.push(mark);
+        noted.extend_from_slice(mark.as_bytes());
         if !part.is_empty() && part[0] != b'\t' {
           noted.push(b' ');
         }
@@ -7842,7 +7845,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
     let scissors = !has(args, "--no-edit")
       && crate::git::configured(&repo.ws.root, "commit", "cleanup", || repo.config("commit.cleanup")).as_deref() == Some("scissors");
     let cut = if scissors {
-      let m = mark as char;
+      let m = &mark;
       format!(
         "\n{m} ------------------------ >8 ------------------------\n{m} Do not modify or remove the line above.\n{m} Everything below it will be ignored.\n{m}"
       )
@@ -7850,7 +7853,7 @@ fn merge(mut repo: Repo, args: &[&str]) -> Res<i32> {
       String::new()
     };
     let gap = if said.is_empty() && cut.is_empty() { "" } else { "\n" };
-    let mut merging = format!("{}\n{said}{cut}{gap}{} Conflicts:\n", hex(&theirs), mark as char).into_bytes();
+    let mut merging = format!("{}\n{said}{cut}{gap}{mark} Conflicts:\n", hex(&theirs)).into_bytes();
     merging.extend_from_slice(&noted);
     planned.meta.push(("git-merge".to_string(), Some(merging)));
     planned.meta.extend(repo.unmerged_noted(&marked.iter().map(|(path, _)| path.clone()).collect()));

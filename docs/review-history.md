@@ -4134,7 +4134,7 @@ How the configuration is read (case 132):
   mark, a section and subsection parted by a tab, an escape in a subsection, the old
   `[section.Sub]` form, blanks and bytes in a value as Git keeps them, a line continued with a
   backslash. A file Git dies of (an unterminated quote, a bad escape, `na_me`, blanks inside the
-  brackets, a value missing where Git reads text, `core.commentChar` of two characters, a file
+  brackets, a value missing where Git reads text, an empty `core.commentChar`, a file
   that includes itself, an include with no path) was read past, and the command committed. The
   configuration is now read by a parser that follows Git's (`src/gitconfig.rs`), and what Git
   dies of makes `nv git` die with Git's message and exit 128 before the command does anything;
@@ -4206,6 +4206,12 @@ Not changed:
   written down in `docs/limitations.md`.
 - `nv git diff --cached` appends Git's ids of what it hashed to `git.map`. That is a cache a
   command that only looks may write, as `docs/limitations.md` says, not a state.
+- Case 132 as first written held nv to Git 2.43 where 2.56 reads the configuration otherwise,
+  and failed on the macOS CI's Git 2.56.1: a tab inside a value, a `core.commentChar` of two
+  characters, and an older-form parameter whose key has blanks. nv now reads these as 2.56
+  does, from Git 2.55's source and the CI's output, as `docs/git.md` says; those lines are in
+  case 134, which needs Git 2.56, and `core.commentString` and longer comment strings in a
+  tag's and a stopped merge's message with them.
 - Speed, recorded only: on the reviewer's history of 400 commits (a file of 3,000 lines, 50 small
   files, a new file every seventh commit), `log --name-status` took 124 ms where Git took 41,
   `log --name-only` 121 against 41, `log --stat` 364 against 252, and `log --oneline` 8.9 against

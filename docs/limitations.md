@@ -382,9 +382,10 @@
   `user.*`), what to leave out (`core.excludesFile`), line endings
   (`core.autocrlf`, `core.eol`), the first branch's name, aliases,
   `core.hooksPath`, `commit.cleanup`, `merge.ff`, `pull.ff` and
-  `pull.rebase` set false, `merge.suppressDest`, `core.commentChar` (one
-  ASCII character: in the message a stopped merge leaves, with a scissors
-  line under `commit.cleanup=scissors`, and in what `tag -a -m` strips),
+  `pull.rebase` set false, `merge.suppressDest`, `core.commentChar` or
+  `core.commentString` (a string of any length, as Git 2.45 and later take
+  it: in the message a stopped merge leaves, with a scissors line under
+  `commit.cleanup=scissors`, and in what `tag -a -m` strips),
   and of what is printed `core.quotePath`, `diff.noprefix`, `status.short`,
   `status.branch`, `status.showUntrackedFiles=no` and `advice.statusHints`;
   `core.fileMode` only from the environment, as

@@ -78,7 +78,11 @@ impl Source<'_> {
 /// what is between double quotes kept as written, a comment outside quotes cut off, and after a
 /// backslash a line feed (the value goes on), `t`, `b`, `n`, `\` or `"`; any other is no value.
 fn value(s: &mut Source) -> Option<Vec<u8>> {
-  let (mut quote, mut comment, mut space) = (false, false, 0);
+  // Blanks inside a value are kept as they are, and those at its end are not (Git 2.45 and
+  // later, by its release notes; 2.43 made each run of them
+  // one space for every blank, and wrote a tab as a space). `trim` is where the value ends if
+  // nothing but blanks follows.
+  let (mut quote, mut comment, mut trim) = (false, false, 0);
   let mut out = Vec::new();
   loop {
     let c = s.next();
@@ -87,14 +91,20 @@ fn value(s: &mut Source) -> Option<Vec<u8>> {
         s.line -= 1;
         return None;
       }
+      if trim != 0 {
+        out.truncate(trim);
+      }
       return Some(out);
     }
     if comment {
       continue;
     }
     if is_space(c) && !quote {
+      if trim == 0 {
+        trim = out.len();
+      }
       if !out.is_empty() {
-        space += 1;
+        out.push(c);
       }
       continue;
     }
@@ -102,8 +112,7 @@ fn value(s: &mut Source) -> Option<Vec<u8>> {
       comment = true;
       continue;
     }
-    out.extend(std::iter::repeat_n(b' ', space));
-    space = 0;
+    trim = 0;
     if c == b'\\' {
       let escaped = match s.next() {
         b'\n' => continue,
@@ -357,12 +366,13 @@ fn old_style(word: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), EnvError> {
     Some(at) => (&word[..at], Some(word[at + 1..].to_vec())),
     None => (word, None),
   };
-  let start = key.iter().position(|&c| !c.is_ascii_whitespace()).unwrap_or(key.len());
-  let end = key.iter().rposition(|&c| !c.is_ascii_whitespace()).map_or(start, |end| end + 1);
-  if start >= end {
+  // The key is taken as it stands, blanks and all, as Git 2.55 takes it (read from its source;
+  // 2.52 rewrote this splitting, by its release notes), and 2.56 by what it printed (2.43 took the
+  // blanks off its ends).
+  if key.is_empty() {
     return Err(format!("bogus config parameter: {}", String::from_utf8_lossy(word)));
   }
-  Ok((key[start..end].to_vec(), value))
+  Ok((key.to_vec(), value))
 }
 
 /// `GIT_CONFIG_COUNT` as `strtoul` reads it and Git holds it: leading blanks and a sign, digits,
@@ -475,7 +485,7 @@ mod tests {
     assert_eq!(entries(b"[merge \"mf\"]driver=true").unwrap(), [one("merge.mf.driver", Some("true"), 1)]);
     assert_eq!(entries(b"[merge.MF]\n\tdriver = true\n").unwrap(), [one("merge.mf.driver", Some("true"), 2)]);
     assert_eq!(entries(b"[merge\t\"m\\f\"]\n\tdriver\n").unwrap(), [one("merge.mf.driver", None, 2)]);
-    assert_eq!(entries(b"\xef\xbb\xbf[User]\n\tName = a\tb  c \n").unwrap(), [one("user.name", Some("a b  c"), 2)]);
+    assert_eq!(entries(b"\xef\xbb\xbf[User]\n\tName = a\tb  c \n").unwrap(), [one("user.name", Some("a\tb  c"), 2)]);
     assert_eq!(entries(b"[a]\n\tx = \"q;r\" # c\n\ty = 1\\\n 2\r\n").unwrap(), [one("a.x", Some("q;r"), 2), one("a.y", Some("1 2"), 4)]);
     assert_eq!(entries(b"[a]\n\tx = \"\" y\n").unwrap(), [one("a.x", Some("y"), 2)]);
     assert_eq!(entries(b"x = 1\n").unwrap(), [one("x", Some("1"), 1)]);
@@ -508,7 +518,7 @@ mod tests {
     };
     let p = |k: &str, v: Option<&str>| (k.to_string(), v.map(str::to_string));
     assert_eq!(pairs("'a.b'= 'c.d'='e'  ").unwrap(), [p("a.b", None), p("c.d", Some("e"))]);
-    assert_eq!(pairs("' a.b = x' 'user.name'").unwrap(), [p("a.b", Some(" x")), p("user.name", None)]);
+    assert_eq!(pairs("' a.b = x' 'user.name'").unwrap(), [p(" a.b ", Some(" x")), p("user.name", None)]);
     assert_eq!(pairs("'q'='o'\\''b'").unwrap(), [p("q", Some("o'b"))]);
     for bogus in ["user.name=bare", "'user.name'='x'junk", " 'merge.ff'='false'", "'a'=x"] {
       assert_eq!(pairs(bogus), Err("bogus format in GIT_CONFIG_PARAMETERS".to_string()), "{bogus}");
