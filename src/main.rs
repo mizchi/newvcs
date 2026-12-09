@@ -1113,7 +1113,16 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "pending" => {
-      let (ws, mut store) = opened(arg(1)?)?;
+      // A command that only looks: where Git moved, its commits are not taken in here, as
+      // `status` and `check` take nothing in (thirtieth round: `pending` appended them to the store
+      // and wrote where the workspace stands). What is listed is what nv knows, and that is said.
+      let mut ws = Workspace::open(Path::new(arg(1)?))?;
+      let mut store = Store::open(&ws.store)?;
+      workspace::unfold(&mut store, &mut ws)?;
+      let ws = ws;
+      if let Some(said) = newvcs::colocated::moved_said(&ws, "what is listed stands on") {
+        eprintln!("nv: {said}");
+      }
       let chain = workspace::pending(&mut store, &ws)?;
       if chain.is_empty() {
         println!("nothing committed here that is not pushed");

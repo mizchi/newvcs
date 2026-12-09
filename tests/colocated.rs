@@ -1342,7 +1342,8 @@ fn an_amended_commit_the_ref_had_leaves_the_history_before_it_pushed() {
   ok(&dir, "$NV adopt .");
   assert_eq!(ok(&dir, "$NV pending . 2>/dev/null"), "nothing committed here that is not pushed");
   ok(&dir, "git commit -q --amend -m 'two, amended'");
-  let pending = ok(&dir, "$NV pending . 2>/dev/null");
+  // `pending` only looks, and takes no move of Git's in (thirtieth round): a command that does, first.
+  let pending = ok(&dir, "$NV reconcile . >/dev/null && $NV pending . 2>/dev/null");
   assert!(pending.contains("two, amended"), "{pending}");
   assert!(!pending.contains(" one "), "the commit both stand on is no commit made here: {pending}");
 }
@@ -2952,6 +2953,22 @@ fn the_pathspec_variables_reach_the_hooks_and_not_nvs_own_git() {
     assert_eq!(ok(&dir, "cat ../colocated-pathspec-env.seen"), format!("{name}=1"));
   }
   assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Thirtieth round: `nv pending` took Git's commits in (the store appended to, where the
+/// workspace stands written): looking never changes anything. It says that Git has moved.
+#[test]
+fn pending_after_a_commit_of_gits_changes_nothing() {
+  let dir = adopted("pending-looks");
+  ok(&dir, "echo b >> a.txt && git commit -qam raw");
+  let sums = "cd .nv && find store workspace git-synced -type f -exec cksum {} + | sort -k3";
+  let before = ok(&dir, sums);
+  let out = sh(&dir, "$NV pending .");
+  assert!(out.status.success() && text(&out).contains("Git has moved"), "{}", text(&out));
+  assert_eq!(ok(&dir, sums), before);
+  // A command that builds on where the workspace stands takes it in, as ever.
+  ok(&dir, "$NV reconcile . >/dev/null");
+  assert_ne!(ok(&dir, sums), before);
 }
 
 /// Thirtieth round: with stderr not writable, `nv commit` beside Git ended 101 (a panic) and made
