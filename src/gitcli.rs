@@ -3376,7 +3376,12 @@ struct Fetched {
 
 impl Fetched {
   /// Where a branch of origin's is once the fetch is written.
+  /// Origin's branch as fetched: none where origin no longer has it, whatever is still here of it
+  /// (thirty-second round's twin: a branch origin had deleted was merged with as last seen).
   fn branch(&self, store: &Store, name: &str) -> Option<Id> {
+    if !self.refs.heads.iter().any(|(there, _)| there == name) {
+      return None;
+    }
     let here = format!("remotes/origin/{name}");
     self.moved.iter().find(|(moved, _)| *moved == here).map(|(_, id)| *id).or_else(|| store.read_ref(&here))
   }

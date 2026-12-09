@@ -18,3 +18,10 @@ git merge --ff-only main 2>&1; echo "merge: $?"
 git checkout -q main
 git pull --ff-only 2>&1; echo "pull: $?"
 git log --oneline
+# A branch origin has deleted is not fetched, whatever is still here of it: nothing to merge with.
+(cd ../src && "$REAL_GIT" branch gone && "$REAL_GIT" push -q ../origin gone) || exit 99
+git fetch -q && git switch -q gone && echo g > g && git add g && git commit -q -m g
+"$REAL_GIT" -C ../origin branch -q -D gone || exit 99
+git pull 2>&1; echo "pull: $?"
+git pull --ff-only 2>&1; echo "pull --ff-only: $?"
+git status --short --branch

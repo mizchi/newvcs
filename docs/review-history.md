@@ -5090,3 +5090,75 @@ Not changed: an empty `blame.ignoreRevsFile` after one that names commits clears
 2.43, which keeps the files in the order of their names, so that the empty one comes first
 (`git -c blame.ignoreRevsFile=revs -c blame.ignoreRevsFile= blame` passes over the commits
 `revs` names); nv refuses there, as for any list that names commits.
+
+## The thirty-second round
+
+### The nv git twin (thirty-second round)
+
+A reviewer ran `nv git` in a workspace with no Git beside it against real Git 2.43 in a twin
+directory, with random sequences of commands in three flavours, and kept a reproduction of each
+difference (mizchi/newvcs#91). What they found, each with a case or a test that failed first, or
+written down where it is not fixed.
+
+State or exit code:
+
+- **A ref in the way of a fetch** (findings 1 and 6, case 159). Origin replaced a branch `x` with
+  `x/y`, or gained `rel/1` beside a local tag `rel`: `pull` fast-forwarded and wrote the files and
+  then died of the system's "File exists" (exit 128), and `fetch` said `[new branch]` of a ref it
+  had not made. Each ref in the way is now said in Git's "cannot lock ref" words with its `!`
+  line, the other refs are made, `fetch` exits 1 and `pull` exits 1 with nothing merged. Git's
+  hint about `remote prune` is said where the ref in the way is loose to Git, not where a clone
+  made it and Git keeps it packed (`.nv/git-packed`). A ref made where one under its name had
+  been deleted was refused as existing: the empty directory left among the store's refs is
+  removed under the refs lock.
+- **Another repository's commit in a tree** (finding 2, case 160). A gitlink (mode 160000) from
+  Git imported with its id and then broke `show`, `log -p`, `diff`, `status` after `rm --cached`,
+  a pull that merged one, `commit --amend` and `reset --soft`, all with "a blob is missing from
+  the store". It is shown as Git shows it ("Subproject commit <id>"), named by `rev-parse`, and
+  "bad object" where Git has no object; a directory of its name moved or removed is handled.
+  Commands nv refuses on one (`checkout <rev> -- <path>`) stay refused: written down.
+- **A clone of an origin whose HEAD is detached** (finding 3) made an empty unborn `master` with
+  exit 0. It is refused, with nothing made
+  (`a_clone_of_a_detached_head_is_refused_and_makes_nothing`); a clone of a branch with no commit
+  warns as Git does (case 161).
+- **Tags of a file or a directory** (finding 4, case 162): `fsck` called a sound store corrupt and
+  `show` of an annotated tag of a file died. `fsck` follows them; `show` shows the tag and the
+  file; where a commit is meant they are refused
+  (`a_tag_of_a_directory_is_refused_where_a_commit_is_meant`).
+- **`merge` after `checkout -b` in a stopped merge** (finding 5, case 163) said "Already up to
+  date" or merged over the unmerged file. Git refuses any merge while a file is unmerged (exit
+  128), `status` offers no merge to abort and says how to unstage the file, and a branch made
+  where HEAD is is made there, except by a quiet `checkout -b`.
+
+Output (cases 164 to 166):
+
+- `branch -d` named origin's branch of the deleted branch's own name, not the one it follows
+  (7); a new branch's tracking line came before the files that differ (8); `push` said nothing
+  (9), and says what moved, or "Everything up-to-date".
+- A merge refused for a staged move named both of its paths, where Git names where it went, and
+  left the directory the file left empty, which Git's setting aside and putting back removes
+  (11).
+- Paths written from a directory were said as typed: a path of a revision (also in `cat-file`,
+  `log` and `diff`, which now say what is wrong with the path, not that it is ambiguous), and
+  what `mv` refuses; an untracked directory moved is "empty" to Git, and one that would land on
+  something "already exists". `add` warns of a directory its names begin with that is not
+  there. With no remote, `fetch` does nothing, `pull` exits 1 and `push` 128, each in Git's
+  words (13).
+
+Written down, not changed: `tag HEAD` (10), which Git 2.43 makes and 2.56 refuses, as nv does
+(case 129 needs Git 2.56); a `.gitignore` or `.gitattributes` that is a link, of which Git warns
+when it enters each directory it walks and nv, which reads a directory's rules only when a path
+there is matched, says nothing (12).
+
+The twin, rerun once these were fixed, found more where the fixes had made output comparable
+(cases 164 and 166 to 168): `pull` in a stopped merge fetched before its merge was refused,
+where Git says before it fetches that pulling is not possible, or that the merge is not
+concluded; `commit -F` with a file not there said so where Git first says a file is unmerged; a
+refused `push` said nv's own words, where Git says `! [rejected]`, "fetch first" or
+"non-fast-forward", and its hints; `mv` named a directory gone from disk by one of its files, and
+said a file moved to its own name was in its own way, where Git says it cannot be moved into
+itself; and a pull or a merge that cannot go forward said its last line without Git's hints.
+Two changed more than words: a fast-forward over a staged removal of a file still on disk moved
+and left the file untracked, where Git refuses to take away a file it does not track (case 165);
+and in a merge, `checkout -b` of a branch that exists said the merge was in the way, where Git
+says the branch exists (case 163).
