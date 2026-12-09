@@ -8021,3 +8021,65 @@ fn undoing_a_sync_that_finished_one_cut_short_keeps_what_was_written_after_the_k
     assert_eq!((code, said.as_str()), (0, "mine\nalso\n1\n"), "{at}");
   }
 }
+
+/// Thirty-second round: a push killed before it was sent, a commit after it, and the ref changed
+/// the same lines meanwhile. `nv push` sent the first push again, which landed, caught up, and
+/// left a file with both versions; it said the push was not on the ref, and offered `restore
+/// before-sync`, which made the workspace forget the commit that had landed: `pending` listed it
+/// again, and the next push said it pushed it a second time. The push that landed is said, the
+/// commit after it is not pushed until the file is settled, and no undo takes back what landed.
+#[test]
+fn a_push_heard_back_from_that_then_cannot_merge_stops_and_keeps_what_landed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("unheard-then-clash");
+  assert_eq!(run("w2", "echo b1 > b.txt && $NV commit . 'b1 changes b' >/dev/null").0, 0);
+  assert_eq!(run("w2", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/B2/' a.txt && $NV commit . 'b2 changes a' >/dev/null").0, 0);
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/A2/' a.txt && $NV commit . 'w1 changes a' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("pushed 1 commit") && said.contains("both sides changed the same lines of: a.txt"), "{said}");
+  assert!(!said.contains("is not on the ref as it was sent"), "it was sent again and landed: {said}");
+  assert!(!said.contains("before-sync"), "no undo takes back what landed: {said}");
+  assert!(!root.join("w2/.nv/pushing").exists(), "{said}");
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "b1 changes b\nw1 changes a\ninit\n", "the commit after it waits for the file");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_ne!(code, 0, "{said}");
+  let (_, pending) = run("w2", "$NV pending .");
+  assert!(!pending.contains("b1 changes b") && pending.contains("b2 changes a"), "{pending}");
+  let (code, said) = run("w2", "printf '1\\nA2B2\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit"), "{said}");
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "b2 changes a\nb1 changes b\nw1 changes a\ninit\n");
+}
+
+/// Thirty-second round: a push killed before it was sent, a sync that made its commit again on
+/// the ref's new tip, and `nv push`: the push sent again landed, and the command said "nothing to
+/// push". It says what it pushed.
+#[test]
+fn a_push_sent_again_after_a_sync_says_it_pushed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-synced-pushed");
+  assert_eq!(run("w2", "echo b1 > b.txt && $NV commit . 'b1 changes b' >/dev/null").0, 0);
+  assert_eq!(run("w2", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/A2/' a.txt && $NV commit . 'w1 changes a' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "w1 changes a\ninit\n", "the sync pushed nothing");
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("nothing to push"), "{said}");
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "b1 changes b\nw1 changes a\ninit\n");
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push"), "{said}");
+}

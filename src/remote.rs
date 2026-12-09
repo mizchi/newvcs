@@ -1099,13 +1099,35 @@ fn push_on(
   if known && unheard.is_some() {
     ask_again(store, ws, &url, &name, &mut done)?;
   }
+  // Sent again and landed (or found there) by this command: the catching-up that follows is this
+  // push's, as for any push put on a newer tip, and keeps nothing to undo. Going back to before it
+  // would have the workspace forget what it knows landed (thirty-second round: `pending` listed the
+  // commit again, and the next push said it pushed it a second time).
+  let heard_landed = done.updated + done.rebased + done.found > 0;
+  let pushed_since = |ws: &Workspace, synced: &mut Synced, landed: bool| {
+    if landed {
+      workspace::Standing::forget(
+        ws,
+        "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+      );
+      synced.before = None;
+    }
+  };
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
     // Said before a file is written: what the files become is a sync's doing, which was not asked
     // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
-    eprintln!(
-      "nv: the last push from here was not heard back from and is not on the ref as it was sent: catching up with the ref first (a sync), then pushing what is left"
-    );
+    if heard_landed {
+      eprintln!(
+        "nv: the last push from here, not heard back from, was sent again and is on the ref, under ids of the server's making: catching up with the ref (a sync), then pushing what is left"
+      );
+    } else {
+      eprintln!(
+        "nv: the last push from here was not heard back from and is not on the ref as it was sent: catching up with the ref first (a sync), then pushing what is left"
+      );
+    }
     done.synced = sync(store, ws, author)?;
+    pushed_since(ws, &mut done.synced, heard_landed);
+    // What is left is not pushed while a file holds both versions: the push stops here.
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
     }
@@ -1118,6 +1140,8 @@ fn push_on(
       "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
     );
     done.synced = sync(store, ws, author)?;
+    // The workspace knows that push landed: no undo of this catching-up forgets it.
+    pushed_since(ws, &mut done.synced, true);
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
     }
@@ -1444,20 +1468,7 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
       // Found there, not landed now: said as such (twenty-seventh round: told "pushed", with the
       // tip the first push left, the ref having gone on since).
       // Landed now where the first never reached the server: said as pushed.
-      if let Ok(answer) = json(&answer) {
-        if given_again(&answer) {
-          done.found += count;
-        } else if how == "updated" {
-          done.updated += count;
-        } else {
-          done.rebased += count;
-        }
-        if how == "rebased" {
-          done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
-        }
-      }
-      done.contents_sent += sending.contents_sent;
-      done.large_sent += sending.large_sent;
+      said_landed(done, &answer, how, count, &sending);
       (ws.pushed, ws.seq) = (None, 0);
       if find_place(store, ws, url, name)? {
         landed_unheard(store, ws)?;
@@ -1475,7 +1486,10 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     // Noted as the workspace's own commit, where a merge was sent flattened: the one sent is on
     // no line of the workspace's, and `pending` and `restore pushed` would not know it (a review
     // of the pull request).
-    Some("updated" | "rebased") => {
+    Some(how @ ("updated" | "rebased")) => {
+      // Said as what this push did, as above: sent now and landed, or found there (thirty-second
+      // round: "nothing to push", in the command that had just landed the commit).
+      said_landed(done, &answer, how, count, &sending);
       let own = match workspace::unheard_own(ws) {
         Some(own) if holds_commit(store, ws.base, ws.pushed, own)? => own,
         _ => last,
@@ -1486,6 +1500,24 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     _ => {}
   }
   Ok(())
+}
+
+/// A push sent again that landed now, or was found landed: counted as what it is, with what it sent.
+fn said_landed(done: &mut Pushed, answer: &[u8], how: &str, count: usize, sending: &Pushed) {
+  if let Ok(answer) = json(answer) {
+    if given_again(&answer) {
+      done.found += count;
+    } else if how == "updated" {
+      done.updated += count;
+    } else {
+      done.rebased += count;
+    }
+    if how == "rebased" {
+      done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+    }
+  }
+  done.contents_sent += sending.contents_sent;
+  done.large_sent += sending.large_sent;
 }
 
 /// The furthest step on the ref an answer tells of: its position and commit.
