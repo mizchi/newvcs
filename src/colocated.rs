@@ -2082,6 +2082,7 @@ pub fn publish_step(args: &[String]) -> i32 {
       .filter(|_| code == 128)
       .and_then(|after| made_before_failing(dir, before, log_from, after, message))
       .filter(|made| changed_what_nv_gave(dir, made))
+      .filter(|made| holds_what_the_files_are(dir, made))
   } else {
     made_by_commit(dir, before, log_from, code, after.as_deref(), message)
   };
@@ -2162,6 +2163,85 @@ fn changed_what_nv_gave(dir: &Path, made: &str) -> bool {
     return false;
   };
   changed.stdout.split(|&b| b == 0).any(|path| noted.contains(&path))
+}
+
+/// Whether `made` has, at each path the publishing note says nv gave Git, what the file there is
+/// now: a commit Git made from those files and then failed after does; a hook's own commit under
+/// the same subject that made Git fail (HEAD moved under it, exit 128 as for an index Git could
+/// not write) has bytes of its own (a reviewer of the pull request).
+fn holds_what_the_files_are(dir: &Path, made: &str) -> bool {
+  let Ok(bytes) = std::fs::read(meta(dir, "git-publishing")) else { return true };
+  let noted: Vec<&[u8]> =
+    bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default().split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+  // A name the two Git commands below cannot be given one to a line: nothing more is known.
+  if noted.is_empty() || noted.iter().any(|path| path.contains(&b'\n')) {
+    return true;
+  }
+  let mut asked = Vec::new();
+  for path in &noted {
+    asked.extend_from_slice(made.as_bytes());
+    asked.push(b':');
+    asked.extend_from_slice(path);
+    asked.push(b'\n');
+  }
+  let mut check = looking(git(dir));
+  check.args(["cat-file", "--batch-check=%(objectname)"]);
+  let Some(committed) = reply_of(check, asked) else { return false };
+  let committed: Vec<Option<&[u8]>> =
+    committed.split(|&b| b == b'\n').take(noted.len()).map(|line| (!line.ends_with(b" missing")).then_some(line)).collect();
+  if committed.len() != noted.len() {
+    return false;
+  }
+  // What each file is now, as Git would store it: a file through Git's filters for its path, a
+  // link as what it points to, anything else nothing.
+  let mut on_disk: Vec<Option<Vec<u8>>> = vec![None; noted.len()];
+  let mut files = (Vec::new(), Vec::new());
+  for (at, path) in noted.iter().enumerate() {
+    let Ok(meta) = std::fs::symlink_metadata(dir.join(workspace::to_path(path))) else { continue };
+    if meta.is_file() {
+      files.0.push(at);
+      files.1.extend_from_slice(path);
+      files.1.push(b'\n');
+    } else if meta.is_symlink() {
+      let Ok(target) = std::fs::read_link(dir.join(workspace::to_path(path))) else { return false };
+      let mut hash = looking(git(dir));
+      hash.args(["hash-object", "--no-filters", "--stdin"]);
+      let Some(id) = reply_of(hash, target.into_os_string().into_encoded_bytes()) else { return false };
+      on_disk[at] = Some(id.trim_ascii_end().to_vec());
+    }
+  }
+  if !files.0.is_empty() {
+    let mut hash = looking(git(dir));
+    hash.args(["hash-object", "--stdin-paths"]);
+    let Some(ids) = reply_of(hash, files.1) else { return false };
+    let ids: Vec<&[u8]> = ids.split(|&b| b == b'\n').filter(|id| !id.is_empty()).collect();
+    if ids.len() != files.0.len() {
+      return false;
+    }
+    for (at, id) in files.0.into_iter().zip(ids) {
+      on_disk[at] = Some(id.to_vec());
+    }
+  }
+  committed.iter().zip(&on_disk).all(|(there, here)| *there == here.as_deref())
+}
+
+/// What a Git command that reads its input says, given all of `input`; nothing where it failed.
+fn reply_of(mut command: std::process::Command, input: Vec<u8>) -> Option<Vec<u8>> {
+  use std::io::Write;
+  use std::process::Stdio;
+  let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+  let mut stdin = child.stdin.take()?;
+  // SAFETY: the disposition of SIGPIPE is put back as it was once the writer is done.
+  let was = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+  // Written while the answer is read: a long one would fill the pipe the other way.
+  let writer = std::thread::spawn(move || {
+    let _ = stdin.write_all(&input);
+  });
+  let out = child.wait_with_output();
+  let _ = writer.join();
+  // SAFETY: as above.
+  unsafe { libc::signal(libc::SIGPIPE, was) };
+  out.ok().filter(|out| out.status.success()).map(|out| out.stdout)
 }
 
 /// What HEAD's log has had written since `from`, while it is still the file it was then.

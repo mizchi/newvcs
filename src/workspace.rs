@@ -460,12 +460,17 @@ impl Workspace {
   /// Point the workspace at a server's repository and ref.
   pub fn set_remote(&mut self, url: &str, name: &str) -> Result<()> {
     let elsewhere = self.remote.as_deref() != Some(url) || self.remote_ref.as_deref() != Some(name);
+    // What a push landed on the ref this workspace followed is nothing of another's: taken for the
+    // new ref's, it would hide the commit from `pending` and stand for where the workspace is
+    // there (a review of the pull request). The note names the ref it is of, and is read only
+    // while that is the workspace's; one from before notes named it is made to name it before
+    // the workspace moves, so that a kill between leaves a note of the ref it was on.
+    if elsewhere && let Some(id) = landed_apart_commit(self) {
+      note_landed_apart(self, &id)?;
+    }
     (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), None, 0);
     self.save()?;
-    // What a push landed on the ref this workspace followed is nothing of another's: kept, it
-    // would hide the commit from `pending` and stand for where the workspace is on the new ref
-    // (a review of the pull request). After the head, so that a kill between leaves the note
-    // to a workspace that asks where it stands anyway.
+    crate::limits::die_at("remote-set");
     if elsewhere {
       let _ = std::fs::remove_file(landed_apart(self));
     }
@@ -3374,10 +3379,28 @@ pub(crate) fn landed_apart(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("landed-apart")
 }
 
-/// The commit `landed_apart` names, where there is a note.
+/// The commit `landed_apart` names, where there is a note of the ref the workspace follows. A note
+/// of another names nothing here; one from before notes named their ref is of the workspace's.
 pub fn landed_apart_commit(ws: &Workspace) -> Option<Id> {
   let text = std::fs::read_to_string(landed_apart(ws)).ok()?;
-  unhex(text.trim()).and_then(|bytes| Id::try_from(bytes).ok())
+  let mut fields = text.split_whitespace();
+  let id = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())?;
+  match (fields.next(), fields.next()) {
+    (Some(url), Some(name)) if (url, name) != followed(ws) => None,
+    _ => Some(id),
+  }
+}
+
+/// Note that a push landed `id`, the last of the workspace's commits it carried, on the ref the
+/// workspace follows, and that the workspace has not caught up with it (`landed_apart`).
+pub(crate) fn note_landed_apart(ws: &Workspace, id: &Id) -> Result<()> {
+  let (url, name) = followed(ws);
+  crate::write_durable(&landed_apart(ws), format!("{} {url} {name}\n", hex(id)))
+}
+
+/// The server and the ref the workspace follows, as `landed_apart` names them.
+fn followed(ws: &Workspace) -> (&str, &str) {
+  (ws.remote.as_deref().unwrap_or("-"), ws.remote_ref.as_deref().unwrap_or("-"))
 }
 
 /// The last commit a push landed that the workspace has not caught up with, while it is among
@@ -3425,6 +3448,13 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
   let (count, last) = unheard_push(ws)?;
   let text = std::fs::read_to_string(unheard(ws)).ok()?;
   Some((count, last, text.split_whitespace().nth(2).and_then(|seq| seq.parse().ok())))
+}
+
+/// The workspace's own last commit a push not heard back from carried: the one it sent, unless a
+/// merge was sent flattened. Notes from before it was noted have none.
+pub fn unheard_own(ws: &Workspace) -> Option<Id> {
+  let text = std::fs::read_to_string(unheard(ws)).ok()?;
+  text.split_whitespace().nth(3).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())
 }
 
 /// Refused while a push of this workspace's may have landed unheard.
@@ -3627,6 +3657,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   // What was reported is forgotten only once it is recorded: a kill before that leaves the
   // report, and the paths are looked at again.
   if found.is_empty() {
+    keep_what_is_noted_ahead(ws)?;
     forget_reported(ws, seen)?;
     note_rules(ws, rules);
     if rules_moved {
@@ -3667,7 +3698,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
     }
     changes.push((path, entry));
   }
-  let carried = carried_ahead(ws, &changes);
+  let carried = carried_ahead(ws);
   let entries = carried.clone() + &index_ahead_entries(&changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
@@ -6560,7 +6591,7 @@ pub fn commit_entries_as(
   // back as that commit's (seventeenth round). What the index is to say is noted first, and taken
   // as said by whoever opens the index while the head is this commit (`load_index`).
   let ahead = ws.root.join(META).join(INDEX_AHEAD);
-  let carried = carried_ahead(ws, &index_changes);
+  let carried = carried_ahead(ws);
   crate::write_whole(&ahead, format!("{}{carried}{}", ahead_head(ws, &id, &carried), index_ahead_entries(&index_changes)))?;
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
@@ -6632,6 +6663,23 @@ fn ahead_lines(text: &str, head: Option<Id>) -> Vec<&str> {
   }
 }
 
+/// A snapshot that finds nothing new, where a snapshot killed after its head and before its index
+/// left a note of what the index is to say: the index is saved with it and the note goes, so that
+/// a head that moves on (a commit) does not leave the index from before the killed snapshot.
+/// Entries the look left in doubt are part of that: they stand only in the note until now (found
+/// hunting `a_command_killed_at_any_moment_leaves_a_workspace_that_works`). A commit's note,
+/// which also says what was staged, is left to what reads it as that (`index_ahead`).
+fn keep_what_is_noted_ahead(ws: &Workspace) -> Result<()> {
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  let Ok(text) = std::fs::read_to_string(&ahead) else { return Ok(()) };
+  if ws.index_ahead() || ahead_lines(&text, ws.head).is_empty() {
+    return Ok(());
+  }
+  ws.load_index().save()?;
+  let _ = std::fs::remove_file(&ahead);
+  Ok(())
+}
+
 /// The first line of an `index-ahead` note for `id`, with what it carried of the head's.
 fn ahead_head(ws: &Workspace, id: &Id, carried: &str) -> String {
   match ws.head {
@@ -6642,17 +6690,17 @@ fn ahead_head(ws: &Workspace, id: &Id, carried: &str) -> String {
 
 /// The lines a new `index-ahead` note keeps of the one there, while that one is still the head's
 /// and so taken as said by the index (`load_index`): its entries no look has saved to the index
-/// yet, but those of the paths that change now (a reviewer of the pull request: a second snapshot
-/// killed as the first was noted only its own, and the first's new file was forgotten).
-fn carried_ahead(ws: &Workspace, changes: &[(Vec<u8>, Option<Entry>)]) -> String {
+/// yet (a reviewer of the pull request: a second snapshot killed as the first was noted only its
+/// own, and the first's new file was forgotten). All of them, those of the paths that change now
+/// too: they are what the index is to say while the head has not moved (a reviewer of the pull
+/// request: the second snapshot's removal of the first's new file left the head before with no
+/// note of it), and the lines after them, which say what changes now, are read after them.
+fn carried_ahead(ws: &Workspace) -> String {
   let Ok(text) = std::fs::read_to_string(ws.root.join(META).join(INDEX_AHEAD)) else { return String::new() };
-  let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
   let mut kept = String::new();
   for line in ahead_lines(&text, ws.head) {
-    if line.split(' ').next().and_then(unhex).is_some_and(|path| !changing.contains(path.as_slice())) {
-      kept.push_str(line);
-      kept.push('\n');
-    }
+    kept.push_str(line);
+    kept.push('\n');
   }
   kept
 }

@@ -6926,11 +6926,12 @@ fn a_directory_made_a_file_after_a_push_that_landed_unheard_is_taken_in() {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
   }
-  let (_root, run) = two_writers("unheard-dir-file");
+  let (root, run) = two_writers("unheard-dir-file");
   assert_eq!(run("w1", "mkdir d && echo q > d/q.txt && $NV commit . q >/dev/null && $NV push . >/dev/null").0, 0);
   assert_eq!(run("w2", "$NV sync . >/dev/null && echo z > d/z.txt && $NV commit . z >/dev/null").0, 0);
   // Killed where the push was sent and its answer not yet heard: nothing after that point ran.
   assert_eq!(run("w2", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
+  assert!(root.join("w2/.nv/pushing").exists(), "killed before it heard");
   assert_eq!(
     run(
       "w1",
@@ -7018,11 +7019,12 @@ fn a_push_found_landed_by_a_sync_that_stopped_lets_the_work_be_set_aside() {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
   }
-  let (_root, run) = two_writers("unheard-unmergeable");
+  let (root, run) = two_writers("unheard-unmergeable");
   assert_eq!(run("w1", "echo x2 >> a.txt && $NV commit . w1-x >/dev/null").0, 0);
   assert_eq!(run("w2", "echo c > c.txt && $NV commit . c >/dev/null && $NV push . >/dev/null").0, 0);
   // Killed where the push was sent and its answer not yet heard: nothing after that point ran.
   assert_eq!(run("w1", "NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1").0, 137, "the push is killed where it was meant to be");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
   assert_eq!(
     run("w2", "$NV sync . >/dev/null && printf '\\0\\1binary' > b.txt && $NV commit . binary >/dev/null && $NV push . >/dev/null").0,
     0
@@ -7319,8 +7321,42 @@ fn a_file_the_ref_removed_and_edited_while_a_sync_was_cut_short_is_told_how_to_g
   assert_eq!(run("w2", "echo edited > b.txt").0, 0);
   let (code, said) = run("w2", "$NV sync .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("b.txt") && said.contains("git rm"), "{said}");
+  let line = said.lines().find(|line| line.contains("b.txt")).unwrap_or_default();
+  assert!(line.contains("`rm <path>`") && !line.contains("restore"), "{said}");
   assert_eq!(run("w2", "cat b.txt").1, "edited\n");
+  // The way it names takes the ref's: nothing is left to commit, and the file is gone.
+  assert_eq!(run("w2", "rm b.txt && $NV status . 2>/dev/null").1, "");
+  assert_eq!(run("w2", "test ! -e b.txt && $NV git status --porcelain").1, "");
+}
+
+/// A review of the pull request, after the two tests around this one: the push sent again found
+/// the flattened merge landed, and its catching up stopped at a file that does not merge. The note
+/// of what landed named the commit as it was sent, on no line of this workspace's, and `nv pending`
+/// listed the merge as not pushed. What is noted is the workspace's own commit.
+#[test]
+fn a_flattened_push_found_landed_by_a_push_sent_again_is_not_pending() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unheard-flatten-again-clash");
+  let merged = "$NV git switch -q -c side && echo s > side.txt && $NV git add side.txt && $NV git commit -qm 'on side' \
+    && $NV git switch -q main && echo m > main.txt && $NV git add main.txt && $NV git commit -qm 'on main' \
+    && $NV git merge -q side -m 'Merge side'";
+  assert_eq!(run("w1", "printf '\\0by w1' > b.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", merged).0, 0);
+  assert_eq!(
+    run("w2", "NV_DIE_AT=push-unheard $NV push . --flatten >/dev/null 2>&1").0,
+    137,
+    "the push is killed where it was meant to be"
+  );
+  assert_eq!(run("w2", "printf '\\0by w2' > b.txt && $NV git commit -qam w2").0, 0);
+  let (code, said) = run("w2", "$NV push . --flatten");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cannot be merged as text"), "{said}");
+  let (code, pending) = run("w2", "$NV pending .");
+  assert_eq!(code, 0, "{pending}");
+  assert!(pending.contains("w2") && !pending.contains("Merge side") && !pending.contains("on main"), "{pending}");
 }
 
 /// A review of the pull request: a merge pushed with `--flatten` landed on top of another writer's

@@ -4069,8 +4069,9 @@ a twin directory):
   (`a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept`); a note from
   an older build with a file's bytes and no mode made the file plain where it had been executable
   (`a_note_of_bytes_without_a_mode_keeps_the_mode_the_file_had`). A file the ref removed and the
-  writer edited, while a sync was cut short, was named with no way on; it is told that
-  `nv git rm` takes the removal
+  writer edited, while a sync was cut short, was named with no way on, and then with
+  `nv git restore`, which leaves the file; such files are named apart, with removing the file
+  as the way to take the ref's
   (`a_file_the_ref_removed_and_edited_while_a_sync_was_cut_short_is_told_how_to_go`). A push sent
   with `--flatten` and asked again after it landed unheard, rebased by the server, was not caught
   up with before the next push (`a_flattened_push_that_landed_unheard_is_caught_up_with_before_the_next`).
@@ -4085,12 +4086,32 @@ a twin directory):
   carried lines of, and those lines stand while the head is still that one
   (`a_second_snapshot_killed_before_the_head_moved_forgets_no_file`). The paths a restore checks
   against what it changes are looked up in a set, not a list.
+- From the third part of that review: a hook's own commit of nv's path under nv's subject, after
+  which the hook let Git go on, made Git fail (HEAD moved under it, exit 128, as for an index it
+  could not write) and was taken for nv's; a commit Git made and then failed after is one that
+  has, at each of nv's paths, what the file there is
+  (`a_hook_s_own_commit_that_made_git_fail_is_not_nv_s`). A second snapshot of the file the first
+  had added, killed before the head moved, left the head before with no note of that file, and
+  its removal was published as the file; a note carries every line of the one before
+  (`a_second_snapshot_of_the_same_file_killed_before_the_head_moved_forgets_nothing`). The note of
+  what landed, made by a push sent again with `--flatten`, named the commit as sent, and `nv
+  pending` listed the landed merge when the catching up stopped; the note of a push not heard
+  back from names the workspace's own last commit too
+  (`a_flattened_push_found_landed_by_a_push_sent_again_is_not_pending`). `nv remote` killed after
+  the workspace followed the new ref and before the note of what landed on the old one went left
+  that note to hide the commit on the new one; the note names the ref it is of
+  (`what_landed_on_one_ref_is_not_taken_as_pushed_to_another_after_a_kill`). Two tests of pushes
+  killed unheard now check the note of the push is there.
 - Not reproduced on this build: `nv commit` printing the id of a developer's commit made at the
   same moment (900 tries, none), and Git's index lock left by a killed `nv commit` (12 kills,
   none). A `merge=union` path that both sides left a line of untouched in can have it twice:
   that is Git's union rule, and Git does it too.
-- `a_command_killed_at_any_moment_leaves_a_workspace_that_works` fails now and then when the whole
-  of `tests/agent.rs` runs (twice in four runs with the binary from before these changes, once
-  in three after): `status --unrecorded` lists the two files the loop wrote, after the snapshot
-  and commit that should have taken them. Alone it passed nineteen times. Not found yet; written
-  down in `docs/limitations.md`.
+- `a_command_killed_at_any_moment_leaves_a_workspace_that_works` failed now and then (5 of 25
+  runs of its loop alone, 8 at once, on a 4-core Linux VM): a snapshot killed after its head and
+  before its index left the note of what the index is to say, the next snapshot found nothing
+  new, kept the note, and left in doubt the entries it read in the same instant they were
+  written, so they stood only in the note. The commit moved the head off the snapshot the note
+  is for, and the index was the one from before the killed snapshot: `status` called the files
+  changed. A snapshot that finds nothing new now saves the index with the note and lets the note
+  go (`a_commit_after_a_killed_snapshot_and_nothing_new_leaves_nothing_changed`); 0 of 40 runs
+  failed after.

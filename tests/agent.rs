@@ -3055,6 +3055,38 @@ fn a_second_snapshot_killed_before_the_head_moved_forgets_no_file() {
   assert_eq!(ok(&dir, "$NV status ."), "");
 }
 
+/// A reviewer of the pull request, after the test above: the second snapshot changed the file the
+/// first had added (its removal), and the note it wrote kept nothing of the first's for that path.
+/// Killed before the head moved, the head was still the first snapshot, which has the file, and
+/// the index knew nothing of it: its removal was never seen, and the commit published it.
+#[test]
+fn a_second_snapshot_of_the_same_file_killed_before_the_head_moved_forgets_nothing() {
+  let dir = workspace("killed-before-head-same");
+  let (code, said) = code_of(&dir, "echo xxxx > xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-head-saved $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  let (code, said) = code_of(&dir, "rm xxxx && $NV record . xxxx && NV_DIE_AT=snapshot-ahead-noted $NV snapshot . --recorded");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "$NV commit . three >/dev/null");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+  assert_eq!(ok(&dir, "$NV status ."), "");
+}
+
+/// Found hunting `a_command_killed_at_any_moment_leaves_a_workspace_that_works`: a snapshot killed
+/// after its head and before its index left the note of what the index is to say; the next
+/// snapshot found nothing new and kept the note, and the commit then moved the head off the
+/// commit the note is for. The index was the one from before the killed snapshot, and `status`
+/// called the files it had recorded changed.
+#[test]
+fn a_commit_after_a_killed_snapshot_and_nothing_new_leaves_nothing_changed() {
+  let dir = workspace("killed-then-nothing");
+  let (code, said) = code_of(&dir, "echo a2 >> a.txt && NV_DIE_AT=snapshot-head-saved $NV snapshot .");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, "$NV snapshot . && $NV commit . after >/dev/null");
+  assert_eq!(ok(&dir, "$NV status . --unrecorded 2>/dev/null"), "");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "");
+  assert!(!dir.join(".nv/index-ahead").exists(), "the note outlived the head it was for");
+}
+
 /// A reviewer of the pull request: what a restore checks for conflict markers was read through a
 /// link. One to a FIFO waited for ever; one to `/dev/zero` grew until memory ran out. A link is
 /// looked at as a link.
@@ -3146,6 +3178,21 @@ fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another() {
   let pending = ok(&dir, "$NV pending .");
   assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
   assert!(!dir.join(".nv/landed-apart").exists());
+}
+
+/// A review of the pull request, after the test above: killed once the workspace followed the new
+/// ref and before the note went, the note of what landed on the old one hid the commit from
+/// `pending` on the new one. The note names the ref it is of.
+#[test]
+fn what_landed_on_one_ref_is_not_taken_as_pushed_to_another_after_a_kill() {
+  let dir = workspace("landed-other-ref-killed");
+  ok(&dir, "echo c > c.txt && $NV commit . c >/dev/null");
+  ok(&dir, "awk '/^base /{print $2}' .nv/workspace > .nv/landed-apart");
+  assert!(ok(&dir, "$NV pending .").contains("nothing committed here"), "the note stands for what landed");
+  let (code, said) = code_of(&dir, "NV_DIE_AT=remote-set $NV remote . http://127.0.0.1:9/o/elsewhere main");
+  assert_eq!(code, 137, "killed where it was meant to be: {said}");
+  let pending = ok(&dir, "$NV pending .");
+  assert!(pending.contains("  c  ") || pending.contains(" c "), "{pending}");
 }
 
 /// A review of the pull request: a file saved while a restore was writing was kept before it was

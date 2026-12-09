@@ -970,7 +970,7 @@ fn push_on(
   // The last push landed and did not catch up: it catches up now, as that push would have, and
   // pushes what is left (twenty-fourth round: sent again, the commit that had landed met itself
   // on the ref, and the push was refused for the workspace's own file).
-  if known && workspace::landed_apart(ws).exists() {
+  if known && workspace::landed_apart_commit(ws).is_some() {
     eprintln!(
       "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
     );
@@ -1070,7 +1070,9 @@ fn push_on(
   // On the disk before the push is sent: a machine that goes down while the push lands must not
   // come up without it, taking the commits for ones not pushed (`formal/crash`).
   store.durable()?;
-  crate::write_durable(&workspace::unheard(ws), format!("{} {} {}\n", chain.len(), hex(&last), ws.seq))?;
+  // And the workspace's own last commit, which is the one sent unless a merge was flattened.
+  let own = ws.base.map_or("-".to_string(), |id| hex(&id));
+  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
@@ -1206,7 +1208,7 @@ fn push_on(
       // What landed is known as pushed, until a catching up takes it in: before the note of the
       // push goes, so that a kill between leaves the push to be asked about again.
       if let Some(last) = ws.base {
-        crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
+        workspace::note_landed_apart(ws, &last)?;
       }
       heard();
     }
@@ -1304,8 +1306,15 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     // up first, as a sync knows its own commits by what they are, and that catching up takes the
     // note away (a review of the pull request: forgotten, the landed merge was sent again with
     // what followed it, and met itself on the ref). The note first, then the other goes.
+    // Noted as the workspace's own commit, where a merge was sent flattened: the one sent is on
+    // no line of the workspace's, and `pending` and `restore pushed` would not know it (a review
+    // of the pull request).
     Some("updated" | "rebased") => {
-      crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&last)))?;
+      let own = match workspace::unheard_own(ws) {
+        Some(own) if holds_commit(store, ws.base, ws.pushed, own)? => own,
+        _ => last,
+      };
+      workspace::note_landed_apart(ws, &own)?;
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
     _ => {}
@@ -1483,6 +1492,8 @@ pub struct Synced {
   /// Files changed here while an arrival was cut short that cannot be merged with what it brings:
   /// left as they are on disk, on top of what arrived, as changes not committed.
   pub stood_over: Vec<String>,
+  /// Of those, the ones the ref removed: taking the ref's is removing the file.
+  pub stood_over_removed: Vec<String>,
 }
 
 impl Synced {
@@ -1509,6 +1520,7 @@ impl Synced {
     all.unstaged.extend(self.unstaged);
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
     all.stood_over.extend(self.stood_over);
+    all.stood_over_removed.extend(self.stood_over_removed);
     all
   }
 }
@@ -1521,8 +1533,8 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   let synced = sync_on(store, ws, author, &mut finished)?;
   // Caught up: what a push landed apart from the workspace is in it now.
   if synced.conflicts.is_empty()
-    && workspace::landed_apart(ws).exists()
-    && workspace::pending_of(store, ws.base, ws.pushed, ws.start)?.iter().all(|(id, _)| Some(*id) != workspace::landed_apart_commit(ws))
+    && let Some(landed) = workspace::landed_apart_commit(ws)
+    && workspace::pending_of(store, ws.base, ws.pushed, ws.start)?.iter().all(|(id, _)| *id != landed)
   {
     let _ = std::fs::remove_file(workspace::landed_apart(ws));
   }
@@ -2768,10 +2780,10 @@ fn arrive_from(
         outcome.insert(path.clone(), Outcome::Pending(*now));
         // Where the ref removed it, taking the ref's is removing it: `restore` would put back the
         // index and leave the file (a review of the pull request).
-        done.stood_over.push(match new {
-          None => format!("{} (removed on the ref: `nv git rm <path>` takes that)", name(path)),
-          Some(_) => name(path),
-        });
+        match new {
+          None => done.stood_over_removed.push(name(path)),
+          Some(_) => done.stood_over.push(name(path)),
+        }
       } else {
         clash.push(name(path));
       }
@@ -3452,7 +3464,7 @@ fn landed_though_refused(ws: &Workspace, resuming: bool, own_landed: Option<(Id,
     && let Some((own, on_ref, count)) = own_landed
     && (count >= sent || own == last || on_ref == last)
   {
-    crate::write_durable(&workspace::landed_apart(ws), format!("{}\n", hex(&own)))?;
+    workspace::note_landed_apart(ws, &own)?;
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(())

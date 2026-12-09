@@ -235,7 +235,13 @@ fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
 #[test]
 fn a_link_to_a_directory_with_names_that_fold_together_is_refused() {
   let dir = two_repositories("folded-twins");
-  ok(&dir, "cd lib && mkdir -p src/deep/x && echo a > src/deep/x/Case && echo b > src/deep/x/case && git add -A && git commit -q -m twins");
+  // Made in Git's index, not on disk: a file system that folds case (macOS) keeps one of the two.
+  ok(
+    &dir,
+    "cd lib && a=$(echo a | git hash-object -w --stdin) && b=$(echo b | git hash-object -w --stdin) \
+     && git update-index --add --cacheinfo 100644,$a,src/deep/x/Case --cacheinfo 100644,$b,src/deep/x/case \
+     && git commit -q -m twins && git ls-tree -r --name-only HEAD | grep -c 'src/deep/x/' | grep -qx 2",
+  );
   ok(&dir, "$NV import lib store >/dev/null && $NV name store /mizchi/lib $(git -C lib rev-parse HEAD)");
   let before = ok(&dir, "cd work && $NV git rev-parse HEAD");
   let out = sh(&dir, "cd work && $NV link . vendor/lib /mizchi/lib src");
