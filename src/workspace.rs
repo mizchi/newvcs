@@ -1063,8 +1063,20 @@ fn process_gone(pid: u32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
   pid != std::process::id()
     && i32::try_from(pid).is_ok_and(|pid| {
-      pid > 0 && unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+      pid > 0
+        && ((unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+          || process_ended(pid))
     })
+}
+
+/// Whether a process that is still there has ended, and waits only to be reaped: a zombie holds
+/// nothing and does nothing more (thirtieth round: forks killed with their parent, orphans nothing
+/// on the machine reaped, kept what they left beside their target for ever). Read from `/proc`
+/// where there is one; elsewhere a process that is there is taken to be running.
+fn process_ended(pid: i32) -> bool {
+  let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+  // The state follows the name, which is in parentheses and may hold anything, the last `)` ends it.
+  stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with(['Z', 'X']))
 }
 
 fn shared_dirs(files_dir: &Path) -> Result<()> {

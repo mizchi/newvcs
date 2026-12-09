@@ -3310,3 +3310,47 @@ fn waiting_unwatched_says_what_on_disk_is_not_recorded() {
   assert!(!waited.contains("is committed"), "{waited}");
   assert!(waited.contains("not recorded") && waited.contains("M a.txt") && waited.contains("nv snapshot"), "{waited}");
 }
+
+/// Thirtieth round: forks killed while they copied left `.<name>.nv-fork-<pid>` beside the target,
+/// and the next fork there, to the same name, left them all, a partial copy of the build output in
+/// each. Their processes were dead, but not yet reaped (a parent killed with them, and nothing at
+/// the top of the machine to reap orphans): a process that has ended is gone, whoever has yet to
+/// hear of it. One that is running keeps what it is making.
+#[test]
+fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
+  let dir = workspace("fork-zombie");
+  let parent = dir.parent().unwrap().to_path_buf();
+  let copy = parent.join("fork-zombie-copy");
+  let _ = std::fs::remove_dir_all(&copy);
+  // A process that has ended and that this test does not reap yet.
+  let mut ended = std::process::Command::new("true").spawn().unwrap();
+  let pid = ended.id();
+  let dead = parent.join(format!(".fork-zombie-copy.nv-fork-{pid}"));
+  // And one that is running.
+  let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+  let alive = parent.join(format!(".fork-zombie-copy.nv-fork-{}", running.id()));
+  for left in [&dead, &alive] {
+    std::fs::create_dir_all(left.join("files/target")).unwrap();
+    std::fs::write(left.join("forking"), "a fork of somewhere\n").unwrap();
+    std::fs::write(left.join("files/target/obj.o"), "half a copy").unwrap();
+  }
+  // Ended, as far as the file system of processes says.
+  for _ in 0..1000 {
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    if !cfg!(target_os = "linux") || state.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')) {
+      break;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+  }
+  ok(&dir, "$NV fork . ../fork-zombie-copy >/dev/null");
+  let dead_left = dead.exists();
+  let alive_left = alive.exists();
+  let _ = ended.wait();
+  let _ = running.kill();
+  let _ = running.wait();
+  let _ = std::fs::remove_dir_all(&alive);
+  let _ = std::fs::remove_dir_all(&dead);
+  let _ = std::fs::remove_dir_all(&copy);
+  assert!(!dead_left, "what a fork that ended left is cleared by the next");
+  assert!(alive_left, "what a fork still running is making is left to it");
+}
