@@ -139,6 +139,7 @@
 138-a-staged-file-moved-under-new-rules.sh
 139-a-staged-file-refreshed-before-its-rule-goes.sh
 140-values-git-cannot-read.sh
+141-untracked-files-as-a-boolean.sh
 142-a-merge-says-what-it-is-told-to.sh
 143-init-reads-the-configuration-of-what-it-makes.sh
 144-a-form-feed-is-no-blank.sh
