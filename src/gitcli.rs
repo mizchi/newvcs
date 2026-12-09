@@ -3946,13 +3946,30 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if !theirs.is_empty() {
     let known = unhex(&theirs).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid));
     was = known;
+    // In Git's words, quiet or not: a commit there that is not here is to be fetched first, and
+    // one here that this branch is not on is one it is behind (thirty-second round's twin: nv's
+    // own words, once `push` said what it moved).
     if !known.is_some_and(|theirs| ancestors(&mut repo.store, head).is_ok_and(|a| a.contains(&theirs))) {
-      return fatal(
-        1,
-        format!(
-          "error: failed to push some refs\nhint: Updates were rejected because the remote contains work that you do not have locally: fetch first ({branch})"
+      let (why, advice, hint) = match known {
+        None => (
+          "fetch first",
+          "pushFetchFirst",
+          "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
         ),
-      );
+        Some(_) => (
+          "non-fast-forward",
+          "pushNonFFCurrent",
+          "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
+        ),
+      };
+      let to = origin.display();
+      let summary = 2 * abbrev() + 3;
+      let mut said =
+        format!("To {to}\n ! {:<summary$} {branch} -> {branch} ({why})\nerror: failed to push some refs to '{to}'", "[rejected]");
+      if advised(&repo, "pushUpdateRejected") && advised(&repo, advice) {
+        said.push_str(&format!("\n{hint}\nhint: See the 'Note about fast-forwards' in 'git push --help' for details."));
+      }
+      return fatal(1, said);
     }
   }
   crate::git::export(&mut repo.store, &head, &origin, &format!("refs/heads/{branch}"))?;

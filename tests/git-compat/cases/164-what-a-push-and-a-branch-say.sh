@@ -23,3 +23,12 @@ git switch -c y origin/dev 2>/dev/null; echo "switch -c: $?"
 git checkout -q main 2>&1
 git branch -d x 2>&1; echo "branch -d: $?"
 "$REAL_GIT" -C ../origin for-each-ref --format='%(refname) %(objectname:short)'
+# Refused, in Git's words, quiet or not: work there that is not here, then work here is behind.
+(cd ../src && "$REAL_GIT" pull -q ../origin main && echo n > n && "$REAL_GIT" add n && "$REAL_GIT" commit -q -m n && "$REAL_GIT" push -q ../origin main) || exit 99
+git push 2>&1 | sed "s|$top|TOP|"
+git push -q 2>&1 | sed "s|$top|TOP|"
+git fetch -q
+git push 2>&1 | sed "s|$top|TOP|"
+git config advice.pushNonFFCurrent false
+git push 2>&1 | sed "s|$top|TOP|"
+git push; echo "push: $?"
