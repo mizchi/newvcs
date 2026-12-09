@@ -2864,6 +2864,25 @@ chmod +x .git/hooks/post-commit"#,
   assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
 }
 
+/// Thirtieth round: where a pre-commit hook commits nv's change itself, nv brought Git's index up
+/// to that commit with a reset that wrote ORIG_HEAD over what a merge had left there. Git's own
+/// commit leaves ORIG_HEAD alone.
+#[test]
+fn a_commit_a_hook_made_leaves_orig_head_alone() {
+  let dir = adopted("orig-head");
+  ok(&dir, "git switch -q -c side && echo s > s && git add s && git commit -qm side && git switch -q main");
+  ok(&dir, "echo m >> a.txt && git commit -qam main2 && git merge -q --no-edit side");
+  let orig = ok(&dir, "git rev-parse ORIG_HEAD");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\n[ -n \"$HOOK_IN\" ] && exit 0\\nexport HOOK_IN=1\\ngit commit -q --no-verify -m hook >/dev/null 2>&1\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  let _ = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "hook");
+  assert_eq!(ok(&dir, "git rev-parse ORIG_HEAD"), orig);
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
 /// Thirtieth round: with `GIT_LITERAL_PATHSPECS` (or one of the other variables that say how
 /// every pathspec is read) in the environment, `nv commit` of a new file failed: "git
 /// check-ignore did not answer". nv's own Git does not take them on; the commit's hooks do.

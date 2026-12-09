@@ -2789,11 +2789,11 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
     command.args(["reset", "-q"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     command
   };
-  if whole && target == "HEAD" {
-    let done = reset().status();
-    crate::limits::trace_step(&format!("index up: reset {done:?}"));
-  } else if whole {
-    // Not where Git is: HEAD stays where the hook put it, as it does after Git's own commit.
+  if whole {
+    // Of paths, and so of the index alone: a reset with none writes ORIG_HEAD as well, which a
+    // `git reset --hard ORIG_HEAD` then takes back to the wrong commit (thirtieth round: the one
+    // a merge had left, which Git's own commit leaves alone). Where HEAD is not the target, it
+    // stays where the hook put it, as it does after Git's own commit.
     let done = reset().args([target, "--", "."]).status();
     crate::limits::trace_step(&format!("index up: reset to {target} {done:?}"));
   } else {
