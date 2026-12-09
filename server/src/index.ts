@@ -292,8 +292,8 @@ const PAGE = 1 << 20;
 
 const encoder = new TextEncoder();
 const HEX = encoder.encode("0123456789abcdef");
-/// How many bytes of a commit are written out as hex at a time.
-const HEX_CHUNK = 256 << 10;
+/// How many bytes of a commit are written out as hex at a time: half a piece of an answer.
+const HEX_CHUNK = 128 << 10;
 
 /// A commit of a ref's history as an answer writes it: `{"seq":N,"id":"…","bytes":"…"}`, or with
 /// no bytes where the asker has them (it sent them), in parts made as they are taken.
@@ -388,37 +388,142 @@ async function* logJson(repo: DurableObjectStub<Repo>, ref: string, after: numbe
   yield encoder.encode("]");
 }
 
-/// How many bytes a stream of small parts gathers before it hands them on: a part for each commit
-/// of 20,000 made an answer take twice as long on `cf dev`.
-const GATHER = 64 << 10;
+/// How many bytes an answer hands the runtime at a time: small parts are gathered into one (a part
+/// for each commit of 20,000 made an answer take twice as long on `cf dev`), and a large one is
+/// cut. The runtime asks for the next only once it has sent this one on, so that an asker that
+/// stops reading holds this much of its answer in the runtime, not what the answer was made of
+/// (round 30: twenty readers that read 64 KB of a content of 16 MiB and stopped held 493 MB more
+/// of `workerd`, each content handed over as one value).
+const PIECE = 256 << 10;
 
-/// A stream of these parts, made as it is read, small ones handed on together.
-function streamOf(parts: AsyncIterator<Uint8Array>): ReadableStream<Uint8Array> {
+/// How long an answer waits for its asker to take the next piece before it is given up on: what it
+/// holds is let go of, and what it waits for (the bucket, a turn to unpack) is given back. A client
+/// reads an answer whole as it comes (`src/limits.rs`: it gives up on one where no byte moved for
+/// 60 s itself).
+const READER_IDLE_MS = 20_000;
+
+/// A stream of these parts, made a piece at a time as it is read. `holding`, where an answer holds
+/// contents unpacked, is told each time the asker takes a piece, and let go of once the stream is
+/// read to its end, fails, is cancelled or is given up on.
+function streamOf(parts: AsyncIterator<Uint8Array>, holding?: Holding): ReadableStream<Uint8Array> {
+  // What is left of a part past the last piece.
+  let rest: Uint8Array | null = null;
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(idle);
+    rest = null;
+    holding?.end();
+  };
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
-        const gathered: Uint8Array[] = [];
-        let size = 0;
-        while (size < GATHER) {
-          const { value, done } = await parts.next();
-          if (done) break;
-          gathered.push(value);
-          size += value.length;
+        clearTimeout(idle);
+        holding?.touch();
+        try {
+          const piece = new Uint8Array(PIECE);
+          let size = 0;
+          while (size < PIECE) {
+            let part: Uint8Array | null = rest;
+            rest = null;
+            if (!part) {
+              const { value, done } = await parts.next();
+              if (done) break;
+              part = value;
+            }
+            const n = Math.min(part.length, PIECE - size);
+            piece.set(n === part.length ? part : part.subarray(0, n), size);
+            size += n;
+            if (n < part.length) rest = part.subarray(n);
+          }
+          if (size > 0) controller.enqueue(size === PIECE ? piece : piece.slice(0, size));
+          if (size < PIECE) {
+            controller.close();
+            return end();
+          }
+        } catch (error) {
+          end();
+          throw error;
         }
-        if (gathered.length === 1) controller.enqueue(gathered[0]!);
-        else if (gathered.length > 1) {
-          const out = new Uint8Array(size);
-          gathered.reduce((at, part) => (out.set(part, at), at + part.length), 0);
-          controller.enqueue(out);
-        }
-        if (size < GATHER) controller.close();
+        holding?.touch();
+        idle = setTimeout(() => {
+          controller.error(new Error("the asker stopped reading"));
+          end();
+          void parts.return?.(undefined)?.catch(() => {});
+        }, READER_IDLE_MS);
+        // Not what keeps a test's process going.
+        (idle as { unref?: () => void }).unref?.();
       },
       async cancel() {
+        end();
         await parts.return?.(undefined);
       },
     },
     { highWaterMark: 0 },
   );
+}
+
+/// How many bytes of contents unpacked the answers being made in one isolate hold at once, and how
+/// long one waits for its turn before it is refused (503): a content kept as a zstd frame of a few
+/// hundred bytes may be 16 MiB unpacked, held until its asker has taken all of it. It cannot be
+/// unpacked a piece at a time for less: a frame may refer back across all it holds. Twenty readers
+/// that read a little and stopped held twenty such (round 30), where a deployed Worker has 128 MB.
+const UNPACKED_HELD_MAX = 32 << 20;
+const UNPACKED_WAIT_MS = 30_000;
+
+/// Not served now, for want of memory: asked again later, it may be.
+class Busy extends Error {}
+
+/// The answers of this isolate that hold contents unpacked.
+const holdings = new Set<Holding>();
+
+/// What one answer holds of contents unpacked. It is believed while its asker reads: one whose
+/// stream the runtime let go of without a word (no read to the end, no cancel, no clock of its own
+/// left to fire, as where a request's clocks go with it) is not held against the others for longer
+/// than an asker that stopped would be. The tests' runtime never does that, so they do not show it.
+class Holding {
+  bytes = 0;
+  seen = Date.now();
+  touch(): void {
+    this.seen = Date.now();
+  }
+  /// A turn to hold `bytes` more, waited for. One content is always let through where nothing
+  /// else is held.
+  async take(bytes: number): Promise<void> {
+    const until = Date.now() + UNPACKED_WAIT_MS;
+    for (;;) {
+      const held = heldUnpacked();
+      if (held === 0 || held + bytes <= UNPACKED_HELD_MAX) break;
+      if (Date.now() >= until) throw new Busy("the server is handing over as many contents unpacked as it holds at once: ask again, or for them as kept (`z=1`)");
+      // Each waits on a clock of its own: a promise of one request settled by another is not one
+      // `workerd` lets go on.
+      await new Promise((wake) => setTimeout(wake, 25));
+    }
+    this.bytes += bytes;
+    this.touch();
+    holdings.add(this);
+  }
+  give(bytes: number): void {
+    this.bytes = Math.max(0, this.bytes - bytes);
+    if (this.bytes === 0) holdings.delete(this);
+  }
+  end(): void {
+    this.bytes = 0;
+    holdings.delete(this);
+  }
+}
+
+/// How many bytes the answers of this isolate hold unpacked, of those still read.
+function heldUnpacked(): number {
+  const now = Date.now();
+  let held = 0;
+  for (const h of holdings) {
+    if (now - h.seen > READER_IDLE_MS + 5_000) holdings.delete(h);
+    else held += h.bytes;
+  }
+  return held;
 }
 
 /// An answer that carries commits, made as it is read. With `inline` (a number of bytes), frames:
@@ -552,8 +657,8 @@ function runsOf(found: Placed[]): Run[] {
 /// Contents kept in packs, read from the bucket a span of a pack at a time, a few reads ahead, and
 /// handed on one at a time: as id and bytes in turn. To a client that takes frames (`z`), a
 /// content kept as one goes as it is kept, and how many bytes it holds after its id; to any other,
-/// as the content it holds, unpacked only when it is its turn to go.
-async function* keptContents(env: Env, found: Placed[], z: boolean): AsyncGenerator<Uint8Array> {
+/// as the content it holds, unpacked only when it is its turn to go (`holding`, of the answer).
+async function* keptContents(env: Env, found: Placed[], z: boolean, holding = new Holding()): AsyncGenerator<Uint8Array> {
   const runs = runsOf(found);
   const reading: { run: Run; bytes: Promise<Uint8Array> }[] = [];
   let next = 0;
@@ -587,8 +692,14 @@ async function* keptContents(env: Env, found: Placed[], z: boolean): AsyncGenera
         yield c.id;
         yield stored;
       } else if (!z) {
-        yield c.id;
-        yield contentOf(c, stored);
+        // Its turn to be unpacked, given back once it has all been taken.
+        await holding.take(c.raw);
+        try {
+          yield c.id;
+          yield contentOf(c, stored);
+        } finally {
+          holding.give(c.raw);
+        }
       } else {
         const name = new Uint8Array(36);
         name.set(c.id);
@@ -653,29 +764,20 @@ async function readPacked(env: Env, found: Placed[], z: boolean): Promise<Uint8A
 }
 
 /// An answer of frames, made as it is read: `head` if there is one, then each of `parts`. Nothing
-/// is made before the asker reads, and no more than a part ahead of what it read.
-function streamedFrames(head: Uint8Array | null, parts: AsyncIterator<Uint8Array>): ReadableStream<Uint8Array> {
-  const length = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
-  let started = head === null;
-  return new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        if (!started) {
-          started = true;
-          controller.enqueue(framed([head!]));
-          return;
-        }
-        const { value, done } = await parts.next();
-        if (done) return controller.close();
-        controller.enqueue(length(value.length));
-        controller.enqueue(value);
-      },
-      async cancel() {
-        await parts.return?.(undefined);
-      },
-    },
-    { highWaterMark: 0 },
-  );
+/// is made before the asker reads, and no more than a piece ahead of what it read.
+function streamedFrames(head: Uint8Array | null, parts: AsyncIterator<Uint8Array>, holding?: Holding): ReadableStream<Uint8Array> {
+  async function* frames(): AsyncGenerator<Uint8Array> {
+    try {
+      if (head) yield framed([head]);
+      for (let part = await parts.next(); !part.done; part = await parts.next()) {
+        yield new Uint8Array(new Uint32Array([part.value.length]).buffer);
+        yield part.value;
+      }
+    } finally {
+      await parts.return?.(undefined);
+    }
+  }
+  return streamOf(frames(), holding);
 }
 
 /// The contents the commits `since` a position name, to be handed over with them, up to `budget`
@@ -1423,7 +1525,8 @@ export default {
           const direct = found.filter((c) => !c.pack).map((c) => hex(c.id));
           // Read and handed over as the asker reads: not unpacked, nor held, all at once.
           const head = new TextEncoder().encode(JSON.stringify(frames_ ? { direct, z: true } : { direct }));
-          return new Response(streamedFrames(head, keptContents(env, found, frames_)));
+          const holding = new Holding();
+          return new Response(streamedFrames(head, keptContents(env, found, frames_, holding), holding));
         }
         return json({ error: `unknown operation ${what}` }, 404);
       }
@@ -1470,12 +1573,31 @@ export default {
         const [placed] = await repo.where([id]);
         if (!placed || (await repo.trees([id])).size > 0) return json({ error: "no such object" }, 404);
         if (placed.length === 0) return new Response(new Uint8Array());
-        const object = placed.pack
-          ? await env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } })
-          : await env.OBJECTS.get(key);
-        if (!object) return json({ error: "no such object" }, 404);
-        // Asked for by itself, a content is what it is, however it is kept.
-        return placed.raw === undefined ? new Response(object.body) : new Response(contentOf(placed, new Uint8Array(await object.arrayBuffer())));
+        const get = () =>
+          placed.pack ? env.OBJECTS.get(`packs/${hex(placed.pack)}`, { range: { offset: placed.at, length: placed.length } }) : env.OBJECTS.get(key);
+        if (placed.raw === undefined) {
+          const object = await get();
+          return object ? new Response(object.body) : json({ error: "no such object" }, 404);
+        }
+        // Asked for by itself, a content is what it is, however it is kept: one kept as a frame is
+        // unpacked in its turn, and handed over a piece at a time as it is read.
+        const raw = placed.raw;
+        const holding = new Holding();
+        await holding.take(raw);
+        try {
+          const object = await get();
+          if (!object) return (holding.end(), json({ error: "no such object" }, 404));
+          let content: Uint8Array | null = contentOf(placed, new Uint8Array(await object.arrayBuffer()));
+          async function* whole() {
+            const bytes = content!;
+            content = null;
+            yield bytes;
+          }
+          return new Response(streamOf(whole(), holding).pipeThrough(new FixedLengthStream(raw)));
+        } catch (error) {
+          holding.end();
+          throw error;
+        }
       }
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       if (what === "since") {
@@ -1514,6 +1636,7 @@ export default {
       return json({ error: `unknown operation ${what}` }, 404);
     } catch (error) {
       if (error instanceof BodyRefused) return json({ error: error.message }, error.status);
+      if (error instanceof Busy) return new Response(JSON.stringify({ error: error.message }), { status: 503, headers: { "content-type": "application/json", "retry-after": "5" } });
       // Refused by the repository itself, in the step that would have written: the error crosses
       // to here as its message.
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);

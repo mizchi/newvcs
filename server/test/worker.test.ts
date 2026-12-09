@@ -544,3 +544,102 @@ test("an adoption takes over what the repository it names has, in parts, and nam
   const fetched = frames(new Uint8Array(await (await ask("/o/t/fetch/objects", { method: "POST", body: [theirs[1]!, theirs[theirs.length - 1]!].map((c) => hex(blobIdOf(c))).join("\n") })).arrayBuffer()));
   assert.deepEqual(fetched.slice(1).filter((_, i) => i % 2 === 1).map((b) => new TextDecoder().decode(b)), ["content 2\n", `content ${n - 2}\n`]);
 });
+
+/// A repository of contents of 16 MiB each, pushed as zstd frames of a few hundred bytes.
+async function framedContents(ask: ReturnType<typeof server>["ask"], n: number): Promise<{ ids: Uint8Array[]; tip: Uint8Array }> {
+  const ids: Uint8Array[] = [];
+  let parent: Uint8Array | null = null;
+  for (let i = 0; i < n; i++) {
+    const bytes = new Uint8Array(16 * 1024 * 1024).fill(0x5a);
+    bytes.set(text(`content ${i} `));
+    const c = commit(parent, [[`f${i}`, bytes]]);
+    const sent = cat(Uint8Array.of(1), u32(bytes.length), new Uint8Array(zstdCompressSync(bytes)));
+    const pushed = await ask(`/o/r/push/main?after=${i}&z=1`, { method: "POST", body: frame(c, sent) });
+    assert.equal(pushed.status, 200, await pushed.clone().text());
+    ids.push(blobIdOf(bytes));
+    parent = idOf(c);
+  }
+  return { ids, tip: parent! };
+}
+
+test("an answer is handed over in pieces of 256 KiB at most, each made as it is asked for", async () => {
+  // Round 30: readers that read 64 KB and stopped held the server's memory: 20 of a content of
+  // 16 MiB kept compressed, 493 MB more of `workerd`; 8 of a `since` of 16 MiB of commits, 174 MB.
+  // A content went to the runtime as one value, and a commit as parts of 512 KB of hex.
+  const { ask } = server();
+  const { ids: [id], tip } = await framedContents(ask, 1);
+  const big = encode({ parents: [tip], rest: said("big ".padEnd(2 * 1024 * 1024, "x")), changes: [] });
+  assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(big) })).status, 200);
+  for (const [what, init] of [
+    [`objects/${hex(id!)}`, {}],
+    ["fetch/objects", { method: "POST", body: hex(id!) }],
+    ["since/main?after=0", {}],
+    ["since/main?after=0&inline=1048576", {}],
+    ["log/main?after=-1", {}],
+  ] as const) {
+    const answer = await ask(`/o/r/${what}`, init);
+    assert.equal(answer.status, 200, what);
+    const reader = answer.body!.getReader();
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      assert.ok(value.length <= 256 * 1024, `${what}: a piece of ${value.length} bytes`);
+      size += value.length;
+    }
+    assert.ok(size > 0, what);
+  }
+});
+
+test("what answers hold of contents unpacked at once is bounded, and one waits until another is read", async () => {
+  // Round 30: each answer that handed over a content kept compressed unpacked it whole and held it
+  // until its reader had read it: 20 readers that stopped held 20 contents of 16 MiB.
+  const { ask } = server();
+  const { ids } = await framedContents(ask, 3);
+  // Two readers that take a piece each and stop.
+  const stalled: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  const firsts: number[] = [];
+  for (const id of ids.slice(0, 2)) {
+    const answer = await ask(`/o/r/objects/${hex(id)}`);
+    assert.equal(answer.status, 200);
+    const reader = answer.body!.getReader();
+    firsts.push((await reader.read()).value!.length);
+    stalled.push(reader);
+  }
+  // A third waits while they hold theirs.
+  let answered = false;
+  const third = ask(`/o/r/objects/${hex(ids[2]!)}`).then((answer) => ((answered = true), answer));
+  await new Promise((done) => setTimeout(done, 300));
+  assert.equal(answered, false, "a third content was unpacked while two readers held theirs");
+  // One goes away: the third is handed over, whole.
+  await stalled[0]!.cancel();
+  const answer = await third;
+  assert.equal(answer.status, 200);
+  const bytes = new Uint8Array(await answer.arrayBuffer());
+  assert.equal(hex(blobIdOf(bytes)), hex(ids[2]!));
+  // And the other, read to its end, is whole too.
+  let size = firsts[1]!;
+  for (let r = await stalled[1]!.read(); !r.done; r = await stalled[1]!.read()) size += r.value.length;
+  assert.equal(size, 16 * 1024 * 1024);
+});
+
+test("an asker that stops reading is given up on before one that waits for its turn is refused", async () => {
+  // Round 30: a reader that stopped held what its answer was made of as long as it held the
+  // connection. Two that never read on would otherwise keep a third waiting until it is refused.
+  const { ask } = server();
+  const { ids } = await framedContents(ask, 3);
+  const stalled: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  for (const id of ids.slice(0, 2)) {
+    const reader = (await ask(`/o/r/objects/${hex(id)}`)).body!.getReader();
+    await reader.read();
+    stalled.push(reader);
+  }
+  const started = Date.now();
+  const answer = await ask(`/o/r/objects/${hex(ids[2]!)}`);
+  assert.equal(answer.status, 200, await answer.clone().text());
+  assert.equal(new Uint8Array(await answer.arrayBuffer()).length, 16 * 1024 * 1024);
+  const waited = Date.now() - started;
+  assert.ok(waited >= 15_000 && waited < 30_000, `waited ${waited} ms`);
+  // What the two were handed is cut short, not made to look whole.
+  await assert.rejects(stalled[0]!.read().then(async (r) => (r.done ? assert.fail("ended as if whole") : stalled[0]!.read())));
+});
