@@ -79,6 +79,103 @@ function spellWhole(sql: Sql, ref: string, dir: string, tree: Uint8Array, entrie
   for (const e of below) if (e.dir) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${dir}/${e.name}`, e.child);
 }
 
+/// How many values one statement binds at most, as a Durable Object's SQLite takes them.
+const BINDS = 100;
+
+/// What `spellChange` does for each path one commit sets, for all of them at once: every
+/// directory on their way and every name each spells is asked of the table once, however many
+/// paths share it, and a hundred at a time; a path is replaced (`unspell`) only where the ref
+/// holds it. A commit's sets are one change of the files: none is below another, and no two spell
+/// one name two ways (`decode`), so taking them together finds what taking them one by one would
+/// (round 31: 2,000 paths 500 directories deep asked SQLite a million times, folding each
+/// directory again from the root, and held every other request on the server for 98 s).
+///
+/// Each name is known by a number given from the one above it and its own part, as `decode`
+/// numbers them, and folded a part at a time (`folded` folds a path a name at a time): a deep
+/// path costs its parts, not its prefixes over again.
+export function spellSets(sql: Sql, ref: string, sets: { path: string; entry: { mode: number; id: Uint8Array } }[], entries: Entries, linked: { unspelled: boolean }): void {
+  if (sets.length === 0) return;
+  const numbered = new Map<string, number>();
+  const names: { name: string; folded: string }[] = [];
+  const foldedPart = new Map<string, string>();
+  const ways = sets.map((set) => {
+    const way: number[] = [];
+    let at = -1;
+    for (const part of set.path.split("/")) {
+      const key = `${at}/${part}`;
+      let id = numbered.get(key);
+      if (id === undefined) {
+        let f = foldedPart.get(part);
+        if (f === undefined) foldedPart.set(part, (f = folded(part)));
+        const above = at < 0 ? null : names[at]!;
+        names.push(above ? { name: `${above.name}/${part}`, folded: `${above.folded}/${f}` } : { name: part, folded: f });
+        numbered.set(key, (id = names.length - 1));
+      }
+      way.push((at = id));
+    }
+    return way;
+  });
+  // Top down: each directory on the way that a link holds, and whose entries are not spelled.
+  if (linked.unspelled) {
+    const looked = new Set<number>();
+    for (const way of ways) {
+      for (const id of way.slice(0, -1)) {
+        if (looked.has(id)) continue;
+        looked.add(id);
+        const [unspelled] = sql.exec<{ tree: Uint8Array }>("SELECT tree FROM live_unspelled WHERE ref = ? AND path = ?", ref, names[id]!.name).toArray();
+        if (unspelled) spellWhole(sql, ref, names[id]!.name, new Uint8Array(unspelled.tree), entries);
+      }
+    }
+  }
+  // What the ref holds under each fold these names have.
+  const held = new Map<string, string[]>();
+  const folds = [...new Set(names.map((n) => n.folded))];
+  for (let from = 0; from < folds.length; from += BINDS - 1) {
+    const part = folds.slice(from, from + BINDS - 1);
+    const rows = sql.exec<{ folded: string; path: string }>(`SELECT folded, path FROM live WHERE ref = ? AND folded IN (${part.map(() => "?").join(", ")})`, ref, ...part).toArray();
+    for (const row of rows) held.set(row.folded, [...(held.get(row.folded) ?? []), row.path]);
+  }
+  const fresh: { name: string; folded: string }[] = [];
+  const write = () => {
+    for (let from = 0; from < fresh.length; from += Math.floor((BINDS - 1) / 2)) {
+      const part = fresh.slice(from, from + Math.floor((BINDS - 1) / 2));
+      sql.exec(`INSERT INTO live (ref, folded, path) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 2}, ?${2 * i + 3})`).join(", ")}`, ref, ...part.flatMap((n) => [n.folded, n.name]));
+    }
+    fresh.length = 0;
+  };
+  const decided = new Set<number>();
+  sets.forEach((set, i) => {
+    const way = ways[i]!;
+    const leaf = names[way[way.length - 1]!]!;
+    // A path the ref holds is replaced: what was below it goes, and it is spelled again below.
+    const had = held.get(leaf.folded) ?? [];
+    if (had.includes(leaf.name)) {
+      unspell(sql, ref, set.path, false, linked.unspelled);
+      held.set(
+        leaf.folded,
+        had.filter((p) => p !== leaf.name),
+      );
+    }
+    for (const id of way) {
+      if (decided.has(id)) continue;
+      decided.add(id);
+      const { name, folded: f } = names[id]!;
+      const other = held.get(f) ?? [];
+      if (other.includes(name)) continue;
+      if (other.length > 0) throw new Error(`the ref has \`${other[0]!}\`, which macOS and Windows take for \`${name}\``);
+      fresh.push(names[id]!);
+      held.set(f, [name]);
+    }
+    if (set.entry.mode === 0o40000) {
+      // Its entries are spelled against the table as it is, with this commit's names in it.
+      write();
+      linked.unspelled = true;
+      spellWhole(sql, ref, set.path, set.entry.id, entries);
+    }
+  });
+  write();
+}
+
 /// How many rows of `live` are read at once while it is folded again.
 const PAGE = 1000;
 
