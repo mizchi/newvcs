@@ -7445,3 +7445,35 @@ fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
   assert!(said.contains("x1") && said.contains("`alt`"), "{said}");
   assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
 }
+
+/// Twenty-ninth round: a clone killed before it had the ref's commit left a directory a new clone
+/// refused as not empty, with nothing said of what to do. A clone of the same ref finishes it,
+/// wherever it was stopped; a workspace made by `nv init` is not taken for one, and is told how
+/// to take the ref.
+#[test]
+fn a_clone_killed_early_is_finished_by_the_next_clone() {
+  let Some((root, url)) = shared_file("clone-killed") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo one > a/a.txt && mkdir a/d && echo two > a/d/b.txt && $NV commit a first >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1"
+  ));
+  for point in ["remote-set", "arrive-noted", "arrive-written"] {
+    let target = format!("c-{point}");
+    let (code, said) = script(&root, &format!("NV_DIE_AT={point} $NV clone {url} main {target}"));
+    assert_ne!(code, 0, "{point}: {said}");
+    let said = run(&format!("$NV clone {url} main {target} && cat {target}/a.txt {target}/d/b.txt && $NV status {target}"));
+    assert!(said.contains("one\ntwo\n") && !said.contains("\nM ") && !said.contains("\nA "), "{point}: {said}");
+  }
+  for point in ["remote-set", "arrive-noted", "arrive-written"] {
+    let said = run(&format!("echo {point} > c-{point}/{point}.txt && $NV commit c-{point} c >/dev/null && $NV push c-{point}"));
+    assert!(said.contains("pushed 1 commit"), "{point}: {said}");
+  }
+  let (code, said) = script(&root, &format!("$NV git init -q -b main e && $NV clone {url} main e"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(&format!("nv remote e {url} main")), "{said}");
+}

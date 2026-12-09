@@ -3136,6 +3136,8 @@ fn an_edit_made_while_a_restore_was_cut_short_is_kept() {
 
 /// The twenty-seventh round: `nv fork` of a workspace whose store is inside it, killed while it
 /// copied, left its copy going on: files kept coming into the fork after the command was gone.
+/// Since the twenty-ninth, the copy is made beside the target and put there whole: killed, the
+/// target is not there, and the next fork clears what was left and is made.
 #[test]
 fn a_fork_killed_while_it_copies_stops_copying() {
   let dir = fresh("fork-killed");
@@ -3145,24 +3147,20 @@ fn a_fork_killed_while_it_copies_stops_copying() {
   );
   let said = ok(
     &dir,
-    "($NV fork main copy >/dev/null 2>&1 & echo $! > pid; wait) & n=0; while [ ! -s pid ] || [ $(find copy -type f 2>/dev/null | wc -l) -lt 200 ]; do n=$((n+1)); [ $n -gt 200000 ] && break; done; kill -9 $(cat pid); sleep 0.5; a=$(find copy -type f | wc -l); sleep 1; b=$(find copy -type f | wc -l); echo $a $b",
+    "($NV fork main copy >/dev/null 2>&1 & echo $! > pid; wait) & n=0; while [ ! -s pid ] || [ $(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l) -lt 200 ]; do n=$((n+1)); [ $n -gt 200000 ] && break; done; kill -9 $(cat pid); sleep 0.5; a=$(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l); sleep 1; b=$(find .copy.nv-fork-* copy -type f 2>/dev/null | wc -l); echo $a $b",
   );
   let counts: Vec<usize> = said.split_whitespace().filter_map(|n| n.parse().ok()).collect();
   assert_eq!(counts.len(), 2, "{said}");
   assert_eq!(counts[0], counts[1], "files kept coming after the kill");
-  // On macOS the copy is one call (`clonefile`), made whole or not at all: what is there after a
-  // kill is a copy nv did not finish, whose index is a copy's (every file read once). Elsewhere it
-  // is copied file by file, and stops half way.
-  let half = !dir.join("copy/.nv/index.root").is_file() || cfg!(target_os = "linux");
+  // On macOS the copy is one call (`clonefile`), made whole or not at all. Elsewhere it is copied
+  // file by file, and stops half way, beside the target.
   if cfg!(target_os = "linux") {
     assert!(counts[0] < 10_000, "the copy went on to the end after the kill: {said}");
+    assert!(!dir.join("copy").exists(), "a fork killed is not at its name");
   }
-  // Forking there again says what is there.
-  let again = sh_with(&dir, "$NV fork main copy", "");
-  assert!(!again.status.success(), "{}", text(&again));
-  if half {
-    assert!(text(&again).contains("not a workspace"), "{}", text(&again));
-  }
+  // Forking there again clears what was left, and makes the fork.
+  ok(&dir, "rm -f pid && $NV fork main copy >/dev/null && $NV status copy >/dev/null");
+  assert_eq!(ok(&dir, "ls -a | grep -c nv-fork || true"), "0");
 }
 
 /// A review of the pull request: the note of a push that landed, kept after its catching up was
@@ -3251,4 +3249,33 @@ fn an_index_write_that_fails_part_way_leaves_the_log_as_it_was() {
     assert_eq!(ok(&dir, "$NV status . | { grep -v '^looked' || true; }"), "", "torn by a kill after {torn} bytes");
     assert_eq!(ok(&dir, "$NV git diff --stat"), "", "torn by a kill after {torn} bytes");
   }
+}
+
+/// Twenty-ninth round: a fork killed while it linked the store's files left a workspace whose
+/// store was not one, and `nv fork` again said only that the directory existed. A fork is made
+/// beside its target and put there whole: killed, it leaves no target, and the next fork there
+/// clears what it left and is made.
+#[test]
+fn a_fork_killed_before_it_is_done_leaves_nothing_at_its_name() {
+  let dir = workspace("fork-killed-whole");
+  let _ = std::fs::remove_dir_all(dir.parent().unwrap().join("fork-killed-whole-copy"));
+  ok(&dir, "echo edit >> a.txt");
+  let (code, said) = code_of(&dir, "NV_DIE_AT=fork-made $NV fork . ../fork-killed-whole-copy");
+  assert_ne!(code, 0, "{said}");
+  let copy = dir.parent().unwrap().join("fork-killed-whole-copy");
+  assert!(!copy.exists(), "nothing at the name of a fork that was killed");
+  let left: Vec<String> = std::fs::read_dir(dir.parent().unwrap())
+    .unwrap()
+    .flatten()
+    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+    .filter(|name| name.starts_with(".fork-killed-whole-copy.nv-fork-"))
+    .collect();
+  assert!(!left.is_empty(), "what it was making is beside, under a name that says what it is: {left:?}");
+  ok(&dir, "$NV fork . ../fork-killed-whole-copy");
+  assert_eq!(ok(&copy, "cat a.txt && $NV status . | head -1"), "a1\nedit\nM a.txt");
+  assert!(
+    !std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".fork-killed-whole-copy.nv-fork-")),
+    "what the killed fork left is cleared by the next"
+  );
+  let _ = std::fs::remove_dir_all(&copy);
 }

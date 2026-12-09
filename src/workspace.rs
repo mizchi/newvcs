@@ -7654,6 +7654,63 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   {
     return Err(format!("{} is inside {}: a fork goes beside the workspace, not in it", to.display(), from.display()));
   }
+  // The copy is made in a directory of this process's own beside the target, which says what it
+  // is before anything is copied into it, and is put in the target's place whole once it is a
+  // workspace: a kill leaves no target, and what it left beside it is removed by the next fork
+  // made there (twenty-ninth round: killed while it linked the store's files, a fork left a
+  // workspace whose store was not one, and the next fork said only that it existed).
+  let (parent, name) = match (to.parent(), to.file_name()) {
+    (Some(parent), Some(name)) => (if parent.as_os_str().is_empty() { Path::new(".") } else { parent }.to_path_buf(), name.to_os_string()),
+    _ => return Err(format!("{} is no directory a fork can be made in", to.display())),
+  };
+  let own = match name.to_str() {
+    Some(text) if text.len() <= 200 => format!(".{text}.nv-fork-"),
+    _ => format!(".nv-fork-{}-", &blake3::hash(name.as_encoded_bytes()).to_hex()[..16]),
+  };
+  let clear = |beside: &Path| {
+    let says = beside.join(FORKING);
+    if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir()) && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file()) {
+      let files = beside.join("files");
+      // Its modes were copied with it, and may not let it be removed.
+      if std::fs::symlink_metadata(&files).is_ok() {
+        let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(&files).status();
+        let _ = std::fs::remove_dir_all(&files);
+      }
+      // The note last: killed here, what is left still says what it is.
+      let _ = std::fs::remove_file(&says);
+    }
+    // Only where nothing is in it, which is all `remove_dir` removes.
+    let _ = std::fs::remove_dir(beside);
+  };
+  let me = std::process::id();
+  for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+    let left = entry.file_name();
+    let whose = left.to_str().and_then(|left| left.strip_prefix(own.as_str())).and_then(|pid| pid.parse::<u32>().ok());
+    if whose.is_some_and(|pid| pid == me || process_gone(pid)) {
+      clear(&entry.path());
+    }
+  }
+  let beside = parent.join(format!("{own}{me}"));
+  std::fs::create_dir(&beside).map_err(|e| format!("cannot create {}: {e}", beside.display()))?;
+  let made = std::fs::write(beside.join(FORKING), format!("a fork of {}\n", from.display()))
+    .map_err(|e| format!("cannot write {}: {e}", beside.join(FORKING).display()))
+    .and_then(|()| fork_into(from, &opened, &beside.join("files")))
+    .and_then(|()| {
+      crate::limits::die_at("fork-made");
+      if std::fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{} already exists", to.display()));
+      }
+      std::fs::rename(beside.join("files"), to).map_err(|e| format!("cannot put the fork at {}: {e}", to.display()))
+    });
+  clear(&beside);
+  made
+}
+
+/// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
+const FORKING: &str = "forking";
+
+/// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
+fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
   // The index goes along with the files. It is brought up to date first, with nobody else at the
   // workspace: an edit the index has not seen would otherwise be, in the fork, an edit nobody can see.
   let differing = {
@@ -7671,15 +7728,12 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let cloned = {
-      let _ = &opened;
+      let _ = opened;
       clone_tree(from, to)
     };
+    // Half a copy is taken away with the directory it was made in.
     if let Err(e) = cloned {
-      // Half a copy with nv's directory in it would pass for a workspace: taken away, its modes
-      // first, which were copied with it and may not let it be.
-      let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(to).status();
-      let _ = std::fs::remove_dir_all(to);
-      return Err(format!("cannot copy {} to {}: {e}", from.display(), to.display()));
+      return Err(format!("cannot copy {}: {e}", from.display()));
     }
     // A file changed in the original after that look, while the copy was being made, by a writer
     // that does not wait for nv's lock, may have been given back its size and its time: in the
