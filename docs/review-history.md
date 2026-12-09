@@ -5024,7 +5024,10 @@ reproduced with a case or a test that failed first and fixed, unless it says oth
 - `commit -m -q` below the top under `diff.relative` was taken for a quiet commit and went ahead;
   the options are read as options. `GIT_TEMPLATE_DIR` and `init.templateDir`, relative, are
   looked for from the repository `init` makes, as Git 2.43 looks (`clone` looks from where it is
-  run, as Git does).
+  run, as Git does). A second look found every `..` in them taken as the words say, past a link
+  too: `base/alias/../templates`, `alias` a link, was looked for in `base/templates` and not where
+  Git copies a hook from. Only a `..` inside the directories not yet made is the words' now; one
+  past them, or in a template named whole, is the file system's.
 - A commit that read again many racy files with CRLF under `text=auto` read every staged entry
   again for each: the commit took 0.60 s for 1,000 files and 2.7 s for 2,000 before, 0.05 s and
   0.09 s after (`nv git commit` of files staged in the second before, on a 4-core Linux VM,
