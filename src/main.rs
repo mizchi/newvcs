@@ -1603,7 +1603,8 @@ fn run(args: &[String]) -> Result<()> {
       }
       let landed = done.updated + done.rebased;
       let quiet = args.iter().any(|a| a == "--quiet") && done.synced.conflicts.is_empty();
-      if (landed > 0 || done.found > 0) && !quiet {
+      // Or only history from elsewhere, where the workspace made nothing itself: the ref is now that.
+      if (landed > 0 || done.found > 0 || done.history > 0) && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
         // Not by a workspace that sees part of the tree, which would fetch what is outside its
@@ -1647,10 +1648,10 @@ fn run(args: &[String]) -> Result<()> {
           0 => String::new(),
           _ => format!("pushed {landed} {}: {} as they were, {} put on a newer tip{yours}", plural(landed), done.updated, done.rebased),
         };
-        let said: Vec<String> = [pushed, found].into_iter().filter(|part| !part.is_empty()).collect();
+        let said: Vec<String> = [pushed, found].into_iter().filter(|part| !part.is_empty()).map(|part| part + "; ").collect();
         println!(
-          "{}; `{}` on {} is now at {}",
-          said.join("; "),
+          "{}`{}` on {} is now at {}",
+          said.concat(),
           ws.remote_ref.as_deref().unwrap_or("?"),
           ws.remote.as_deref().unwrap_or("?"),
           tip.unwrap_or_default()

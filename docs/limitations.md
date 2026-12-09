@@ -219,9 +219,6 @@
   workspace's first push asks where the ref is first; a sync makes one
   more request for each file over 1 MB, and one for small contents that
   did not fit in the first answer's megabyte.
-- A ref started on history imported from Git cannot be cloned from the
-  server alone: the commit it stands on was never sent. Whoever joins it
-  imports that repository first.
 - A workspace with commits of its own and none of the ref's is not
   brought onto the ref by a sync: it is told to clone, and what it has
   is brought over as files.
@@ -948,12 +945,28 @@
   not have (imported from Git, or taken from another repository) gives
   the ref that history first, from its first commit (thirty-second
   round): every content every commit of it names, a push of at most 4,096
-  commits and 100,000 paths at a time, the last of them with the
-  workspace's own commits. For a history of many years that is what
-  `git push` of it to an empty remote is, and it is done once. What
-  does not fit in one push goes ahead in pushes of its own, which are
-  not undone if a later one fails; another writer that starts the same
-  ref meanwhile is told apart, and the push stops there, saying so.
+  commits, 100,000 paths and 16 MiB of commits at a time, the last of
+  them with the workspace's own commits (or alone, where the workspace
+  made none). For a history of many years that is what `git push` of it
+  to an empty remote is, and it is done once. What does not fit in one
+  push goes ahead in pushes of its own, which are not undone if a later
+  one fails; the push again goes on from where the ref is. Another
+  writer that starts the same ref meanwhile is told apart, and the push
+  stops there, saying so.
+  - Only history below the commit the workspace was made at is taken up
+    again so: a push stopped part-way through history it took from a ref
+    of another repository is refused the next time, as a workspace that
+    stands on another ref's commits the ref does not have is (thirtieth
+    round), and the ref stays at the part that landed.
+  - History sent ahead of the push lands as it was sent, or the push
+    stops; where another writer pushed to the ref between two parts, the
+    server may put that part on the newer tip before the client sees it,
+    and the ref then holds it under ids that are not Git's.
+  - The 16 MiB of commits a push of history carries does not bound the
+    16 MiB of directory paths a server takes in one push (each directory
+    counted once in each commit, its whole path): a history of thousands
+    of paths hundreds of directories deep in each commit can be past it,
+    and that push is refused.
   - History with a merge in it is not one line, and a ref holds one: the
     push is refused before anything is sent, and `nv push --flatten`
     sends each merge as one commit on its first parent. The ref then

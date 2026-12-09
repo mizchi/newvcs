@@ -5166,3 +5166,42 @@ VM, load 8 to 11, the code before and after run in turn:
   and `log`; it is refused (400) (`a value an operation does not take is refused, and so is a
   position past the ref's end`). That a commit of 100,000 paths took 25 to 33 MB of disk
   (the repository's rows for each path, on `cf dev`) was not looked at.
+
+### The pull request's review (thirty-second round)
+
+An automated reviewer of the pull request that made the client give a new ref its history, and its
+coordinator, found five things; each is a test that failed first.
+
+- **History went in pushes bounded by commits and paths, not by bytes.** A commit says up to
+  1 MiB, and a body is 32 MiB: thirty-six imported commits of a megabyte were one push, refused
+  for its size (the server cut the connection), and the same push again was the same push. The
+  history now goes in pushes of 16 MiB of commits at most too, the workspace's own commits still
+  whole in the last (`history_of_long_commits_goes_in_pushes_a_server_takes`, and
+  `history_goes_in_pushes_the_server_takes` counts the bytes).
+- **A push stopped once part of the history landed was not taken up again.** The ref was there,
+  so the push again took the rest of the history for the workspace's own commits: thousands of
+  them were refused as too many, with advice to squash them, and a few long ones were one push
+  past the body. The commits from the one the workspace was made at down to the ref are history
+  still, and go ahead as before; a new stop point, `NV_DIE_AT=push-history-part`, kills the push
+  after a part landed (`a_push_stopped_while_it_gives_a_ref_its_history_goes_on_from_there`). A
+  push stopped part-way through history from another repository is still refused the next time;
+  written down.
+- **"Nothing was sent", after part of the history had started the ref.** A content the store
+  lacks was looked for one push at a time. Every content every commit of the history and the
+  push names is now looked for before the first part goes; one a later part still misses (below
+  a directory set whole) says how much of the history the ref took
+  (`a_content_the_history_lacks_is_found_before_any_of_it_is_sent`).
+- **A signed commit that needed a union merge on the server was refused.** The merge was made
+  unsigned, as a commit put on a newer tip is, and then held to the signed commit's header: "a
+  merge on the server changed more than contents". It is held to that header unsigned; any
+  other change of it is still refused (`a signed commit the server merges by union is put on the
+  tip unsigned, and nothing else of its header changes`).
+- **A Git repository could not be published as it was.** A workspace with no commit of its own
+  (`nv git clone`) said there was nothing to push, and no ref was made; it said so before the
+  pull request too (`nothing to push: no commit was made in this workspace`, since 87b6a6c),
+  when a ref could not begin on a commit the server lacked. The push now starts the ref with that
+  history alone, ending on the commit the workspace stands on, and `nv clone` takes it with Git's
+  ids (`a_push_of_history_from_git_alone_starts_the_ref_with_it`). Two tests held the old way:
+  `a_push_of_nothing_to_a_ref_that_is_not_says_so` now has such a workspace start the ref, and
+  `a_sync_undone_after_an_empty_one_is_refused_for_what_happened` takes a second writer that never
+  synced, as its setup's sync now finds the ref the first writer started.

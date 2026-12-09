@@ -623,8 +623,8 @@ What the fifteenth round's server reviewer asked to have written down:
   of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
   40 s and 14 to 19 s, every other request waiting behind it (thirty-second
   round; **A push holds the server for as long as its paths**, below).
-  The client keeps a push within the paths: what it gives a new ref of
-  the history below it goes in as many pushes as that takes. Its own
+  The client keeps a push within the paths and the body: what it gives a
+  new ref of the history below it goes in as many pushes as that takes. Its own
   commits past the bound are refused by the server, which says to push
   fewer at a time or to make a commit that changes more as several.
   A length said up front past either is refused (413)
@@ -877,10 +877,18 @@ What the fifteenth round's server reviewer asked to have written down:
   client asks whether the server has the commit its own commits stand
   on (`GET commits/<id>`), and where it does not, sends the commits
   below it, with every content they name, in pushes of at most 4,096
-  commits and 100,000 paths, the last of them with its own. A merge in
-  that history is refused before anything is sent, as any push of a
-  merge is, and `--flatten` sends each as one commit. `nv push` says how
-  many commits of history went.
+  commits, 100,000 paths and 16 MiB of commits (half of a body; a
+  commit says up to 1 MiB), the last of them with its own. A workspace
+  that made no commit of its own (`nv git clone` of a Git repository,
+  to publish it) starts the ref with that history alone, and the ref
+  ends on the commit the workspace stands on. A merge in that history
+  is refused before anything is sent, as any push of a merge is, and
+  `--flatten` sends each as one commit; so is a content of it the store
+  lacks, looked for in every commit before the first push goes. A push
+  stopped after part of the history landed goes on, the next time, from
+  where the ref is: the commits from the one the workspace was made at
+  down to the ref are history still, not the workspace's own. `nv push`
+  says how many commits of history went.
 - **A push costs each name on its way once.** The directories a push
   names are numbered once each, folded once each, looked up a hundred at
   a time, and what changed is written a hundred rows to a statement; each

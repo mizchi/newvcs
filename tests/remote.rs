@@ -4929,12 +4929,13 @@ fn a_push_of_nothing_to_a_ref_that_is_not_says_so() {
   let (code, said) = script(&root.join("ann"), "echo a > a.txt && $NV commit . one >/dev/null && $NV push . && $NV push .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit") && !said.contains("does not exist"), "{said}");
-  // The same of a workspace made at a commit imported from Git, with none of its own.
+  // Not of a workspace made at a commit imported from Git, with none of its own: it starts the ref
+  // with that history (`a_push_of_history_from_git_alone_starts_the_ref_with_it`).
   let other = format!("{url}-imported");
   let zed = Peer::new(&root, "zed", &[], &other);
   let (code, said) = script(&zed.dir, "$NV push .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("nothing to push") && said.contains("does not exist"), "{said}");
+  assert!(said.contains("was given the 1 commit of history") && !said.contains("nothing to push"), "{said}");
 }
 
 /// Found by dogfooding: a push with nothing to push said "0 file contents sent; nothing else came
@@ -4991,6 +4992,29 @@ fn a_push_that_starts_a_ref_on_history_the_server_lacks_gives_it_that_history() 
   let (_, theirs) = script(&root.join("repo"), "git log --format=%H");
   let (_, mine) = script(&root.join("fay"), "$NV git log --format=%H");
   assert!(mine.ends_with(&theirs), "{mine} does not end in Git's own history {theirs}");
+}
+
+/// A Git repository published as it is: a workspace that holds only the history it took from Git
+/// (`nv git clone`, no commit of its own) starts the ref with that history, which ends on the
+/// commit the workspace stands on (the coordinator of the thirty-second round's pull request: such
+/// a push said there was nothing to push, and the ref was never made).
+#[test]
+fn a_push_of_history_from_git_alone_starts_the_ref_with_it() {
+  let Some((root, url)) = shared_file("history-alone") else { return };
+  sh(&root.join("repo"), "echo two > b.txt && git add b.txt && git commit -qm second");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  assert!(said.contains(&format!("`main` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was given the 2 commits of history") && !said.contains("nothing to push"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} main fay >/dev/null && cat fay/b.txt && cd fay && $NV git log --format=%H"));
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert_eq!(said, format!("two\n{theirs}"));
+  // Pushed again, there is nothing to push.
+  let (code, said) = script(&root.join("w1"), "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("nothing to push: `main`") && !said.contains("of history"), "{said}");
 }
 
 /// History from elsewhere with a merge in it is a line the ref cannot hold as it is: said, nothing
@@ -7808,7 +7832,9 @@ fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
   }
-  let (_root, run) = two_writers("empty-sync-undo");
+  // The second writer has not synced: the first started the ref with the history the two share,
+  // which a sync of the second's would find (and bring nothing of).
+  let (_root, run) = two_writers_fresh("empty-sync-undo");
   let (code, said) = run("w2", "$NV restore . before-sync");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("has not synced since it was made"), "{said}");
@@ -7958,6 +7984,139 @@ fn a_ref_begun_on_another_repositorys_history_is_given_its_large_files() {
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("is not in this store") && said.contains("Nothing was sent"), "{said}");
   let (code, said) = script(&root, &format!("$NV clone {c} main s"));
+  assert_eq!(code, 2, "a ref was started: {said}");
+}
+
+/// A Git repository at `root/repo` of `commits` commits on `main`, each with a message of a
+/// megabyte less a little (a commit's header and message are 1 MiB at most on a server), so that
+/// a few of them are past what a server takes in one body. Each changes `a.txt`; where `big` says,
+/// the `from`th commit adds a 2 MB file that does not compress and the `to`th removes it.
+fn wordy_history(root: &Path, commits: usize, big: Option<(usize, usize)>) {
+  use std::io::Write;
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main .");
+  let mut stream = Vec::new();
+  let mut noise = 0x9E37_79B9_7F4A_7C15u64;
+  for i in 1..=commits {
+    let mut message = format!("commit {i}\n\n").into_bytes();
+    while message.len() < 1_000_000 {
+      message.extend_from_slice(format!("line {} of commit {i}, said at length\n", message.len()).as_bytes());
+    }
+    write!(stream, "commit refs/heads/main\nmark :{i}\ncommitter c <c@example.com> {} +0000\ndata {}\n", 1_700_000_000 + i, message.len())
+      .unwrap();
+    stream.extend_from_slice(&message);
+    if i > 1 {
+      writeln!(stream, "from :{}", i - 1).unwrap();
+    }
+    let a = format!("{i}\n");
+    write!(stream, "M 100644 inline a.txt\ndata {}\n{a}\n", a.len()).unwrap();
+    if big.is_some_and(|(from, _)| from == i) {
+      let bytes: Vec<u8> = (0..2_000_000)
+        .map(|_| {
+          noise ^= noise << 13;
+          noise ^= noise >> 7;
+          noise ^= noise << 17;
+          noise as u8
+        })
+        .collect();
+      write!(stream, "M 100644 inline big.bin\ndata {}\n", bytes.len()).unwrap();
+      stream.extend_from_slice(&bytes);
+      stream.push(b'\n');
+    }
+    if big.is_some_and(|(_, to)| to == i) {
+      stream.extend_from_slice(b"D big.bin\n");
+    }
+  }
+  std::fs::write(root.join("history.fi"), &stream).unwrap();
+  sh(&root.join("repo"), "git fast-import --quiet < ../history.fi && git checkout -q main && rm ../history.fi");
+}
+
+/// A review of the thirty-second round's pull request: history sent ahead of a push went in
+/// pushes of so many commits and so many paths, and not of so many bytes. Thirty-six commits of a
+/// megabyte each were one push of 36 MB, past the 32 MiB a server takes in one body: refused
+/// (413), and the same push again was the same push.
+#[test]
+fn history_of_long_commits_goes_in_pushes_a_server_takes() {
+  let Some((root, url)) = shared_file("wordy-history") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  wordy_history(&root, 36, None);
+  let mut zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  zed.commit("one");
+  let pushed = zed.push().unwrap();
+  assert_eq!((pushed.updated, pushed.history), (1, 36), "{pushed:?}");
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`).
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main fay >/dev/null && cd fay && for i in 1 2 3 4; do $NV sync . >/dev/null || exit 1; done && $NV git log --format=%H"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert!(said.ends_with(&theirs) && said.lines().count() == 37, "{said} does not end in Git's own history {theirs}");
+}
+
+/// A review of the thirty-second round's pull request: a push that starts a ref and gives it the
+/// history the workspace stands on, stopped once the first part of that history had landed, was
+/// not taken up again. The ref was there, so the push again took the rest of the history for the
+/// workspace's own commits, and sent it in one push: past what a server takes in one (here a body
+/// of 32 MiB; with thousands of commits, refused for their number, with advice to squash them).
+#[test]
+fn a_push_stopped_while_it_gives_a_ref_its_history_goes_on_from_there() {
+  let Some((root, url)) = shared_file("wordy-resumed") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  wordy_history(&root, 52, None);
+  let zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  let (code, said) = script(&zed.dir, "$NV commit . one >/dev/null && NV_DIE_AT=push-history-part $NV push .");
+  assert_eq!(code, 137, "{said}");
+  // The first part of the history is on the ref.
+  let (code, said) = script(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/main"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\"seq\":16"), "{said}");
+  let (code, said) = script(&zed.dir, "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && said.contains("commits of history this workspace stands on first"), "{said}");
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`).
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main fay >/dev/null && cd fay && for i in 1 2 3 4; do $NV sync . >/dev/null || exit 1; done && $NV git log --format=%H"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert!(said.ends_with(&theirs) && said.lines().count() == 53, "{said} does not end in Git's own history {theirs}");
+}
+
+/// A review of the thirty-second round's pull request: a push that gives a ref the history the
+/// workspace stands on refused for a content that history names and the store lacks, "Nothing was
+/// sent", once the first part of that history had landed and started the ref. Every content the
+/// history and the push name is found before anything is sent.
+#[test]
+fn a_content_the_history_lacks_is_found_before_any_of_it_is_sent() {
+  let Some((root, url)) = shared_file("wordy-lacking") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  // The large file is added near the end, after the first part, and removed before the tip: a
+  // clone does not hand it over.
+  wordy_history(&root, 24, Some((21, 23)));
+  let mut zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  zed.commit("one");
+  assert_eq!(zed.push().unwrap().history, 24);
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`), and takes the contents
+  // of where it ends: not the large file.
+  let other = format!("{url}-other");
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main v >/dev/null 2>&1 && $NV sync v >/dev/null && $NV sync v >/dev/null && $NV remote v {other} main >/dev/null && echo y > v/b.txt && $NV commit v two >/dev/null && $NV push v"
+    ),
+  );
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is not in this store") && said.contains("Nothing was sent"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {other} main s"));
   assert_eq!(code, 2, "a ref was started: {said}");
 }
 

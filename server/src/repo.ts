@@ -877,7 +877,10 @@ export class Repo extends DurableObject<Env> {
       });
       remade.forEach((commit, i) => {
         const was = commits[i]!;
-        if (hex(commit.rest) !== hex(was.rest) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
+        // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
+        // parent and the tree (a review of the thirty-second round's pull request: held to the
+        // signed header, a signed push that needed a union merge was refused).
+        if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
         commit.changes.forEach((c, j) => {
           const w = was.changes[j]!;
           if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");

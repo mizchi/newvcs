@@ -137,6 +137,12 @@ pub fn header_as_git_takes(rest: &[u8]) -> bool {
 }
 
 impl Commit {
+  /// How many bytes `encode` makes of it, without making them.
+  pub fn encoded_len(&self) -> usize {
+    let changes: usize = self.changes.iter().map(|(path, entry)| 4 + path.len() + if entry.is_some() { 1 + 4 + 32 } else { 1 }).sum();
+    4 + 32 * self.parents.len() + 4 + self.rest.len() + 4 + changes
+  }
+
   pub fn encode(&self) -> Vec<u8> {
     let mut out = Vec::new();
     put_u32(&mut out, self.parents.len());

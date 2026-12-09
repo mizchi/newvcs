@@ -427,17 +427,24 @@ const UNPACK_RATIO: usize = 32;
 const PUSH_COMMITS_MAX: usize = 4096;
 /// How many paths a server takes changed in one push, over all its commits (`PUSH_PATHS_MAX`).
 const PUSH_PATHS_MAX: usize = 100_000;
+/// How many bytes of commits, framed, history sent ahead of a push puts in one: half of what a
+/// server takes in one body (`PUSH_BODY_MAX`), the rest for what goes with them, and what does
+/// not fit there goes by itself (`push_body`). A commit says up to a megabyte (`COMMIT_SAID_MAX`,
+/// `server/src/index.ts`): forty of them were one push of 40 MB, refused, and the same push again
+/// was the same push (a review of the thirty-second round's pull request).
+const PUSH_COMMIT_BYTES_MAX: usize = PUSH_BODY_MAX / 2;
 
 /// How many of `commits`, in the order given, go in one push: at least `whole` of them, and then as
-/// many as a server takes in one push, by their number and by the paths they change.
+/// many as a server takes in one push, by their number, by the paths they change and by their
+/// bytes.
 fn within_a_push<'a>(commits: impl Iterator<Item = &'a Commit>, whole: usize) -> usize {
-  let (mut taken, mut paths) = (0, 0);
+  let (mut taken, mut paths, mut bytes) = (0, 0, 0);
   for commit in commits {
-    let more = paths + commit.changes.len();
-    if taken >= whole && (taken + 1 > PUSH_COMMITS_MAX || more > PUSH_PATHS_MAX) {
+    let (more, heavier) = (paths + commit.changes.len(), bytes + 4 + commit.encoded_len());
+    if taken >= whole && (taken + 1 > PUSH_COMMITS_MAX || more > PUSH_PATHS_MAX || heavier > PUSH_COMMIT_BYTES_MAX) {
       break;
     }
-    (taken, paths) = (taken + 1, more);
+    (taken, paths, bytes) = (taken + 1, more, heavier);
   }
   taken
 }
@@ -1165,27 +1172,27 @@ fn push_on(
       chain.truncate(ids.len() - 1 - at);
     }
   }
-  if chain.is_empty() {
-    // Where it was found to stand is kept: the sync that follows starts from it, and keeps only
-    // what it learns itself (twenty-third round: re-pointed at its ref under another address, the
-    // workspace was told there was nothing to push and went on listing its history as unpushed).
-    if ws.pushed != heard_at {
-      ws.save()?;
-    }
-    // What a catching up first did is said with what this one finds.
-    let first = std::mem::take(&mut done.synced);
-    let caught_up = first.commits > 0 || first.superseded > 0 || first.written > 0 || first.removed > 0;
-    done.synced = sync(store, ws, author)?.after(caught_up.then_some(first));
-    done.synced.finished = false;
-    return Ok(done);
-  }
   // A ref begins on a commit the repository has, or on nothing: one begun on a commit the server
   // was never given would be checked against nothing (thirty-second round). Where the workspace
   // stands on history from elsewhere (imported from Git, or taken from another repository), that
-  // history goes with the push, from its first commit, and the ref begins on nothing.
+  // history goes with the push, from its first commit, and the ref begins on nothing. A workspace
+  // that made nothing itself (a clone of a Git repository, to publish it) starts the ref with that
+  // history alone, and the ref ends on the commit the workspace stands on.
   let mut history = 0;
-  if !known
-    && let Some(base) = chain.last().and_then(|commit| commit.parents.first().copied())
+  // Where the ref is there and the workspace stands on it below the commit it was made at, what is
+  // from there down to the ref is that history too, not sent yet: the rest of it, where a push that
+  // gave the ref the first of it was stopped (a review of the thirty-second round's pull request:
+  // taken for the workspace's own commits, thousands of them were refused as too many for one
+  // push, with advice to squash them), or more of it than a ref begun before had.
+  if known && let Some(at) = ws.start.and_then(|start| ids.iter().position(|id| *id == start)) {
+    history = chain.len() - at;
+  }
+  let below = match chain.last() {
+    _ if known => None,
+    Some(oldest) => oldest.parents.first().copied(),
+    None => ws.base,
+  };
+  if let Some(base) = below
     && !server_has(&url, &base)?
   {
     let mut at = Some(base);
@@ -1200,6 +1207,20 @@ fn push_on(
       chain.push(commit);
       history += 1;
     }
+  }
+  if chain.is_empty() {
+    // Where it was found to stand is kept: the sync that follows starts from it, and keeps only
+    // what it learns itself (twenty-third round: re-pointed at its ref under another address, the
+    // workspace was told there was nothing to push and went on listing its history as unpushed).
+    if ws.pushed != heard_at {
+      ws.save()?;
+    }
+    // What a catching up first did is said with what this one finds.
+    let first = std::mem::take(&mut done.synced);
+    let caught_up = first.commits > 0 || first.superseded > 0 || first.written > 0 || first.removed > 0;
+    done.synced = sync(store, ws, author)?.after(caught_up.then_some(first));
+    done.synced.finished = false;
+    return Ok(done);
   }
   let own_commits = chain.len() - history;
   done.history = history;
@@ -1247,6 +1268,17 @@ fn push_on(
     return Err(format!(
       "the commit \"{said}\" is a merge of two lines of commits, and a ref holds one line: it cannot be pushed as it is.{given}\nNothing was sent. `nv push <dir> --flatten` sends it as one commit on its first parent: the same changes under the same message, and the commits of the line it merged not in the ref's history."
     ));
+  }
+  // Every content the history and the push name, here before any of it is sent: a part of the
+  // history that lands starts the ref, and a refusal after it would not be one of a push that sent
+  // nothing (a review of the thirty-second round's pull request: refused so, the ref had begun).
+  if history > 0 {
+    for (_, entry) in chain.iter().flat_map(|commit| &commit.changes) {
+      let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK) else { continue };
+      if !store.contains(&entry.id) && store.get(&entry.id)?.is_none() {
+        return Err(not_here(&entry.id));
+      }
+    }
   }
   chain.reverse();
   // Each merge on its first parent alone, and what follows on it as it is sent.
@@ -1589,11 +1621,23 @@ fn server_has(url: &str, id: &Id) -> Result<bool> {
 fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history: &[Commit], done: &mut Pushed) -> Result<(Id, u64)> {
   let mut at: Option<(Id, u64)> = None;
   let mut rest = history;
+  // How many of them the ref has taken so far.
+  let mut taken = 0;
   while !rest.is_empty() {
     let (part, after) = rest.split_at(within_a_push(rest.iter(), 0).max(1));
     rest = after;
     let mut sending = Pushed::default();
-    let (body, stated) = push_body(store, ws, url, part, &mut sending)?;
+    // What is not there to send is looked for before the first part goes (`push_on`); what a part
+    // still finds missing (a content below a directory it sets whole that the server could not find
+    // for itself) is said as what it is, after the parts before it landed.
+    let (body, stated) = push_body(store, ws, url, part, &mut sending).map_err(|why| match taken {
+      0 => why,
+      _ => format!(
+        "{} The ref took the first {taken} of the {} commits of history before it; the same push again goes on from there",
+        why.trim_end_matches("Nothing was sent").trim_end(),
+        history.len()
+      ),
+    })?;
     let stated_flag = if stated { "&stated=1" } else { "" };
     let (status, answer) = send(("POST", &format!("{url}/push/{name}?commits={}{stated_flag}&z=1", part.len())), Some(&body))?;
     if status >= 500 {
@@ -1606,7 +1650,7 @@ fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history:
       _ => {
         return Err(format!(
           "the server refused the history this workspace stands on, sent ahead of the push as a ref begins on a commit the repository has or on nothing ({} of its {} commits taken before): {answer}",
-          at.map_or(0, |(_, seq)| seq),
+          taken,
           history.len()
         ));
       }
@@ -1623,6 +1667,9 @@ fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history:
     done.large_sent += sending.large_sent;
     done.adopted += sending.adopted;
     at = Some((landed, answer["seq"].as_u64().unwrap_or(0)));
+    taken += part.len();
+    // A part of the history has landed and the rest has not: the push again goes on from there.
+    crate::limits::die_at("push-history-part");
   }
   at.ok_or_else(|| "no history to send ahead".to_string())
 }
@@ -1689,10 +1736,7 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
     if store.contains(id) || store.get(id)?.is_some() {
       continue;
     }
-    return Err(format!(
-      "the content {} that a commit to be pushed names is not in this store, and cannot be given to the server (a clone holds the contents of its ref's tip; those of 1 MiB or more that the ref had removed before are not handed over with its commits). Nothing was sent",
-      &hex(id)[..12]
-    ));
+    return Err(not_here(id));
   }
   let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
   // By itself and ahead of the push: it is streamed into the bucket and never passes through the
@@ -1760,6 +1804,14 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
   }
   done.contents_sent -= done.sent_for_merge;
   Ok((body, stated.is_some()))
+}
+
+/// Why a push is refused for the content `id`, which a commit it carries names and the store lacks.
+fn not_here(id: &Id) -> String {
+  format!(
+    "the content {} that a commit to be pushed names is not in this store, and cannot be given to the server (a clone holds the contents of its ref's tip; those of 1 MiB or more that the ref had removed before are not handed over with its commits). Nothing was sent",
+    &hex(id)[..12]
+  )
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
@@ -3962,6 +4014,13 @@ mod tests {
     assert_eq!(super::within_a_push(wide.iter(), 0), 2);
     assert_eq!(super::within_a_push(wide.iter(), 3), 3);
     assert_eq!(super::within_a_push([commit(100_001)].iter(), 0), 0);
+    // And by their bytes: a commit says up to a megabyte, and a body is 32 MiB at most (a review of
+    // the thirty-second round's pull request: forty such were one push, refused for its size).
+    let long = crate::commit::Commit { parents: vec![[7; 32]], rest: vec![b'x'; 1_000_000], ..commit(2) };
+    assert_eq!(long.encoded_len(), long.encode().len());
+    let long: Vec<_> = (0..40).map(|_| long.clone()).collect();
+    assert_eq!(super::within_a_push(long.iter(), 0), 16);
+    assert_eq!(super::within_a_push(long.iter(), 20), 20);
   }
 
   /// The server reads what a client compressed with the client's own decoder, at the same
