@@ -619,10 +619,8 @@ fn run(args: &[String]) -> Result<()> {
       if newvcs::watch::unwatched(&ws.root) {
         eprintln!("nv: {}", newvcs::watch::status(&ws.root));
       }
-      if matches!(newvcs::colocated::drift(&ws), Some(newvcs::colocated::Drift::GitMoved(_) | newvcs::colocated::Drift::BothMoved(_))) {
-        eprintln!(
-          "nv: Git has moved since nv last looked, so this is against the commit nv knows. `nv reconcile <dir>` takes Git's move in; so does anything that records or publishes."
-        );
+      if let Some(said) = newvcs::colocated::moved_said(&ws, "this is against") {
+        eprintln!("nv: {said}");
       }
       // What is recorded and waits only to be published is said, and what publishes it: of the
       // list, or, listing only what no snapshot has, besides it.

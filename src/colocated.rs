@@ -706,12 +706,62 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
     None => None,
   };
   let both = format!("Git is at {} on {}, nv at {}", short(&oid), branch.as_deref().unwrap_or("no branch"), short(&nv));
-  Ok(match drift {
-    Drift::InStep => (0, "in step".into()),
+  let (code, mut said) = match drift {
+    Drift::InStep => (0, "in step".to_string()),
     Drift::NvMoved => (1, format!("nv caught up with a server and Git was not brought along: {both}\n`nv reconcile .` brings it")),
+    // nv's own commit, which a publishing cut short made and did not take in, is not a move of
+    // Git's (thirtieth round: it was called one).
+    Drift::GitMoved(_) if own_commit_not_taken_in(&ws, &oid) => (
+      1,
+      format!(
+        "nv's last commit was made by Git, and the command that published it was cut short before it took it in: {both}\nThe next command of nv's takes it in as this workspace's own, or now `nv reconcile .`"
+      ),
+    ),
     Drift::GitMoved(_) => (1, format!("Git moved: {both}\nnv takes that in the next time it is used, or now with `nv reconcile .`")),
     Drift::BothMoved(_) => (1, format!("both moved: {both}\n`nv reconcile .` takes Git's commits in and keeps nv's beside them")),
+  };
+  if let Some(lock) = lock_said(root) {
+    said = format!("{said}\n{lock}");
+  }
+  Ok((code, said))
+}
+
+/// Whether Git's commit `oid` is one a publishing of nv's made, as its step noted, on where the two
+/// last agreed: the workspace's own, not yet taken in.
+fn own_commit_not_taken_in(ws: &Workspace, oid: &Option<String>) -> bool {
+  let at = read_point(&ws.root).and_then(|point| point.git);
+  oid.is_some() && published_on(&ws.root, at.as_deref()).as_ref() == oid.as_ref()
+}
+
+/// What a lock of Git's index left there means, for a command that only looks and so takes
+/// nothing away (thirtieth round: after a killed commit neither `check` nor `status` said why
+/// `git add` was refused).
+fn lock_said(root: &Path) -> Option<&'static str> {
+  let said = std::fs::read(root.join(".git").join("index.lock")).ok()?;
+  Some(if held_by_nv(&said) {
+    "Git's index lock (`.git/index.lock`) is one a publishing of nv's took and did not let go of: it was killed. `nv reconcile .` takes it away and brings Git's index up to nv's commit, as the next command of nv's that records or publishes does; until then Git refuses to stage, and removed by hand, the lock leaves Git's index behind nv's commit."
+  } else {
+    "Git's index lock (`.git/index.lock`) is there: another Git is running, or one was stopped and left it behind. Once no Git is running here, remove it."
   })
+}
+
+/// What a command that only looks says where Git is not where nv last saw it, `listed` being what
+/// it lists then: against which commit, and what takes Git's move in. `None` where Git has not moved.
+pub fn moved_said(ws: &Workspace, listed: &str) -> Option<String> {
+  let (Drift::GitMoved(oid) | Drift::BothMoved(oid)) = drift(ws)? else { return None };
+  let mut said = if own_commit_not_taken_in(ws, &oid) {
+    format!(
+      "nv's last commit was made by Git, and the command that published it was cut short before it took it in, so {listed} the commit before it. The next command that records or publishes takes it in as this workspace's own; so does `nv reconcile <dir>`."
+    )
+  } else {
+    format!(
+      "Git has moved since nv last looked, so {listed} the commit nv knows. `nv reconcile <dir>` takes Git's move in; so does anything that records or publishes."
+    )
+  };
+  if let Some(lock) = lock_said(&ws.root) {
+    said = format!("{said}\nnv: {lock}");
+  }
+  Some(said)
 }
 
 /// Take in where Git is. Returns nv's id for Git's commit.

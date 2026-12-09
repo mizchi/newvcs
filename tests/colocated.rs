@@ -2982,3 +2982,25 @@ fn an_index_the_environment_names_is_refused_beside_git() {
   ok(&dir, "GIT_INDEX_FILE=.git/index $NV commit . m2 >/dev/null");
   assert_eq!(ok(&dir, "git log -1 --format=%s; git status --porcelain"), "m2");
 }
+
+/// Thirtieth round: after a commit killed while its step ran, `nv check` called nv's own commit
+/// "Git moved", `nv status` did not say why the change was listed, and neither named the lock on
+/// Git's index a killed publishing leaves.
+#[test]
+fn what_a_killed_commit_left_is_said_for_what_it_is() {
+  let dir = adopted("killed-said");
+  ok(&dir, "printf '#!/bin/sh\\n: > .git/hook-started\\nsleep 0.5\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(
+    &dir,
+    "echo c >> a.txt; $NV commit . agent >/dev/null 2>&1 & pid=$!; i=0; while [ ! -e .git/hook-started ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; kill -9 $pid; wait $pid 2>/dev/null; sleep 2; true",
+  );
+  assert_eq!(ok(&dir, "git log -1 --format=%s"), "agent");
+  let checked = text(&sh(&dir, "$NV check ."));
+  assert!(checked.contains("nv's last commit") && !checked.contains("Git moved"), "{checked}");
+  assert!(text(&sh(&dir, "$NV status .")).contains("nv's last commit"));
+  ok(&dir, "printf 'held by nv while it publishes; no Git is writing this\\n' > .git/index.lock");
+  assert!(text(&sh(&dir, "$NV check .")).contains("takes it away"));
+  ok(&dir, "$NV reconcile . >/dev/null");
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "$NV check ."), "in step");
+}
