@@ -701,9 +701,13 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
     return Ok((1, "a Git repository and an nv workspace share this directory but were never joined: `nv reconcile .` joins them".into()));
   };
   let mut store = Store::open(&ws.store)?;
-  let nv = match ws.base {
-    Some(head) => Some(hex(&git_id_of(&mut store, &head)?)),
-    None => None,
+  // Standing on a commit of Git's it could not take in, nv's commit for it has no Git id: it is
+  // at that commit of Git's, as far as it can be.
+  let stands = standing(&ws);
+  let nv = match (ws.base, &stands) {
+    (_, Some(stands)) => Some(stands.git.clone()),
+    (Some(head), None) => Some(hex(&git_id_of(&mut store, &head)?)),
+    (None, None) => None,
   };
   let both = format!("Git is at {} on {}, nv at {}", short(&oid), branch.as_deref().unwrap_or("no branch"), short(&nv));
   let (code, mut said) = match drift {
@@ -720,6 +724,9 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
     Drift::GitMoved(_) => (1, format!("Git moved: {both}\nnv takes that in the next time it is used, or now with `nv reconcile .`")),
     Drift::BothMoved(_) => (1, format!("both moved: {both}\n`nv reconcile .` takes Git's commits in and keeps nv's beside them")),
   };
+  if let Some(stands) = &stands {
+    said = format!("{said}\n{}", standing_said(stands));
+  }
   if let Some(lock) = lock_said(root) {
     said = format!("{said}\n{lock}");
   }
@@ -771,13 +778,183 @@ fn take_in(store: &mut Store, root: &Path, oid: &str) -> Result<Id> {
     return Ok(id);
   }
   // What nv took in last is behind this commit as a rule, and then only what is new is asked for.
+  // Standing on a commit it could not take in, that is the last it took in before it.
+  let known =
+    |store: &mut Store, oid: &String| unhex(oid).and_then(|b| <[u8; 20]>::try_from(b).ok()).is_some_and(|b| store.of_git(&b).is_some());
   let have: Vec<String> = read_point(root)
     .and_then(|point| point.git)
-    .filter(|known| unhex(known).and_then(|b| <[u8; 20]>::try_from(b).ok()).is_some_and(|known| store.of_git(&known).is_some()))
+    .filter(|oid| known(store, oid))
+    .or_else(|| read_standing(root).and_then(|standing| standing.have).filter(|oid| known(store, oid)))
     .into_iter()
     .collect();
   crate::git::import_beyond(store, root, oid, None, &have)?;
   store.of_git(&bytes).ok_or_else(|| format!("commit {oid} did not import"))
+}
+
+/// Where Git is on a commit nv cannot take in (a name in it, or in a commit behind it, that no
+/// tree of nv's may have): the commit, nv's private commit that holds what nv can of it, the last
+/// commit of Git's nv took in before it, and the paths of Git's commit nv leaves out.
+/// `<git id> <nv id> <git id or ->`, a line of why, then `<mode> <path>` and a NUL for each path.
+const STANDING: &str = "git-standing";
+
+#[derive(Clone, Debug)]
+pub struct Standing {
+  pub git: String,
+  pub nv: Id,
+  have: Option<String>,
+  /// Which commit of Git's nv could not take in, and why, as the import said.
+  pub why: String,
+  pub left_out: Vec<crate::git::LeftOut>,
+}
+
+fn read_standing(root: &Path) -> Option<Standing> {
+  let bytes = std::fs::read(meta(root, STANDING)).ok()?;
+  let end = bytes.iter().position(|&b| b == b'\n')?;
+  let head = std::str::from_utf8(&bytes[..end]).ok()?;
+  let mut fields = head.split(' ');
+  let git = fields.next()?.to_string();
+  let nv = unhex(fields.next()?).and_then(|b| Id::try_from(b).ok())?;
+  let have = fields.next().filter(|f| *f != "-").map(str::to_string);
+  let rest = &bytes[end + 1..];
+  let end = rest.iter().position(|&b| b == b'\n')?;
+  let why = String::from_utf8_lossy(&rest[..end]).into_owned();
+  let mut left_out = Vec::new();
+  for record in rest[end + 1..].split(|&b| b == 0).filter(|record| !record.is_empty()) {
+    let space = record.iter().position(|&b| b == b' ')?;
+    let mode = u32::from_str_radix(std::str::from_utf8(&record[..space]).ok()?, 8).ok()?;
+    left_out.push((record[space + 1..].to_vec(), mode));
+  }
+  Some(Standing { git, nv, have, why, left_out })
+}
+
+fn write_standing(root: &Path, standing: &Standing) -> Result<()> {
+  let mut bytes =
+    format!("{} {} {}\n{}\n", standing.git, hex(&standing.nv), standing.have.as_deref().unwrap_or("-"), standing.why.replace('\n', " "))
+      .into_bytes();
+  for (path, mode) in &standing.left_out {
+    bytes.extend_from_slice(format!("{mode:o} ").as_bytes());
+    bytes.extend_from_slice(path);
+    bytes.push(0);
+  }
+  crate::write_whole(&meta(root, STANDING), bytes)
+}
+
+/// Whether the workspace stands on a commit of Git's that nv could not take in: what it stands on,
+/// as long as its commit is nv's for it. `None` everywhere else, at the cost of one file not found.
+pub fn standing(ws: &Workspace) -> Option<Standing> {
+  if !shared(&ws.root) {
+    return None;
+  }
+  read_standing(&ws.root).filter(|standing| ws.base == Some(standing.nv))
+}
+
+/// The paths of Git's commit that nv leaves out of what it records, standing on it: to a look
+/// they are neither files nv has nor files new to it.
+pub fn left_out_of_git(ws: &Workspace) -> Option<std::collections::HashSet<Vec<u8>>> {
+  standing(ws).map(|standing| standing.left_out.into_iter().map(|(path, _)| path).collect())
+}
+
+/// What is said of standing on Git's commit without its history, by `check`, `status` and the
+/// command that began to.
+pub fn standing_said(standing: &Standing) -> String {
+  let mut said = format!(
+    "Git is on {}, which nv cannot take in: it, or a commit behind it, has a name no tree of nv's may have ({}).",
+    &standing.git[..standing.git.len().min(7)],
+    standing.why
+  );
+  let named: Vec<String> = standing
+    .left_out
+    .iter()
+    .take(4)
+    .map(|(path, mode)| crate::manifest::unrecordable(path, Some(*mode)).unwrap_or_else(|| format!("`{}`", String::from_utf8_lossy(path))))
+    .collect();
+  if !named.is_empty() {
+    said.push_str(&format!(
+      "\nLeft out of what nv records, and never written or removed by nv{}:\n{}",
+      if standing.left_out.len() > named.len() {
+        format!(" ({} paths; the first {})", standing.left_out.len(), named.len())
+      } else {
+        String::new()
+      },
+      named.join("\n")
+    ));
+  }
+  said.push_str(
+    "\nnv stands on Git's commit without taking in its history: snapshots, marks, restores and `nv commit` (made by Git) go on as before. What needs the history as nv's is refused: `nv push`, `nv sync`, links. To get past it, take the name out of the history with Git (`git rebase -i` from before the commit that added it, or `git filter-repo`), or move Git to a commit before it; nv takes in the rest then.",
+  );
+  said
+}
+
+/// `standing_said` in a line, for a command that lists something else.
+pub fn standing_short(standing: &Standing) -> String {
+  let left = match standing.left_out.len() {
+    0 => String::new(),
+    1 => format!("; `{}` is left out of what nv records", String::from_utf8_lossy(&standing.left_out[0].0)),
+    n => format!("; {n} of its paths are left out of what nv records"),
+  };
+  format!(
+    "Git is on {}, which nv cannot take in, and nv stands on it without its history{left}. `nv check <dir>` says why, and how to get past it.",
+    &standing.git[..standing.git.len().min(7)],
+  )
+}
+
+/// Refuse what needs the history the workspace stands on to be nv's, where it is not.
+pub fn refuse_standing(ws: &Workspace, what: &str) -> Result<()> {
+  match standing(ws) {
+    None => Ok(()),
+    Some(standing) => Err(format!("{what} is refused, and nothing was touched. {}", standing_said(&standing))),
+  }
+}
+
+/// Take in Git's commit `oid`, or, where it cannot be (a name no tree of nv's may have, in it or
+/// behind it), stand on it: nv's id for what it holds of it, and whether it stands. Git is Git
+/// and nv follows; what nv writes it can read; so nv follows without taking in what it could not
+/// read, and leaves out of what it records the paths it could not have (thirty-first round: one
+/// raw commit of `t/.NV` stopped every command of nv's there for good).
+/// The note of where it stands is the caller's to write, once the store has what it names.
+fn take_in_or_stand(store: &mut Store, root: &Path, oid: &str) -> Result<(Id, Option<Standing>)> {
+  let point = read_point(root).unwrap_or_default();
+  let standing = read_standing(root);
+  let on_standing = standing.as_ref().filter(|s| Some(&s.git) == point.git.as_ref() && Some(s.nv) == point.nv);
+  // On top of the commit stood on, it has what nv cannot take in as well: not asked again, which
+  // would be a look at every commit since the last nv took in.
+  let above = on_standing.is_some_and(|s| {
+    s.git == oid
+      || crate::git::git(root)
+        .args(["merge-base", "--is-ancestor", &s.git, oid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+  });
+  let why = match on_standing {
+    Some(s) if above => s.why.clone(),
+    _ => match take_in(store, root, oid) {
+      Ok(id) => return Ok((id, None)),
+      Err(why) if why.starts_with(crate::git::CANNOT_TAKE_IN) => why,
+      Err(why) => return Err(why),
+    },
+  };
+  let from = match (&point.git, point.nv) {
+    (Some(git), Some(nv)) => Some((git.as_str(), nv)),
+    _ => None,
+  };
+  // What Git's commit nv stood on had left out, and the last commit nv took in: known from the
+  // note where the two last agreed on the commit stood on, and from the commit itself where that
+  // was one nv took in.
+  let real = |store: &mut Store, (git, nv): (&str, Id)| store.git_of(&nv).is_some_and(|known| hex(&known) == git);
+  let (left_out, have) = match (on_standing, from) {
+    (Some(s), _) => (Some(s.left_out.clone()), s.have.clone()),
+    (None, Some(from)) if real(store, from) => (Some(Vec::new()), Some(from.0.to_string())),
+    _ => (None, None),
+  };
+  let now = workspace::now_nanos() / 1_000_000_000;
+  let author = crate::AUTHOR;
+  let rest = format!(
+    "author {author} {now} +0000\ncommitter {author} {now} +0000\n\nGit's commit {oid}, as far as nv can hold it: nv cannot take it in\n"
+  )
+  .into_bytes();
+  let (id, left_out) = crate::git::stand_in(store, root, from, left_out, oid, rest)?;
+  Ok((id, Some(Standing { git: oid.to_string(), nv: id, have, why, left_out })))
 }
 
 /// Put the two in step, whichever moved, and say what was done if anything
@@ -829,9 +1006,13 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
     }
     Drift::NvMoved => mirror(store, ws, was).map(|()| Some("Git brought along to where nv is".to_string())),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
-      let id = match &oid {
-        Some(oid) => Some(take_in(store, &root, oid)?),
-        None => None,
+      let stood = standing(ws).is_some();
+      let (id, stands) = match &oid {
+        Some(oid) => {
+          let (id, stands) = take_in_or_stand(store, &root, oid)?;
+          (Some(id), stands)
+        }
+        None => (None, None),
       };
       // A command that only looks, at a store with a torn end it may not cut, keeps what it took
       // in to itself: nothing that names it is saved, and the next command follows Git again (a
@@ -840,6 +1021,11 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       store.flush()?;
       if store.withheld() {
         return Ok(None);
+      }
+      // Standing on a commit nv cannot take in, what it stands on is noted before anything says
+      // the two agree there: killed in between, the next command follows again.
+      if let Some(stands) = &stands {
+        write_standing(&root, stands)?;
       }
       // A commit a publishing of nv's made, and did not live to take in: the workspace's own, as
       // it would have been, wherever it was made, as long as it is on the line Git is on now. The
@@ -853,6 +1039,14 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       {
         ws.log_commits(store, &[made])?;
         own = made == theirs;
+      }
+      // Stood on, the commit a publishing of nv's made is nv's commit for it: the workspace's own
+      // as well.
+      if let (Some(_), Some(theirs)) = (&stands, id)
+        && noted_published(&root).is_some_and(|made| Some(&made) == oid.as_ref())
+      {
+        ws.log_commits(store, &[theirs])?;
+        own = true;
       }
       // What nv has that Git's commit does not hold came from a server. It is given to Git under a name.
       // One Git has itself (a commit Git made and moved away from, taken in by a command that was
@@ -916,7 +1110,16 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       // reviewer of the pull request: Git was brought forward over a reset).
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
+      if stands.is_none() {
+        let _ = std::fs::remove_file(meta(&root, STANDING));
+      }
       let at = oid.map_or("no commit".to_string(), |oid| oid[..7].to_string());
+      // Said in full where it begins; after that, where it goes on, `nv check` says it.
+      match &stands {
+        Some(stands) if !stood => return Ok(Some(format!("followed Git to {at}, without its history. {}", standing_said(stands)))),
+        Some(_) => return Ok(Some(format!("followed Git to {at}, without its history, which nv cannot take in (`nv check .` says why)"))),
+        None => {}
+      }
       Ok(Some(match kept {
         Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git"),
         None if own => format!("took in the commit an earlier `nv commit` made and did not live to take in: nv is at {at}"),
@@ -1655,8 +1858,12 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
     let _ = std::io::stderr().lock().write_all(&committed.stdout);
   }
   bring_index_up(&dir, Some(&oid), false)?;
-  let id = take_in(store, &dir, &oid)?;
+  // Made on a commit nv stands on without its history, it is stood on as well.
+  let (id, stands) = take_in_or_stand(store, &dir, &oid)?;
   ws.log_commits(store, &[id])?;
+  if let Some(stands) = &stands {
+    write_standing(&dir, stands)?;
+  }
   move_to(store, ws, Some(id))?;
   store.flush()?;
   crate::limits::die_at("publish-moved");
@@ -1665,6 +1872,9 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // from a server (twenty-fourth round: a kill between the two, then a `git reset`, and Git was
   // moved forward again over the reset).
   let _ = std::fs::remove_file(meta(&dir, PUBLISHED));
+  if stands.is_none() {
+    let _ = std::fs::remove_file(meta(&dir, STANDING));
+  }
   // What was held back is still what nv recorded and did not publish: reported again, so that a
   // commit that trusts reported writes names it, and publishes it once the user adds it back.
   if !held_back.is_empty() {
@@ -3151,11 +3361,22 @@ pub fn adopt(root: &Path) -> Result<String> {
   }
   let mut store = Store::open(&ws.store)?;
   let (branch, oid) = git_head(root);
-  // The commit Git is on, and what is behind it. The rest is taken in when Git goes there.
-  let head = match &oid {
-    Some(oid) => Some(take_in(&mut store, root, oid)?),
-    None => None,
+  // The commit Git is on, and what is behind it. The rest is taken in when Git goes there. One
+  // nv cannot take in is stood on, as a command that follows Git stands on it.
+  let (head, stands) = match &oid {
+    Some(oid) => {
+      let (id, stands) = take_in_or_stand(&mut store, root, oid)?;
+      (Some(id), stands)
+    }
+    None => (None, None),
   };
+  store.flush()?;
+  match &stands {
+    Some(stands) => write_standing(root, stands)?,
+    None => {
+      let _ = std::fs::remove_file(meta(root, STANDING));
+    }
+  }
   move_to(&mut store, &mut ws, head)?;
   ws.start = head;
   ws.save()?;
@@ -3163,12 +3384,16 @@ pub fn adopt(root: &Path) -> Result<String> {
   write_point(root, &Point { git: oid, branch: branch.clone(), nv: head })?;
   // One look at every file, so that the next is as quick as any.
   let (differences, looked) = workspace::status(&ws, Look::Everywhere)?;
-  Ok(format!(
+  let adopted = format!(
     "adopted: on {}, {} files, {} that differ from the commit",
     branch.as_deref().unwrap_or("no branch"),
     looked.stats,
     differences.len()
-  ))
+  );
+  Ok(match &stands {
+    Some(stands) => format!("{adopted}\n{}", standing_said(stands)),
+    None => adopted,
+  })
 }
 
 /// Take nv out of a Git repository's directory again. Git is as it was:

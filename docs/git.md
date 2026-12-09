@@ -666,6 +666,27 @@ There Git is Git:
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.
+- **A commit nv cannot take in is followed all the same.** Git takes
+  names that no tree of nv's may have: `.nv` in any case, `.nv.`, or a
+  path longer than 1,024 bytes (see "What must hold"). A Git commit that
+  has one, or stands on one that has, is not imported: nothing of it is
+  written to the store, which would then hold a tree nothing reads
+  again. nv stands on it instead (`.nv/git-standing`): its own commit
+  for it is private, has the commit's other files and no Git id, and
+  is made from what changed between the two Git commits
+  (`git diff-tree`), as a commit taken in is. The paths nv cannot have
+  are left out of what it records: `status`, `since`, snapshots and the
+  watcher do not list them, `restore` neither writes nor removes them,
+  and `nv commit`, made by Git from the files, leaves them in Git's
+  commit as they are. Recording, marks, restores and `nv commit` go on;
+  the command that began to stand says so, and `nv check` says what nv
+  could not take in and how to get past it (take the name out of the
+  history with Git, or move Git to a commit before it; nv then takes in
+  the rest). What needs the history to be nv's (`push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update`, `rebuild`)
+  is refused, and touches nothing. Before the thirty-first round, one
+  raw commit of `t/.NV` stopped every command of nv's in the directory
+  for good, and adopting it again failed.
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then

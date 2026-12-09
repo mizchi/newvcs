@@ -3329,6 +3329,13 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
   {
     out.retain(|(path, new, _)| new.is_some() || !kept_out.contains(path));
   }
+  // Nor is a file of Git's commit that nv stands on without taking it in, whose name no tree of
+  // nv's may have: nv leaves it out of what it records, as it is in Git.
+  if !out.is_empty()
+    && let Some(left_out) = crate::colocated::left_out_of_git(ws)
+  {
+    out.retain(|(path, _, _)| !left_out.contains(path));
+  }
   if !refreshed.is_empty() {
     outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
     refreshed.retain(|(_, now)| now.mtime != 0);

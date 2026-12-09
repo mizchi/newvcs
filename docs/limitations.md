@@ -617,6 +617,26 @@
   left as it and Git left them, when Git moved at all before it was
   finished, back as well as forward.
 
+- Beside Git, a commit of Git's that has a name no tree of nv's may have
+  (`.nv` in any case, a path past 1,024 bytes), or stands on one that
+  has, is stood on and not taken in (see `docs/git.md`). What was given
+  up for it: the workspace's commit there is nv's private one, with no
+  Git id, so nothing that needs the history to be nv's can be done
+  until Git is on a commit whose history nv can read: `push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update` and `rebuild`
+  refuse. The paths nv cannot have are Git's alone: nv does not record
+  an edit to one, `nv commit` does not publish it (Git's `git commit -a`
+  would), and a restore leaves it as it is. A new file of such a name
+  that Git does not have stops a snapshot, as anywhere. A state recorded
+  before Git went to that commit is somewhere to go, as any is, only
+  once Git is back where the state stood. Following Git while standing
+  costs one `git merge-base` and one `git diff-tree` of the two
+  commits; going to a commit that is not above the one stood on asks
+  Git for every commit since the last nv took in; and a command killed
+  between noting where it stands and saying the two agree there makes
+  the next one list Git's whole tree once, to find the paths left out.
+  None of it is measured.
+
 - Beside Git, a file the rules leave out that the user added with
   `git add -f`, or renamed to with `git mv` where Git does not pair the
   new name with the old (the content changed too much), is the user's

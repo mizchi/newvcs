@@ -1616,11 +1616,22 @@ pub fn import_tips(store: &mut Store, repo: &Path, revs: &[&str], limit: Option<
     for (meta, path) in raw_changes {
       let f: Vec<&str> = meta.split(' ').collect();
       let [_, new_mode, old, new, status] = f[..] else { return Err(format!("unexpected change record `{meta}`")) };
-      if status.starts_with('D') {
+      let mode = if status.starts_with('D') {
+        None
+      } else {
+        Some(u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?)
+      };
+      // A name Git takes and no tree of nv's may have (`.NV` in a directory, a path past 1,024
+      // bytes) is found before anything of the commit is stored: stored, its tree would be an
+      // object nothing reads again (thirty-first round: one raw commit of `t/.NV` stopped every
+      // command of nv's there for good). Everything before it is in; it and what follows are not.
+      if let Some(why) = crate::manifest::unrecordable(&path, mode) {
+        return Err(format!("{CANNOT_TAKE_IN}{hash}: {why}"));
+      }
+      let Some(mode) = mode else {
         changes.push((path, None));
         continue;
-      }
-      let mode = u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?;
+      };
       let new_oid = oid(new)?;
       let id = if mode == MODE_GITLINK {
         padded(new_oid)
@@ -1688,6 +1699,105 @@ pub fn import_tips(store: &mut Store, repo: &Path, revs: &[&str], limit: Option<
     store.flush()?;
   }
   Ok(done)
+}
+
+/// How an import that met a commit nv cannot take in begins what it says: then come the commit's
+/// id, and why.
+pub const CANNOT_TAKE_IN: &str = "nv cannot take in Git's commit ";
+
+/// A path of Git's that no tree of nv's may have, and its mode in Git's tree.
+pub type LeftOut = (Vec<u8>, u32);
+
+/// What nv can hold of Git's commit `to`, which it cannot take in: a private commit of nv's on
+/// `from` (Git's commit and nv's commit for what nv held of it), whose tree is `to`'s without
+/// the paths no tree of nv's may have. Those are returned beside it: `left_out` were the ones
+/// `from` had, brought along by what changed; where they are not known, Git's tree is listed once
+/// to find them. Asked of Git: what changed between the two trees, and the contents nv lacks.
+/// The commit is not Git's and is given no Git id: nothing may take it for `to`.
+pub fn stand_in(
+  store: &mut Store,
+  repo: &Path,
+  from: Option<(&str, Id)>,
+  left_out: Option<Vec<LeftOut>>,
+  to: &str,
+  rest: Vec<u8>,
+) -> Result<(Id, Vec<LeftOut>)> {
+  let mut left: std::collections::BTreeMap<Vec<u8>, u32> = std::collections::BTreeMap::new();
+  match left_out {
+    Some(known) => left.extend(known),
+    None if from.is_some() => {
+      let out = git(repo).args(["ls-tree", "-r", "-z", "--full-tree", to]).output().map_err(|e| format!("cannot run git: {e}"))?;
+      if !out.status.success() {
+        return Err(format!("git ls-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+      }
+      for record in out.stdout.split(|&b| b == 0).filter(|record| !record.is_empty()) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else { continue };
+        let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|m| m.split(' ').next()).and_then(|m| u32::from_str_radix(m, 8).ok());
+        let path = &record[tab + 1..];
+        if let Some(mode) = mode.filter(|mode| crate::manifest::unrecordable(path, Some(*mode)).is_some()) {
+          left.insert(path.to_vec(), mode);
+        }
+      }
+    }
+    None => {}
+  }
+  let from_tree = from.map_or_else(|| hex(&empty_tree()), |(oid, _)| oid.to_string());
+  let out = git(repo)
+    .args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", &from_tree, to])
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git diff-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  let mut objects = Objects::open(repo)?;
+  let mut changes = Vec::new();
+  let mut records = out.stdout.split(|&b| b == 0).filter(|record| !record.is_empty());
+  while let Some(record) = records.next() {
+    let Some(meta) = record.strip_prefix(b":") else { continue };
+    let meta = String::from_utf8_lossy(meta).into_owned();
+    let path = records.next().ok_or("a change without a path")?.to_vec();
+    let f: Vec<&str> = meta.split(' ').collect();
+    let [_, new_mode, old, new, status] = f[..] else { return Err(format!("unexpected change record `{meta}`")) };
+    let mode = if status.starts_with('D') {
+      None
+    } else {
+      Some(u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?)
+    };
+    if crate::manifest::unrecordable(&path, mode).is_some() {
+      match mode {
+        Some(mode) => left.insert(path, mode),
+        None => left.remove(&path),
+      };
+      continue;
+    }
+    let Some(mode) = mode else {
+      changes.push((path, None));
+      continue;
+    };
+    let new_oid = oid(new)?;
+    let id = if mode == MODE_GITLINK {
+      padded(new_oid)
+    } else if let Some(id) = store.of_git(&new_oid) {
+      id
+    } else {
+      let bytes = objects.read(new)?;
+      let base = oid(old).ok().and_then(|o| store.of_git(&o));
+      let id = store.put(Kind::Blob, &bytes, base)?;
+      store.map_git(Kind::Blob, id, new_oid)?;
+      id
+    };
+    changes.push((path, Some(Entry { mode, id })));
+  }
+  let parent = from.map(|(_, id)| id);
+  let parent_root = match parent {
+    Some(parent) => root_of(store, &parent)?,
+    None => None,
+  };
+  let root = crate::manifest::apply(store, parent_root, &changes)?;
+  let id = Commit { parents: parent.into_iter().collect(), rest, changes }.store(store)?;
+  store.set_root(id, root)?;
+  store.flush()?;
+  Ok((id, left.into_iter().collect()))
 }
 
 /// Where a Git tree object and the manifest directory meant to equal it

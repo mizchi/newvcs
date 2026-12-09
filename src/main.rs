@@ -622,6 +622,9 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(said) = newvcs::colocated::moved_said(&ws, "this is against") {
         eprintln!("nv: {said}");
       }
+      if let Some(standing) = newvcs::colocated::standing(&ws) {
+        eprintln!("nv: {}", newvcs::colocated::standing_short(&standing));
+      }
       // What is recorded and waits only to be published is said, and what publishes it: of the
       // list, or, listing only what no snapshot has, besides it.
       if ws.head != ws.base {
@@ -917,6 +920,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "publish" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv publish`")?;
       // `--message <line>`: the line comes after the directory, as the arguments are laid out.
       let last_message = match (args.iter().any(|a| a == "--message"), args.get(2).filter(|a| !a.starts_with("--"))) {
         (true, Some(line)) => Some(line.clone()),
@@ -1245,6 +1249,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "rebuild" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
       let rest = &args[2..];
       if !rest.len().is_multiple_of(2) {
         return Err("`nv rebuild` takes pairs: a commit, and the message of the commit that ends with it".to_string());
@@ -1519,6 +1524,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "push" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv push`")?;
       newvcs::colocated::locked(&ws.root)?;
       // Commits the runner made under its provisional message are to be made again before anyone
       // sees them (`[commit] each`): not pushed as they are.
@@ -1701,6 +1707,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "sync" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv sync`")?;
       newvcs::colocated::locked(&ws.root)?;
       // `git pull --rebase` with anything staged is refused by Git, whatever the ref changed: the
       // index would not survive the rebase. Not at a pull that stopped, where adding is the way on.
@@ -1782,6 +1789,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     "export" => {
       let (ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv export`")?;
       let base = ws.base.ok_or("the workspace has no commit")?;
       let fetched = remote::fetch_for_export(&mut store, &ws)?;
       if fetched > 0 {
@@ -1810,18 +1818,21 @@ fn run(args: &[String]) -> Result<()> {
     }
     "link" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv link`")?;
       let sub = args.get(4).map_or("", String::as_str);
       let paths = newvcs::links::link(&mut store, &mut ws, arg(2)?, arg(3)?, sub, AUTHOR)?;
       println!("linked {} to {}: {paths} paths, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
     }
     "unlink" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
+      newvcs::colocated::refuse_standing(&ws, "`nv unlink`")?;
       newvcs::links::unlink(&mut store, &mut ws, arg(2)?, AUTHOR)?;
       println!("{} is no longer linked: its files stay, as files of this repository", arg(2)?);
     }
     "links" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
       if args.get(2).is_some_and(|a| a == "--update") {
+        newvcs::colocated::refuse_standing(&ws, "`nv links --update`")?;
         for (path, paths) in newvcs::links::update(&mut store, &mut ws, AUTHOR)? {
           println!("{path}: {paths} paths");
         }

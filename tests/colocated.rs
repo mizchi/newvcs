@@ -3025,3 +3025,85 @@ fn what_a_killed_commit_left_is_said_for_what_it_is() {
   assert!(!dir.join(".git/index.lock").exists());
   assert_eq!(ok(&dir, "$NV check ."), "in step");
 }
+
+/// The names of the thirty-first round's first finding, which Git takes and no tree of nv's may
+/// have: `.NV` in a subdirectory, and a path of 1,025 bytes. How each is made, a part of what is
+/// said of it, and the directory it is in.
+const UNTAKEN: [(&str, &str, &str, &str); 2] = [
+  ("dot-nv", "mkdir -p t && echo x > t/.NV", "t/.NV", "t"),
+  (
+    "long",
+    "p=$(printf 'd%.0s' $(seq 200)); mkdir -p $p/$p/$p/$p/$p && echo x > $p/$p/$p/$p/$p/$(printf 'f%.0s' $(seq 20))",
+    "dddddddddd/dddddddddd",
+    "$(printf 'd%.0s' $(seq 200))",
+  ),
+];
+
+/// Thirty-first round: one raw Git commit of a name nv refuses (`t/.NV`, a 1,025-byte path)
+/// stopped every command of nv's in that directory for good: snapshot, commit, mark and restore
+/// failed with "a tree names an entry `.NV`", taking the file out again did not help, and `nv
+/// check` said nv would take it in next time. nv now stands on Git's commit without taking its
+/// history in, leaves the path out of what it records, and says so; recording, restoring and
+/// committing go on, and what was recorded before is still somewhere to go.
+#[test]
+fn a_git_commit_nv_cannot_take_in_is_stood_on_and_nv_goes_on() {
+  for (case, make, said_of, top) in UNTAKEN {
+    let dir = adopted(&format!("untaken-{case}"));
+    ok(&dir, "echo before >> a.txt && $NV mark . before >/dev/null && git checkout -q a.txt");
+    ok(&dir, &format!("{make} && git add -A && git commit -q -m untaken"));
+    // The next command follows Git, and says what it could not take in.
+    let marked = sh(&dir, "echo work >> a.txt && $NV mark . work");
+    assert!(marked.status.success(), "{case}: {}", text(&marked));
+    assert!(text(&marked).contains("cannot take in") && text(&marked).contains(said_of), "{case}: {}", text(&marked));
+    // What a reset of Git's threw away comes back, and the file nv cannot have is left as Git has it.
+    ok(&dir, "git reset -q --hard && $NV restore . work >/dev/null");
+    assert_eq!(ok(&dir, "tail -1 a.txt; git status --porcelain"), "work\n M a.txt", "{case}");
+    // Recorded and published as ever: Git makes the commit, and the file nv left out stays in it.
+    ok(&dir, "echo new > new.txt && $NV snapshot . >/dev/null && $NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only"), "agent\n\na.txt\nnew.txt", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain; git ls-files | grep -c ."), "4", "{case}");
+    assert_eq!(ok(&dir, "$NV status . 2>/dev/null; $NV since . base"), "", "{case}");
+    // `nv check` says how it stands, and what gets past it; it does not promise a take-in that cannot come.
+    let checked = sh(&dir, "$NV check .");
+    assert_eq!(checked.status.code(), Some(0), "{case}: {}", text(&checked));
+    let said = text(&checked);
+    assert!(said.contains("cannot take in") && said.contains(said_of) && said.contains("git rebase"), "{case}: {said}");
+    assert!(!said.contains("next time"), "{case}: {said}");
+    // What needs the history to be nv's says why it cannot be done, and does nothing.
+    let pushed = sh(&dir, "$NV push .");
+    assert_eq!(pushed.status.code(), Some(2), "{case}: {}", text(&pushed));
+    assert!(text(&pushed).contains("cannot take in"), "{case}: {}", text(&pushed));
+    // Taken out of the tree again by Git, it is still in the history, and nv goes on all the same.
+    ok(&dir, &format!("git rm -rq {top} && git commit -q -m 'taken out'"));
+    ok(&dir, "echo again >> new.txt && $NV mark . later >/dev/null && $NV commit . again >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "again\n\nnew.txt", "{case}");
+    // A state from before Git moved is refused as any is, and somewhere to go once Git is back there.
+    let refused = sh(&dir, "$NV restore . before");
+    assert_eq!(refused.status.code(), Some(2), "{case}: {}", text(&refused));
+    assert!(text(&refused).contains("before Git moved"), "{case}: {}", text(&refused));
+    ok(&dir, "git reset -q --hard HEAD~4 && $NV restore . before >/dev/null");
+    assert_eq!(ok(&dir, "tail -1 a.txt; git status --porcelain; $NV check ."), "before\n M a.txt\nin step", "{case}");
+    // Nothing unreadable was stored, and every commit nv took in gives back its Git id.
+    ok(&dir, "$NV verify .nv/store");
+  }
+}
+
+/// Thirty-first round: adopting again, after `adopt --undo`, failed on the same commit; so does
+/// adopting a repository whose history has such a name. It is stood on, as a command stands on it.
+#[test]
+fn a_repository_whose_history_nv_cannot_take_in_is_adopted() {
+  for (case, make, said_of, top) in UNTAKEN {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-untaken-adopt-{case}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(&dir, &format!("git init -q -b main . && echo a > a.txt && {make} && git add -A && git commit -q -m one"));
+    ok(&dir, &format!("git rm -rq {top} && echo b > b.txt && git add b.txt && git commit -q -m two"));
+    let adopted = sh(&dir, "$NV adopt .");
+    assert!(adopted.status.success(), "{case}: {}", text(&adopted));
+    assert!(text(&adopted).contains("cannot take in") && text(&adopted).contains(said_of), "{case}: {}", text(&adopted));
+    assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "{case}");
+    ok(&dir, "echo c >> b.txt && $NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "agent\n\nb.txt", "{case}");
+    ok(&dir, "$NV adopt . --undo >/dev/null && $NV adopt . >/dev/null 2>&1 && $NV snapshot . >/dev/null");
+  }
+}
