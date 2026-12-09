@@ -140,3 +140,4 @@
 139-a-staged-file-refreshed-before-its-rule-goes.sh
 140-values-git-cannot-read.sh
 142-a-merge-says-what-it-is-told-to.sh
+143-init-reads-the-configuration-of-what-it-makes.sh

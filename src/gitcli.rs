@@ -2753,16 +2753,19 @@ fn has(args: &[&str], name: &str) -> bool {
 
 fn init(at: &Path, args: &[&str]) -> Res<i32> {
   let attached = args.iter().find_map(|a| a.strip_prefix("--initial-branch="));
-  let configured = crate::git::config_value(at, "init", "defaultbranch");
-  let branch = attached.or_else(|| value(args, &["-b", "--initial-branch"])).or(configured.as_deref()).unwrap_or("master");
-  if !ref_name_ok(branch) || branch == "HEAD" {
-    return fatal(128, format!("fatal: invalid initial branch name: '{branch}'"));
-  }
   let root = match positional("init", args)[..] {
     [] => at.to_path_buf(),
     [dir] => at.join(dir),
     _ => return unsupported("init` with more than one directory"),
   };
+  // The configuration of the repository being made, as Git reads it: an `includeIf "gitdir:…"`
+  // holds of where it will be (thirtieth round: asked of the directory `init` was run in, and the
+  // branch was `master` where Git's was the one the included file named).
+  let configured = crate::git::config_value(&root, "init", "defaultbranch");
+  let branch = attached.or_else(|| value(args, &["-b", "--initial-branch"])).or(configured.as_deref()).unwrap_or("master");
+  if !ref_name_ok(branch) || branch == "HEAD" {
+    return fatal(128, format!("fatal: invalid initial branch name: '{branch}'"));
+  }
   std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
   if root.join(".nv").join("workspace").exists() {
     return unsupported("init` in a directory that already has a repository");
