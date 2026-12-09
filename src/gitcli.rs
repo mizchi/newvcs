@@ -4751,7 +4751,19 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
 /// Whether `status` lists what is not tracked, as `status.showUntrackedFiles` says: `no` is the
 /// one value other than the default that is spoken (`unspoken_output` refuses the others).
 fn untracked_listed(root: &Path) -> bool {
-  crate::git::config_value(root, "status", "showuntrackedfiles").is_none_or(|value| value != "no")
+  untracked_mode(root).is_none_or(|mode| mode != "no")
+}
+
+/// `status.showUntrackedFiles` as Git 2.46 and later read it: a boolean is `no` (false) or
+/// `normal` (true), and `NO`, `0` and `true` with it (thirtieth round: Git 2.43 died of them, and
+/// nv refused them).
+fn untracked_mode(root: &Path) -> Option<String> {
+  let value = crate::git::config_value(root, "status", "showuntrackedfiles")?;
+  Some(match crate::git::config_bool(&value) {
+    Some(false) => "no".to_string(),
+    Some(true) => "normal".to_string(),
+    None => value,
+  })
 }
 
 /// Configuration and variables that change what Git prints, and nv does not speak: where one is
@@ -4779,7 +4791,7 @@ fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if command == "diff" && value("diff", "external").is_some() {
     return refuse("diff.external is set".into());
   }
-  if statuses && let Some(mode) = value("status", "showuntrackedfiles").filter(|mode| mode != "no" && mode != "normal") {
+  if statuses && let Some(mode) = untracked_mode(&root).filter(|mode| mode != "no" && mode != "normal") {
     return refuse(format!("status.showUntrackedFiles is {mode}"));
   }
   let renames = patches || statuses || matches!(command, "merge" | "pull");
@@ -8176,7 +8188,8 @@ impl Repo {
 fn advised(repo: &Repo, name: &str) -> bool {
   let key = format!("advice.{name}");
   let value = crate::git::configured(&repo.ws.root, "advice", name, || repo.config(&key));
-  !value.is_some_and(|value| ["false", "no", "off", "0", ""].iter().any(|off| value.trim().eq_ignore_ascii_case(off)))
+  // As Git reads a boolean: `0k` is false too (thirtieth round).
+  !value.is_some_and(|value| crate::git::config_bool(&value) == Some(false))
 }
 
 fn settable(key: &str) -> bool {

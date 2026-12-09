@@ -92,16 +92,10 @@ pub fn config_key(dotted: &str) -> Option<(String, &str)> {
 }
 
 /// A value as Git reads a boolean (`git_parse_maybe_bool`): `true`, `yes`, `on` or a number other
-/// than nought is true; `false`, `no`, `off`, nought or nothing is false; anything else is none.
+/// than nought, as Git reads a number (`1k` is one), is true; `false`, `no`, `off`, nought (`0k`)
+/// or nothing is false; anything else, blanks around a word included, is none.
 pub fn config_bool(value: &str) -> Option<bool> {
-  let value = value.trim();
-  if ["true", "yes", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
-    return Some(true);
-  }
-  if value.is_empty() || ["false", "no", "off"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
-    return Some(false);
-  }
-  value.parse::<i64>().ok().map(|n| n != 0)
+  crate::gitconfig::maybe_bool(Some(value.as_bytes()))
 }
 
 fn home() -> Option<std::path::PathBuf> {
@@ -492,10 +486,284 @@ fn path_for(command: &str) -> &'static [&'static str] {
   }
 }
 
+/// How Git reads a value it dies of where it cannot read it.
+#[derive(Clone, Copy)]
+enum ReadAs {
+  /// `git_config_bool`.
+  Bool,
+  /// `git_config_int`.
+  Int,
+  /// `git_config_int`, and less than nought an error of the entry (`diff.context`).
+  NotNegative,
+  /// `git_config_ulong`.
+  Ulong,
+  /// `git_config_bool_or_int`: a word of a boolean, or else a number.
+  BoolOrInt,
+  /// One of these words (in any case where `true`), or else a boolean (`core.autocrlf`'s
+  /// `input`; `git_config_colorbool`'s `never`, `always` and `auto`).
+  WordOrBool(&'static [&'static str], bool),
+  /// One of these words, or an error of the entry that says this.
+  Word(&'static [&'static str], &'static str),
+  /// `core.abbrev`: `auto`, a false word, or a number from 4 to 40.
+  Abbrev,
+  /// `status.showUntrackedFiles`, as Git 2.46 and later read it: a boolean (false is `no`, true
+  /// `normal`), or `no`, `normal` or `all`.
+  Untracked,
+}
+
+/// Which commands read a key.
+#[derive(Clone, Copy)]
+enum Readers {
+  Every,
+  /// Every command that reads the repository's settings: not `branch`, `tag` or `init`.
+  Settings,
+  Only(&'static [&'static str]),
+}
+
+const STATUSES: Readers = Readers::Only(&["status", "commit"]);
+const DIFFS: Readers = Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull"]);
+const LOGS: Readers = Readers::Only(&["log", "show"]);
+const MERGES: Readers = Readers::Only(&["merge", "pull"]);
+const COLOUR: ReadAs = ReadAs::WordOrBool(&["never", "always", "auto"], true);
+const RENAMES: ReadAs = ReadAs::WordOrBool(&["copies", "copy"], true);
+
+/// The keys whose values Git reads as something it dies of where it cannot read it, and the
+/// commands that read each, as Git 2.43 was found to die of `bogus` in each (thirtieth round: nv
+/// went on, and committed): `git_default_config` for every command, the repository's settings,
+/// and what each command reads of its own. `advice.*` is in `ADVICE`.
+const CHECKED: &[(&str, ReadAs, Readers)] = &[
+  ("core.filemode", ReadAs::Bool, Readers::Every),
+  ("core.ignorecase", ReadAs::Bool, Readers::Every),
+  ("core.trustctime", ReadAs::Bool, Readers::Every),
+  ("core.quotepath", ReadAs::Bool, Readers::Every),
+  ("core.symlinks", ReadAs::Bool, Readers::Every),
+  ("core.bare", ReadAs::Bool, Readers::Every),
+  ("core.precomposeunicode", ReadAs::Bool, Readers::Every),
+  ("core.protecthfs", ReadAs::Bool, Readers::Every),
+  ("core.protectntfs", ReadAs::Bool, Readers::Every),
+  ("core.sparsecheckout", ReadAs::Bool, Readers::Every),
+  ("core.preloadindex", ReadAs::Bool, Readers::Every),
+  ("core.fsyncobjectfiles", ReadAs::Bool, Readers::Every),
+  ("core.warnambiguousrefs", ReadAs::Bool, Readers::Every),
+  ("user.useconfigonly", ReadAs::Bool, Readers::Every),
+  ("color.pager", ReadAs::Bool, Readers::Every),
+  ("color.advice", COLOUR, Readers::Every),
+  ("core.autocrlf", ReadAs::WordOrBool(&["input"], true), Readers::Every),
+  ("core.safecrlf", ReadAs::WordOrBool(&["warn"], true), Readers::Every),
+  ("core.logallrefupdates", ReadAs::WordOrBool(&["always"], true), Readers::Every),
+  ("branch.autosetupmerge", ReadAs::WordOrBool(&["always", "inherit", "simple"], false), Readers::Every),
+  ("branch.autosetuprebase", ReadAs::Word(&["never", "local", "remote", "always"], "malformed value for branch.autosetuprebase"), Readers::Every),
+  (
+    "push.default",
+    ReadAs::Word(
+      &["nothing", "matching", "simple", "upstream", "tracking", "current"],
+      "malformed value for push.default: {}\nerror: must be one of nothing, matching, simple, upstream or current",
+    ),
+    Readers::Every,
+  ),
+  ("core.compression", ReadAs::Int, Readers::Every),
+  ("core.loosecompression", ReadAs::Int, Readers::Every),
+  ("core.abbrev", ReadAs::Abbrev, Readers::Every),
+  ("core.bigfilethreshold", ReadAs::Ulong, Readers::Every),
+  ("core.deltabasecachelimit", ReadAs::Ulong, Readers::Every),
+  ("core.packedgitlimit", ReadAs::Ulong, Readers::Every),
+  ("core.packedgitwindowsize", ReadAs::Ulong, Readers::Every),
+  ("core.commitgraph", ReadAs::Bool, Readers::Settings),
+  ("core.multipackindex", ReadAs::Bool, Readers::Settings),
+  ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
+  ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
+  ("feature.experimental", ReadAs::Bool, Readers::Settings),
+  ("index.threads", ReadAs::Int, Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"])),
+  ("color.ui", COLOUR, Readers::Only(&["status", "commit", "log", "diff", "branch", "add", "show", "merge", "pull", "tag"])),
+  ("color.branch", COLOUR, Readers::Only(&["branch"])),
+  ("color.status", COLOUR, STATUSES),
+  ("status.short", ReadAs::Bool, STATUSES),
+  ("status.branch", ReadAs::Bool, STATUSES),
+  ("status.relativepaths", ReadAs::Bool, STATUSES),
+  ("status.aheadbehind", ReadAs::Bool, STATUSES),
+  ("status.showstash", ReadAs::Bool, STATUSES),
+  ("status.displaycommentprefix", ReadAs::Bool, STATUSES),
+  ("status.renames", RENAMES, STATUSES),
+  ("status.renamelimit", ReadAs::Int, STATUSES),
+  ("status.submodulesummary", ReadAs::BoolOrInt, STATUSES),
+  ("status.showuntrackedfiles", ReadAs::Untracked, STATUSES),
+  ("color.diff", COLOUR, DIFFS),
+  ("diff.noprefix", ReadAs::Bool, DIFFS),
+  ("diff.mnemonicprefix", ReadAs::Bool, DIFFS),
+  ("diff.relative", ReadAs::Bool, DIFFS),
+  ("diff.suppressblankempty", ReadAs::Bool, DIFFS),
+  ("diff.autorefreshindex", ReadAs::Bool, DIFFS),
+  ("diff.renames", RENAMES, DIFFS),
+  ("diff.context", ReadAs::NotNegative, DIFFS),
+  ("diff.interhunkcontext", ReadAs::NotNegative, DIFFS),
+  ("diff.statgraphwidth", ReadAs::Int, DIFFS),
+  ("diff.statnamewidth", ReadAs::Int, DIFFS),
+  ("diff.renamelimit", ReadAs::Int, DIFFS),
+  ("diff.algorithm", ReadAs::Word(&["myers", "default", "minimal", "patience", "histogram"], ""), DIFFS),
+  (
+    "diff.colormoved",
+    ReadAs::Word(
+      &["no", "default", "blocks", "zebra", "dimmed-zebra", "dimmed_zebra", "plain", "false", "true"],
+      "color moved setting must be one of 'no', 'default', 'blocks', 'zebra', 'dimmed-zebra', 'plain'",
+    ),
+    DIFFS,
+  ),
+  ("diff.indentheuristic", ReadAs::Bool, Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull", "blame"])),
+  ("log.showroot", ReadAs::Bool, LOGS),
+  ("log.follow", ReadAs::Bool, LOGS),
+  ("log.mailmap", ReadAs::Bool, LOGS),
+  ("log.abbrevcommit", ReadAs::Bool, LOGS),
+  ("log.showsignature", ReadAs::Bool, LOGS),
+  ("grep.linenumber", ReadAs::Bool, LOGS),
+  ("blame.blankboundary", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("blame.showroot", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("blame.showemail", ReadAs::Bool, Readers::Only(&["blame"])),
+  ("commit.verbose", ReadAs::BoolOrInt, Readers::Only(&["commit"])),
+  ("commit.status", ReadAs::Bool, Readers::Only(&["commit"])),
+  ("commit.gpgsign", ReadAs::Bool, Readers::Only(&["commit", "merge", "pull"])),
+  ("merge.stat", ReadAs::Bool, MERGES),
+  ("merge.diffstat", ReadAs::Bool, MERGES),
+  ("merge.log", ReadAs::BoolOrInt, MERGES),
+  ("merge.autostash", ReadAs::Bool, MERGES),
+  ("add.ignoreerrors", ReadAs::Bool, Readers::Only(&["add"])),
+  ("add.ignore-errors", ReadAs::Bool, Readers::Only(&["add"])),
+  ("checkout.guess", ReadAs::Bool, Readers::Only(&["checkout", "switch"])),
+  ("checkout.workers", ReadAs::Int, Readers::Only(&["checkout", "switch"])),
+];
+
+/// The advice Git knows, each read as a boolean by every command: Git 2.43's, found by asking it,
+/// and those later Gits added that nv was told of (`forceDeleteBranch`, `mergeConflict`,
+/// `defaultBranchName`, `refSyntax`, `rebaseTodoError`, `sparseIndexExpanded`,
+/// `submoduleMergeConflict`, `fetchRemoteHEADWarn`). An advice Git does not know it passes over.
+const ADVICE: &[&str] = &[
+  "addembeddedrepo",
+  "addemptypathspec",
+  "addignoredfile",
+  "ambiguousfetchrefspec",
+  "amworkdir",
+  "checkoutambiguousremotebranchname",
+  "commitbeforemerge",
+  "detachedhead",
+  "diverging",
+  "fetchshowforcedupdates",
+  "graftfiledeprecated",
+  "ignoredhook",
+  "implicitidentity",
+  "nestedtag",
+  "objectnamewarning",
+  "pushalreadyexists",
+  "pushfetchfirst",
+  "pushneedsforce",
+  "pushnonffcurrent",
+  "pushnonffmatching",
+  "pushrefneedsupdate",
+  "pushunqualifiedrefname",
+  "pushupdaterejected",
+  "pushnonfastforward",
+  "resetnorefresh",
+  "resolveconflict",
+  "rmhints",
+  "sequencerinuse",
+  "setupstreamfailure",
+  "skippedcherrypicks",
+  "statusaheadbehindwarning",
+  "statushints",
+  "statusuoption",
+  "submodulesnotupdated",
+  "submodulealternateerrorstrategydie",
+  "suggestdetachinghead",
+  "updatesparsepath",
+  "waitingforeditor",
+  "worktreeaddorphan",
+  "forcedeletebranch",
+  "mergeconflict",
+  "defaultbranchname",
+  "refsyntax",
+  "rebasetodoerror",
+  "sparseindexexpanded",
+  "submodulemergeconflict",
+  "fetchremoteheadwarn",
+];
+
+/// How Git dies of a value it cannot read.
+enum Unread {
+  /// `die_bad_bool`.
+  Bool,
+  /// `die_bad_number`.
+  Number(crate::gitconfig::BadNumber),
+  /// An error of the entry (what Git says first, if anything), and the command dies of the entry.
+  Entry(String),
+}
+
+/// Whether Git reads `value` as `read` reads it, and how it dies where it does not.
+fn unread(read: ReadAs, value: Option<&[u8]>) -> Option<Unread> {
+  use crate::gitconfig::{bool_text, maybe_bool, parse_signed, parse_unsigned};
+  let int = |value: Option<&[u8]>| parse_signed(value.unwrap_or_default(), i32::MAX as i64).map_err(Unread::Number);
+  let word_is = |words: &[&str], value: &[u8], any_case: bool| {
+    words.iter().any(|word| if any_case { value.eq_ignore_ascii_case(word.as_bytes()) } else { value == word.as_bytes() })
+  };
+  match read {
+    ReadAs::Bool => maybe_bool(value).is_none().then_some(Unread::Bool),
+    ReadAs::Int => int(value).err(),
+    ReadAs::NotNegative => match int(value) {
+      Ok(n) if n < 0 => Some(Unread::Entry(String::new())),
+      Ok(_) => None,
+      Err(bad) => Some(bad),
+    },
+    ReadAs::Ulong => parse_unsigned(value.unwrap_or_default(), u64::MAX).err().map(Unread::Number),
+    ReadAs::BoolOrInt => match bool_text(value) {
+      Some(_) => None,
+      None => int(value).err(),
+    },
+    ReadAs::WordOrBool(words, any_case) => match value {
+      Some(value) if word_is(words, value, any_case) => None,
+      _ => maybe_bool(value).is_none().then_some(Unread::Bool),
+    },
+    ReadAs::Word(words, error) => {
+      let fits = value.is_some_and(|value| word_is(words, value, error.is_empty()));
+      let said = || if error.is_empty() { String::new() } else { format!("error: {}\n", error.replace("{}", &value_text(value))) };
+      (!fits).then(|| Unread::Entry(said()))
+    }
+    ReadAs::Abbrev => match value {
+      Some(value) if value.eq_ignore_ascii_case(b"auto") => None,
+      _ if bool_text(value) == Some(false) => None,
+      _ => match int(value) {
+        Ok(n) if !(4..=40).contains(&n) => Some(Unread::Entry(format!("error: abbrev length out of range: {n}\n"))),
+        Ok(_) => None,
+        Err(bad) => Some(bad),
+      },
+    },
+    ReadAs::Untracked => {
+      let mode = match maybe_bool(value) {
+        Some(false) => Some(&b"no"[..]),
+        Some(true) => Some(&b"normal"[..]),
+        None => value,
+      };
+      let known = mode.is_some_and(|mode| matches!(mode, b"no" | b"normal" | b"all"));
+      (!known).then(|| Unread::Entry(format!("error: Invalid untracked files mode '{}'\n", value_text(value))))
+    }
+  }
+}
+
+/// How Git reads the value of `key` for `command`, if it dies of one it cannot read.
+fn checked_as(key: &str, command: &str) -> Option<ReadAs> {
+  if let Some(advice) = key.strip_prefix("advice.") {
+    return ADVICE.contains(&advice).then_some(ReadAs::Bool);
+  }
+  let (_, read, readers) = CHECKED.iter().find(|(name, ..)| *name == key)?;
+  let reads = match readers {
+    Readers::Every => true,
+    Readers::Settings => !matches!(command, "branch" | "tag" | "init"),
+    Readers::Only(commands) => commands.contains(&command),
+  };
+  reads.then_some(*read)
+}
+
 /// Keys Git reads as text only for some commands.
 fn text_for(command: &str) -> &'static [&'static str] {
   match command {
-    "commit" => &["commit.cleanup", "commit.template"],
+    "commit" => &["commit.cleanup", "commit.template", "status.showuntrackedfiles"],
+    "status" => &["status.showuntrackedfiles"],
     "merge" | "pull" => &["commit.cleanup", "merge.conflictstyle", "merge.default", "merge.suppressdest"],
     "checkout" | "switch" => &["merge.conflictstyle"],
     "init" | "clone" => &["init.defaultbranch", "init.templatedir"],
@@ -509,6 +777,9 @@ fn text_for(command: &str) -> &'static [&'static str] {
 /// a file with no section). Read before anything is done, so that nothing is (twenty-ninth
 /// round: nv read past all of it, and committed).
 pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<String>, String> {
+  if let Some(why) = env_failure() {
+    return Err(why);
+  }
   let (files, env, failed) = read_config(root, true, false);
   if let Some(why) = failed {
     return Err(why);
@@ -533,6 +804,22 @@ pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<Str
     let key = entry.key.as_str();
     if entry.value.is_none() && (TEXT_FOR_EVERY_COMMAND.contains(&key) || text_for(command).contains(&key)) {
       return dies(entry, format!("missing value for '{key}'"));
+    }
+    if let Some(read) = checked_as(key, command)
+      && let Some(unread) = unread(read, entry.value.as_deref())
+    {
+      let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
+      return Err(match unread {
+        Unread::Bool => format!("fatal: bad boolean config value '{value}' for '{key}'"),
+        Unread::Number(bad) => {
+          let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
+          format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said())
+        }
+        Unread::Entry(said) => match &entry.file {
+          Some(file) => format!("{said}fatal: bad config variable '{key}' in file '{file}' at line {}", entry.line),
+          None => format!("{said}fatal: unable to parse '{key}' from command-line config"),
+        },
+      });
     }
     if let Some(value) = &entry.value
       && (PATH_FOR_EVERY_COMMAND.contains(&key) || path_for(command).contains(&key))
@@ -623,12 +910,24 @@ fn remote_urls(root: &Path) -> Vec<String> {
 }
 
 /// Whether Git takes a variable of the environment as true, as `git_env_bool` does: `true`, `yes`,
-/// `on` or a number other than nought; unset, empty and anything else is false.
+/// `on` or a number other than nought; unset and empty are false. What Git cannot read as either
+/// it dies of, and is taken here as true: what nv refuses where a variable is on, it refuses then
+/// too, rather than go ahead as if it were off.
 pub fn env_true(name: &str) -> bool {
-  std::env::var(name).is_ok_and(|value| {
-    let value = value.trim();
-    ["true", "yes", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) || value.parse::<i64>().is_ok_and(|n| n != 0)
-  })
+  use std::os::unix::ffi::OsStrExt;
+  std::env::var_os(name).is_some_and(|value| crate::gitconfig::maybe_bool(Some(value.as_bytes())) != Some(false))
+}
+
+/// What Git dies of in a variable of the environment it reads as a boolean before it reads its
+/// configuration (`git_env_bool`).
+fn env_failure() -> Option<String> {
+  use std::os::unix::ffi::OsStrExt;
+  let name = "GIT_CONFIG_NOSYSTEM";
+  let value = std::env::var_os(name)?;
+  match crate::gitconfig::maybe_bool(Some(value.as_bytes())) {
+    Some(_) => None,
+    None => Some(format!("fatal: bad boolean environment value '{}' for '{name}'", value.to_string_lossy())),
+  }
 }
 
 /// The system's configuration file, read under every other. Git built for a distribution keeps it

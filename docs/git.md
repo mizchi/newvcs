@@ -472,7 +472,16 @@ all of Git has it by keeping Git in the directory.
   one); and the key of a `GIT_CONFIG_PARAMETERS` entry of the older form
   (`'key=value'`) keeps its blanks, so that `' c.d = e'` is a key Git
   refuses (2.43 took the blanks off). Case 134 holds nv to these and needs
-  Git 2.56. They were read from Git 2.55's source (Ubuntu's
+  Git 2.56. `status.showUntrackedFiles` may be a boolean, false for `no`
+  and true for `normal` (Git 2.46's release notes; 2.43 died of `NO`, `0`
+  and `true`): case 141, which needs Git 2.56 too. A value Git reads as a
+  boolean or a number and cannot read, Git dies of before it does
+  anything, in each command that reads the key; nv does too, by a table
+  of the keys and the commands that read them (`CHECKED` in
+  `src/git.rs`), found by giving Git 2.43 `bogus` for each (case 140). Of
+  `advice.*`, Git dies only of an advice it knows: 2.43's, asked of it,
+  and eight that later Gits added by their release notes, which were not
+  asked of a Git 2.56. They were read from Git 2.55's source (Ubuntu's
   `git_2.55.0.orig.tar.xz`) and the release notes in it (2.45 for the
   first two, 2.52 for the rewrite of the third's code), and checked
   against what Git 2.56.1 printed on the macOS CI; no Git 2.56 was run

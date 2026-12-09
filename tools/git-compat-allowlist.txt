@@ -138,3 +138,4 @@
 137-paths-the-configuration-names.sh
 138-a-staged-file-moved-under-new-rules.sh
 139-a-staged-file-refreshed-before-its-rule-goes.sh
+140-values-git-cannot-read.sh
