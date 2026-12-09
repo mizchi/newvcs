@@ -294,11 +294,13 @@ Where it is not Git even inside those commands:
   round: nv took `origin`'s in place of the user's own). What `fetch`,
   `pull` and `clone` say on their way is Git's: where from, and a line for
   each ref they took (a branch made, moved forward or forced, a tag made).
-  A `pull` whose merge nv refuses (exit 125) leaves `origin`'s branches
-  and the tags where they were, as a refusal leaves everything; it has
-  said what it fetched, and the commits it fetched are in the store,
-  named by nothing (a review of the thirty-first round's pull request:
-  `origin/main` had moved).
+  A tag is made before it is said, and only where there is still none: one
+  another workspace on the store made since the fetch looked stays, and is
+  not said. A `pull` whose merge nv refuses (exit 125) leaves `origin`'s
+  branches where they were and takes back the tags its fetch made, as a
+  refusal leaves everything; it has said what it fetched, and the commits
+  it fetched are in the store, named by nothing (a review of the
+  thirty-first round's pull request: `origin/main` had moved).
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)

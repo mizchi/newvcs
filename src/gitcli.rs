@@ -3294,14 +3294,16 @@ fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
   Ok(fetched.refs)
 }
 
-/// What a fetch brought, with the refs it moves not yet moved: `pull` moves them once it knows
-/// its merge is not refused, so that a refusal leaves them as they were (a review of the
-/// thirty-first round's pull request: `origin/main` had moved under a merge nv refused).
+/// What a fetch brought, with the branches of origin's it moves not yet moved: `pull` moves them
+/// once it knows its merge is not refused, so that a refusal leaves them as they were (a review
+/// of the thirty-first round's pull request: `origin/main` had moved under a merge nv refused).
 struct Fetched {
   refs: crate::git::Refs,
   /// The branches of origin's here that move, and to what.
   moved: Vec<(String, Id)>,
-  /// The tags new here.
+  /// The tags the fetch made here, made before they are said to be new: a tag made since it was
+  /// looked for, by another workspace on the store, stays, and is not said (a review of the
+  /// thirty-first round's pull request). A pull whose merge is refused takes them back.
   tagged: Vec<(String, Id)>,
 }
 
@@ -3316,9 +3318,13 @@ impl Fetched {
     for (here, id) in &self.moved {
       store.set_ref(here, *id)?;
     }
-    // A tag made here since it was looked for is the one that stays: a fetch never moves a tag.
+    Ok(())
+  }
+
+  /// Take back the tags the fetch made, each only where it is still the one the fetch made.
+  fn untag(&self, store: &Store) -> Res<()> {
     for (name, id) in &self.tagged {
-      store.compare_and_set_ref(&format!("tags/{name}"), None, *id)?;
+      store.compare_and_delete_ref(&format!("tags/{name}"), *id)?;
     }
     Ok(())
   }
@@ -3373,8 +3379,17 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
   // A tag is followed only where there is none of its name here: Git never moves a tag it has on
   // a fetch that names no tags (thirty-first round: nv took origin's tag of the same name in place
   // of the user's own, and in place of one origin had since moved).
-  for (name, id) in &refs.tags {
-    if repo.store.read_ref(&format!("tags/{name}")).is_none() {
+  // Each is made here before it is said to be new, and only where the store still has none: one
+  // another workspace made since this looked stays, and is not said (a review of the thirty-first
+  // round's pull request: it was said, and then written over it).
+  let new: Vec<&(String, Id)> = refs.tags.iter().filter(|(name, _)| repo.store.read_ref(&format!("tags/{name}")).is_none()).collect();
+  crate::limits::pause_at("fetch-tags-looked");
+  if !new.is_empty() {
+    // Not named before it is in the store: an annotated tag is an object of its own.
+    repo.store.flush()?;
+  }
+  for (name, id) in new {
+    if repo.store.compare_and_set_ref(&format!("tags/{name}"), None, *id)? {
       tagged.push((name.clone(), *id));
       said.push(('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
     }
@@ -3572,8 +3587,10 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let fetched = fetched(&mut repo, !quiet(args))?;
   let done = merged_by_pull(&mut repo, args, &fetched, rebase.is_some(), ff, ff_only);
   // Origin's branches move as Git moves them, whatever came of the merge, unless it is a merge nv
-  // refuses: a refusal leaves everything as it was.
-  if !matches!(&done, Err(fail) if fail.code == UNSUPPORTED) {
+  // refuses: a refusal leaves everything as it was, and takes back the tags the fetch made.
+  if matches!(&done, Err(fail) if fail.code == UNSUPPORTED) {
+    fetched.untag(&repo.store)?;
+  } else {
     fetched.write(&repo.store)?;
   }
   done
@@ -8000,7 +8017,7 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // What it followed goes with it, and first: a branch made again under the name is a new
       // one and follows nothing (thirteenth round: it pushed to origin's, as the old one had).
       repo.unfollow(name)?;
-      repo.store.delete_ref(&format!("heads/{name}"));
+      repo.store.delete_ref(&format!("heads/{name}"))?;
       println!("Deleted branch {name} (was {}).", &repo.git_oid(&tip)?[..abbrev()]);
     }
     _ => return unsupported(format_args!("branch {}", args.join(" "))),
@@ -8077,11 +8094,14 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
         None if has(args, "-a") => return unsupported("tag -a` without -m (there is no editor)"),
         None => {}
       }
-      repo.store.compare_and_set_ref(&format!("tags/{name}"), None, at)?;
+      // Made by another workspace on the store since it was looked for: that one stays.
+      if !repo.store.compare_and_set_ref(&format!("tags/{name}"), None, at)? {
+        return fatal(128, format!("fatal: tag '{name}' already exists"));
+      }
     }
     (true, [name]) => {
       let Some(at) = repo.store.read_ref(&format!("tags/{name}")) else { return fatal(1, format!("error: tag '{name}' not found.")) };
-      repo.store.delete_ref(&format!("tags/{name}"));
+      repo.store.delete_ref(&format!("tags/{name}"))?;
       println!("Deleted tag '{name}' (was {})", &repo.git_oid(&at)?[..abbrev()]);
     }
     _ => return unsupported(format_args!("tag {}", args.join(" "))),
@@ -8403,8 +8423,11 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
         carry(&mut repo, planned)?;
       }
       _ => {
-        if let Some(start) = start {
-          repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?;
+        // Made by another workspace on the store since it was looked for: not taken for this one.
+        if let Some(start) = start
+          && !repo.store.compare_and_set_ref(&format!("heads/{name}"), None, start)?
+        {
+          return fatal(128, format!("fatal: a branch named '{name}' already exists"));
         }
         repo.set_branch(name)?;
         if let Some(theirs) = &tracked {

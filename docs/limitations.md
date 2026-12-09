@@ -304,13 +304,22 @@
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
+- A ref of a store is written under the store's `refs.lock`, held from
+  the look at the ref to its write. An nv from before the lock takes none:
+  a ref it makes stays (a ref is made only where the file system says
+  there is none), but a ref it moves or removes between another's look
+  and write is written over, as every ref could be before (a review of
+  the thirty-first round's pull request).
+- A `pull` makes the tags its fetch takes before it says them, and takes
+  them back where nv refuses its merge. Killed between the two, it leaves
+  them, as the fetch alone would have.
 - In nv's own Git commands: `reset --hard` refuses where an untracked
   file stands in the place of a tracked directory, or an untracked
   directory in the place of a tracked file (Git removes them).
 - A refused `nv git` command can leave behind what nv keeps for itself:
   a cache of the index (`.nv/index.root`, `.nv/index.log`), contents a
   merge stored before it found the conflict it does not keep, the lock
-  file. The files, the index Git would see, the refs and the log are as
+  file, the store's `refs.lock`. The files, the index Git would see, the refs and the log are as
   they were (twentieth round). A merge stores nothing before its last
   refusal since the thirty-first round; a `pull` whose merge is refused
   keeps the commits and contents it fetched in the store, named by no

@@ -5032,6 +5032,19 @@ reproduced with a case or a test that failed first and fixed, unless it says oth
   history of each branch that moved to say whether it moved forward, said or not; it asks only
   to say so, and stops at where the branch was. A tag a fetch takes is written only where there
   is still none: a tag made since in another workspace stays.
+- **That write was not one.** A ref was moved by looking at it and then putting a file in its
+  place, so that two workspaces on one store could both find a tag absent, or a branch where
+  they left it, and the later write went over the first, each told it had made it; and the fetch
+  said "[new tag]" before it wrote the tag, so a tag it did not make was said all the same. A
+  ref is now written under the store's `refs.lock` (a `flock`, let go of with the process, waited
+  for within `NV_LOCK_TIMEOUT`), looked at again once it is held, and made, where there was none,
+  by a second name for the file written, which the file system refuses where one is there
+  (`a_ref_made_after_the_look_is_not_written_over`,
+  `two_writers_do_not_both_move_a_ref_from_what_they_saw`). A fetch makes each tag before it
+  says it and says only those it made (`a_fetch_says_a_tag_is_new_only_where_it_made_it`); a
+  pull whose merge is refused takes back the tags it made, where they are still its own. `tag`
+  and `checkout -b` that lose the race say the tag or branch exists, where they went on. An nv
+  from before the lock takes none (`docs/limitations.md`).
 - Case 153 checks that its times were set and stops where its setup failed, and has `restore`
   and `rm` be the first to write the index after the `sleep`; the test of a refused merge hashes
   with `shasum`, which macOS has.
