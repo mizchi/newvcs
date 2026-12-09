@@ -13,8 +13,8 @@ export type Bounds = { max: number; idleMs: number; baseMs: number; bytesPerSeco
 /// Why a body was not taken, and the status that says so: 413 for too large, 408 for too slow,
 /// 403 for a key taken back while it came.
 export class BodyRefused extends Error {
-  readonly status: 403 | 408 | 413;
-  constructor(status: 403 | 408 | 413, message: string) {
+  readonly status: 400 | 403 | 408 | 413;
+  constructor(status: 400 | 403 | 408 | 413, message: string) {
     super(message);
     this.status = status;
   }

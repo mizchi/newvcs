@@ -86,7 +86,7 @@
 // of them. What a repository may read is what its table says it was given:
 // knowing an id is not having the content.
 
-import { decode, encode, hex, idOf, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex } from "./commit.ts";
+import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex, unsigned } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
@@ -100,6 +100,10 @@ import { contentSaid, dotfile } from "./fsck.ts";
 
 
 export { Repo };
+
+/// A commit's id, by the compiled BLAKE3 (round 32: the JavaScript one, at a twentieth of the speed,
+/// was most of the time of a push of a large message).
+const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 
@@ -125,6 +129,18 @@ const unpackBound = (sent: number) => PACKED_MAX + UNPACK_RATIO * sent;
 /// hold 470 MB more where a deployed Worker has 128 MB). The client refuses to send more, and says
 /// how to make fewer.
 const PUSH_COMMITS_MAX = 4096;
+
+/// How many paths one push changes at most, over all its commits. The repository writes rows for
+/// each while every other request of it waits, and on `cf dev` every other request of the server
+/// (round 32: one commit of 300,000 paths held it 44.7 s). A tree of 91,497 files is one push; a
+/// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
+/// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
+const PUSH_PATHS_MAX = 100_000;
+
+/// How long a commit's header and message are at most (Git's own are a few kilobytes): every
+/// answer that hands the commit over carries it (round 32: a message of 30 MiB held the server
+/// 19.9 s, and was 62.9 MB of every answer after it).
+const COMMIT_SAID_MAX = 1 << 20;
 
 /// How many bytes a push hashes before it lets other requests go first.
 const YIELD_EVERY = 1 << 20;
@@ -1027,7 +1043,7 @@ async function mergeOnServer(
         contents.push(mergedBytes);
         return { path: c.path, entry: { mode: c.entry.mode, id: blobId(mergedBytes) } };
       });
-      const encoded = encode({ ...commit, parents: [previous, ...commit.parents.slice(1)], changes });
+      const encoded = encode({ ...commit, rest: unsigned(commit.rest), parents: [previous, ...commit.parents.slice(1)], changes });
       made.push(encoded);
       previous = idOf(encoded);
     }
@@ -1100,6 +1116,10 @@ function naming(owner: string, repository: string): "new" | "old" | null {
   return null;
 }
 
+/// A position a ref has not come to: refs only go forward, and nobody was told of one past its end
+/// (round 32: `after=4294967297` was taken by a push and a log of a ref at position 1).
+const pastTheEnd = (seq: number) => `\`after\` is past the end of the ref, which is at position ${seq}`;
+
 /// Whether a key that may do `has` may do `needs`.
 
 export default {
@@ -1154,6 +1174,11 @@ export default {
     const after = said !== null ? Number(said) : null;
     // A position in a ref's history; -1 is before its first commit, which is at 0.
     if (after !== null && !(Number.isSafeInteger(after) && after >= -1)) return json({ error: "`after` is a position in a ref's history: a whole number, -1 or more" }, 400);
+    // A switch is on or off, and nothing else (round 32: `stated=yes` was taken for off).
+    for (const flag of ["z", "stated"]) {
+      const value = url.searchParams.get(flag);
+      if (value !== null && value !== "0" && value !== "1") return json({ error: `\`${flag}\` is 1 or 0` }, 400);
+    }
     // How many bytes of contents a client takes in the answer to `since`, at most `INLINE_MAX`.
     const askedInline = url.searchParams.get("inline");
     if (askedInline !== null && !/^(0|[1-9][0-9]{0,15})$/.test(askedInline)) return json({ error: "`inline` is a number of bytes: a whole number, 0 or more" }, 400);
@@ -1298,6 +1323,24 @@ export default {
           // name, so that a path costs its own length however deep it is (`DIR_BYTES_MAX`).
           let dirBytes = 0;
           let decoded = 0;
+          // How much they say and how many paths they change, read from where each says so before
+          // any is decoded: a push past either is refused in the time it takes to read that.
+          let changes = 0;
+          for (const bytes of all.slice(0, count)) {
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            const parents = bytes.length >= 4 ? view.getUint32(0, true) : 0;
+            const at = 4 + 32 * parents;
+            if (at + 4 > bytes.length) continue;
+            const said = view.getUint32(at, true);
+            if (said > COMMIT_SAID_MAX) {
+              return json({ error: `a commit's header and message are at most 1 MiB (${COMMIT_SAID_MAX.toLocaleString("en-US")} bytes), and one of these is ${said.toLocaleString("en-US")}` }, 413);
+            }
+            if (at + 8 + said > bytes.length) continue;
+            changes += view.getUint32(at + 4 + said, true);
+            if (changes > PUSH_PATHS_MAX) {
+              return json({ error: `a push changes at most ${PUSH_PATHS_MAX.toLocaleString("en-US")} paths over all its commits: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
+            }
+          }
           for (const bytes of all.slice(0, count)) {
             const numbered = new Map<string, number>();
             for (const c of decode(bytes).changes) {
@@ -1706,33 +1749,40 @@ export default {
           if (!request.body || length === null) return json({ error: "an upload says how long it is" }, 411);
           // Cut where it stops coming, or runs past what it said.
           const arrival = guarded(request.body, OBJECT, length);
-          // Into the bucket as it arrives, hashed on the way: the content is never held whole.
-          // It goes under a name of its own first. The name it claims is shared by every
-          // repository, and bytes that turn out not to be what they claim must never have been there.
+          // Into the bucket under the name it claims, as it arrives, hashed on the way: the content
+          // is never held whole. That name is shared by every repository, and bytes that turn out
+          // not to be what they claim must never have been there: the last piece is held back
+          // until the hash is known, and where it is not the id the write never comes to its
+          // length and is not made. One the bucket has already is hashed and not written again
+          // (thirty-second round: written whole under a name of its own and then deleted where the
+          // id was wrong, and twice where it was right).
           const hasher = blobHasher();
+          let held: Uint8Array | null = null;
+          let mismatched = false;
+          const wrong = () => new BodyRefused(400, "the bytes do not hash to that id");
           const hashing = new TransformStream<Uint8Array, Uint8Array>({
             transform(chunk, controller) {
               hasher.update(chunk);
-              controller.enqueue(chunk);
+              if (held) controller.enqueue(held);
+              held = chunk;
+            },
+            flush(controller) {
+              mismatched = hex(hasher.digest()) !== arg;
+              if (mismatched) return controller.error(wrong());
+              if (held) controller.enqueue(held);
             },
           });
-          const arriving = `uploads/${crypto.randomUUID()}`;
+          const checked = arrival.pipeThrough(hashing);
           try {
-            await env.OBJECTS.put(arriving, arrival.pipeThrough(hashing).pipeThrough(new FixedLengthStream(length)));
-          } catch (error) {
-            await env.OBJECTS.delete(arriving);
-            throw arrival.refused ?? error;
-          }
-          try {
-            if (hex(hasher.digest()) !== arg) return json({ error: "the bytes do not hash to that id" }, 400);
-            // Stored once: if it is there already, these bytes are the same bytes.
-            if (!(await env.OBJECTS.head(key))) {
-              const checked = await env.OBJECTS.get(arriving);
-              if (!checked) throw new Error("the upload is gone from the bucket");
-              await env.OBJECTS.put(key, checked.body);
+            if (await env.OBJECTS.head(key)) {
+              // Read to its end, and so hashed; nothing kept of it.
+              const reader = checked.getReader();
+              while (!(await reader.read()).done);
+            } else {
+              await env.OBJECTS.put(key, checked.pipeThrough(new FixedLengthStream(length)));
             }
-          } finally {
-            await env.OBJECTS.delete(arriving);
+          } catch (error) {
+            throw arrival.refused ?? (mismatched ? wrong() : error);
           }
           if (still && !(await still())) throw takenBack();
           await repo.place([{ id, pack: null, at: 0, length }], bearer);
@@ -1773,6 +1823,7 @@ export default {
         // them, which is where it was then (`asFarAsHanded`).
         const head = await repo.since(arg, after ?? 0, PAGE);
         if (!head) return json({ error: "no such ref" }, 404);
+        if ((after ?? 0) > head.seq) return json({ error: pastTheEnd(head.seq) }, 400);
         return commitsAnswer(env, repo, arg, {
           after: after ?? 0,
           upto: head.seq,
@@ -1793,6 +1844,7 @@ export default {
       if (what === "log") {
         const head = await repo.head(arg);
         if (!head) return json([]);
+        if ((after ?? 0) > head.seq) return json({ error: pastTheEnd(head.seq) }, 400);
         return new Response(streamOf(logJson(repo, arg, after ?? 0, head.seq)), { headers: { "content-type": "application/json" } });
       }
       if (what === "storage") return json(await repo.storage());

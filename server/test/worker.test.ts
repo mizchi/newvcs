@@ -160,15 +160,16 @@ test("a fetch hands contents over as they are read, not all of them at once", as
 
 test("the answer to a push from far behind carries every commit, and is not held whole", async () => {
   // A review of mizchi/newvcs#49: a push from behind forty commits of 4 MiB kept all of them in
-  // the Worker before it answered, more than a Worker has.
+  // the Worker before it answered, more than a Worker has. Commits of 1 MiB, the most a commit's
+  // header and message may be since the thirty-second round: as many megabytes of history.
   const { ask, calls } = server();
   const content = text("a\n");
   const first = commit(null, [["a", content]]);
   assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, content) })).status, 200);
   let parent = idOf(first);
   const ids: string[] = [];
-  for (let i = 0; i < 6; i++) {
-    const c = encode({ parents: [parent], rest: said(`big ${i} `.padEnd(4 * 1024 * 1024, "x")), changes: [] });
+  for (let i = 0; i < 24; i++) {
+    const c = encode({ parents: [parent], rest: said(`big ${i} `.padEnd(1023 * 1024, "x")), changes: [] });
     assert.equal((await ask(`/o/r/push/main?after=${i + 1}`, { method: "POST", body: frame(c) })).status, 200);
     parent = idOf(c);
     ids.push(hex(parent));
@@ -331,7 +332,7 @@ test("an answer to since is made as it is read, from pages of a megabyte", async
   let parent = idOf(first);
   const ids: string[] = [];
   for (let i = 0; i < 12; i++) {
-    const c = encode({ parents: [parent], rest: said(`big ${i} `.padEnd(1024 * 1024, "x")), changes: [] });
+    const c = encode({ parents: [parent], rest: said(`big ${i} `.padEnd(1023 * 1024, "x")), changes: [] });
     assert.equal((await ask(`/o/r/push/main?after=${i + 1}`, { method: "POST", body: frame(c) })).status, 200);
     parent = idOf(c);
     ids.push(hex(parent));
@@ -349,7 +350,7 @@ test("an answer to since is made as it is read, from pages of a megabyte", async
     const json = inline ? frames(bytes)[0]! : bytes;
     const result = JSON.parse(new TextDecoder().decode(json)) as { tip: string; seq: number; since: { seq: number; id: string; bytes: string }[] };
     assert.deepEqual(result.since.map((s) => s.id), ids);
-    assert.equal(result.since.every((s) => s.bytes.length > 2 * 1024 * 1024), true);
+    assert.equal(result.since.every((s) => s.bytes.length > 2 * 1023 * 1024), true);
     assert.equal(result.tip, ids[ids.length - 1]);
     assert.equal(result.seq, 13);
     for (const method of ["since", "stepsAfter"]) {
@@ -568,7 +569,7 @@ test("an answer is handed over in pieces of 256 KiB at most, each made as it is 
   // A content went to the runtime as one value, and a commit as parts of 512 KB of hex.
   const { ask } = server();
   const { ids: [id], tip } = await framedContents(ask, 1);
-  const big = encode({ parents: [tip], rest: said("big ".padEnd(2 * 1024 * 1024, "x")), changes: [] });
+  const big = encode({ parents: [tip], rest: said("big ".padEnd(1023 * 1024, "x")), changes: [] });
   assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(big) })).status, 200);
   for (const [what, init] of [
     [`objects/${hex(id!)}`, {}],

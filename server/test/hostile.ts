@@ -620,6 +620,29 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   const never = await push(`started-${stamp}`, commit(own, [{ path: text(`never-${stamp}`), entry: null }]));
   assert.equal(never.status, 400, `the removal of a path the ref never held: ${await never.text()}`);
 }
+// ---------------------------------------------------------------- the thirty-second round
+// A ref begun on a commit the repository was never given is refused, as a push to a ref that was
+// never at the commit it stands on is (round 32: begun on 32 random bytes, it took the removal of
+// a path nobody set; begun on a commit named first and pushed to another ref after, it held `A`
+// and `a`; begun on another repository's commit, a name beside one of that one's).
+{
+  const other = text("other\n");
+  const made = commit(null, [{ path: text("A"), entry: { mode: 0o100644, id: blobIdOf(other) } }]);
+  const theirs = commit(null, [{ path: text("theirs"), entry: { mode: 0o100644, id: blobIdOf(other) } }]);
+  const elsewhere = await fetch(`${server}/${repo}-other/push/main`, { method: "POST", body: frame(theirs, other) });
+  assert.equal(elsewhere.status, 200, await elsewhere.text());
+  for (const [what, parent] of [
+    ["made up", hex(crypto.getRandomValues(new Uint8Array(32)))],
+    ["named before it is given", hex(idOf(made))],
+    ["another repository's", hex(idOf(theirs))],
+  ] as const) {
+    const begun = await push(`begun-${stamp}`, commit(parent, [{ path: text("a"), entry: { mode: 0o100644, id: blobIdOf(other) } }, { path: text("gone"), entry: null }]), other);
+    const said = await begun.text();
+    assert.equal(begun.status, 409, `a ref begun on a commit ${what}: ${said}`);
+    assert.equal((JSON.parse(said) as { status: string }).status, "unknown-base", said);
+    assert.equal((await fetch(`${server}/${repo}/refs/begun-${stamp}`)).status, 404, `a ref begun on a commit ${what} was started`);
+  }
+}
 
 // ---------------------------------------------------------------- bodies within bounds
 // A length said up front past what the server takes is refused before a byte of it is read, and

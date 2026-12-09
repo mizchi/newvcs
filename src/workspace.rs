@@ -4414,17 +4414,16 @@ fn commit_state_with(
           None => None,
         };
         for (path, entry) in &add {
-          match whole.iter_mut().find(|(p, _)| p == path) {
-            Some(change) => change.1 = *entry,
-            None => {
-              let had = match parent_root {
-                Some(root) => crate::manifest::lookup(store, root, path)?,
-                None => None,
-              };
-              if had != *entry {
-                whole.push((path.clone(), *entry));
-              }
-            }
+          let had = match parent_root {
+            Some(root) => crate::manifest::lookup(store, root, path)?,
+            None => None,
+          };
+          // Nor is one it changed back to what its parent has: a file it added and the settling
+          // removed, or moved, is not a removal of a file the parent never had (thirty-second
+          // round: the ref, now knowing what it holds from its first commit, refused the push).
+          whole.retain(|(p, _)| p != path);
+          if had != *entry {
+            whole.push((path.clone(), *entry));
           }
         }
         whole.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4570,7 +4569,7 @@ pub fn pending_of(store: &mut Store, base: Option<Id>, pushed: Option<Id>, start
 /// commits on the ref's tip: one by one with what each said (author, time and message), or
 /// folded into one whose subject lists each subject, joined by `; `.
 pub fn made_again_as(commit: &Commit, again: &Commit) -> bool {
-  if commit.rest == again.rest {
+  if crate::commit::unsigned(&commit.rest) == crate::commit::unsigned(&again.rest) {
     return true;
   }
   let subject_of = |rest: &[u8]| {
