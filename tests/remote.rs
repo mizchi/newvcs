@@ -3747,7 +3747,8 @@ fn a_driver_is_stopped_when_nv_is() {
     return;
   }
   for signal in ["TERM", "INT", "HUP"] {
-    let (root, run) = two_writers(&format!("third-pass-driver-{signal}"));
+    // A repository's name is lowercase (the thirtieth round).
+    let (root, run) = two_writers(&format!("third-pass-driver-{}", signal.to_lowercase()));
     assert_eq!(run("w1", "echo 'a.txt merge=x' > .gitattributes && $NV commit . rules >/dev/null && $NV push . >/dev/null").0, 0);
     assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
     assert_eq!(run("w1", "perl -pi -e 's/^1$/w1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);

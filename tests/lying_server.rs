@@ -412,7 +412,8 @@ fn a_push_the_server_merged_and_whose_answer_was_lost_is_known_as_ones_own() {
 fn a_lying_answer_to_locate_is_not_taken() {
   // A-log (the eighth pass): the log agrees with the lie, as a server lying about one can.
   for case in ["A", "B", "A-log"] {
-    let Some((dir, real)) = setup(&format!("locate-{case}")) else { return };
+    // A repository's name is lowercase (the thirtieth round).
+    let Some((dir, real)) = setup(&format!("locate-{}", case.to_lowercase())) else { return };
     let lie = Arc::new(Mutex::new(honest()));
     let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
     let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
