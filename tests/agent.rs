@@ -3231,13 +3231,18 @@ fn an_index_write_that_fails_part_way_leaves_the_log_as_it_was() {
   }
   for torn in [3, 5, 40] {
     let dir = workspace(&format!("index-torn-{torn}"));
-    ok(&dir, "for k in 1 2 3 4 5 6; do echo v$k >> a.txt; $NV commit . c$k > /dev/null; done");
+    // Each edit older than 20 ms when it is committed, as on a slower machine (macOS in CI): then
+    // nothing is left in doubt for the next look to note, and the first write of the commit below
+    // would be its new content's, to the store, not the index's.
+    ok(&dir, "for k in 1 2 3 4 5 6; do echo v$k >> a.txt; sleep 0.05; $NV commit . c$k > /dev/null; done");
     let limited = format!(
       "n=$(wc -c < .nv/index.log) && python3 -c 'import resource, os, signal, sys; L = int(sys.argv[1]); \
        signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (L, L)); \
        os.execv(sys.argv[2], sys.argv[2:])' $((n + {torn})) $NV commit . torn"
     );
-    let (code, said) = code_of(&dir, &format!("echo again >> b.txt && {limited}"));
+    // A file whose time alone changed is read by the commit's look and noted as it is, and that
+    // note is the first thing the commit writes, wherever the machine's timing left the last one.
+    let (code, said) = code_of(&dir, &format!("touch -t 200101010000 a.txt && echo again >> b.txt && {limited}"));
     assert_ne!(code, 0, "the limit was meant to stop the write ({torn}): {said}");
     assert!(said.contains("cannot write the workspace index"), "{said}");
     ok(&dir, "echo more >> d/x.txt && $NV commit . next");
