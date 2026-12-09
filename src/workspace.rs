@@ -1076,10 +1076,12 @@ fn process_gone(pid: u32) -> bool {
 /// there is taken to be running.
 #[cfg(target_os = "macos")]
 fn process_ended(pid: i32) -> bool {
-  // SAFETY: a zeroed `proc_bsdinfo` is a valid one, and the kernel writes at most its size.
+  // SAFETY: a zeroed `proc_bsdinfo` is a valid one, and the kernel writes at most its size. The
+  // kernel looks among processes that have ended only when asked to (`arg` 1); without it a
+  // zombie is not found at all.
   let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
   let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-  let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+  let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
   got == size && info.pbi_status == libc::SZOMB
 }
 
