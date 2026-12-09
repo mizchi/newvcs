@@ -879,7 +879,15 @@
     nv's change back out, as it would after Git itself was killed at that
     point: the files say nv's change and the index the commit before it.
     Not fixed: nothing of nv's may write Git's index before a commit
-    exists, nor wrap Git's commit to stay alive with it.
+    exists, nor wrap Git's commit to stay alive with it. Until the lock
+    is gone, `nv check` and `nv status` say it is there, whether Git made
+    the commit (and which) or the command was killed before any was made,
+    and that `nv reconcile .` takes it away; `nv reconcile` says that it
+    removed it (thirty-second round: `check` spoke of nv's commit where
+    none was made, `status` said nothing, and `reconcile` only "in
+    step"). Where Git made the commit, telling which costs a look at
+    HEAD's log since the publishing began, in `check` and `status` alike,
+    and only while such a lock is there.
   - A commit a pre-commit hook makes from the index nv handed Git, of
     nothing but nv's paths as the files are, is nv's commit, under the
     hook's message, also when nv was killed while the hook ran: the next

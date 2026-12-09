@@ -743,13 +743,73 @@ fn own_commit_not_taken_in(ws: &Workspace, oid: &Option<String>) -> bool {
 /// What a lock of Git's index left there means, for a command that only looks and so takes
 /// nothing away (thirtieth round: after a killed commit neither `check` nor `status` said why
 /// `git add` was refused).
-fn lock_said(root: &Path) -> Option<&'static str> {
+/// Whether a commit says so, a lock nv left on Git's index: what is said of a publishing killed
+/// before Git made its commit, and of one killed after.
+pub fn lock_said(root: &Path) -> Option<String> {
   let said = std::fs::read(root.join(".git").join("index.lock")).ok()?;
-  Some(if held_by_nv(&said) {
-    "Git's index lock (`.git/index.lock`) is one a publishing of nv's took and did not let go of: it was killed. `nv reconcile .` takes it away and brings Git's index up to nv's commit, as the next command of nv's that records or publishes does; until then Git refuses to stage, and removed by hand, the lock leaves Git's index behind nv's commit."
-  } else {
-    "Git's index lock (`.git/index.lock`) is there: another Git is running, or one was stopped and left it behind. Once no Git is running here, remove it."
+  if !held_by_nv(&said) {
+    return Some(
+      "Git's index lock (`.git/index.lock`) is there: another Git is running, or one was stopped and left it behind. Once no Git is running here, remove it.".into(),
+    );
+  }
+  // Killed before Git made a commit, nothing of the publishing reached Git: its commit is built in
+  // an index of nv's own (thirty-second round: this said that reconcile brings Git's index up to
+  // nv's commit, where none was made).
+  Some(match left_lock_commit(root) {
+    None => "Git's index lock (`.git/index.lock`) is one an `nv commit` took and did not let go of: it was killed while it prepared, and no commit was made. Git's index is as it was, and Git refuses to stage until the lock is gone: `nv reconcile .` takes it away, as the next command of nv's that records or publishes does. What nv recorded is kept, for the next `nv commit`.".into(),
+    Some(made) => format!(
+      "Git's index lock (`.git/index.lock`) is one an `nv commit` took and did not let go of: it was killed after Git made its commit {}. `nv reconcile .` takes it away and brings Git's index up to that commit, as the next command of nv's that records or publishes does; until then Git refuses to stage, and removed by hand, the lock leaves Git's index behind the commit, for the next `git commit` to take nv's change back out.",
+      &made[..made.len().min(7)]
+    ),
   })
+}
+
+/// Of a publishing killed holding Git's index lock, the commit Git made for it, if it made one:
+/// found as `repair_under_left_lock` finds it.
+fn left_lock_commit(root: &Path) -> Option<String> {
+  let head = git_head(root).1;
+  match PublishingNote::read(root) {
+    Some(PublishingNote { before, message, mark: Some(mark), .. }) => made_unsaid(root, &before, mark, head.as_deref(), &message),
+    // A note of an older nv says too little to tell; a step that brought Git's index up to its
+    // commit and was killed before it let go of the lock left no note, and the commit noted as
+    // published.
+    Some(PublishingNote { before, .. }) => head.filter(|head| *head != before),
+    None => noted_published(root).filter(|made| Some(made) == head.as_ref()),
+  }
+}
+
+/// The note a publishing keeps of what it is about to commit (`git-publishing`), as far as its
+/// first line says.
+struct PublishingNote {
+  /// The commit Git was on.
+  before: String,
+  /// How much of the index is nv's to commit: `all`, `some` or `these`.
+  how: String,
+  message: String,
+  /// Where HEAD's log stood (a note of an older nv has none).
+  mark: Option<LogMark>,
+  /// The index nv built for Git, by its name in `.nv` (nor that).
+  own: Option<String>,
+}
+
+impl PublishingNote {
+  fn read(root: &Path) -> Option<PublishingNote> {
+    let bytes = std::fs::read(meta(root, "git-publishing")).ok()?;
+    let first = String::from_utf8_lossy(bytes.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
+    let fields: Vec<&str> = first.split(' ').collect();
+    let mark = fields.get(3).and_then(|mark| {
+      let (len, file) = mark.split_once(':')?;
+      Some(LogMark { len: len.parse().ok()?, file: Some(file.parse::<u64>().ok()?).filter(|&file| file != 0) })
+    });
+    let message = fields.get(2).and_then(|said| unhex(said)).map(|said| String::from_utf8_lossy(&said).into_owned()).unwrap_or_default();
+    Some(PublishingNote {
+      before: fields.first().copied().unwrap_or("-").to_string(),
+      how: fields.get(1).copied().unwrap_or("some").to_string(),
+      message,
+      mark,
+      own: fields.get(4).filter(|name| name.starts_with("git-index-publishing.")).map(|name| name.to_string()),
+    })
+  }
 }
 
 /// What a command that only looks says where Git is not where nv last saw it, `listed` being what
@@ -1235,7 +1295,24 @@ pub fn reconcile(root: &Path) -> Result<(i32, String)> {
   if read_point(root).is_none() {
     write_point(root, &Point::default())?;
   }
-  Ok((0, follow(&mut store, &mut ws)?.unwrap_or_else(|| "in step".to_string())))
+  // What a killed `nv commit` left is taken away as nv follows Git, and said (thirty-second round:
+  // reconcile removed the lock and said only "in step").
+  let lock = root.join(".git").join("index.lock");
+  let left = std::fs::read(&lock).is_ok_and(|said| held_by_nv(&said)).then(|| left_lock_commit(root));
+  let followed = follow(&mut store, &mut ws)?.unwrap_or_else(|| "in step".to_string());
+  Ok((
+    0,
+    match left {
+      Some(made) if !lock.exists() => format!(
+        "removed Git's index lock (`.git/index.lock`) that a killed `nv commit` left {}\n{followed}",
+        match made {
+          Some(made) => format!("after Git made its commit {}: Git's index is brought up to it", &made[..made.len().min(7)]),
+          None => "while it prepared: no commit was made, and Git's index is as it was".to_string(),
+        }
+      ),
+      _ => followed,
+    },
+  ))
 }
 
 /// Publish the workspace's snapshots as one commit made by Git: the paths
@@ -3190,21 +3267,12 @@ fn repair_under_left_lock(root: &Path) -> Result<()> {
   if !std::fs::read(root.join(".git").join("index.lock")).is_ok_and(|said| held_by_nv(&said)) {
     return Ok(());
   }
-  let Ok(bytes) = std::fs::read(meta(root, "git-publishing")) else { return Ok(()) };
-  let first = String::from_utf8_lossy(bytes.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
-  let fields: Vec<&str> = first.split(' ').collect();
   // Where HEAD's log stood when the note was written (a note of an older nv has none).
-  let Some(mark) = fields.get(3).and_then(|mark| {
-    let (len, file) = mark.split_once(':')?;
-    Some(LogMark { len: len.parse().ok()?, file: Some(file.parse::<u64>().ok()?).filter(|&file| file != 0) })
-  }) else {
-    return Ok(());
-  };
-  let (before, how) = (fields.first().copied().unwrap_or("-"), fields.get(1).copied().unwrap_or("some"));
-  let message = fields.get(2).and_then(|said| unhex(said)).map(|said| String::from_utf8_lossy(&said).into_owned()).unwrap_or_default();
+  let Some(PublishingNote { before, how, message, mark: Some(mark), own }) = PublishingNote::read(root) else { return Ok(()) };
+  let (before, how) = (before.as_str(), how.as_str());
   let Some(made) = made_unsaid(root, before, mark, git_head(root).1.as_deref(), &message) else { return Ok(()) };
   // The index nv built for Git, by its name in `.nv` (a note of an older nv has none).
-  let own = fields.get(4).filter(|name| name.starts_with("git-index-publishing.")).map(|name| meta(root, name));
+  let own = own.map(|name| meta(root, &name));
   if let Some(own) = own
     && how != "these"
     && own_written(&own)

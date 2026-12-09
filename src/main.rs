@@ -635,8 +635,12 @@ fn run(args: &[String]) -> Result<()> {
       if newvcs::watch::unwatched(&ws.root) {
         eprintln!("nv: {}", newvcs::watch::status(&ws.root));
       }
+      // A lock on Git's index, which a killed `nv commit` may have left: Git refuses to stage until
+      // it is gone (thirty-second round: not said here). Said with Git's move where Git moved.
       if let Some(said) = newvcs::colocated::moved_said(&ws, "this is against") {
         eprintln!("nv: {said}");
+      } else if let Some(lock) = newvcs::colocated::lock_said(&ws.root) {
+        eprintln!("nv: {lock}");
       }
       if let Some(standing) = newvcs::colocated::standing(&ws) {
         eprintln!("nv: {}", newvcs::colocated::standing_short(&standing));

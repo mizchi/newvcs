@@ -1434,6 +1434,35 @@ fn what_a_killed_commit_left_goes_with_the_next_command() {
   assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
 
+/// Thirty-second round: after `nv commit` was killed while it prepared, holding Git's index lock,
+/// `nv check` said `nv reconcile` brings Git's index up to nv's commit, where no commit was made;
+/// `nv status` said nothing of the lock, though Git refused every write until reconcile; and `nv
+/// reconcile` took it away and said only "in step". Each says what is so, and what to run.
+#[test]
+fn what_a_killed_commit_left_is_said_as_it_is() {
+  let dir = adopted("killed-commit-said");
+  let out = sh(&dir, "echo more >> a.txt && NV_DIE_AT=publishing-copied $NV commit . c1");
+  assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
+  assert!(dir.join(".git/index.lock").exists(), "the kill left the lock");
+  let checked = text(&sh(&dir, "$NV check ."));
+  assert!(checked.contains("index.lock") && checked.contains("nv reconcile"), "{checked}");
+  assert!(checked.contains("no commit") && !checked.contains("up to nv's commit"), "{checked}");
+  let looked = text(&sh(&dir, "$NV status ."));
+  assert!(looked.contains("index.lock") && looked.contains("nv reconcile") && looked.contains("no commit"), "{looked}");
+  assert!(dir.join(".git/index.lock").exists(), "a look takes nothing away");
+  let reconciled = sh(&dir, "$NV reconcile .");
+  assert!(reconciled.status.success(), "{}", text(&reconciled));
+  assert!(text(&reconciled).contains("index.lock") && text(&reconciled).contains("removed"), "{}", text(&reconciled));
+  assert!(!dir.join(".git/index.lock").exists());
+  assert_eq!(ok(&dir, "$NV reconcile ."), "in step");
+  assert_eq!(ok(&dir, "git log --format=%s; git status --porcelain"), "base\n M a.txt");
+  // Killed after Git made its commit, and before the lock was let go of: that is said instead.
+  ok(&dir, "git add a.txt && git commit -q -m made && printf 'held by nv while it publishes; no Git is writing this\\n' > .git/index.lock");
+  ok(&dir, "echo \"$(git rev-parse HEAD~1) $(git rev-parse HEAD)\" > .nv/git-published");
+  let checked = text(&sh(&dir, "$NV check ."));
+  assert!(checked.contains("after Git made its commit") && !checked.contains("no commit"), "{checked}");
+}
+
 /// A path a commit held back (its removal staged by the user with `git rm --cached`, its file
 /// edited) stays reported: the next `--recorded` commit names it again, and once the user adds it
 /// back, publishes it (seventeenth round: it said there was nothing to commit, and the way on it
