@@ -7,6 +7,7 @@
 // does differently (CPU limits, memory, isolates, how calls to an object queue) is not here.
 import { register } from "node:module";
 import { DatabaseSync } from "node:sqlite";
+import { serialize } from "node:v8";
 
 /// Imports of the runtime's own: `cloudflare:workers` (all the server takes from it is the base
 /// class of a Durable Object), and `.wasm` modules, compiled as the runtime compiles them.
@@ -103,6 +104,15 @@ export function crossing(value: unknown): number {
   return 8;
 }
 
+/// How large a value is serialized, as it crosses: V8's serializer, which workerd's calls between
+/// a Worker and an object use too. An object or a small array of bytes costs more than its bytes
+/// (round 29: directories handed to the object as objects of their entries were 1.5 to 3 times
+/// their bytes, and 20 MiB of them were refused by workerd). Worked out only where it may matter.
+export function serialized(value: unknown): number {
+  const near = crossing(value);
+  return near < 1 << 20 ? near : serialize(value).length;
+}
+
 /// What the Worker holds of an object: each call answered as a call to another object is, a
 /// copy of what it returned, after it returned, and never more than may cross.
 export function stub<T extends object>(inner: T): T {
@@ -112,9 +122,10 @@ export function stub<T extends object>(inner: T): T {
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
       return async (...args: unknown[]) => {
-        if (crossing(args) > RPC_LIMIT) throw new Error(`Serialized RPC arguments or return values are limited to 32MiB, but the size of this value was: ${crossing(args)} bytes`);
-        const out = value.apply(target, structuredClone(args));
-        const size = crossing(out);
+        const sent = serialized(args);
+        if (sent > RPC_LIMIT) throw new Error(`Serialized RPC arguments or return values are limited to 32MiB, but the size of this value was: ${sent} bytes`);
+        const out = await value.apply(target, structuredClone(args));
+        const size = serialized(out);
         if (size > RPC_LIMIT) throw new Error(`Serialized RPC arguments or return values are limited to 32MiB, but the size of this value was: ${size} bytes`);
         return structuredClone(out);
       };
