@@ -536,6 +536,8 @@ enum ReadAs {
   /// `status.showUntrackedFiles`, as Git 2.46 and later read it: a boolean (false is `no`, true
   /// `normal`), or `no`, `normal` or `all`.
   Untracked,
+  /// As the key's own reader reads it (`own_reading`).
+  Own,
 }
 
 /// Which commands read a key.
@@ -560,7 +562,8 @@ const RENAMES: ReadAs = ReadAs::WordOrBool(&["copies", "copy"], true);
 /// and what each command reads of its own. `advice.*` is in `ADVICE`. Where Git 2.56 reads a key
 /// otherwise, it is as 2.56 has it: `core.bigFileThreshold` is read only where Git hashes or
 /// diffs a file's content, which depends on what is on disk, and is not here; `merge.stat` and
-/// `merge.diffstat` Git dies of no value of (case 152).
+/// `merge.diffstat` Git dies of no value of; `core.maxTreeDepth` is not read by a `branch` that
+/// lists branches, so it is taken to be among the repository's settings (case 152).
 const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("core.filemode", ReadAs::Bool, Readers::Every),
   ("core.ignorecase", ReadAs::Bool, Readers::Every),
@@ -606,9 +609,12 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
   ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
   ("feature.experimental", ReadAs::Bool, Readers::Settings),
+  ("core.maxtreedepth", ReadAs::Int, Readers::Settings),
+  ("index.version", ReadAs::Int, Readers::Settings),
+  // A boolean (true: as many as the machine has) or a number (`repo_config_get_index_threads`).
   (
     "index.threads",
-    ReadAs::Int,
+    ReadAs::BoolOrInt,
     Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"]),
   ),
   ("color.ui", COLOUR, Readers::Only(&["status", "commit", "log", "diff", "branch", "add", "show", "merge", "pull", "tag"])),
@@ -664,7 +670,88 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("add.ignore-errors", ReadAs::Bool, Readers::Only(&["add"])),
   ("checkout.guess", ReadAs::Bool, Readers::Only(&["checkout", "switch"])),
   ("checkout.workers", ReadAs::Int, Readers::Only(&["checkout", "switch"])),
+  ("checkout.thresholdforparallelism", ReadAs::Int, Readers::Only(&["checkout", "switch", "restore"])),
+  ("diff.wserrorhighlight", ReadAs::Own, DIFFS),
+  ("diff.colormovedws", ReadAs::Own, DIFFS),
+  (
+    "diff.ignoresubmodules",
+    ReadAs::Own,
+    Readers::Only(&["status", "commit", "log", "diff", "show", "merge", "pull", "checkout", "switch", "restore"]),
+  ),
+  ("log.diffmerges", ReadAs::Own, LOGS),
+  ("grep.patterntype", ReadAs::Own, Readers::Only(&["log", "show", "grep"])),
 ];
+
+/// How Git reads a key of its own way (`ReadAs::Own`), and how it dies of a value it cannot: as
+/// Git 2.50 has it (thirty-first round: nv went on where Git died of each given `true`).
+fn own_reading(key: &str, value: Option<&[u8]>) -> Option<Unread> {
+  let missing = || Some(Unread::Entry(format!("error: missing value for '{key}'\n")));
+  let text = value.map(|value| value_text(Some(value)));
+  match key {
+    // A list of words, each followed by a comma or the end (`parse_ws_error_highlight`).
+    "diff.wserrorhighlight" => {
+      let Some(text) = text else { return missing() };
+      let mut rest = text.as_str();
+      while !rest.is_empty() {
+        let word = ["none", "default", "all", "new", "old", "context"]
+          .into_iter()
+          .find(|word| rest.strip_prefix(word).is_some_and(|after| after.is_empty() || after.starts_with(',')));
+        let Some(word) = word else {
+          return Some(Unread::Entry(format!("error: unknown value for config '{key}': {text}\n")));
+        };
+        rest = &rest[word.len()..];
+        rest = rest.strip_prefix(',').unwrap_or(rest);
+      }
+      None
+    }
+    // Words split at commas and trimmed, each said where it is none (`parse_color_moved_ws`).
+    "diff.colormovedws" => {
+      let Some(text) = text else { return missing() };
+      let mut said = String::new();
+      let (mut indent, mut spaces) = (false, false);
+      for word in text.split(',').map(|word| word.trim_matches(|c: char| c.is_ascii_whitespace())) {
+        match word {
+          "no" => (indent, spaces) = (false, false),
+          "ignore-space-change" | "ignore-space-at-eol" | "ignore-all-space" => spaces = true,
+          "allow-indentation-change" => indent = true,
+          _ => said.push_str(&format!(
+            "error: unknown color-moved-ws mode '{word}', possible values are 'ignore-space-change', 'ignore-space-at-eol', 'ignore-all-space', 'allow-indentation-change'\n"
+          )),
+        }
+      }
+      if indent && spaces {
+        said.push_str("error: color-moved-ws: allow-indentation-change cannot be combined with other whitespace modes\n");
+      }
+      (!said.is_empty()).then_some(Unread::Entry(said))
+    }
+    "diff.ignoresubmodules" => match text {
+      None => missing(),
+      Some(text) if ["all", "untracked", "dirty", "none"].contains(&text.as_str()) => None,
+      Some(text) => Some(Unread::Said(format!("fatal: bad --ignore-submodules argument: {text}"))),
+    },
+    "log.diffmerges" => match text {
+      None => missing(),
+      Some(text) => {
+        let words = ["off", "none", "1", "first-parent", "separate", "c", "combined", "cc", "dense-combined", "r", "remerge", "m", "on"];
+        (!words.contains(&text.as_str())).then(|| Unread::Entry(String::new()))
+      }
+    },
+    // Without a value Git reads nothing there, and falls over: not something to say as it does.
+    "grep.patterntype" => text
+      .filter(|text| !["default", "basic", "extended", "fixed", "perl"].contains(&text.as_str()))
+      .map(|text| Unread::Said(format!("fatal: bad grep.patterntype argument: {text}"))),
+    _ => None,
+  }
+}
+
+/// A key as Git names it where it dies of its value: as asked for, where that is not as written
+/// in lower case (`git_config_get_int`).
+fn named_as(key: &str) -> &str {
+  match key {
+    "checkout.thresholdforparallelism" => "checkout.thresholdForParallelism",
+    _ => key,
+  }
+}
 
 /// The advice Git knows, each read as a boolean by every command: Git 2.43's, found by asking it,
 /// and those later Gits added that nv was told of (`forceDeleteBranch`, `mergeConflict`,
@@ -728,6 +815,8 @@ enum Unread {
   Number(crate::gitconfig::BadNumber),
   /// An error of the entry (what Git says first, if anything), and the command dies of the entry.
   Entry(String),
+  /// What Git dies with, all of it.
+  Said(String),
 }
 
 /// Whether Git reads `value` as `read` reads it, and how it dies where it does not.
@@ -777,6 +866,8 @@ fn unread(read: ReadAs, value: Option<&[u8]>) -> Option<Unread> {
       let known = mode.is_some_and(|mode| matches!(mode, b"no" | b"normal" | b"all"));
       (!known).then(|| Unread::Entry(format!("error: Invalid untracked files mode '{}'\n", value_text(value))))
     }
+    // Read by the key, in `config_failure`.
+    ReadAs::Own => None,
   }
 }
 
@@ -841,15 +932,17 @@ pub fn config_failure(root: &Path, command: &str) -> std::result::Result<Vec<Str
       return dies(entry, format!("missing value for '{key}'"));
     }
     if let Some(read) = checked_as(key, command)
-      && let Some(unread) = unread(read, entry.value.as_deref())
+      && let Some(unread) =
+        if matches!(read, ReadAs::Own) { own_reading(key, entry.value.as_deref()) } else { unread(read, entry.value.as_deref()) }
     {
       let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
       return Err(match unread {
         Unread::Bool => format!("fatal: bad boolean config value '{value}' for '{key}'"),
         Unread::Number(bad) => {
           let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
-          format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said())
+          format!("fatal: bad numeric config value '{value}' for '{}'{file}: {}", named_as(key), bad.said())
         }
+        Unread::Said(said) => said,
         Unread::Entry(said) => match &entry.file {
           Some(file) => format!("{said}fatal: bad config variable '{key}' in file '{file}' at line {}", entry.line),
           None => format!("{said}fatal: unable to parse '{key}' from command-line config"),
@@ -910,6 +1003,20 @@ pub fn merge_driver_failure(root: &Path) -> Option<String> {
       None => format!("unable to parse '{}' from command-line config", entry.key),
     };
     Some(format!("error: {error}\nfatal: {why}"))
+  })
+}
+
+/// What Git says, and dies of, when it begins a merge of trees (`init_merge_options`), which a
+/// fast-forward is not: the last value of each of these keys, read as a number (thirty-first
+/// round: nv merged where Git died of `merge.verbosity=true`).
+pub fn merge_options_failure(root: &Path) -> Option<String> {
+  let (files, env, _) = read_config(root, false, false);
+  ["merge.verbosity", "diff.renamelimit", "merge.renamelimit"].into_iter().find_map(|key| {
+    let entry = files.iter().chain(&env).rfind(|entry| entry.key == key)?;
+    let Some(Unread::Number(bad)) = unread(ReadAs::Int, entry.value.as_deref()) else { return None };
+    let value = entry.value.as_deref().map(|value| value_text(Some(value))).unwrap_or_default();
+    let file = entry.file.as_ref().map(|file| format!(" in file {file}")).unwrap_or_default();
+    Some(format!("fatal: bad numeric config value '{value}' for '{key}'{file}: {}", bad.said()))
   })
 }
 
@@ -1616,11 +1723,22 @@ pub fn import_tips(store: &mut Store, repo: &Path, revs: &[&str], limit: Option<
     for (meta, path) in raw_changes {
       let f: Vec<&str> = meta.split(' ').collect();
       let [_, new_mode, old, new, status] = f[..] else { return Err(format!("unexpected change record `{meta}`")) };
-      if status.starts_with('D') {
+      let mode = if status.starts_with('D') {
+        None
+      } else {
+        Some(u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?)
+      };
+      // A name Git takes and no tree of nv's may have (`.NV` in a directory, a path past 1,024
+      // bytes) is found before anything of the commit is stored: stored, its tree would be an
+      // object nothing reads again (thirty-first round: one raw commit of `t/.NV` stopped every
+      // command of nv's there for good). Everything before it is in; it and what follows are not.
+      if let Some(why) = crate::manifest::unrecordable(&path, mode) {
+        return Err(format!("{CANNOT_TAKE_IN}{hash}: {why}"));
+      }
+      let Some(mode) = mode else {
         changes.push((path, None));
         continue;
-      }
-      let mode = u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?;
+      };
       let new_oid = oid(new)?;
       let id = if mode == MODE_GITLINK {
         padded(new_oid)
@@ -1688,6 +1806,121 @@ pub fn import_tips(store: &mut Store, repo: &Path, revs: &[&str], limit: Option<
     store.flush()?;
   }
   Ok(done)
+}
+
+/// How an import that met a commit nv cannot take in begins what it says: then come the commit's
+/// id, and why.
+pub const CANNOT_TAKE_IN: &str = "nv cannot take in Git's commit ";
+
+/// A path of Git's that no tree of nv's may have, and its mode in Git's tree.
+pub type LeftOut = (Vec<u8>, u32);
+
+/// What nv can hold of Git's commit `to`, which it cannot take in: a private commit of nv's on
+/// `from` (Git's commit and nv's commit for what nv held of it), whose tree is `to`'s without
+/// the paths no tree of nv's may have. Those are returned beside it: `left_out` were the ones
+/// `from` had, brought along by what changed; where they are not known, Git's tree is listed once
+/// to find them. Asked of Git: what changed between the two trees, and the contents nv lacks.
+/// The commit is not Git's and is given no Git id: nothing may take it for `to`.
+pub fn stand_in(
+  store: &mut Store,
+  repo: &Path,
+  from: Option<(&str, Id)>,
+  left_out: Option<Vec<LeftOut>>,
+  to: &str,
+  rest: Vec<u8>,
+) -> Result<(Id, Vec<LeftOut>)> {
+  let mut left: std::collections::BTreeMap<Vec<u8>, u32> = std::collections::BTreeMap::new();
+  match left_out {
+    Some(known) => left.extend(known),
+    None if from.is_some() => {
+      let out = git(repo).args(["ls-tree", "-r", "-z", "--full-tree", to]).output().map_err(|e| format!("cannot run git: {e}"))?;
+      if !out.status.success() {
+        return Err(format!("git ls-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+      }
+      for record in out.stdout.split(|&b| b == 0).filter(|record| !record.is_empty()) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else { continue };
+        let mode = std::str::from_utf8(&record[..tab]).ok().and_then(|m| m.split(' ').next()).and_then(|m| u32::from_str_radix(m, 8).ok());
+        let path = &record[tab + 1..];
+        if let Some(mode) = mode.filter(|mode| crate::manifest::unrecordable(path, Some(*mode)).is_some()) {
+          left.insert(path.to_vec(), mode);
+        }
+      }
+    }
+    None => {}
+  }
+  let from_tree = from.map_or_else(|| hex(&empty_tree()), |(oid, _)| oid.to_string());
+  let out = git(repo)
+    .args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", &from_tree, to])
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git diff-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  let mut objects = Objects::open(repo)?;
+  let mut changes = Vec::new();
+  let mut records = out.stdout.split(|&b| b == 0).filter(|record| !record.is_empty());
+  while let Some(record) = records.next() {
+    let Some(meta) = record.strip_prefix(b":") else { continue };
+    let meta = String::from_utf8_lossy(meta).into_owned();
+    let path = records.next().ok_or("a change without a path")?.to_vec();
+    let f: Vec<&str> = meta.split(' ').collect();
+    let [_, new_mode, old, new, status] = f[..] else { return Err(format!("unexpected change record `{meta}`")) };
+    let mode = if status.starts_with('D') {
+      None
+    } else {
+      Some(u32::from_str_radix(new_mode, 8).map_err(|_| format!("unexpected mode `{new_mode}`"))?)
+    };
+    // Whether nv's commit on `from` has the path: Git's had it, as something nv does not leave out.
+    let had = u32::from_str_radix(f[0], 8)
+      .ok()
+      .filter(|&mode| mode != 0)
+      .is_some_and(|mode| crate::manifest::unrecordable(&path, Some(mode)).is_none());
+    if crate::manifest::unrecordable(&path, mode).is_some() {
+      match mode {
+        Some(mode) => left.insert(path.clone(), mode),
+        None => left.remove(&path),
+      };
+      // What it was before, nv had, and Git's commit has no longer (a review of the thirty-first
+      // round: a file `t/.gitmodules` made a link stayed a file in nv's commit).
+      if had {
+        changes.push((path, None));
+      }
+      continue;
+    }
+    // A path nv left out and can have again (a link `t/.gitmodules` made a file) is nv's again,
+    // or an edit to it is never recorded (a review of the thirty-first round), and one Git
+    // removed is nobody's.
+    left.remove(&path);
+    let Some(mode) = mode else {
+      if had {
+        changes.push((path, None));
+      }
+      continue;
+    };
+    let new_oid = oid(new)?;
+    let id = if mode == MODE_GITLINK {
+      padded(new_oid)
+    } else if let Some(id) = store.of_git(&new_oid) {
+      id
+    } else {
+      let bytes = objects.read(new)?;
+      let base = oid(old).ok().and_then(|o| store.of_git(&o));
+      let id = store.put(Kind::Blob, &bytes, base)?;
+      store.map_git(Kind::Blob, id, new_oid)?;
+      id
+    };
+    changes.push((path, Some(Entry { mode, id })));
+  }
+  let parent = from.map(|(_, id)| id);
+  let parent_root = match parent {
+    Some(parent) => root_of(store, &parent)?,
+    None => None,
+  };
+  let root = crate::manifest::apply(store, parent_root, &changes)?;
+  let id = Commit { parents: parent.into_iter().collect(), rest, changes }.store(store)?;
+  store.set_root(id, root)?;
+  store.flush()?;
+  Ok((id, left.into_iter().collect()))
 }
 
 /// Where a Git tree object and the manifest directory meant to equal it

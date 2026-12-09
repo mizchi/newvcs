@@ -23,9 +23,9 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, hex, idOf, MAX_PATH, MODE_LINK, nameText, pathOk, refBeside } from "./commit.ts";
+import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, MODE_LINK, nameText, pathOk, refBeside } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
-import { LIVE, refoldLive, spellChange, type Sql } from "./live.ts";
+import { LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 
@@ -160,6 +160,8 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, tip BLOB NOT NULL, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history (ref TEXT NOT NULL, seq INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, seq));
       CREATE INDEX IF NOT EXISTS history_by_id ON history (ref, id);
+      CREATE INDEX IF NOT EXISTS history_by_commit ON history (id);
+      CREATE TABLE IF NOT EXISTS ref_origin (ref TEXT PRIMARY KEY, origin TEXT NOT NULL, seq INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS changed (ref TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS commits (id BLOB PRIMARY KEY, bytes BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS commit_parts (id BLOB NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (id, n)) WITHOUT ROWID;
@@ -405,6 +407,16 @@ export class Repo extends DurableObject<Env> {
           if (why) throw new Error(why);
         }
       }
+      // Started on a commit one of the repository's refs holds, it holds what that commit holds,
+      // and is checked against it from its first push on (round 31: `readme` landed beside
+      // `README` as a new ref's first commit, and the pushes after it were checked against what
+      // the ref itself had added). Started on one the server was never given, it begins on
+      // history from elsewhere (`docs/server.md`), which no check here can see into. One the
+      // repository has but on no ref (a push kept aside) has a tree nothing here says.
+      const startedOn = !at && first.parents[0] ? this.originOf(first.parents[0]) : null;
+      if (!at && first.parents[0] && !startedOn && this.commit(first.parents[0]) !== null) {
+        throw new Error("the push starts the ref on a commit this repository has on none of its refs (a push kept aside): start it on a commit a ref has, or push that commit itself");
+      }
 
       // Landed before, as it was or moved: the same answer again.
       const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
@@ -444,12 +456,20 @@ export class Repo extends DurableObject<Env> {
           ref,
           at ?? null,
           parent,
+          startedOn,
           chain.length,
           (i, previous) => {
             if (!previous || status !== "rebased") return chain[i]!;
+            // One parent, the first 32 bytes after the count of them: only those change.
+            if (parents[from + i]) {
+              const moved = chain[i]!.slice();
+              moved.set(previous, 4);
+              return moved;
+            }
             const commit = decode(chain[i]!);
             return encode({ ...commit, parents: [previous, ...commit.parents.slice(1)] });
           },
+          (i) => changesOf[from + i]!,
           onto,
           status,
           behind,
@@ -507,8 +527,10 @@ export class Repo extends DurableObject<Env> {
     ref: string,
     at: { tip: ArrayBuffer; seq: number } | null,
     parent: Uint8Array | null,
+    startedOn: { ref: string; seq: number } | null,
     count: number,
     bytes: (i: number, previous: Uint8Array | null) => Uint8Array,
+    changesOf: (i: number) => Commit["changes"],
     onto: Uint8Array | null,
     status: "updated" | "rebased",
     behind: number,
@@ -520,6 +542,8 @@ export class Repo extends DurableObject<Env> {
     // A ref's first commit brings its parent along as position 0, so that
     // a workspace still on that parent can find itself in the history.
     if (!at && parent) sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, 0, ?)", ref, parent);
+    // And what that parent holds: the spellings of its tree, as the ref it is on had them then.
+    if (!at && parent && startedOn) this.startOn(ref, startedOn);
     // A ref started from nothing has had every path it holds spelled in \`live\` (one started on a
     // parent, or before that table, has not): a removal on it is of a path it holds.
     if (!at && !parent) sql.exec("INSERT OR IGNORE INTO spelled_from_start (ref) VALUES (?)", ref);
@@ -545,7 +569,8 @@ export class Repo extends DurableObject<Env> {
     let previous = onto;
     for (let i = 0; i < count; i++) {
       const encoded = bytes(i, previous);
-      const landed = decode(encoded);
+      // Decoded where it was taken: put on another parent, only the parent differs.
+      const landed = { changes: changesOf(i) };
       const id = idOf(encoded);
       seq += 1;
       this.putCommit(id, encoded);
@@ -557,11 +582,32 @@ export class Repo extends DurableObject<Env> {
       // commit removes, and `a/y` removed after `a` set took the spelling `a` with the directory
       // it emptied, letting `A` in beside it (round 18).
       for (const c of landed.changes) if (!c.entry) this.spell(ref, decoder.decode(c.path), null, spelled, linked);
-      for (const c of landed.changes) if (c.entry) this.spell(ref, decoder.decode(c.path), c.entry, spelled, linked);
+      // What it sets, together: each name asked once, and a hundred at a time (round 31).
+      const sets = landed.changes.flatMap((c) => (c.entry ? [{ path: decoder.decode(c.path), entry: c.entry }] : []));
+      spellSets(sql as unknown as Sql, ref, sets, (tree) => this.entriesOf(tree), linked);
+      // Where each changed, and to what, as many rows to a statement as it binds.
+      const paths = landed.changes.map((c) => decoder.decode(c.path));
+      for (let from = 0; from < paths.length; from += PARAMS_MAX - 2) {
+        const part = paths.slice(from, from + PARAMS_MAX - 2);
+        sql.exec(
+          `INSERT INTO changed (ref, path, seq) VALUES ${part.map((_, i) => `(?1, ?${i + 3}, ?2)`).join(", ")} ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq`,
+          ref,
+          seq,
+          ...part,
+        );
+      }
+      const per = Math.floor((PARAMS_MAX - 2) / 3);
+      for (let from = 0; from < paths.length; from += per) {
+        const part = landed.changes.slice(from, from + per);
+        sql.exec(
+          `INSERT OR REPLACE INTO path_index (ref, path, seq, mode, id) VALUES ${part.map((_, i) => `(?1, ?${3 * i + 3}, ?2, ?${3 * i + 4}, ?${3 * i + 5})`).join(", ")}`,
+          ref,
+          seq,
+          ...part.flatMap((c, i) => [paths[from + i]!, c.entry?.mode ?? null, c.entry?.id ?? null]),
+        );
+      }
       for (const c of landed.changes) {
         const path = decoder.decode(c.path);
-        sql.exec("INSERT INTO changed (ref, path, seq) VALUES (?, ?, ?) ON CONFLICT (ref, path) DO UPDATE SET seq = excluded.seq", ref, path, seq);
-        sql.exec("INSERT OR REPLACE INTO path_index (ref, path, seq, mode, id) VALUES (?, ?, ?, ?, ?)", ref, path, seq, c.entry?.mode ?? null, c.entry?.id ?? null);
         // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
         if (dirsHeld) sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
         if (c.entry?.mode === MODE_DIR) {
@@ -583,6 +629,109 @@ export class Repo extends DurableObject<Env> {
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
     return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since() };
+  }
+
+  /// Where a commit is that a new ref starts on: a ref that holds it after its start, and at which
+  /// position. Of several, one whose every path is spelled, and then the one that has gone least
+  /// far past it since, as what it changed since is what is taken back (`startOn`).
+  private originOf(id: Uint8Array): { ref: string; seq: number } | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ ref: string; seq: number; tip: number; held: number }>(
+        `SELECT h.ref AS ref, h.seq AS seq, r.seq AS tip, EXISTS (SELECT 1 FROM spelled_from_start s WHERE s.ref = h.ref) AS held
+         FROM history h JOIN refs r ON r.name = h.ref WHERE h.id = ? AND h.seq > 0`,
+        id,
+      )
+      .toArray();
+    rows.sort((a, b) => b.held - a.held || a.tip - a.seq - (b.tip - b.seq) || (a.ref < b.ref ? -1 : 1));
+    return rows[0] ? { ref: rows[0].ref, seq: rows[0].seq } : null;
+  }
+
+  /// Start `ref` as what `origin.ref` held at position `origin.seq`: its spellings, the
+  /// directories below a link not spelled yet, and what it holds set whole, copied; and then, of
+  /// every path the other ref changed after that position, what is there now taken back and what
+  /// was there then put back. Every check of a push to the new ref then holds as it does on the
+  /// ref it was started from (round 31).
+  ///
+  /// It costs the spellings the other ref holds, copied by SQLite in one statement each, and the
+  /// paths it changed since: a ref is started once, and a push to it costs its own paths after.
+  /// Where what the other ref held then cannot be known (its paths were not all spelled, or not
+  /// all indexed, from its start), the new ref has what can be, and a removal on it is not held
+  /// to it.
+  private startOn(ref: string, origin: { ref: string; seq: number }): void {
+    const sql = this.ctx.storage.sql;
+    const from = origin.ref;
+    sql.exec("INSERT OR REPLACE INTO ref_origin (ref, origin, seq) VALUES (?, ?, ?)", ref, from, origin.seq);
+    sql.exec("INSERT OR IGNORE INTO live (ref, folded, path) SELECT ?, folded, path FROM live WHERE ref = ?", ref, from);
+    sql.exec("INSERT OR IGNORE INTO live_unspelled (ref, path, tree) SELECT ?, path, tree FROM live_unspelled WHERE ref = ?", ref, from);
+    sql.exec("INSERT OR IGNORE INTO ref_dirs (ref, path, files) SELECT ?, path, files FROM ref_dirs WHERE ref = ?", ref, from);
+    let known = sql.exec("SELECT 1 FROM spelled_from_start WHERE ref = ?", from).toArray().length > 0;
+    const moved = sql.exec<{ path: string }>("SELECT path FROM changed WHERE ref = ? AND seq > ?", from, origin.seq).toArray().map((r) => r.path);
+    if (moved.length > 0) {
+      const raw = sql as unknown as Sql;
+      // Taken back, every one of them first, as a commit's removals go before what it sets.
+      for (const path of moved) {
+        unspell(raw, ref, path, true);
+        sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+      }
+      // Then each as it was: its name and the directories on its way, and, for a directory set
+      // whole, its entries, those that are directories to be spelled in their turn.
+      const spelled = (name: string) => sql.exec("INSERT OR IGNORE INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, folded(name), name);
+      for (const path of moved) {
+        const was = this.entryOf(from, path, origin.seq);
+        if (was === undefined) known = false;
+        if (!was) continue;
+        const parts = path.split("/");
+        for (let n = 1; n <= parts.length; n++) spelled(parts.slice(0, n).join("/"));
+        if (was.mode !== MODE_DIR) continue;
+        if (was.set) sql.exec("INSERT OR REPLACE INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(was.id)?.files ?? 0);
+        for (const row of sql.exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", was.id).toArray()) {
+          spelled(`${path}/${row.name}`);
+          if (row.dir === 1) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${path}/${row.name}`, row.child);
+        }
+      }
+    }
+    // Every path it holds spelled, a removal on it is of one of them.
+    if (known) sql.exec("INSERT OR IGNORE INTO spelled_from_start (ref) VALUES (?)", ref);
+  }
+
+  /// What `path` was at position `seq` of `ref`: the last change at or before it to the path or to a
+  /// directory above it says, and below a directory set whole, the directory's tree; where the
+  /// ref's own history says nothing, what the ref was started on. `null` where nothing was there,
+  /// `undefined` where it cannot be known. `set` where the path itself was set as a directory.
+  private entryOf(ref: string, path: string, seq: number, depth = 0): { mode: number; id: Uint8Array; set: boolean } | null | undefined {
+    const sql = this.ctx.storage.sql;
+    const [indexed] = sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", ref).toArray();
+    if (!indexed || indexed.since !== 0) return undefined;
+    const parts = path.split("/");
+    let best: { n: number; seq: number; mode: number | null; id: ArrayBuffer | null } | null = null;
+    for (let n = 1; n <= parts.length; n++) {
+      const [row] = sql
+        .exec<{ seq: number; mode: number | null; id: ArrayBuffer | null }>(
+          "SELECT seq, mode, id FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+          ref,
+          parts.slice(0, n).join("/"),
+          seq,
+        )
+        .toArray();
+      // Of a change to a directory and one below it in the same commit, the one below came after.
+      if (row && (!best || row.seq >= best.seq)) best = { n, ...row };
+    }
+    if (!best) {
+      const [started] = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray();
+      if (started && depth < 64) return this.entryOf(started.origin, path, started.seq, depth + 1);
+      // A ref started on nothing has its whole history in the index; one started on a commit
+      // before where it started was noted does not.
+      return sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0 ? null : undefined;
+    }
+    if (best.mode === null || best.id === null) return null;
+    let entry = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
+    for (let n = best.n; n < parts.length; n++) {
+      if (entry.mode !== MODE_DIR) return null;
+      const [row] = sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", entry.id, parts[n]!).toArray();
+      if (!row) return null;
+      entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false };
+    }
+    return entry;
   }
 
   /// The entry `path` had at position `seq` of the ref, as far as the index knows: `undefined`
@@ -729,7 +878,7 @@ export class Repo extends DurableObject<Env> {
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");
       const base = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, commits[0]!.parents[0]!).toArray()[0]!.seq;
-      const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, remade.length, (i) => merged[i]!, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () =>
+      const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, null, remade.length, (i) => merged[i]!, (i) => remade[i]!.changes, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () =>
         after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
       );
       if (result.status === "rebased" || result.status === "updated") {
@@ -747,13 +896,15 @@ export class Repo extends DurableObject<Env> {
   /// directories on the way count, and so do the entries of a directory set whole.
   private spell(ref: string, path: string, entry: { mode: number; id: Uint8Array } | null, held: boolean, linked: { unspelled: boolean }): void {
     const sql = this.ctx.storage.sql as unknown as Sql;
-    spellChange(sql, ref, path, entry, held, (tree) =>
-      sql
-        .exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", tree)
-        .toArray()
-        .map((row) => ({ name: row.name, child: new Uint8Array(row.child), dir: row.dir === 1 })),
-      linked,
-    );
+    spellChange(sql, ref, path, entry, held, (tree) => this.entriesOf(tree), linked);
+  }
+
+  /// The entries of a tree the repository holds, as the spellings of a ref take them.
+  private entriesOf(tree: Uint8Array): { name: string; child: Uint8Array; dir: boolean }[] {
+    return this.ctx.storage.sql
+      .exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", tree)
+      .toArray()
+      .map((row) => ({ name: row.name, child: new Uint8Array(row.child), dir: row.dir === 1 }));
   }
 
   /// Refuse, of directories to be set whole, one with a file below it this repository was not
@@ -824,6 +975,22 @@ export class Repo extends DurableObject<Env> {
       if (sql.exec("INSERT OR IGNORE INTO placed (id, pack, at, length) VALUES (?, ?, ?, ?)", c.id, c.pack, c.at, c.length).rowsWritten === 0) continue;
       if (c.raw !== undefined) sql.exec("INSERT INTO framed (id, raw) VALUES (?, ?)", c.id, c.raw);
     }
+  }
+
+  /// Why a push that sets these directories and names these contents it does not send cannot land
+  /// here, or `null`: asked before its contents are written to the bucket, so that one refused
+  /// for it leaves nothing there (round 31). Each list is one value of frames, as a push's commits
+  /// are. The push asks again as it lands, in the step that writes.
+  lacks(dirsFramed: Uint8Array, filesFramed: Uint8Array): string | null {
+    this.schema();
+    const dirs = unframed(dirsFramed);
+    const files = unframed(filesFramed);
+    if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
+      return "the commit sets a directory this repository was not handed";
+    }
+    if (this.where(files).length !== files.length) return "the commit names contents this repository was not sent";
+    if (this.trees(files).size > 0) return "the commit gives a file the id of a directory";
+    return null;
   }
 
   /// For each of these directories handed over: how many files it holds, whether a link may be
@@ -1009,22 +1176,40 @@ export class Repo extends DurableObject<Env> {
   trees(ids: Uint8Array[]): Set<string> {
     this.schema();
     const found = new Set<string>();
-    for (const id of ids) if (this.ctx.storage.sql.exec("SELECT 1 FROM trees WHERE id = ?", id).toArray().length > 0) found.add(hex(id));
+    // Each id once, and as many to a statement as it binds (round 31: a push of 50,000 paths that
+    // named one content asked for it 50,000 times).
+    const distinct = [...new Map(ids.map((id) => [hex(id), id])).values()];
+    for (let from = 0; from < distinct.length; from += PARAMS_MAX) {
+      const part = distinct.slice(from, from + PARAMS_MAX);
+      for (const row of this.ctx.storage.sql.exec<{ id: ArrayBuffer }>(`SELECT id FROM trees WHERE id IN (${part.map(() => "?").join(", ")})`, ...part).toArray()) {
+        found.add(hex(new Uint8Array(row.id)));
+      }
+    }
     return found;
   }
 
-  /// Where each of these contents is, for those this repository has.
+  /// Where each of these contents is, for those this repository has: one for each id asked for,
+  /// in the order asked, each asked of SQLite once.
   where(ids: Uint8Array[]): Placed[] {
     this.schema();
+    const distinct = [...new Map(ids.map((id) => [hex(id), id])).values()];
+    const at = new Map<string, Omit<Placed, "id">>();
+    for (let from = 0; from < distinct.length; from += PARAMS_MAX) {
+      const part = distinct.slice(from, from + PARAMS_MAX);
+      const rows = this.ctx.storage.sql
+        .exec<{ id: ArrayBuffer; pack: ArrayBuffer | null; at: number; length: number; raw: number | null }>(
+          `SELECT placed.id AS id, placed.pack AS pack, placed.at AS at, placed.length AS length, framed.raw AS raw FROM placed LEFT JOIN framed ON framed.id = placed.id WHERE placed.id IN (${part.map(() => "?").join(", ")})`,
+          ...part,
+        )
+        .toArray();
+      for (const row of rows) {
+        at.set(hex(new Uint8Array(row.id)), { pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length, ...(row.raw === null ? {} : { raw: row.raw }) });
+      }
+    }
     const found: Placed[] = [];
     for (const id of ids) {
-      const row = this.ctx.storage.sql
-        .exec<{ pack: ArrayBuffer | null; at: number; length: number; raw: number | null }>(
-          "SELECT placed.pack, placed.at, placed.length, framed.raw FROM placed LEFT JOIN framed ON framed.id = placed.id WHERE placed.id = ?",
-          id,
-        )
-        .toArray()[0];
-      if (row) found.push({ id, pack: row.pack ? new Uint8Array(row.pack) : null, at: row.at, length: row.length, ...(row.raw === null ? {} : { raw: row.raw }) });
+      const place = at.get(hex(id));
+      if (place) found.push({ id, ...place, pack: place.pack && place.pack.slice() });
     }
     return found;
   }

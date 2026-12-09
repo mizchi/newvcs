@@ -600,6 +600,27 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
   for (const bad of ["0x1", "1e0", "+1", "%201", "01", "", "-0"]) assert.equal((await fetch(`${server}/${repo}/since/main?after=${bad}`)).status, 400, `after=${bad}`);
   assert.equal((await fetch(`${server}/${repo}/since/main?after=-1`)).status, 200);
 }
+// ---------------------------------------------------------------- the thirty-first round
+// A ref started on a commit of `main` holds what that commit holds: a name `main` refuses beside
+// one it has is refused as the new ref's first commit too, and in the pushes after it (round 31:
+// `A.TXT` landed beside `a.txt` that way, and a later push was checked only against what the new
+// ref itself had added).
+{
+  const on = await tip();
+  const other = text("other\n");
+  const twin = (parent: string, path: string) => commit(parent, [{ path: text(path), entry: { mode: 0o100644, id: blobIdOf(other) } }]);
+  const first = await push(`started-${stamp}`, twin(on.tip, "A.TXT"), other);
+  assert.equal(first.status, 400, `\`A.TXT\` beside \`a.txt\` as a new ref's first commit: ${await first.text()}`);
+  const started = await push(`started-${stamp}`, twin(on.tip, `own-${stamp}`), other);
+  const startedSaid = await started.text();
+  assert.equal(started.status, 200, startedSaid);
+  const own = (JSON.parse(startedSaid) as { commit: string }).commit;
+  const later = await push(`started-${stamp}`, twin(own, "A.txt"), other);
+  assert.equal(later.status, 400, `\`A.txt\` beside \`a.txt\` on a ref started on main: ${await later.text()}`);
+  const never = await push(`started-${stamp}`, commit(own, [{ path: text(`never-${stamp}`), entry: null }]));
+  assert.equal(never.status, 400, `the removal of a path the ref never held: ${await never.text()}`);
+}
+
 // ---------------------------------------------------------------- bodies within bounds
 // A length said up front past what the server takes is refused before a byte of it is read, and
 // a body that stops coming is given up on (seventeenth round: a 10 GB claim was taken, and a body

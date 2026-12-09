@@ -2159,6 +2159,15 @@ pub struct Looked {
   /// Files read whose line endings what is stored of them would not give back, with Git's words
   /// for it (`eol::round_trip_warning`): for a command that stores or compares them to warn of.
   pub line_endings: Vec<(Vec<u8>, &'static str)>,
+  /// Of a look that leaves the index as it was (`status_at_unsaved`), the files it read and found
+  /// as the index has them, with their size and times then, and whether the index had believed
+  /// times of them that no longer held (where it had none, the file was merely too new to be
+  /// believed): what a command that writes Git's index refreshes, and `nv git diff` only where
+  /// one held times that no longer did, as Git's `diff` refreshes its index only then.
+  pub unsaved: Vec<(Vec<u8>, crate::index::Indexed, bool)>,
+  /// A look that left the index unsaved found it not yet noted as about this directory
+  /// (`index.root`): noted by `note_place` where the caller writes what it found.
+  pub unnoted: bool,
 }
 
 /// Why what is at a path is not known.
@@ -2306,8 +2315,10 @@ fn as_git_mode(mode: u32, known: Option<u32>, modes: bool) -> u32 {
 }
 
 /// Files that were read and found to be what the index says, with the size
-/// and time they have now: the index can vouch for them from here on.
-type Refreshed = Vec<(Vec<u8>, Indexed)>;
+/// and time they have now: the index can vouch for them from here on. With each, whether it
+/// was read: a file believed by its times, whose time of last change the index knew only a
+/// bound of, was not.
+type Refreshed = Vec<(Vec<u8>, Indexed, bool)>;
 
 /// Compare one path on disk with what the index has for it.
 /// What comparing files with the index comes to: how many were looked at and read, the
@@ -2395,7 +2406,7 @@ fn compare_at(
   if let Some(k) = known.filter(|k| unchanged(k, &meta, ctimes, found.modes)) {
     // When it last changed, by the file system's account, is noted now if only a bound was known.
     if k.ctime != ctime_of(&meta) {
-      found.refreshed.push((path.to_vec(), Indexed { ctime: ctime_of(&meta), ..*k }));
+      found.refreshed.push((path.to_vec(), Indexed { ctime: ctime_of(&meta), ..*k }, false));
     }
     return Ok(());
   }
@@ -2432,7 +2443,7 @@ fn compare_at(
     // Read and found the same, whether or not its times can be trusted yet (one of no time is
     // not put in the index): a note of other bytes it was recorded from is of another moment.
     // Its size and times as they were before it was read: a write since is a change to the next look.
-    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry)));
+    found.refreshed.push((path.to_vec(), indexed_as(&meta, k.entry), true));
     return Ok(());
   }
   found.out.push((path.to_vec(), Some((mode, bytes)), known.map(|k| k.entry)));
@@ -2683,6 +2694,46 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
 /// everything at or below each of `under` (the empty path is the whole
 /// view). Nothing else is looked at: adding one file does not walk a tree.
 pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Vec<Difference>, Looked)> {
+  status_looking(ws, tracked, under, true)
+}
+
+/// `status_at`, leaving the index's notes of files as they were where a file read was found as
+/// the index has it: those are in `Looked::unsaved`, for the caller to note or not. A look of
+/// `nv git` that writes no index of Git's believes no more of the files afterwards than Git does
+/// (thirty-first round: `nv git diff` noted a file Git's `diff` had read, and an attribute changed
+/// after it left the file as it was to nv and modified to Git). Notes of when a believed file last
+/// changed, where only a bound was known, are kept as `status_at` keeps them.
+pub fn status_at_unsaved(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Vec<Difference>, Looked)> {
+  status_looking(ws, tracked, under, false)
+}
+
+/// Put in the index these notes of files found as it has them (`Looked::unsaved`), each only where
+/// the index still has that entry for the path.
+/// Say that the index is about the files of this directory, where a look that saved nothing
+/// found it not yet said (`Looked::unnoted`), once what the look found is noted.
+pub fn note_place(ws: &Workspace) -> Result<()> {
+  note_here(&ws.root)
+}
+
+pub fn note_found(ws: &Workspace, found: &[(Vec<u8>, Indexed)]) -> Result<()> {
+  if found.is_empty() {
+    return Ok(());
+  }
+  let mut index = ws.load_index();
+  let mut changed = false;
+  for (path, now) in found {
+    if index.get(path).is_some_and(|known| known.entry == now.entry && known != *now) {
+      index.insert(path.clone(), *now);
+      changed = true;
+    }
+  }
+  if changed {
+    index.save()?;
+  }
+  Ok(())
+}
+
+fn status_looking(ws: &Workspace, tracked: bool, under: &[Vec<u8>], save: bool) -> Result<(Vec<Difference>, Looked)> {
   let index = ws.load_index();
   let names = Names::of(ws, &index);
   let (ctimes, same_place) = ctimes_here(ws);
@@ -2744,7 +2795,7 @@ pub fn status_at(ws: &Workspace, tracked: bool, under: &[Vec<u8>]) -> Result<(Ve
   compared.extend(look_at_all(ws, &todo, ctimes));
   drop(todo);
   drop(names);
-  settle(ws, index, compared, same_place)
+  settle(ws, index, compared, same_place, save)
 }
 
 /// What `git status` lists as untracked with its defaults: each file that is not among `tracked`
@@ -3274,7 +3325,7 @@ fn finish(ws: &Workspace, index: Index, todo: Vec<(Vec<u8>, Option<Indexed>)>) -
   let (ctimes, same_place) = ctimes_here(ws);
   let parts = look_at_all(ws, &todo, ctimes);
   drop(todo);
-  settle(ws, index, parts, same_place)
+  settle(ws, index, parts, same_place, true)
 }
 
 /// What a look at each of `todo` found, on threads of their own: its part of what differs, of
@@ -3306,7 +3357,7 @@ fn look_at_all<P: AsRef<[u8]> + Sync>(ws: &Workspace, todo: &[(P, Option<Indexed
 }
 
 /// Put together what the parts found, and bring the index up to what they found unchanged.
-fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) -> Result<(Vec<Difference>, Looked)> {
+fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, save: bool) -> Result<(Vec<Difference>, Looked)> {
   let (noted, here) = noted_for(ws);
   let (mut looked, mut out, mut refreshed) = (Looked::default(), Vec::new(), Refreshed::new());
   for part in parts {
@@ -3329,18 +3380,43 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool) 
   {
     out.retain(|(path, new, _)| new.is_some() || !kept_out.contains(path));
   }
-  if !refreshed.is_empty() {
-    outlived_notes(ws, refreshed.iter().map(|(path, now)| (path.as_slice(), now.entry.id)));
-    refreshed.retain(|(_, now)| now.mtime != 0);
+  // Nor is a file of Git's commit that nv stands on without taking it in, whose name no tree of
+  // nv's may have: nv leaves it out of what it records, as it is in Git.
+  if !out.is_empty()
+    && let Some(left_out) = crate::colocated::left_out_of_git(ws)
+  {
+    out.retain(|(path, _, _)| !left_out.contains(path));
   }
   if !refreshed.is_empty() {
-    for (path, now) in refreshed {
+    outlived_notes(ws, refreshed.iter().map(|(path, now, _)| (path.as_slice(), now.entry.id)));
+    if !save {
+      // Kept: a note of when a believed file last changed. Left to the caller: a file read, even
+      // where only the time it last changed moved (a review of the thirty-first round's pull
+      // request: such a file was taken for a believed one, and noted where Git notes nothing).
+      let (kept, read): (Refreshed, Refreshed) = refreshed.into_iter().partition(|(_, _, read)| !read);
+      looked.unsaved = read
+        .into_iter()
+        .map(|(path, now, _)| {
+          let stale = index.get(&path).is_some_and(|was| was.mtime != 0);
+          (path, now, stale)
+        })
+        .collect();
+      refreshed = kept;
+    }
+    refreshed.retain(|(_, now, _)| now.mtime != 0);
+  }
+  if !refreshed.is_empty() {
+    for (path, now, _) in refreshed {
       index.insert(path, now);
     }
     index.save()?;
   }
   if !same_place {
-    crate::write_whole(&noted, here)?;
+    if save {
+      crate::write_whole(&noted, here)?;
+    } else {
+      looked.unnoted = true;
+    }
   }
   // The files known to have another name: those found so now, and those found before that still
   // have one. A command that trusts reported writes looks at each of them (mizchi/newvcs#23).
@@ -3561,7 +3637,7 @@ pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
   match unheard_push(ws) {
     None => Ok(()),
     Some(_) => Err(format!(
-      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv sync <dir>` finds out where the workspace stands, or `nv push <dir>` again. Nothing was touched."
+      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv push <dir>` sends it again and hears back; `nv sync <dir>` finds it, where it landed as it was sent. Nothing was touched."
     )),
   }
 }
@@ -3578,6 +3654,15 @@ pub fn interrupted(ws: &Workspace) -> Result<()> {
     return Err(UNDO_CUT_SHORT.to_string());
   }
   if let Some(cut) = cut_short(ws) {
+    // Beside Git, once Git has moved, it is not finished but given up, by the next command that
+    // records (thirty-first round: `status` said `nv restore` finished it).
+    let moved = matches!(crate::colocated::drift(ws), Some(crate::colocated::Drift::GitMoved(_) | crate::colocated::Drift::BothMoved(_)));
+    if !cut.aside && crate::colocated::shared(&ws.root) && (moved || cut.began_on.is_some_and(|began| began != ws.base)) {
+      return Err(format!(
+        "a restore to {} was cut short while it was writing files here, and Git has moved since: the next command that records gives it up, and its files stay as it and Git left them",
+        &hex(&cut.target)[..12]
+      ));
+    }
     return Err(cut_short_said(&cut));
   }
   if let Some(command) = taken_half(ws) {
@@ -3730,6 +3815,7 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
   forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
+  given_up_once_git_moved(store, ws)?;
   interrupted(ws)?;
   // A checkout killed after it had made this a workspace and before it took its note away left
   // the note: it is of something done, and goes with the first thing recorded here.
@@ -4928,6 +5014,22 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
   }
   restore_across(store, ws, target, author, look)
+}
+
+/// Beside Git, a restore cut short that Git has moved past since it began (the workspace, having
+/// followed Git, stands elsewhere) is given up by the first command that records, as a restore
+/// asked to finish it gives it up: finishing it would write the state's files over what Git's
+/// move did, and waiting for that restore stopped every snapshot, commit and mark, and the
+/// watcher, with advice that only gave it up (thirty-first round). Said, and recording goes on.
+fn given_up_once_git_moved(store: &Store, ws: &Workspace) -> Result<()> {
+  if !crate::colocated::shared(&ws.root) {
+    return Ok(());
+  }
+  let Some(cut) = cut_short(ws) else { return Ok(()) };
+  if !cut.aside && cut.began_on.is_some_and(|began| began != ws.base) {
+    eprintln!("nv: {}", given_up_after_git(store, ws, &cut)?);
+  }
+  Ok(())
 }
 
 /// Give up a restore cut short beside Git, Git having moved since it began, and say so.
@@ -6488,6 +6590,20 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
     then.entry(path.clone()).or_insert(old);
     now.insert(path, new.map(|(mode, bytes)| Entry { mode, id: object_id(Kind::Blob, &bytes) }));
   }
+  // Against the commit, a file Git's index lets go of and its rules leave out is gone: `nv commit`
+  // publishes its removal (thirty-first round: it was not listed).
+  if ws.base == Some(state) {
+    for path in crate::colocated::dropped_in_git(ws)? {
+      let was = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|was| !was.is_dir()),
+        None => None,
+      };
+      if was.is_some() {
+        then.entry(path.clone()).or_insert(was);
+        now.insert(path, None);
+      }
+    }
+  }
   // Against the commit, a file Git takes for the commit's (a clean filter) is not a difference.
   let same = if ws.base == Some(state) { crate::colocated::SameToGit::of(&ws.root) } else { Default::default() };
   let mut out = Vec::new();
@@ -7888,7 +8004,15 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     let _ = std::fs::remove_file(to.join(META).join(note));
   }
   // What differed from the index, or changed after the look, is not taken on its word in the copy.
+  // Nor is it left out of what was reported there: a write the watcher of the original had not yet
+  // reported when the copy was made is one nobody will report in the fork, and a command given
+  // `--recorded` there would take the state without it (thirty-first round: a commit of nothing,
+  // and a restore that left the edit and said it had gone to the state).
   if !differing.is_empty() {
+    let all: Vec<u8> = differing.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
+    let journal = to.join(META).join("journal");
+    let mut file = std::fs::File::options().append(true).create(true).open(&journal).map_err(|e| format!("{}: {e}", journal.display()))?;
+    crate::append_whole(&mut file, &all).map_err(|e| format!("{}: {e}", journal.display()))?;
     let mut index = Index::open(&to.join(META));
     for path in &differing {
       if let Some(known) = index.get(path) {

@@ -327,8 +327,8 @@ nv clone http://localhost:8799/dog/hello-walk-b main carol
 ```
 
 ```
-`main` was started on top of commit 99b59f979018, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.
-Import that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> 99b59f979018282b6dce9ecf191e32785e7690be8f192b9561543e36a4a772fe <dir>; nv remote <dir> http://localhost:8799/dog/hello-walk-b main; nv sync <dir>
+`main` was started on top of commit 99b59f979018, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.
+Sync a workspace of a store that has that history and that commit's files: nv checkout <store> 99b59f979018282b6dce9ecf191e32785e7690be8f192b9561543e36a4a772fe <dir>; nv remote <dir> http://localhost:8799/dog/hello-walk-b main; nv sync <dir>. History from Git is in a store made with nv import <git-repo> <store>; history taken from another repository is in the store of a workspace that stood on that commit, such as the one that began `main` here. A new clone of the other repository holds the files of its ref as they are now, and may lack that commit's.
 ```
 
 Do what it says. Here the store already has that history, so the second

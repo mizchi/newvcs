@@ -206,3 +206,57 @@ test("a push of one file to a ref with nothing set whole asks only what it needs
   assert.ok(onTip.total <= 19, `${onTip.total} statements:\n${say(onTip)}`);
   assert.ok(behind.total <= 23, `${behind.total} statements:\n${say(behind)}`);
 });
+
+// Thirty-first round: one push of 2,000 paths 500 directories deep held the server for 98 s,
+// every other request waiting: each directory of each path was folded again from the root and
+// asked of SQLite again, though the paths shared them all. And one push of 50,000 paths that name
+// one content looked it up 50,000 times.
+const most = (c: { total: number; by: Map<string, number> }) =>
+  [...c.by]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([k, n]) => `${n} ${k.slice(0, 100)}`)
+    .join("\n");
+
+test("a push costs each path and each directory on their way once, however deep and however shared", () => {
+  const r = repo();
+  const id = new Uint8Array(32).fill(3);
+  const placed = { id, pack: new Uint8Array(32).fill(201), at: 0, length: 10 };
+  const deep = "d/".repeat(200);
+  const paths = Array.from({ length: 500 }, (_, i) => `${deep}f${i}`);
+  const bytes = encode({ parents: [], rest: said("deep"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id } })) });
+  const pushed = counted(r, () => r.push("main", [bytes], null, [placed]));
+  assert.equal(pushed.out.status, "updated");
+  // 500 paths and 200 directories: a few statements for each, not one for each directory of each path.
+  assert.ok(pushed.total <= 3 * (500 + 200), `${pushed.total} statements:\n${most(pushed)}`);
+  const lookups = [...pushed.by].filter(([k]) => k.includes("FROM placed")).reduce((n, [, c]) => n + c, 0);
+  assert.ok(lookups <= 4, `the one content was looked up ${lookups} times`);
+  // And what is spelled is what a push of each path by itself would have spelled.
+  const twin = encode({ parents: [idOf(bytes)], rest: said("twin"), changes: [{ path: text(`${"d/".repeat(120)}D/x`), entry: { mode: 0o100644, id } }] });
+  assert.throws(() => r.push("main", [twin], null, []), /macOS and Windows take for/);
+});
+
+test("a push of many paths runs fewer statements than it has paths", () => {
+  const r = repo();
+  const id = new Uint8Array(32).fill(4);
+  const placed = { id, pack: new Uint8Array(32).fill(202), at: 0, length: 10 };
+  const paths = Array.from({ length: 10_000 }, (_, i) => `d${i % 100}/f${i}`);
+  const bytes = encode({ parents: [], rest: said("flat"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id } })) });
+  const pushed = counted(r, () => r.push("main", [bytes], null, [placed]));
+  assert.equal(pushed.out.status, "updated");
+  assert.ok(pushed.total <= paths.length / 2, `${pushed.total} statements for ${paths.length} paths:\n${most(pushed)}`);
+  // Every one of them on the ref, and spelled: a removal of one is taken, and a twin of one is not.
+  const next = encode({ parents: [idOf(bytes)], rest: said("next"), changes: [{ path: text("d7/f7"), entry: null }] });
+  assert.equal(r.push("main", [next], null, []).status, "updated");
+  const twin = encode({ parents: [idOf(next)], rest: said("twin"), changes: [{ path: text("D8/new"), entry: { mode: 0o100644, id } }] });
+  assert.throws(() => r.push("main", [twin], null, []), /macOS and Windows take for/);
+  const gone = encode({ parents: [idOf(next)], rest: said("gone"), changes: [{ path: text("d7/f7"), entry: null }] });
+  assert.throws(() => r.push("main", [gone], null, []), /removes `d7\/f7`, which the ref does not have/);
+  // A path the ref holds, set again, is replaced: as a file, and as a directory below which a file is.
+  const re = encode({ parents: [idOf(next)], rest: said("again"), changes: [{ path: text("d9/f9"), entry: { mode: 0o100644, id } }] });
+  assert.equal(r.push("main", [re], null, []).status, "updated");
+  const deeper = encode({ parents: [idOf(re)], rest: said("deeper"), changes: [{ path: text("d1/f1"), entry: null }, { path: text("d1/f1/inner"), entry: { mode: 0o100644, id } }] });
+  assert.equal(r.push("main", [deeper], null, []).status, "updated");
+  const back = encode({ parents: [idOf(deeper)], rest: said("back"), changes: [{ path: text("d1/F1"), entry: { mode: 0o100644, id } }] });
+  assert.throws(() => r.push("main", [back], null, []), /`d1\/f1`, which macOS and Windows take for `d1\/F1`/);
+});

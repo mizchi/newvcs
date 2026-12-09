@@ -224,6 +224,10 @@ pub struct Store {
   pending_roots: Vec<u8>,
   /// Git ids given to objects that are still in `pending`.
   pending_gits: Vec<u8>,
+  /// In a process that only looks, whether what is waiting is to be written all the same: what it
+  /// took in that is not worked out from the store (Git's commits, as it follows Git), or what
+  /// something is about to name.
+  taking_in: bool,
   pub stats: Stats,
   /// What the file system said of the segment and the two maps when this store last synced them:
   /// one that says the same now has had nothing written to it since, by any process, and is not
@@ -449,8 +453,10 @@ fn names_something(id: &[u8]) -> bool {
 
 static ONLY_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This process only looks: what it writes to a store is what can be worked out again, and is not
-/// written where writing it would cut a torn end away.
+/// This process only looks: it leaves the store byte for byte as it found it. What it works out
+/// from the store (a tree, a root, a Git id, an index of the segment) stays with it, to be worked
+/// out again by the next; what it takes in from elsewhere (Git's commits, as it follows Git) is
+/// written by `keep_taken_in`, and then not where writing it would cut a torn end away.
 pub fn only_looking() {
   ONLY_LOOKING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -590,6 +596,7 @@ impl Store {
       pending_ids: Vec::new(),
       pending_roots: Vec::new(),
       pending_gits: Vec::new(),
+      taking_in: false,
       stats,
       synced: std::sync::Mutex::new([None; 3]),
       syncs: std::sync::atomic::AtomicUsize::new(0),
@@ -612,6 +619,10 @@ impl Store {
   /// Write `objects.idx` anew to account for everything in the segment, so
   /// that the next open has nothing to scan.
   pub fn checkpoint(&mut self) -> Result<()> {
+    // An index of the segment is worked out from it: one that only looks writes none.
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+      return Ok(());
+    }
     self.flush()?;
     // What a command that only looks kept to itself (a torn end it may not cut) is not in the
     // segment, and nothing on the disk may name it: an index of slots the segment never had is
@@ -843,6 +854,11 @@ impl Store {
     if self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty() {
       return Ok(());
     }
+    // What a command that only looks worked out from the store is kept to itself (thirty-first
+    // round: the first `nv status` after a snapshot appended the snapshot's trees and roots).
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+      return Ok(());
+    }
     use std::os::fd::AsRawFd;
     crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
     let result = (|| {
@@ -901,12 +917,30 @@ impl Store {
     result
   }
 
+  /// `flush`, of what was taken in from elsewhere, in a process that only looks as well: Git's
+  /// commits as it follows Git, which are not worked out again from the store. What was worked out
+  /// from it meanwhile goes with them. A torn end is still left for a command that records to cut.
+  pub fn keep_taken_in(&mut self) -> Result<()> {
+    self.taking_in(Store::flush)
+  }
+
+  /// Run `take`, which takes in from elsewhere, with the store written as it goes, as a command
+  /// that records writes it: at every few megabytes, in a process that only looks as well (a
+  /// review of the thirty-first round: a look that took in Git's commits kept every object of
+  /// them in memory until it was done). A torn end is still left for a command that records to cut.
+  pub fn taking_in<T>(&mut self, take: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let was = std::mem::replace(&mut self.taking_in, true);
+    let taken = take(self);
+    self.taking_in = was;
+    taken
+  }
+
   /// Everything this store holds, durable: what is waiting written, then the segment and the logs
   /// synced to the disk. Before anything that a machine going down must not find without its
   /// objects: a ref, a commit published, a note, a file nv tracks written over. Synced whoever
   /// appended (a watcher's snapshot is this command's to keep once it writes over the files).
   pub fn durable(&mut self) -> Result<()> {
-    self.flush()?;
+    self.keep_taken_in()?;
     // What a look withheld is never made to look durable: something is about to name it.
     if !(self.pending.is_empty() && self.pending_roots.is_empty() && self.pending_gits.is_empty()) {
       return Err(format!(
@@ -1210,20 +1244,53 @@ impl Store {
     }
   }
 
+  /// The lock every write of a ref holds from its look at the ref to its write: workspaces share
+  /// a store, and so its refs, and a ref looked at and then replaced whole would otherwise be
+  /// replaced over what another wrote in between, both told they had written it. A `flock`, which
+  /// the system lets go of with the process however it ends: a kill leaves no lock to wait on.
+  fn refs_held(&self) -> Result<File> {
+    let path = self.dir.join("refs.lock");
+    let file = File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    crate::limits::lock(&file, &format!("the refs of the store {}", self.dir.display()))?;
+    Ok(file)
+  }
+
   /// A named pointer to a commit. Moving it is the one write that has to be
   /// agreed on: it succeeds only if the pointer still holds `expected`.
   pub fn compare_and_set_ref(&self, name: &str, expected: Option<Id>, new: Id) -> Result<bool> {
     let path = self.dir.join("refs").join(name);
+    // A look before the lock, so that a ref that moved costs neither a sync nor a wait.
     if self.read_ref(name) != expected {
       return Ok(false);
     }
     std::fs::create_dir_all(path.parent().expect("under refs")).map_err(|e| e.to_string())?;
     // Nothing names an object a machine that goes down can lose.
     self.sync_files()?;
+    let _held = self.refs_held()?;
+    if self.read_ref(name) != expected {
+      return Ok(false);
+    }
+    #[cfg(test)]
+    tests::BETWEEN_LOOK_AND_WRITE.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
+    let failed = |e: std::io::Error| format!("cannot write the ref {name}: {e}");
     let temp = half_written(&path);
-    std::fs::write(&temp, crate::hex(&new)).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
-    Ok(true)
+    std::fs::write(&temp, crate::hex(&new)).map_err(|e| {
+      let _ = std::fs::remove_file(&temp);
+      failed(e)
+    })?;
+    let placed = match expected {
+      // Made only where there is none, which the file system itself says: a writer that takes no
+      // lock (an nv from before it was taken) keeps the ref it made.
+      None => match std::fs::hard_link(&temp, &path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        // A file system with no second names: the lock alone keeps writers apart.
+        Err(_) => std::fs::rename(&temp, &path).map(|()| true),
+      },
+      Some(_) => std::fs::rename(&temp, &path).map(|()| true),
+    };
+    let _ = std::fs::remove_file(&temp);
+    placed.map_err(failed)
   }
 
   /// Point a ref at a commit whatever it pointed at: for a copy of someone else's ref.
@@ -1231,13 +1298,42 @@ impl Store {
     let path = self.dir.join("refs").join(name);
     std::fs::create_dir_all(path.parent().expect("under refs")).map_err(|e| e.to_string())?;
     self.sync_files()?;
+    // Not between another writer's look and its write.
+    let _held = self.refs_held()?;
     let temp = half_written(&path);
-    std::fs::write(&temp, crate::hex(&id)).and_then(|_| std::fs::rename(&temp, &path)).map_err(|e| e.to_string())
+    std::fs::write(&temp, crate::hex(&id)).and_then(|_| std::fs::rename(&temp, &path)).map_err(|e| {
+      let _ = std::fs::remove_file(&temp);
+      e.to_string()
+    })
   }
 
-  /// Remove a ref. `false` if there was none.
-  pub fn delete_ref(&self, name: &str) -> bool {
-    std::fs::remove_file(self.dir.join("refs").join(name)).is_ok()
+  /// Remove a ref. `false` if there was none; an error if there is one and it could not be
+  /// removed (a review of the thirty-first round's pull request: that was `false` too, and a
+  /// ref still there was said to be gone).
+  pub fn delete_ref(&self, name: &str) -> Result<bool> {
+    let _held = self.refs_held()?;
+    self.remove_ref(name)
+  }
+
+  /// Remove a ref if it still names `expected`: what a command made and takes back, and not what
+  /// another made of the ref since. An error, as `delete_ref`'s, where it could not be removed.
+  pub fn compare_and_delete_ref(&self, name: &str, expected: Id) -> Result<bool> {
+    let _held = self.refs_held()?;
+    if self.read_ref(name) != Some(expected) {
+      return Ok(false);
+    }
+    #[cfg(test)]
+    tests::BETWEEN_LOOK_AND_WRITE.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
+    self.remove_ref(name)
+  }
+
+  /// `delete_ref` once the lock is held.
+  fn remove_ref(&self, name: &str) -> Result<bool> {
+    match std::fs::remove_file(self.dir.join("refs").join(name)) {
+      Ok(()) => Ok(true),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(e) => Err(format!("cannot remove the ref {name}: {e}")),
+    }
   }
 
   /// The refs under a prefix (`heads`, `tags`, `remotes/origin`), by name.
@@ -1348,6 +1444,9 @@ const CHECKPOINT_AT: usize = 512;
 impl Drop for Store {
   fn drop(&mut self) {
     let _ = self.flush();
+    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
+      return;
+    }
     if self.index.len() >= CHECKPOINT_AT {
       let _ = self.checkpoint();
     }
@@ -1983,6 +2082,88 @@ mod tests {
     assert!(!store.compare_and_set_ref("main", Some([9; 32]), [2; 32]).unwrap());
     assert!(store.compare_and_set_ref("main", Some([1; 32]), [2; 32]).unwrap());
     assert_eq!(store.read_ref("main"), Some([2; 32]));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  thread_local! {
+    /// Run by `compare_and_set_ref` of this thread once it has looked at the ref and before it
+    /// writes it: where another writer on the store can come in.
+    pub(super) static BETWEEN_LOOK_AND_WRITE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+  }
+
+  /// A review of the thirty-first round's pull request: a ref was looked at and then written over
+  /// whole, so that a ref another workspace on the store made in between was written over, and
+  /// both writers were told they had made it. Here the other writer is one that takes no lock
+  /// (an nv from before this one): the ref it made stays.
+  #[test]
+  fn a_ref_made_after_the_look_is_not_written_over() {
+    let dir = temp("refs-made-between");
+    let store = Store::create(&dir).unwrap();
+    let theirs = dir.join("refs").join("tags").join("v1");
+    BETWEEN_LOOK_AND_WRITE.set(Some(Box::new(move || {
+      std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+      std::fs::write(&theirs, crate::hex(&[2; 32])).unwrap();
+    })));
+    let made = store.compare_and_set_ref("tags/v1", None, [1; 32]);
+    BETWEEN_LOOK_AND_WRITE.set(None);
+    assert!(!made.unwrap(), "a ref that is there is not made");
+    assert_eq!(store.read_ref("tags/v1"), Some([2; 32]));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A review of the thirty-first round's pull request: a ref that could not be removed was
+  /// `false`, as one already gone is, and a pull that took back the tags it fetched said it had
+  /// while one stayed. Here what stands at the ref's name is a directory, which no removal of a
+  /// file takes, whoever runs the test: before the look, and between the look and the removal.
+  #[test]
+  fn a_ref_that_cannot_be_removed_is_an_error() {
+    let dir = temp("refs-not-removed");
+    let store = Store::create(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("refs").join("tags").join("d")).unwrap();
+    std::fs::write(dir.join("refs").join("tags").join("d").join("x"), crate::hex(&[1; 32])).unwrap();
+    assert!(store.delete_ref("tags/d").is_err(), "a directory at the name is not a ref gone");
+    assert_eq!(store.delete_ref("tags/none"), Ok(false));
+    assert!(store.compare_and_set_ref("tags/v1", None, [1; 32]).unwrap());
+    let theirs = dir.join("refs").join("tags").join("v1");
+    BETWEEN_LOOK_AND_WRITE.set(Some(Box::new(move || {
+      std::fs::remove_file(&theirs).unwrap();
+      std::fs::create_dir(&theirs).unwrap();
+      std::fs::write(theirs.join("x"), crate::hex(&[1; 32])).unwrap();
+    })));
+    let removed = store.compare_and_delete_ref("tags/v1", [1; 32]);
+    BETWEEN_LOOK_AND_WRITE.set(None);
+    assert!(removed.is_err(), "{removed:?}");
+    assert!(store.compare_and_set_ref("tags/v2", None, [1; 32]).unwrap());
+    assert_eq!(store.compare_and_delete_ref("tags/v2", [2; 32]), Ok(false), "another's ref stays");
+    assert_eq!(store.compare_and_delete_ref("tags/v2", [1; 32]), Ok(true));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The same with two nv writers moving one ref from the value both saw: one moves it, and the
+  /// other is told it did not. The second starts once the first has looked, and is given until it
+  /// is done; one that waits for the first is not done before the first writes.
+  #[test]
+  fn two_writers_do_not_both_move_a_ref_from_what_they_saw() {
+    let dir = temp("refs-moved-between");
+    let store = Store::create(&dir).unwrap();
+    assert!(store.compare_and_set_ref("heads/main", None, [1; 32]).unwrap());
+    let other: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>> = Default::default();
+    let (slot, at) = (other.clone(), dir.clone());
+    BETWEEN_LOOK_AND_WRITE.set(Some(Box::new(move || {
+      let (done, finished) = std::sync::mpsc::channel();
+      let at = at.clone();
+      *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+        let moved = Store::open(&at).unwrap().compare_and_set_ref("heads/main", Some([1; 32]), [3; 32]).unwrap();
+        let _ = done.send(());
+        moved
+      }));
+      let _ = finished.recv_timeout(std::time::Duration::from_millis(300));
+    })));
+    let first = store.compare_and_set_ref("heads/main", Some([1; 32]), [2; 32]);
+    BETWEEN_LOOK_AND_WRITE.set(None);
+    let second = other.lock().unwrap().take().expect("the other writer ran").join().unwrap();
+    assert_eq!((first.unwrap(), second), (true, false), "only one writer moves the ref");
+    assert_eq!(store.read_ref("heads/main"), Some([2; 32]));
     let _ = std::fs::remove_dir_all(&dir);
   }
 

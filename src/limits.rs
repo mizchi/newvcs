@@ -535,7 +535,9 @@ pub fn trace_step(line: &str) {
 /// else happen there (`child-started`: a child of `run` started and not yet known to be stopped
 /// with the command; `stopping`: the command's time run out, its children stopped, and the
 /// process not yet ended; `signal-stopping`, the same for a signal; `runner-letting-go`, a runner
-/// of the conditions done with its rounds and about to let go of its lock). Several, between commas, are
+/// of the conditions done with its rounds and about to let go of its lock; `branch-looked`,
+/// `checkout -b`, or `checkout` of a branch only origin has, sure the branch is not there and not
+/// yet making it). Several, between commas, are
 /// each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {

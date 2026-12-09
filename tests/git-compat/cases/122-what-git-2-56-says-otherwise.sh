@@ -33,6 +33,11 @@ echo '== blame rooted.txt'; git blame rooted.txt
 echo '== blame -L 2,3 rooted.txt'; git blame -L 2,3 rooted.txt
 echo '== blame -L 1,1 rooted.txt'; git blame -L 1,1 rooted.txt
 echo '== blame HEAD~1 -- later.txt'; git blame HEAD~1 -- later.txt
+# A boundary left blank (`blame.blankBoundary`) has no `^` to keep a column for: its lines and
+# the others are as wide as the others' ids (2.43 kept the column; the thirty-first round's case
+# 156, as the macOS CI's Git 2.56.1 printed it).
+echo '== blame rooted.txt, boundary blank'
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=blame.blankBoundary GIT_CONFIG_VALUE_0=true git blame rooted.txt
 # One line added to a long run of equal lines that goes on past 1,024 bytes of a common tail:
 # `blame` puts it where its look stops (case 117 has the `show` of it).
 { echo a; for i in $(seq 1 1500); do echo x; done; echo end; } > v.txt

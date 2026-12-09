@@ -4848,7 +4848,11 @@ fn script(dir: &Path, script: &str) -> (i32, String) {
       .env("GIT_CONFIG_GLOBAL", "/dev/null")
       .env("GIT_CONFIG_SYSTEM", "/dev/null"),
   );
-  (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+  // A signal is reported as a shell reports it, 128 and its number, so that a command killed in
+  // the shell's own place is 137 as one the shell waited for: a kill and nothing else.
+  use std::os::unix::process::ExitStatusExt;
+  let code = out.status.code().or_else(|| out.status.signal().map(|signal| 128 + signal)).unwrap_or(-1);
+  (code, format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
 /// Ref names Git cannot hold were taken by the server (twelfth and thirteenth rounds): a part
@@ -7788,4 +7792,203 @@ fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
   );
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("pushed since") && !said.contains("has not synced since it was made"), "{said}");
+}
+
+/// Found by the thirty-first round (a random tester of many writers and forks): a push killed
+/// before it heard back left its note, the workspace committed again and was forked, and the fork
+/// pushed. The server then named the workspace's own commit, pushed by the fork, as where it
+/// stood: "a commit of its own that no push of it carried", and every push after was refused for
+/// it, with no way on named. A commit the server can hand over is one some push carried.
+#[test]
+fn a_commit_a_fork_pushed_after_a_push_not_heard_back_from_is_where_the_workspace_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (at, name) in [("push-unheard", "fork-after-unheard"), ("push-noted", "fork-after-unsent")] {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "echo 1 > x.txt && $NV commit . c1 >/dev/null").0, 0);
+    assert_eq!(run("w1", &format!("NV_DIE_AT={at} $NV push . >/dev/null 2>&1")).0, 137, "{at}: killed where it was meant to be");
+    assert!(root.join("w1/.nv/pushing").exists(), "{at}: killed before it heard");
+    let (code, said) = run("w1", "echo 2 > y.txt && $NV commit . c2 >/dev/null && $NV fork . ../f >/dev/null 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    let (code, said) = run("f", "$NV push . 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    let (code, said) = run("w1", "echo 3 > z.txt && $NV commit . c3 >/dev/null && $NV push . 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert!(!root.join("w1/.nv/pushing").exists(), "{at}: it found out where it stands: {said}");
+    let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt y.txt z.txt && $NV git log --format=%s");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert_eq!(said, "1\n2\n3\nc3\nc2\nc1\ninit\n", "{at}: each commit once");
+  }
+}
+
+/// The thirty-first round: a sync that stops at a file that cannot be merged names
+/// `nv restore <dir> pushed`, which is refused while a push is not heard back from, and that
+/// refusal named the sync first. A workspace following the advice went round for ever. Where a
+/// push is not heard back from, the sync names what hears back from it first, and that way on
+/// gets to where the work can be set aside.
+#[test]
+fn a_sync_that_cannot_merge_after_a_push_not_heard_back_from_names_a_way_on() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("unheard-cannot-merge");
+  assert_eq!(run("w1", "echo mine > b.txt && $NV commit . c1 >/dev/null").0, 0);
+  assert_eq!(run("w1", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  assert_eq!(run("w2", "rm b.txt && $NV commit . gone >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cannot be merged"), "{said}");
+  // The way the sync names, followed as it is named, gets on.
+  let way = said.lines().find(|line| line.contains("not heard back from")).unwrap_or_else(|| panic!("names no way past the push: {said}"));
+  assert!(way.contains("`nv push <dir>`"), "{said}");
+  let (_, said) = run("w1", "$NV push .");
+  assert!(!root.join("w1/.nv/pushing").exists(), "the push is heard back from: {said}");
+  let (code, said) = run("w1", "$NV restore . pushed && $NV sync . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// The thirty-first round: a clone of a ref begun on history made by nv in another repository
+/// said the history was "imported from a Git repository". It says where such history comes
+/// from, and the way on fits both.
+#[test]
+fn a_clone_of_a_ref_begun_on_another_repositorys_history_says_so() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-begun-elsewhere");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let (a, b) =
+    (format!("{}/t/begun-a-{unique}", server.trim_end_matches('/')), format!("{}/t/begun-b-{unique}", server.trim_end_matches('/')));
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main w && echo x > w/a.txt && $NV commit w first >/dev/null && $NV remote w {a} main >/dev/null && $NV push w >/dev/null 2>&1 &&
+       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v >/dev/null 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("which the server was never given"), "{said}");
+  assert!(!said.contains("history imported from a Git repository"), "{said}");
+  assert!(said.contains("another repository"), "{said}");
+}
+
+/// A review of the pull request (CodeRabbit): the advice for a ref begun on another repository's
+/// history said a new `nv clone` of that repository makes a store that has it. A clone holds the
+/// contents of the ref's tip, not of every commit: where the other ref had since removed a file
+/// that is not handed over with its commits (1 MiB or more), the checkout the advice names was
+/// refused for the file's content, and the way on ended there. The advice names the store of a
+/// workspace that stood on that commit, and that way works.
+#[test]
+fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-begun-elsewhere-big");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let server = server.trim_end_matches('/');
+  let (a, b) = (format!("{server}/t/begun-big-a-{unique}"), format!("{server}/t/begun-big-b-{unique}"));
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main w && echo x > w/a.txt && head -c 2000000 /dev/urandom > w/big.bin && $NV commit w first >/dev/null &&
+       $NV remote w {a} main >/dev/null && $NV push w >/dev/null 2>&1 &&
+       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v >/dev/null 2>&1 &&
+       rm w/big.bin && $NV commit w gone >/dev/null && $NV push w >/dev/null 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
+  assert_eq!(code, 2, "{said}");
+  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default().to_string();
+  assert_eq!(rev.len(), 64, "{said}");
+  // A new clone of the other repository holds its tip's contents: not a store the advice may name.
+  let (code, fresh) = script(&root, &format!("$NV clone {a} main c >/dev/null 2>&1 && $NV checkout c/.nv/store {rev} x"));
+  assert_ne!(code, 0, "{fresh}");
+  assert!(!said.contains("nv clone <url> <ref> <dir> makes one"), "the advice names a store that lacks the files: {said}");
+  // The store of the workspace that stood on that commit, as the advice says.
+  assert!(said.contains("stood on that commit"), "{said}");
+  let (code, done) = script(
+    &root,
+    &format!(
+      "$NV checkout v/.nv/store {rev} y >/dev/null && $NV remote y {b} main >/dev/null && $NV sync y && cat y/b.txt && cmp y/big.bin v/big.bin"
+    ),
+  );
+  assert_eq!(code, 0, "{done}");
+  assert!(done.contains("y\n"), "{done}");
+}
+
+/// mizchi/newvcs#83, found by the thirty-first round and by the model of pushing and syncing
+/// (`formal/sync`, `Fork.cfg`, whose shortest counterexample this is, at depth 19): a push
+/// killed while it waited for its answer leaves a note naming the last commit it carried. That
+/// push was refused (another writer had changed the same line); the sync after it made the
+/// workspace's two commits again on the ref's tip, and settling the file it held out made both
+/// again once more, of which only the last is logged as a commit of the workspace's own. A fork
+/// made then has all of that: the note, the commits, the log. The workspace pushes and hears so;
+/// the fork's commit then does not stand, through commits its log names, on where it last saw the
+/// ref, so its sync asks where it stands, and the answer (its own last commit, on the ref) was
+/// refused as "a commit of its own that no push of it carried", which the note says it is not;
+/// so was its push, and `restore pushed` and `restore before-sync` were refused for the note.
+/// Every way on was refused, for good.
+#[test]
+fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-fork-pushed-remade");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/fork-pushed-remade-{unique}", server.trim_end_matches('/'));
+  let (code, said) = script(
+    &root,
+    &format!(
+      r##"
+      $NV git init -q -b main a && printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n' > a/f.txt && $NV commit a init >/dev/null &&
+      $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 && $NV clone {url} main b >/dev/null 2>&1 &&
+      perl -pi -e 's/^1$/b/' b/f.txt && $NV commit b theirs >/dev/null && $NV push b >/dev/null 2>&1 &&
+      perl -pi -e 's/^1$/A/' a/f.txt && $NV commit a one >/dev/null && perl -pi -e 's/^9$/B/' a/f.txt && $NV commit a two >/dev/null
+      "##
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  // Killed once the server has answered (refused: `b` changed line 1), before it heard so.
+  let (code, said) = script(&root, "NV_DIE_AT=push-unheard $NV push a");
+  // SIGKILL, whether the shell waited for the push or ran it in its own place (`script` reports
+  // a signal as 128 and its number), as `common::killed` takes it; any other end is not the kill.
+  assert_eq!(code, 137, "the push is killed where it was meant to be ({code}): {said}");
+  assert!(root.join("a/.nv/pushing").exists(), "killed before it heard");
+  // The sync holds line 1 out; settling it to `a`'s own version completes `two` and makes `one`
+  // again with its own version of the file and what the settling brought in.
+  let (code, said) = script(&root, "$NV sync a");
+  assert_eq!(code, 1, "both changed line 1: {said}");
+  let (code, said) = script(&root, "printf 'A\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\nB\\n' > a/f.txt && $NV commit a");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, "$NV fork a c && $NV push a");
+  assert_eq!(code, 0, "{said}");
+  // The ref has the fork's commits as it has them: it finds where it stands and goes on.
+  let (code, said) = script(&root, "$NV sync c");
+  assert_eq!(code, 0, "{said}");
+  let (_, pending) = script(&root, "$NV pending c");
+  assert!(pending.contains("nothing committed here that is not pushed"), "{pending}");
+  let (code, said) = script(&root, "perl -pi -e 's/^5$/C/' c/f.txt && $NV commit c three && $NV push c");
+  assert_eq!(code, 0, "{said}");
+  assert!(!root.join("c/.nv/pushing").exists(), "a push heard back from: {said}");
+  let (code, said) = script(&root, "$NV restore c pushed");
+  assert_eq!(code, 0, "nothing to set aside, and nothing refused: {said}");
+  let (_, log) = script(&root, "cd c && $NV git log --format=%s");
+  assert_eq!(log.lines().collect::<Vec<_>>(), ["three", "two", "one", "theirs", "init"], "{log}");
+  assert_eq!(script(&root, "cat c/f.txt").1, "A\n2\n3\n4\nC\n6\n7\n8\nB\n");
 }

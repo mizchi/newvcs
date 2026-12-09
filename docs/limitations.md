@@ -304,14 +304,33 @@
 - Workspaces that share a store (a fork of an `nv checkout` workspace)
   share its branch names: a branch one of them moves is not one the other
   can commit on, and `nv git commit` there says so.
+- A ref of a store is written under the store's `refs.lock`, held from
+  the look at the ref to its write. An nv from before the lock takes none:
+  a ref it makes stays (a ref is made only where the file system says
+  there is none), but a ref it moves or removes between another's look
+  and write is written over, as every ref could be before (a review of
+  the thirty-first round's pull request). Where a second name for a file
+  cannot be made (a file system with no hard links, or one whose rules
+  refuse them, for any reason but that the name is taken), a ref is made by putting the
+  file in its place under the lock alone, and one that an nv from before
+  the lock made between the look and that write is written over too.
+- A `pull` makes the tags its fetch takes before it says them, and takes
+  them back where nv refuses its merge as not supported (exit 125). Killed
+  between the two, it leaves them, as the fetch alone would have. A tag
+  it cannot remove is said, and the pull ends with exit 128. A pull that
+  fails as Git's would (a diverged `--ff-only`, exit 128) keeps the tags
+  it fetched, as Git 2.43 does.
 - In nv's own Git commands: `reset --hard` refuses where an untracked
   file stands in the place of a tracked directory, or an untracked
   directory in the place of a tracked file (Git removes them).
 - A refused `nv git` command can leave behind what nv keeps for itself:
   a cache of the index (`.nv/index.root`, `.nv/index.log`), contents a
   merge stored before it found the conflict it does not keep, the lock
-  file. The files, the index Git would see, the refs and the log are as
-  they were (twentieth round).
+  file, the store's `refs.lock`. The files, the index Git would see, the refs and the log are as
+  they were (twentieth round). A merge stores nothing before its last
+  refusal since the thirty-first round; a `pull` whose merge is refused
+  keeps the commits and contents it fetched in the store, named by no
+  ref (a review of the thirty-first round's pull request).
 - `nv git merge` merges a file by Myers' diff, as `git merge-file` does;
   `git merge` takes the histogram diff, and between one random merge of
   short files in twenty and one in a hundred comes out otherwise
@@ -353,18 +372,37 @@
   changed, which a copy does not keep (fifteenth round: one copy in eight
   lost such an edit). A fork brings its index up to date before it copies,
   and trusts it.
-- A command that only looks leaves what is recorded as it was, and may
-  still write in `.nv` what can be worked out again from it: the tree of a
-  commit (`objects.seg`, `roots.map`), Git's id of an object (`git.map`),
-  the times of files the index learnt by looking (`index.log`), the store's
-  `.idx` files, and, under `nv git`, the note of snapshots set aside to
-  show them as Git would (`folded`), which nv's own commands take up again.
+- A command that only looks (`status`, `since`, `log`, `pending`,
+  `check`) leaves the store (`.nv/store`, or the store a workspace
+  names) byte for byte as it found it: what it works out from the store
+  (the tree of a snapshot, a root, Git's id of an object, an index of the
+  segment) stays with it and is worked out again by the next, which costs
+  each such look what the snapshots since the last commit changed
+  (thirty-first round: the first `nv status` after a snapshot appended
+  its trees to `objects.seg` and `roots.map`). The one exception is what
+  is taken in from elsewhere: `since`, which builds on where the
+  workspace stands, takes Git's commits in where Git moved, as every
+  command that builds does, and writes them as it goes, every few
+  megabytes, as a command that records writes them, with what it worked
+  out of them; where the store ends in a torn record, it writes nothing and
+  leaves the end for a command that records to cut. Outside the store, a
+  look may write what is the workspace's and not the store's, each of
+  which can be worked out again: the lock file it holds the workspace
+  with (`.nv/lock`, made empty the first time a command holds the
+  workspace; locking it is how "one writer at a time" holds, and nothing
+  is recorded in it), the times of files the index learnt by looking
+  (`index.log`), what a file is as written against what was recorded of
+  it under line endings Git converts (`as-written`, from which an entry a
+  look found outlived is dropped), where the index was written
+  (`index.root`), whether Git's index had anything staged, and what it had staged as
+  removed (`git-nothing-staged`, `git-removals-staged`),
+  and, under `nv git`, the note of snapshots set aside to show them as
+  Git would (`folded`), which nv's own commands take up again.
   `since --recorded` starts a watcher that should be running. None of it
-  is a state, a change or a ref; all of it is a cache or a note, and a
-  store copied before and after holds the same states, though not the
-  same bytes. Where the store ends in a torn record (what a killed
-  process left), a command that only looks writes nothing to it and
-  leaves the end for a command that records to cut.
+  is a state, a change or a ref. "Writes what it found after it has let
+  go" is about what a look says (`docs/safety.md`): it is written once the
+  workspace is let go of; these notes are written while it is held, as
+  the one writer.
 - Going back over 10,000 changed files of 100,000 took 3.5 s where
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
@@ -507,7 +545,11 @@
   do not exist there, a large file sent by itself is kept as it is, and
   no content is ever collected: what came with a push that was refused,
   or with one that failed a check after its contents were written, stays
-  in the bucket. Collecting it is decided against (mizchi/newvcs#30):
+  in the bucket. Since the thirty-first round the checks that cost little
+  (directories handed over, contents held, links, the files Git reads)
+  are made before the bucket is written; a push refused as it lands, for
+  a name beside one the ref has, still leaves its contents there.
+  Collecting it is decided against (mizchi/newvcs#30):
   contents are shared by every repository, so it would be a sweep over
   all of them that deletes what a ref names if it is wrong, for the
   contents of refused pushes, once. Its check of a large upload has only
@@ -615,7 +657,35 @@
   had. Finishing the restore wrote nothing Git saw, and `status` then
   agreed with Git. Beside Git, a restore cut short is given up, its files
   left as it and Git left them, when Git moved at all before it was
-  finished, back as well as forward.
+  finished, back as well as forward: by the first command that records
+  after the move (a snapshot, a mark, `nv commit`, the watcher, which
+  follows Git before it looks, as it starts and at each write), which
+  says so and records; until then `nv status` says that it will be
+  (thirty-first round: every one of them was refused, the watcher
+  ended, and the advice named a restore that only gave it up).
+
+- Beside Git, a commit of Git's that has a name no tree of nv's may have
+  (`.nv` in any case, a path past 1,024 bytes), or stands on one that
+  has, is stood on and not taken in (see `docs/git.md`). What was given
+  up for it: the workspace's commit there is nv's private one, with no
+  Git id, so nothing that needs the history to be nv's can be done
+  until Git is on a commit whose history nv can read: `push`, `sync`,
+  `publish`, `export`, `link`, `unlink`, `links --update` and `rebuild`
+  refuse. The paths nv cannot have are Git's alone: nv does not record
+  an edit to one, `nv commit` does not publish it (Git's `git commit -a`
+  would), and a restore leaves it as it is. A new file of such a name
+  that Git does not have stops a snapshot, as anywhere. A state recorded
+  before Git went to that commit is somewhere to go, as any is, only
+  once Git is back where the state stood. Following Git while standing
+  costs one `git merge-base` and one `git diff-tree` of the two
+  commits; going to a commit that is not above the one stood on asks
+  Git for every commit since the last nv took in; and a command killed
+  between noting where it stands and saying the two agree there makes
+  the next one list Git's whole tree once, to find the paths left out.
+  None of it is measured. The note of each commit stood on
+  (`.nv/git-stood/<id>`, a line and the paths left out) is kept for as
+  long as the workspace is, so that going back there is going back to
+  the same commit of nv's; nothing takes old ones away.
 
 - Beside Git, a file the rules leave out that the user added with
   `git add -f`, or renamed to with `git mv` where Git does not pair the
@@ -676,16 +746,21 @@
     not hold, and is still decoded whole first: 200,000 of them (2.4 MB)
     hold the repository for 1.4 s on node and 2.5 s on workerd (`cf dev`, a
     4-core Linux VM). A body may be 32 MiB.
-  - A ref started on a parent the server never held, or before the
-    server kept every spelling of a ref, takes a removal of a path it
-    does not hold, as before. So does one started on a commit another
-    ref of the repository holds (twenty-sixth round), and its first
-    push may set a name beside one the parent has that a case-folding
-    file system takes for it: what the new ref holds is spelled from its
-    first push on, not from the parent's tree, which the server would
-    have to walk whole to learn. nv starts a ref from its root, or on a
-    commit Git made; a key that may write can start one anywhere, and
-    what it starts is its own ref, not one another writer is on.
+  - A ref started on a parent the server never held (history imported
+    from Git), or before the server kept every spelling of a ref, takes
+    a removal of a path it does not hold, and its first push may set a
+    name beside one the parent has that a case-folding file system
+    takes for it: what it holds is spelled from its first push on. nv
+    starts a ref from its root, or on a commit Git made; a key that may
+    write can start one from its root, on a commit a ref of the
+    repository holds, or on one the repository was never given, and what
+    it starts is its own ref, not one another writer is on. On a commit
+    the repository has on none of its refs (a push kept aside as a
+    conflict) it cannot: that push is refused (400), and the commit
+    itself may start the ref (a review of the thirty-first round's pull
+    request: this said "anywhere"). One started on a commit another ref of the
+    repository holds (twenty-sixth round) is checked against that
+    commit's tree since the thirty-first round (`docs/server.md`).
   - `nv git` writes nothing over an ignored file to make way, where Git
     takes ignored files as expendable: `switch`, `merge` and
     `reset --hard` to a commit that tracks a file where an ignored one
@@ -706,14 +781,18 @@
     of one path each, 29 s. The work is linear in the paths of the push,
     as it is meant to be; what it costs a path is a few statements each,
     which could be made one statement for the whole push. A key that
-    may write can do it, and again.
+    may write can do it, and again. (The thirty-first round made them a
+    statement for a hundred paths: 100,000 paths in 100 directories now
+    take 9.3 s on `cf dev`, where they took 34.5 s just before.)
   - nv refuses a name with a backslash at its start or end, or two
     together (`\x`, `b\`), which Git on Linux takes: on Windows it is
     the root of the drive or another name.
   - A fork of a watched workspace is not watched: the watcher is the
     workspace's. A command given `--recorded` in the fork takes only the
     writes reported to it until `nv watch <fork> --start`; `nv fork` says
-    so.
+    so. What differed from the index when the fork was made, a write the
+    original's watcher had not yet reported among it, is reported in the
+    fork (thirty-first round).
   - On macOS a fork killed once its copy is made (one `clonefile` call,
     whole or nothing) leaves a whole copy that nv did not finish: a
     workspace whose index is a copy's, so every file is read once, and
@@ -844,6 +923,37 @@
   lines of its own is taken for it; one that dropped a line the copy had
   added is not, and the copy is replayed on top, as before.
 
+- While a push is not heard back from, a commit of the workspace's own
+  that the server says it stands at, and that no push of its carried,
+  is taken for where it stands only where the server hands over the
+  ref's history from that position (`GET since/<ref>`), and it begins
+  with that commit, each commit after it stands on the one before, the
+  last is the ref's tip, and each hashes to its id: a fork, which shares
+  the commits made before it, pushed it to this ref. A server that only
+  knows the id cannot do that, nor one that has the commit from a push
+  to another ref (a review of mizchi/newvcs#86). One whose answers about
+  the ref all agree on a lie, `since` with them, still can: the client
+  has nothing but the server's word for which commits a ref holds. The
+  check is one more request, only where such a commit is named, and
+  hands over at most one answer of commits (16 MiB) from there to the
+  tip (thirty-first round).
+- A push not heard back from whose commits a sync has since made again
+  under new ids (settling a clash) is heard back from by `nv push`,
+  which sends it again as it was; `nv sync` finds it only where it
+  landed as it was sent. Until then `restore pushed` is refused, and a
+  sync that stops at a file that cannot be merged says that `nv push`
+  comes first (thirty-first round).
+- A ref begun on history the server was never given (from Git, or from
+  another repository) cannot be taken from the server alone. The way on
+  is a store that has that commit's files: one made by `nv import`, or
+  the store of a workspace that stood on the commit. A new `nv clone` of
+  the other repository is one where the commit is still that ref's tip,
+  and may not be where it is older: a clone holds its ref's files as they
+  are at the tip, and the contents of a file the ref removed since, of
+  1 MiB or more, never come with its commits, so its checkout of that
+  commit is refused for the content (a review of the thirty-first round's
+  pull request). Nothing fetches an older commit's contents on its own.
+
 - What the thirtieth round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):
   - An adoption of one large directory still costs `workerd` about eleven
@@ -869,3 +979,27 @@
   - A repository's name is lowercase, and one made before under letters
     of either case is reached only by that spelling: its other spellings
     are new names, and refused.
+- What the thirty-first round left as it is, on the server (measured on
+  `cf dev`, a 4-core Linux VM shared with two other servers):
+  - Starting a ref on a commit another ref holds copies that ref's
+    spellings of the commit's tree, a row for each path and directory:
+    0.26 s for 100,000 paths on node, 0.7 to 4.7 s on `cf dev`, once for
+    each ref, and the rows are the ref's for as long as it is. A
+    repository of many refs of a large tree holds the tree's rows once
+    for each. Rows a new ref shared with the one it was started from
+    until it changed them would cost a ref what it changed; that was not
+    done.
+  - A push still holds its repository for as long as its own paths
+    take, about 0.1 ms each (100,000 paths in 9.3 s, 300,000 in 30.7
+    s), and a Durable Object's step cannot let others go first
+    inside its transaction. On `cf dev` every repository shares the one
+    thread, and a `refs` of another repository waited 7.8 s behind a
+    push of 100,000 paths; deployed, other repositories' objects are
+    apart, which was not measured.
+  - What a push names is checked before the bucket is written where it
+    costs one question of the repository; what is checked only as the
+    push lands (a name beside one the ref has, a directory whose files
+    are not all here) leaves the pack in the bucket.
+  - `a\b` is one name, beside the directory `a` and its `b`, on the
+    server and on the client, which Windows takes for one path. nv does
+    not run on Windows, and Git on Linux takes both.

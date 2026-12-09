@@ -318,7 +318,7 @@ pub fn unmergeable(why: &str) -> Option<&str> {
   why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
 }
 
-fn cannot_merge(paths: &[String], gone: &[String]) -> String {
+fn cannot_merge(paths: &[String], gone: &[String], unheard: bool) -> String {
   let gone = if gone.is_empty() {
     String::new()
   } else {
@@ -327,8 +327,15 @@ fn cannot_merge(paths: &[String], gone: &[String]) -> String {
       gone.join(", ")
     )
   };
+  // Setting the work aside waits for a push not heard back from: what hears back from it is said
+  // first (thirty-first round: `restore pushed` named the sync, and the sync named it).
+  let first = if unheard {
+    "\nThe last push from here was not heard back from, and nothing is set aside until it is: `nv push <dir>` sends it again and hears back."
+  } else {
+    ""
+  };
   format!(
-    "{CANNOT_MERGE}{}{gone}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}{gone}{first}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
@@ -709,9 +716,17 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
             }
             at = Commit::parents_of(store, &here)?.first().copied();
           }
-          if !sent {
+          // A fork shares the commits made before it, and may have pushed them since: one the
+          // server hands over, whole, was carried by some push, since an id alone does not make the
+          // bytes it names (thirty-first round: a fork pushed the workspace's commit after a push
+          // of the workspace's was killed, and every sync and push of the workspace's was refused
+          // for it from then on). Handed over as this ref's, with the ref's tip standing on it: a
+          // fork may have pushed it to another ref of the repository (a review of
+          // mizchi/newvcs#86: taken from there, it was saved as where the workspace stood, and
+          // the ref's own tip was refused by every sync after).
+          if !sent && !held_by_the_ref(url, name, &id, seq)? {
             return Err(format!(
-              "the server says this workspace stands at {}, a commit of its own that no push of it carried: not taken, and nothing was touched",
+              "the server says this workspace stands at {} (position {seq}) of `{name}`, a commit of its own that no push of it carried, and does not hand it over with the ref's history standing on it: not taken, and nothing was touched. The same command again asks again",
               &hex(&id)[..12]
             ));
           }
@@ -729,6 +744,36 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   Err(format!(
     "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
   ))
+}
+
+/// Whether the ref `name` holds the commit `id` at position `seq`: the server hands over the ref's
+/// history from that position, its first commit is `id`, whole, each after it stands on the one
+/// before, and the last is the ref's tip (as far as one answer of the server's goes, which is where
+/// the ref was then). Each is hashed: a server that only knows the id cannot hand it over. A commit
+/// the repository has from a push to another ref is not one this ref holds.
+fn held_by_the_ref(url: &str, name: &str, id: &Id, seq: u64) -> Result<bool> {
+  let (status, answer) = send(("GET", &format!("{url}/since/{name}?after={}", seq as i64 - 1)), None)?;
+  match status {
+    200 => {}
+    404 => return Ok(false),
+    _ => return Err(not_answered("the ref's history from where it says this workspace stands", status, &answer)),
+  }
+  let Ok(answer) = json(&answer) else { return Ok(false) };
+  let mut below: Option<Id> = None;
+  for step in answer["since"].as_array().into_iter().flatten() {
+    let Ok(at) = id_of(&step["id"]) else { return Ok(false) };
+    let bytes = step["bytes"].as_str().and_then(unhex).filter(|bytes| object_id(Kind::Commit, bytes) == at);
+    let Some(commit) = bytes.and_then(|bytes| Commit::decode(&bytes).ok()) else { return Ok(false) };
+    let stands = match below {
+      None => at == *id && step["seq"].as_u64() == Some(seq),
+      Some(below) => commit.parents.first() == Some(&below),
+    };
+    if !stands {
+      return Ok(false);
+    }
+    below = Some(at);
+  }
+  Ok(below.is_some() && id_of(&answer["tip"]).ok() == below)
 }
 
 /// What the workspace stands on above where it was found on the ref (`at`) is what it made
@@ -1522,6 +1567,17 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
   // object that orders the ref, which could not hold it.
   let by_itself = |id: &Id, bytes: &[u8], done: &mut Pushed| -> Result<()> {
     let (status, answer) = send(("PUT", &format!("{url}/objects/{}", hex(id))), Some(bytes))?;
+    // Not taken now is not refused (thirty-first round: a 503 from storage that failed was said
+    // as a refusal). Nothing of the push was sent yet: the same push again sends it.
+    if status >= 500 {
+      let said = String::from_utf8_lossy(&answer[..answer.len().min(200)]).trim().to_string();
+      let said =
+        serde_json::from_str::<serde_json::Value>(&said).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(said);
+      return Err(format!(
+        "the server could not take a large file now ({status}{}). Nothing was pushed; the same push again sends it",
+        if said.is_empty() { String::new() } else { format!(": {said}") }
+      ));
+    }
     if status != 204 {
       return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
     }
@@ -1783,7 +1839,7 @@ fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::
     first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
   if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
     return Err(format!(
-      "`{name}` was started on top of commit {}, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nImport that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>",
+      "`{name}` was started on top of commit {}, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nSync a workspace of a store that has that history and that commit's files: nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>. History from Git is in a store made with nv import <git-repo> <store>; history taken from another repository is in the store of a workspace that stood on that commit, such as the one that began `{name}` here. A new clone of the other repository holds the files of its ref as they are now, and may lack that commit's.",
       &hex(&parent)[..12],
       hex(&parent)
     ));
@@ -3159,7 +3215,7 @@ fn arrive_from(
         .collect();
       gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });
     }
-    return Err(cannot_merge(&clash, &gone));
+    return Err(cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some()));
   }
   done.merged = merged_published.len() + merges;
 

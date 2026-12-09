@@ -805,15 +805,21 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     common::bounded(&mut command)
   };
   let setup = "git init -q -b main o && cd o && echo 1 > f && git add f && git commit -q -m one && cd .. \
-    && $NV git clone -q o w && cd w && git -C ../o commit -q --allow-empty -m upstream \
+    && $NV git clone -q o w && cd w && git -C ../o commit -q --allow-empty -m upstream && git -C ../o tag up \
     && $NV git switch -q -c side && echo 2 > g && $NV git add g && $NV git commit -q -m two \
     && $NV git switch -q -c ahead && echo 3 > h && $NV git add h && $NV git commit -q -m three \
     && $NV git switch -q main && echo 4 > i && $NV git add i && $NV git commit -q -m four && ln -s f lnk && echo 5 >> f";
   let made = sh(setup, &[]);
   assert!(made.status.success(), "{made:?}");
+  // Each branch by itself, as nv's `log` takes one (a review of the thirty-first round's pull
+  // request: `log --all` was refused, and nothing after the status was compared).
   let state = || {
-    let out =
-      sh("cd w && $NV git status --porcelain && $NV git log --all --format='%H %s' && $NV git tag && $NV git rev-parse origin/main", &[]);
+    let out = sh(
+      "cd w && $NV git status --porcelain && for b in main side ahead origin/main; do $NV git log --format='%H %s' $b || exit 1; done \
+       && $NV git tag && $NV git rev-parse origin/main",
+      &[],
+    );
+    assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
   };
   let before = state();
@@ -859,6 +865,22 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("format.pretty", "oneline"), "log -1"),
     (("color.ui", "always"), "diff"),
     (("color.status", "always"), "status"),
+    // Thirty-first round: each was read as though it were not set.
+    (("merge.renormalize", "true"), "merge -q --no-edit side"),
+    // A pull whose merge is refused leaves origin's branches where they were (a review of the
+    // thirty-first round's pull request: `origin/main` had moved), and takes back origin's tag
+    // `up`, which its fetch made to say it.
+    (("merge.renormalize", "true"), "pull -q --no-rebase"),
+    (("commit.gpgSign", "true"), "pull --no-rebase"),
+    (("core.ignoreStat", "true"), "add f"),
+    (("core.ignoreStat", "true"), "status"),
+    (("attr.tree", "HEAD"), "add f"),
+    (("attr.tree", "HEAD"), "diff"),
+    (("blame.date", "short"), "blame HEAD -- f"),
+    (("blame.showRoot", "true"), "blame HEAD -- f"),
+    (("branch.autoSetupMerge", "always"), "branch made"),
+    (("branch.autoSetupMerge", "inherit"), "switch -q -c made"),
+    (("core.sparseCheckout", "true"), "status"),
   ]
   .into_iter()
   // Only a file system that tells case apart has nv refuse core.ignoreCase.
@@ -870,6 +892,17 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(config.0), "{config:?} {command}: {said}");
     assert_eq!(state(), before, "{config:?} {command} changed something");
   }
+  // Below the top, diff.relative has Git show only what is below (thirty-first round).
+  let below = sh("cd w && mkdir -p below && cd below && $NV git diff --stat", &[("diff.relative", "true")]);
+  let said = String::from_utf8_lossy(&below.stderr);
+  assert!(below.status.code() == Some(125) && said.contains("diff.relative"), "{said}");
+  assert_eq!(state(), before, "diff.relative changed something");
+  // A message that reads as an option is a message, and quiets nothing (a review of the
+  // thirty-first round's pull request: `commit -m -q` was taken for a quiet commit).
+  let below = sh("cd w/below && $NV git commit -a -m -q", &[("diff.relative", "true")]);
+  let said = String::from_utf8_lossy(&below.stderr);
+  assert!(below.status.code() == Some(125) && said.contains("diff.relative"), "{said}");
+  assert_eq!(state(), before, "diff.relative changed something");
   // Git colours and decorates what it prints for the pager it started, which it tells by
   // GIT_PAGER_IN_USE (thirtieth round: nv printed it plain).
   for (command, config) in [
@@ -909,6 +942,9 @@ fn configuration_nv_does_not_speak_is_refused_with_nothing_changed() {
   // `-a` asks for an annotated tag, which Git does not sign under tag.forceSignAnnotated.
   let annotated = sh("cd w && $NV git tag -a -m x v2 && $NV git cat-file -t v2", &[("tag.forceSignAnnotated", "true")]);
   assert_eq!(String::from_utf8_lossy(&annotated.stdout), "tag\n", "{annotated:?}");
+  // A quiet commit below the top says nothing of what it changed, whatever diff.relative says.
+  let quiet = sh("cd w/below && $NV git commit -qam quiet && $NV git log -1 --format=%s", &[("diff.relative", "true")]);
+  assert_eq!(String::from_utf8_lossy(&quiet.stdout), "quiet\n", "{quiet:?}");
 }
 
 /// Variables of Git's that change which index or which files a command takes, refused where they
@@ -957,6 +993,10 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     (("GIT_ICASE_PATHSPECS", "1"), "add G.C"),
     (("GIT_DIFF_OPTS", "-u1"), "diff"),
     (("GIT_EXTERNAL_DIFF", "echo"), "diff"),
+    (("GIT_ATTR_SOURCE", "HEAD"), "add f"),
+    (("GIT_ATTR_SOURCE", "HEAD"), "status"),
+    // From the repository being made, as Git looks: `../made/../w` is `w`.
+    (("GIT_TEMPLATE_DIR", "../w"), "init -q ../made"),
   ] {
     let out = sh(&format!("cd w && $NV git {command}"), &[var]);
     let said = String::from_utf8_lossy(&out.stderr);
@@ -964,9 +1004,86 @@ fn environment_nv_does_not_speak_is_refused_with_nothing_changed() {
     assert!(said.contains("not supported") && said.contains(var.0), "{var:?} {command}: {said}");
     assert_eq!(state(), before, "{var:?} {command} changed something");
   }
+  assert!(!dir.join("made").exists(), "a refused init made the repository");
+  // A relative template is looked for from the repository `init` makes, and from where `clone`
+  // is run, as Git 2.43 looks (a review of the thirty-first round's pull request: `init` looked
+  // from where it was run).
+  let inside = sh(
+    "mkdir -p made/templates/hooks && echo x > made/templates/hooks/pre-commit && $NV git init -q made",
+    &[("GIT_TEMPLATE_DIR", "templates")],
+  );
+  let said = String::from_utf8_lossy(&inside.stderr);
+  assert_eq!(inside.status.code(), Some(125), "{said}");
+  assert!(said.contains("GIT_TEMPLATE_DIR") && !dir.join("made/.nv").exists(), "{said}");
+  let outside =
+    sh("mkdir -p templates/hooks && echo x > templates/hooks/pre-commit && $NV git init -q other", &[("GIT_TEMPLATE_DIR", "templates")]);
+  let said = String::from_utf8_lossy(&outside.stderr);
+  assert!(outside.status.success() && said.contains("warning: templates not found in templates"), "{said}");
+  // The repository made is empty when Git copies from it.
+  let itself = sh("cd w && $NV git init -q ../itself", &[("GIT_TEMPLATE_DIR", ".")]);
+  assert!(itself.status.success() && itself.stderr.is_empty(), "{itself:?}");
+  // A `..` after a link is the link's parent, as the file system has it, whether the template is
+  // named whole or from the repository not yet made: Git 2.43 copies the hook of `elsewhere`
+  // through both (a review of the thirty-first round's pull request: `base/templates` was looked at).
+  let linked = sh(
+    "mkdir -p base elsewhere/target elsewhere/templates/hooks && echo x > elsewhere/templates/hooks/pre-commit && ln -s ../elsewhere/target base/alias",
+    &[],
+  );
+  assert!(linked.status.success(), "{linked:?}");
+  let whole = format!("{}/base/alias/../templates", dir.display());
+  for (template, made) in [(whole.as_str(), "through-whole"), ("../base/alias/../templates", "through-made")] {
+    let out = sh(&format!("$NV git init -q {made}"), &[("GIT_TEMPLATE_DIR", template)]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{template}: {said}");
+    assert!(said.contains("GIT_TEMPLATE_DIR") && !dir.join(made).join(".nv").exists(), "{template}: {said}");
+  }
+  let cloned = sh("$NV git clone -q w copied", &[("GIT_TEMPLATE_DIR", "templates")]);
+  let said = String::from_utf8_lossy(&cloned.stderr);
+  assert!(cloned.status.code() == Some(125) && said.contains("GIT_TEMPLATE_DIR"), "{said}");
   // A path with nothing a pattern has means the same to every reading of it.
   let literal = sh("cd w && $NV git add g.c && $NV git status --porcelain", &[("GIT_LITERAL_PATHSPECS", "1")]);
   assert_eq!(String::from_utf8_lossy(&literal.stdout), " M f\nA  g.c\n", "{literal:?}");
+}
+
+/// A command refused writes nothing first: not the merged files of a merge refused for a
+/// conflict nv does not settle as Git, or because Git would record the conflict (`rerere`), or
+/// for a change here in the way of a file it merged cleanly (a review of the thirty-first round's
+/// pull request), and not the note of which directory the index is about (thirty-first round:
+/// the store grew, and `.nv/index.root` appeared, under refusals).
+#[test]
+fn a_refused_merge_or_removal_writes_nothing() {
+  let sh = nv_sh("refused-writes-nothing");
+  // `shasum`, which macOS has as Linux does, where it may have no `sha1sum`.
+  let snap = "find .nv -type f ! -name lock | LC_ALL=C sort | xargs shasum";
+  let (code, said) = sh(&format!(
+    r#"set -e
+$NV git init -q -b main w && cd w
+printf '1\n2\n3\n' > a && echo s > x && $NV git add a x && $NV git commit -q -m base
+$NV git checkout -q -b g && printf '1\n2\nG\n' > a && $NV git commit -q -a -m g
+$NV git checkout -q -b h main && echo h > y && $NV git add y && $NV git commit -q -m h
+$NV git checkout -q main && printf 'M\n2\nC\n' > a && echo m > y && $NV git add -A && $NV git commit -q -m m
+{snap} > ../before
+set +e
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=rerere.enabled GIT_CONFIG_VALUE_0=true $NV git merge g; echo "rerere $?"
+$NV git merge h; echo "add/add $?"
+{snap} > ../after && cmp ../before ../after && echo "store as it was"
+cd .. && $NV git init -q -b main k && cd k
+printf '1\n2\n3\n4\n5\n' > a && echo s > x && $NV git add a x && $NV git commit -q -m base
+$NV git checkout -q -b k && printf '1\n2\n3\n4\nK\n' > a && echo k > x && $NV git commit -q -a -m k
+$NV git checkout -q main && printf 'M\n2\n3\n4\n5\n' > a && $NV git commit -q -a -m m && echo here > x
+{snap} > ../before
+$NV git merge k; echo "in the way $?"
+{snap} > ../after && cmp ../before ../after && echo "store as it was, merged or not"
+cd .. && $NV git init -q -b main e && cd e && echo a > a && ls -a .nv > ../listed
+$NV git rm --cached -r a '*star'; echo "rm $?"
+ls -a .nv | grep -vx lock | cmp - ../listed && echo "nothing noted"
+"#
+  ));
+  assert_eq!(code, Some(0), "{said}");
+  for line in ["rerere 125", "add/add 125", "store as it was", "in the way 2", "store as it was, merged or not", "rm 125", "nothing noted"]
+  {
+    assert!(said.lines().any(|l| l == line), "{line}: {said}");
+  }
 }
 
 /// What `add` read a file as vouches for it at the commit only in the boot of the machine it was
@@ -1046,4 +1163,159 @@ fn a_commit_all_refused_for_its_message_leaves_what_add_read_as_it_was() {
   assert!(said.contains("a NUL byte in commit log message not allowed"), "{said}");
   assert_eq!(std::fs::read(dir.join(".nv/git-read-as")).unwrap_or_default(), read_as, "what add read is as it was");
   assert_eq!(sh("$NV git status --porcelain").1, "M  a.txt\n M b.txt\n");
+}
+
+/// What Git 2.56 says where Git 2.43 says otherwise, held here where the Git beside the cases may
+/// be 2.43 and cases 122 and 152 are passed over (as the macOS CI's Git 2.56.1 printed it for the
+/// thirty-first round's cases 155 and 156): a boundary left blank by `blame` keeps no column for a
+/// `^`, and a `branch` that lists branches reads no `core.maxTreeDepth`, where `status` dies of it.
+#[test]
+fn what_git_2_56_says_is_said_beside_an_older_git() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("as-git-2-56");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+      ("GIT_CONFIG_GLOBAL", "/dev/null"),
+      ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && printf 'a\\nb\\n' > f && $NV git add f && $NV git commit -q -m one && printf 'a\\nB\\n' > f && $NV git commit -q -a -m two",
+  );
+  assert_eq!(code, 0, "{said}");
+  let id = sh("$NV git rev-parse --short HEAD").1;
+  let (code, said) = sh("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=blame.blankBoundary GIT_CONFIG_VALUE_0=true $NV git blame f | cut -c1-9");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, format!("        (\n{} (\n", id.trim()), "a blank boundary is as wide as the ids, which are seven wide");
+  let given = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.maxTreeDepth GIT_CONFIG_VALUE_0=true";
+  assert_eq!(sh(&format!("{given} $NV git branch")), (0, "* main\n".to_string()));
+  let (code, said) = sh(&format!("{given} $NV git status --short"));
+  assert_eq!((code, said.as_str()), (128, "fatal: bad numeric config value 'true' for 'core.maxtreedepth': invalid unit\n"));
+}
+
+/// A tag a fetch takes is said to be new only where the fetch made it (a review of the
+/// thirty-first round's pull request: the line was said before the tag was written, and the write
+/// went over a tag made in the meantime by another workspace on the store). Here the tag is made
+/// between the fetch's look and its write, as the other workspace would make it.
+#[test]
+fn a_fetch_says_a_tag_is_new_only_where_it_made_it() {
+  let sh = nv_sh("fetch-tag-made-between");
+  let (code, said) = sh(
+    r#"set -e
+git init -q -b main up && cd up && echo a > f && git add f && git commit -q -m one && cd ..
+$NV git clone -q up w
+(cd up && echo b >> f && git commit -q -a -m two && git tag later && git tag other)
+cd w
+(NV_PAUSE_AT=fetch-tags-looked $NV git fetch 2> ../fetched) & sleep 1
+mkdir -p .nv/store/refs/tags && cp .nv/store/refs/heads/main .nv/store/refs/tags/later
+wait
+cat ../fetched
+echo "later is $($NV git log -1 --format=%s later)"
+echo "other is $($NV git log -1 --format=%s other)"
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("later is one"), "the tag made here stays: {said}");
+  assert!(said.contains("other is two"), "{said}");
+  assert!(!said.lines().any(|l| l.contains("[new tag]") && l.contains("later")), "a tag the fetch did not make is not said: {said}");
+  assert!(said.lines().any(|l| l.contains("[new tag]") && l.contains("other")), "{said}");
+}
+
+/// `checkout -b` in the middle of a merge leaves the merge behind, as Git 2.43 does, only once
+/// it has made the branch and HEAD is on it (a review of the thirty-first round's pull request:
+/// the merge was forgotten first, and a branch made by another workspace in between left HEAD
+/// where it was with no merge under way). Here the branch is made between the look and the write.
+#[test]
+fn a_checkout_b_that_loses_the_race_keeps_the_merge() {
+  let sh = nv_sh("checkout-b-in-a-merge-race");
+  let (code, said) = sh(
+    r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git checkout -q -b side && echo s > f && $NV git commit -q -a -m side
+$NV git checkout -q main && echo m > f && $NV git commit -q -a -m main
+$NV git merge -q side > /dev/null 2>&1 || true
+test -f .nv/git-merge
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
+cp .nv/store/refs/heads/main .nv/store/refs/heads/new
+wait
+cat .nv/checkout-said
+echo "head $(cat .nv/git-head)"
+test -f .nv/git-merge && echo "still merging"
+$NV git merge --abort && echo aborted
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{said}");
+  assert!(said.contains("head ref: main"), "HEAD stays where it was: {said}");
+  assert!(said.contains("still merging") && said.contains("aborted"), "the merge is still under way: {said}");
+}
+
+/// `checkout -b <name> <start>` from a commit other than HEAD says the branch exists where
+/// another workspace made it since the look, at that commit or another, as Git says of any
+/// branch there: and moves no file and not HEAD (a review of the thirty-first round's pull
+/// request: one made at the same commit was taken for its own, and one made elsewhere was found
+/// once the files and HEAD had moved onto it).
+#[test]
+fn a_checkout_b_from_elsewhere_that_loses_the_race_moves_nothing() {
+  for (competitor, dir) in [("start", "checkout-b-race-same"), ("main", "checkout-b-race-other")] {
+    let sh = nv_sh(dir);
+    let (code, said) = sh(&format!(
+      r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git branch start && echo b > f && $NV git commit -q -a -m two
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout -b new start > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
+cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
+wait
+cat .nv/checkout-said
+echo "head $(cat .nv/git-head)"
+echo "f is $(cat f)"
+"#
+    ));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{competitor}: {said}");
+    assert!(said.contains("head ref: main"), "{competitor}: HEAD stays where it was: {said}");
+    assert!(said.contains("f is b"), "{competitor}: no file moved: {said}");
+  }
+}
+
+/// `checkout NAME` where only origin has NAME makes the branch, following origin's. One another
+/// workspace on the store made under that name since the look, at origin's commit or another,
+/// is not written over and not taken for this one's: HEAD and the files stay.
+#[test]
+fn a_checkout_of_origins_branch_that_loses_the_race_moves_nothing() {
+  for (competitor, dir) in [("start", "checkout-origin-race-same"), ("main", "checkout-origin-race-other")] {
+    let sh = nv_sh(dir);
+    let (code, said) = sh(&format!(
+      r#"set -e
+$NV git init -q -b main && echo a > f && $NV git add f && $NV git commit -q -m one
+$NV git branch start && echo b > f && $NV git commit -q -a -m two
+mkdir -p .nv/store/refs/remotes/origin && cp .nv/store/refs/heads/start .nv/store/refs/remotes/origin/new
+(set +e; NV_PAUSE_AT=branch-looked $NV git checkout new > .nv/checkout-said 2>&1; echo "exit $?" >> .nv/checkout-said) & sleep 1
+cp .nv/store/refs/heads/{competitor} .nv/store/refs/heads/new
+wait
+cat .nv/checkout-said
+echo "head $(cat .nv/git-head)"
+echo "new at $(cat .nv/store/refs/heads/new)"
+echo "{competitor} at $(cat .nv/store/refs/heads/{competitor})"
+echo "f is $(cat f)"
+"#
+    ));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("fatal: a branch named 'new' already exists\nexit 128"), "{competitor}: {said}");
+    assert!(said.contains("head ref: main"), "{competitor}: HEAD stays where it was: {said}");
+    assert!(said.contains("f is b"), "{competitor}: no file moved: {said}");
+    let at = |line: &str| said.lines().find_map(|l| l.strip_prefix(line)).map(str::to_string);
+    assert_eq!(at("new at "), at(&format!("{competitor} at ")), "{competitor}: the other workspace's branch stays: {said}");
+  }
 }

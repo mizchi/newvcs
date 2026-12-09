@@ -636,3 +636,21 @@ The first version of the change made `blame` a third to a half slower
 (99–103 ms to 129–151 ms in the same runs): it split each version into lines four times, and splitting was
 44% of the instructions (callgrind). Splitting once with `memchr` and
 handing the lines to the diff that leaves out the tail put it back.
+
+## Status after snapshots, writing nothing to the store
+
+Until the thirty-first round, the first `nv status` after a snapshot
+appended the snapshot's trees and roots to the store, and every later one
+read them back. A command that only looks now writes nothing there, and
+works the trees out again each time. Measured beside Git on a generated
+tree of 10,000 files in 200 directories, after 30 snapshots of one file
+each, on a 4-core Linux VM busy with other work, release builds, means of
+20 runs after one to warm up:
+
+| | before | after |
+| --- | --- | --- |
+| `nv status` | 43.4 ms | 42.8 ms |
+| `nv status --unrecorded` | 45.0 ms | 31.6 ms |
+
+Working out 30 snapshots' trees is lost in the walk of 10,000 files. The
+`--unrecorded` line was not looked into further.
