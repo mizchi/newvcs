@@ -1,0 +1,162 @@
+// A ref started on a commit, through the Worker itself, on the node stand-in of a Durable Object
+// (`test/durable.ts`).
+//
+// Thirty-first round: a ref's first push was checked against nothing. `readme`, refused on `main`
+// beside `README`, landed as the first commit of a new ref on `main`'s tip, and the ref then held
+// both; and pushes after it were checked only against what the ref itself had added (`SRC/b.c`
+// beside the `src/a.c` it was started with, and the removal of a path it never held).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { blake3 } from "@noble/hashes/blake3.js";
+import { blobIdOf, encode, idOf, type Commit } from "../src/commit.ts";
+import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
+
+registerWorkerd();
+const { Repo } = await import("../src/repo.ts");
+const worker = (await import("../src/index.ts")).default;
+
+const KEY = "refs-test-key-not-a-secret";
+const objects = new Map<string, object>();
+const env = {
+  NV_ADMIN: KEY,
+  OBJECTS: bucket(),
+  REPO: {
+    idFromName: (name: string) => name,
+    get(name: string) {
+      let held = objects.get(name);
+      if (!held) {
+        held = stub(new Repo({ storage: storage() } as never, {} as never));
+        objects.set(name, held);
+      }
+      return held;
+    },
+  },
+};
+
+const text = (s: string) => new TextEncoder().encode(s);
+const u32 = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
+const joined = (parts: Uint8Array[]) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+};
+const frame = (parts: Uint8Array[]) => joined(parts.flatMap((p) => [u32(p.length), p]));
+let n = 0;
+let repos = 0;
+const fresh = () => `t/refs-${++repos}`;
+/// A commit of `changes` (a path and its text, or null to remove it) on `parent`.
+function commit(parent: Uint8Array | null, changes: [string, string | null][]): Uint8Array {
+  n += 1;
+  const rest = text(`author t <t@example.com> ${n} +0000\ncommitter t <t@example.com> ${n} +0000\n\nm${n}\n`);
+  const list: Commit["changes"] = changes.map(([path, body]) => ({ path: text(path), entry: body === null ? null : { mode: 0o100644, id: blobIdOf(text(body)) } }));
+  return encode({ parents: parent ? [parent] : [], rest, changes: list });
+}
+const call = (path: string, init: RequestInit = {}) =>
+  worker.fetch(new Request(`http://server/${path}`, { ...init, headers: { authorization: `Bearer ${KEY}` } }) as never, env as never) as Promise<Response>;
+type Answer = { status?: string; error?: string; commit?: string };
+/// Push `commits` to `ref`, with the texts they name.
+async function push(repo: string, ref: string, commits: Uint8Array[], bodies: string[]): Promise<{ status: number; answer: Answer }> {
+  const parts = [...commits, ...bodies.map((b) => joined([Uint8Array.of(0), text(b)]))];
+  const response = await call(`${repo}/push/${ref}?commits=${commits.length}&z=1`, { method: "POST", body: frame(parts) });
+  return { status: response.status, answer: (await response.json()) as Answer };
+}
+const landed = async (repo: string, ref: string, commits: Uint8Array[], bodies: string[]) => {
+  const pushed = await push(repo, ref, commits, bodies);
+  assert.equal(pushed.status, 200, `${ref}: ${JSON.stringify(pushed.answer)}`);
+  return Uint8Array.from(Buffer.from(pushed.answer.commit!, "hex"));
+};
+const tipOf = async (repo: string, ref: string) => Uint8Array.from(Buffer.from(((await (await call(`${repo}/refs/${ref}`)).json()) as { tip: string }).tip, "hex"));
+const refused = async (repo: string, ref: string, commits: Uint8Array[], bodies: string[], why: RegExp, what: string) => {
+  const pushed = await push(repo, ref, commits, bodies);
+  assert.equal(pushed.status, 400, `${what} was taken: ${JSON.stringify(pushed.answer)}`);
+  assert.match(pushed.answer.error ?? "", why, what);
+};
+
+test("a ref started on a commit holds what the commit holds, and is checked against it", async () => {
+  const repo = fresh();
+  const tip = await landed(repo, "main", [commit(null, [["README", "r\n"], ["src/a.c", "a\n"]])], ["r\n", "a\n"]);
+  // On `main` itself, and as the first commit of a ref started on `main`'s tip: refused alike.
+  await refused(repo, "main", [commit(tip, [["readme", "d\n"]])], ["d\n"], /`README`, which macOS and Windows take for `readme`/, "`readme` beside `README` on main");
+  await refused(repo, "feat", [commit(tip, [["readme", "d\n"]])], ["d\n"], /`README`, which macOS and Windows take for `readme`/, "`readme` beside `README` as a new ref's first commit");
+  assert.equal((await call(`${repo}/refs/feat`)).status, 404, "the ref was started by a push that was refused");
+  // A ref started so, and then pushed to: what it was started on is what it holds.
+  const notes = await landed(repo, "feat2", [commit(tip, [["notes", "n\n"]])], ["n\n"]);
+  await refused(repo, "feat2", [commit(notes, [["SRC/b.c", "b\n"]])], ["b\n"], /`src`, which macOS and Windows take for `SRC`/, "`SRC/b.c` beside `src/a.c`");
+  await refused(repo, "feat2", [commit(notes, [["never", null]])], [], /removes `never`, which the ref does not have/, "the removal of a path the ref never held");
+  await refused(repo, "feat2", [commit(notes, [["readme", null]])], [], /`README`, which macOS and Windows take for `readme`/, "the removal of `readme` where the ref holds `README`");
+  const gone = await landed(repo, "feat2", [commit(notes, [["README", null]])], []);
+  // Once it is gone from the ref, the other spelling may come; on `main`, which still has it, not.
+  await landed(repo, "feat2", [commit(gone, [["readme", "d\n"]])], ["d\n"]);
+  await refused(repo, "main", [commit(tip, [["readme", "d\n"]])], ["d\n"], /`README`/, "`readme` on main, after a ref started on it removed `README`");
+});
+
+test("a ref is started on a commit one of the repository's refs has, on history the server was never given, or on nothing", async () => {
+  const repo = fresh();
+  const other = fresh();
+  const theirs = await landed(other, "main", [commit(null, [["x", "x\n"]])], ["x\n"]);
+  await landed(repo, "main", [commit(null, [["c", "1\n"]])], ["1\n"]);
+  // History the server was never given (a workspace's commits imported from Git), or another
+  // repository's, which knowing the id of is not having: the ref begins on it, as `nv push` says,
+  // and nobody without that history can take the ref (`nv clone` is refused).
+  for (const [ref, parent] of [
+    ["imported", new Uint8Array(32).fill(0xab)],
+    ["foreign", theirs],
+  ] as const) {
+    await landed(repo, ref, [commit(parent, [["g", "g\n"]])], ["g\n"]);
+    assert.equal((await call(`${repo}/commits/${Buffer.from(parent).toString("hex")}`)).status, 404, "the commit it begins on is not handed out");
+  }
+  // A commit kept aside, refused for a clash, is on no ref: nothing says what its tree is.
+  const base = await tipOf(repo, "main");
+  await landed(repo, "main", [commit(base, [["c", "2\n"]])], ["2\n"]);
+  const aside = commit(base, [["c", "3\n"]]);
+  assert.equal((await push(repo, "main", [aside], ["3\n"])).answer.status, "conflict");
+  await refused(repo, "on-aside", [commit(idOf(aside), [["z", "z\n"]])], ["z\n"], /on none of its refs/, "a ref started on a commit kept aside");
+  assert.equal((await call(`${repo}/refs/on-aside`)).status, 404);
+  // The commit itself starts one, on what it was made on.
+  await landed(repo, "on-aside", [aside], ["3\n"]);
+  // And from nothing, as ever; a removal there is of nothing it holds.
+  await refused(repo, "fresh", [commit(null, [["zz", null]])], [], /removes `zz`, which the ref does not have/, "a removal on a ref started from nothing");
+});
+
+test("a ref started on a commit the other ref has since gone past holds that commit's tree, not the other's tip", async () => {
+  const repo = fresh();
+  const t1 = await landed(repo, "main", [commit(null, [["README", "r\n"], ["docs/a", "a\n"], ["keep/k", "k\n"]])], ["r\n", "a\n", "k\n"]);
+  // After t1, `main` renames `README` to `Readme`, removes `docs`, and adds `Lib/x`.
+  await landed(repo, "main", [commit(t1, [["README", null], ["Readme", "r\n"]])], ["r\n"]);
+  await landed(repo, "main", [commit(await tipOf(repo, "main"), [["docs/a", null], ["Lib/x", "x\n"]])], ["x\n"]);
+  // `old` starts on t1: it has `README`, `docs/a` and `keep/k`; not `Readme`, nor `Lib`.
+  const o1 = await landed(repo, "old", [commit(t1, [["o", "o\n"]])], ["o\n"]);
+  await refused(repo, "old", [commit(o1, [["readme", "x\n"]])], ["x\n"], /`README`/, "`readme` beside the `README` of t1");
+  await refused(repo, "old", [commit(o1, [["DOCS/b", "x\n"]])], ["x\n"], /`docs`/, "`DOCS/b` beside the `docs/a` of t1");
+  await refused(repo, "old", [commit(o1, [["Readme", null]])], [], /`README`/, "the removal of `Readme`, which t1 has as `README`");
+  await refused(repo, "old", [commit(o1, [["Lib/x", null]])], [], /removes `Lib\/x`, which the ref does not have/, "the removal of `Lib/x`, which t1 does not have");
+  const o2 = await landed(repo, "old", [commit(o1, [["lib/y", "y\n"]])], ["y\n"]);
+  const o3 = await landed(repo, "old", [commit(o2, [["docs/a", null]])], []);
+  // Its `docs` gone, the other spelling may come.
+  await landed(repo, "old", [commit(o3, [["Docs/c", "c\n"]])], ["c\n"]);
+  // And a ref started on that ref's commit holds what that one did there: through two refs.
+  const deeper = await landed(repo, "older", [commit(o2, [["p", "p\n"]])], ["p\n"]);
+  await refused(repo, "older", [commit(deeper, [["LIB/z", "z\n"]])], ["z\n"], /`lib`/, "`LIB/z` beside the `lib/y` of old");
+  await refused(repo, "older", [commit(deeper, [["readme", "z\n"]])], ["z\n"], /`README`/, "`readme` beside the `README` of t1, through old");
+  await refused(repo, "older", [commit(deeper, [["Docs/z", "z\n"]])], ["z\n"], /`docs`/, "`Docs/z` beside the `docs/a` of t1, which old removed after");
+  await landed(repo, "older", [commit(deeper, [["docs/a", null], ["keep/k", null]])], []);
+});
+
+test("a ref started on a commit with a directory set whole holds what is below it", async () => {
+  const blob = (s: string) => blobIdOf(text(s));
+  const tree = (entries: [string, number, Uint8Array][]) => joined(entries.flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));
+  const treeId = (bytes: Uint8Array) => blake3(joined([Uint8Array.of(2), bytes]));
+  const s = tree([["r", 0o100644, blob("r\n")]]);
+  const top = tree([["s", 0o40000, treeId(s)]]);
+  const repo = fresh();
+  assert.equal((await call(`${repo}/adopt/trees`, { method: "POST", body: frame([s, top]) })).status, 200);
+  const link = encode({ parents: [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nlink\n"), changes: [{ path: text("d"), entry: { mode: 0o40000, id: treeId(top) } }] });
+  const t1 = await landed(repo, "main", [link], ["r\n"]);
+  // `main` then changes what is below the directory, file by file.
+  await landed(repo, "main", [commit(t1, [["d/s/r", null], ["d/s/R2", "2\n"]])], ["2\n"]);
+  const b1 = await landed(repo, "branch", [commit(t1, [["b", "b\n"]])], ["b\n"]);
+  await refused(repo, "branch", [commit(b1, [["d/s/R", "x\n"]])], ["x\n"], /`d\/s\/r`/, "`d/s/R` beside the linked `d/s/r`");
+  await refused(repo, "branch", [commit(b1, [["d/s/R2", null]])], [], /removes `d\/s\/R2`, which the ref does not have/, "the removal of what main added after");
+  await landed(repo, "branch", [commit(b1, [["d/s/r", null], ["d/s/r2", "2\n"]])], ["2\n"]);
+});

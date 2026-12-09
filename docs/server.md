@@ -87,9 +87,13 @@ laptop before c877c8e, and on the 4-core Linux VM at bda1d0b, each under
 | Paths changed by the commit, a content each (laptop) | 4.3 ms | 4.7 ms | 11.3 ms | 74.3 ms | 328 ms |
 | Commits the writer's base is behind the tip (VM) | 33.5 ms | 35.0 ms | 31.2 ms | 33.8 ms | 28.1 ms |
 | Paths changed by the commit, a content each (VM) | 26.1 ms | 33.6 ms | 113 ms | 427 ms | 2,090 ms |
+| The same, at cdaf26d (thirty-first round) | 25.6 ms | 25.2 ms | 46.7 ms | 225 ms | 1,718 ms |
 
 On the VM, 64 writers pushed 107 times a second to one repository, 109 to
-eight of eight writers each, and 112 to 64 of one each.
+eight of eight writers each, and 112 to 64 of one each. At cdaf26d, with
+two other servers on the VM, they were 30 to 90 pushes a second from one
+run to the next, and 43 to 87 with the Worker before it (six runs each);
+the spread hides any difference between the two.
 
 Since the server merges `merge=union` paths, it also keeps every change to
 every path (`path_index`, a row beside the one it had), to check what a push
@@ -297,7 +301,10 @@ reads anything else of the request.
   random bytes, said once in the answer and kept on the server only as
   their SHA-256, under the label. `nv keys <url>` lists labels and what
   each may do; `nv revoke <url> <label>` takes one back, and the next
-  request with it is refused; granting a label again replaces its key.
+  request with it is refused; granting a label again replaces its key,
+  and the key it replaced is taken back with it, as by `revoke`: that is
+  how a key is changed without its label (asked of the thirty-first
+  round, and kept).
   A key opens nothing in a repository it was not given. A key has one
   label in a repository: granting it under a second is refused (409,
   naming the first), as the second took the first's place and the first
@@ -535,7 +542,10 @@ What the fifteenth round's server reviewer asked to have written down:
   not a file system takes it so; two names of one ref are compared only
   as file systems compare them. A backslash, a `:` stream, and NTFS's
   reserved names (`CON`, `NUL`, `COM1`) are taken: nv does not run on
-  Windows, and Git takes them.
+  Windows, and Git takes them. So `a\b` is one name beside the directory
+  `a` and its `b`, on the server as on the client (`manifest::fold_name`
+  folds no `\` either); the thirty-first round asked, and both were left
+  as they are.
 - **Names of refs.** A ref is started beside the others only where Git's
   loose refs could hold both on a file system that folds case: not where
   one name is a directory of the other's (`feat` and `feat/x`), nor where
@@ -802,3 +812,87 @@ What the fifteenth round's server reviewer asked to have written down:
   (medians of three, alternated), with the same memory. Letting others
   go first inside the Worker's own loops as well cost 11% more memory,
   and was left out.
+- **A ref is started on a commit one of the repository's refs has, and
+  holds what that commit holds.** Its first push is checked against that
+  commit's tree, and so is every push after it: a name beside one the
+  commit has that a file system folding case takes for it is refused,
+  and so is the removal of a path it does not have. Before (thirty-first
+  round), a new ref held only what its own pushes had added: `readme`,
+  refused on `main` beside `README`, landed as the first commit of a ref
+  started on `main`'s tip, and the ref then held both. The spellings the
+  ref the commit is on held at that commit are copied to the new ref, as
+  they were there and then (a path the other ref changed since is spelled
+  again from what it was at that commit, through every ref it was started
+  on in turn). That is the one push whose cost is the tree's and not the
+  push's: starting a ref on a commit of 100,000 paths takes 0.26 s on
+  node and 0.7 to 4.7 s on `cf dev` (a 4-core Linux VM shared with other
+  servers; the next push to it is 1 ms on node), and the ref keeps rows
+  of its own for every path, as `main` does. A ref started on a commit
+  the server was never given (history imported from Git) begins on
+  history from elsewhere and is checked from its first push on, as
+  before; one started on a commit the repository has on none of its refs
+  (a push kept aside as a conflict), whose tree nothing here says, is
+  refused (400), and that commit itself may start it.
+- **A push costs each name on its way once.** The directories a push
+  names are numbered once each, folded once each, looked up a hundred at
+  a time, and what changed is written a hundred rows to a statement; each
+  content and each directory named is looked up once, however many paths
+  name it. Before (thirty-first round) each path spelled each directory
+  above it again, a statement each, and a content named by 50,000 paths
+  was looked up 50,000 times. On `cf dev` (a 4-core Linux VM shared with
+  two other servers):
+
+  | Push | Before | After |
+  | --- | ---: | ---: |
+  | 200 paths, each 50 / 100 / 200 / 400 / 500 directories deep (ms a path) | 4.6 / 5.7 / 10.8 / 30.7 / 45.2 | 0.5 / 0.5 / 0.6 / 1.1 / 1.8 |
+  | 2,000 paths 500 deep in directories they share (2 MB) | 81.5 s | 3.4 s |
+  | a `refs` of another repository meanwhile | 81.5 s | 2.9 s |
+  | `workerd`'s peak over what it held before | +95 MB | +92 MB |
+  | 10,000 paths in 100 directories | 3.03 s | 0.75 s |
+  | 100,000 | 34.5 s | 9.3 s |
+  | 300,000 (15 MB) | 91.6 s | 30.7 s |
+
+  A test counts the statements: 500 paths 200 deep took 104,223 and
+  take 70; 10,000 paths in 100 directories took 90,123 and take 751. On
+  node, 100,000 paths are decoded in 0.8 to 1.4 s and landed in 4.9 to
+  7.4 s, nearly a third of it garbage collection
+  (`server/test/push-bench.ts`). On `cf dev` the repositories and the
+  Worker share one thread, and a push holds the others for as long as
+  its repository's step takes.
+- **The directories a push names come to 16 MiB of paths at most**, each
+  directory counted once in each commit that names it (413, before the
+  repository is asked anything). The repository keeps a row for each, and
+  a path 1,000 bytes long, 500 directories deep, each its own, names
+  250 KB of them: 200 such paths, a push of 209 KB, were 50 MB of
+  directory paths and held the repository 4.8 s on `cf dev` (thirty-first
+  round). 60 of them, just under the bound, take 1.75 s. A tree of 91,497
+  files in 9,219 directories (`/usr` of that VM) names 352 KiB. The Worker
+  lets other requests go first after each megabyte of commits it decodes,
+  as it does after each it hashes.
+- **Storage that fails is a 503**, with `Retry-After: 1`: a call to the
+  bucket that fails, and an error the repository's storage marks
+  `retryable` or `overloaded`, as Durable Objects mark theirs. Before
+  (thirty-first round), a write to the bucket that failed was answered
+  `400 put: Unspecified error (0)`, a refusal. nv's client takes any 5xx
+  to a push as no answer: the push may have landed or not, and the next
+  push asks which; to the write of a large file ahead of a push, as a
+  file not taken now, and nothing pushed.
+- **A push is written to the bucket last.** What the repository is to
+  have already (each directory set whole, handed over before; each
+  content named and not sent, held; no file named by a directory's id)
+  is asked of it before the contents go to the bucket, and so are links
+  and the files Git reads. Before (thirty-first round), a push refused
+  for one of these had written its contents first, and they stayed.
+  What the repository refuses only as the push lands (a name beside one
+  the ref has, a directory whose files are not all here) still leaves
+  them: asking that first would cost the push twice.
+- **An operation takes its own parameters and no others**: a push
+  `after`, `commits`, `stated`, `z`, `inline` and `under`; `since`
+  `after`, `inline` and `under`; `log` `after`; `fetch` `z`; `adopt`
+  `from`; making a key `may` and `hash`; the rest none. Any other is
+  refused (400) and named. Before (thirty-first round), `bogus=1` on a
+  push and `z=1` on the write of a content were passed over.
+- **A request bears one key.** Two `Authorization` headers reach the
+  Worker joined by `, `, which no key has in it, and are refused (400)
+  as two; before (thirty-first round), as no key (401). On `cf dev`,
+  Node keeps the first of them alone before the Worker sees the request.

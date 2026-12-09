@@ -4810,3 +4810,64 @@ Left, in `docs/limitations.md`:
   another's.
 - A push not heard back from whose commits a sync has since made again is heard back from by
   `nv push`, not by `nv sync`.
+
+### The server (thirty-first round)
+
+Found by the reviewer who had the server's address and nothing else, against `cf dev` on a
+4-core Linux VM shared with two other servers. The numbers are `cf dev` on that VM:
+
+- **A new ref was checked against nothing.** `readme`, refused on `main` beside `README`, landed
+  as the first commit of a ref started on `main`'s tip, and the ref then held both; the pushes
+  after it were checked only against what the ref itself had added (`SRC/b.c` beside the
+  `src/a.c` it was started with, and the removal of a path it never held, were taken). A ref
+  started on a commit one of the repository's refs has now holds what that commit holds there:
+  the spellings that ref had at that commit are copied to it, a path the other ref changed since
+  spelled again from what it was then, through every ref it was started on in turn, and below a
+  directory set whole. One started on a commit the repository has on no ref (a push kept aside)
+  is refused; one started on history the server was never given (imported from Git) begins on
+  it as before, unchecked, as `docs/getting-started.md` says it may (ecbc6a0; `a ref started on
+  a commit holds what the commit holds, and is checked against it`; `a ref is started on a
+  commit one of the repository's refs has, on history the server was never given, or on
+  nothing`; `a ref started on a commit the other ref has since gone past holds that commit's
+  tree, not the other's tip`; `a ref started on a commit with a directory set whole holds what is
+  below it`; and in `server/test/hostile.ts`). Starting a ref is now the one push that costs the
+  tree's paths, once: 0.26 s for 100,000 on node, 0.7 to 4.7 s on `cf dev`; written down in
+  `docs/server.md` and `docs/limitations.md`.
+- **A deep push held the server.** Each path spelled every directory above it again, a statement
+  each, and each content was looked up once for every path that named it: 200 paths 500
+  directories deep took 45.2 ms a path, and 2,000 of them in directories they shared held the
+  repository, and on `cf dev` every other, for 81.5 s. The names a push sets are now numbered
+  and folded once each, looked up a hundred at a time, and what changed is written a hundred
+  rows to a statement: 1.8 ms a path, 3.4 s (a `refs` of another repository waited 2.9 s), and
+  100,000 paths in 9.3 s where they took 34.5 s (22b2d3a; `a push costs each path and each
+  directory on their way once, however deep and however shared`, 104,223 statements before and
+  70 after; `a push of many paths runs fewer statements than it has paths`, 90,123 and 751).
+  Paths that are each in directories of their own still name the bytes of every directory: 200
+  such, a push of 209 KB, were 50 MB of directory paths and 4.8 s. The directories a push names
+  are now bounded at 16 MiB of paths, refused (413) by the Worker before the repository is asked
+  anything, and the Worker lets others go first after each megabyte of commits it decodes
+  (cdaf26d; `the directories a push names are bounded, each counted once a commit`).
+  `workerd`'s peak over what it held was +95 MB before and +92 MB after for the 2,000 paths.
+- **A storage failure was answered as a refusal.** A write to the bucket that failed was
+  `400 put: Unspecified error (0)`; a client takes a 4xx for the server's last word. What the
+  bucket fails to do, and an error the repository's storage marks `retryable` or `overloaded`,
+  is now 503 with `Retry-After: 1` (`a bucket that fails is a server that cannot answer now, not
+  a refusal`; `a repository whose storage says to ask again is a server that cannot answer
+  now`). The client already took a 503 to a push as no answer, and asks at the next push whether
+  it landed; to the write of a large file ahead of a push it said "the server refused a large
+  file", and now says the file was not taken now and nothing was pushed (d0187f7;
+  `a_large_file_the_server_could_not_take_now_is_not_said_refused`). And a push refused for
+  what it named (a directory never handed over, a content neither sent nor held, a link that
+  leads nowhere) had written its contents to the bucket first: those are asked before the
+  bucket is written now, and the bucket is written last (`a push refused for what it names
+  leaves nothing in the bucket`). A push refused as it lands, for a name beside one the ref
+  has, still leaves its contents there: written down in `docs/limitations.md`.
+- **Smaller things.** A parameter no operation takes (`bogus=1` on a push, `z=1` on the write
+  of a content) was passed over; each operation now names what it takes, and refuses any other
+  (400). Two `Authorization` headers were taken for no key (401); they are refused as two (400;
+  on `cf dev` Node keeps the first alone, and the Worker never sees the second) (`a parameter
+  the operation does not take is refused, not passed over`; `a request bears one key`).
+  Granting a label again replaces its key, and takes the old key back: that is how a key is
+  changed under its label, was already written down, and is kept. A tree may hold `a\b` beside
+  `a/b`, on the server and on the client alike, which fold no `\`; Windows would take them for
+  one path, nv does not run there and Git on Linux takes both, so it is written down and left.

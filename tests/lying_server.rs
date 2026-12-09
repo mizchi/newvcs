@@ -691,6 +691,29 @@ fn a_push_the_server_was_too_busy_to_take_is_said_so_and_pushed_by_the_next() {
   assert_eq!(ok(&dir, "cat c/k1"), "1");
 }
 
+/// Thirty-first round: a write of a large file the server could not take now (503, its storage
+/// failed) was said as "the server refused a large file". A server that did not answer is said to
+/// have not answered, nothing was pushed, and the same push again sends it.
+#[test]
+fn a_large_file_the_server_could_not_take_now_is_not_said_refused() {
+  let Some((dir, real)) = setup("busy-large") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let repo = real.split("/t/").nth(1).unwrap().to_string();
+  let url = format!("{through}/t/{repo}");
+  workspace(&dir, "a", &url);
+  ok(&dir, "head -c 1500000 /dev/urandom > a/big && $NV commit a big >/dev/null");
+  UNSENT.lock().unwrap().push((format!("PUT /t/{repo}/objects/"), 503));
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("503") && !said.contains("refused"), "{said}");
+  assert!(said.contains("again"), "{said}");
+  let (code, said) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!(code, 0, "{said}");
+  workspace(&dir, "c", &real);
+  assert_eq!(ok(&dir, "cmp a/big c/big && echo same"), "same");
+}
+
 /// Twenty-third round (many writers): after a push answered 503, the next push asks where the
 /// workspace stands; a 503 to its `log` question, which holds the answer to `locate` to the ref's
 /// own history, was said as "the ref's own history does not hold" the workspace's commit. A server

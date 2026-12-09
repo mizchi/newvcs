@@ -525,7 +525,11 @@
   do not exist there, a large file sent by itself is kept as it is, and
   no content is ever collected: what came with a push that was refused,
   or with one that failed a check after its contents were written, stays
-  in the bucket. Collecting it is decided against (mizchi/newvcs#30):
+  in the bucket. Since the thirty-first round the checks that cost little
+  (directories handed over, contents held, links, the files Git reads)
+  are made before the bucket is written; a push refused as it lands, for
+  a name beside one the ref has, still leaves its contents there.
+  Collecting it is decided against (mizchi/newvcs#30):
   contents are shared by every repository, so it would be a sweep over
   all of them that deletes what a ref names if it is wrong, for the
   contents of refused pushes, once. Its check of a large upload has only
@@ -718,16 +722,16 @@
     not hold, and is still decoded whole first: 200,000 of them (2.4 MB)
     hold the repository for 1.4 s on node and 2.5 s on workerd (`cf dev`, a
     4-core Linux VM). A body may be 32 MiB.
-  - A ref started on a parent the server never held, or before the
-    server kept every spelling of a ref, takes a removal of a path it
-    does not hold, as before. So does one started on a commit another
-    ref of the repository holds (twenty-sixth round), and its first
-    push may set a name beside one the parent has that a case-folding
-    file system takes for it: what the new ref holds is spelled from its
-    first push on, not from the parent's tree, which the server would
-    have to walk whole to learn. nv starts a ref from its root, or on a
-    commit Git made; a key that may write can start one anywhere, and
-    what it starts is its own ref, not one another writer is on.
+  - A ref started on a parent the server never held (history imported
+    from Git), or before the server kept every spelling of a ref, takes
+    a removal of a path it does not hold, and its first push may set a
+    name beside one the parent has that a case-folding file system
+    takes for it: what it holds is spelled from its first push on. nv
+    starts a ref from its root, or on a commit Git made; a key that may
+    write can start one anywhere, and what it starts is its own ref, not
+    one another writer is on. One started on a commit another ref of the
+    repository holds (twenty-sixth round) is checked against that
+    commit's tree since the thirty-first round (`docs/server.md`).
   - `nv git` writes nothing over an ignored file to make way, where Git
     takes ignored files as expendable: `switch`, `merge` and
     `reset --hard` to a commit that tracks a file where an ignored one
@@ -748,7 +752,9 @@
     of one path each, 29 s. The work is linear in the paths of the push,
     as it is meant to be; what it costs a path is a few statements each,
     which could be made one statement for the whole push. A key that
-    may write can do it, and again.
+    may write can do it, and again. (The thirty-first round made them a
+    statement for a hundred paths: 100,000 paths in 100 directories now
+    take 9.3 s on `cf dev`, where they took 34.5 s just before.)
   - nv refuses a name with a backslash at its start or end, or two
     together (`\x`, `b\`), which Git on Linux takes: on Windows it is
     the root of the drive or another name.
@@ -927,3 +933,27 @@
   - A repository's name is lowercase, and one made before under letters
     of either case is reached only by that spelling: its other spellings
     are new names, and refused.
+- What the thirty-first round left as it is, on the server (measured on
+  `cf dev`, a 4-core Linux VM shared with two other servers):
+  - Starting a ref on a commit another ref holds copies that ref's
+    spellings of the commit's tree, a row for each path and directory:
+    0.26 s for 100,000 paths on node, 0.7 to 4.7 s on `cf dev`, once for
+    each ref, and the rows are the ref's for as long as it is. A
+    repository of many refs of a large tree holds the tree's rows once
+    for each. Rows a new ref shared with the one it was started from
+    until it changed them would cost a ref what it changed; that was not
+    done.
+  - A push still holds its repository for as long as its own paths
+    take, about 0.1 ms each (100,000 paths in 9.3 s, 300,000 in 30.7
+    s), and a Durable Object's step cannot let others go first
+    inside its transaction. On `cf dev` every repository shares the one
+    thread, and a `refs` of another repository waited 7.8 s behind a
+    push of 100,000 paths; deployed, other repositories' objects are
+    apart, which was not measured.
+  - What a push names is checked before the bucket is written where it
+    costs one question of the repository; what is checked only as the
+    push lands (a name beside one the ref has, a directory whose files
+    are not all here) leaves the pack in the bucket.
+  - `a\b` is one name, beside the directory `a` and its `b`, on the
+    server and on the client, which Windows takes for one path. nv does
+    not run on Windows, and Git on Linux takes both.
