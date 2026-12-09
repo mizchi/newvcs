@@ -329,7 +329,10 @@ Where it is not Git even inside those commands:
 
 What is not spoken at all is a long list, and an ordinary day runs into
 it: `log --graph`, `log --all`, `stash`,
-`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
+`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`,
+and so a `clone` of a repository whose HEAD is detached, which is
+refused with nothing made (thirty-second round: an empty, unborn
+`master`, exit 0). A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.

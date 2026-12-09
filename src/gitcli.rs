@@ -3640,6 +3640,12 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
+  // Git checks out the commit a detached HEAD names, detached, which nv does not speak: refused
+  // before anything is made (thirty-second round: an empty, unborn `master`, exit 0).
+  let symbolic = crate::git::git(&origin).args(["symbolic-ref", "-q", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if symbolic.status.code() == Some(1) {
+    return unsupported(format_args!("clone {source}` (its HEAD is detached, and Git would check its commit out detached)"));
+  }
   templated(&root, at, "clone")?;
   let was_there = root.exists();
   if !quiet(args) {
@@ -3683,6 +3689,10 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   }
   if say {
     eprintln!("done.");
+  }
+  // A branch origin is on that has no commit, beside others that have, is said once it is done.
+  if !refs.heads.is_empty() && refs.current.as_ref().is_some_and(|current| !refs.heads.iter().any(|(name, _)| name == current)) {
+    eprintln!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
   }
   // One local branch, the one the source is on, and the files of its tip.
   let branch = refs.current.clone().unwrap_or_else(|| "master".to_string());
