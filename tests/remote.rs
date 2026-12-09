@@ -7992,3 +7992,32 @@ fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
   assert_eq!(log.lines().collect::<Vec<_>>(), ["three", "two", "one", "theirs", "init"], "{log}");
   assert_eq!(script(&root, "cat c/f.txt").1, "A\n2\n3\n4\nC\n6\n7\n8\nB\n");
 }
+
+/// Thirty-second round: a sync killed once it had written the ref's files, a file written after
+/// the kill, a sync that finished the one cut short, and `restore before-sync`: the file was gone
+/// from disk, kept only as `before-undo`, and `restore before-undo` was refused, first for the
+/// sync undone and then, once the ref had moved, for being from before the last catching-up. What
+/// was written after the kill is the writer's from before the sync that finished: undoing that
+/// sync keeps it, as undoing an ordinary sync keeps what was there before it.
+#[test]
+fn undoing_a_sync_that_finished_one_cut_short_keeps_what_was_written_after_the_kill() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for at in ["arrive-noted", "arrive-written", "arrive-removed"] {
+    let (_root, run) = two_writers(&format!("undo-finished-{at}"));
+    assert_eq!(run("w1", "echo 1 > b.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", &format!("NV_DIE_AT={at} $NV sync . >/dev/null 2>&1")).0, 137, "{at}: killed where it was meant to be");
+    let (code, said) = run("w2", "echo mine > x.txt && echo also > a.txt && $NV sync .");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert!(said.contains("cut short"), "{at}: {said}");
+    let (code, said) = run("w2", "$NV restore . before-sync >/dev/null && cat x.txt a.txt b.txt && $NV status .");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert!(said.starts_with("mine\nalso\nx\n"), "{at}: what was written after the kill stays, and the sync's file goes: {said}");
+    assert!(said.contains("a.txt") && said.contains("x.txt"), "{at}: as changes not committed: {said}");
+    // And the sync taken again has them on top.
+    let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt a.txt b.txt");
+    assert_eq!((code, said.as_str()), (0, "mine\nalso\n1\n"), "{at}");
+  }
+}

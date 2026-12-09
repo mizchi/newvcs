@@ -3277,9 +3277,39 @@ fn arrive_from(
         edited.push((path.clone(), entry));
       }
     }
+    // And a file the arrival does not touch, written since the kill: the writer's too, from before
+    // the sync that finishes this one. Recorded on what the workspace had, so that undoing the
+    // sync keeps it, as undoing one not cut short keeps what was there before it (thirty-second
+    // round: left out, `before-sync` removed it, and the state it was kept as was refused).
+    for (path, now, _) in workspace::status(ws, Look::Everywhere)?.0 {
+      if !in_view(&ws.prefixes, &path, false)
+        || wrote.contains_key(&path)
+        || paths.iter().any(|(other, _)| *other == path)
+        || edited.iter().any(|(other, _)| *other == path)
+      {
+        continue;
+      }
+      let had = at(store, head_root, &path)?.filter(|e| !e.is_dir());
+      let entry = match now {
+        Some((mode, bytes)) => {
+          let id = crate::store::object_id(Kind::Blob, &bytes);
+          if had.is_some_and(|e| e.mode == mode && e.id == id) {
+            continue;
+          }
+          Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
+        }
+        None if had.is_none() => continue,
+        None => None,
+      };
+      edited.push((path, entry));
+    }
     if !edited.is_empty() {
       let id = workspace::carry(store, head, edited, author)?;
-      store.flush()?;
+      store.durable()?;
+      // What `before-sync` goes back to is what the workspace had with them, where it is this
+      // arrival's: first, so that a kill before the head is saved leaves it the one with them, and
+      // the next run, finding them again, records the same files.
+      workspace::Standing::moved_head(ws, head, id)?;
       ws.head = Some(id);
       ws.save()?;
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);

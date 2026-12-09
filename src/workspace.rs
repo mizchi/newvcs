@@ -4986,7 +4986,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
       if passed.iter().any(|id| brought.contains(id) && !committed.contains(hex(id).as_str())) {
         return Err(format!(
-          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>. That goes while the ref is still where the sync undone left it; once the ref has gone on, the state is from before the last catching-up and is refused, and its files are to be had in a directory of their own, as below\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
           store.dir.display(),
           hex(&target)
         ));
@@ -5572,6 +5572,19 @@ impl Standing {
     }
   }
 
+  /// What the workspace had before the catching-up, recorded again with what was written while it
+  /// was cut short (`from` then, `to` now): undoing it goes back to that. Only where the
+  /// catching-up kept is the one that began at `from`.
+  pub(crate) fn moved_head(ws: &Workspace, from: Id, to: Id) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(Self::file(ws)) else { return Ok(()) };
+    let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if fields.first().map(String::as_str) != Some(hex(&from).as_str()) {
+      return Ok(());
+    }
+    fields[0] = hex(&to);
+    crate::write_whole(&Self::file(ws), format!("{}\n", fields.join(" ")))
+  }
+
   /// Note the commit the catching-up left the workspace on: undoing it is offered only while the
   /// workspace is still there.
   pub(crate) fn arrived_at(ws: &Workspace, base: Id) {
@@ -5649,7 +5662,7 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
       std::fs::read_to_string(mark_file(ws, BEFORE_UNDO)).ok().and_then(|text| unhex(text.trim())).and_then(|b| Id::try_from(b).ok());
     let kept = kept.map_or(String::new(), |id| {
       format!(
-        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it",
+        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it, while the ref is still where the sync undone left it; after that, `nv checkout <store> <state> <new-dir>` writes its files out in a directory of their own",
         hex(&id)
       )
     });
