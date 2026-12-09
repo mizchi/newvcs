@@ -30,13 +30,14 @@ sleep 2
 (cd rm && git rm -q --cached other)
 for step in diff locks status add commit checkout restore rm; do
   echo "-- $step"
-  (cd $step && printf 'f text\n' > .gitattributes && git status --porcelain && git commit -q -a -m done && git ls-tree HEAD f)
+  printf 'f text\n' > $step/.gitattributes || exit 99
+  (cd $step && git status --porcelain && git commit -q -a -m done && git ls-tree HEAD f)
 done
 # A file still racy at the write is not settled by it, and is read under the new rule.
 git init -q -b main racy && cd racy || exit 99
 printf 'one\r\ntwo\r\n' > f && perl -e '$t = time + 100; utime($t, $t, @ARGV) == @ARGV or exit 1' f || exit 99
-git add f && git status --porcelain && git commit -q -m one
-printf 'f text\n' > .gitattributes
+git add f && git status --porcelain && git commit -q -m one || exit 99
+printf 'f text\n' > .gitattributes || exit 99
 git status --porcelain
 GIT_OPTIONAL_LOCKS=bogus git status --porcelain
 echo "bogus optional locks: $?"
