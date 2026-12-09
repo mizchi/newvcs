@@ -1575,10 +1575,10 @@ fn read_mailmap(root: &Path, command: &str) -> Res<()> {
     Ok(_) => map.read(&String::from_utf8_lossy(&std::fs::read(&top).unwrap_or_default())),
     Err(_) => {}
   }
-  if let Some(file) = crate::git::config_value(root, "mailmap", "file").and_then(|file| crate::git::expand_user(&file)) {
-    if let Ok(bytes) = std::fs::read(root.join(file)) {
-      map.read(&String::from_utf8_lossy(&bytes));
-    }
+  if let Some(file) = crate::git::config_value(root, "mailmap", "file").and_then(|file| crate::git::expand_user(&file))
+    && let Ok(bytes) = std::fs::read(root.join(file))
+  {
+    map.read(&String::from_utf8_lossy(&bytes));
   }
   let _ = MAILMAP.set(map);
   Ok(())

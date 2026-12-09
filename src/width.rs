@@ -56,22 +56,6 @@ pub fn last(text: &str, room: usize) -> &str {
   rest
 }
 
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn marks_take_no_column_and_wide_characters_two() {
-    assert_eq!(of("e\u{301}.txt"), 5);
-    assert_eq!(of("日本/語.txt"), 11);
-    assert_eq!(of("a\u{ad}b"), 3);
-    assert_eq!(of("\u{1160}\u{200b}x\t"), 1);
-    assert_eq!(of_bytes(b"caf\xe9"), 4);
-    assert_eq!(last("日本/語.txt", 8), "/語.txt");
-    assert_eq!(last("abc", 5), "abc");
-  }
-}
-
 #[rustfmt::skip]
 const ZERO_WIDTH: &[(u32, u32)] = &[
   (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C7),
@@ -152,3 +136,19 @@ const DOUBLE_WIDTH: &[(u32, u32)] = &[
   (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA88), (0x1FA90, 0x1FABD), (0x1FABF, 0x1FAC5), (0x1FACE, 0x1FADB),
   (0x1FAE0, 0x1FAE8), (0x1FAF0, 0x1FAF8), (0x20000, 0x2FFFD), (0x30000, 0x3FFFD),
 ];
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn marks_take_no_column_and_wide_characters_two() {
+    assert_eq!(of("e\u{301}.txt"), 5);
+    assert_eq!(of("日本/語.txt"), 11);
+    assert_eq!(of("a\u{ad}b"), 3);
+    assert_eq!(of("\u{1160}\u{200b}x\t"), 1);
+    assert_eq!(of_bytes(b"caf\xe9"), 4);
+    assert_eq!(last("日本/語.txt", 8), "/語.txt");
+    assert_eq!(last("abc", 5), "abc");
+  }
+}
