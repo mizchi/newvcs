@@ -5645,7 +5645,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
   let unstaged: Vec<&Line> = lines.iter().filter(|l| l.unstaged != ' ' && l.unstaged != 'U').collect();
   let unmerged: Vec<&Line> = lines.iter().filter(|l| l.staged == 'U').collect();
   let merging = repo.merging().is_some();
-  if !unmerged.is_empty() {
+  // Files a merge left unmerged when it was left behind (by `checkout -b`) are no merge to Git.
+  if !unmerged.is_empty() && merging {
     text
       .push_str("You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n");
   } else if merging {
@@ -5663,7 +5664,13 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push('\n');
   }
   if !unmerged.is_empty() {
-    text.push_str("Unmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n");
+    text.push_str("Unmerged paths:\n");
+    // Out of a merge they can be unstaged as any other change, and Git says so (thirty-second
+    // round: nv said they were a merge's to abort).
+    if !merging {
+      text.push_str("  (use \"git restore --staged <file>...\" to unstage)\n");
+    }
+    text.push_str("  (use \"git add <file>...\" to mark resolution)\n");
     text.extend(unmerged.iter().map(|l| format!("\tboth modified:   {}\n", String::from_utf8_lossy(&quoted(&l.path, false)))));
     text.push('\n');
   }
@@ -8568,8 +8575,12 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     }
     // The merge is left behind once the branch is made and HEAD is on it (below); what is
     // unmerged stays unmerged.
-  } else if !repo.unmerged().is_empty() {
-    // Files left unmerged by a merge that was left behind: no branch is gone to over them.
+  } else if !repo.unmerged().is_empty()
+    && !(value(args, &[create_flag]).is_some() && plain.is_empty() && !(command == "checkout" && quiet(args)))
+  {
+    // Files left unmerged by a merge that was left behind: no branch is gone to over them. A
+    // branch made where HEAD is moves nothing and is made, as Git makes it, except by a quiet
+    // `checkout -b` (thirty-second round: nv refused it).
     for path in repo.unmerged() {
       out(&[path.as_slice(), b": needs merge\n"].concat());
     }
@@ -8765,8 +8776,10 @@ fn merge(repo: Repo, args: &[&str]) -> Res<i32> {
 /// `merge`, but for `--abort`: on a repository its caller keeps, as `pull` keeps it to say where
 /// origin's branches are once it knows whether the merge was refused.
 fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
-  if repo.merging().is_some() {
-    // Settled or not, in Git's words for each (twenty-seventh round).
+  // Settled or not, in Git's words for each (twenty-seventh round); files a merge left unmerged
+  // when it was left behind by `checkout -b` are as unsettled, before anything named is looked
+  // for (thirty-second round: nv merged, or said it was up to date).
+  if repo.merging().is_some() || !repo.unmerged().is_empty() {
     if repo.unmerged().is_empty() {
       return fatal(128, "fatal: You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before you merge.");
     }
