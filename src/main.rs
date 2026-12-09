@@ -1975,6 +1975,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   // An edit not committed, put back on top, may have taken the lines both changed with it: such
   // a file holds no markers, and is said to hold none (sixteenth round: told it held both versions).
+  // Merged from where the file was before the commit, the edit and the ref's change: what is on
+  // disk is that merge, which is what was left there only where the edit made the lines the
+  // ref's. Where the edit put back what the commit had changed, the ref's lines are there
+  // (thirty-second round: it said "what is on disk is what you left there", and it was not).
   let (marked, unmarked): (Vec<&String>, Vec<&String>) = s.conflicts.iter().partition(|path| {
     newvcs::workspace::regular_file_at(root, path.as_bytes())
       .is_some_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes))
@@ -1982,11 +1986,11 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   let holding = match (marked.is_empty(), unmarked.is_empty()) {
     (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
     (true, _) => format!(
-      "{} no markers: the edit not committed, put back on top, took the lines both changed with it, and what is on disk is what you left there",
+      "{} no markers: the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed. What is on disk is that merge, not always what you left there: where your edit put back what your commit had changed, it has the ref's lines. Look at it before you commit",
       if unmarked.len() == 1 { "It has" } else { "They have" }
     ),
     (false, false) => format!(
-      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, put back on top, took the lines both changed with it",
+      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed (what is on disk is that merge)",
       marked.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", "),
       unmarked.iter().map(|p| format!("{p} has")).collect::<Vec<_>>().join(", ")
     ),
