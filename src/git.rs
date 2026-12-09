@@ -39,6 +39,26 @@ pub fn git(repo: &Path) -> Command {
   ] {
     c.env_remove(name);
   }
+  // Nor does a pathspec mean to nv's own Git what the user's environment would have it mean:
+  // `check-ignore` refuses every magic but none (thirtieth round: with `GIT_LITERAL_PATHSPECS`,
+  // `nv commit` of a new file failed), and nv names paths, never patterns. The commit Git makes
+  // for nv gives these back, for the hooks it runs (`with_users_pathspecs`).
+  for name in PATHSPEC_ENV {
+    c.env_remove(name);
+  }
+  c
+}
+
+/// What the environment may say of how every pathspec is read.
+pub const PATHSPEC_ENV: [&str; 4] = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+
+/// Give a command made by `git` back what the user's environment says of pathspecs.
+pub fn with_users_pathspecs(c: &mut Command) -> &mut Command {
+  for name in PATHSPEC_ENV {
+    if let Some(value) = std::env::var_os(name) {
+      c.env(name, value);
+    }
+  }
   c
 }
 

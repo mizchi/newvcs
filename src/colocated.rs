@@ -1463,7 +1463,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         kept
       })
     });
-    let fed = feed(&mut child, &literally(&listed(if how == "all" { &including } else { &named })));
+    let fed = feed(&mut child, &literally_in_users_environment(&listed(if how == "all" { &including } else { &named })));
     let out = child.wait_with_output().map_err(|e| e.to_string());
     crate::limits::let_step_go();
     let mut out = out?;
@@ -1920,14 +1920,25 @@ fn answered(out: std::process::Output) -> Result<std::process::Output> {
 }
 
 /// Paths, each ended by a NUL, as pathspecs Git takes for the paths they are and nothing else:
-/// each with the magic `:(literal)`, unless the environment says already that every pathspec is
-/// literal (`GIT_LITERAL_PATHSPECS`), where Git would take the magic for part of the name. Given
-/// this way and not by setting that variable, which every hook of the command would inherit.
+/// each with the magic `:(literal)`, for a Git started by `git`, which reads nothing of the user's
+/// environment about pathspecs. Given this way and not by setting `GIT_LITERAL_PATHSPECS`, which
+/// every hook of the commit would inherit.
 fn literally(paths: &[u8]) -> Vec<u8> {
+  literally_in(paths, false)
+}
+
+/// `literally`, for the commit, which runs with the user's environment for its hooks' sake: where
+/// that says already that every pathspec is literal, Git would take the magic for part of the
+/// name. (`GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS` give way to `:(literal)`.)
+fn literally_in_users_environment(paths: &[u8]) -> Vec<u8> {
   let already = std::env::var("GIT_LITERAL_PATHSPECS").is_ok_and(|value| {
     let value = value.trim().to_ascii_lowercase();
     ["true", "yes", "on"].contains(&value.as_str()) || value.parse::<i64>().is_ok_and(|n| n != 0)
   });
+  literally_in(paths, already)
+}
+
+fn literally_in(paths: &[u8], already: bool) -> Vec<u8> {
   if already {
     return paths.to_vec();
   }
@@ -2053,6 +2064,8 @@ pub fn publish_step(args: &[String]) -> i32 {
     Some(theirs) => commit.env("GIT_NO_LAZY_FETCH", theirs),
     None => commit.env_remove("GIT_NO_LAZY_FETCH"),
   };
+  // And with what the user's environment says of pathspecs, which a hook's own Git reads.
+  crate::git::with_users_pathspecs(&mut commit);
   if how == "include" {
     commit.args(["--include", "--pathspec-from-file=-", "--pathspec-file-nul"]);
   } else if how == "some" {

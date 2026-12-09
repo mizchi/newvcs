@@ -2864,6 +2864,26 @@ chmod +x .git/hooks/post-commit"#,
   assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
 }
 
+/// Thirtieth round: with `GIT_LITERAL_PATHSPECS` (or one of the other variables that say how
+/// every pathspec is read) in the environment, `nv commit` of a new file failed: "git
+/// check-ignore did not answer". nv's own Git does not take them on; the commit's hooks do.
+#[test]
+fn the_pathspec_variables_reach_the_hooks_and_not_nvs_own_git() {
+  let dir = adopted("pathspec-env");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\nenv | grep _PATHSPECS= >> ../colocated-pathspec-env.seen\\nexit 0\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  for (n, name) in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"].iter().enumerate() {
+    let _ = std::fs::remove_file(dir.parent().unwrap().join("colocated-pathspec-env.seen"));
+    let out = sh(&dir, &format!("echo {n} >> a.txt && echo new > new{n}.txt && {name}=1 $NV commit . c{n}"));
+    assert!(out.status.success(), "{name}: {}", text(&out));
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), format!("a.txt\nnew{n}.txt"), "{name}");
+    assert_eq!(ok(&dir, "cat ../colocated-pathspec-env.seen"), format!("{name}=1"));
+  }
+  assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
 /// Thirtieth round: with stderr not writable, `nv commit` beside Git ended 101 (a panic) and made
 /// no commit, where it had to say that a path was held back. What it could not say is how it
 /// ends: exit 2, with the commit made.
