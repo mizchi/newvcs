@@ -4627,11 +4627,19 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     // A directory is a source with nothing in it, unless where it would go is taken first, as Git
     // asks (thirty-second round: "not under version control").
     let there = |path: &[u8]| std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
+    let dest = said_to();
+    let onto_itself = dest.as_bytes().starts_with(&from) && (dest.len() == from.len() || dest.as_bytes().get(from.len()) == Some(&b'/'));
     let why = match there(&from) {
       Err(_) => "bad source",
+      // Onto or under itself is asked before whether it is tracked (the twin, after the
+      // thirty-second round's fixes).
+      Ok(_) if onto_itself => "can not move directory into itself",
       Ok(meta) if meta.is_dir() => {
-        let dest = said_to();
-        if there(dest.as_bytes()).is_ok() { "destination already exists" } else { "source directory is empty" }
+        if there(dest.as_bytes()).is_ok() {
+          "destination already exists"
+        } else {
+          "source directory is empty"
+        }
       }
       Ok(_) => "not under version control",
     };

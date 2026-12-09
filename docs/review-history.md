@@ -5161,4 +5161,16 @@ itself; and a pull or a merge that cannot go forward said its last line without 
 Two changed more than words: a fast-forward over a staged removal of a file still on disk moved
 and left the file untracked, where Git refuses to take away a file it does not track (case 165);
 and in a merge, `checkout -b` of a branch that exists said the merge was in the way, where Git
-says the branch exists (case 163).
+says the branch exists (case 163). A pull on a branch whose branch on origin was deleted merged
+with what was still here of it, where Git fetches no such ref and says so (case 168), and an
+untracked file moved onto itself was "not under version control" where Git first says it cannot
+be moved into itself (case 166).
+
+The twin's reviewer's script was run for 300 sequences of 50 steps in each of its three flavours
+while these were being fixed, and then for 200 in each with all of them: no difference in state
+is left that the script does not already know (as `reset --hard` over an untracked file nv
+refuses, `commit --amend` of nothing, and a fetch that takes a tag that points into nothing it
+fetched, all written down). What is left of words: `rm` of a file with staged changes and
+`blame` of a boundary commit (written down); a fetch that follows tags of a file or a directory
+lists them in another order, in the column of its branches; and one sequence of flavour b in
+which a merge leaves a directory empty where Git removes it, not found again by hand.
