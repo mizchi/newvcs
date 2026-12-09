@@ -4751,3 +4751,62 @@ what was given up for the first is written down in
   `nv commit` refusing, as it is meant to since the seventeenth round, an
   edit to a file Git is told to assume unchanged, where Git commits and
   leaves the edit out (seed 2). Neither is a change of this round's.
+
+### The writers (thirty-first round)
+
+A reviewer drove many writers and forks of them against one ref with a random tester and a model
+of their own, killing commands at random, and wrote a reproduction of each failure.
+
+- **A workspace was stuck with no way on.** A push killed before it heard back left its note;
+  the workspace committed again and was forked, and the fork pushed. The server then answered
+  where the workspace stands with the workspace's own commit, which the fork's push had carried
+  and no push of the workspace's had: taken as a lying answer (the eighth pass), every `sync`
+  and `push` was refused for it, and `restore pushed` and `restore before-sync` named `sync`.
+  In the tester (seed 439) the commits had also been made again under new ids by a settled
+  sync, and the fork settled the same clash its own way. Such a commit is now taken for where
+  the workspace stands where the server hands it over and it hashes to its id: an id alone does
+  not make the bytes it names, and only a push gives the server a commit
+  (`a_commit_a_fork_pushed_after_a_push_not_heard_back_from_is_where_the_workspace_stands`,
+  with the push killed after it was sent and before; the lying answers of
+  `a_lying_answer_to_locate_is_not_taken` are still refused). The workspace the reviewer left
+  stuck gets on, each step as the one before names it: `push` hears back from the old push
+  (sent again, refused for a clash, its note gone), `sync` stops at a file the ref removed,
+  `restore pushed` sets the work aside, and `sync` and `push` end with nothing left to push.
+- **A sync that stopped at a file that cannot be merged named `restore pushed`, which a push not
+  heard back from refuses, naming `sync`.** Following the advice went round. The sync now says
+  first that `nv push <dir>` hears back from the push, and the refusal of `restore pushed`
+  names `push` first (`a_sync_that_cannot_merge_after_a_push_not_heard_back_from_names_a_way_on`).
+- **A fork made right after a write in a watched workspace lacked the write in what was
+  reported.** The fork looks at every file before it copies and marks what differs in the
+  copy's index, but the watcher had not yet reported the write: in the fork, `commit
+  --recorded` said there was nothing to commit, and `restore --recorded` wrote nothing and left
+  the edit. What the fork's look found is reported in the copy
+  (`a_fork_made_right_after_a_write_in_a_watched_workspace_has_the_write_reported`).
+- **`nv watch --stop` of a watcher that had died forgot that writes were going unreported.**
+  `--recorded` commands then took the reported writes for all of them. Stopping a watcher that
+  should be running and is not (or watches where the workspace used to be) looks at every file
+  once first, as a watcher starting does; where that look is refused, nothing is stopped
+  (`a_dead_watcher_stopped_leaves_no_write_unreported`).
+- **A write made right before `nv watch --stop` was never recorded.** Found by the fixer, running
+  the reviewer's tester (seed 6): the watcher waits for a burst of writes to end before it
+  records it, and stopped in that wait it recorded nothing; a mark and a commit given
+  `--recorded` after it named a state without the write (an edit in one workspace, a removal
+  in another). A watcher is now asked to catch up before it is stopped, and one that does not
+  say it has within two seconds is a look at every file
+  (`a_write_right_before_the_watcher_is_stopped_is_recorded`).
+
+After the fixes the tester ran 400 steps with a kill rate of 0.2 on seeds 1 to 11 and 439 (seed
+11 with four writers), with no finding; the kills fall at other moments than on the reviewer's
+run, so seed 439 is not the same run, and its stuck workspace was taken from the reviewer's copy
+instead, as said above.
+- **A clone of a ref begun on history from another repository said "imported from a Git
+  repository".** It says the history came from elsewhere, from Git or from another repository,
+  and the way on fits both (`a_clone_of_a_ref_begun_on_another_repositorys_history_says_so`).
+
+Left, in `docs/limitations.md`:
+
+- A server that was handed a commit by anybody can name it as where the workspace stands while a
+  push of the workspace's is not heard back from; the client cannot tell a fork's push from
+  another's.
+- A push not heard back from whose commits a sync has since made again is heard back from by
+  `nv push`, not by `nv sync`.

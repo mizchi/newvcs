@@ -7789,3 +7789,90 @@ fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("pushed since") && !said.contains("has not synced since it was made"), "{said}");
 }
+
+/// Found by the thirty-first round (a random tester of many writers and forks): a push killed
+/// before it heard back left its note, the workspace committed again and was forked, and the fork
+/// pushed. The server then named the workspace's own commit, pushed by the fork, as where it
+/// stood: "a commit of its own that no push of it carried", and every push after was refused for
+/// it, with no way on named. A commit the server can hand over is one some push carried.
+#[test]
+fn a_commit_a_fork_pushed_after_a_push_not_heard_back_from_is_where_the_workspace_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (at, name) in [("push-unheard", "fork-after-unheard"), ("push-noted", "fork-after-unsent")] {
+    let (root, run) = two_writers(name);
+    assert_eq!(run("w1", "echo 1 > x.txt && $NV commit . c1 >/dev/null").0, 0);
+    assert_eq!(run("w1", &format!("NV_DIE_AT={at} $NV push . >/dev/null 2>&1")).0, 137, "{at}: killed where it was meant to be");
+    assert!(root.join("w1/.nv/pushing").exists(), "{at}: killed before it heard");
+    let (code, said) = run("w1", "echo 2 > y.txt && $NV commit . c2 >/dev/null && $NV fork . ../f >/dev/null 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    let (code, said) = run("f", "$NV push . 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    let (code, said) = run("w1", "echo 3 > z.txt && $NV commit . c3 >/dev/null && $NV push . 2>&1");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert!(!root.join("w1/.nv/pushing").exists(), "{at}: it found out where it stands: {said}");
+    let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt y.txt z.txt && $NV git log --format=%s");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert_eq!(said, "1\n2\n3\nc3\nc2\nc1\ninit\n", "{at}: each commit once");
+  }
+}
+
+/// The thirty-first round: a sync that stops at a file that cannot be merged names
+/// `nv restore <dir> pushed`, which is refused while a push is not heard back from, and that
+/// refusal named the sync first. A workspace following the advice went round for ever. Where a
+/// push is not heard back from, the sync names what hears back from it first, and that way on
+/// gets to where the work can be set aside.
+#[test]
+fn a_sync_that_cannot_merge_after_a_push_not_heard_back_from_names_a_way_on() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("unheard-cannot-merge");
+  assert_eq!(run("w1", "echo mine > b.txt && $NV commit . c1 >/dev/null").0, 0);
+  assert_eq!(run("w1", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  assert_eq!(run("w2", "rm b.txt && $NV commit . gone >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cannot be merged"), "{said}");
+  // The way the sync names, followed as it is named, gets on.
+  let way = said.lines().find(|line| line.contains("not heard back from")).unwrap_or_else(|| panic!("names no way past the push: {said}"));
+  assert!(way.contains("`nv push <dir>`"), "{said}");
+  let (_, said) = run("w1", "$NV push .");
+  assert!(!root.join("w1/.nv/pushing").exists(), "the push is heard back from: {said}");
+  let (code, said) = run("w1", "$NV restore . pushed && $NV sync . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// The thirty-first round: a clone of a ref begun on history made by nv in another repository
+/// said the history was "imported from a Git repository". It says where such history comes
+/// from, and the way on fits both.
+#[test]
+fn a_clone_of_a_ref_begun_on_another_repositorys_history_says_so() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-begun-elsewhere");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let (a, b) =
+    (format!("{}/t/begun-a-{unique}", server.trim_end_matches('/')), format!("{}/t/begun-b-{unique}", server.trim_end_matches('/')));
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main w && echo x > w/a.txt && $NV commit w first >/dev/null && $NV remote w {a} main >/dev/null && $NV push w >/dev/null 2>&1 &&
+       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v >/dev/null 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("which the server was never given"), "{said}");
+  assert!(!said.contains("history imported from a Git repository"), "{said}");
+  assert!(said.contains("another repository"), "{said}");
+}

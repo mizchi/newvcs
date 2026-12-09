@@ -175,7 +175,12 @@ a watcher lives is a lock the watcher holds, not a process id that could
 have passed to another process. A hook, and any command with `--recorded`,
 starts a missing watcher before doing anything else; a watcher starting
 looks at every file once, so what was written while nobody watched is
-found. `nv check` says how the workspace is watched and exits non-zero
+found. `--stop` first lets a running watcher record the last burst of
+writes, and where the watcher should be running and is not, or does not
+say it has caught up, looks at every file once before it unsays it: once
+nobody expects a watcher, a `--recorded` command takes what was reported
+for everything written.
+`nv check` says how the workspace is watched and exits non-zero
 when it should be and is not.
 
 On oxc: `nv watch --start` returns in 71 ms, most of it that one look;

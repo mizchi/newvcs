@@ -118,8 +118,36 @@ pub fn start(root: &Path) -> Result<String> {
   Ok(status(root))
 }
 
-/// Stop the watcher and no longer expect one.
-pub fn stop(root: &Path) -> Result<String> {
+/// Stop the watcher and no longer expect one. Where writes may be going unreported (the watcher
+/// meant to run had died, watches where the workspace used to be, or does not say it has caught
+/// up), every file is looked at once first, as a watcher does when it starts: once nobody expects a watcher, a command given
+/// `--recorded` takes what was reported for all that was written (thirty-first round: stopped
+/// after it died, a commit of nothing, and a restore that left the edit).
+pub fn stop(root: &Path, author: &str) -> Result<String> {
+  // A watcher that lives may be in the middle of a burst, its writes not yet recorded: stopped
+  // then, they would go unreported. It is asked to catch up first, and where it does not say it
+  // has, every file is looked at (thirty-first round: a write just before `--stop` was missing
+  // from the mark given `--recorded` after it).
+  let behind = alive(root) && !elsewhere(root) && caught_up(root, Duration::from_secs(2)) != Caught::Yes;
+  if behind || unwatched(root) {
+    let looked = (|| {
+      let _lock = workspace::lock(root)?;
+      let mut ws = Workspace::open(root)?;
+      let mut store = Store::open(&ws.store)?;
+      workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)
+    })();
+    if let Err(why) = looked {
+      return Err(format!(
+        "writes here were going unreported, and what was written meanwhile could not be looked at: {why}\nNothing was stopped, and a command given --recorded looks at every file; `nv watch <dir> --stop` again once that is settled"
+      ));
+    }
+  }
+  forget(root)
+}
+
+/// Stop the watcher and no longer expect one, without looking at what it may have missed: for a
+/// workspace that is going away.
+pub fn forget(root: &Path) -> Result<String> {
   let meta = root.join(".nv");
   let _ = std::fs::remove_file(meta.join("watch.expected"));
   let pid = std::fs::read_to_string(meta.join("watch.pid")).unwrap_or_default();

@@ -3568,7 +3568,7 @@ pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
   match unheard_push(ws) {
     None => Ok(()),
     Some(_) => Err(format!(
-      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv sync <dir>` finds out where the workspace stands, or `nv push <dir>` again. Nothing was touched."
+      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv push <dir>` sends it again and hears back; `nv sync <dir>` finds it, where it landed as it was sent. Nothing was touched."
     )),
   }
 }
@@ -7935,7 +7935,15 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     let _ = std::fs::remove_file(to.join(META).join(note));
   }
   // What differed from the index, or changed after the look, is not taken on its word in the copy.
+  // Nor is it left out of what was reported there: a write the watcher of the original had not yet
+  // reported when the copy was made is one nobody will report in the fork, and a command given
+  // `--recorded` there would take the state without it (thirty-first round: a commit of nothing,
+  // and a restore that left the edit and said it had gone to the state).
   if !differing.is_empty() {
+    let all: Vec<u8> = differing.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
+    let journal = to.join(META).join("journal");
+    let mut file = std::fs::File::options().append(true).create(true).open(&journal).map_err(|e| format!("{}: {e}", journal.display()))?;
+    crate::append_whole(&mut file, &all).map_err(|e| format!("{}: {e}", journal.display()))?;
     let mut index = Index::open(&to.join(META));
     for path in &differing {
       if let Some(known) = index.get(path) {

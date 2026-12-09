@@ -3446,7 +3446,7 @@ pub fn unadopt(root: &Path) -> Result<String> {
   if !shared(root) || !meta(root, "workspace").is_file() {
     return Err(format!("{} is not a Git repository that nv was added to", root.display()));
   }
-  let _ = crate::watch::stop(root);
+  let _ = crate::watch::forget(root);
   let exclude = root.join(".git").join("info").join("exclude");
   // A link is left as it is: nv never wrote through one.
   let linked = std::fs::symlink_metadata(&exclude).is_ok_and(|m| m.file_type().is_symlink());
