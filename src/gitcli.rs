@@ -1942,7 +1942,7 @@ fn hooks_of(command: &str, args: &[&str]) -> Vec<(&'static str, bool)> {
   match command {
     "commit" => {
       let mut hooks = vec![("pre-commit", true), ("commit-msg", true), ("prepare-commit-msg", false), ("post-commit", false), refs, index];
-      if has(args, "--amend") {
+      if options_given(command, args).iter().any(|(option, _)| *option == "--amend") {
         hooks.push(("post-rewrite", false));
       }
       hooks
@@ -1986,7 +1986,8 @@ fn unhooked(at: &Path, command: &str, args: &[&str]) -> Res<()> {
     None => root.join(&named),
   };
   use std::os::unix::fs::PermissionsExt;
-  let left_out = has(args, "--no-verify") || (command == "commit" && has(args, "-n"));
+  let given = options_given(command, args);
+  let left_out = given.iter().any(|(option, _)| *option == "--no-verify" || (command == "commit" && *option == "-n"));
   let runs = |name: &str| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
   let Some((hook, skippable)) = hooks.into_iter().find(|(name, skippable)| !(left_out && *skippable) && runs(name)) else { return Ok(()) };
   let without = if skippable { "--no-verify leaves it out, as it does for Git, and " } else { "" };
@@ -2677,6 +2678,25 @@ fn positional<'a>(command: &str, args: &[&'a str]) -> Vec<&'a str> {
     } else if options.iter().any(|o| o.ends_with('=') && o.strip_suffix('=') == Some(arg)) {
       it.next();
     }
+  }
+  out
+}
+
+/// The options of a command line in order, each with the value it takes where `SPOKEN` says it
+/// takes one: what follows such an option is its value, whatever it looks like. Up to `--`.
+fn options_given<'a>(command: &str, args: &[&'a str]) -> Vec<(&'a str, Option<&'a str>)> {
+  let options = SPOKEN.iter().find(|(name, _)| *name == command).map_or(&[][..], |(_, o)| *o);
+  let mut out = Vec::new();
+  let mut it = args.iter();
+  while let Some(&arg) = it.next() {
+    if arg == "--" {
+      break;
+    }
+    if !arg.starts_with('-') || arg == "-" {
+      continue;
+    }
+    let takes = options.iter().any(|o| o.strip_suffix('=') == Some(arg));
+    out.push((arg, if takes { it.next().copied() } else { None }));
   }
   out
 }
@@ -3967,15 +3987,19 @@ fn report_unstaged(repo: &Repo, quiet: bool) -> Res<()> {
 }
 
 fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
-  let combined = args.iter().find(|a| a.len() > 2 && !a.starts_with("--") && a.ends_with('m')).copied().unwrap_or("");
-  let all = has(args, "-a") || has(args, "--all") || combined.contains('a');
-  let silent = quiet(args) || combined.contains('q');
-  let (amend, allow_empty) = (has(args, "--amend"), has(args, "--allow-empty"));
-  let messages: Vec<&str> = args
+  // The options as Git parses them, each value taken by the option before it: a message is a
+  // message whatever it looks like (thirtieth round: one of three letters or more ending in "m",
+  // "Fix the form", was taken for `-am`, and the argument after it went into the message too).
+  let given = options_given("commit", args);
+  let flag = |name: &str| given.iter().any(|(option, _)| *option == name);
+  let combined = given.iter().map(|(option, _)| *option).find(|o| o.len() > 2 && !o.starts_with("--") && o.ends_with('m')).unwrap_or("");
+  let all = flag("-a") || flag("--all") || combined.contains('a');
+  let silent = flag("-q") || flag("--quiet") || combined.contains('q');
+  let (amend, allow_empty) = (flag("--amend"), flag("--allow-empty"));
+  let messages: Vec<&str> = given
     .iter()
-    .enumerate()
-    .filter(|(_, a)| **a == "-m" || (a.len() > 2 && !a.starts_with("--") && a.ends_with('m')))
-    .filter_map(|(i, _)| args.get(i + 1).copied())
+    .filter(|(option, _)| *option == "-m" || (option.len() > 2 && !option.starts_with("--") && option.ends_with('m')))
+    .filter_map(|(_, v)| *v)
     .collect();
   // Workspaces that share a store share its branches. A branch another of them has moved is not
   // one this workspace's commit can go on: said before the commit is made, not after.
@@ -4010,7 +4034,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   // A message from a file, or from standard input with `-`: as it is, but for the blank lines
   // and comments Git cleans off, as off one given with -m.
-  let from_file = value(args, &["-F", "--file"]).or_else(|| args.iter().find_map(|a| a.strip_prefix("--file=")));
+  let from_file = given.iter().find_map(|(option, v)| if matches!(*option, "-F" | "--file") { *v } else { option.strip_prefix("--file=") });
   if from_file.is_some() && !messages.is_empty() {
     return fatal(128, "fatal: options '-m' and '-F' cannot be used together");
   }
@@ -4187,8 +4211,8 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let message = match (messages.first(), &previous) {
     (Some(message), _) => cleaned_message(message),
-    (None, Some(previous)) if has(args, "--no-edit") => cleaned_again(told(&previous.rest).message.trim_end_matches(GIT_BLANK).to_string()),
-    (None, None) if has(args, "--no-edit") && merging.is_some() => {
+    (None, Some(previous)) if flag("--no-edit") => cleaned_again(told(&previous.rest).message.trim_end_matches(GIT_BLANK).to_string()),
+    (None, None) if flag("--no-edit") && merging.is_some() => {
       cleaned_again(merging.as_ref().map(|(_, message)| message.trim_end_matches(GIT_BLANK).to_string()).unwrap_or_default())
     }
     _ => return unsupported("commit` without -m (there is no editor)"),
