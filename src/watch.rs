@@ -134,6 +134,12 @@ pub fn stop(root: &Path, author: &str) -> Result<String> {
       let _lock = workspace::lock(root)?;
       let mut ws = Workspace::open(root)?;
       let mut store = Store::open(&ws.store)?;
+      // On where the files are: Git may have moved on its own (a review of the thirty-first
+      // round: a commit of Git's with `t/.NV` in it, and the look refused the file as new).
+      workspace::unfold(&mut store, &mut ws)?;
+      if let Some(done) = crate::colocated::follow(&mut store, &mut ws)? {
+        eprintln!("nv: {done}");
+      }
       workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)
     })();
     if let Err(why) = looked {
@@ -268,6 +274,19 @@ pub fn caught_up(root: &Path, within: Duration) -> Caught {
   Caught::Yes
 }
 
+/// Where Git moved on its own, that first, as the hook after a tool's write does: what is recorded
+/// is recorded on where the files are, and a restore cut short that Git has moved past is given
+/// up (a review of the thirty-first round: the watcher looked against where nv stood before Git's
+/// commit, did not give the restore up, and ended). What cannot be followed is said, and the
+/// snapshot refuses what it would have refused.
+fn follow_git(store: &mut Store, ws: &mut Workspace) {
+  match crate::colocated::follow(store, ws) {
+    Ok(Some(done)) => println!("nv: {done}"),
+    Ok(None) => {}
+    Err(why) => eprintln!("nv: could not follow Git: {why}"),
+  }
+}
+
 pub fn watch(root: &Path, author: &str) -> Result<()> {
   let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
   Workspace::open(&root)?;
@@ -302,6 +321,8 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
     let _lock = workspace::lock(&root)?;
     let mut ws = Workspace::open(&root)?;
     let mut store = Store::open(&ws.store)?;
+    workspace::unfold(&mut store, &mut ws)?;
+    follow_git(&mut store, &mut ws);
     workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)?;
   }
   std::fs::write(root.join(".nv").join("watch.root"), root.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -392,6 +413,7 @@ pub fn watch(root: &Path, author: &str) -> Result<()> {
         let mut ws = Workspace::open(&root)?;
         let mut store = Store::open(&ws.store)?;
         workspace::unfold(&mut store, &mut ws)?;
+        follow_git(&mut store, &mut ws);
         let reported = workspace::record_events(&ws, &std::mem::take(&mut paths))?;
         let look = if missed.replace(false) { Look::Everywhere } else { Look::Recorded };
         let id = workspace::snapshot(&mut store, &mut ws, author, look)?;

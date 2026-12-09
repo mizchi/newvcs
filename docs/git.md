@@ -689,9 +689,16 @@ There Git is Git:
   history with Git, or move Git to a commit before it; nv then takes in
   the rest). What needs the history to be nv's (`push`, `sync`,
   `publish`, `export`, `link`, `unlink`, `links --update`, `rebuild`)
-  is refused, and touches nothing. Before the thirty-first round, one
-  raw commit of `t/.NV` stopped every command of nv's in the directory
-  for good, and adopting it again failed.
+  is refused, and touches nothing. Each commit of Git's stood on is
+  noted with nv's commit for it (`.nv/git-stood/<id>`), apart from the
+  map of Git's ids: back on it, after a commit and a `git reset`, nv
+  stands on the same commit of its own, and a mark made there is
+  somewhere to go again. That commit is never a move of nv's for Git to
+  be brought along to, nor one given to Git under a name, whatever a
+  command killed on its way left. The watcher, and `nv watch --stop`,
+  follow Git before they look, as a command does. Before the
+  thirty-first round, one raw commit of `t/.NV` stopped every command of
+  nv's in the directory for good, and adopting it again failed.
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then

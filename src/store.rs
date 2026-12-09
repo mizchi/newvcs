@@ -921,10 +921,18 @@ impl Store {
   /// commits as it follows Git, which are not worked out again from the store. What was worked out
   /// from it meanwhile goes with them. A torn end is still left for a command that records to cut.
   pub fn keep_taken_in(&mut self) -> Result<()> {
-    self.taking_in = true;
-    let done = self.flush();
-    self.taking_in = false;
-    done
+    self.taking_in(Store::flush)
+  }
+
+  /// Run `take`, which takes in from elsewhere, with the store written as it goes, as a command
+  /// that records writes it: at every few megabytes, in a process that only looks as well (a
+  /// review of the thirty-first round: a look that took in Git's commits kept every object of
+  /// them in memory until it was done). A torn end is still left for a command that records to cut.
+  pub fn taking_in<T>(&mut self, take: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let was = std::mem::replace(&mut self.taking_in, true);
+    let taken = take(self);
+    self.taking_in = was;
+    taken
   }
 
   /// Everything this store holds, durable: what is waiting written, then the segment and the logs
