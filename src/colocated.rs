@@ -2096,14 +2096,12 @@ pub fn publish_step(args: &[String]) -> i32 {
   // gone (killed with its process group), and Git, writing to nobody, would die of it, after its
   // commit or after a hook's own commit had made it fail, and say neither (twenty-ninth round: the
   // hook's commit was taken for nv's). What Git prints on its output is kept, to be read.
-  let (Ok((out_from, out_to)), Ok((err_from, err_to))) = (std::io::pipe(), std::io::pipe()) else {
-    say("cannot make a pipe for Git's commit");
+  let (Some((out_to, printed)), Some((err_to, shown))) = (hear(dir, "out", false), hear(dir, "err", true)) else {
+    say("cannot make a file in .nv for what Git's commit says");
     let_go_of_index(dir);
     return 2;
   };
   commit.stdout(out_to).stderr(err_to);
-  let printed = hear(out_from, false);
-  let shown = hear(err_from, true);
   // The index Git is handed, under a second name: Git writes a new file in its place once it has
   // made the commit, and that file, with what hooks did to it after, is the index Git would leave.
   keep_own_before(own);
@@ -2112,10 +2110,8 @@ pub fn publish_step(args: &[String]) -> i32 {
   crate::limits::pause_at("step-gentle");
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
-  // This step's ends of the pipes go with the command: Git's output then ends with Git, or with
-  // the last of its hooks' processes, and is waited for as long as `limits` says.
   drop(commit);
-  let printed = printed.all(crate::limits::GIT_HEARD_AFTER_IT_ENDED);
+  let printed = printed.all();
   let (before_summary, summary) = summary_of(&printed);
   {
     use std::io::Write;
@@ -2194,8 +2190,8 @@ pub fn publish_step(args: &[String]) -> i32 {
   }
   let _ = std::fs::remove_file(own_before(own));
   // What Git and its hooks said on Git's errors is shown to its end, once nothing of Git's is
-  // held: a process a hook left running may hold it open, and may wait for Git's index lock.
-  shown.all(crate::limits::GIT_HEARD_AFTER_IT_ENDED);
+  // held; what a process a hook left running says after that is its own.
+  shown.all();
   code
 }
 
@@ -2262,43 +2258,72 @@ fn say(what: &str) {
   let _ = writeln!(std::io::stderr().lock(), "{what}");
 }
 
-/// What a pipe from Git brings, read by a thread of its own until it ends: shown on this process's
-/// errors as it comes, or kept.
+/// What Git says, to a file with no name in `.nv` that is read as it grows, by a thread of its
+/// own: shown on this process's errors as it comes, or kept. Not a pipe: a process a hook leaves
+/// running holds what it was given, and the end of a pipe came with the end of that process, which
+/// the step waited for (thirtieth round: 5 s on every commit, where `git commit` returns at once).
+/// A file ends nothing and is waited for by nobody, and Git, writing to it, never dies of a reader
+/// gone.
 struct Hearing {
   kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-  ended: std::sync::mpsc::Receiver<()>,
+  stop: std::sync::mpsc::Sender<()>,
+  reading: std::thread::JoinHandle<()>,
 }
 
-fn hear(mut from: std::io::PipeReader, show: bool) -> Hearing {
+/// The file Git is to write to, and the hearing of it. Made under a name `clear_index_copies`
+/// knows, should the step be killed before the name is taken away.
+fn hear(dir: &Path, which: &str, show: bool) -> Option<(std::fs::File, Hearing)> {
+  let path = meta(dir, &format!("git-index-publishing-said.{}.{which}", std::process::id()));
+  let _ = std::fs::remove_file(&path);
+  let to = std::fs::File::options().append(true).create_new(true).open(&path);
+  // Read through a file of its own, whose place in the file is not the writers'.
+  let from = std::fs::File::open(&path);
+  let _ = std::fs::remove_file(&path);
+  let (to, mut from) = (to.ok()?, from.ok()?);
   let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-  let (end, ended) = std::sync::mpsc::channel();
   let keeping = kept.clone();
-  std::thread::spawn(move || {
+  let (stop, stopped) = std::sync::mpsc::channel::<()>();
+  let reading = std::thread::spawn(move || {
     use std::io::{Read, Write};
     let mut chunk = [0u8; 8192];
-    loop {
-      match from.read(&mut chunk) {
-        Ok(0) => break,
-        Ok(read) if show => {
-          let _ = std::io::stderr().lock().write_all(&chunk[..read]);
+    let mut at = 0u64;
+    // What the file has now, and no more: a process that writes without end does not keep this
+    // reading.
+    let mut read_on = || {
+      let end = from.metadata().map(|meta| meta.len()).unwrap_or(0);
+      while at < end {
+        let want = chunk.len().min(usize::try_from(end - at).unwrap_or(chunk.len()));
+        match from.read(&mut chunk[..want]) {
+          Ok(0) => break,
+          Ok(read) => {
+            at += read as u64;
+            if show {
+              let _ = std::io::stderr().lock().write_all(&chunk[..read]);
+            } else {
+              keeping.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..read]);
+            }
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+          Err(_) => break,
         }
-        Ok(read) => keeping.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..read]),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-        Err(_) => break,
+      }
+    };
+    loop {
+      read_on();
+      if !matches!(stopped.recv_timeout(std::time::Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        return read_on();
       }
     }
-    let _ = end.send(());
   });
-  Hearing { kept, ended }
+  Some((to, Hearing { kept, stop, reading }))
 }
 
 impl Hearing {
-  /// Everything the pipe brought, once it has ended, or after `limit` what it brought by then: a
-  /// process a hook left running may hold it open.
-  fn all(self, limit: std::time::Duration) -> Vec<u8> {
-    if self.ended.recv_timeout(limit).is_err() {
-      crate::limits::trace_step("Git's output did not end in time");
-    }
+  /// Everything written so far: all Git said, once Git has ended. What a process a hook left
+  /// running says after is not waited for.
+  fn all(self) -> Vec<u8> {
+    let _ = self.stop.send(());
+    let _ = self.reading.join();
     std::mem::take(&mut *self.kept.lock().unwrap_or_else(|e| e.into_inner()))
   }
 }

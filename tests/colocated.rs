@@ -716,7 +716,11 @@ HOOK
 chmod +x .git/hooks/pre-commit",
   );
   let out = sh(&dir, "echo agent >> a.txt && $NV commit . agent");
-  let developer = ok(&dir, "git log -1 --format=%s%n%H");
+  // The hook's job no longer holds `nv commit` up (thirtieth round): its commit may come after.
+  let developer = ok(
+    &dir,
+    "i=0; until git log -1 --format=%s | grep -qx developer || [ $i -ge 500 ]; do i=$((i+1)); sleep 0.02; done; git log -1 --format=%s%n%H",
+  );
   assert!(developer.starts_with("developer\n"), "{developer}");
   let id = developer.lines().nth(1).unwrap();
   assert!(!out.status.success() && !text(&out).contains(id), "{}", text(&out));
@@ -2862,6 +2866,26 @@ chmod +x .git/hooks/post-commit"#,
   let said = ok(&dir, "$NV reconcile . 2>&1");
   assert_eq!(ok(&dir, "git log --format=%s -3"), "stamp\nagent\nbase", "{said}");
   assert_eq!(ok(&dir, "git status --porcelain"), "", "{said}");
+}
+
+/// Thirtieth round: a hook that starts a job in the background without sending its output
+/// elsewhere held what Git gave it, and `nv commit` waited for the end of that until the job
+/// ended, on every commit; `git commit` returns at once.
+#[test]
+fn a_job_a_hook_leaves_running_does_not_hold_up_the_commit() {
+  let dir = adopted("hook-background");
+  let pids = dir.parent().unwrap().join("colocated-hook-background.pids");
+  let _ = std::fs::remove_file(&pids);
+  for hook in ["pre-commit", "post-commit"] {
+    std::fs::write(dir.join(".git/hooks").join(hook), format!("#!/bin/sh\nsleep 20 &\necho $! >> {}\nexit 0\n", pids.display())).unwrap();
+  }
+  let took = ok(
+    &dir,
+    "chmod +x .git/hooks/*-commit && echo agent >> a.txt && s=$(date +%s%N) && $NV commit . agent >/dev/null && e=$(date +%s%N) && echo $(( (e - s) / 1000000 ))",
+  );
+  let _ = sh(&dir, &format!("kill $(cat {}) 2>/dev/null", pids.display()));
+  assert!(took.parse::<u64>().unwrap() < 4000, "nv commit took {took} ms");
+  assert_eq!(ok(&dir, "git log --format=%s -1; git status --porcelain"), "agent");
 }
 
 /// Thirtieth round: where a pre-commit hook commits nv's change itself, nv brought Git's index up
