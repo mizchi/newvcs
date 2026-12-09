@@ -3163,6 +3163,35 @@ fn a_command_that_only_looks_leaves_the_store_byte_for_byte() {
   assert_eq!(ok(&dir, "$NV since . base"), "M a.txt\nA d/y.txt\nA n.txt");
 }
 
+/// Thirty-second round: after a snapshot that brought the files back to a state seen before (the
+/// commit's), the first `nv status`, `nv status --unrecorded` or `nv since . base` appended the
+/// state's root to `roots.map`: its tree was in the store already, so nothing waited to be written
+/// with it, and the root went straight to the file. Beside Git and with no Git beside it.
+#[test]
+fn a_command_that_only_looks_leaves_the_store_byte_for_byte_at_a_state_seen_before() {
+  let beside = adopted("looks-leave-the-store-revisited");
+  let alone = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-looks-leave-the-store-revisited-alone");
+  let _ = std::fs::remove_dir_all(&alone);
+  std::fs::create_dir_all(&alone).unwrap();
+  ok(&alone, "$NV git init -q -b main . && echo 1 > a && $NV git add -A && $NV git commit -q -m base");
+  assert!(!alone.join(".git").exists());
+  for dir in [&beside, &alone] {
+    let file = if dir.join("a.txt").exists() { "a.txt" } else { "a" };
+    ok(dir, &format!("echo 2 > {file} && $NV snapshot . >/dev/null && $NV git show HEAD:{file} > {file} && $NV snapshot . >/dev/null"));
+    let store = "find .nv/store -type f | sort | xargs cksum";
+    let before = ok(dir, store);
+    // Beside Git, `nv git` is Git. With none, it sets the snapshots aside to answer in Git's terms,
+    // which moves where the workspace stands: not a look (`docs/limitations.md`).
+    let gits: &[&str] = if dir == &beside { &["git status", "git diff"] } else { &[] };
+    for look in ["status .", "status . --unrecorded", "since . base", "log .", "pending .", "check ."].iter().chain(gits) {
+      sh(dir, &format!("$NV {look}"));
+      assert_eq!(ok(dir, store), before, "`nv {look}` wrote to the store in {}", dir.display());
+    }
+    assert_eq!(ok(dir, "$NV status . 2>/dev/null"), "");
+    assert_eq!(ok(dir, "$NV since . base"), "");
+  }
+}
+
 /// Thirty-first round: `git rm --cached stamp.txt` and `stamp.txt` in `.gitignore`; `nv status`
 /// and `nv since <dir> base` listed only the `.gitignore`, and `nv commit` then published the
 /// removal of `stamp.txt` as well, as `git status` said it would. What they list is what the

@@ -379,7 +379,14 @@
   segment) stays with it and is worked out again by the next, which costs
   each such look what the snapshots since the last commit changed
   (thirty-first round: the first `nv status` after a snapshot appended
-  its trees to `objects.seg` and `roots.map`). The one exception is what
+  its trees to `objects.seg` and `roots.map`; thirty-second round: after
+  a snapshot back to a state seen before, whose trees the store had, it
+  still appended the state's root to `roots.map`). `nv git status`,
+  `nv git diff` and Git's other looks, said where no Git is beside the
+  workspace, are not among them: to answer in Git's terms they set the
+  snapshots aside (`folded`), which moves where the workspace stands, and
+  write the trees they work out, as a command that records does. Beside
+  Git, `nv git` is Git, and writes nothing of nv's. The one exception is what
   is taken in from elsewhere: `since`, which builds on where the
   workspace stands, takes Git's commits in where Git moved, as every
   command that builds does, and writes them as it goes, every few
