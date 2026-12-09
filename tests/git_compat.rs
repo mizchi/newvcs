@@ -1098,3 +1098,42 @@ fn a_commit_all_refused_for_its_message_leaves_what_add_read_as_it_was() {
   assert_eq!(std::fs::read(dir.join(".nv/git-read-as")).unwrap_or_default(), read_as, "what add read is as it was");
   assert_eq!(sh("$NV git status --porcelain").1, "M  a.txt\n M b.txt\n");
 }
+
+/// What Git 2.56 says where Git 2.43 says otherwise, held here where the Git beside the cases may
+/// be 2.43 and cases 122 and 152 are passed over (as the macOS CI's Git 2.56.1 printed it for the
+/// thirty-first round's cases 155 and 156): a boundary left blank by `blame` keeps no column for a
+/// `^`, and a `branch` that lists branches reads no `core.maxTreeDepth`, where `status` dies of it.
+#[test]
+fn what_git_2_56_says_is_said_beside_an_older_git() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("as-git-2-56");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+      ("GIT_CONFIG_GLOBAL", "/dev/null"),
+      ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+  };
+  let (code, said) = sh(
+    "$NV git init -q -b main && printf 'a\\nb\\n' > f && $NV git add f && $NV git commit -q -m one && printf 'a\\nB\\n' > f && $NV git commit -q -a -m two",
+  );
+  assert_eq!(code, 0, "{said}");
+  let id = sh("$NV git rev-parse --short HEAD").1;
+  let (code, said) = sh("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=blame.blankBoundary GIT_CONFIG_VALUE_0=true $NV git blame f | cut -c1-9");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, format!("        (\n{} (\n", id.trim()), "a blank boundary is as wide as the ids, which are seven wide");
+  let given = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.maxTreeDepth GIT_CONFIG_VALUE_0=true";
+  assert_eq!(sh(&format!("{given} $NV git branch")), (0, "* main\n".to_string()));
+  let (code, said) = sh(&format!("{given} $NV git status --short"));
+  assert_eq!((code, said.as_str()), (128, "fatal: bad numeric config value 'true' for 'core.maxtreedepth': invalid unit\n"));
+}

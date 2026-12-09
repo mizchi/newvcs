@@ -492,8 +492,9 @@ all of Git has it by keeping Git in the directory.
   file across a move costs the diff of the commit that made it, as in Git.
 - Where Git's output changed between versions, nv's is the newest Git's
   it has been held to (2.56, macOS CI's): `blame` keeps a column for a
-  boundary's `^` only where a line shown is from one (2.43 kept it
-  always, and printed the other ids a character longer), and a rename's
+  boundary's `^` only where a line shown is from one and is not left
+  blank by `blame.blankBoundary` (2.43 kept it always, and printed the
+  other ids a character longer), and a rename's
   score counts a last line with no line feed after it (2.43 did not: a
   rename it scored 61% is 79%). Case 122 holds nv to these and runs only
   on Git 2.56 or later (`# needs Git 2.56`; the harness passes over it
@@ -541,7 +542,12 @@ all of Git has it by keeping Git in the directory.
   source reads them; 2.56 also says which value of
   `diff.wsErrorHighlight` it could not read, as case 152 holds); and
   `merge.verbosity` and `merge.renameLimit`, which Git reads as it begins
-  a merge of trees and a fast-forward does not. `index.threads` is a
+  a merge of trees and a fast-forward does not. Git 2.56 reads
+  `core.maxTreeDepth` in fewer commands than 2.43, which died of it in
+  every one: a `branch` that lists branches goes on, a `status` dies, as
+  the macOS CI found. nv takes it for one of the repository's settings,
+  as `index.version` is (case 152; which other commands 2.56 reads it in
+  was not seen, and no Git 2.56 was run here). `index.threads` is a
   boolean or a number, and `true` stopped every nv command. Of these, Git
   reads `checkout.thresholdForParallelism` wherever it writes files of a
   tree (`reset --hard`, `merge`, `clone` too) and `index.version` also in

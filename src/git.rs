@@ -562,7 +562,8 @@ const RENAMES: ReadAs = ReadAs::WordOrBool(&["copies", "copy"], true);
 /// and what each command reads of its own. `advice.*` is in `ADVICE`. Where Git 2.56 reads a key
 /// otherwise, it is as 2.56 has it: `core.bigFileThreshold` is read only where Git hashes or
 /// diffs a file's content, which depends on what is on disk, and is not here; `merge.stat` and
-/// `merge.diffstat` Git dies of no value of (case 152).
+/// `merge.diffstat` Git dies of no value of; `core.maxTreeDepth` is not read by a `branch` that
+/// lists branches, so it is taken to be among the repository's settings (case 152).
 const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("core.filemode", ReadAs::Bool, Readers::Every),
   ("core.ignorecase", ReadAs::Bool, Readers::Every),
@@ -608,7 +609,7 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
   ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
   ("feature.experimental", ReadAs::Bool, Readers::Settings),
-  ("core.maxtreedepth", ReadAs::Int, Readers::Every),
+  ("core.maxtreedepth", ReadAs::Int, Readers::Settings),
   ("index.version", ReadAs::Int, Readers::Settings),
   // A boolean (true: as many as the machine has) or a number (`repo_config_get_index_threads`).
   (
