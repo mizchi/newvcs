@@ -36,6 +36,24 @@ use crate::store::Store;
 use crate::workspace::{self, Look, Workspace};
 use crate::{Id, Result, hex};
 
+// What a runner says goes to a file (`runner.log`) that may be full: written through `output`,
+// where a write that fails ends nothing half-way, as the standard macros, which panic, would
+// (thirtieth round).
+macro_rules! println {
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    crate::output::say(line.as_bytes())
+  }};
+}
+macro_rules! eprintln {
+  ($($arg:tt)*) => {{
+    let mut line = format!($($arg)*);
+    line.push('\n');
+    crate::output::say_aside(line.as_bytes())
+  }};
+}
+
 /// The file a repository declares its conditions in, at its top.
 pub const FILE: &str = "nv.toml";
 

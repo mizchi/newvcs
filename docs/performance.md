@@ -503,6 +503,34 @@ A fourth run, the binary built again from the commit, on a busier VM:
 31.3. Nothing moved beyond the noise: the summary Git now prints is a diff
 of the three paths the commit changed, and the link and two stats are
 microseconds.
+The thirtieth round's reviewer measured, on a 4-core VM under load
+(20,000 files in 1,000 directories, adopted), `nv status` level with `git
+status` rather than ahead of it, and `nv commit --tracked` 7–15% further
+behind `git commit -qam` than the table above says. The round's changes to
+the commit beside Git (what Git says goes to files read as they grow, not
+to pipes; nv's index is checked against the repository's objects, from the
+index's own tree record, before it becomes Git's) were measured against
+the binary before them on the same kind of tree: the same 4-core Xeon VM
+(2.1 GHz, ext4, Git 2.43), other agents' builds and tests running beside
+it (load average 2.0 to 3.2), each binary on a tree of its own and the two
+interleaved, three files edited before each run, medians of 30 to 40 runs
+in four rounds, the last with the binaries' trees swapped:
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `nv status` / `git status` (twin) | 44.2 / 27.7 / 24.4 / 24.6 ms | 41.9 / 29.2 / 23.8 / 25.1 ms | 45.8 / 39.2 / 36.9 / 35.8 ms |
+| `nv commit --recorded` / `git add` and `git commit -qm` | 83.5 / 62.6 / 61.2 / 65.8 ms | 82.5 / 68.8 / 65.6 / 64.7 ms | 75.2 / 61.8 / 56.3 / 59.0 ms |
+| `nv commit --tracked` / `git commit -qam` | 101.6 / 85.5 / 79.2 / 85.7 ms | 102.8 / 84.3 / 81.3 / 82.5 ms | 54.8 / 43.6 / 39.2 / 38.9 ms |
+
+The differences follow the tree more than the binary (the round with the
+trees swapped turns them over): `--recorded` is 3.5% slower on average
+over the four rounds, inside the noise between them, and `--tracked` did
+not move. In a commit with no hook that staged anything, the check of
+nv's index reads two files and starts no process. Under this load `nv
+status` is ahead of `git status` (by 9 to 37%), as the table above has it
+idle; the reviewer's level figure was taken under more load. The idle
+figures above are kept; they were measured idle, on the trees they name.
+`--tracked` was 1.9 to 2.2 times `git commit -qam` here, as above.
 
 ## `nv git` against Git on the same commands
 

@@ -576,7 +576,23 @@ There Git is Git:
   given: the paths are handed to Git as pathspecs of their own taken
   literally (`:(literal)<path>`), not by setting `GIT_LITERAL_PATHSPECS`,
   which a hook's `git diff --cached -- '*.py'` would inherit and match
-  nothing with. nv's own look at the files reads the same exclude files,
+  nothing with. What the user's environment says of every pathspec
+  (`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
+  `GIT_ICASE_PATHSPECS`) is the commit's and its hooks', and not that of
+  the Git commands nv runs to look, which name paths and nothing else
+  (thirtieth round: with any of them set, `git check-ignore` refused and
+  `nv commit` of a new file failed). The hooks are given, as
+  `GIT_INDEX_FILE`, the whole path of the index the commit is made from,
+  which is nv's own: Git's own `commit -a`, `-i` and `-o` give
+  `pre-commit` the whole path of an index that is not `.git/index`
+  either, and keep Git's index locked meanwhile, as nv does. Its
+  `post-commit` is the exception (see "Not done" below). What Git and the
+  hooks say is shown as they say it, and a job a hook leaves running in
+  the background does not hold the command up. A
+  `GIT_INDEX_FILE` that names another index than Git's own, given to
+  `nv commit` where `GIT_DIR` names no other repository, is refused
+  before anything is touched: the commit is made from Git's index, and
+  the other one was left unread. nv's own look at the files reads the same exclude files,
   `core.autocrlf` and `core.fileMode` (where it is false, a file's
   executable bit is not a change, and a new file is not executable, as
   Git has it). What nv records of a file is the file: one Git stores
@@ -616,7 +632,18 @@ There Git is Git:
   commit is built in an index of nv's own, a copy of Git's; Git's index
   is touched only once a commit exists, to be brought up to it. So if no
   commit comes of it (a hook said no, Git would not add a path, nv was
-  killed), Git's index was never changed. A file staged in part is
+  killed), Git's index was never changed. Where nv's index then becomes
+  Git's, it names nothing the repository lacks: what a hook staged in it
+  after the commit is kept where the repository has its object, and
+  taken back to the commit's where it does not (thirtieth round: a
+  `post-commit` hook that committed in another repository, `cd ../mirror
+  && git add m`, staged the mirror's file in it, and Git's index then
+  named a blob `git fsck` called missing, and refused the next commit).
+  The index's own record of its trees says, from the file alone, that no
+  hook staged anything; only where it does not is Git asked. Bringing
+  Git's index up to a commit is a reset of its paths, of the index alone:
+  ORIG_HEAD stays as the user's last reset, merge or rebase left it
+  (thirtieth round: a reset of no paths wrote it over). A file staged in part is
   refused by name: which of its lines go in is the user's to say. A
   commit refused, by a hook or for such a file, leaves Git's index file
   as it was, byte for byte: the Git commands nv runs only to look take no
@@ -685,9 +712,26 @@ recorded an edit of stops `nv commit`, which names it (Git would not
 commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
-before anything is imported. `nv status` does not
-take Git's moves in, because looking changes nothing; it says when Git
-has moved, and what it then lists is against the commit nv knows. Only the history behind the commit Git is on is imported, and
+before anything is imported. `nv status` and `nv pending` do not
+take Git's moves in, because looking changes nothing; each says when Git
+has moved, and what it then lists is against the commit nv knows
+(`pending` took them in until the thirtieth round). Where the commit Git
+is on is one a publishing of nv's made and did not live to take in, they
+and `nv check` say that, and not that Git moved, and they name a lock on
+Git's index such a publishing left.
+A `post-commit` hook runs inside Git's commit, and so before nv has
+made Git's index the commit's and let go of its lock: it is given nv's
+index as `GIT_INDEX_FILE`, where Git's own commit gives `post-commit`
+`.git/index`, brought up and unlocked. What it stages there is kept, as
+above; a hook that stages in Git's index itself (`unset GIT_INDEX_FILE;
+git add built.txt`) is refused by the lock and its staging is lost, and
+one that commits in another repository with the index it was given
+fails there (the mirror's commit is not made) where under `git commit`
+it is. Doing as Git does would need Git's index to hold nv's staging
+before the commit exists (Git's own commit has it there from the
+start), or nv to run that hook itself after Git's commit; the first is
+what nv keeps from, so that a commit refused or killed leaves Git's
+index the user's, and Git has no way to leave out one hook of a commit. Only the history behind the commit Git is on is imported, and
 more when Git goes elsewhere. A file stored through a filter whose bytes
 are not the commit's is taken for the commit's only once Git has said so
 (after a commit, or when Git found nothing to commit in it): until then
