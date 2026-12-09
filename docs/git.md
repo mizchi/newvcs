@@ -435,7 +435,21 @@ all of Git has it by keeping Git in the directory.
   tree as it was. Git resets and puts back what it had set aside, and in
   doing so can remove an untracked file standing where a tracked
   directory was, or drop what was staged (twenty-sixth round); nv
-  removes nothing it cannot give back.
+  removes nothing it cannot give back. The thirtieth round found two
+  more of these, and they are left as they are: Git 2.43 removes an
+  untracked file `d` that stands where the tracked directory `d` was
+  when the merge is refused for an untracked file the other side adds,
+  where nv keeps it; and under `core.autocrlf=input` Git writes a file
+  staged as new with CRLF back with LF as it puts back what it had set
+  aside, where nv leaves the file's bytes. Either way nv's files are the
+  ones the user had.
+- `checkout -b <name> <start>` and `switch -c <name> <start>`, where
+  another branch stands in the way of the name (`feat` of `feat/x`): Git
+  finds it only as it writes the branch, after it has gone to `<start>`
+  and named the files that differ. From the commit HEAD is on, nv names
+  the same files and fails as Git does (case 151). From another commit,
+  Git has moved the files and stays on the old branch; nv refuses before
+  it moves anything, with Git's error and without its list.
 - `fsck` does not report dangling objects.
 - Commit dates are taken from `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` only
   as `<seconds> <+hhmm>`.
@@ -462,7 +476,17 @@ all of Git has it by keeping Git in the directory.
   score counts a last line with no line feed after it (2.43 did not: a
   rename it scored 61% is 79%). Case 122 holds nv to these and runs only
   on Git 2.56 or later (`# needs Git 2.56`; the harness passes over it
-  elsewhere). One difference is left as 2.43 has it: `config --get
+  elsewhere). The thirtieth round's reviewer, on Git 2.43, found both
+  again (a boundary's column, a rename of short files with no last line
+  feed); they were checked against Git 2.56's `builtin/blame.c` and
+  `diffcore-delta.c` and left. A name too long for a stat's column loses
+  as many columns of its start as it must (2.56; 2.43 took off as many
+  bytes, so that a name of wide characters kept more than fits): case
+  149, which needs Git 2.56. Names are measured in the columns Git gives
+  them (a mark that combines takes none, a wide character two: case
+  148), by tables made from Unicode 15.1's character database by Git's
+  rule (`src/width.rs`); Git 2.56's tables come from a later Unicode,
+  and a character assigned or made wide since 15.1 is one column to nv. One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
   Git's configuration is read as 2.56 reads it, where 2.43 read it
