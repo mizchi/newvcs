@@ -171,10 +171,28 @@ fn a_link_is_one_change_however_many_files_the_directory_has() {
   let before = size(&dir);
   ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
   // The files it wrote are known to be what it wrote, though none of them had been written
-  // out of this store before: the next look does not read them all again.
+  // out of this store before: the next look does not read them all again. Those written in the
+  // last 20 ms of the link (`RACY_NANOS`) may be read, and no others: how many those are depends
+  // on how fast the machine writes, so they are counted from the files' own times (a fixed share
+  // of the 1,500 failed where they were written faster).
+  let mtime = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+  let times: Vec<_> = std::fs::read_dir(dir.join("work/vendor/lib/many")).unwrap().map(|e| mtime(&e.unwrap().path())).collect();
+  let last = *times.iter().max().unwrap();
+  let late = times.iter().filter(|t| last.duration_since(**t).unwrap_or_default() < std::time::Duration::from_millis(20)).count();
+  let reads = |looked: &str| -> usize {
+    looked.split("read ").nth(1).and_then(|rest| rest.split(',').next()).and_then(|n| n.parse().ok()).expect(looked)
+  };
+  // The look begins once those are older than 20 ms, so that it can believe what it reads.
+  std::thread::sleep(std::time::Duration::from_millis(40));
   let looked = ok(&dir, "$NV status work 2>&1 | grep '^looked at'");
-  let reads: usize = looked.split("read ").nth(1).and_then(|rest| rest.split(',').next()).and_then(|n| n.parse().ok()).expect(&looked);
-  assert!(reads < 600, "after writing 1500 files, a look read {reads} of them: {looked}");
+  assert!(
+    reads(&looked) <= late + 8,
+    "after writing 1500 files, {late} of them in the last 20 ms, a look read {}: {looked}",
+    reads(&looked)
+  );
+  // And what it read is believed from then on.
+  let again = ok(&dir, "$NV status work 2>&1 | grep '^looked at'");
+  assert_eq!(reads(&again), 0, "a second look read again: {again}");
   ok(&dir, "$NV commit work 'link the library' >/dev/null");
   // Recorded and then published: neither commit lists the fifteen hundred files.
   let grew = size(&dir) - before;
