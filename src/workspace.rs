@@ -468,7 +468,27 @@ impl Workspace {
     if elsewhere && let Some(id) = landed_apart_commit(self) {
       note_landed_apart(self, &id)?;
     }
-    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), None, 0);
+    // Where it stood on the ref it leaves is kept, and where it last stood on the ref it goes to
+    // is where it stands there again, if its commit still stands on that (`remote::find_place`
+    // asks anew where it does not). Twenty-ninth round: back from another ref, the workspace
+    // asked where it stood as if it had never seen the ref, and took what it had fetched from
+    // either ref for commits made here.
+    let mut seen = refs_seen(self);
+    let mut back = (None, 0);
+    if elsewhere {
+      if let (Some(old_url), Some(old_name), Some(pushed)) = (&self.remote, &self.remote_ref, self.pushed) {
+        seen.retain(|(u, n, _, _)| (u, n) != (old_url, old_name));
+        seen.push((old_url.clone(), old_name.clone(), pushed, self.seq));
+      }
+      if let Some((_, _, pushed, seq)) = seen.iter().find(|(u, n, _, _)| (u.as_str(), n.as_str()) == (url, name)) {
+        back = (Some(*pushed), *seq);
+      }
+      if seen.iter().all(|(u, n, _, _)| !u.contains(char::is_whitespace) && !n.contains(char::is_whitespace)) {
+        let text: String = seen.iter().map(|(u, n, id, seq)| format!("{} {seq} {u} {n}\n", hex(id))).collect();
+        crate::write_whole(&self.root.join(META).join(REFS_SEEN), text)?;
+      }
+    }
+    (self.remote, self.remote_ref, self.pushed, self.seq) = (Some(url.to_string()), Some(name.to_string()), back.0, back.1);
     self.save()?;
     crate::limits::die_at("remote-set");
     if elsewhere {
@@ -3395,6 +3415,25 @@ pub fn landed_apart_commit(ws: &Workspace) -> Option<Id> {
 pub(crate) fn note_landed_apart(ws: &Workspace, id: &Id) -> Result<()> {
   let (url, name) = followed(ws);
   crate::write_durable(&landed_apart(ws), format!("{} {url} {name}\n", hex(id)))
+}
+
+/// Where the workspace last stood on each ref it has left: its tip as last seen there, and its
+/// position (`<id> <seq> <url> <ref>` a line).
+const REFS_SEEN: &str = "refs-seen";
+
+/// The refs the workspace has left, each with where it last stood on it.
+pub fn refs_seen(ws: &Workspace) -> Vec<(String, String, Id, u64)> {
+  let text = std::fs::read_to_string(ws.root.join(META).join(REFS_SEEN)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| {
+      let mut words = line.split(' ');
+      let id = words.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok())?;
+      let seq = words.next()?.parse().ok()?;
+      let (url, name) = (words.next()?.to_string(), words.next()?.to_string());
+      words.next().is_none().then_some((url, name, id, seq))
+    })
+    .collect()
 }
 
 /// The server and the ref the workspace follows, as `landed_apart` names them.

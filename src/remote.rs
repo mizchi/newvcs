@@ -586,7 +586,10 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     // Back from the workspace's commit through the commits it made itself: what they stand on
     // has to be what it last saw of the ref. Another commit met first is one the ref brought
     // some other way (a branch that caught up, gone to after this one was taken back).
-    let own: std::collections::HashSet<String> = ws.operations().into_iter().map(|(_, _, id)| id).collect();
+    // A sync's own line names where the ref was, not anything made here: back from another ref
+    // whose tip a sync took, that tip would pass for the workspace's own (twenty-ninth round).
+    let own: std::collections::HashSet<String> =
+      ws.operations().into_iter().filter(|(_, what, _)| what != "sync").map(|(_, _, id)| id).collect();
     let mut at = ws.base;
     let mut stands = false;
     while let Some(id) = at {
@@ -676,6 +679,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
           }
         }
       }
+      not_from_another_ref(store, ws, &id, url, name)?;
       (ws.pushed, ws.seq) = (Some(id), seq);
       return Ok(true);
     }
@@ -687,6 +691,62 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   Err(format!(
     "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
   ))
+}
+
+/// What the workspace stands on above where it was found on the ref (`at`) is what it made
+/// itself, not what it fetched from a ref it followed before: a sync would take that for its own
+/// and make it again on the tip, and a push would carry it to this ref as the workspace's
+/// (twenty-ninth round: back from another ref, a writer's own commit, landed there under another
+/// id, was merged with itself; another writer's commit was pushed again under its message, with
+/// none of its change; a commit outside the view could never be sent). Refused, with the ways on.
+fn not_from_another_ref(store: &mut Store, ws: &Workspace, at: &Id, url: &str, name: &str) -> Result<()> {
+  let mut above = Vec::new();
+  let mut here = ws.base;
+  while let Some(id) = here.filter(|id| id != at && above.len() < 100_000) {
+    above.push(id);
+    here = Commit::parents_of(store, &id)?.first().copied();
+  }
+  if above.is_empty() {
+    return Ok(());
+  }
+  let theirs: std::collections::HashSet<Id> = above.iter().copied().collect();
+  let current = (ws.remote.as_deref().unwrap_or_default(), ws.remote_ref.as_deref().unwrap_or_default());
+  for (other_url, other, tip, _) in workspace::refs_seen(ws) {
+    if (other_url.as_str(), other.as_str()) == current {
+      continue;
+    }
+    // The other ref's history as last seen, down to where this ref and the workspace meet.
+    let (mut here, mut walked) = (Some(tip), 0);
+    let mut fetched = Vec::new();
+    while let Some(id) = here.filter(|id| id != at && walked < 100_000) {
+      if theirs.contains(&id) {
+        fetched.push(id);
+      }
+      here = if store.contains(&id) { Commit::parents_of(store, &id)?.first().copied() } else { None };
+      walked += 1;
+    }
+    if fetched.is_empty() {
+      continue;
+    }
+    fetched.reverse();
+    let subject = |store: &mut Store, id: &Id| {
+      Commit::load(store, id).ok().map_or_else(String::new, |c| {
+        let said = String::from_utf8_lossy(&c.rest).into_owned();
+        said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
+      })
+    };
+    let mut named: Vec<String> = fetched.iter().take(5).map(|id| format!("{} ({})", subject(store, id), &hex(id)[..12])).collect();
+    if fetched.len() > 5 {
+      named.push(format!("and {} more", fetched.len() - 5));
+    }
+    let dir = ws.root.display();
+    return Err(format!(
+      "this workspace stands on {} of `{other}` that `{name}` does not have: {}. They came from `{other}`, and were not made here: a sync would take them for this workspace's own, and a push would carry them to `{name}` as such. Nothing was touched.\nTo go on with them where they are: nv remote {dir} {other_url} {other}\nTo work on `{name}`, a workspace of it: nv clone {url} {name} <new-dir>, and what is yours brought over to it as files.",
+      if fetched.len() == 1 { "a commit".to_string() } else { format!("{} commits", fetched.len()) },
+      named.join(", ")
+    ));
+  }
+  Ok(())
 }
 
 /// Hand the server a directory: every tree object from `dir` down, in one

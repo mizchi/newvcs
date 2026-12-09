@@ -7389,3 +7389,59 @@ fn a_flattened_push_that_landed_unheard_is_caught_up_with_before_the_next() {
   assert_eq!(log.matches("Merge side").count(), 1, "{log}");
   assert!(log.starts_with("s\nm\nafter\nafter\n"), "{log}");
 }
+
+/// Twenty-ninth round: a workspace that follows another ref for a while takes, back on the first,
+/// nothing it fetched from either ref for a commit made here. Asked where it stood on `alt`, a
+/// workspace of `main` took main's commits alt did not have for its own: its push carried another
+/// writer's c1 to alt under c1's message; back on main, alt's copies (x1, c1 again, its own w1
+/// under alt's id) were "4 commits made here", folded into one and pushed, and its own w1, on main
+/// already, was merged with itself. A commit it stands on that came from the ref it left is
+/// refused with the ways on; what it made itself goes where it is pushed; and back on main it
+/// stands where it last stood there.
+#[test]
+fn a_workspace_back_from_another_ref_takes_nothing_it_fetched_for_its_own() {
+  let Some((root, url)) = shared_file("back-from-alt") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  let log = |name: &str| run(&format!("rm -rf o && $NV clone {url} {name} o >/dev/null && $NV git -C o log --format=%s && rm -rf o"));
+  run(&format!(
+    "$NV git init -q -b main a && mkdir a/x a/y && echo x > a/x/f && echo y > a/y/g && $NV commit a first >/dev/null \
+     && $NV remote a {url} main >/dev/null && $NV push a >/dev/null 2>&1 \
+     && $NV clone {url} main v >/dev/null && $NV clone {url} main x >/dev/null && $NV remote x {url} alt >/dev/null && $NV push x >/dev/null 2>&1 \
+     && mkdir x/z && echo z > x/z/h && $NV commit x x1 >/dev/null && $NV push x >/dev/null 2>&1 \
+     && $NV clone {url} main c >/dev/null && echo c1 >> c/x/f && $NV commit c c1 >/dev/null && $NV push c >/dev/null 2>&1"
+  ));
+  // A commit made on what alt has goes there: v stood on main where alt began.
+  run(&format!("echo v1 > v/v.txt && $NV commit v v1 >/dev/null && $NV remote v {url} alt >/dev/null && $NV push v"));
+  assert_eq!(log("alt"), "v1\nx1\nfirst\n");
+  // w has main's c1, which alt does not: its push to alt is refused, and says why and what to do.
+  run(&format!("$NV clone {url} main w >/dev/null && echo w1 >> w/y/g && $NV commit w w1 >/dev/null && $NV remote w {url} alt >/dev/null"));
+  let (code, said) = script(&root, "$NV push w");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("c1") && said.contains("`main`") && !said.contains("w1 (") && said.contains("nv remote") && said.contains("nv clone"), "{said}");
+  let (code, said) = script(&root, "$NV sync w");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(log("alt"), "v1\nx1\nfirst\n", "nothing of main's went to alt");
+  // Back on main, it stands where it last stood there, and pushes what it made.
+  let said = run(&format!("$NV remote w {url} main >/dev/null && $NV pending w && $NV push w"));
+  assert!(said.contains("w1") && !said.contains("x1"), "{said}");
+  assert_eq!(log("main"), "w1\nc1\nfirst\n");
+  // Having pushed w1 to main, it goes to alt and is refused there; back on main its next commit
+  // goes on top of its own w1, which is no one else's change to merge with.
+  run(&format!("$NV remote w {url} alt >/dev/null && echo w2 >> w/y/g && $NV commit w w2 >/dev/null"));
+  let (code, said) = script(&root, "$NV sync w");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("w1") && said.contains("c1"), "{said}");
+  let said = run(&format!("$NV remote w {url} main >/dev/null && echo w3 >> w/y/g && $NV commit w w3 >/dev/null && $NV sync w && $NV push w"));
+  assert!(!said.contains("both") && !said.contains("same files"), "{said}");
+  assert_eq!(run("cat w/y/g"), "y\nw1\nw2\nw3\n");
+  assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
+  // v, which pushed v1 to alt, stands on alt's x1: back on main, that is refused too.
+  let (code, said) = script(&root, &format!("$NV remote v {url} main >/dev/null && $NV push v"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("x1") && said.contains("`alt`"), "{said}");
+  assert_eq!(log("main"), "w3\nw2\nw1\nc1\nfirst\n");
+}
