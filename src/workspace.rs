@@ -3561,7 +3561,7 @@ pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
   match unheard_push(ws) {
     None => Ok(()),
     Some(_) => Err(format!(
-      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv sync <dir>` finds out where the workspace stands, or `nv push <dir>` again. Nothing was touched."
+      "{what} is refused: the last push from this workspace was not heard back from, and may have landed. `nv push <dir>` sends it again and hears back; `nv sync <dir>` finds it, where it landed as it was sent. Nothing was touched."
     )),
   }
 }

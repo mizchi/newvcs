@@ -318,7 +318,7 @@ pub fn unmergeable(why: &str) -> Option<&str> {
   why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
 }
 
-fn cannot_merge(paths: &[String], gone: &[String]) -> String {
+fn cannot_merge(paths: &[String], gone: &[String], unheard: bool) -> String {
   let gone = if gone.is_empty() {
     String::new()
   } else {
@@ -327,8 +327,15 @@ fn cannot_merge(paths: &[String], gone: &[String]) -> String {
       gone.join(", ")
     )
   };
+  // Setting the work aside waits for a push not heard back from: what hears back from it is said
+  // first (thirty-first round: `restore pushed` named the sync, and the sync named it).
+  let first = if unheard {
+    "\nThe last push from here was not heard back from, and nothing is set aside until it is: `nv push <dir>` sends it again and hears back."
+  } else {
+    ""
+  };
   format!(
-    "{CANNOT_MERGE}{}{gone}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}{gone}{first}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
@@ -709,9 +716,14 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
             }
             at = Commit::parents_of(store, &here)?.first().copied();
           }
-          if !sent {
+          // A fork shares the commits made before it, and may have pushed them since: one the
+          // server hands over, whole, was carried by some push, since an id alone does not make the
+          // bytes it names (thirty-first round: a fork pushed the workspace's commit after a push
+          // of the workspace's was killed, and every sync and push of the workspace's was refused
+          // for it from then on).
+          if !sent && !held_by_the_ref(url, &id)? {
             return Err(format!(
-              "the server says this workspace stands at {}, a commit of its own that no push of it carried: not taken, and nothing was touched",
+              "the server says this workspace stands at {}, a commit of its own that no push of it carried, and does not hand it over: not taken, and nothing was touched. The same command again asks again",
               &hex(&id)[..12]
             ));
           }
@@ -729,6 +741,17 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   Err(format!(
     "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
   ))
+}
+
+/// Whether the server has the commit `id` among the commits pushed to the repository: it hands it
+/// over, and what it hands over is that commit. A server that only knows the id cannot.
+fn held_by_the_ref(url: &str, id: &Id) -> Result<bool> {
+  let (status, answer) = send(("GET", &format!("{url}/commits/{}", hex(id))), None)?;
+  match status {
+    200 => Ok(object_id(Kind::Commit, &answer) == *id),
+    404 => Ok(false),
+    _ => Err(not_answered("whether it has a commit of this workspace's", status, &answer)),
+  }
 }
 
 /// What the workspace stands on above where it was found on the ref (`at`) is what it made
@@ -1783,7 +1806,7 @@ fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::
     first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
   if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
     return Err(format!(
-      "`{name}` was started on top of commit {}, which the server was never given: history imported from a Git repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nImport that repository and sync a workspace of it: nv import <git-repo> <store>; nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>",
+      "`{name}` was started on top of commit {}, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nSync a workspace of a store that has that history: nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>. A store of history from Git is made with nv import <git-repo> <store>; one that took it from another repository is that workspace's (nv clone <url> <ref> <dir> makes one).",
       &hex(&parent)[..12],
       hex(&parent)
     ));
@@ -3159,7 +3182,7 @@ fn arrive_from(
         .collect();
       gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });
     }
-    return Err(cannot_merge(&clash, &gone));
+    return Err(cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some()));
   }
   done.merged = merged_published.len() + merges;
 
