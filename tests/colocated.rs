@@ -3107,3 +3107,29 @@ fn a_repository_whose_history_nv_cannot_take_in_is_adopted() {
     ok(&dir, "$NV adopt . --undo >/dev/null && $NV adopt . >/dev/null 2>&1 && $NV snapshot . >/dev/null");
   }
 }
+
+/// Thirty-first round: a restore cut short, then a commit made with Git, and every snapshot,
+/// commit and mark failed with "`nv restore <dir> <id>` finishes it, and nothing is recorded
+/// until then", the watcher ended, and the restore it named only gave it up. Git having moved, the
+/// next command that records gives it up, says so, and records.
+#[test]
+fn a_restore_cut_short_is_given_up_by_the_next_command_once_git_moved() {
+  for point in ["restore-noted", "restore-written"] {
+    let dir = adopted(&format!("restore-cut-then-record-{point}"));
+    let state = ok(&dir, "echo a2 > a.txt && $NV snapshot . | cut -d' ' -f1");
+    ok(&dir, "echo a3 > a.txt && echo c > c.txt && $NV snapshot . >/dev/null");
+    let out = sh(&dir, &format!("NV_DIE_AT={point} $NV restore . {state}"));
+    assert!(common::killed(&out), "{point}: {:?} {}", out.status, text(&out));
+    ok(&dir, "git add -A && git commit -q -m 'what is on disk'");
+    // A look says what will become of it, and does nothing.
+    let looked = text(&sh(&dir, "$NV status ."));
+    assert!(looked.contains("gives it up") && !looked.contains("finishes it"), "{point}: {looked}");
+    ok(&dir, "echo agent >> a.txt");
+    let recorded = sh(&dir, "$NV snapshot .");
+    assert!(recorded.status.success(), "{point}: {}", text(&recorded));
+    assert!(text(&recorded).contains("given up"), "{point}: {}", text(&recorded));
+    ok(&dir, "$NV mark . after >/dev/null && $NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "agent\n\na.txt", "{point}");
+    assert_eq!(ok(&dir, "tail -1 a.txt"), "agent", "{point}");
+  }
+}

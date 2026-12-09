@@ -615,7 +615,11 @@
   had. Finishing the restore wrote nothing Git saw, and `status` then
   agreed with Git. Beside Git, a restore cut short is given up, its files
   left as it and Git left them, when Git moved at all before it was
-  finished, back as well as forward.
+  finished, back as well as forward: by the first command that records
+  after the move (a snapshot, a mark, `nv commit`, the watcher), which
+  says so and records; until then `nv status` says that it will be
+  (thirty-first round: every one of them was refused, the watcher
+  ended, and the advice named a restore that only gave it up).
 
 - Beside Git, a commit of Git's that has a name no tree of nv's may have
   (`.nv` in any case, a path past 1,024 bytes), or stands on one that
