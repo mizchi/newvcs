@@ -918,11 +918,18 @@
 
 - While a push is not heard back from, a commit of the workspace's own
   that the server says it stands at, and that no push of its carried,
-  is taken for where it stands only where the server hands that commit
-  over (`GET commits/<id>`) and it hashes to its id: a fork, which
-  shares the commits made before it, pushed it. A server that only knows
-  the id cannot do that; one that was handed the commit by anybody can
-  (thirty-first round).
+  is taken for where it stands only where the server hands over the
+  ref's history from that position (`GET since/<ref>`), and it begins
+  with that commit, each commit after it stands on the one before, the
+  last is the ref's tip, and each hashes to its id: a fork, which shares
+  the commits made before it, pushed it to this ref. A server that only
+  knows the id cannot do that, nor one that has the commit from a push
+  to another ref (a review of mizchi/newvcs#86). One whose answers about
+  the ref all agree on a lie, `since` with them, still can: the client
+  has nothing but the server's word for which commits a ref holds. The
+  check is one more request, only where such a commit is named, and
+  hands over at most one answer of commits (16 MiB) from there to the
+  tip (thirty-first round).
 - A push not heard back from whose commits a sync has since made again
   under new ids (settling a clash) is heard back from by `nv push`,
   which sends it again as it was; `nv sync` finds it only where it
