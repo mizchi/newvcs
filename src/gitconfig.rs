@@ -680,7 +680,10 @@ mod tests {
     assert_eq!(parse_unsigned(b"1k", u64::MAX), Ok(1024));
     assert_eq!(parse_unsigned(b"-0", u64::MAX), Err(BadNumber::InvalidUnit));
     let b = |text: &str| maybe_bool(Some(text.as_bytes()));
-    assert_eq!((b("0k"), b("1k"), b("Yes"), b(""), b("00"), b("0x0")), (Some(false), Some(true), Some(true), Some(false), Some(false), Some(false)));
+    assert_eq!(
+      (b("0k"), b("1k"), b("Yes"), b(""), b("00"), b("0x0")),
+      (Some(false), Some(true), Some(true), Some(false), Some(false), Some(false))
+    );
     assert_eq!((b("true "), b(" true"), b("08"), b("bogus"), b("3000000000")), (None, None, None, None, None));
     assert_eq!(maybe_bool(None), Some(true));
   }

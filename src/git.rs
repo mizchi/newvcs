@@ -559,7 +559,11 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("core.safecrlf", ReadAs::WordOrBool(&["warn"], true), Readers::Every),
   ("core.logallrefupdates", ReadAs::WordOrBool(&["always"], true), Readers::Every),
   ("branch.autosetupmerge", ReadAs::WordOrBool(&["always", "inherit", "simple"], false), Readers::Every),
-  ("branch.autosetuprebase", ReadAs::Word(&["never", "local", "remote", "always"], "malformed value for branch.autosetuprebase"), Readers::Every),
+  (
+    "branch.autosetuprebase",
+    ReadAs::Word(&["never", "local", "remote", "always"], "malformed value for branch.autosetuprebase"),
+    Readers::Every,
+  ),
   (
     "push.default",
     ReadAs::Word(
@@ -580,7 +584,11 @@ const CHECKED: &[(&str, ReadAs, Readers)] = &[
   ("fetch.writecommitgraph", ReadAs::Bool, Readers::Settings),
   ("feature.manyfiles", ReadAs::Bool, Readers::Settings),
   ("feature.experimental", ReadAs::Bool, Readers::Settings),
-  ("index.threads", ReadAs::Int, Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"])),
+  (
+    "index.threads",
+    ReadAs::Int,
+    Readers::Only(&["status", "commit", "diff", "add", "checkout", "switch", "merge", "pull", "blame", "reset"]),
+  ),
   ("color.ui", COLOUR, Readers::Only(&["status", "commit", "log", "diff", "branch", "add", "show", "merge", "pull", "tag"])),
   ("color.branch", COLOUR, Readers::Only(&["branch"])),
   ("color.status", COLOUR, STATUSES),

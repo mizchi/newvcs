@@ -416,7 +416,12 @@ impl Repo {
         // Git counts its own objects. Those are the ones here that have a Git id, when the history came from Git.
         let objects = store.git_count().max(store.stats.objects);
         ABBREV.store(abbrev_for(objects), std::sync::atomic::Ordering::Relaxed);
-        return Ok(Repo { ws, store, prefix, _lock: Some(_lock), line_endings: Default::default(),
+        return Ok(Repo {
+          ws,
+          store,
+          prefix,
+          _lock: Some(_lock),
+          line_endings: Default::default(),
           looked_from: Default::default(),
           refreshed: Default::default(),
         });
@@ -1254,14 +1259,28 @@ fn printed_bare(b: u8) -> bool {
 /// What Git's configuration says of how paths and patches are printed, as the command's
 /// workspace has it: `core.quotePath` (bytes beyond ASCII quoted, as they are unless it is false)
 /// and `diff.noprefix` (no `a/` and `b/` before the paths of a patch). Read once, before the
-/// command runs (twenty-ninth round: both were passed over).
+/// command runs (twenty-ninth round: both were passed over). `diff.context` and
+/// `diff.interHunkContext` too: how many lines a hunk shows around a change, and how many more
+/// may part two changes that are one hunk (thirtieth round). A value Git cannot read has stopped
+/// the command already.
 static QUOTE_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static NO_PREFIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
+static INTER_HUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn read_output_settings(root: &Path) {
   let bool_of = |section: &str, key: &str| crate::git::config_value(root, section, key).and_then(|value| crate::git::config_bool(&value));
   QUOTE_PATH.store(bool_of("core", "quotepath").unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
   NO_PREFIX.store(bool_of("diff", "noprefix").unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
+  let lines = |key: &str, default: usize| {
+    let value = crate::git::config_value(root, "diff", key);
+    value
+      .and_then(|v| crate::gitconfig::parse_signed(v.as_bytes(), i32::MAX as i64).ok())
+      .and_then(|n| usize::try_from(n).ok())
+      .unwrap_or(default)
+  };
+  CONTEXT.store(lines("context", 3), std::sync::atomic::Ordering::Relaxed);
+  INTER_HUNK.store(lines("interhunkcontext", 0), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The entries of a directory in the order Git keeps them: as if directory names ended in a slash.
@@ -3814,7 +3833,11 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       {
         let stored = match mode {
           MODE_LINK => None,
-          _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&repo.ws.root, &repo.store.dir)).to_store_at(&moved, &bytes, Some(entry.id)),
+          _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&repo.ws.root, &repo.store.dir)).to_store_at(
+            &moved,
+            &bytes,
+            Some(entry.id),
+          ),
         };
         if crate::store::object_id(Kind::Blob, stored.as_deref().unwrap_or(&bytes)) == entry.id {
           read_as.insert(moved.clone(), workspace::noted_as_read(&full(&moved), entry, began));
@@ -4970,6 +4993,12 @@ fn unspoken_output(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   if patches && value("diff", "statgraphwidth").is_some() {
     return refuse("diff.statGraphWidth is set".into());
   }
+  if (patches || matches!(command, "merge" | "pull")) && value("diff", "statnamewidth").is_some() {
+    return refuse("diff.statNameWidth is set".into());
+  }
+  if patches && value("diff", "orderfile").is_some() {
+    return refuse("diff.orderFile is set".into());
+  }
   let always = |section: &str, key: &str| value(section, key).is_some_and(|v| v.eq_ignore_ascii_case("always"));
   let colours = patches || statuses || matches!(command, "branch" | "blame" | "merge" | "pull");
   if colours && always("color", "ui") {
@@ -5137,7 +5166,12 @@ fn described(repo: &mut Repo, id: &Id, format: Option<&str>) -> Res<String> {
       Some('s') => line.push_str(&said.message.lines().take_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).collect::<Vec<_>>().join(" ")),
       Some('B') => line.push_str(&(said.message.trim_end_matches(GIT_BLANK).to_string() + "\n")),
       Some('b') => {
-        let body: Vec<&str> = said.message.lines().skip_while(|l| !l.trim_matches(GIT_BLANK).is_empty()).skip_while(|l| l.trim_matches(GIT_BLANK).is_empty()).collect();
+        let body: Vec<&str> = said
+          .message
+          .lines()
+          .skip_while(|l| !l.trim_matches(GIT_BLANK).is_empty())
+          .skip_while(|l| l.trim_matches(GIT_BLANK).is_empty())
+          .collect();
         if !body.is_empty() {
           line.push_str(&(body.join("\n").trim_end_matches(GIT_BLANK).to_string() + "\n"));
         }
@@ -6158,7 +6192,8 @@ fn patch(changes: &[FileChange]) -> Vec<u8> {
     let ended = |name: &[u8]| if name.contains(&b' ') && name != b"/dev/null" { [name, b"\t"].concat() } else { name.to_vec() };
     say(&mut text, &[b"--- ".as_slice(), &ended(&left)].concat());
     say(&mut text, &[b"+++ ".as_slice(), &ended(&right)].concat());
-    text.extend_from_slice(&textdiff::hunks(before, after));
+    let (context, between) = (CONTEXT.load(std::sync::atomic::Ordering::Relaxed), INTER_HUNK.load(std::sync::atomic::Ordering::Relaxed));
+    text.extend_from_slice(&textdiff::hunks_with(before, after, context, between));
   }
   text
 }

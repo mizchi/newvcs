@@ -69,6 +69,13 @@ pub fn counts(a: &[u8], b: &[u8]) -> (usize, usize) {
 
 /// The hunks of a unified diff from `a` to `b`: everything after the `+++` line.
 pub fn hunks(a: &[u8], b: &[u8]) -> Vec<u8> {
+  hunks_with(a, b, CONTEXT, 0)
+}
+
+/// The same with `context` lines of context, and hunks joined where no more than `between`
+/// unchanged lines beyond two contexts part them (Git's `diff.context` and
+/// `diff.interHunkContext`).
+pub fn hunks_with(a: &[u8], b: &[u8], context: usize, between: usize) -> Vec<u8> {
   let (al, bl) = (lines(a), lines(b));
   let (removed, added) = changed(&al, &bl);
   // The two files walked together: `(kind, index in a, index in b)`.
@@ -93,13 +100,13 @@ pub fn hunks(a: &[u8], b: &[u8]) -> Vec<u8> {
     // A hunk runs until more unchanged lines follow a change than two contexts hold.
     let mut last = first;
     let mut k = first + 1;
-    while k < rows.len() && k - last <= 2 * CONTEXT + 1 {
+    while k < rows.len() && k - last <= 2 * context + between + 1 {
       if rows[k].0 != b' ' {
         last = k;
       }
       k += 1;
     }
-    let (from, to) = (first.saturating_sub(CONTEXT), (last + 1 + CONTEXT).min(rows.len()));
+    let (from, to) = (first.saturating_sub(context), (last + 1 + context).min(rows.len()));
     let hunk = &rows[from..to];
     let old_count = hunk.iter().filter(|r| r.0 != b'+').count();
     let new_count = hunk.iter().filter(|r| r.0 != b'-').count();
