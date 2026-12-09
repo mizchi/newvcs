@@ -39,3 +39,12 @@ git pull 2>&1; echo "pull: $?"
 git pull origin 2>&1; echo "pull origin: $?"
 git push 2>&1; echo "push: $?"
 git push origin main 2>&1; echo "push origin: $?"
+# A source not there is said first, then one moved onto or under itself, a file as a directory.
+git mv top top 2>&1; echo "mv: $?"
+git mv d d/x 2>&1; echo "mv: $?"
+git mv d/x d 2>&1; echo "mv: $?"
+mkdir -p g && echo 1 > g/1 && git add g && rm -r g
+git mv g d/g2 2>&1; echo "mv: $?"
+rm top
+git mv top top 2>&1; echo "mv: $?"
+git status --short

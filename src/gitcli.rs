@@ -4622,20 +4622,27 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   // directory is no directory to move into, and a link that leads nowhere is still in the way.
   let here = |path: &[u8]| std::fs::symlink_metadata(full(path)).ok();
   let a_directory = |path: &[u8]| here(path).is_some_and(|m| m.is_dir());
-  // A directory moved to a name that ends in a slash and is not there takes that name (twenty-second
-  // round: refused); a file has to go into a directory that is.
-  if to_arg.ends_with('/') && !a_directory(&to) && !a_directory(&from) {
-    return fatal(128, format!("fatal: destination directory does not exist, source={from_arg}, destination={to_arg}"));
-  }
+  let into = a_directory(&to);
   // Into a directory that is there, under its own name.
-  if a_directory(&to) {
+  if into {
     let name = from.rsplit(|&b| b == b'/').next().unwrap_or(&from).to_vec();
     // The top of the tree is the empty path: its entries are their names alone. Joined with a
     // `/`, the name was a path from the root of the file system, and the file went there.
     to = if to.is_empty() { name } else { [to.as_slice(), b"/", &name].concat() };
-    if to == from {
-      return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
-    }
+  }
+  // A source that is not there at all, and then one moved onto itself or under itself, file or
+  // directory, as Git asks first (thirty-second round's twin: a directory gone was named by a file
+  // of it, and a file moved to its own name was said to be in its own way).
+  if here(&from).is_none() {
+    return fatal(128, format!("fatal: bad source, source={}, destination={}", shown(&from), shown(&to)));
+  }
+  if to.starts_with(&from) && (to.len() == from.len() || to[from.len()] == b'/') {
+    return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
+  }
+  // A directory moved to a name that ends in a slash and is not there takes that name (twenty-second
+  // round: refused); a file has to go into a directory that is.
+  if to_arg.ends_with('/') && !into && !a_directory(&from) {
+    return fatal(128, format!("fatal: destination directory does not exist, source={from_arg}, destination={to_arg}"));
   }
   // A file the index has and the directory does not is no source, alone or among the files of a
   // directory: Git moves nothing then, where a rename of the directory would have taken the

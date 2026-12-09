@@ -295,8 +295,7 @@ Where it is not Git even inside those commands:
 - `status` during a merge with conflicts ends with a different last line;
   `commit --amend` of a commit that changes nothing is made, where Git says
   "No changes"; `init` says it made an nv repository, in `.nv/`; a few
-  exit codes differ where a command fails (`switch` during a merge, a
-  rejected `push`).
+  exit codes differ where a command fails (`switch` during a merge).
 - Some messages are worded otherwise, with the same exit code: `rm` of a
   file with changes, local changes in the way of a `switch`, `checkout`
   or `merge` (Git's advice lines are not printed), a tag that exists,
