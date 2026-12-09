@@ -5946,14 +5946,14 @@ fn a_stopped_sync_that_found_its_own_push_can_be_undone() {
 /// Dogfooding: beside Git, a commit pushed and then amended with Git was refused as if the ref had
 /// taken someone else's change since the workspace last saw it ("the ref took 1 commit"); the
 /// commit is the workspace's own, made again. The refusal says so, and what is pending is the
-/// amended commit alone.
+/// amended commit alone, once nv has taken Git's move in (`pending` only looks: thirtieth round).
 #[test]
 fn a_pushed_commit_amended_with_git_is_said_to_be_the_workspaces_own() {
   let Some((root, url)) = shared_file("amended") else { return };
   let (code, said) = script(
     &root,
     &format!(
-      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo b > b.txt && $NV commit . two >/dev/null && $NV push . >/dev/null && git commit -q --amend -m 'two, amended' && $NV pending . && $NV push ."
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo b > b.txt && $NV commit . two >/dev/null && $NV push . >/dev/null && git commit -q --amend -m 'two, amended' && $NV reconcile . >/dev/null && $NV pending . && $NV push ."
     ),
   );
   assert_eq!(code, 2, "{said}");
