@@ -129,6 +129,35 @@ const PUSH_COMMITS_MAX = 4096;
 /// How many bytes a push hashes before it lets other requests go first.
 const YIELD_EVERY = 1 << 20;
 
+/// How many bytes of directory paths a push names, each directory counted once in each commit that
+/// names it. The repository spells each one where the ref holds it, a row of its own: a path 500
+/// directories deep, each its own, is 250 KB of them in 1 KB (round 31: 2,000 such paths, 2 MB,
+/// were 500 MB of rows; 200 of them held the repository for 4.8 s). A tree of 400,000 files names
+/// about 3 MiB of them.
+const DIR_BYTES_MAX = 16 << 20;
+
+/// The parameters each operation takes; any other is refused (round 31: `bogus=1` on a push, or
+/// `z=1` on a write of a content, was passed over, and a client that meant something by it was
+/// answered as if it had not said it).
+const PARAMETERS: Record<string, readonly string[]> = {
+  "POST push": ["after", "commits", "stated", "z", "inline", "under"],
+  "POST locate": [],
+  "POST adopt": ["from"],
+  "POST fetch": ["z"],
+  "POST keys": ["may", "hash"],
+  "GET keys": [],
+  "DELETE keys": [],
+  "PUT objects": [],
+  "GET objects": [],
+  "HEAD objects": [],
+  "GET since": ["after", "inline", "under"],
+  "GET refs": [],
+  "GET log": ["after"],
+  "GET storage": [],
+  "GET divergent": [],
+  "GET commits": [],
+};
+
 /// How long an adoption lets what else the server was asked go first, before each step that
 /// writes. Where the Worker and the repositories' objects run in one process (`cf dev`,
 /// `workerd`), calls answered one after another let nothing else in, not even a request that has
@@ -483,6 +512,38 @@ const UNPACKED_WAIT_MS = 30_000;
 
 /// Not served now, for want of memory: asked again later, it may be.
 class Busy extends Error {}
+
+/// Not served now, for want of the storage it needs: the bucket did not do what it was asked, or
+/// the repository's own storage said to ask again. Nothing the asker did; asked again, it may be
+/// done (round 31: a write to the bucket that failed was answered `400 put: Unspecified error
+/// (0)`, a refusal, and a client takes a refusal for the server's last word).
+class Unavailable extends Error {}
+
+/// The bucket, as every request here uses it: what it fails to do is `Unavailable`. A body refused
+/// on its way into the bucket is still that refusal.
+function answering(bucket: R2Bucket): R2Bucket {
+  const failed = (what: string, error: unknown): never => {
+    if (error instanceof BodyRefused || error instanceof Busy) throw error;
+    throw new Unavailable(`the server's storage did not ${what} (${error instanceof Error ? error.message : String(error)}): ask again`);
+  };
+  return new Proxy(bucket, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        try {
+          const result = (value as (...a: unknown[]) => unknown).apply(target, args);
+          return result instanceof Promise ? result.catch((error: unknown) => failed(String(key), error)) : result;
+        } catch (error) {
+          return failed(String(key), error);
+        }
+      };
+    },
+  });
+}
+
+/// An error the repository's storage marks as one to ask again for, as Durable Objects mark theirs.
+const passing = (error: unknown) => error instanceof Error && ((error as { retryable?: unknown }).retryable === true || (error as { overloaded?: unknown }).overloaded === true);
 
 /// The answers of this isolate that hold contents unpacked.
 const holdings = new Set<Holding>();
@@ -1001,7 +1062,12 @@ async function asker(request: Request, env: Env): Promise<{ admin: boolean; hash
   if (admin.length < ADMIN_AT_LEAST) {
     return json({ error: `this server was given no key of its own (the secret NV_ADMIN, ${ADMIN_AT_LEAST} characters or more): it takes nothing until it has one` }, 503);
   }
-  const said = /^Bearer ([\x21-\x7e]{1,512})$/.exec(request.headers.get("authorization") ?? "");
+  const sent = request.headers.get("authorization") ?? "";
+  const said = /^Bearer ([\x21-\x7e]{1,512})$/.exec(sent);
+  // Two `Authorization` headers come as one, joined by `, `, which no key has in it: which of them
+  // was meant is not the server's to guess (round 31). (`cf dev` keeps the first alone: Node drops
+  // the second before the Worker sees it.)
+  if (!said && sent.includes(", ")) return json({ error: "a request bears one key, in one `Authorization: Bearer <key>`" }, 400);
   if (!said) return new Response(JSON.stringify({ error: "a request bears a key: `Authorization: Bearer <key>`" }), { status: 401, headers: { "content-type": "application/json", "www-authenticate": "Bearer" } });
   // Hashes are compared, so how long the comparison takes says nothing of the key.
   const hash = await keyHash(said[1]!);
@@ -1037,7 +1103,8 @@ function naming(owner: string, repository: string): "new" | "old" | null {
 /// Whether a key that may do `has` may do `needs`.
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, given: Env): Promise<Response> {
+    const env: Env = { ...given, OBJECTS: answering(given.OBJECTS) };
     const url = new URL(request.url);
     let parts: string[];
     try {
@@ -1071,6 +1138,11 @@ export default {
       if (key === "under") continue;
       if (said_.has(key)) return json({ error: `a parameter is said once, and \`${key.slice(0, 32)}\` is said more than once` }, 400);
       said_.add(key);
+    }
+    const takes = PARAMETERS[`${request.method} ${what}`];
+    const unknown = takes ? [...new Set(url.searchParams.keys())].find((key) => !takes.includes(key)) : undefined;
+    if (takes && unknown !== undefined) {
+      return json({ error: `\`${what}\` takes ${takes.length > 0 ? takes.map((t) => `\`${t}\``).join(", ") : "no parameters"}, not \`${unknown.slice(0, 32)}\`` }, 400);
     }
     const name = `${owner}/${repository}`;
     // The generated binding type does not name the class behind it.
@@ -1220,10 +1292,35 @@ export default {
           // they set (round 29: every one held decoded, as long as the push took).
           const links: Uint8Array[] = [];
           const dirs: Uint8Array[] = [];
+          const files: Uint8Array[] = [];
           const gitReads: { path: string; kind: NonNullable<ReturnType<typeof dotfile>>; id: Uint8Array }[] = [];
+          // The directories each commit names, each once: numbered by the one it is in and its
+          // name, so that a path costs its own length however deep it is (`DIR_BYTES_MAX`).
+          let dirBytes = 0;
+          let decoded = 0;
           for (const bytes of all.slice(0, count)) {
+            const numbered = new Map<string, number>();
             for (const c of decode(bytes).changes) {
+              let parent = 0;
+              let start = 0;
+              for (let i = 0; i < c.path.length; i++) {
+                if (c.path[i] !== 0x2f) continue;
+                const key = `${parent}/${nameText.decode(c.path.subarray(start, i))}`;
+                let at = numbered.get(key);
+                if (at === undefined) {
+                  at = numbered.size + 1;
+                  numbered.set(key, at);
+                  // A directory's path is the path's bytes up to the `/` after it.
+                  dirBytes += i;
+                  if (dirBytes > DIR_BYTES_MAX) {
+                    return json({ error: `the directories a push names come to at most 16 MiB of paths, each counted once in each commit: push fewer of them at a time` }, 413);
+                  }
+                }
+                parent = at;
+                start = i + 1;
+              }
               if (!c.entry) continue;
+              if (c.entry.mode !== MODE_DIR && c.entry.mode !== MODE_GITLINK) files.push(c.entry.id);
               // A link is written where its content says it leads, by every client that syncs: a
               // target no file system takes would leave the ref one nobody can sync (thirteenth round).
               if (c.entry.mode === MODE_LINK) links.push(c.entry.id);
@@ -1234,6 +1331,12 @@ export default {
                 const kind = dotfile(path.split("/").pop()!);
                 if (kind) gitReads.push({ path, kind, id: c.entry.id });
               }
+            }
+            // Decoding is work on the one thread every request here shares, as hashing is (below).
+            decoded += bytes.length;
+            if (decoded >= YIELD_EVERY) {
+              decoded = 0;
+              await new Promise((done) => setTimeout(done, 0));
             }
           }
           const stated = url.searchParams.get("stated") === "1";
@@ -1270,13 +1373,18 @@ export default {
               await new Promise((done) => setTimeout(done, 0));
             }
           }
-          // All of them go into the bucket as one object, each as it came.
-          const placed: Placed[] = [];
-          if (contents.length > 0) {
-            const [pack, at] = packed(contents.map((c) => c.stored));
-            const packId = hash(pack);
-            contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
-            await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
+          // What the repository is to have already, asked of it before anything is written to the
+          // bucket: a push refused for it left its contents there (round 31). What it refuses
+          // only as it lands (a name beside one the ref has) is asked there, once.
+          {
+            const sentIds = new Set(contents.map((c) => hex(c.id)));
+            const unsent = new Map<string, Uint8Array>();
+            for (const id of files) {
+              const key = hex(id);
+              if (!sentIds.has(key)) unsent.set(key, id);
+            }
+            const lacking = await repo.lacks(framed(dirs), framed([...unsent.values()]));
+            if (lacking) return json({ error: lacking }, 400);
           }
           const sentOf = (c: Sent) => (c.raw === undefined ? c.stored : unpack(c.stored, c.raw)!);
           // The links below a directory set whole are checked too, however their contents came:
@@ -1325,6 +1433,15 @@ export default {
             const sent = new Set(contents.map((c) => hex(c.id)));
             const known = new Set((await repo.where(below.links)).map((c) => hex(c.id)));
             if (below.links.every((id) => sent.has(hex(id)) || known.has(hex(id)))) await repo.linksSound(below.walked);
+          }
+          // All of them go into the bucket as one object, each as it came: last, once nothing
+          // else here can refuse the push.
+          const placed: Placed[] = [];
+          if (contents.length > 0) {
+            const [pack, at] = packed(contents.map((c) => c.stored));
+            const packId = hash(pack);
+            contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
+            await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
           }
           const result = await repo.push(arg, chain, after, placed, bearer, PAGE);
           if (result.status === "conflict" && attested) {
@@ -1687,6 +1804,10 @@ export default {
     } catch (error) {
       if (error instanceof BodyRefused) return json({ error: error.message }, error.status);
       if (error instanceof Busy) return new Response(JSON.stringify({ error: error.message }), { status: 503, headers: { "content-type": "application/json", "retry-after": "5" } });
+      if (error instanceof Unavailable || passing(error)) {
+        const message = error instanceof Unavailable ? error.message : `the repository's storage could not answer now (${(error as Error).message}): ask again`;
+        return new Response(JSON.stringify({ error: message }), { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } });
+      }
       // Refused by the repository itself, in the step that would have written: the error crosses
       // to here as its message.
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);

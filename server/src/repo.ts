@@ -977,6 +977,22 @@ export class Repo extends DurableObject<Env> {
     }
   }
 
+  /// Why a push that sets these directories and names these contents it does not send cannot land
+  /// here, or `null`: asked before its contents are written to the bucket, so that one refused
+  /// for it leaves nothing there (round 31). Each list is one value of frames, as a push's commits
+  /// are. The push asks again as it lands, in the step that writes.
+  lacks(dirsFramed: Uint8Array, filesFramed: Uint8Array): string | null {
+    this.schema();
+    const dirs = unframed(dirsFramed);
+    const files = unframed(filesFramed);
+    if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
+      return "the commit sets a directory this repository was not handed";
+    }
+    if (this.where(files).length !== files.length) return "the commit names contents this repository was not sent";
+    if (this.trees(files).size > 0) return "the commit gives a file the id of a directory";
+    return null;
+  }
+
   /// For each of these directories handed over: how many files it holds, whether a link may be
   /// below it, and its longest path. One handed over before files were counted is counted now,
   /// once, from what it was described as, and taken to hold links, as nothing noted them then

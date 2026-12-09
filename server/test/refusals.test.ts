@@ -1,0 +1,199 @@
+// What the Worker refuses, and what it answers when it cannot answer, on the node stand-in of a
+// Durable Object (`test/durable.ts`).
+//
+// Thirty-first round: a write to the bucket that failed was answered `400 put: Unspecified error
+// (0)`, a refusal, where nothing was refused; a push refused for what it named had written its
+// contents to the bucket first; a parameter no operation takes was passed over; and one push of
+// distinct directories 500 deep held its repository for as long as it took to spell them all.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { blobIdOf, encode, type Commit } from "../src/commit.ts";
+import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
+
+registerWorkerd();
+const { Repo } = await import("../src/repo.ts");
+const worker = (await import("../src/index.ts")).default;
+
+const KEY = "refusals-test-key-not-a-secret";
+const objects = new Map<string, object>();
+/// A bucket that fails every call while `failing` is set, as R2 does when it cannot take a write.
+const kept = bucket();
+const failing = { now: false };
+const flaky = new Proxy(kept, {
+  get(target, key) {
+    const value = Reflect.get(target, key);
+    if (typeof value !== "function") return value;
+    return (...args: unknown[]) => {
+      if (failing.now) return Promise.reject(new Error(`${String(key)}: Unspecified error (0)`));
+      return (value as (...a: unknown[]) => unknown).apply(target, args);
+    };
+  },
+});
+const env = {
+  NV_ADMIN: KEY,
+  OBJECTS: flaky,
+  REPO: {
+    idFromName: (name: string) => name,
+    get(name: string) {
+      let held = objects.get(name);
+      if (!held) {
+        held = stub(new Repo({ storage: storage() } as never, {} as never));
+        objects.set(name, held);
+      }
+      return held;
+    },
+  },
+};
+
+const text = (s: string) => new TextEncoder().encode(s);
+const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+const u32 = (n: number) => new Uint8Array(new Uint32Array([n]).buffer);
+const joined = (parts: Uint8Array[]) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+};
+const frame = (parts: Uint8Array[]) => joined(parts.flatMap((p) => [u32(p.length), p]));
+let n = 0;
+let repos = 0;
+const fresh = () => `t/refusals-${++repos}`;
+type Entry = { mode: number; id: Uint8Array } | null;
+/// A commit of `changes` (a path and its entry, or null to remove it) on `parent`.
+function commit(parent: Uint8Array | null, changes: [string, Entry][]): Uint8Array {
+  n += 1;
+  const rest = text(`author t <t@example.com> ${n} +0000\ncommitter t <t@example.com> ${n} +0000\n\nm${n}\n`);
+  const list: Commit["changes"] = changes.map(([path, entry]) => ({ path: text(path), entry }));
+  return encode({ parents: parent ? [parent] : [], rest, changes: list });
+}
+const file = (body: string): Entry => ({ mode: 0o100644, id: blobIdOf(text(body)) });
+const call = (path: string, init: RequestInit = {}, headers: [string, string][] = [["authorization", `Bearer ${KEY}`]]) =>
+  worker.fetch(new Request(`http://server/${path}`, { ...init, headers: new Headers(headers) }) as never, env as never) as Promise<Response>;
+type Answer = { status?: string; error?: string; commit?: string };
+/// Push `commits` to `ref`, with the texts they name.
+async function push(repo: string, ref: string, commits: Uint8Array[], bodies: string[], query = ""): Promise<{ status: number; answer: Answer; retry: string | null }> {
+  const parts = [...commits, ...bodies.map((b) => joined([Uint8Array.of(0), text(b)]))];
+  const response = await call(`${repo}/push/${ref}?commits=${commits.length}&z=1${query}`, { method: "POST", body: frame(parts) });
+  return { status: response.status, answer: (await response.json()) as Answer, retry: response.headers.get("retry-after") };
+}
+/// Write a content by itself, as a client writes a large one.
+const putting = (repo: string, body: string, query = "") =>
+  call(`${repo}/objects/${hexOf(blobIdOf(text(body)))}${query}`, { method: "PUT", body: text(body) }, [
+    ["authorization", `Bearer ${KEY}`],
+    ["content-length", String(text(body).length)],
+  ]);
+const packs = () => [...kept.objects.keys()].filter((k) => k.startsWith("packs/")).length;
+
+test("a push refused for what it names leaves nothing in the bucket", async () => {
+  const repo = fresh();
+  const first = await push(repo, "main", [commit(null, [["a", file("a\n")]])], ["a\n"]);
+  assert.equal(first.status, 200, JSON.stringify(first.answer));
+  const before = packs();
+  for (const [what, changes, bodies, why] of [
+    ["a directory never handed over", [["d", { mode: 0o40000, id: new Uint8Array(32).fill(7) }], ["f", file("f\n")]], ["f\n"], /was not handed/],
+    ["a content neither sent nor held", [["f", file("f\n")], ["g", file("never sent\n")]], ["f\n"], /was not sent/],
+    ["a link that leads nowhere", [["l", { mode: 0o120000, id: blobIdOf(text("")) }], ["f", file("f\n")]], ["", "f\n"], /leads nowhere/],
+  ] as [string, [string, Entry][], string[], RegExp][]) {
+    const pushed = await push(repo, "main", [commit(null, changes)], bodies);
+    assert.equal(pushed.status, 400, `${what}: ${JSON.stringify(pushed.answer)}`);
+    assert.match(pushed.answer.error ?? "", why, what);
+    assert.equal(packs(), before, `${what}: refused, and its contents were written to the bucket`);
+  }
+});
+
+test("a bucket that fails is a server that cannot answer now, not a refusal", async () => {
+  const repo = fresh();
+  const pushing = () => push(repo, "main", [commit(null, [["a", file("bucket\n")]])], ["bucket\n"]);
+  failing.now = true;
+  try {
+    const pushed = await pushing();
+    assert.equal(pushed.status, 503, JSON.stringify(pushed.answer));
+    assert.ok(pushed.retry !== null && /^[1-9][0-9]*$/.test(pushed.retry), `no Retry-After: ${pushed.retry}`);
+    assert.match(pushed.answer.error ?? "", /storage/);
+    const put = await putting(repo, "large\n");
+    assert.equal(put.status, 503, await put.text());
+    assert.ok(put.headers.get("retry-after"));
+  } finally {
+    failing.now = false;
+  }
+  assert.equal((await call(`${repo}/refs/main`)).status, 404, "a push answered 503 moved the ref");
+  const again = await pushing();
+  assert.equal(again.status, 200, JSON.stringify(again.answer));
+  // Read back while it fails: not there to be read now, which is not "no such object".
+  failing.now = true;
+  try {
+    const got = await call(`${repo}/objects/${hexOf(blobIdOf(text("bucket\n")))}`);
+    assert.equal(got.status, 503, await got.text());
+  } finally {
+    failing.now = false;
+  }
+  assert.equal(await (await call(`${repo}/objects/${hexOf(blobIdOf(text("bucket\n")))}`)).text(), "bucket\n");
+});
+
+test("a repository whose storage says to ask again is a server that cannot answer now", async () => {
+  // As a Durable Object's errors say it: `retryable`, or `overloaded`.
+  for (const mark of ["retryable", "overloaded"]) {
+    const resetting = {
+      ...env,
+      REPO: {
+        idFromName: (name: string) => name,
+        get: () =>
+          new Proxy(
+            {},
+            { get: () => async () => Promise.reject(Object.assign(new Error("Durable Object storage operation exceeded timeout"), { [mark]: true })) },
+          ),
+      },
+    };
+    const response = (await worker.fetch(
+      new Request(`http://server/${fresh()}/refs/main`, { headers: { authorization: `Bearer ${KEY}` } }) as never,
+      resetting as never,
+    )) as Response;
+    assert.equal(response.status, 503, `${mark}: ${await response.clone().text()}`);
+    assert.ok(response.headers.get("retry-after"), mark);
+  }
+});
+
+test("a parameter the operation does not take is refused, not passed over", async () => {
+  const repo = fresh();
+  const pushed = await push(repo, "main", [commit(null, [["a", file("p\n")]])], ["p\n"], "&bogus=1");
+  assert.equal(pushed.status, 400, JSON.stringify(pushed.answer));
+  assert.match(pushed.answer.error ?? "", /`bogus`/);
+  assert.equal((await call(`${repo}/refs/main`)).status, 404);
+  const put = await putting(repo, "p\n", "?z=1");
+  assert.equal(put.status, 400, await put.text());
+  for (const asked of ["refs/main?after=0", "commits/" + "00".repeat(32) + "?z=1", "log/main?inline=5"]) {
+    const response = await call(`${repo}/${asked}`);
+    assert.equal(response.status, 400, `${asked}: ${await response.text()}`);
+  }
+  // What each takes is taken.
+  assert.equal((await putting(repo, "p\n")).status, 204);
+  assert.equal((await push(repo, "main", [commit(null, [["a", file("p\n")]])], [], "&after=-1&stated=0")).status, 200);
+  assert.equal((await call(`${repo}/since/main?after=0&inline=0&under=61`)).status, 200);
+  assert.equal((await call(`${repo}/log/main?after=0`)).status, 200);
+});
+
+test("a request bears one key", async () => {
+  const response = await call(`${fresh()}/refs/main`, {}, [
+    ["authorization", `Bearer ${KEY}`],
+    ["authorization", `Bearer ${KEY}`],
+  ]);
+  assert.equal(response.status, 400, await response.clone().text());
+  assert.match(((await response.json()) as Answer).error ?? "", /one key/);
+});
+
+test("the directories a push names are bounded, each counted once a commit", async () => {
+  const repo = fresh();
+  const before = packs();
+  // Seventy paths, each in directories of its own 500 deep: 17 MiB of directory paths, in 70 KB.
+  const deep = "a/".repeat(500);
+  const changes: [string, Entry][] = Array.from({ length: 70 }, (_, i) => [`x${i}/${deep}f`, file("d\n")]);
+  const started = performance.now();
+  const pushed = await push(repo, "main", [commit(null, changes)], ["d\n"]);
+  assert.equal(pushed.status, 413, JSON.stringify(pushed.answer));
+  assert.match(pushed.answer.error ?? "", /16 MiB/);
+  assert.ok(performance.now() - started < 2_000, `refused after ${performance.now() - started} ms`);
+  assert.equal(packs(), before);
+  // The same paths in one directory chain they share are a directory each, counted once.
+  const shared: [string, Entry][] = Array.from({ length: 70 }, (_, i) => [`${deep}f${i}`, file("d\n")]);
+  assert.equal((await push(repo, "main", [commit(null, shared)], ["d\n"])).status, 200);
+});
