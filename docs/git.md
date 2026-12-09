@@ -460,8 +460,10 @@ all of Git has it by keeping Git in the directory.
   when the merge is refused for an untracked file the other side adds,
   where nv keeps it; and under `core.autocrlf=input` Git writes a file
   staged as new with CRLF back with LF as it puts back what it had set
-  aside, where nv leaves the file's bytes. Either way nv's files are the
-  ones the user had.
+  aside, where nv leaves the file's bytes. The thirty-first round's twin
+  found the other way round: a file staged as new with LF, under
+  `eol=crlf` in an attribute file not yet added, is written back with
+  CRLF. Either way nv's files are the ones the user had.
 - `checkout -b <name> <start>` and `switch -c <name> <start>`, where
   another branch stands in the way of the name (`feat` of `feat/x`): Git
   finds it only as it writes the branch, after it has gone to `<start>`

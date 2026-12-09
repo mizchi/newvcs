@@ -4761,3 +4761,15 @@ Not changed:
 - `nv git clone` reads the repository it copies with Git's `log`, under the user's
   configuration, and dies of a value `log` dies of where Git's clone goes on (`docs/git.md`).
 - `color.<slot>.<name>=true`, of which Git dies ("invalid color value"): not yet read.
+- A merge refused for local changes, with a file staged as new with LF under an `eol=crlf` not
+  yet added: Git writes the file back with CRLF as it puts back what it set aside, and nv leaves
+  the user's bytes, as with the thirtieth round's two of this kind (`docs/git.md`).
+- In 600 sequences of 35 steps after the fixes, on the reviewer's seeds, the rest was in the
+  words of errors already written down (Git's advice lines, which of an untracked file and a
+  local change Git names first, `rev-parse` of a revision that is not one) and in the classes the
+  reviewer's tester already knew: 329 of wording, 44 of the order and racing of line-ending
+  warnings, 14 of dangling objects to `fsck`, 10 of an amend with nothing, 8 of the lock a
+  refusal leaves, 4 of blame's id width between 2.43 and 2.56, and 2 of `diff --cached` of a
+  file's bytes on disk. One `add '[ab]'` was 2.43's literal name. The reviewer's run of the same
+  seeds before the fixes had 15 differences in what `add` said and two in what it staged; none of
+  the first are left.
