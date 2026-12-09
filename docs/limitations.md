@@ -713,7 +713,9 @@
   - A fork of a watched workspace is not watched: the watcher is the
     workspace's. A command given `--recorded` in the fork takes only the
     writes reported to it until `nv watch <fork> --start`; `nv fork` says
-    so.
+    so. What differed from the index when the fork was made, a write the
+    original's watcher had not yet reported among it, is reported in the
+    fork (thirty-first round).
   - On macOS a fork killed once its copy is made (one `clonefile` call,
     whole or nothing) leaves a whole copy that nv did not finish: a
     workspace whose index is a copy's, so every file is read once, and
@@ -843,6 +845,20 @@
   line it took out gone. A settling that kept all of it and also added
   lines of its own is taken for it; one that dropped a line the copy had
   added is not, and the copy is replayed on top, as before.
+
+- While a push is not heard back from, a commit of the workspace's own
+  that the server says it stands at, and that no push of its carried,
+  is taken for where it stands only where the server hands that commit
+  over (`GET commits/<id>`) and it hashes to its id: a fork, which
+  shares the commits made before it, pushed it. A server that only knows
+  the id cannot do that; one that was handed the commit by anybody can
+  (thirty-first round).
+- A push not heard back from whose commits a sync has since made again
+  under new ids (settling a clash) is heard back from by `nv push`,
+  which sends it again as it was; `nv sync` finds it only where it
+  landed as it was sent. Until then `restore pushed` is refused, and a
+  sync that stops at a file that cannot be merged says that `nv push`
+  comes first (thirty-first round).
 
 - What the thirtieth round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):
