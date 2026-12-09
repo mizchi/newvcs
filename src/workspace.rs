@@ -7024,7 +7024,13 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
           let _ = std::fs::remove_file(&file);
         }
-        std::fs::write(&file, blob(store, &entry.id)?.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        // With the line endings a checkout of the file has, as Git writes the file it leaves with
+        // both versions (twenty-ninth round: under `eol=crlf` it was written with LF).
+        let bytes = match converted(store, &mut eols, path, *entry)? {
+          Some(bytes) => bytes,
+          None => blob(store, &entry.id)?,
+        };
+        std::fs::write(&file, bytes.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
         let mode = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
           .map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
