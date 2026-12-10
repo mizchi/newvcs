@@ -1319,3 +1319,43 @@ echo "f is $(cat f)"
     assert_eq!(at("new at "), at(&format!("{competitor} at ")), "{competitor}: the other workspace's branch stays: {said}");
   }
 }
+
+/// A clone of a repository whose HEAD is detached is refused, and makes nothing: Git would check
+/// that commit out detached, which nv does not speak (thirty-second round: an empty, unborn
+/// `master`, exit 0). Into a directory that is there and empty, the directory stays as it was.
+#[test]
+fn a_clone_of_a_detached_head_is_refused_and_makes_nothing() {
+  let sh = nv_sh("clone-detached");
+  let (code, said) = sh(
+    "git init -q -b main src && cd src && echo a > a && git add a && git commit -qm one && echo b > b && git add b \
+     && git commit -qm two && git checkout -q --detach HEAD~1 && cd .. && mkdir empty",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git clone src w");
+  assert_eq!(code, Some(125), "{said}");
+  assert!(said.contains("is not supported"), "{said}");
+  let (code, said) = sh("$NV git clone -q src empty");
+  assert_eq!(code, Some(125), "{said}");
+  assert_eq!(sh("ls -A; ls -A empty").1, "empty\nsrc\n");
+}
+
+/// What a tag of a directory or a file names is not read as a commit (thirty-second round:
+/// "a commit object is cut short", exit 128, after `show` had printed the tag). Where nv does
+/// not show it, it refuses, saying nothing else, and changes nothing.
+#[test]
+fn a_tag_of_a_directory_is_refused_where_a_commit_is_meant() {
+  let sh = nv_sh("tag-of-a-directory");
+  let (code, said) = sh(
+    "git init -q -b main src && cd src && echo a > a && git add a && git commit -qm one && git tag -a att -m tree 'HEAD^{tree}' \
+     && git tag -a abt -m blob HEAD:a && cd .. && $NV git clone -q src w",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  for command in
+    ["show att", "log abt", "rev-parse abt^{commit}", "rev-parse att~1", "diff abt", "merge abt", "checkout -b x abt", "ls-tree att"]
+  {
+    let (code, said) = sh(&format!("cd w && $NV git {command}"));
+    assert_eq!(code, Some(125), "{command}: {said}");
+    assert!(said.starts_with("nv: ") && said.contains("is not supported") && said.lines().count() == 1, "{command}: {said}");
+  }
+  assert_eq!(sh("cd w && $NV git status --short && $NV git branch && $NV git log --format=%s").1, "* main\none\n");
+}

@@ -987,6 +987,18 @@ impl Repo {
     path.trim_matches('/').as_bytes().to_vec()
   }
 
+  /// Git's id of the commit of another repository (a gitlink) that `<rev>:<path>` names, if it
+  /// names one: what `rev-parse` prints of it, and what other commands find is in no store here
+  /// (thirty-second round: it was "not in 'HEAD'").
+  fn gitlink_named(&mut self, spec: &str) -> Option<String> {
+    let (rev, path) = spec.split_once(':').filter(|(rev, _)| !rev.is_empty())?;
+    let commit = self.resolve(rev).ok()?;
+    let path = self.rooted_from_top(path);
+    let root = root_of(&mut self.store, &commit).ok()??;
+    let entry = crate::manifest::lookup(&mut self.store, root, &path).ok()??;
+    (entry.mode == MODE_GITLINK).then(|| hex(&entry.id[..20]))
+  }
+
   /// Git's id of any object: a commit, a tag, a directory or a file.
   fn object_oid(&mut self, id: &Id) -> Res<String> {
     Ok(match self.store.kind_of(id)? {
@@ -1105,10 +1117,13 @@ impl Repo {
     let id = self.resolve_any(spec)?;
     // A tree or a file named where a commit is meant is refused, not read as a commit and found
     // damaged (second pass: "a commit object is cut short", of a store `fsck` passes).
-    if matches!(self.store.kind_of(&id)?, Some(Kind::Tree | Kind::Blob)) {
+    // So is one an annotated tag names, which Git makes of a tree or a file it is given
+    // (thirty-second round: such a tag was read as a commit, "cut short").
+    let peeled = crate::git::peel(&mut self.store, id)?;
+    if matches!(self.store.kind_of(&peeled)?, Some(Kind::Tree | Kind::Blob)) {
       return Err(Fail { code: UNSUPPORTED, message: format!("nv: a tree or a file (`{spec}`) where a commit is meant is not supported") });
     }
-    Ok(crate::git::peel(&mut self.store, id)?)
+    Ok(peeled)
   }
 
   /// The same, but an annotated tag named and not stepped from is the tag itself.
@@ -1156,6 +1171,11 @@ impl Repo {
         }
       }
       let path = self.rooted_from_top(path);
+      // One written from where the command is run is named from the top, as Git names it
+      // (thirty-second round: `HEAD:./nope` from `d` was `./nope`, where Git says `d/nope`).
+      let named =
+        if given.starts_with("./") || given.starts_with("../") { String::from_utf8_lossy(&path).into_owned() } else { given.to_string() };
+      let missing = || Fail { code: 128, message: format!("fatal: path '{named}' does not exist in '{rev}'") };
       let root = match root_of(&mut self.store, &commit)? {
         Some(root) => root,
         None if path.is_empty() => return unsupported_revision(spec, EMPTY_TREE_OF_A_COMMIT),
@@ -1166,9 +1186,12 @@ impl Repo {
       }
       return match crate::manifest::lookup(&mut self.store, root, &path)? {
         Some(entry) if entry.mode != crate::manifest::MODE_GITLINK => Ok(entry.id),
+        // Another repository's commit is named, and is in no store here: Git finds its id and
+        // then no object (`gitlink_named` has the id, for the commands that print it).
+        Some(_) => Err(Fail { code: 128, message: format!("fatal: bad object {spec}") }),
         // As Git tells the two apart: a file the work tree has and the commit has not.
         _ if std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() => {
-          Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
+          Err(Fail { code: 128, message: format!("fatal: path '{named}' exists on disk, but not in '{rev}'") })
         }
         _ => Err(missing()),
       };
@@ -1180,6 +1203,7 @@ impl Repo {
         None => unsupported_revision(spec, EMPTY_TREE_OF_A_COMMIT),
       };
     }
+    let whole = spec;
     let (spec, peeled) = match spec.strip_suffix("^{commit}").or_else(|| spec.strip_suffix("^{}")) {
       Some(inner) => (inner, true),
       None => (spec, false),
@@ -1230,6 +1254,11 @@ impl Repo {
     let mut at = at.ok_or_else(unknown)?;
     if peeled || !steps.is_empty() {
       at = crate::git::peel(&mut self.store, at)?;
+      // `^{}` is whatever the tag names; a commit asked for, or a step from one, is not a tree or
+      // a file a tag names (thirty-second round: read as a commit, "cut short").
+      if (whole.ends_with("^{commit}") || !steps.is_empty()) && matches!(self.store.kind_of(&at)?, Some(Kind::Tree | Kind::Blob)) {
+        return unsupported_revision(whole, "a tag of a tree or a file, where a commit is meant");
+      }
     }
     while !steps.is_empty() {
       let digits = steps[1..].find(|c: char| !c.is_ascii_digit()).map_or(steps.len(), |i| i + 1);
@@ -1384,6 +1413,11 @@ impl Repo {
         // leave out, or put back to what the last commit has. What it is, is the file's to say:
         // read, not taken for gone. (Staged files are few.)
         (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
+        // Another repository's commit is not read from its directory: there is as staged, gone
+        // is gone (thirty-second round: a gitlink staged by `reset --soft` was taken for gone).
+        (_, Some(staged)) if staged.mode == MODE_GITLINK => {
+          (None, std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok())
+        }
         // As Git's index believes it is by its times, whatever its rules now store of it.
         (_, Some(staged)) if self.believes(&notes, &path, staged) => (None, true),
         (_, Some(staged)) => match stored(&path, Some(staged.id)) {
@@ -1406,6 +1440,17 @@ impl Repo {
 
   fn blob(&mut self, id: &Id) -> Res<std::sync::Arc<Vec<u8>>> {
     Ok(self.store.get(id)?.ok_or_else(|| "a blob is missing from the store".to_string())?)
+  }
+
+  /// What a diff reads of an entry: a file's bytes, or, for another repository's commit (a
+  /// gitlink), which no store here has, the line Git's diff reads in its place
+  /// (`diff_populate_gitlink`). Thirty-second round: a gitlink was read as a blob, and every
+  /// look at a commit that has one died of "a blob is missing from the store".
+  fn content(&mut self, entry: &Entry) -> Res<std::sync::Arc<Vec<u8>>> {
+    if entry.mode == MODE_GITLINK {
+      return Ok(std::sync::Arc::new(format!("Subproject commit {}\n", hex(&entry.id[..20])).into_bytes()));
+    }
+    self.blob(&entry.id)
   }
 }
 
@@ -2925,7 +2970,13 @@ fn answered(args: &[String]) -> i32 {
       "merge" => merge(open()?, &rest),
       "config" => config(open()?, &rest),
       "fsck" => fsck(open()?),
-      "fetch" => fetch(&mut open()?, !quiet(&rest)).map(|_| 0),
+      "fetch" => {
+        let mut repo = open()?;
+        match repo.meta("git-origin").exists() {
+          true => fetch(&mut repo, !quiet(&rest)).map(|_| 0),
+          false => no_origin(&repo, "fetch", &rest),
+        }
+      }
       "pull" => pull(open()?, &rest),
       "remote" => remote(open()?, &rest),
       "push" => push(open()?, &rest),
@@ -3297,10 +3348,14 @@ fn made_through(path: &Path) -> PathBuf {
 }
 
 /// Bring a Git repository's branches and tags into the store, as `origin`'s.
-/// Tags become this repository's tags too, as Git has it.
+/// Tags become this repository's tags too, as Git has it. A ref another is in the way of is not
+/// made, and the fetch fails (exit 1) once it has made the others, as Git's does.
 fn fetch(repo: &mut Repo, say: bool) -> Res<crate::git::Refs> {
   let fetched = fetched(repo, say)?;
   fetched.write(&repo.store)?;
+  if fetched.refused {
+    return fatal(1, "");
+  }
   Ok(fetched.refs)
 }
 
@@ -3315,11 +3370,18 @@ struct Fetched {
   /// looked for, by another workspace on the store, stays, and is not said (a review of the
   /// thirty-first round's pull request). A pull whose merge is refused takes them back.
   tagged: Vec<(String, Id)>,
+  /// Whether a ref was not made for another in its way: the fetch has failed, as Git's has.
+  refused: bool,
 }
 
 impl Fetched {
   /// Where a branch of origin's is once the fetch is written.
+  /// Origin's branch as fetched: none where origin no longer has it, whatever is still here of it
+  /// (thirty-second round's twin: a branch origin had deleted was merged with as last seen).
   fn branch(&self, store: &Store, name: &str) -> Option<Id> {
+    if !self.refs.heads.iter().any(|(there, _)| there == name) {
+      return None;
+    }
     let here = format!("remotes/origin/{name}");
     self.moved.iter().find(|(moved, _)| *moved == here).map(|(_, id)| *id).or_else(|| store.read_ref(&here))
   }
@@ -3341,17 +3403,63 @@ impl Fetched {
   }
 }
 
+/// What a fetch says of one ref, in the order Git says it: the line it writes of a ref it
+/// updated (its mark, what became of it, the ref there and here, and why, where it says why), or
+/// an error it met, said as it is met.
+enum Said {
+  Line(char, String, String, String, Option<&'static str>),
+  Error(String),
+}
+
+/// The refs a clone made, which Git keeps packed until they are written again: `.nv/git-packed`,
+/// a line each of the id and the name. A ref in the way of a fetch is said with Git's hint about
+/// pruning where Git has it loose, and without where Git has it packed.
+type Packed = std::collections::HashSet<(Id, String)>;
+
+fn packed(repo: &Repo) -> Packed {
+  let text = std::fs::read_to_string(repo.meta("git-packed")).unwrap_or_default();
+  let read = |line: &str| {
+    let (id, name) = line.split_once(' ')?;
+    Some((crate::unhex(id).and_then(|b| Id::try_from(b).ok())?, name.to_string()))
+  };
+  text.lines().filter_map(read).collect()
+}
+
+/// A ref Git has taken out of its packed refs, deleted: made again, it is loose.
+fn unpacked(repo: &Repo, name: &str) -> Res<()> {
+  let Ok(text) = std::fs::read_to_string(repo.meta("git-packed")) else { return Ok(()) };
+  let kept: String =
+    text.lines().filter(|line| line.split_once(' ').is_none_or(|(_, packed)| packed != name)).map(|l| format!("{l}\n")).collect();
+  if kept.len() != text.len() {
+    crate::write_whole(&repo.meta("git-packed"), kept.as_bytes())?;
+  }
+  Ok(())
+}
+
+/// A ref that a fetch cannot make for the refs in its way (`here`, under `refs/`): Git's error,
+/// and whether one of those refs is loose to Git.
+fn in_the_way(repo: &Repo, packed: &Packed, here: &str) -> Option<(String, bool)> {
+  let found = repo.store.refs_in_the_way(here);
+  let first = found.first()?;
+  let loose = found.iter().any(|name| repo.store.read_ref(name).is_none_or(|id| !packed.contains(&(id, name.clone()))));
+  Some((format!("error: cannot lock ref 'refs/{here}': 'refs/{first}' exists; cannot create 'refs/{here}'"), loose))
+}
+
 /// The objects of a Git repository's branches and tags in the store, and what the fetch is to
-/// move here; said where `say` says so.
+/// move here; said where `say` says so. A ref with another in its way is not made, and said
+/// whatever `say` says, as Git says an error (thirty-second round: nv said the branch was new,
+/// and died of the system's "File exists" with exit 128, after a pull had merged).
 fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
   let Ok(origin) = std::fs::read_to_string(repo.meta("git-origin")) else {
     return fatal(128, "fatal: 'origin' does not appear to be a git repository");
   };
   let refs = import_refs(&mut repo.store, Path::new(origin.trim()))?;
-  // What each line Git writes of a ref it updates says: its mark, what became of it, the ref
-  // there and here, and why, where it says why.
-  let mut said: Vec<(char, String, String, String, Option<&str>)> = Vec::new();
+  let mut said: Vec<Said> = Vec::new();
   let (mut moved, mut tagged) = (Vec::new(), Vec::new());
+  let packed = packed(repo);
+  // Whether a ref was in the way, and whether one of those in the way is loose to Git.
+  let (mut refused, mut loose) = (false, false);
+  const UNABLE: Option<&str> = Some("unable to update local ref");
   // In the order of their names, as Git is told of them, after the one the branch here follows,
   // which Git takes first as the one to merge.
   let merged = repo.branch().and_then(|branch| repo.followed(&branch));
@@ -3377,13 +3485,21 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
           }
         };
         if ahead {
-          said.push((' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
+          said.push(Said::Line(' ', format!("{from}..{to}"), name.clone(), format!("origin/{name}"), None));
         } else {
-          said.push(('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
+          said.push(Said::Line('+', format!("{from}...{to}"), name.clone(), format!("origin/{name}"), Some("forced update")));
         }
       }
       Some(_) => {}
-      None => said.push(('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None)),
+      None => {
+        if let Some((error, is_loose)) = in_the_way(repo, &packed, &here) {
+          said.push(Said::Error(error));
+          said.push(Said::Line('!', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), UNABLE));
+          (refused, loose) = (true, loose || is_loose);
+          continue;
+        }
+        said.push(Said::Line('*', "[new branch]".to_string(), name.clone(), format!("origin/{name}"), None));
+      }
     }
     moved.push((here, *id));
   }
@@ -3400,15 +3516,26 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
     repo.store.flush()?;
   }
   for (name, id) in new {
+    if let Some((error, is_loose)) = in_the_way(repo, &packed, &format!("tags/{name}")) {
+      said.push(Said::Error(error));
+      said.push(Said::Line('!', "[new tag]".to_string(), name.clone(), name.clone(), UNABLE));
+      (refused, loose) = (true, loose || is_loose);
+      continue;
+    }
     if repo.store.compare_and_set_ref(&format!("tags/{name}"), None, *id)? {
       tagged.push((name.clone(), *id));
-      said.push(('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
+      said.push(Said::Line('*', "[new tag]".to_string(), name.clone(), name.clone(), None));
     }
   }
-  if say && !said.is_empty() {
-    eprint!("{}", fetch_said(origin.trim(), &said));
+  // Where a ref in the way is loose to Git, it found it as a file where a directory had to be, or
+  // the other way, which it takes for a stale branch (`STORE_REF_ERROR_DF_CONFLICT`).
+  if loose {
+    said.push(Said::Error(
+      "error: some local refs could not be updated; try running\n 'git remote prune origin' to remove any old, conflicting branches".into(),
+    ));
   }
-  Ok(Fetched { refs, moved, tagged })
+  eprint!("{}", fetch_said(origin.trim(), &said, say));
+  Ok(Fetched { refs, moved, tagged, refused })
 }
 
 /// Whether `ancestor` is `from` or one of its ancestors: a walk back from `from` that stops once
@@ -3429,14 +3556,18 @@ fn reaches(store: &mut Store, from: Id, ancestor: Id) -> crate::Result<bool> {
   Ok(false)
 }
 
-/// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, then a
-/// line for each, the names of the refs there in a column as wide as the widest (and never under
-/// ten) of those whose line would fit in 80 columns (thirty-first round: nv said nothing).
-fn fetch_said(url: &str, said: &[(char, String, String, String, Option<&str>)]) -> String {
+/// What Git's `fetch` writes of the refs it updated (`display_ref_update`): where from, before the
+/// first line, then a line for each, the names of the refs there in a column as wide as the
+/// widest (and never under ten) of those whose line would fit in 80 columns (thirty-first round:
+/// nv said nothing). Its errors as they were met, the lines only where `say` says so.
+fn fetch_said(url: &str, said: &[Said], say: bool) -> String {
   let columns = std::env::var("COLUMNS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(80);
   let column = said
     .iter()
-    .map(|(_, _, there, here, _)| (crate::width::of(there), crate::width::of(here)))
+    .filter_map(|said| match said {
+      Said::Line(_, _, there, here, _) => Some((crate::width::of(there), crate::width::of(here))),
+      Said::Error(_) => None,
+    })
     .filter(|(there, here)| 21 + there + 4 + here < columns)
     .map(|(there, _)| there)
     .fold(10, usize::max);
@@ -3447,14 +3578,28 @@ fn fetch_said(url: &str, said: &[(char, String, String, String, Option<&str>)]) 
     _ => url,
   };
   let summary = 2 * abbrev() + 3;
-  let mut text = format!("From {url}\n");
-  for (mark, what, there, here, why) in said {
-    let pad = column.saturating_sub(crate::width::of(there));
-    text.push_str(&format!(" {mark} {what:<summary$} {there}{:pad$} -> {here}", ""));
-    if let Some(why) = why {
-      text.push_str(&format!("  ({why})"));
+  let mut text = String::new();
+  let mut from_said = false;
+  for said in said {
+    match said {
+      Said::Error(error) => {
+        text.push_str(error);
+        text.push('\n');
+      }
+      Said::Line(..) if !say => {}
+      Said::Line(mark, what, there, here, why) => {
+        if !from_said {
+          text.push_str(&format!("From {url}\n"));
+          from_said = true;
+        }
+        let pad = column.saturating_sub(crate::width::of(there));
+        text.push_str(&format!(" {mark} {what:<summary$} {there}{:pad$} -> {here}", ""));
+        if let Some(why) = why {
+          text.push_str(&format!("  ({why})"));
+        }
+        text.push('\n');
+      }
     }
-    text.push('\n');
   }
   text
 }
@@ -3520,6 +3665,12 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
+  // Git checks out the commit a detached HEAD names, detached, which nv does not speak: refused
+  // before anything is made (thirty-second round: an empty, unborn `master`, exit 0).
+  let symbolic = crate::git::git(&origin).args(["symbolic-ref", "-q", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  if symbolic.status.code() == Some(1) {
+    return unsupported(format_args!("clone {source}` (its HEAD is detached, and Git would check its commit out detached)"));
+  }
   templated(&root, at, "clone")?;
   let was_there = root.exists();
   if !quiet(args) {
@@ -3548,6 +3699,14 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   crate::write_whole(&root.join(".nv").join("git-origin"), origin.as_os_str().as_bytes())?;
   let mut repo = Repo::open(root)?;
   let refs = fetch(&mut repo, false)?;
+  // What Git's clone writes packed: origin's branches and the tags.
+  let packed: String = refs
+    .heads
+    .iter()
+    .map(|(name, id)| format!("{} remotes/origin/{name}\n", hex(id)))
+    .chain(refs.tags.iter().map(|(name, id)| format!("{} tags/{name}\n", hex(id))))
+    .collect();
+  crate::write_whole(&repo.meta("git-packed"), packed.as_bytes())?;
   // A copy of a repository on this machine is said to be done once it is made, and one of a
   // repository with no branch to be of an empty one before that.
   if refs.heads.is_empty() {
@@ -3555,6 +3714,10 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
   }
   if say {
     eprintln!("done.");
+  }
+  // A branch origin is on that has no commit, beside others that have, is said once it is done.
+  if !refs.heads.is_empty() && refs.current.as_ref().is_some_and(|current| !refs.heads.iter().any(|(name, _)| name == current)) {
+    eprintln!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
   }
   // One local branch, the one the source is on, and the files of its tip.
   let branch = refs.current.clone().unwrap_or_else(|| "master".to_string());
@@ -3568,6 +3731,41 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
     repo.ws.save()?;
   }
   Ok(0)
+}
+
+/// Git's refusal of a fast-forward that cannot be had, with its hint unless `advice.diverging`
+/// turns it off (thirty-second round's twin: no hint).
+fn no_fast_forward<T>(repo: &Repo) -> Res<T> {
+  let hint = if advised(repo, "diverging") {
+    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"\n"
+  } else {
+    ""
+  };
+  fatal(128, format!("{hint}fatal: Not possible to fast-forward, aborting."))
+}
+
+/// `fetch`, `pull` and `push` where there is no `origin`, in Git's words for each: a fetch of no
+/// remote named does nothing, and one named is no repository (thirty-second round: all three were
+/// "not a git repository", exit 128).
+fn no_origin(repo: &Repo, command: &str, args: &[&str]) -> Res<i32> {
+  const UNREAD: &str = "fatal: 'origin' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
+  let named = !positional(command, args).is_empty();
+  match command {
+    "fetch" if !named => Ok(0),
+    "push" if !named => fatal(
+      128,
+      "fatal: No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n",
+    ),
+    "pull" if !named => fatal(
+      1,
+      format!(
+        "There is no tracking information for the current branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\nIf you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=<remote>/<branch> {}\n",
+        repo.branch().unwrap_or_default()
+      ),
+    ),
+    "pull" => fatal(1, UNREAD),
+    _ => fatal(128, UNREAD),
+  }
 }
 
 fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -3595,7 +3793,30 @@ fn pull(mut repo: Repo, args: &[&str]) -> Res<i32> {
     None => None,
   };
   let ff_only = has(args, "--ff-only") || ff == Some("--ff-only");
+  // Nothing is fetched over files left unmerged, nor into a merge under way, as Git says before
+  // it fetches (thirty-second round: nv fetched, and the merge was refused after).
+  if !repo.unmerged().is_empty() {
+    return fatal(
+      128,
+      "error: Pulling is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.",
+    );
+  }
+  if repo.merging().is_some() {
+    return fatal(
+      128,
+      "error: You have not concluded your merge (MERGE_HEAD exists).\nhint: Please, commit your changes before merging.\nfatal: Exiting because of unfinished merge.",
+    );
+  }
+  if !repo.meta("git-origin").exists() {
+    return no_origin(&repo, "pull", args);
+  }
   let fetched = fetched(&mut repo, !quiet(args))?;
+  // A fetch that could not make a ref fails, and Git's pull with it, before any merge: the refs
+  // it could make are made (thirty-second round: nv merged, and then died of the ref).
+  if fetched.refused {
+    fetched.write(&repo.store)?;
+    return fatal(1, "");
+  }
   let done = merged_by_pull(&mut repo, args, &fetched, rebase.is_some(), ff, ff_only);
   // Origin's branches move as Git moves them, whatever came of the merge, unless it is a merge nv
   // refuses: a refusal leaves everything as it was, and takes back the tags the fetch made.
@@ -3641,10 +3862,14 @@ fn merged_by_pull(repo: &mut Repo, args: &[&str], fetched: &Fetched, rebase: boo
     // Only forward, typed or configured, says so before anything else; then a pull that was told
     // neither how to join nor whether to move only forward wants to be.
     if diverged && ff_only {
-      return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+      return no_fast_forward(repo);
     }
+    // With the hint Git gives whatever advice says (thirty-second round's twin: none).
     if diverged && !has(args, "--no-rebase") && !rebase && ff.is_none() {
-      return fatal(128, "fatal: Need to specify how to reconcile divergent branches.");
+      return fatal(
+        128,
+        "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.",
+      );
     }
   }
   let origin = std::fs::read_to_string(repo.meta("git-origin")).unwrap_or_default();
@@ -3686,7 +3911,7 @@ fn ambiguous_to_push(repo: &Repo, named: &str) -> bool {
 /// and move the branch there, if that is a step forward for it.
 fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let Ok(origin) = std::fs::read_to_string(repo.meta("git-origin")) else {
-    return fatal(128, "fatal: 'origin' does not appear to be a git repository");
+    return no_origin(&repo, "push", args);
   };
   let origin = PathBuf::from(origin.trim());
   let (Some(branch), Some(head)) = (repo.branch(), repo.ws.head) else {
@@ -3737,19 +3962,51 @@ fn push(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(1, format!("error: refusing to update checked out branch: refs/heads/{branch}"));
   }
   let theirs = ask(&["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")]);
+  let mut was = None;
   if !theirs.is_empty() {
     let known = unhex(&theirs).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid));
+    was = known;
+    // In Git's words, quiet or not: a commit there that is not here is to be fetched first, and
+    // one here that this branch is not on is one it is behind (thirty-second round's twin: nv's
+    // own words, once `push` said what it moved).
     if !known.is_some_and(|theirs| ancestors(&mut repo.store, head).is_ok_and(|a| a.contains(&theirs))) {
-      return fatal(
-        1,
-        format!(
-          "error: failed to push some refs\nhint: Updates were rejected because the remote contains work that you do not have locally: fetch first ({branch})"
+      let (why, advice, hint) = match known {
+        None => (
+          "fetch first",
+          "pushFetchFirst",
+          "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
         ),
-      );
+        Some(_) => (
+          "non-fast-forward",
+          "pushNonFFCurrent",
+          "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
+        ),
+      };
+      let to = origin.display();
+      let summary = 2 * abbrev() + 3;
+      let mut said =
+        format!("To {to}\n ! {:<summary$} {branch} -> {branch} ({why})\nerror: failed to push some refs to '{to}'", "[rejected]");
+      if advised(&repo, "pushUpdateRejected") && advised(&repo, advice) {
+        said.push_str(&format!("\n{hint}\nhint: See the 'Note about fast-forwards' in 'git push --help' for details."));
+      }
+      return fatal(1, said);
     }
   }
   crate::git::export(&mut repo.store, &head, &origin, &format!("refs/heads/{branch}"))?;
   repo.store.set_ref(&format!("remotes/origin/{branch}"), head)?;
+  // What moved on origin, or that nothing did, as Git says it on its errors (thirty-second round:
+  // nv said nothing).
+  if !quiet(args) {
+    let summary = 2 * abbrev() + 3;
+    match was {
+      Some(was) if was == head => eprintln!("Everything up-to-date"),
+      Some(_) => {
+        let moved = format!("{}..{}", &theirs[..abbrev()], &repo.git_oid(&head)?[..abbrev()]);
+        eprintln!("To {}\n   {moved:<summary$} {branch} -> {branch}", origin.display());
+      }
+      None => eprintln!("To {}\n * {:<summary$} {branch} -> {branch}", origin.display(), "[new branch]"),
+    }
+  }
   Ok(0)
 }
 
@@ -3913,6 +4170,33 @@ impl<'a> Pattern<'a> {
   }
 }
 
+/// Git's warning of the directory all of the names begin with (`common_prefix_len`), when it
+/// cannot open it: once the first of its directories is there, Git goes down them as far as they
+/// are directories and then opens the whole of it (`treat_leading_path`). A directory of its
+/// path that the rules leave out is not gone into. One look at each of its directories, and the
+/// rules asked only where one is not there.
+fn warn_of_a_directory_not_there(repo: &Repo, written: &[Vec<u8>]) {
+  let Some((first, rest)) = written.split_first() else { return };
+  let common = rest.iter().fold(first.len(), |len, other| first.iter().zip(other).take(len).take_while(|(a, b)| a == b).count());
+  let Some(end) = first[..common].iter().rposition(|&b| b == b'/') else { return };
+  let leading = &first[..=end];
+  let full = |path: &[u8]| repo.ws.root.join(std::ffi::OsStr::from_bytes(path));
+  let slashes: Vec<usize> = leading.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at).collect();
+  // The first of them that is not a directory; none, or the very first, and Git opens nothing
+  // that is not there.
+  let Some(missing) = slashes.iter().position(|&at| !std::fs::metadata(full(&leading[..at])).is_ok_and(|meta| meta.is_dir())) else {
+    return;
+  };
+  if missing == 0 || slashes[..missing].iter().any(|&at| crate::ignore::is_ignored(&repo.ws.root, &leading[..at])) {
+    return;
+  }
+  if let Err(error) = std::fs::read_dir(full(leading)) {
+    let why = std::io::Error::from_raw_os_error(error.raw_os_error().unwrap_or(libc::ENOENT)).to_string();
+    let why = why.split(" (os error").next().unwrap_or_default();
+    eprintln!("warning: could not open directory '{}': {why}", String::from_utf8_lossy(leading));
+  }
+}
+
 fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let given = positional("add", args);
   // Git's other ways of reading a path (`:(glob)`, `:!`, `:/`) are not spoken.
@@ -3968,6 +4252,15 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     return Ok(0);
   }
+  // Git looks for what is not tracked from the directory all the names begin with, and warns of
+  // one it cannot open (thirty-second round: nv said nothing).
+  let written: Vec<Vec<u8>> = paths
+    .iter()
+    .enumerate()
+    .map(|(at, path)| if below(at) { [path.as_slice(), b"/"].concat() } else { path.clone() })
+    .chain(patterns.iter().map(|pattern| pattern.whole[..pattern.literal].to_vec()))
+    .collect();
+  warn_of_a_directory_not_there(&repo, &written);
   // A path has to be something: on disk, or in the index and now gone. Of those that are not,
   // and of the patterns that match nothing, Git names the first it was given (thirty-first round:
   // nv named a path before a pattern given ahead of it).
@@ -4331,10 +4624,24 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     .collect();
   if moving.is_empty() {
     // What is not there at all is no source; what is there and not tracked is not Git's to move.
-    let why = if std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(&from))).is_err() {
-      "bad source"
-    } else {
-      "not under version control"
+    // A directory is a source with nothing in it, unless where it would go is taken first, as Git
+    // asks (thirty-second round: "not under version control").
+    let there = |path: &[u8]| std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path)));
+    let dest = said_to();
+    let onto_itself = dest.as_bytes().starts_with(&from) && (dest.len() == from.len() || dest.as_bytes().get(from.len()) == Some(&b'/'));
+    let why = match there(&from) {
+      Err(_) => "bad source",
+      // Onto or under itself is asked before whether it is tracked (the twin, after the
+      // thirty-second round's fixes).
+      Ok(_) if onto_itself => "can not move directory into itself",
+      Ok(meta) if meta.is_dir() => {
+        if there(dest.as_bytes()).is_ok() {
+          "destination already exists"
+        } else {
+          "source directory is empty"
+        }
+      }
+      Ok(_) => "not under version control",
     };
     return fatal(128, format!("fatal: {why}, source={}, destination={}", shown(&from), said_to()));
   }
@@ -4343,20 +4650,27 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   // directory is no directory to move into, and a link that leads nowhere is still in the way.
   let here = |path: &[u8]| std::fs::symlink_metadata(full(path)).ok();
   let a_directory = |path: &[u8]| here(path).is_some_and(|m| m.is_dir());
-  // A directory moved to a name that ends in a slash and is not there takes that name (twenty-second
-  // round: refused); a file has to go into a directory that is.
-  if to_arg.ends_with('/') && !a_directory(&to) && !a_directory(&from) {
-    return fatal(128, format!("fatal: destination directory does not exist, source={from_arg}, destination={to_arg}"));
-  }
+  let into = a_directory(&to);
   // Into a directory that is there, under its own name.
-  if a_directory(&to) {
+  if into {
     let name = from.rsplit(|&b| b == b'/').next().unwrap_or(&from).to_vec();
     // The top of the tree is the empty path: its entries are their names alone. Joined with a
     // `/`, the name was a path from the root of the file system, and the file went there.
     to = if to.is_empty() { name } else { [to.as_slice(), b"/", &name].concat() };
-    if to == from {
-      return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
-    }
+  }
+  // A source that is not there at all, and then one moved onto itself or under itself, file or
+  // directory, as Git asks first (thirty-second round's twin: a directory gone was named by a file
+  // of it, and a file moved to its own name was said to be in its own way).
+  if here(&from).is_none() {
+    return fatal(128, format!("fatal: bad source, source={}, destination={}", shown(&from), shown(&to)));
+  }
+  if to.starts_with(&from) && (to.len() == from.len() || to[from.len()] == b'/') {
+    return fatal(128, format!("fatal: can not move directory into itself, source={}, destination={}", shown(&from), shown(&to)));
+  }
+  // A directory moved to a name that ends in a slash and is not there takes that name (twenty-second
+  // round: refused); a file has to go into a directory that is.
+  if to_arg.ends_with('/') && !into && !a_directory(&from) {
+    return fatal(128, format!("fatal: destination directory does not exist, source={from_arg}, destination={to_arg}"));
   }
   // A file the index has and the directory does not is no source, alone or among the files of a
   // directory: Git moves nothing then, where a rename of the directory would have taken the
@@ -4368,11 +4682,14 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
   // Where the file system takes names differing in case for one, a name moved to another case
   // of itself is not in its own way, as Git (`core.ignorecase`) compares the two.
   let case_only = workspace::names_fold(&repo.ws) && from.eq_ignore_ascii_case(&to) && from != to;
+  // Named from the top, where they are, as Git names them; a directory's in words of its own
+  // (thirty-second round: as typed, and the directory moved into for where it would go).
   if here(&to).is_some() && !case_only {
-    return fatal(128, format!("fatal: destination exists, source={from_arg}, destination={to_arg}"));
+    let what = if a_directory(&from) { "destination already exists" } else { "destination exists" };
+    return fatal(128, format!("fatal: {what}, source={}, destination={}", shown(&from), shown(&to)));
   }
   if full(&to).parent().is_some_and(|parent| !parent.is_dir()) {
-    return fatal(128, format!("fatal: renaming '{from_arg}' failed: No such file or directory"));
+    return fatal(128, format!("fatal: renaming '{}' failed: No such file or directory", shown(&from)));
   }
   // Both ends inside the workspace, whatever was made of the names above.
   if from.starts_with(b"/") || to.starts_with(b"/") || !full(&to).starts_with(&repo.ws.root) {
@@ -4392,7 +4709,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
       noted.filter(|known| known.entry == *entry && workspace::still_as(&repo.ws.root, &full(path), known))
     })
     .collect();
-  std::fs::rename(full(&from), full(&to)).map_err(|e| format!("renaming '{from_arg}' failed: {e}"))?;
+  std::fs::rename(full(&from), full(&to)).map_err(|e| format!("renaming '{}' failed: {e}", shown(&from)))?;
   // What the index had in the moved files' way, a tracked file gone from disk, is gone from the
   // index: the moved files take its place. Git replaces only an entry that one of them would
   // stand on or under, and keeps others under the destination's name (eighteenth round: a file
@@ -4870,45 +5187,42 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     return fatal(128, "fatal: options '-m' and '-F' cannot be used together");
   }
   let not_utf8 = || unsupported("commit` with a message that is not UTF-8");
-  let file_message = match from_file {
-    Some("-") => {
-      let mut bytes = Vec::new();
-      std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-        .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
-      match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(_) => return not_utf8(),
-      }
-    }
-    Some(file) => {
-      let path = Path::new(file);
-      let path =
-        if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
-      match std::fs::read(&path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
+  // Read now, and what could not be read said once the files are known to be merged, as Git says
+  // it (thirty-second round: a file not there was said where Git says a file is unmerged).
+  let file_read = (|| -> Res<Option<String>> {
+    Ok(match from_file {
+      Some("-") => {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+          .map_err(|e| format!("fatal: could not read log from standard input: {e}"))?;
+        match String::from_utf8(bytes) {
           Ok(text) => Some(text),
-          // As a message given in the command line that is not UTF-8 (twenty-third round: a
-          // fatal 128 where Git commits, with a warning).
           Err(_) => return not_utf8(),
-        },
-        // Named from the top, as Git names it (twenty-eighth round).
-        Err(e) => {
-          let prefix = String::from_utf8_lossy(&repo.prefix);
-          let prefix = prefix.trim_end_matches('/');
-          let named = if Path::new(file).is_absolute() || prefix.is_empty() { file.to_string() } else { format!("{prefix}/{file}") };
-          return fatal(128, format!("fatal: could not read log file '{named}': {}", os_words(&e)));
         }
       }
-    }
-    None => None,
-  };
-  // Each -m a paragraph of its own, as Git puts them.
-  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
-  let messages: Vec<&str> = match (&file_message, &joined) {
-    (Some(text), _) => vec![text.as_str()],
-    (None, Some(joined)) => vec![joined.as_str()],
-    (None, None) => messages,
-  };
+      Some(file) => {
+        let path = Path::new(file);
+        let path =
+          if path.is_absolute() { path.to_path_buf() } else { repo.ws.root.join(std::ffi::OsStr::from_bytes(&repo.prefix)).join(path) };
+        match std::fs::read(&path) {
+          Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            // As a message given in the command line that is not UTF-8 (twenty-third round: a
+            // fatal 128 where Git commits, with a warning).
+            Err(_) => return not_utf8(),
+          },
+          // Named from the top, as Git names it (twenty-eighth round).
+          Err(e) => {
+            let prefix = String::from_utf8_lossy(&repo.prefix);
+            let prefix = prefix.trim_end_matches('/');
+            let named = if Path::new(file).is_absolute() || prefix.is_empty() { file.to_string() } else { format!("{prefix}/{file}") };
+            return fatal(128, format!("fatal: could not read log file '{named}': {}", os_words(&e)));
+          }
+        }
+      }
+      None => None,
+    })
+  })();
   if !positional("commit", args).is_empty() {
     return unsupported("commit` of named paths");
   }
@@ -4964,6 +5278,20 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if merging.is_some() && amend {
     return fatal(128, "fatal: You are in the middle of a merge -- cannot amend.");
   }
+  let file_message = match file_read {
+    Ok(read) => read,
+    Err(failed) => {
+      notes_back(&notes_before)?;
+      return Err(failed);
+    }
+  };
+  // Each -m a paragraph of its own, as Git puts them.
+  let joined = (messages.len() > 1).then(|| messages.iter().map(|m| m.trim_end_matches(GIT_BLANK)).collect::<Vec<_>>().join("\n\n"));
+  let messages: Vec<&str> = match (&file_message, &joined) {
+    (Some(text), _) => vec![text.as_str()],
+    (None, Some(joined)) => vec![joined.as_str()],
+    (None, None) => messages,
+  };
   // A pull with --rebase that stopped at a commit of this workspace's own, whose files it held
   // out of it until they are settled: as at Git's rebase stopped there, a commit is that commit,
   // with the settling, under the message given or else its own; those after it go on top.
@@ -5284,10 +5612,10 @@ fn status_lines(repo: &mut Repo) -> Res<(Vec<Line>, Vec<Vec<u8>>)> {
     states.iter().filter(|(_, s)| s.staged() == Some('A')).filter_map(|(p, s)| Some((p.clone(), s.index?))).collect();
   let (mut before, mut after) = (Vec::new(), Vec::new());
   for (_, entry) in &gone {
-    before.push(repo.blob(&entry.id)?);
+    before.push(repo.content(entry)?);
   }
   for (_, entry) in &came {
-    after.push(repo.blob(&entry.id)?);
+    after.push(repo.content(entry)?);
   }
   // As a diff reads them, the attributes of each side's path, where there can be a pair.
   let marked = match gone.is_empty() || came.is_empty() {
@@ -5492,7 +5820,8 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
   let unstaged: Vec<&Line> = lines.iter().filter(|l| l.unstaged != ' ' && l.unstaged != 'U').collect();
   let unmerged: Vec<&Line> = lines.iter().filter(|l| l.staged == 'U').collect();
   let merging = repo.merging().is_some();
-  if !unmerged.is_empty() {
+  // Files a merge left unmerged when it was left behind (by `checkout -b`) are no merge to Git.
+  if !unmerged.is_empty() && merging {
     text
       .push_str("You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n");
   } else if merging {
@@ -5510,7 +5839,13 @@ fn long_status(repo: &mut Repo, lines: &[Line], untracked: &[Vec<u8>]) -> Res<St
     text.push('\n');
   }
   if !unmerged.is_empty() {
-    text.push_str("Unmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n");
+    text.push_str("Unmerged paths:\n");
+    // Out of a merge they can be unstaged as any other change, and Git says so (thirty-second
+    // round: nv said they were a merge's to abort).
+    if !merging {
+      text.push_str("  (use \"git restore --staged <file>...\" to unstage)\n");
+    }
+    text.push_str("  (use \"git add <file>...\" to mark resolution)\n");
     text.extend(unmerged.iter().map(|l| format!("\tboth modified:   {}\n", String::from_utf8_lossy(&quoted(&l.path, false)))));
     text.push('\n');
   }
@@ -5749,6 +6084,10 @@ fn rev_parse(mut repo: Repo, args: &[&str]) -> Res<i32> {
       (_, None) => println!("HEAD"),
     },
     ["--short", spec] => {
+      if let Some(oid) = repo.gitlink_named(spec) {
+        println!("{}", &oid[..abbrev()]);
+        return Ok(0);
+      }
       let id = repo.resolve_any(spec)?;
       println!("{}", &repo.git_oid(&id)?[..abbrev()]);
     }
@@ -5797,6 +6136,10 @@ fn rev_parse_one(repo: &mut Repo, spec: &str) -> Res<()> {
       println!("{}", repo.tree_oid(root)?);
     }
     None => {
+      if let Some(oid) = repo.gitlink_named(spec) {
+        println!("{oid}");
+        return Ok(());
+      }
       let id = repo.resolve_any(spec).inspect_err(|refusal| {
         if refusal.code == 128 {
           println!("{spec}");
@@ -6296,6 +6639,14 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     })
   };
   let shown_path = String::from_utf8_lossy(&path).into_owned();
+  // Blamed as it is on disk, a gitlink is a directory there, which Git does not blame
+  // (thirty-second round: "no such path").
+  if named.is_none()
+    && let Some(root) = root_of(&mut repo.store, &start)?
+    && lookup(&mut repo.store, root, &path)?.is_some_and(|e| e.mode == MODE_GITLINK)
+  {
+    return fatal(128, format!("fatal: unsupported file type {shown_path}"));
+  }
   let Some(blob) = file_at(&mut repo.store, &start, &path)? else {
     return fatal(128, format!("fatal: no such path '{shown_path}' in {}", named.unwrap_or("HEAD")));
   };
@@ -6729,8 +7080,10 @@ fn rename_pairs(removed: &[Moved], added: &[Moved]) -> Vec<(usize, usize, u32)> 
 }
 
 fn side_of(repo: &mut Repo, entry: Entry) -> Res<Side> {
-  let bytes = repo.store.get(&entry.id)?.ok_or_else(|| "a blob is missing from the store".to_string())?;
-  Ok(Side { mode: entry.mode, bytes, oid: repo.blob_oid(&entry.id)?, on_disk: false })
+  let bytes = repo.content(&entry)?;
+  // A gitlink's id is the commit's it names, Git's own.
+  let oid = if entry.mode == MODE_GITLINK { hex(&entry.id[..20]) } else { repo.blob_oid(&entry.id)? };
+  Ok(Side { mode: entry.mode, bytes, oid, on_disk: false })
 }
 
 /// The changes the attributes say are not shown as lines, marked so (`FileChange::binary`), as
@@ -7282,6 +7635,11 @@ fn follows_unspoken(repo: &Repo, command: &str, within: Option<&[Vec<u8>]>) -> R
   Ok(())
 }
 
+/// Of a revision not found, Git's own words when it is a path that the commit does not have.
+fn path_not_there(failed: &Fail) -> bool {
+  failed.code == 128 && failed.message.starts_with("fatal: path '")
+}
+
 fn revisions_and_paths<'a>(repo: &Repo, command: &str, args: &[&'a str]) -> Res<(Vec<&'a str>, Option<Paths>)> {
   let Some(at) = args.iter().position(|a| *a == "--") else { return Ok((positional(command, args), None)) };
   let mut paths = Vec::new();
@@ -7330,6 +7688,13 @@ fn revisions_then_paths<'a>(repo: &mut Repo, names: Vec<&'a str>) -> Res<(Vec<&'
       // spoken, rather than Git's error for a name that is nothing (twenty-second round).
       return unsupported(format_args!("{name}` (a pattern: paths here are names of files and directories"));
     } else {
+      // A path of a revision that is not there is said as such: Git looks again at a name that is
+      // neither, to say what is wrong with it (thirty-second round: an ambiguous argument).
+      if let Err(said) = repo.resolve_any(name)
+        && path_not_there(&said)
+      {
+        return Err(said);
+      }
       return ambiguous(name, "unknown revision or path not in the working tree.");
     }
   }
@@ -7499,6 +7864,16 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
     }
     limited = Some(changes);
   }
+  // What a tag names may be a file, which Git shows after the tag, or a directory, which nv does
+  // not show: refused before anything is said (thirty-second round: read as a commit, "cut short").
+  let peeled = if tag { Some(crate::git::peel(&mut repo.store, named)?) } else { None };
+  let target = match peeled {
+    Some(peeled) => repo.store.kind_of(&peeled)?,
+    None => None,
+  };
+  if target == Some(Kind::Tree) {
+    return unsupported("show` of a tag of a directory");
+  }
   if tag {
     // The tag first, as Git writes one, then the commit it names.
     let bytes = repo.store.get(&named)?.ok_or_else(|| "a tag is missing from the store".to_string())?;
@@ -7515,6 +7890,12 @@ fn show(mut repo: Repo, all: &[&str]) -> Res<i32> {
     // A tag that says nothing has no line of its own (fourth pass: a blank one was printed).
     if !message.trim_end().is_empty() {
       println!("{}", message.trim_end());
+    }
+    // A file it names follows as it is, with no line between.
+    if let (Some(Kind::Blob), Some(peeled)) = (target, peeled) {
+      let file = repo.blob(&peeled)?;
+      out(&file);
+      return Ok(0);
     }
     // A line between the tag and its commit in Git's own format, and in one given as `format:`,
     // which puts a line between what it shows (twenty-second round: none with `format:`).
@@ -7702,6 +8083,9 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // `.` is the directory the command was run in, listed: the same as no path at all.
   let only = only.filter(|_| !plain.get(1).is_some_and(|path| path.trim_end_matches('/') == "."));
   let top = if by_path {
+    if repo.gitlink_named(spec).is_some() {
+      return fatal(128, "fatal: not a tree object");
+    }
     let id = repo.resolve_any(spec)?;
     if repo.store.kind_of(&id)? != Some(Kind::Tree) {
       return fatal(128, "fatal: not a tree object");
@@ -7815,6 +8199,17 @@ fn cat_file(mut repo: Repo, args: &[&str]) -> Res<i32> {
       Ok(named) => named,
       // What nv does not look for is refused here as everywhere (second pass).
       Err(refusal) if refusal.code == UNSUPPORTED => return Err(refusal),
+      // Another repository's commit, which Git names and has not (thirty-second round).
+      Err(_) if repo.gitlink_named(spec).is_some() => {
+        return match *mode {
+          "-e" => fatal(1, ""),
+          "-t" => fatal(128, "fatal: git cat-file: could not get object info"),
+          _ => Err(missing()),
+        };
+      }
+      // A path the commit does not have, in Git's words (thirty-second round: "Not a valid
+      // object name").
+      Err(failed) if path_not_there(&failed) => return Err(failed),
       Err(_) => unhex(spec).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| repo.store.of_git(&oid)).ok_or_else(missing)?,
     }
   };
@@ -8006,17 +8401,20 @@ fn branch(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // A branch that follows one of origin's is merged when that branch has it, as Git asks:
       // merged to HEAD is not enough while origin lacks its commits (third pass), and merged to
       // origin's is enough without HEAD having them.
-      let upstream = repo.followed(name).and_then(|theirs| repo.store.read_ref(&format!("remotes/origin/{theirs}")));
+      let followed = repo.followed(name);
+      let upstream = followed.as_ref().and_then(|theirs| repo.store.read_ref(&format!("remotes/origin/{theirs}")).map(|id| (theirs, id)));
       let merged = match upstream {
-        Some(theirs) if !force => {
+        Some((followed, theirs)) if !force => {
           let to_upstream = ancestors(&mut repo.store, theirs)?.contains(&tip);
+          // Named as the branch it follows, whatever its own name (thirty-second round: nv named
+          // origin's branch of its own name).
           if to_upstream && !merged {
             eprintln!(
-              "warning: deleting branch '{name}' that has been merged to\n         'refs/remotes/origin/{name}', but not yet merged to HEAD"
+              "warning: deleting branch '{name}' that has been merged to\n         'refs/remotes/origin/{followed}', but not yet merged to HEAD"
             );
           } else if !to_upstream && merged {
             eprintln!(
-              "warning: not deleting branch '{name}' that is not yet merged to\n         'refs/remotes/origin/{name}', even though it is merged to HEAD"
+              "warning: not deleting branch '{name}' that is not yet merged to\n         'refs/remotes/origin/{followed}', even though it is merged to HEAD"
             );
           }
           to_upstream
@@ -8119,6 +8517,7 @@ fn tag(mut repo: Repo, args: &[&str]) -> Res<i32> {
     (true, [name]) => {
       let Some(at) = repo.store.read_ref(&format!("tags/{name}")) else { return fatal(1, format!("error: tag '{name}' not found.")) };
       repo.store.delete_ref(&format!("tags/{name}"))?;
+      unpacked(&repo, &format!("tags/{name}"))?;
       println!("Deleted tag '{name}' (was {})", &repo.git_oid(&at)?[..abbrev()]);
     }
     _ => return unsupported(format_args!("tag {}", args.join(" "))),
@@ -8336,6 +8735,24 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   // A branch is not gone to, or made, in the middle of a merge; but `checkout -b <name>` makes one
   // where HEAD is, as Git does (fifth pass): refused while a file is unmerged, and otherwise the
   // merge is left behind, what was added staying added.
+  // A branch to be made that is there already is said before anything of a merge, once where it
+  // would start is known (thirty-second round's twin: nv said the merge was in the way).
+  if let Some(name) = value(args, &[create_flag])
+    && plain.len() <= 1
+  {
+    if let Some(start) = plain.first()
+      && let Err(refusal) = repo.resolve(start)
+    {
+      return Err(match refusal.code {
+        UNSUPPORTED => refusal,
+        _ if command == "switch" => Fail { code: 128, message: format!("fatal: invalid reference: {start}") },
+        _ => Fail { code: 128, message: format!("fatal: '{start}' is not a commit and a branch '{name}' cannot be created from it") },
+      });
+    }
+    if repo.branch_tip(name).is_some() {
+      return fatal(128, format!("fatal: a branch named '{name}' already exists"));
+    }
+  }
   let here = command == "checkout" && value(args, &[create_flag]).is_some() && plain.is_empty();
   if repo.merging().is_some() && !here {
     // `checkout` asks first whether the index is merged, as Git does; `switch` whether a merge is
@@ -8369,8 +8786,12 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     }
     // The merge is left behind once the branch is made and HEAD is on it (below); what is
     // unmerged stays unmerged.
-  } else if !repo.unmerged().is_empty() {
-    // Files left unmerged by a merge that was left behind: no branch is gone to over them.
+  } else if !repo.unmerged().is_empty()
+    && !(value(args, &[create_flag]).is_some() && plain.is_empty() && !(command == "checkout" && quiet(args)))
+  {
+    // Files left unmerged by a merge that was left behind: no branch is gone to over them. A
+    // branch made where HEAD is moves nothing and is made, as Git makes it, except by a quiet
+    // `checkout -b` (thirty-second round: nv refused it).
     for path in repo.unmerged() {
       out(&[path.as_slice(), b": needs merge\n"].concat());
     }
@@ -8469,13 +8890,14 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
         }
       }
     }
-    if let Some(theirs) = tracked.filter(|_| !quiet(args)) {
-      println!("branch '{name}' set up to track 'origin/{theirs}'.");
-    }
     // A branch made where HEAD is, with nothing named to start from, moves no file, and Git
     // does not go over the files to name those that differ.
     if !plain.is_empty() {
       carried(&mut repo)?;
+    }
+    // After the files, as Git says it (thirty-second round: before them).
+    if let Some(theirs) = tracked.filter(|_| !quiet(args)) {
+      println!("branch '{name}' set up to track 'origin/{theirs}'.");
     }
     say(format!("Switched to a new branch '{name}'"));
     repo.index_written(true)?;
@@ -8566,8 +8988,10 @@ fn merge(repo: Repo, args: &[&str]) -> Res<i32> {
 /// `merge`, but for `--abort`: on a repository its caller keeps, as `pull` keeps it to say where
 /// origin's branches are once it knows whether the merge was refused.
 fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
-  if repo.merging().is_some() {
-    // Settled or not, in Git's words for each (twenty-seventh round).
+  // Settled or not, in Git's words for each (twenty-seventh round); files a merge left unmerged
+  // when it was left behind by `checkout -b` are as unsettled, before anything named is looked
+  // for (thirty-second round: nv merged, or said it was up to date).
+  if repo.merging().is_some() || !repo.unmerged().is_empty() {
     if repo.unmerged().is_empty() {
       return fatal(128, "fatal: You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before you merge.");
     }
@@ -8641,7 +9065,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   // Nor is what is staged looked at where only a fast-forward is asked for and none can be had
   // (eighteenth round: refused for the staged files, with exit 2).
   if has(args, "--ff-only") && !ahead.contains(&ours) {
-    return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+    return no_fast_forward(repo);
   }
   // `merge.autoStash` has Git set aside what is not committed, merge, and put it back, which nv
   // does not speak: refused where there is anything to set aside, before anything is written
@@ -8674,6 +9098,29 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
         None => {}
       }
     }
+    // A file the move takes away whose removal is staged, and that is still on disk, is a file
+    // Git does not track, and Git will not remove it (thirty-second round's twin: nv moved, and
+    // left it untracked where Git refuses).
+    let untracked_removed: Vec<String> = moved
+      .iter()
+      .filter(|(path, entry)| entry.is_none() && staged.get(path) == Some(&None))
+      .filter(|(path, _)| std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_ok())
+      // What the rules leave out Git takes away without a word.
+      .filter(|(path, _)| !crate::ignore::is_ignored(&repo.ws.root, path))
+      .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
+      .collect();
+    if in_the_way.is_empty() && !untracked_removed.is_empty() {
+      if !quiet(args) {
+        println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
+      }
+      return fatal(
+        1,
+        format!(
+          "error: The following untracked working tree files would be removed by merge:\n\t{}\nPlease move or remove them before you merge.\nAborting",
+          untracked_removed.join("\n\t")
+        ),
+      );
+    }
     if !in_the_way.is_empty() {
       if !quiet(args) {
         println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
@@ -8702,11 +9149,33 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     if !back.is_empty() && workspace::blocked(&mut repo.store, &repo.ws, &changes)?.is_empty() {
       workspace::write_entries(&mut repo.store, &repo.ws, &back)?;
     }
+    // Named as the changes to the index are, a rename by where it went (thirty-second round: by
+    // both of its paths).
+    let (lines, _) = status_lines(repo)?;
+    let named: Vec<String> = lines
+      .iter()
+      .filter(|line| line.staged != ' ' && line.staged != 'U')
+      .map(|line| String::from_utf8_lossy(&line.path).into_owned())
+      .collect();
+    // Putting the files back where the last commit has them and then as they were removes the
+    // directories that a file gone from them leaves empty, as Git's does.
+    for (path, state) in repo.states()? {
+      let gone = state.disk.is_none() && (!state.disk_is_index || state.index.is_none());
+      if state.head.is_some() && gone && workspace::link_on_the_way(&repo.ws.root, &path).is_none() {
+        let mut dir = std::path::Path::new(std::ffi::OsStr::from_bytes(&path)).parent();
+        while let Some(at) = dir.filter(|at| !at.as_os_str().is_empty()) {
+          if std::fs::remove_dir(repo.ws.root.join(at)).is_err() {
+            break;
+          }
+          dir = at.parent();
+        }
+      }
+    }
     return fatal(
       2,
       format!(
         "error: Your local changes to the following files would be overwritten by merge:\n  {}\nMerge with strategy ort failed.",
-        staged.join(" ")
+        named.join(" ")
       ),
     );
   }
@@ -8755,7 +9224,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     return Ok(0);
   }
   if has(args, "--ff-only") {
-    return fatal(128, "fatal: Not possible to fast-forward, aborting.");
+    return no_fast_forward(repo);
   }
   // A merge commit is to be made, or a merge to stop for someone to settle: what the
   // configuration says of either and nv does not speak is refused here, with nothing written.
@@ -9409,35 +9878,25 @@ fn fsck(mut repo: Repo) -> Res<i32> {
   let (_, mut wrong) = repo.store.check()?;
   let mut tips: Vec<Id> = ["heads", "tags", "remotes/origin"].iter().flat_map(|p| repo.store.refs_under(p)).map(|(_, id)| id).collect();
   tips.extend(repo.ws.head);
-  for tip in &mut tips {
-    match crate::git::peel(&mut repo.store, *tip) {
-      Ok(commit) => *tip = commit,
-      Err(e) => wrong.push(format!("tag {}: {e}", hex(tip))),
+  // A ref, or a tag, may name a tree or a file, as Git's may (thirty-second round: read as a
+  // commit, and a sound store called corrupt): its directories are looked through as a commit's.
+  let mut dirs: Vec<Id> = Vec::new();
+  let mut todo = Vec::new();
+  for tip in tips {
+    match crate::git::peel(&mut repo.store, tip) {
+      Ok(named) => match repo.store.kind_of(&named)? {
+        Some(Kind::Tree) => dirs.push(named),
+        Some(Kind::Blob) => {}
+        _ => todo.push(named),
+      },
+      Err(e) => wrong.push(format!("tag {}: {e}", hex(&tip))),
     }
   }
   let mut commits = std::collections::HashSet::new();
   let mut trees = std::collections::HashSet::new();
-  let mut todo = tips;
-  while let Some(id) = todo.pop() {
-    if !commits.insert(id) {
-      continue;
-    }
-    let commit = match Commit::load(&mut repo.store, &id) {
-      Ok(commit) => commit,
-      Err(e) => {
-        wrong.push(format!("commit {}: {e}", hex(&id)));
-        continue;
-      }
-    };
-    todo.extend(commit.parents.iter().copied());
-    // Every directory of the commit's tree, once per directory however many commits share it.
-    let mut dirs: Vec<Id> = match root_of(&mut repo.store, &id) {
-      Ok(root) => root.into_iter().collect(),
-      Err(e) => {
-        wrong.push(format!("commit {}: its tree cannot be derived: {e}", hex(&id)));
-        continue;
-      }
-    };
+  // Directories first, those of a tree a ref names and then those of each commit in turn, each
+  // once however many commits share it.
+  loop {
     while let Some(dir) = dirs.pop() {
       if !trees.insert(dir) {
         continue;
@@ -9456,6 +9915,22 @@ fn fsck(mut repo: Repo) -> Res<i32> {
         }
         Err(e) => wrong.push(format!("tree {}: {e}", hex(&dir))),
       }
+    }
+    let Some(id) = todo.pop() else { break };
+    if !commits.insert(id) {
+      continue;
+    }
+    let commit = match Commit::load(&mut repo.store, &id) {
+      Ok(commit) => commit,
+      Err(e) => {
+        wrong.push(format!("commit {}: {e}", hex(&id)));
+        continue;
+      }
+    };
+    todo.extend(commit.parents.iter().copied());
+    match root_of(&mut repo.store, &id) {
+      Ok(root) => dirs.extend(root),
+      Err(e) => wrong.push(format!("commit {}: its tree cannot be derived: {e}", hex(&id))),
     }
   }
   for problem in &wrong {

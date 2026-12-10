@@ -258,13 +258,27 @@ Where it is not Git even inside those commands:
   is a file now as `D` where Git says `M`; `log -- .`, run in a directory
   that was a file, lists the commit that changed the file.
 - A directory with a Git repository of its own inside is left alone: Git
-  would record it as a submodule. A `.git` that Git could not open as a
+  would record it as a submodule. Another repository's commit that a
+  tree from Git holds (a gitlink, mode 160000) is shown as Git shows it:
+  a diff reads it as the line `Subproject commit <id>`, `rev-parse
+  <rev>:<path>` prints its id, `cat-file` and `show` of it find no object,
+  and its directory is not looked into: there, it is as committed, and
+  gone, it is removed, as to Git (thirty-second round: every look at a
+  commit with one died of "a blob is missing from the store"). `log` and
+  `diff` given `<rev>:<path>` of one say "ambiguous argument" where Git
+  says "bad object", with the same exit code. A `.git` that Git could not open as a
   repository (an empty directory, a file that names nothing) does not make
   one, as it does not to Git.
 - A staged file under a directory that became a link to itself is gone to
   nv (`AD`), as any file beyond a link is. Git cannot look through the
   loop, says so, and keeps the file staged (`A `), and `commit -a` commits
   it.
+- A tag Git made of a file or a directory is taken in, listed, checked
+  by `fsck` and, of a file, shown as Git shows it; where a command would
+  read it as a commit (`log`, `diff`, `merge`, `checkout -b`, `^{commit}`,
+  a step back from it) or show a directory it names, nv refuses
+  (thirty-second round: read as a commit, "cut short", and a sound store
+  called corrupt by `fsck`).
 - A tag of a tag, the lines of `show` of a merge whose files differ from
   each of its parents (Git's combined diff: their names, with
   `--name-only`, `--name-status` or `--stat`, are shown as Git shows
@@ -281,8 +295,7 @@ Where it is not Git even inside those commands:
 - `status` during a merge with conflicts ends with a different last line;
   `commit --amend` of a commit that changes nothing is made, where Git says
   "No changes"; `init` says it made an nv repository, in `.nv/`; a few
-  exit codes differ where a command fails (`switch` during a merge, a
-  rejected `push`).
+  exit codes differ where a command fails (`switch` during a merge).
 - Some messages are worded otherwise, with the same exit code: `rm` of a
   file with changes, local changes in the way of a `switch`, `checkout`
   or `merge` (Git's advice lines are not printed), a tag that exists,
@@ -307,13 +320,24 @@ Where it is not Git even inside those commands:
   tag it could not take back is said, with exit 128. A pull that fails as
   Git's does, such as a diverged `pull --ff-only` (exit 128), moves
   `origin`'s branches and keeps the tags it fetched, as Git 2.43 does.
+  A ref a fetch would make where another is in the way (`x/y` where
+  there is an `x`, or the other way) is not made, as Git cannot lock it:
+  the others are, each is said in Git's words, and `fetch` and `pull`
+  exit 1, the pull merging nothing (thirty-second round: the pull
+  merged, and both died of the system's "File exists"). Git's hint about
+  pruning is said where the ref in the way is one Git keeps loose, not
+  where it is one a clone made and Git keeps packed; nv notes which those
+  are in `.nv/git-packed`.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
 it: `log --graph`, `log --all`, `stash`,
-`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
+`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`,
+and so a `clone` of a repository whose HEAD is detached, which is
+refused with nothing made (thirty-second round: an empty, unborn
+`master`, exit 0). A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -336,6 +360,14 @@ all of Git has it by keeping Git in the directory.
   nothing, and a move with one end outside them is the other end alone.
 - `diff` while a merge has conflicts is refused: Git shows both sides
   against the result, which is not spoken.
+- A `.gitignore` or `.gitattributes` that is a link is not read, as Git
+  does not read it, but nv says nothing of it where Git warns "unable to
+  access '.gitignore': Too many levels of symbolic links" (thirty-second
+  round). Git reads the rules of each directory it walks as it enters
+  it, and warns then; nv reads a directory's rules only when a path
+  there is to be matched by them, so a warning would come at other
+  times than Git's, and to come at Git's it would open a file in every
+  directory a `status` walks.
 - `.gitattributes` is read for line endings (`text`, `text=auto`,
   `eol`, `-text`, `binary`), and for `merge=union`, which `git merge` and
   `nv sync` both honour: where both sides changed the same lines of such a
@@ -530,6 +562,11 @@ all of Git has it by keeping Git in the directory.
   and a character assigned or made wide since 15.1 is one column to nv. One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
+  A name a branch or a tag may not have is refused in 2.56's words, and
+  `HEAD` is no tag's name, as it is no branch's (2.43 makes a tag
+  `HEAD`, which the thirty-second round's reviewer, on 2.43, found; 2.56
+  says it is not a valid tag name, exit 128): case 129, which needs Git
+  2.56.
   Git's configuration is read as 2.56 reads it, where 2.43 read it
   otherwise: a blank inside a value is kept as it is, a tab too (2.43 made
   each one a space); a comment string may be longer than one character,
