@@ -458,6 +458,16 @@ impl Workspace {
   }
 
   /// Point the workspace at a server's repository and ref.
+  /// Make a workspace that has no commit yet one of these directories alone: what it takes from
+  /// a ref is what is under them (`nv clone` given paths).
+  pub fn set_view(&mut self, prefixes: Vec<Vec<u8>>) -> Result<()> {
+    if self.base.is_some() || self.head.is_some() {
+      return Err("a workspace that has commits keeps the view it was made with".into());
+    }
+    self.prefixes = prefixes;
+    self.save()
+  }
+
   pub fn set_remote(&mut self, url: &str, name: &str) -> Result<()> {
     let elsewhere = self.remote.as_deref() != Some(url) || self.remote_ref.as_deref() != Some(name);
     // What a push landed on the ref this workspace followed is nothing of another's: taken for the
@@ -3222,6 +3232,26 @@ impl<'a> Names<'a> {
 
 type Found = (crate::index::Seen, Vec<(Vec<u8>, Option<Indexed>)>);
 
+/// How many threads to give work that is worth `worth` of them: no more than the machine has,
+/// nor than eight. The machine is not asked where one is all it is worth: on Linux the asking
+/// reads three files of the control groups.
+fn threads_for(worth: usize) -> usize {
+  if worth <= 1 {
+    return 1;
+  }
+  std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(worth)
+}
+
+/// How many threads a walk is worth where the index has `files`: one for each 500, as Git's
+/// preload of its index has, and as many as there are where it has none, which says nothing of
+/// the size.
+fn walk_worth(files: usize) -> usize {
+  match files {
+    0 => usize::MAX,
+    files => files / 500 + 1,
+  }
+}
+
 /// Walk a directory and everything below it. The top two levels are listed
 /// first, and the directories found there are then walked several at a
 /// time: listing a directory is a question to the operating system, and a
@@ -3260,8 +3290,11 @@ fn walk_comparing(ws: &Workspace, index: &Index, names: &Names, start: Below, ct
   // none below them was walked on one thread (twenty-fifth round: 20,000 files in 200 such
   // directories took 1.5 times what `git status` takes).
   type Walked = Result<(Vec<Found>, Option<Inline>, Vec<Below>, Vec<Below>)>;
+  // Starting a thread costs more than a small tree takes to walk (thirty-second round: 129 files
+  // walked on eight threads made `status` slower than Git's).
+  let worth = walk_worth(index.size());
   let mut level = |items: Vec<Below>, split: bool, inline: &mut Option<Inline>| -> Result<Vec<Below>> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+    let threads = threads_for(items.len().min(worth));
     let mut deeper = Vec::new();
     if threads <= 1 {
       for below in items {
@@ -3374,7 +3407,7 @@ fn look_at_all<P: AsRef<[u8]> + Sync>(ws: &Workspace, todo: &[(P, Option<Indexed
     }
     Ok((found.looked, found.out, found.refreshed))
   };
-  let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(todo.len() / 256 + 1);
+  let threads = threads_for(todo.len() / 256 + 1);
   if threads <= 1 {
     vec![part(todo)]
   } else {
@@ -8198,6 +8231,20 @@ mod tests {
     assert!(said("Fix it\n\nWhy it is so.\n").ends_with("Why it is so.\n\nSettled: a.txt with 1234567\n"));
     assert!(said("Fix: a summary that reads as one\n").ends_with("one\n\nSettled: a.txt with 1234567\n"));
     assert!(said("Fix it\n\nSettled: b.txt\n").ends_with("\n\nSettled: b.txt\nSettled: a.txt with 1234567\n"));
+  }
+
+  /// The thirty-second round's practicality evaluation (mizchi/newvcs#95): `status` of 129 files
+  /// walked them on eight threads, and starting them made it slower than `git status`. A walk has
+  /// a thread for each 500 files the index has, and an empty index says nothing of the size.
+  #[test]
+  fn a_small_tree_is_walked_on_one_thread() {
+    assert_eq!(walk_worth(129), 1);
+    assert_eq!(threads_for(walk_worth(129)), 1);
+    assert_eq!(walk_worth(1_200), 3);
+    assert_eq!(walk_worth(17_640), 36);
+    assert_eq!(walk_worth(0), usize::MAX);
+    assert_eq!(threads_for(1), 1);
+    assert!(threads_for(usize::MAX) <= 8);
   }
 
   /// `core.fileMode` is read once a look, not once a process: a watcher sees it changed.

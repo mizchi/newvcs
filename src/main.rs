@@ -145,9 +145,11 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv remote <dir> <url-of-repository> <ref>
         Point the workspace at a server: http://host/<owner>/<repo> and a ref,
         e.g. http://localhost:8799/me/project main
-  nv clone <url-of-repository> <ref> [<dir>]
+  nv clone <url-of-repository> <ref> [<dir> [<path>...]]
         A new workspace of a ref, taken from the server from its first commit
-        (a ref started on history imported from Git needs that import instead)
+        (a ref started on history imported from Git needs that import instead);
+        given paths, a workspace of those directories alone, whose contents
+        are all it fetches
   nv key <url> [--forget]
         Keep the key a server gave for a repository (or for all of a server:
         http(s)://host), read from standard input; every request below that
@@ -1492,6 +1494,20 @@ fn run(args: &[String]) -> Result<()> {
     }
     "clone" => {
       let (url, name) = server_ref(arg(1)?, arg(2)?)?;
+      // The directories of a view: each a path a tree may have, as the workspace has it (thirty-
+      // second round's practicality evaluation, mizchi/newvcs#95: a writer of one directory had to
+      // take every content of the ref first).
+      let view: Vec<Vec<u8>> = args[4.min(args.len())..]
+        .iter()
+        .map(|path| {
+          let trimmed = path.trim_matches('/');
+          if newvcs::manifest::path_ok(trimmed.as_bytes()) {
+            Ok(trimmed.as_bytes().to_vec())
+          } else {
+            Err(format!("`{path}` is not a path a tree may have: nothing was written"))
+          }
+        })
+        .collect::<Result<_>>()?;
       // Into a directory named after the repository, unless one is given.
       let dir = match args.get(3) {
         Some(dir) => PathBuf::from(dir),
@@ -1538,6 +1554,9 @@ fn run(args: &[String]) -> Result<()> {
         newvcs::write_whole(&dir.join(".nv").join("git-head"), format!("ref: {name}\n"))?;
         let mut ws = Workspace::open(&dir)?;
         if !stopped {
+          if !view.is_empty() {
+            ws.set_view(view.clone())?;
+          }
           ws.set_remote(url, name)?;
         }
         let mut store = Store::open(&ws.store)?;
@@ -2193,7 +2212,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("since", 2, 2, &["--recorded", "--tracked"]),
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
-  ("clone", 2, 3, &[]),
+  ("clone", 2, usize::MAX, &[]),
   ("key", 1, 1, &["--forget"]),
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),

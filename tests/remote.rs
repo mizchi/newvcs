@@ -8483,3 +8483,36 @@ fn a_sync_that_finishes_one_cut_short_says_the_ref_has_gone_on() {
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("1\nA2B2\n3\n4\nA5\n6\n"), "{said}");
 }
+
+/// The thirty-second round's practicality evaluation (mizchi/newvcs#95): a writer of one directory
+/// had to take the whole tree first, as `nv clone` took no directory and `nv checkout` needs a
+/// store that already has the commit. `nv clone <url> <ref> <dir> <path>...` makes a workspace of
+/// those directories, and fetches the contents of nothing else; it commits and pushes from there,
+/// and a workspace of the whole tree takes its commit.
+#[test]
+fn a_clone_of_one_directory_fetches_nothing_else_and_pushes_from_there() {
+  let Some((root, url)) = shared_file("clone-view") else { return };
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let (code, said) = script(
+    &root.join("ann"),
+    &format!(
+      "$NV git init -q -b main . && mkdir docs pkg && echo index > docs/index.rst && for i in $(seq 1 30); do echo $i > pkg/f$i.py; done \
+       && echo top > README && $NV commit . seed >/dev/null && $NV remote . {url} main >/dev/null && $NV push . 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} main view docs/"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("1 contents fetched") || said.contains("1 content fetched"), "only what is in view is fetched: {said}");
+  let (_, listed) = script(&root.join("view"), "find . -path ./.nv -prune -o -type f -print | sort");
+  assert_eq!(listed, "./docs/index.rst\n");
+  // Worked in and committed from, and pushed, without the rest.
+  let (code, said) = script(&root.join("view"), "echo more >> docs/index.rst && $NV commit . docs >/dev/null && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root.join("ann"), "$NV sync . >/dev/null 2>&1 && cat docs/index.rst && ls pkg | wc -l");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said.split_whitespace().collect::<Vec<_>>(), ["index", "more", "30"]);
+  // A path no tree may have is refused, and nothing is made.
+  let (code, said) = script(&root, &format!("$NV clone {url} main bad ../x; said=$?; test ! -e bad && exit $said"));
+  assert_eq!(code, 2, "{said}");
+}

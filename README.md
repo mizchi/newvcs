@@ -90,6 +90,7 @@ nv trust <dir>                             let the commands of an nv.toml that c
 
 nv remote <dir> <url-of-repository> <ref>  point the workspace at a server: http://host/<owner>/<repo>
 nv clone <url-of-repository> <ref> [<dir>] a new workspace of a ref, taken from the server
+nv clone <url> <ref> <dir> <path>...       a workspace of those directories alone, fetching nothing else
 nv key <url> [--forget]                    keep the key a server gave, read from standard input
 nv grant <url-of-repository> <label> read|write [<url-of-another-repository>]
                                            with the server's own key: make a key, print it once
