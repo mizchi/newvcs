@@ -5717,3 +5717,47 @@ touching Git. Six findings:
   (`beside_git_a_sync_after_an_unheard_push_does_not_offer_what_is_refused`).
 - **In a clean adopted directory `git stash push --all` saved an empty entry**, for `.nv/.git`.
   Nothing is lost; written down (`docs/limitations.md`).
+
+## The thirty-eighth round
+
+One reviewer wrote a random tester of many writers on one ref (clones, forks, views, kills), with
+a model of what each writer committed as its oracle: 240 seeds. Five findings:
+
+- **A fork that set its parent's commit aside took it off the ref.** The fork held a commit its
+  parent had not pushed, set it aside (`nv restore <fork> pushed`, or `nv git reset --hard
+  HEAD~1`), and the parent pushed it; the fork's next commit, of another file, was put on the ref
+  as made on that commit and removed its line, exit 0. The fork's log is its parent's up to the
+  fork and said it made the commit; a commit made again took back what commits of its own on the
+  ref changed. What counts now is what this workspace sent in a push since it was forked: a push
+  notes its commits in the log before it sends them, and a fork notes where its own log begins
+  (`a_fork_that_set_its_parents_commit_aside_does_not_undo_it_on_the_ref`, the parent setting it
+  aside and the fork pushing it as well).
+- **Settling took a change not committed into the commit made again.** A file whose commit
+  clashed with the ref's, with an edit not committed elsewhere in it, was left with both versions,
+  the workspace's being the file with the edit; `nv commit <dir>` put the edit into the settled
+  commit, in a fork under the parent's name. Such a sync is refused with nothing touched, as Git's
+  `pull --rebase` is; once committed, the edit is a commit of its own
+  (`a_sync_leaves_no_edit_not_committed_for_a_settled_commit_to_take_in`; the sixteenth round's
+  `a_stop_whose_file_has_no_markers_does_not_say_it_has` is refused the same way now).
+- **A commit whose changes the ref had already, built on by another, was merged again.** Two
+  writers made the same edit; one built on it and synced: a removal was refused and an appended
+  line was put between markers, where Git's rebase drops the commit whose patch is upstream. A
+  commit of someone else's that made the very changes one of this workspace's made is taken for
+  what the ref has of it; only one with its message says a push of its own landed
+  (`a_commit_the_ref_has_the_changes_of_already_is_not_merged_again`).
+- **A view stuck on a file moved out of it**, and **a large file sent again on every push that is
+  refused**: written down (`docs/limitations.md`).
+
+Another reviewer ran a random tester of `nv git` with no Git beside it against a Git twin: 1,038
+seeds, 99,928 steps. No data was lost and every commit id agreed. Findings:
+
+- **`restore .` judged the files by the attributes it was replacing.** A file the old rules
+  called clean was left with CRLF, and nv's own status then called it modified. An attributes file
+  put back is written first and the rest looked at again (case 173).
+- **`reset --hard` removed a directory the user's `rm` had left empty.** Git removes only the
+  directories its own removals empty, and so does nv (case 174).
+- **A switch over a file staged in a directory where the commit has a file called it
+  untracked.** Git switches and drops it; nv refuses, and says it is staged
+  (`a_switch_over_a_staged_file_names_it_staged`).
+- `<rev>:..` from a subdirectory, two line-ending warnings, and six wordings: written down
+  (`docs/limitations.md`).

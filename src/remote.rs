@@ -1460,6 +1460,12 @@ fn push_on(
   // And how many of those sent, from the first, are the history a ref begun here is given: sent
   // again where the ref has it, they are not this workspace's to send or to count.
   let given = history.saturating_sub(ahead);
+  // Its own commits as sent, in its log: on the ref, they are what it published, and a commit made
+  // again after them takes back what they changed and the new one does not (thirty-eighth round:
+  // a commit the log said was made here, though another workspace pushed it after this one had set
+  // it aside, was taken back so). A line lost to a kill leaves them taken for someone else's.
+  let sent: Vec<Id> = chain[given.min(chain.len())..].iter().map(|commit| object_id(Kind::Commit, &commit.encode())).collect();
+  ws.log_all("pushed", &sent)?;
   crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
@@ -3205,7 +3211,7 @@ fn arrive_from(
   // killed after it landed): the ref's commits since the common point, in order, that are these
   // commits again (the same message, the same changes) on whatever the server put them on. The
   // last of them is where the two agree now, and only what came after is this workspace's to merge.
-  let (mine_since, own_landed, refs) = {
+  let (mine_since, own_landed, strict_landed, refs) = {
     let walk = |store: &mut Store, from: Option<Id>| -> Result<Vec<Id>> {
       let mut out = Vec::new();
       let mut at = from;
@@ -3227,29 +3233,38 @@ fn arrive_from(
     let mut matched: Option<(Id, Id)> = None;
     let mut from_ref = 0;
     let mut count = 0;
+    // Of those, the ones that are this workspace's own landed (its message, its changes), apart
+    // from a commit of someone else's that made the very changes one of its own made: the ref has
+    // what that commit comes to, as Git's rebase drops a commit whose patch is upstream already
+    // (thirty-eighth round: the second commit, built on the first, was refused or put between
+    // markers against the ref's copy of the first). Only the first say a push of its own landed.
+    let mut strict: Option<(Id, Id, usize)> = None;
     'mine: for own in &mine {
       let wanted = key(store, own)?;
       while from_ref < refs.len() {
         let candidate = refs[from_ref];
         from_ref += 1;
-        if candidate == *own || {
-          let (rest, changes) = key(store, &candidate)?;
-          crate::commit::unsigned(&rest) == crate::commit::unsigned(&wanted.0)
+        let (rest, changes) = key(store, &candidate)?;
+        let its_own = candidate == *own
+          || crate::commit::unsigned(&rest) == crate::commit::unsigned(&wanted.0)
             && (changes == wanted.1 || {
               let landed_with = root(store, Some(candidate))?;
               differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
             })
-            || settled_from(store, url, own, &candidate)?
-            || replayed_from(store, url, own, &candidate)?
-        } {
+          || settled_from(store, url, own, &candidate)?
+          || replayed_from(store, url, own, &candidate)?;
+        if its_own || (!wanted.1.is_empty() && changes == wanted.1) {
           matched = Some((*own, candidate));
           count += 1;
+          if its_own {
+            strict = Some((*own, candidate, count));
+          }
           continue 'mine;
         }
       }
       break;
     }
-    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)), refs)
+    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)), strict, refs)
   };
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.
@@ -3278,8 +3293,7 @@ fn arrive_from(
   let mut remade = false;
   let mut taken_back: Vec<Vec<u8>> = Vec::new();
   if own_landed.is_none() && ws.base != common && !refs.is_empty() {
-    let made_here: std::collections::HashSet<String> =
-      ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
+    let made_here = ws.pushed_from_here();
     let own = |id: &Id| made_here.contains(&hex(id.as_slice()));
     if let Some(last) = refs.iter().rposition(own) {
       let (mut mine, mut others): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
@@ -3649,7 +3663,7 @@ fn arrive_from(
     }
   }
   if !spelled.is_empty() {
-    landed_though_refused(ws, resuming, own_landed)?;
+    landed_though_refused(ws, resuming, strict_landed)?;
     let pairs = spelled.iter().map(|(theirs, mine)| format!("`{theirs}` and your `{mine}`")).collect::<Vec<_>>().join(", ");
     return Err(format!(
       "the ref has {pairs}: names macOS and Windows take for one, which no server takes in one tree. Nothing was touched. Set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again under another name."
@@ -3778,6 +3792,21 @@ fn arrive_from(
       removed_since.join(", ")
     ));
   }
+  // One changed since, and not committed, would have the change on its side of the markers, and
+  // the commit made again when it is settled would take it in (thirty-eighth round: in a fork,
+  // under the parent's name). Git's `pull --rebase` is refused over changes not committed.
+  let mut changed_since: Vec<String> = unsettled
+    .iter()
+    .filter(|path| !resuming && unpublished.iter().any(|(other, now)| other == *path && file(now).is_some()))
+    .map(|p| name(p))
+    .collect();
+  if !changed_since.is_empty() {
+    changed_since.sort();
+    return Err(format!(
+      "changed here and not committed, where the commits on both sides changed the same lines: {}. Nothing was touched.\nSettled, a file left with both versions would put the change into the commit made again: commit it first (`nv commit <dir> <message>`), then sync.",
+      changed_since.join(", ")
+    ));
+  }
   for path in &unsettled {
     if let Some((mode, bytes)) = as_written(path) {
       outcome.insert(path.clone(), Outcome::Both(bytes, mode));
@@ -3798,7 +3827,7 @@ fn arrive_from(
   if !clash.is_empty() {
     clash.sort();
     clash.dedup();
-    landed_though_refused(ws, resuming, own_landed)?;
+    landed_though_refused(ws, resuming, strict_landed)?;
     // A path the ref took away is no file to make what the ref has: said, with where its content
     // went, where the ref has it under another name (twenty-seventh round: a file moved on the ref
     // and edited here was refused as text that does not merge, and the way on dropped the edit).
@@ -4454,10 +4483,12 @@ compared
     eprintln!("{said}");
   }
   let _ = arrival_done(ws);
-  done.own_landed = own_landed.map_or(0, |(_, _, count)| count);
+  done.own_landed = strict_landed.map_or(0, |(_, _, count)| count);
+  // Commits of its own whose changes a commit of the ref's had already: dropped, and said so.
+  done.superseded += own_landed.map_or(0, |(_, _, count)| count) - done.own_landed;
   // A push that was not heard back from, found on the ref: the workspace knows now.
   if let Some((sent, last)) = workspace::unheard_push(ws)
-    && let Some((own, _, count)) = own_landed
+    && let Some((own, _, count)) = strict_landed
     && (count >= sent || own == last)
   {
     // What this arrival kept for `before-sync` is from after the push: going back to it keeps the

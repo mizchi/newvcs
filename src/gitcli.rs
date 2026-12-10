@@ -4976,7 +4976,29 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
     .collect();
   workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
   workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
-  Ok(wanted.len())
+  // An attributes file put back says anew what the others are: Git writes it before the files
+  // after it and judges them by it (thirty-eighth round: a file the replaced rules called clean
+  // was left as it was, and nv's own status then called it modified). Looked at again, once.
+  let attributes = |path: &[u8]| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes".as_slice());
+  if !wanted.iter().any(|(path, _)| attributes(path)) {
+    return Ok(wanted.len());
+  }
+  let states = repo.states()?;
+  let again: Vec<(Vec<u8>, Entry)> = states
+    .iter()
+    .filter(|(path, state)| under(paths, path) && !state.disk_is_index && !wanted.iter().any(|(done, _)| done == *path))
+    .filter_map(|(path, state)| Some((path.clone(), state.index?)))
+    .collect();
+  let edited: Vec<(Vec<u8>, workspace::Kept)> = again
+    .iter()
+    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
+    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
+    .collect();
+  if !again.is_empty() {
+    workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
+    workspace::write_entries(&mut repo.store, &repo.ws, &again)?;
+  }
+  Ok(wanted.len() + again.len())
 }
 
 /// Of the tracked files, what is on disk and is not what the index has, and what the index has

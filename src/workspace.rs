@@ -625,15 +625,25 @@ impl Workspace {
   /// nothing names. A record is one write; a kill can still tear the last one, and the next
   /// record then starts on a line of its own, leaving the torn one to name nothing.
   pub(crate) fn log(&self, what: &str, id: &Id) -> Result<()> {
-    use std::io::{Read, Seek};
-    let path = self.root.join(META).join("oplog");
-    let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
-    let mut record = format!("{} {what} {}\n", now_nanos() / 1_000_000, hex(id));
-    let mut last = [0u8; 1];
-    if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
-      record.insert(0, '\n');
+    log_at(&self.root, what, std::slice::from_ref(id))
+  }
+
+  /// `log` of several commits at once, in one write.
+  pub(crate) fn log_all(&self, what: &str, ids: &[Id]) -> Result<()> {
+    if ids.is_empty() {
+      return Ok(());
     }
-    crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
+    log_at(&self.root, what, ids)
+  }
+
+  /// The commits this workspace sent in a push (or that landed for it under ids of the server's
+  /// making) since it was forked, as its log says: what is its own on the ref, published from
+  /// here. A fork's log is its parent's up to the fork, and a commit the parent made and pushed
+  /// after is the parent's, not the fork's to take back (thirty-eighth round).
+  pub fn pushed_from_here(&self) -> std::collections::HashSet<String> {
+    let operations = self.operations();
+    let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
+    operations[since..].iter().filter(|(_, what, _)| what == "pushed" || what == "landed").map(|(_, _, id)| id.clone()).collect()
   }
 
   /// The log on the disk, what was appended to it so far: before a file that is about to name
@@ -1305,6 +1315,16 @@ pub(crate) fn link_on_the_way(root: &Path, path: &[u8]) -> Option<PathBuf> {
 }
 
 pub(crate) fn unplace(root: &Path, path: &[u8]) -> bool {
+  unplace_as(root, path, false)
+}
+
+/// `unplace` of a file a killed command removed before the directories it left empty: those go
+/// now, the file being gone already.
+pub(crate) fn unplace_left(root: &Path, path: &[u8]) -> bool {
+  unplace_as(root, path, true)
+}
+
+fn unplace_as(root: &Path, path: &[u8], finishing: bool) -> bool {
   // Beyond a link there is no file of this workspace to remove: the file is gone already.
   if link_on_the_way(root, path).is_some() {
     return true;
@@ -1319,11 +1339,18 @@ pub(crate) fn unplace(root: &Path, path: &[u8]) -> bool {
   // goes where nothing is in it, as Git removes it (`rmdir_or_warn`), and stays where something
   // is, or where someone stands (a review of the thirty-second round's pull request: a reset run
   // from inside it removed it).
+  let was_there = std::fs::symlink_metadata(&dest).is_ok();
   if std::fs::remove_file(&dest).is_err() && !stood_in(&dest) {
     let _ = std::fs::remove_dir(&dest);
   }
   let removed = std::fs::symlink_metadata(&dest).is_err();
   crate::limits::die_at("unplace-file");
+  // A file gone already leaves its directories as they are, empty or not, as Git leaves them: it
+  // removes the directories a removal of its own emptied (thirty-eighth round: `reset --hard`
+  // took away a directory the user's `rm` had left empty).
+  if !was_there && !finishing {
+    return removed;
+  }
   let mut dir = dest.parent();
   while let Some(d) = dir.filter(|d| *d != root) {
     if stood_in(d) || std::fs::remove_dir(d).is_err() {
@@ -7513,7 +7540,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         // Gone already: killed after the file and before the directories it left empty, which
         // go now (seventeenth round, C6: an empty directory stayed behind the finished move).
         if after.is_none() {
-          unplace(&ws.root, path);
+          unplace_left(&ws.root, path);
           ways.forget();
         }
       } else if !on_disk_is(store, ws, &mut eols, path, *was)? {
@@ -7707,8 +7734,21 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
       blocking.push(String::from_utf8_lossy(path).into_owned());
     }
   }
+  // What is staged and not committed there is not untracked: Git goes over it and drops it; nv
+  // refuses, as it cannot give it back, and says it in its own words (thirty-eighth round: called
+  // untracked, in Git's words for what Git refuses).
+  let named: Vec<Vec<u8>> = blocking.iter().map(|path| path.as_bytes().to_vec()).collect();
+  let added: Vec<Vec<u8>> = staged_entries(&ws.root, &named).into_iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p).collect();
+  let (staged_there, blocking): (Vec<String>, Vec<String>) =
+    blocking.into_iter().partition(|path| staged.iter().chain(&added).any(|s| s.as_slice() == path.as_bytes()));
   if !blocking.is_empty() {
     return Err(format!("Updating the following directories would lose untracked files in them:\n\t{}\n", blocking.join("\n\t")));
+  }
+  if !staged_there.is_empty() {
+    return Err(format!(
+      "staged and not committed, where the commit gone to has a file in their place: {}. Nothing was touched (Git would switch and drop them).\nCommit them, or unstage them (`git restore --staged <path>`) and move them aside, then switch.",
+      staged_there.join(", ")
+    ));
   }
   let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes, false)?;
   untracked.retain(|path| {
@@ -7966,7 +8006,7 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
           // Written before the kill: what it is, the next look says.
           Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
           None => {
-            unplace(&ws.root, &path);
+            unplace_left(&ws.root, &path);
             ways.forget();
             index.remove(&path);
           }
@@ -8228,6 +8268,21 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   made
 }
 
+/// Append records of `what` to the log of the workspace at `root`, in one write. A kill can tear
+/// the last record; the next then starts on a line of its own, leaving the torn one to name nothing.
+fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
+  use std::io::{Read, Seek};
+  let path = root.join(META).join("oplog");
+  let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
+  let at = now_nanos() / 1_000_000;
+  let mut record: String = ids.iter().map(|id| format!("{at} {what} {}\n", hex(id))).collect();
+  let mut last = [0u8; 1];
+  if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+    record.insert(0, '\n');
+  }
+  crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
+}
+
 /// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
 const FORKING: &str = "forking";
 
@@ -8288,6 +8343,8 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     }
     index.save()?;
   }
+  // Where the fork's own log begins: what the parent pushed before it is not the fork's.
+  log_at(to, "fork", &[opened.head.unwrap_or([0; 32])])?;
   // The note of which directory the index is about, written last and saying "a copy": every file
   // of the fork changed, to the file system, before this did, and one that changes later is an edit.
   crate::write_whole(&to.join(META).join("index.root"), FORKED)

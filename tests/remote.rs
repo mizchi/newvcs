@@ -6037,17 +6037,21 @@ fn a_stop_whose_file_has_no_markers_does_not_say_it_has() {
   ok("w1", "printf '1\\n2 by w1\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . 'w1 edits a' && $NV push .");
   ok("w2", "printf '1\\n2 by w2\\n3\\n4\\n5\\n6\\n' > a.txt && echo y > b.txt && $NV commit . 'w2 edits a and b'");
   ok("w2", "printf '1\\n2\\n3\\n4\\n5\\n6\\n' > a.txt");
+  // Not committed, the edit would go into the commit made again when the file is settled: the sync
+  // is refused (thirty-eighth round), and committed, it is a commit of its own.
   let (code, said) = run("w2", "$NV sync .");
-  assert_eq!(code, 1, "{said}");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("changed here and not committed") && said.contains("a.txt"), "{said}");
+  assert_eq!(std::fs::read_to_string(root.join("w2/a.txt")).unwrap(), "1\n2\n3\n4\n5\n6\n");
+  ok("w2", "$NV commit . 'w2 puts a back'");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  // What is on disk is the ref's line, the commit after having put back what the first changed.
   let text = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
-  assert!(!text.contains("<<<<<<<"), "{text}");
-  assert!(!said.contains("Each holds both versions"), "{said}");
-  assert!(said.contains("a.txt") && said.contains("no markers"), "{said}");
-  // What is on disk is the ref's line, the edit having put back what the commit changed, and is
-  // said as that, not as what was left there (thirty-second round).
   assert_eq!(text, "1\n2 by w1\n3\n4\n5\n6\n");
-  assert!(!said.contains("what you left there") && said.contains("has the ref's lines where your edit put back"), "{said}");
-  ok("w2", "$NV commit . && $NV push .");
+  assert_eq!(std::fs::read_to_string(root.join("w2/b.txt")).unwrap(), "y\n");
+  ok("w2", "$NV push .");
+  assert_eq!(ok("w1", "$NV sync . >/dev/null && cat a.txt b.txt"), "1\n2 by w1\n3\n4\n5\n6\ny\n");
 }
 
 /// A sync that found the workspace's own unheard push on the ref, and stopped on a conflict with an
@@ -9296,5 +9300,109 @@ fn beside_git_a_sync_keeps_commits_git_s_rebase_keeps() {
       ),
     );
     assert_eq!((code, said.as_str()), (0, expected), "{name}: {said}");
+  }
+}
+
+/// Thirty-eighth round: a fork holds a commit of its parent's not yet pushed and sets it aside
+/// (`nv restore <fork> pushed`, or Git's `reset --hard HEAD~1`); the parent pushes it; the fork
+/// commits another file and syncs. The sync took the parent's commit on the ref for the fork's
+/// own, landed, and put the fork's commit on it as made there: the fork's commit, which only
+/// added a file, took the parent's line off the ref. A commit the workspace set aside is not one
+/// it stands on: on the ref it is someone else's, to catch up with.
+#[test]
+fn a_fork_that_set_its_parents_commit_aside_does_not_undo_it_on_the_ref() {
+  // The fork sets it aside and the parent pushes it, or the other way about: the parent's log is
+  // its own, and it did not push the commit either.
+  for (name, aside, pusher, writer) in [
+    ("restore", "$NV restore w2 pushed >/dev/null", "w0", "w2"),
+    ("reset", "(cd w2 && $NV git reset -q --hard HEAD~1)", "w0", "w2"),
+    ("parent", "$NV restore w0 pushed >/dev/null", "w2", "w0"),
+  ] {
+    let Some((root, url)) = shared_file(&format!("fork-aside-{name}")) else { return };
+    let run = |line: &str| script(&root, line);
+    let (code, said) = run(&format!(
+      "$NV git init -q -b main seed && seq -f 's%g' 1 10 > seed/sh0.txt && $NV commit seed sh0 >/dev/null \
+       && $NV remote seed {url} main >/dev/null && $NV push seed >/dev/null 2>&1 && $NV clone {url} main w0 >/dev/null \
+       && sed -i 's/^s5$/s5\\nX/' w0/sh0.txt && $NV commit w0 'w0 adds X' >/dev/null && $NV fork w0 w2 >/dev/null \
+       && {aside} && $NV push {pusher} >/dev/null 2>&1 \
+       && echo new > {writer}/other.txt && $NV commit {writer} 'adds other.txt' >/dev/null"
+    ));
+    assert_eq!(code, 0, "{name}: {said}");
+    let (code, said) = run(&format!("$NV sync {writer}"));
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(run(&format!("cat {writer}/sh0.txt")).1.contains("X\n"), "{name}: the writer catches up with the line");
+    let (code, said) = run(&format!("$NV push {writer}"));
+    assert_eq!(code, 0, "{name}: {said}");
+    let (code, said) = run(&format!("$NV clone {url} main check >/dev/null && cat check/sh0.txt && cat check/other.txt"));
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(said.contains("s5\nX\ns6") && said.ends_with("new\n"), "{name}: {said}");
+  }
+}
+
+/// Thirty-eighth round: a file whose commit not pushed changed the same lines as the ref, with an
+/// edit not committed elsewhere in it. The sync left both versions, the workspace's being the file
+/// with the edit; settled, the commit made again took the edit in, and in a fork that commit was
+/// the parent's, under its author. Nothing uncommitted is merged into a commit: the sync is refused
+/// with nothing touched, as Git's `pull --rebase` is over changes not committed, and once the edit
+/// is committed it is settled as a commit of its own.
+#[test]
+fn a_sync_leaves_no_edit_not_committed_for_a_settled_commit_to_take_in() {
+  let Some((root, url)) = shared_file("settle-uncommitted") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main seed && seq -f 's%g' 1 10 > seed/f.txt && $NV commit seed f >/dev/null \
+     && $NV remote seed {url} main >/dev/null && $NV push seed >/dev/null 2>&1 \
+     && $NV clone {url} main w0 >/dev/null && $NV clone {url} main b >/dev/null \
+     && sed -i 's/^s3$/W0-3/' w0/f.txt && $NV commit w0 'w0 changes s3' >/dev/null && $NV fork w0 w2 >/dev/null \
+     && sed -i 's/^s8$/s8\\nW2-UNCOMMITTED/' w2/f.txt \
+     && sed -i 's/^s3$/B3/' b/f.txt && $NV commit b 'b changes s3' >/dev/null && $NV push b >/dev/null 2>&1"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let before = run("cat w2/f.txt").1;
+  let (code, said) = run("$NV sync w2");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("f.txt") && said.contains("Nothing was touched"), "{said}");
+  assert_eq!(run("cat w2/f.txt").1, before, "the file is as it was");
+  // Committed, the edit is a commit of its own, and settling takes in nothing that is not.
+  let (code, said) = run(
+    "$NV commit w2 'w2 adds a line' >/dev/null && $NV sync w2; sed -i '/^[<=>]\\{7\\}/d' w2/f.txt && $NV commit w2 >/dev/null && $NV push w2 >/dev/null 2>&1 && $NV status w2",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, log) = run(&format!(
+    "$NV clone {url} main check >/dev/null && cd check && $NV git log --format='%s' && $NV git show --format= HEAD~1 -- f.txt"
+  ));
+  assert_eq!(code, 0, "{log}");
+  assert!(log.starts_with("w2 adds a line\nw0 changes s3\nb changes s3\n"), "{log}");
+  let parents_commit = log.split("diff --git").nth(1).unwrap_or_default();
+  assert!(!parents_commit.contains("W2-UNCOMMITTED"), "{log}");
+}
+
+/// Thirty-eighth round: a commit of this workspace's that made the very changes a commit on the ref
+/// made, built on by another: Git's `pull --rebase` drops the first, its patch being upstream, and
+/// puts the second on the ref's. The sync refused a removal built on it, and put a line added
+/// after it between markers against nothing.
+#[test]
+fn a_commit_the_ref_has_the_changes_of_already_is_not_merged_again() {
+  for (name, second, file) in [("remove", "rm a/f.txt", None), ("append", "echo B >> a/f.txt", Some("a\nA\nB\n"))] {
+    let Some((root, url)) = shared_file(&format!("identical-{name}")) else { return };
+    let run = |line: &str| script(&root, line);
+    let (code, said) = run(&format!(
+      "$NV git init -q -b main seed && printf 'a\\n' > seed/f.txt && printf 's\\n' > seed/s.txt && $NV commit seed init >/dev/null \
+       && $NV remote seed {url} main >/dev/null && $NV push seed >/dev/null 2>&1 \
+       && $NV clone {url} main a >/dev/null && $NV clone {url} main b >/dev/null \
+       && echo A >> b/f.txt && $NV commit b 'b adds A' >/dev/null && $NV push b >/dev/null 2>&1 \
+       && echo A >> a/f.txt && $NV commit a 'a adds A' >/dev/null && {second} && $NV commit a second >/dev/null"
+    ));
+    assert_eq!(code, 0, "{name}: {said}");
+    let (code, said) = run("$NV sync a");
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(said.contains("caught up 1 commit"), "{name}: {said}");
+    match file {
+      None => assert!(!root.join("a/f.txt").exists(), "{name}"),
+      Some(text) => assert_eq!(std::fs::read_to_string(root.join("a/f.txt")).unwrap(), text, "{name}"),
+    }
+    let (code, said) = run("$NV push a && cd b && $NV sync . >/dev/null && $NV git log --format=%s");
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(said.ends_with("second\nb adds A\ninit\n"), "{name}: {said}");
   }
 }

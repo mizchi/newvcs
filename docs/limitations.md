@@ -1116,6 +1116,41 @@
     thirty-second round still cannot be taken from the server alone; the
     way on is a store that has that commit's files, as `nv clone` says.
 
+- What the thirty-eighth round left as it is:
+  - A view that edited a file another writer moved out of the view, and
+    pushed, cannot sync or push: the edit "cannot be merged as text", and
+    the advice to make it again where the ref has the file is about a path
+    the view does not have. A full clone follows the move and keeps the
+    edit. The way on in the view is to set the work aside
+    (`nv restore <dir> pushed`, the edit kept as a state to go back to)
+    and make it again from a workspace that has both directories.
+  - A push behind the ref that carries a large file sends the whole file
+    before it is refused for paths the ref took, and again on each attempt,
+    the one that lands included, though the server holds it since the
+    first: 6 MB of base64 was sent four times in the reviewer's run.
+  - A sync refuses a file that both commits changed in the same lines where
+    the file also has changes not committed (Git's `pull --rebase` refuses
+    over any change not committed). The change is committed first, and then
+    settled as a commit of its own.
+  - A commit made again after it was pushed (an amend, a reset and a
+    commit) takes back on the ref only what commits pushed from this
+    workspace changed, as its log says since the thirty-eighth round; a
+    workspace that pushed before then, or whose log lost the line to a kill,
+    merges such a file as someone else's, with both versions where the
+    lines meet.
+  - `nv git`, against Git 2.43 (no Git beside it): `<rev>:..` from a
+    subdirectory is taken for a path, where Git reads a range; `diff <rev>`
+    and `diff --stat <rev>` never say that a file's line endings will be
+    replaced, and `add` says it once where Git, reading a racily clean file
+    again, says it each time; some refusals are worded otherwise (`cat-file`
+    of a path with no commits, `branch <name> <rev>` where both are wrong,
+    `ls-tree` or `show` of a path the revision does not have, `rev-parse
+    HEAD:<path>` from a subdirectory, `mv` into a directory that is not
+    there). Exit codes are Git's.
+  - `nv git switch`/`checkout` refuses where a file staged as new stands in
+    a directory where the commit gone to has a file; Git switches and drops
+    the staged file. nv says it is staged, not untracked.
+
 - What the thirty-seventh round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):
   - Contents are stored once for every repository, so a writer of one

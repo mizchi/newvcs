@@ -1404,3 +1404,34 @@ fn a_tag_of_a_directory_is_refused_where_a_commit_is_meant() {
   }
   assert_eq!(sh("cd w && $NV git status --short && $NV git branch && $NV git log --format=%s").1, "* main\none\n");
 }
+
+/// A file staged as new in a directory that stands where the commit switched to has a file: Git
+/// switches and drops it; nv refuses, as it cannot give it back, and says it is staged, not
+/// untracked (thirty-eighth round: in Git's words for an untracked file, which this is not).
+#[test]
+fn a_switch_over_a_staged_file_names_it_staged() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("switch-over-staged");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com").env("GIT_CONFIG_GLOBAL", "/dev/null");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+  assert!(git(&["add", "-A"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+  assert!(git(&["rm", "-q", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "gone"]).status.success());
+  std::fs::create_dir(dir.join("a.txt")).unwrap();
+  std::fs::write(dir.join("a.txt/in.txt"), "inside\n").unwrap();
+  assert!(git(&["add", "-A"]).status.success());
+  let out = git(&["checkout", "-b", "f", "HEAD~1"]);
+  let said = String::from_utf8_lossy(&out.stderr);
+  assert_eq!(out.status.code(), Some(1), "{said}");
+  assert!(said.contains("staged and not committed") && said.contains("a.txt/in.txt") && !said.contains("untracked"), "{said}");
+  assert_eq!(String::from_utf8_lossy(&git(&["status", "--porcelain"]).stdout), "A  a.txt/in.txt\n");
+  assert_eq!(std::fs::read_to_string(dir.join("a.txt/in.txt")).unwrap(), "inside\n");
+}
