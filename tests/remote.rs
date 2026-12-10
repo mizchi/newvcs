@@ -9486,3 +9486,34 @@ fn a_note_of_a_large_file_the_repository_lacks_costs_one_refusal() {
   let (code, said) = run(&format!("$NV push a >/dev/null && $NV clone {url} main check >/dev/null && cmp check/big.bin a/big.bin"));
   assert_eq!(code, 0, "{said}");
 }
+
+/// The fortieth round's random tester of many writers: a sync killed while it wrote a file left
+/// with both versions left the file empty, and the next sync took the empty file for the writer's:
+/// the workspace's own committed line was on neither side, and nothing said so. A file with both
+/// versions is put in place whole, as every other file is; killed again while the sync that
+/// finishes it writes the file, the same.
+#[test]
+fn a_sync_killed_while_it_writes_both_versions_leaves_no_file_half_written() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for first in ["text-writing", "arrive-noted"] {
+    let (root, run) = two_writers(&format!("both-torn-{first}"));
+    assert_eq!(run("w2", "perl -pi -e 's/^1$/MINE/' a.txt && $NV git commit -qam mine").0, 0);
+    assert_eq!(run("w1", "perl -pi -e 's/^1$/THEIRS/' a.txt && $NV git commit -qam theirs && $NV git push -q").0, 0);
+    run("w2", &format!("NV_DIE_AT={first} $NV sync . >/dev/null 2>&1; true"));
+    assert!(root.join("w2/.nv/arriving").exists(), "{first}: the kill came while the sync was arriving");
+    let a = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+    assert!(a.contains("MINE"), "{first}: killed while it wrote, the file is neither what was nor what was meant: {a:?}");
+    if first == "arrive-noted" {
+      // The sync that finishes it is killed while it writes the file in turn.
+      run("w2", "NV_DIE_AT=text-writing $NV sync . >/dev/null 2>&1; true");
+      let a = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+      assert!(a.contains("MINE"), "{first}, then finishing: {a:?}");
+    }
+    let (_, said) = run("w2", "$NV sync . 2>&1");
+    let a = std::fs::read_to_string(root.join("w2/a.txt")).unwrap();
+    assert!(a.contains("\nMINE\n") && a.contains("\nTHEIRS\n"), "{first}: the workspace's own line is lost: {a}\n{said}");
+  }
+}

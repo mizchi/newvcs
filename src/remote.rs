@@ -4158,7 +4158,7 @@ fn arrive_from(
                 use std::os::unix::fs::PermissionsExt;
                 if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
               });
-              std::fs::write(&file, text).map_err(|e| e.to_string())?;
+              workspace::write_text(&ws.root, &file, &text, None)?;
               note_arrived_as(ws, &path, Some((mode, written)), Some(length))?;
               given.insert(path.clone(), length);
               match new {
@@ -4210,11 +4210,9 @@ fn arrive_from(
           std::fs::remove_file(&file).map_err(|e| e.to_string())?;
         }
         let written = crate::store::object_id(Kind::Blob, &text);
-        std::fs::write(&file, text).map_err(|e| e.to_string())?;
         // The text is for a person to settle; the mode is settled already, and is on the file.
-        use std::os::unix::fs::PermissionsExt;
         let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).map_err(|e| e.to_string())?;
+        workspace::write_text(&ws.root, &file, &text, Some(bits))?;
         // With the length its markers were merged with, where it was merged here: a file taken
         // as an earlier arrival wrote it has that arrival's.
         let length = given.get(&path).copied().unwrap_or_else(|| length_now(&path));

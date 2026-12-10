@@ -917,6 +917,31 @@ fn copy_ready(from: &std::fs::File, bytes: &[u8], to: &Path) -> std::io::Result<
   file.write_all(&bytes[done..])
 }
 
+/// Write `bytes` as the file at `file` in the workspace at `root`, with the permission `bits` where
+/// given and the file's own where not: a file left with both versions, written for a person to
+/// settle. Put in place whole, as every file of a tree is: killed while it is written, it is what
+/// it was or what it was to be (fortieth round: written over in place, a sync killed part-way left
+/// it empty, and the sync that finished took the empty file for the writer's).
+pub(crate) fn write_text(root: &Path, file: &Path, bytes: &[u8], bits: Option<u32>) -> Result<()> {
+  let fail = |e: std::io::Error| format!("cannot write {}: {e}", file.display());
+  let bits = bits.unwrap_or_else(|| {
+    std::fs::symlink_metadata(file).ok().filter(|meta| meta.is_file()).map_or(0o644, |meta| meta.permissions().mode() & 0o7777)
+  });
+  let temp = writing_name(root, file);
+  let written = (|| {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    out.write_all(bytes)?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(bits))?;
+    crate::limits::die_at("text-writing");
+    std::fs::rename(&temp, file)
+  })();
+  written.map_err(|e| {
+    let _ = std::fs::remove_file(&temp);
+    fail(e)
+  })
+}
+
 /// Write one file. Touches the disk and nothing else, so many can run at once.
 /// Returns the size and modification time the file ended up with.
 fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
@@ -7597,10 +7622,8 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
           Some(bytes) => bytes,
           None => blob(store, &entry.id)?,
         };
-        std::fs::write(&file, bytes.as_slice()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
         let mode = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
-          .map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
+        write_text(&ws.root, &file, bytes.as_slice(), Some(mode))?;
       }
       Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
