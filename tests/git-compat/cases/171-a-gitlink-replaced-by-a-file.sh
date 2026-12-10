@@ -18,7 +18,8 @@ git ls-tree -r HEAD
 git status --short
 git reset -q --hard HEAD~1 && git ls-tree HEAD sm
 rmdir sm && ln -s a sm
-git status --short
+# Whether a link at a gitlink's name is a change before it is added: Git 2.43 says ` T`, as nv
+# does, and macOS CI's Git 2.56 says nothing until it is added.
 git add sm && git status --short
 git commit -q -m 'a link'; echo "commit: $?"
 git ls-tree -r HEAD

@@ -1833,12 +1833,12 @@ fn what_is_staged_while_nv_prepares_is_left_to_the_user() {
 #[cfg(target_os = "linux")]
 fn nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill() {
   let dir = adopted("follow-line");
-  ok(&dir, "printf '#!/bin/sh\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "printf '#!/bin/sh\\ntouch .git/hook-entered\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
   ok(
     &dir,
     "echo agent >> a.txt && here=$(pwd -P) && (NV_PAUSE_AT=snapshot-looked $NV commit . agent >/dev/null 2>&1 & nv=$!; sleep 1; \
      echo y > d/x.txt; git add d/x.txt; git commit -q --no-verify -m developer; \
-     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; \
+     i=0; while [ ! -e .git/hook-entered ] && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; \
      while pgrep -f \"publish-step $here\" >/dev/null; do sleep 0.1; done)",
   );
   let said = ok(&dir, "$NV reconcile .");
@@ -1854,11 +1854,11 @@ fn nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill() {
 #[cfg(target_os = "linux")]
 fn reconcile_says_what_a_step_it_waited_for_made() {
   let dir = adopted("reconcile-waits-then-says");
-  ok(&dir, "printf '#!/bin/sh\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(&dir, "printf '#!/bin/sh\\ntouch .git/hook-entered\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
   ok(
     &dir,
     "echo agent >> a.txt && here=$(pwd -P) && ($NV commit . agent >/dev/null 2>&1 & nv=$!; \
-     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; true)",
+     i=0; while [ ! -e .git/hook-entered ] && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; true)",
   );
   assert!(dir.join(".git/index.lock").exists(), "the step holds Git's index while it commits");
   let said = ok(&dir, "$NV reconcile .");
