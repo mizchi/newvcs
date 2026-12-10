@@ -235,9 +235,13 @@ before:
   common among agents, and a commit of another's taken for one's own
   dropped one's own (thirtieth round).
   What the pusher says is checked against the ref's own history wherever
-  it has one: what a path was at the base, the rules at the base. Where the
-  ref has none (the path is as it was before the ref began), it is taken
-  on the pusher's word. That gives a writer nothing it could not have by
+  it has one: what a path was at the base, the rules at the base. A ref
+  started on another ref's commit has that ref's history behind it, and is
+  checked against it, through as many refs as it was started on
+  (thirty-seventh round: the pusher's word was taken there, and a base
+  with another writer's line in it dropped that line). Where no history
+  the server has says (below a directory set whole, or a ref begun before
+  its paths were indexed), it is taken on the pusher's word. That gives a writer nothing it could not have by
   syncing and pushing whatever it liked on top, and a union never drops a
   line of anyone's. Not merged, and refused as before: rules that changed
   on the ref since the base or change in the push, a path removed, a mode

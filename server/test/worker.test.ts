@@ -686,6 +686,18 @@ test("a key taken back while its adoption is taken in parts lands between them, 
   assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(above) })).status, 400);
 });
 
+test("a file below an adopted directory whose id is a directory's is refused, not taken for held", async () => {
+  // Thirty-seventh round: `adopt/trees` answered that nothing was missing for a file entry that
+  // named a directory the repository had been handed, as if a content of that id were held.
+  const { ask } = server();
+  const inner = tree([["a", 0o100644, blobIdOf(text("xx"))]]);
+  assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(inner) })).status, 200);
+  const outer = tree([["f", 0o100644, treeId(inner)]]);
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body: frame(outer) });
+  assert.equal(answer.status, 400, await answer.clone().text());
+  assert.match(((await answer.json()) as { error: string }).error, /directory/);
+});
+
 test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {
   // Round 30: a repository was made under a name with a NUL, a line end, a space, a zero-width
   // space, a quote, a backslash or 3,000 letters in it, and `qé` and `qe` with a combining accent

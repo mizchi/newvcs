@@ -194,6 +194,53 @@ test("a signed commit the server merges by union is put on the tip unsigned, and
   }
 });
 
+test("a union push to a ref started on another ref's commit is merged on that commit's base and rules, not the pusher's word", async () => {
+  // Thirty-seventh round: on such a ref the base and the rules the pusher stated were taken as
+  // said, though the commit the ref began on says what they were. A base with the other writer's
+  // line in it dropped that line; rules the ref never had merged where Git conflicts. On `main`,
+  // the same pushes were refused.
+  const entry = (body: string) => ({ mode: 0o100644, id: hex(blobIdOf(text(body))) });
+  const unionPush = async (repo: string, ref: string, parent: Uint8Array, mine: string, base: string, rules: string, sent: string[]) => {
+    const stated = { attributes: [{ path: ".gitattributes", entry: entry(rules) }], union: [{ path: "f", base: entry(base) }] };
+    const parts = [commit(parent, [["f", mine]]), text(JSON.stringify(stated)), ...[mine, ...sent].map((b) => joined([Uint8Array.of(0), text(b)]))];
+    const response = await call(`${repo}/push/${ref}?commits=1&z=1&stated=1`, { method: "POST", body: frame(parts) });
+    return { status: response.status, answer: (await response.json()) as Answer & { merged?: string[] } };
+  };
+  const fileAt = async (repo: string, ref: string) => {
+    const tip = await tipOf(repo, ref);
+    const made = decode(new Uint8Array(await (await call(`${repo}/commits/${hex(tip)}`)).arrayBuffer()));
+    return hex(made.changes.find((c) => new TextDecoder().decode(c.path) === "f")!.entry!.id);
+  };
+  const rules = "f merge=union\n";
+  for (const ref of ["main", "n"]) {
+    for (const withRules of [true, false]) {
+      const repo = fresh();
+      const c0 = await landed(repo, "main", [commit(null, [["f", "a\n"], ...(withRules ? [[".gitattributes", rules] as [string, string]] : [])])], ["a\n", ...(withRules ? [rules] : [])]);
+      const c1 = await landed(repo, "main", [commit(c0, [["g", "1\n"]])], ["1\n"]);
+      // Writer D adds a line to `f` on `ref`, on c1.
+      await landed(repo, ref, [commit(c1, [["f", "a\nD\n"]])], ["a\nD\n"]);
+      const where = `${ref}, ${withRules ? "with" : "without"} rules`;
+      if (withRules) {
+        // Writer E, on c1, says `f` was at c1 what D made it.
+        const lied = await unionPush(repo, ref, c1, "a\nE\n", "a\nD\n", rules, []);
+        assert.notEqual(lied.answer.status, "rebased", `${where}: merged on a base the ref never had: ${JSON.stringify(lied.answer)}`);
+        assert.equal(await fileAt(repo, ref), hex(blobIdOf(text("a\nD\n"))), where);
+        // Said truly, it is merged, and both lines are kept.
+        const told = await unionPush(repo, ref, c1, "a\nE\n", "a\n", rules, []);
+        assert.equal(told.answer.status, "rebased", `${where}: ${JSON.stringify(told.answer)}`);
+        assert.deepEqual(told.answer.merged, ["f"], where);
+        const both = ["a\nD\nE\n", "a\nE\nD\n"].map((b) => hex(blobIdOf(text(b))));
+        assert.ok(both.includes(await fileAt(repo, ref)), where);
+      } else {
+        // Writer E says c1 had rules that merge `f` by union.
+        const lied = await unionPush(repo, ref, c1, "a\nE\n", "a\n", rules, [rules]);
+        assert.notEqual(lied.answer.status, "rebased", `${where}: merged by rules the ref never had: ${JSON.stringify(lied.answer)}`);
+        assert.equal(await fileAt(repo, ref), hex(blobIdOf(text("a\nD\n"))), where);
+      }
+    }
+  }
+});
+
 test("a ref started on a commit the other ref has since gone past holds that commit's tree, not the other's tip", async () => {
   const repo = fresh();
   const t1 = await landed(repo, "main", [commit(null, [["README", "r\n"], ["docs/a", "a\n"], ["keep/k", "k\n"]])], ["r\n", "a\n", "k\n"]);

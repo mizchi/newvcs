@@ -1632,7 +1632,13 @@ export default {
             }
           }
           const files = uniqueIds(everyFile);
-          let missing = picked(files, await heldOf(repo, files), 0);
+          const held = await heldOf(repo, files);
+          // A file is a content: an id this repository holds as a directory is not one (thirty-
+          // seventh round: it was taken for held, and nothing was said to be missing).
+          const heldIds = picked(files, held, 1);
+          const asTrees = Array.from({ length: heldIds.length / 32 }, (_, i) => heldIds.slice(32 * i, 32 * i + 32));
+          if ((await inParts(asTrees, (part) => repo.trees(part))).length > 0) return json({ error: "a file below these has a directory's id" }, 400);
+          let missing = picked(files, held, 0);
           let adopted = 0;
           const theirs: Spots[] = [];
           if (from && missing.length > 0) {

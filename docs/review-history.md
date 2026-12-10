@@ -5667,3 +5667,25 @@ failed. Four findings, each reproduced.
   view, was told the file was removed.** Where it went is said, and that an edit of a file moved
   is made again where it went
   (`in_a_view_an_edit_made_while_a_sync_was_cut_short_is_told_where_its_file_went`).
+
+## The thirty-seventh round
+
+One reviewer was given the server's address and the documentation, and nothing else; it worked
+the wire format out from the answers and sent about 3,500 requests. Keys, reads across
+repositories, names, folding, links, headers, compressed frames, refs and repeated pushes all
+held. Four findings:
+
+- **On a ref started on another ref's commit, a union push was merged on the base and rules the
+  pusher stated.** A base with another writer's line in it dropped that line, and rules the ref
+  never had merged where Git conflicts; on `main` both were refused. Since the thirty-first round
+  every ref begins on a commit a ref of the repository has, so the server can say what was there,
+  and now does, through the commit the ref was started on (`server/test/refs.test.ts`: a union
+  push to a ref started on another ref's commit is merged on that commit's base and rules).
+- **`adopt/trees` took a file entry naming a directory for a content it held.** Nothing was said
+  to be missing; the push that set the directory was still refused. It is refused at the adoption
+  now (`server/test/worker.test.ts`).
+- **The time an upload of a megabyte or more takes says whether another repository holds it.**
+  Contents are stored once for every repository; the writer must already have the bytes. Left as
+  it is (`docs/limitations.md`).
+- **On the local stack, a request with no key and a body said but not sent was held 15 s and
+  answered with vite's error page.** The dev proxy, not the Worker (`docs/limitations.md`).

@@ -1112,6 +1112,23 @@
     thirty-second round still cannot be taken from the server alone; the
     way on is a store that has that commit's files, as `nv clone` says.
 
+- What the thirty-seventh round left as it is, on the server (measured on
+  `cf dev`, a 4-core Linux VM):
+  - Contents are stored once for every repository, so a writer of one
+    repository who has the bytes of a content of a megabyte or more can
+    tell from how long its upload takes whether some repository on the
+    server already holds it: one the bucket has is read through and
+    checked, not written (a 16 MiB upload took about 350 ms where
+    another repository held it, 750 ms where none did). Nothing of the
+    content, nor which repository holds it, is given; the writer must
+    already have it. Contents below a megabyte showed no difference.
+  - On the local stack (`cf dev`, vite in front of `workerd`), a request
+    with no key that says it has a body and sends none of it is held
+    about 15 s and answered 500 with vite's error page, which names the
+    paths of the server's files. With one byte of the body it is
+    refused at once (401). The Worker itself refuses before reading a
+    body; this is the dev proxy, and it is not deployed.
+
 - What the thirtieth round left as it is, on the server (measured on
   `cf dev`, a 4-core Linux VM):
   - An adoption of one large directory still costs `workerd` about eleven
