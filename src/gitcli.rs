@@ -3737,7 +3737,7 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
 /// turns it off (thirty-second round's twin: no hint).
 fn no_fast_forward<T>(repo: &Repo) -> Res<T> {
   let hint = if advised(repo, "diverging") {
-    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"\n"
+    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config advice.diverging false\"\n"
   } else {
     ""
   };
@@ -3754,7 +3754,7 @@ fn no_origin(repo: &Repo, command: &str, args: &[&str]) -> Res<i32> {
     "fetch" if !named => Ok(0),
     "push" if !named => fatal(
       128,
-      "fatal: No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n",
+      "fatal: No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n\nTo push to multiple remotes at once, configure a remote group using\n\n    git config remotes.<groupname> \"<remote1> <remote2>\"\n\nand then push using the group name\n\n    git push <groupname>\n",
     ),
     "pull" if !named => fatal(
       1,
@@ -3868,7 +3868,7 @@ fn merged_by_pull(repo: &mut Repo, args: &[&str], fetched: &Fetched, rebase: boo
     if diverged && !has(args, "--no-rebase") && !rebase && ff.is_none() {
       return fatal(
         128,
-        "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.",
+        "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint:\nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint:\nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.",
       );
     }
   }
@@ -4688,8 +4688,9 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
     let what = if a_directory(&from) { "destination already exists" } else { "destination exists" };
     return fatal(128, format!("fatal: {what}, source={}, destination={}", shown(&from), shown(&to)));
   }
+  // Where it would go is no directory: in Git 2.56's words (2.43 tried, and said what rename said).
   if full(&to).parent().is_some_and(|parent| !parent.is_dir()) {
-    return fatal(128, format!("fatal: renaming '{}' failed: No such file or directory", shown(&from)));
+    return fatal(128, format!("fatal: destination directory does not exist, source={}, destination={}", shown(&from), shown(&to)));
   }
   // Both ends inside the workspace, whatever was made of the names above.
   if from.starts_with(b"/") || to.starts_with(b"/") || !full(&to).starts_with(&repo.ws.root) {

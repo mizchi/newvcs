@@ -317,6 +317,14 @@
   it cannot remove is said, and the pull ends with exit 128. A pull that
   fails as Git's would (a diverged `--ff-only`, exit 128) keeps the tags
   it fetched, as Git 2.43 does.
+- A ref a `fetch` or `pull` cannot make because another is in its way
+  (origin's `x/y` where `x` is here) is said in Git 2.43's words: `cannot
+  lock ref` before the line of each, a tag's too, and the hint about
+  `git remote prune` last, only where a ref in the way is loose to Git.
+  Git 2.56 (macOS CI) says them first, in other words and not for a tag,
+  with the hint where 2.43 had none; which refs are made, what is merged
+  and the exit code are the same (case 159). Not done: nothing here has
+  a Git that late to capture all it says.
 - In nv's own Git commands: `reset --hard` refuses where an untracked
   file stands in the place of a tracked directory, or an untracked
   directory in the place of a tracked file (Git removes them).

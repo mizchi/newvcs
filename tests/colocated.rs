@@ -3188,7 +3188,7 @@ fn a_name_nv_cannot_have_staged_in_git_is_left_to_git() {
     ok(&dir, "git commit -q -m 'untaken again'");
     let after = sh(&dir, "echo more >> a.txt && $NV snapshot .");
     assert!(after.status.success() && text(&after).contains("cannot take in"), "{case}: {}", text(&after));
-    assert_eq!(ok(&dir, "git status --porcelain; git ls-files | wc -l"), "M a.txt\n4", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain; git ls-files | wc -l | tr -d ' '"), "M a.txt\n4", "{case}");
     // Taken out of Git's index and of its commit (`git rm --cached`, `--amend`), it is a new file
     // Git does not have, which recording refuses as anywhere: a look says so, and how to get past it.
     ok(&dir, &format!("git rm -rq --cached {top} && git commit -q --amend --allow-empty -m 'without it' && $NV reconcile . >/dev/null"));

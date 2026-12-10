@@ -14,7 +14,8 @@ git cat-file -e HEAD:nope 2>&1; echo "cat-file: $?"
 git log HEAD:./z 2>&1; echo "log: $?"
 git diff HEAD:./nope 2>&1; echo "diff: $?"
 git mv x e/y 2>&1; echo "mv: $?"
-git mv x nodir/x 2>&1; echo "mv: $?"
+# Into a directory that is not there: what Git 2.43 and 2.56 say differs (case 169 has 2.56's).
+git mv x nodir/x >/dev/null 2>&1; echo "mv: $?"
 cd ..
 mkdir u; echo u > u/f
 git mv u v 2>&1; echo "mv: $?"
@@ -40,7 +41,8 @@ git fetch 2>&1; echo "fetch: $?"
 git fetch origin 2>&1; echo "fetch origin: $?"
 git pull 2>&1; echo "pull: $?"
 git pull origin 2>&1; echo "pull origin: $?"
-git push 2>&1; echo "push: $?"
+# Git 2.56 says more of a push with nowhere to go than 2.43 (case 169 has all of it).
+{ git push 2>&1; echo "push: $?"; } | sed -n '1p;$p'
 git push origin main 2>&1; echo "push origin: $?"
 # A source not there is said first, then one moved onto or under itself, a file as a directory.
 git mv top top 2>&1; echo "mv: $?"

@@ -167,3 +167,4 @@
 166-paths-said-from-the-top.sh
 167-a-pull-or-a-commit-in-a-stopped-merge.sh
 168-a-pull-or-a-merge-that-cannot-go-forward.sh
+169-what-git-2-56-says-where-2-43-said-otherwise.sh
