@@ -2546,6 +2546,17 @@ fn encoded_otherwise(root: &Path) -> Option<String> {
     .filter(|value| !value.trim().eq_ignore_ascii_case("utf-8") && !value.trim().eq_ignore_ascii_case("utf8"))
 }
 
+/// What the configuration has Git do to a commit it makes and nv does not do to one: sign it
+/// (`commit.gpgSign`), or write it in another encoding than UTF-8 (`i18n.commitEncoding`). Why a
+/// commit is refused, or `None`. Asked by `git commit` here, and by nv's own commands that make a
+/// commit (mizchi/newvcs#94: `nv commit` made unsigned the commit `nv git commit` refused).
+pub fn commit_not_spoken(root: &Path) -> Option<String> {
+  if switched_on(root, "commit", "gpgsign") {
+    return Some("commit.gpgSign is set, and nv signs nothing: Git would sign the commit".to_string());
+  }
+  encoded_otherwise(root).map(|encoding| format!("i18n.commitEncoding is {encoding}: Git would write the commit in it"))
+}
+
 /// Configuration that changes what Git commits, or whether it commits, and that nv does not speak:
 /// where it is set, a command it bears on is refused before anything is read or written, as a
 /// command or an option that is not spoken is (twenty-eighth round: each was passed over in
@@ -2572,13 +2583,10 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
     }
     return unsupported(format_args!("{command}` (core.excludesFile names a directory, which Git dies of where it reads it)"));
   }
-  if command == "commit" {
-    if switched_on(&root, "commit", "gpgsign") {
-      return unsupported("commit` (commit.gpgSign is set, and nv signs nothing: Git would sign the commit)");
-    }
-    if let Some(encoding) = encoded_otherwise(&root) {
-      return unsupported(format_args!("commit` (i18n.commitEncoding is {encoding}: Git would write the commit in it)"));
-    }
+  if command == "commit"
+    && let Some(why) = commit_not_spoken(&root)
+  {
+    return unsupported(format_args!("commit` ({why})"));
   }
   // Checked of what is merged before Git looks at whether it moves forward.
   if matches!(command, "merge" | "pull") && switched_on(&root, "merge", "verifysignatures") {

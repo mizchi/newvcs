@@ -192,6 +192,13 @@
   pusher's own work; a sync would make them again on the tip as made here
   (twenty-ninth round). What a workspace made on what the new ref has goes
   there as usual, and back on a ref it left it stands where it last stood.
+- A workspace publishes from one branch, the one Git (or, with no Git
+  beside it, `nv git`) was on when it was joined to its ref; from another
+  branch, or from none, `nv push` and `nv sync` are refused, and a branch
+  has no ref of its own until `nv remote` joins the workspace to one from
+  it (see "Sharing a directory with Git" in `docs/git.md`). A workspace
+  does not follow two branches to two refs at once, nor switch refs as
+  Git switches branches: `nv remote` is run again for each move.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
@@ -510,7 +517,19 @@
   `GIT_LITERAL_PATHSPECS` and `GIT_NOGLOB_PATHSPECS` (a path with a
   pattern's characters in it), `GIT_ICASE_PATHSPECS` (any path),
   `GIT_DIFF_OPTS` (a patch), `GIT_EXTERNAL_DIFF` (`diff`) and
-  `GIT_PAGER_IN_USE` (what Git colours or decorates for its pager). Git's
+  `GIT_PAGER_IN_USE` (what Git colours or decorates for its pager). nv's
+  own commands that make a commit are refused under `commit.gpgSign` and
+  `i18n.commitEncoding` as `git commit` is, with exit 2, before anything
+  is recorded: `nv commit` (before its conditions run), `nv checkpoint`
+  under `[commit] each` (and the runner behind writes, which says why it
+  did not commit where `nv pending --wait` sends one to read it),
+  `nv rebuild` and `nv publish`. Beside Git, `nv commit` and a checkpoint
+  are Git's commits, which Git signs; `nv rebuild` and `nv publish`, whose
+  commits are nv's there too, are refused (thirty-second round's review,
+  mizchi/newvcs#94: `nv commit` made the commit unsigned that
+  `nv git commit` refused, and `nv push` published it). A commit made
+  before the setting is not made again signed: a sync puts it on the
+  ref's tip as it was. Git's
   warning of a `.gitattributes` line whose name is no attribute's is not
   printed. An alias is expanded as Git expands one (its words,
   another alias, a line for the shell after `!`), from what `nv git config

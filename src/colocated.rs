@@ -736,6 +736,9 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
   if let Err(why) = workspace::interrupted(&ws) {
     said = format!("{said}\n{why}");
   }
+  if let Some(off) = off_branch_said(&ws) {
+    said = format!("{said}\n{off}");
+  }
   Ok((code, said))
 }
 
@@ -1039,6 +1042,137 @@ pub fn refuse_standing(ws: &Workspace, what: &str) -> Result<()> {
     None => Ok(()),
     Some(standing) => Err(format!("{what} is refused, and nothing was touched. {}", standing_said(&standing))),
   }
+}
+
+/// The branch a workspace joined to a ref publishes from: the one it was on when it was joined
+/// (`nv remote`, `nv clone`), `branch <name>`, or `no branch` where it was on none.
+const PUBLISHES_FROM: &str = "publishes-from";
+
+/// The branch the workspace is on: beside Git, Git's (`None` inside where Git is on no branch);
+/// with no Git beside it, the one `nv git` is on (`.nv/git-head`). `None` for a workspace with no
+/// Git beside it that `nv git` has never put on a branch or off one: it has no branches.
+fn on_branch(ws: &Workspace) -> Option<Option<String>> {
+  if shared(&ws.root) {
+    return Some(git_head(&ws.root).0);
+  }
+  let head = std::fs::read_to_string(meta(&ws.root, "git-head")).ok()?;
+  Some(head.trim().strip_prefix("ref: ").map(str::to_string))
+}
+
+/// Whether Git has a branch of this name, read from its files.
+fn git_has_branch(root: &Path, name: &str) -> bool {
+  let dir = root.join(".git");
+  dir.join("refs").join("heads").join(name).is_file()
+    || std::fs::read_to_string(dir.join("packed-refs"))
+      .is_ok_and(|packed| packed.lines().any(|line| line.strip_suffix(name).is_some_and(|rest| rest.ends_with(" refs/heads/"))))
+}
+
+/// The branch the workspace publishes from, as noted when it was joined to its ref; for one
+/// joined before that was noted, the branch of the ref's name where there is one. `None` where
+/// nothing says, and the first push or sync notes the branch it is on.
+fn publishes_from(ws: &Workspace) -> Option<Option<String>> {
+  if let Ok(text) = std::fs::read_to_string(meta(&ws.root, PUBLISHES_FROM)) {
+    let text = text.trim_end_matches('\n');
+    if text == "no branch" {
+      return Some(None);
+    }
+    if let Some(name) = text.strip_prefix("branch ") {
+      return Some(Some(name.to_string()));
+    }
+  }
+  let name = ws.remote_ref.as_deref()?;
+  let has = if shared(&ws.root) {
+    git_has_branch(&ws.root, name)
+  } else {
+    // The store's own branches, as `nv git` keeps them, without opening it.
+    ws.store.join("refs").join("heads").join(name).is_file()
+  };
+  has.then(|| Some(name.to_string()))
+}
+
+/// Note the branch the workspace is on as the one it publishes from: when it is joined to a ref.
+pub fn note_publishes_from(ws: &Workspace) -> Result<()> {
+  let Some(now) = on_branch(ws) else { return Ok(()) };
+  let text = match now {
+    Some(name) => format!("branch {name}\n"),
+    None => "no branch\n".to_string(),
+  };
+  crate::write_whole(&meta(&ws.root, PUBLISHES_FROM), text)
+}
+
+/// The branch the workspace is on, and the one it publishes from, where they are not the same.
+fn off_branch(ws: &Workspace) -> Option<(Option<String>, Option<String>)> {
+  ws.remote.as_ref()?;
+  let now = on_branch(ws)?;
+  let from = publishes_from(ws)?;
+  (now != from).then_some((now, from))
+}
+
+fn branch_named(branch: &Option<String>) -> String {
+  branch.as_ref().map_or("no branch".to_string(), |name| format!("`{name}`"))
+}
+
+/// Where it is on another branch than the one it publishes from: who is on which, and from which
+/// the workspace publishes, to which ref.
+fn off_branch_stated(ws: &Workspace, now: &Option<String>, from: &Option<String>) -> String {
+  let who = if shared(&ws.root) { "Git" } else { "`nv git`" };
+  format!(
+    "{who} is on {}, and the workspace publishes from {}, to `{}` on {}",
+    branch_named(now),
+    branch_named(from),
+    ws.remote_ref.as_deref().unwrap_or("?"),
+    ws.remote.as_deref().unwrap_or("?")
+  )
+}
+
+/// Refuse a command that moves work between the workspace and its ref (`push`, `sync`, `publish`,
+/// a restore to where the ref was) while the branch it is on is not the one it publishes from.
+/// Git's own `git push` from another branch goes to a branch of that name, or is refused for want
+/// of one, and its `git pull` there does not bring in the other branch's (mizchi/newvcs#94: the
+/// commit of a local branch was pushed to the shared ref, and nothing said so). Nothing is
+/// touched. Where nothing noted the branch yet, the one it is on is noted, and the command goes on.
+pub fn refuse_off_branch(ws: &Workspace, what: &str, would: &str) -> Result<()> {
+  if ws.remote.is_none() {
+    return Ok(());
+  }
+  if let Some(why) = off_branch_refusal(ws, what, would) {
+    return Err(why);
+  }
+  if !meta(&ws.root, PUBLISHES_FROM).exists() && on_branch(ws).is_some() {
+    note_publishes_from(ws)?;
+  }
+  Ok(())
+}
+
+/// Why `refuse_off_branch` refuses, or `None`; it writes nothing, and is asked before the
+/// workspace is held as well (`nv publish`, before it waits for the watcher and the conditions).
+/// `{now}` in `would` is the branch the workspace is on.
+pub fn off_branch_refusal(ws: &Workspace, what: &str, would: &str) -> Option<String> {
+  let (now, from) = off_branch(ws)?;
+  let git = if shared(&ws.root) { "git" } else { "nv git" };
+  let back = match &from {
+    Some(name) => format!(" `{git} switch {name}` goes back to it."),
+    None => String::new(),
+  };
+  let (url, name) = (ws.remote.as_deref().unwrap_or("?"), ws.remote_ref.as_deref().unwrap_or("?"));
+  let join = match &now {
+    Some(here) => format!(
+      " `nv remote <dir> {url} <ref>` run on `{here}` has the workspace publish from it to that ref from then on: one of its own, such as `{here}`, leaves `{name}` as it is."
+    ),
+    None => format!(" `nv remote <dir> {url} <ref>` run here has the workspace publish from no branch to that ref from then on."),
+  };
+  Some(format!(
+    "{what} is refused, and nothing was touched: {}; {what} would {}.{back}{join}",
+    off_branch_stated(ws, &now, &from),
+    would.replace("{now}", &branch_named(&now)),
+  ))
+}
+
+/// What a command that only looks (`status`, `pending`, `check`) says where the workspace is on
+/// another branch than the one it publishes from. `None` everywhere else.
+pub fn off_branch_said(ws: &Workspace) -> Option<String> {
+  let (now, from) = off_branch(ws)?;
+  Some(format!("{}: `nv push` and `nv sync` are refused until it is back on {}", off_branch_stated(ws, &now, &from), branch_named(&from)))
 }
 
 /// Take in Git's commit `oid`, or, where it cannot be (a name no tree of nv's may have, in it or

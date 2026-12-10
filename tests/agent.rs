@@ -2235,6 +2235,61 @@ fn a_checkpoint_commit_is_signed_by_whoever_the_workspace_says() {
   assert!(waited.ends_with("it was not committed: `nv checkpoint <dir>` says why"), "{waited}");
 }
 
+/// Configuration under which Git makes a commit otherwise than nv would, and which `nv git commit`
+/// refuses (`commit.gpgSign`, `i18n.commitEncoding`), refuses nv's own commands that make one in a
+/// workspace with no Git beside it, before anything is recorded (mizchi/newvcs#94: `nv commit`
+/// made the commit unsigned where `nv git commit` refused, and `nv push` published it).
+#[test]
+fn nvs_own_commits_are_refused_where_git_would_sign_them() {
+  let top = fresh("unspoken-commit");
+  ok(
+    &top,
+    "git init -q -b main src && cd src && echo base > base.txt && printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && git add -A && git -c user.name=a -c user.email=a@x commit -qm conditions && cd .. && $NV git clone -q src ws",
+  );
+  let dir = top.join("ws");
+  let state = || ok(&dir, "cat .nv/workspace && $NV git log --format='%H %s' && $NV git status --porcelain");
+  let signed = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=true";
+  let encoded = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=i18n.commitEncoding GIT_CONFIG_VALUE_0=ISO-8859-1";
+  // A checkpoint that would commit is refused before the conditions run; the runner behind
+  // writes is refused the same way, and says why where `nv pending --wait` sends one to read it.
+  ok(&dir, "echo 1 > one");
+  let before = state();
+  let (code, said) = code_of(&dir, &format!("{signed} $NV checkpoint . 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("commit.gpgSign") && said.contains("Git would sign the commit"), "{said}");
+  assert_eq!(state(), before, "a refused checkpoint changed something");
+  ok(&dir, "$NV checkpoint . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "checkpoint: unit passed");
+  // Made again, or made at the notes and published: refused, nothing changed.
+  let before = state();
+  for (config, command) in
+    [(signed, "rebuild . 1 'Add one'"), (signed, "publish . --message 'Add one'"), (encoded, "rebuild . 1 'Add one'")]
+  {
+    let (code, said) = code_of(&dir, &format!("{config} $NV {command} 2>&1"));
+    assert_ne!(code, 0, "{config} {command}: {said}");
+    let key = if config == signed { "commit.gpgSign" } else { "i18n.commitEncoding" };
+    assert!(said.contains(key) && said.contains("Nothing was changed"), "{config} {command}: {said}");
+    assert_eq!(state(), before, "{config} {command} changed something");
+  }
+  // `nv commit`, with a message or completing nothing: refused before what is on disk is recorded.
+  ok(&dir, "echo 2 > two");
+  let before = state();
+  for config in [signed, encoded] {
+    let (code, said) = code_of(&dir, &format!("{config} $NV commit . 'Add two' 2>&1"));
+    assert_ne!(code, 0, "{config}: {said}");
+    assert!(said.contains(if config == signed { "commit.gpgSign" } else { "i18n.commitEncoding" }), "{config}: {said}");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert_eq!(state(), before, "{config}: a refused commit changed something");
+  }
+  // Where it says nothing that bears on a commit, the commit is made.
+  ok(
+    &dir,
+    "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=i18n.commitEncoding GIT_CONFIG_VALUE_1=utf-8 $NV commit . 'Add two' >/dev/null",
+  );
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "Add two");
+  assert!(!ok(&dir, "$NV git cat-file -p HEAD").contains("gpgsig"));
+}
+
 /// `nv commit` of files the runner behind writes committed meanwhile (`[commit] each`) is not
 /// refused as files that changed: the files are as the conditions passed on them. It says where
 /// they went, and only for a commit the runner made.

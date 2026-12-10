@@ -217,6 +217,10 @@ then push again); 125 `nv git` does not speak what it was given.
 
 use newvcs::AUTHOR;
 
+/// What `nv push` and `nv publish` would do from another branch than the one the workspace
+/// publishes from (`colocated::refuse_off_branch`).
+const PUBLISH_WOULD: &str = "publish what is on {now} there";
+
 /// The state the conditions passed on, when `nv commit` ran them before taking the workspace.
 static GATED: std::sync::OnceLock<newvcs::Id> = std::sync::OnceLock::new();
 /// What `nv pending --wait` found once it had waited, before taking the workspace.
@@ -661,6 +665,9 @@ fn run(args: &[String]) -> Result<()> {
       if !looked.unnameable.is_empty() {
         eprintln!("nv: {}", newvcs::colocated::unnameable_said(&looked.unnameable));
       }
+      if let Some(said) = newvcs::colocated::off_branch_said(&ws) {
+        eprintln!("nv: {said}");
+      }
       // What is recorded and waits only to be published is said, and what publishes it: of the
       // list, or, listing only what no snapshot has, besides it.
       if ws.head != ws.base {
@@ -933,6 +940,9 @@ fn run(args: &[String]) -> Result<()> {
         newvcs::checks::run_until_still(&root, &config, AUTHOR)?;
         return Ok(());
       }
+      if config.commit_each {
+        workspace::refuse_unspoken_commit(&root, "`nv checkpoint` (`[commit] each`)", true)?;
+      }
       let run = newvcs::checks::run_alone(&root, &config, AUTHOR)?;
       eprint!("{}", run.said());
       if !run.passed() {
@@ -955,6 +965,9 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} passed every condition, in {:.1} ms", hex(&run.state), ms(started));
     }
     "publish" => {
+      // Its commits are nv's making beside Git as well.
+      workspace::refuse_unspoken_commit(Path::new(arg(1)?), "`nv publish`", false)?;
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv publish`", PUBLISH_WOULD)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv publish`")?;
       // `--message <line>`: the line comes after the directory, as the arguments are laid out.
@@ -1163,6 +1176,9 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(said) = newvcs::colocated::moved_said(&ws, "what is listed stands on") {
         eprintln!("nv: {said}");
       }
+      if let Some(said) = newvcs::colocated::off_branch_said(&ws) {
+        eprintln!("nv: {said}");
+      }
       let chain = workspace::pending(&mut store, &ws)?;
       if chain.is_empty() {
         println!("nothing committed here that is not pushed");
@@ -1284,6 +1300,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "rebuild" => {
+      workspace::refuse_unspoken_commit(Path::new(arg(1)?), "`nv rebuild`", false)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
       let rest = &args[2..];
@@ -1326,6 +1343,14 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} not pushed made again as {}, in {:.0} ms; `nv pending` lists them", counted(before, "commit"), made.len(), ms(started));
     }
     "restore" => {
+      // Going to where the ref was is a move of the branch the workspace publishes from.
+      if matches!(arg(2)?, "before-sync" | "pushed") {
+        newvcs::colocated::refuse_off_branch(
+          &Workspace::open(Path::new(arg(1)?))?,
+          &format!("`nv restore <dir> {}`", arg(2)?),
+          "put {now} where the ref was",
+        )?;
+      }
       let (mut ws, mut store) = opened(arg(1)?)?;
       let target = workspace::state_named(&mut store, &ws, arg(2)?)?;
       newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
@@ -1462,6 +1487,8 @@ fn run(args: &[String]) -> Result<()> {
           newvcs::write_whole(&head_file, format!("ref: {name}\n"))?;
         }
       }
+      // The branch it is on is the one it publishes from (mizchi/newvcs#94).
+      newvcs::colocated::note_publishes_from(&ws)?;
       println!("{said}");
     }
     "key" => {
@@ -1567,6 +1594,7 @@ fn run(args: &[String]) -> Result<()> {
           }
           ws.set_remote(url, name)?;
         }
+        newvcs::colocated::note_publishes_from(&ws)?;
         let mut store = Store::open(&ws.store)?;
         let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
         if ws.base.is_none() {
@@ -1586,6 +1614,8 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "push" => {
+      // Before Git's moves are taken in: refused, it touches nothing.
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv push`", PUBLISH_WOULD)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv push`")?;
       newvcs::colocated::locked(&ws.root)?;
@@ -1791,6 +1821,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "sync" => {
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv sync`", "bring the ref's commits onto {now}")?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv sync`")?;
       newvcs::colocated::locked(&ws.root)?;
@@ -2462,6 +2493,14 @@ fn main() -> ExitCode {
   {
     args.retain(|a| a != "--recorded");
   }
+  // Nor are they run for a commit that is refused whatever they say.
+  if args[0] == "commit"
+    && let Some(dir) = args.get(1)
+    && let Err(why) = workspace::refuse_unspoken_commit(Path::new(dir), "`nv commit`", true)
+  {
+    eprintln!("{why}");
+    return ExitCode::from(2);
+  }
   // A commit where conditions are declared is of a state that passed them. They run before the
   // workspace is held: they can take minutes, and each run holds it only to record and to name.
   if args[0] == "commit"
@@ -2491,6 +2530,19 @@ fn main() -> ExitCode {
         }
       },
       Ok(_) => {}
+    }
+  }
+  // A publish refused whatever they say is refused before waiting for them (mizchi/newvcs#94).
+  if args[0] == "publish"
+    && let Some(dir) = args.get(1)
+    && let Ok(ws) = Workspace::open(Path::new(dir))
+  {
+    let refused = workspace::refuse_unspoken_commit(&ws.root, "`nv publish`", false)
+      .err()
+      .or_else(|| newvcs::colocated::off_branch_refusal(&ws, "`nv publish`", PUBLISH_WOULD));
+    if let Some(why) = refused {
+      eprintln!("{why}");
+      return ExitCode::from(2);
     }
   }
   // Waiting for the watcher and the conditions is done before the workspace is held: both
