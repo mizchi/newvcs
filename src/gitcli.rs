@@ -5046,6 +5046,21 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let before = repo.ws.head;
   let target = target.or(before);
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  // In a view, what is outside it is on no disk: a reset that keeps the files keeps no file there
+  // to hold what the commit moved from had, and the commit after it would take that back, or
+  // remove it (thirty-fourth round, F2: a soft reset, and the commit made next removed `d2/g`).
+  // Refused where the move changes anything outside the view; `--hard` takes the commit's.
+  if mode != "--hard" && !repo.ws.prefixes.is_empty() {
+    let (from, to) = (root(&mut repo.store, target)?, root(&mut repo.store, before)?);
+    let view = repo.ws.prefixes.clone();
+    if let Some((outside, _)) = diff(&mut repo.store, from, to)?.into_iter().find(|(path, _)| !crate::manifest::in_view(&view, path, false))
+    {
+      return unsupported(format_args!(
+        "reset {mode}` in a view, to a commit that has `{}` otherwise, outside the view: what is outside has no file here to keep it. `git reset --hard` there, or a reset where the whole tree is checked out",
+        String::from_utf8_lossy(&outside)
+      ));
+    }
+  }
   match mode {
     "--hard" => {
       // Nothing is discarded before it is known that the whole of it can be done. The files are

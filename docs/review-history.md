@@ -5569,3 +5569,37 @@ reproduced, each now a test.
   files outside the view, and nothing fetched them. `nv git` now fetches them for the ref's tip as
   it does for the workspace's own commit; the fetch itself still fetches nothing outside the view
   and names the tip by nv's id (`in_a_view_the_fetched_tip_is_logged_by_its_remote_name`).
+
+## The thirty-fourth round
+
+One reviewer wrote a random tester rather than scenarios: two or three writers on one ref (beside
+Git, without it, and in views), at random editing, committing, pushing, syncing, fetching, and
+amending or resetting commits already pushed, against an oracle of each writer's own lines and
+files and of every workspace agreeing with a fresh clone at the end. 434 seeds; no panic, no
+"is not in the store", no exit code outside those documented. Five findings, each reproduced.
+
+- **A pushed commit made again without a file landed, and the file came back.** Made again in
+  place of a pushed commit that added `secret`, without it, the commit touched only `f`; the
+  server put it on the tip it had made again, and `secret` stayed on the ref and came back on
+  disk. The refusal of a commit made again came only where the server found a clash. It now
+  comes before anything is sent, wherever the ref as last seen has a commit this workspace
+  pushed that it no longer stands on; the sync takes `secret` back, and names it
+  (`a_pushed_commit_made_again_without_a_file_is_refused_until_synced`).
+- **A refused push called another writer's commit this workspace's.** A commit of another
+  writer's, reset here, was said to be one this workspace pushed and made again. Only the
+  workspace's own (committed or landed here) are
+  (`a_refused_push_over_another_writer_s_commit_reset_here_does_not_call_it_ours`).
+- **Without Git, a commit held out of a file settled to the ref's version was pushed empty.**
+  With a commit after it, `nv commit` said the settling "was committed apart" and the commit
+  stayed, with nothing in it. It is dropped, as Git's rebase drops a commit left empty
+  (`a_held_commit_settled_to_the_ref_s_version_under_a_later_one_is_dropped`).
+- **Beside Git, the same settling had no way on.** The amend or commit advised was refused by
+  Git as empty, and the push kept advising it. Where every file held out is settled to what the
+  ref has and the commit has nothing else, the way on said is `git rebase --onto <c>~1 <c>`,
+  which drops it (`beside_git_a_held_commit_settled_to_the_ref_s_version_has_a_way_on`).
+- **In a view, a soft reset and a commit removed a file outside the view.** What the reset
+  moved outside the view went into the index, which no file on that disk could answer for: the
+  next commit removed `d2/g`, and every sync after it was refused as text that does not merge.
+  The index of a view now learns nothing outside it, and a reset that keeps the files and would
+  move anything outside the view is refused, exit 125, nothing moved; a hard reset is done
+  (`in_a_view_a_reset_never_takes_what_is_outside_it_for_gone`, `docs/limitations.md`).

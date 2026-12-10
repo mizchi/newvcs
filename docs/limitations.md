@@ -662,6 +662,14 @@
   `.gitignore` or `.gitattributes` of the directories above its view: they
   are not on its disk. Files written outside the view are pointed out by
   `status`, `snapshot` and `commit`, and not recorded.
+- In a view, `nv git reset --soft` and `--mixed` to a commit that has
+  anything outside the view otherwise are refused (exit 125): what is
+  outside has no file on that disk to keep what the commit moved from
+  had, so a commit made after it would take it back or remove it. A hard
+  reset is done, and an amend or a reset of commits that changed only what
+  the view sees is too. To make again a pushed commit that changed paths
+  outside the view, do it where the whole tree is checked out (thirty-fourth
+  round).
 - `nv adopt` imports the whole history behind the commit Git is on: 20 s
   and a store about the size of `.git` on a repository of 20,000 commits.
   There is no shallow adoption, and it is decided there will be none

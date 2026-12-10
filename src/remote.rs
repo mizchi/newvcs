@@ -291,6 +291,23 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
     }
     // Beside Git, settling is Git's: no rebase is in progress there, and the commit Git is on is
     // amended where it is the one the files were held out of (dogfooding).
+    // Settled to what the ref has, they leave that commit with nothing in it, which Git will
+    // neither amend nor commit again: it is dropped, as Git's rebase drops a commit left empty
+    // (thirty-fourth round, F1: the amend advised was refused, and only undoing the sync was left).
+    if crate::colocated::shared(&ws.root)
+      && let Some(empty) = workspace::settled_to_nothing(store, ws)?
+    {
+      let git = crate::git::git_id_of(store, &empty).map(|oid| hex(&oid)[..12].to_string())?;
+      let subject = Commit::load(store, &empty).ok().map(|c| {
+        let said = String::from_utf8_lossy(&c.rest).into_owned();
+        said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
+      });
+      return Err(format!(
+        "these were settled to what the ref has: {}. That leaves {git} ({}), the commit the last sync held them out of, with nothing in it, and Git amends or commits nothing empty: `git rebase --onto {git}~1 {git}` drops it, as a rebase drops a commit left empty; then `nv push`{undo}.",
+        waiting.join(", "),
+        subject.unwrap_or_default()
+      ));
+    }
     let how = if crate::colocated::shared(&ws.root) {
       let amend = ws.base.is_some() && ws.base == workspace::settles_into(&ws.root);
       format!("`git add` them and `{}` complete that commit", workspace::git_settling_commit(ws, amend))
@@ -999,6 +1016,42 @@ fn stands_on(store: &mut Store, from: Option<Id>, at: &Id) -> bool {
   true
 }
 
+/// The commit of this workspace's own the ref had where the workspace last saw it, and that the
+/// workspace no longer stands on: a commit it pushed and has since made again (an amend, a reset
+/// and a commit). Looked for from that tip down to where the workspace stands on the ref now; a
+/// commit of another writer's, reset here, is not one (thirty-fourth round).
+fn made_again_of_pushed(store: &mut Store, ws: &Workspace, heard_at: Option<Id>) -> Option<Id> {
+  let tip = heard_at.filter(|at| !stands_on(store, ws.base, at))?;
+  let own: std::collections::HashSet<String> =
+    ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
+  let mut at = Some(tip);
+  for _ in 0..100_000 {
+    let id = at?;
+    if stands_on(store, ws.base, &id) {
+      return None;
+    }
+    if own.contains(&hex(id.as_slice())) {
+      return Some(id);
+    }
+    at = Commit::load(store, &id).ok().and_then(|c| c.parents.first().copied());
+  }
+  None
+}
+
+/// What a refused push says of a commit this workspace pushed and has since made again.
+fn made_again_said(store: &mut Store, pushed: &Id) -> String {
+  let subject = Commit::load(store, pushed).ok().map(|c| {
+    let said = String::from_utf8_lossy(&c.rest).into_owned();
+    said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
+  });
+  format!(
+    "\nThe ref has {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what the commits made again change of what was pushed (each file is merged on what was pushed, so its newer version stands, and what they took back is taken back, and named), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
+    // Beside Git, by the id Git has for it.
+    crate::git::git_id_of(store, pushed).map_or_else(|_| hex(pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
+    subject.unwrap_or_default()
+  )
+}
+
 /// Send the workspace's published commits that the ref has not seen, and
 /// catch up with the ref. One request per commit: it carries the commit and
 /// the file contents the commit names, and its answer carries what the ref
@@ -1189,6 +1242,16 @@ fn push_on(
       ask_again(store, ws, &url, &name, false, &mut done)?;
     }
     return Ok(done);
+  }
+  // A commit this workspace pushed and has since made again is not pushed on top of itself: where
+  // the commit made again touches no path of what the ref took, the server would put it on the
+  // tip, and what it took back would stay there (thirty-fourth round, F5: a file amended out came
+  // back on disk and on the ref). The sync takes it back, and names it; nothing is sent.
+  if known
+    && unheard.is_none()
+    && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)
+  {
+    return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &pushed)));
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
@@ -1436,18 +1499,7 @@ fn push_on(
       let paths: Vec<&str> = answer["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
       // The ref's tip as last seen is not under what was sent: a commit this workspace pushed was
       // made again here (an amend, a reset and a commit), and what the ref took is its own.
-      let remade = heard_at.filter(|at| !stands_on(store, ws.base, at)).map(|pushed| {
-        let subject = Commit::load(store, &pushed).ok().map(|c| {
-          let said = String::from_utf8_lossy(&c.rest).into_owned();
-          said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
-        });
-        format!(
-          "\nThe ref has {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what the commits made again change of what was pushed (each file is merged on what was pushed, so its newer version stands, and what they took back is taken back, and named), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
-          // Beside Git, by the id Git has for it.
-          crate::git::git_id_of(store, &pushed).map_or_else(|_| hex(&pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
-          subject.unwrap_or_default()
-        )
-      });
+      let remade = made_again_of_pushed(store, ws, heard_at).map(|pushed| made_again_said(store, &pushed));
       // What the ref took is not what it took since this workspace last saw it, where that was
       // this workspace's own commit.
       let behind = answer["behind"]

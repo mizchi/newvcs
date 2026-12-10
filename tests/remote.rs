@@ -8917,3 +8917,93 @@ fn in_a_view_the_fetched_tip_is_logged_by_its_remote_name() {
   assert_eq!(&lines[..2], ["two", "init"], "{said}");
   assert_eq!(lines[2], lines[3], "the view's origin/main is the pusher's commit, by Git's id: {said}");
 }
+
+/// A pushed commit made again without a file it added is refused, though the commit made again
+/// touches no path of what the ref took: the sync takes the file back, and names it. Pushed as
+/// it was, the server put it on the tip it had made again, and the file stayed on the ref
+/// (thirty-fourth round, F5: a secret amended out came back on disk and on the ref).
+#[test]
+fn a_pushed_commit_made_again_without_a_file_is_refused_until_synced() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remade-apart");
+  assert_eq!(run("w1", "echo oops > secret && $NV commit . 'add secret' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(
+    run("w1", "$NV git reset -q --soft HEAD~1 && rm secret && echo 7 >> a.txt && $NV commit . 'remade without secret' >/dev/null").0,
+    0
+  );
+  let (code, said) = run("w1", "$NV push .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("which this workspace pushed and has since made again"), "{said}");
+  assert!(run("w1", "test ! -e secret").0 == 0, "nothing was written back: {said}");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("taken back") && said.contains("secret"), "{said}");
+  let (code, said) = run("w1", "$NV push . >/dev/null && ls");
+  assert_eq!((code, said.as_str()), (0, "a.txt\nb.txt\n"), "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && ls").1, "a.txt\nb.txt\n");
+}
+
+/// A refused push names a commit as pushed by this workspace only where it was: one of another
+/// writer's, reset here, is not (thirty-fourth round, F3).
+#[test]
+fn a_refused_push_over_another_writer_s_commit_reset_here_does_not_call_it_ours() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remade-not-ours");
+  assert_eq!(run("w1", "echo h > h.txt && $NV commit . 'w1 adds' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(
+    run("w2", "$NV sync . >/dev/null && $NV git reset -q --soft HEAD~1 && echo H >> h.txt && $NV commit . 'w2 own' >/dev/null").0,
+    0
+  );
+  let (_, said) = run("w2", "$NV push .");
+  assert!(!said.contains("this workspace pushed"), "{said}");
+}
+
+/// Without Git, a commit held out of a file settled to what the ref has, with a commit after it,
+/// is dropped by `nv commit` with no message, as Git's rebase drops one left empty; it is not
+/// published with nothing in it (thirty-fourth round, F4: "committed apart", and pushed empty).
+#[test]
+fn a_held_commit_settled_to_the_ref_s_version_under_a_later_one_is_dropped() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("settled-theirs-under");
+  assert_eq!(run("w1", "echo A > b.txt && $NV commit . 'w1 b' >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo B > b.txt && $NV commit . 'w2 b' >/dev/null && echo 7 >> a.txt && $NV commit . 'w2 a' >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run("w2", "echo A > b.txt && $NV commit .");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("committed apart"), "{said}");
+  let (code, said) = run("w2", "$NV push . >/dev/null && $NV git log --format=%s && cat b.txt && tail -1 a.txt");
+  assert_eq!((code, said.as_str()), (0, "w2 a\nw1 b\ninit\nA\n7\n"), "{said}");
+}
+
+/// Beside Git, a file a sync held out of a commit, settled to what the ref has, leaves that commit
+/// with nothing in it: the way on said is one Git takes, dropping it, not an amend or a commit Git
+/// refuses as empty (thirty-fourth round, F1: no way on but undoing the sync).
+#[test]
+fn beside_git_a_held_commit_settled_to_the_ref_s_version_has_a_way_on() {
+  for (name, after) in [("settled-theirs-git-head", ""), ("settled-theirs-git-under", " && echo y > a.txt && git commit -qam 'd a'")] {
+    let Some((root, url)) = shared_file(name) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && perl -pi -e 's/^line 2$/C/' shared.txt && git commit -qam 'c 2' && $NV push . >/dev/null && cd ../d && perl -pi -e 's/^line 2$/D/' shared.txt && git commit -qam 'd 2'{after} && $NV sync . >/dev/null; cp ../c/shared.txt . && git add shared.txt && $NV push . 2>&1"
+      ),
+    );
+    assert_eq!(code, 2, "{said}");
+    let way =
+      said.lines().find_map(|l| l.split('`').find(|part| part.starts_with("git rebase --onto"))).unwrap_or_else(|| panic!("{said}"));
+    let (code, said) = script(&root.join("d"), &format!("{way} -q && $NV push ."));
+    assert_eq!(code, 0, "{said}");
+    let (code, said) = script(&root.join("d"), "git log --format=%s && git status --short");
+    assert_eq!((code, said.as_str()), (0, format!("{}c 2\nfirst\n", if after.is_empty() { "" } else { "d a\n" }).as_str()), "{said}");
+  }
+}

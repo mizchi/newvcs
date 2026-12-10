@@ -3548,3 +3548,35 @@ fn a_test_s_git_finds_no_repository_above_the_tests() {
   let (code, said) = code_of(&dir, "git rev-parse --git-dir");
   assert_ne!(code, 0, "a Git under the tests found a repository: {said}");
 }
+
+/// In a view, what is outside it is on no disk, and a reset that keeps the files has none there to
+/// keep it: one that would move anything outside is refused, and a hard reset takes the commit's
+/// without taking anything outside for gone (thirty-fourth round, F2: a soft reset, and the commit
+/// made next removed `d2/g`, after which every sync was refused).
+#[test]
+fn in_a_view_a_reset_never_takes_what_is_outside_it_for_gone() {
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-view-soft-reset");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  ok(
+    &root,
+    "$NV git init -q -b main A && mkdir -p A/d1 A/d2 && echo 1 > A/d1/f && echo a > A/d2/g && $NV commit A init >/dev/null && echo 2 >> A/d1/f && echo b > A/d2/g && $NV commit A both >/dev/null && $NV checkout A/.nv/store heads/main V d1 >/dev/null",
+  );
+  // A reset that keeps the files has none here to keep what is outside: refused, nothing moved.
+  for mode in ["--soft", "--mixed", ""] {
+    let (code, said) = code_of(&root.join("V"), &format!("$NV git reset -q {mode} HEAD~1"));
+    assert_eq!(code, 125, "{said}");
+    assert!(said.contains("not supported") && said.contains("d2/g"), "{said}");
+    assert_eq!(ok(&root.join("V"), "$NV git log --format=%s | head -1 && $NV git status --short"), "both");
+  }
+  // A hard reset takes the commit's, outside too, and nothing outside is taken for gone.
+  let shown = ok(
+    &root.join("V"),
+    "$NV git reset -q --hard HEAD~1 && $NV git status --short && echo 3 >> d1/f && $NV commit . remade >/dev/null && $NV git show --stat --format=%s HEAD",
+  );
+  assert!(!shown.contains("d2/g") && shown.contains("d1/f"), "{shown}");
+  assert_eq!(ok(&root.join("V"), "$NV git show HEAD:d2/g"), "a");
+  // One that moves nothing outside the view is a reset as anywhere.
+  let said = ok(&root.join("V"), "$NV git reset -q --soft HEAD~1 && $NV git status --short");
+  assert_eq!(said, "M  d1/f");
+}

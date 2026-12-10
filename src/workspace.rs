@@ -6294,7 +6294,13 @@ pub fn complete_settling(
   // the one it was held out of, and nothing is left to complete. The commit the workspace is on is
   // what is returned (round 18: a commit given no message after it said it completed the one held
   // out of, and changed nothing).
-  if let Some(base) = ws.base.filter(|base| changes.is_empty() && *base != short) {
+  // Only where the commit made since has the files otherwise than the one held out of them: where
+  // it has them as that one does, they were settled to what is there, and nothing was committed
+  // apart (thirty-fourth round, F4: so said, and the commit held out of them was pushed empty).
+  if changes.is_empty()
+    && let Some(base) = ws.base.filter(|base| *base != short)
+    && committed_apart(store, base, short, &paths)?
+  {
     set_incomplete(ws, None, &[])?;
     return Ok(Some((base, Vec::new())));
   }
@@ -6455,6 +6461,51 @@ fn carried_unheard(store: &mut Store, ws: &Workspace, id: &Id) -> Result<bool> {
 /// would carry the commit without them, and a sync would put it on the tip so. One settled to what
 /// the commit below has is among them: it is not in the commit either, and completing it may drop
 /// the commit (mizchi/newvcs#5: left out, a push went through and ended the stop).
+/// The commit a sync held files out of, where every one of them is settled on disk to what the
+/// commit the workspace is on has (the ref's version, so to speak) and that commit has nothing else
+/// in it: settling leaves it empty, and only dropping it goes on from there.
+pub fn settled_to_nothing(store: &mut Store, ws: &Workspace) -> Result<Option<Id>> {
+  let Some((short, paths)) = incomplete(store, ws)? else { return Ok(None) };
+  if !Commit::load(store, &short)?.changes.is_empty() {
+    return Ok(None);
+  }
+  let below = ws.base.map_or(Ok(None), |id| root_of(store, &id))?;
+  let (mut eols, modes) = (Eols::of_workspace(&ws.root, &ws.store), modes_trusted(&ws.root));
+  for path in &paths {
+    let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { return Ok(None) };
+    if crate::drivers::holds_a_marker(&ws.root, path, &bytes) {
+      return Ok(None);
+    }
+    let there = match below {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    let same = there.is_some_and(|e| {
+      (e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes))
+        || recorded_as(&ws.root.join(to_path(path)), path, None, &mut eols, modes) == Some(e)
+    });
+    if !same {
+      return Ok(None);
+    }
+  }
+  Ok(Some(short))
+}
+
+/// Whether `base`, made since `short`, has any of `paths` otherwise than `short` has them.
+fn committed_apart(store: &mut Store, base: Id, short: Id, paths: &[Vec<u8>]) -> Result<bool> {
+  let (base, short) = (root_of(store, &base)?, root_of(store, &short)?);
+  for path in paths {
+    let at = |store: &mut Store, root: Option<Id>| match root {
+      Some(root) => crate::manifest::lookup(store, root, path),
+      None => Ok(None),
+    };
+    if at(store, base)? != at(store, short)? {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
 pub fn settled_uncommitted(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
   let Some((short, paths)) = incomplete(store, ws)? else { return Ok(Vec::new()) };
   let (base, stopped) = (ws.base.map_or(Ok(None), |id| root_of(store, &id))?, root_of(store, &short)?);
@@ -7982,7 +8033,11 @@ pub(crate) fn move_head_trusting(
   let mut eols = Eols::of_worktree(&ws.root);
   let modes = modes_trusted(&ws.root);
   let mut same = Vec::new();
-  for (path, entry) in crate::manifest::diff(store, from, to)? {
+  // The index of a view knows only what the view sees: what is outside it is on no disk here, and
+  // known to the index it would be a file gone, and the next commit its removal (thirty-fourth
+  // round, F2: a soft reset in a view, and the commit after it removed `d2/g`).
+  let changed = crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false));
+  for (path, entry) in changed {
     match entry {
       Some(entry) if as_committed(&path) => {
         let full = ws.root.join(to_path(&path));
