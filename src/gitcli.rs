@@ -3665,13 +3665,25 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
   if root.exists() && std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some()) {
     return fatal(128, format!("fatal: destination path '{}' already exists and is not an empty directory.", root.display()));
   }
+  templated(&root, at, "clone")?;
+  // Asked of the directory named and no other: Git is not let look above it, where a checkout
+  // around it may stand (macOS CI: an nv workspace inside a pull request's detached checkout was
+  // refused as detached, and one inside a checkout on a branch was cloned from that checkout).
+  let asked = |args: &[&str]| {
+    let mut git = crate::git::git(&origin);
+    if let Some(parent) = origin.parent() {
+      git.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    git.args(args).output().map_err(|e| format!("cannot run git: {e}"))
+  };
+  if !asked(&["rev-parse", "--git-dir"])?.status.success() {
+    return fatal(128, format!("fatal: repository '{source}' does not exist"));
+  }
   // Git checks out the commit a detached HEAD names, detached, which nv does not speak: refused
   // before anything is made (thirty-second round: an empty, unborn `master`, exit 0).
-  let symbolic = crate::git::git(&origin).args(["symbolic-ref", "-q", "HEAD"]).output().map_err(|e| format!("cannot run git: {e}"))?;
-  if symbolic.status.code() == Some(1) {
+  if asked(&["symbolic-ref", "-q", "HEAD"])?.status.code() == Some(1) {
     return unsupported(format_args!("clone {source}` (its HEAD is detached, and Git would check its commit out detached)"));
   }
-  templated(&root, at, "clone")?;
   let was_there = root.exists();
   if !quiet(args) {
     eprintln!("Cloning into '{}'...", dir.display());
@@ -3737,7 +3749,7 @@ fn cloned(root: &Path, origin: &Path, say: bool) -> Res<i32> {
 /// turns it off (thirty-second round's twin: no hint).
 fn no_fast_forward<T>(repo: &Repo) -> Res<T> {
   let hint = if advised(repo, "diverging") {
-    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config advice.diverging false\"\n"
+    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"\n"
   } else {
     ""
   };

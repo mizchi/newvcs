@@ -1339,6 +1339,28 @@ fn a_clone_of_a_detached_head_is_refused_and_makes_nothing() {
   assert_eq!(sh("ls -A; ls -A empty").1, "empty\nsrc\n");
 }
 
+/// What is cloned is the directory named, never a Git checkout around it: a directory that is no
+/// Git repository, inside a checkout whose HEAD is detached (CI's checkout of a pull request) or
+/// on a branch, is refused as Git refuses it, with nothing made (macOS CI: refused as detached;
+/// on a branch, the checkout around it was cloned).
+#[test]
+fn a_clone_of_a_directory_inside_a_checkout_is_not_a_clone_of_the_checkout() {
+  let sh = nv_sh("clone-inside-detached");
+  let (code, said) = sh(
+    "git init -q -b main outer && cd outer && echo a > a && git add a && git commit -qm one && mkdir plain \
+     && $NV git init -q w && cd w && echo f > f && $NV git add f && $NV git commit -qm f",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  for at in ["git checkout -q --detach", "git checkout -q main"] {
+    for source in ["w", "plain"] {
+      let (code, said) = sh(&format!("cd outer && {at} && $NV git clone -q {source} copied; echo $?; ls -d copied"));
+      assert_eq!(code, Some(2), "{at} {source}: {said}");
+      assert!(said.contains("\n128\n") || said.starts_with("128\n"), "{at} {source}: {said}");
+      assert!(said.contains(&format!("fatal: repository '{source}' does not exist\n")), "{at} {source}: {said}");
+    }
+  }
+}
+
 /// What a tag of a directory or a file names is not read as a commit (thirty-second round:
 /// "a commit object is cut short", exit 128, after `show` had printed the tag). Where nv does
 /// not show it, it refuses, saying nothing else, and changes nothing.
