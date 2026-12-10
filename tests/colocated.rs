@@ -1904,6 +1904,30 @@ fn the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index() {
   assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
 }
 
+/// The same, with the step killed after its Git started and before the step had noted it: the
+/// next command did not know of that Git, removed the index from under it, and the Git committed
+/// the empty index, which removed every file (a test of this file failed so, once in sixteen runs
+/// under load, between Git's start and the note). The Git notes itself before it begins.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_git_a_step_killed_before_it_noted_it_is_waited_for() {
+  let dir = adopted("wait-git-unnoted");
+  let slow = dir.parent().unwrap().join("slowgit-wait-git-unnoted.sh");
+  let _ = std::fs::remove_file(&slow);
+  std::fs::write(&slow, "#!/bin/sh\ncase \"$*\" in *\" commit \"*) [ -n \"${GIT_INDEX_FILE:-}\" ] && sleep 3 ;; esac\nexec git \"$@\"\n")
+    .unwrap();
+  std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+  ok(
+    &dir,
+    &format!(
+      "echo agent >> a.txt && NV_DIE_AT=step-git-unnoted NV_REAL_GIT={slow} $NV commit . agent >/dev/null 2>&1; true",
+      slow = slow.display()
+    ),
+  );
+  ok(&dir, "$NV reconcile . >/dev/null 2>&1; while pgrep -f \"slowgit-wait-git-unnoted.sh -C $(pwd -P)\" >/dev/null; do sleep 0.1; done");
+  assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
+}
+
 /// A restore cut short, and Git moved before it was finished: finishing it would put the state's
 /// files over what Git committed meanwhile, and the next `nv commit` would publish the undoing of
 /// it (twenty-second round). It is given up, as a fresh restore to that state is refused, and the

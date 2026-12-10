@@ -283,6 +283,53 @@ fn steps_git(root: &Path, pid: i32) -> bool {
     .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().any(|word| word == "commit"))
 }
 
+/// Have the process `command` starts write its own id to `note` between its start and the program
+/// it runs: written whole, under the name `write_whole` would use, with nothing but calls that may
+/// be made there.
+fn note_own_start(command: &mut std::process::Command, note: &Path) {
+  use std::os::unix::ffi::OsStrExt;
+  use std::os::unix::process::CommandExt;
+  let temp = crate::temporary_for(note);
+  let (Ok(temp), Ok(note)) = (std::ffi::CString::new(temp.as_os_str().as_bytes()), std::ffi::CString::new(note.as_os_str().as_bytes()))
+  else {
+    return;
+  };
+  let write = move || -> std::io::Result<()> {
+    // SAFETY: between fork and exec, only calls safe there: getpid, open, write, close, rename,
+    // into a buffer on this stack.
+    unsafe {
+      let mut digits = [0u8; 24];
+      let mut at = digits.len() - 1;
+      digits[at] = b'\n';
+      let mut pid = libc::getpid() as u64;
+      loop {
+        at -= 1;
+        digits[at] = b'0' + (pid % 10) as u8;
+        pid /= 10;
+        if pid == 0 {
+          break;
+        }
+      }
+      let fd = libc::open(temp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o644);
+      if fd >= 0 {
+        let line = &digits[at..];
+        let whole = libc::write(fd, line.as_ptr().cast(), line.len()) == line.len() as isize;
+        libc::close(fd);
+        if whole {
+          libc::rename(temp.as_ptr(), note.as_ptr());
+        } else {
+          libc::unlink(temp.as_ptr());
+        }
+      }
+    }
+    Ok(())
+  };
+  // SAFETY: the closure makes only the calls above, which may be made between fork and exec.
+  unsafe {
+    command.pre_exec(write);
+  }
+}
+
 /// What Git's index lock holds while a publishing of nv's holds it: Git keeps the next index in
 /// that file, and nv nothing, so a lock that says this is nv's, and one that does not is Git's.
 /// It says what to do where nv was killed holding it: removed by hand, it leaves Git's index behind
@@ -2726,6 +2773,7 @@ pub fn publish_step(args: &[String]) -> i32 {
   }
   // Git's hooks are the user's programs: one that does not return is stopped, with Git, after a while.
   let noted = |pid: u32| {
+    crate::limits::die_at("step-git-unnoted");
     let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
   };
   // Looked for again here, under the locks, the moment before Git starts: a merge begun before nv
@@ -2755,6 +2803,11 @@ pub fn publish_step(args: &[String]) -> i32 {
   let log_from = log_mark(dir);
   crate::limits::interrupt_children_on_signals();
   crate::limits::pause_at("step-gentle");
+  // And the Git notes itself, before it begins: a step killed between Git's start and its own
+  // note left a Git nobody knew of, and the next command removed the index from under it (it
+  // committed the empty index, which removed every file). Until Git begins it shares the step's
+  // lock, so the next command, which waits for that lock, finds the note.
+  note_own_start(&mut commit, &meta(dir, STEPS_GIT));
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
   drop(commit);

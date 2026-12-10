@@ -5530,3 +5530,14 @@ nine runs.
 - **The refused push promised a merge.** It now says the sync merges what merges as text and
   names what does not; the refusal over a file the ref removed says that a commit that changed
   nothing else is dropped with the edit, message and all.
+
+### A test that failed once (thirty-second round)
+
+`the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index` failed once in about
+sixteen runs of the whole suite, and passed every time alone. It kills the step of a commit beside
+Git as soon as the step's Git is seen to run. The step noted that Git only once it had started it,
+and a kill between the two left a Git nobody knew of: the next command removed the index nv had
+built for it, and the Git committed the empty index, a commit that removed every file. The Git
+now notes itself before it begins; until then it shares the step's lock, which the next command
+waits for (`the_git_a_step_killed_before_it_noted_it_is_waited_for`, killed at that point with
+`NV_DIE_AT=step-git-unnoted`).
