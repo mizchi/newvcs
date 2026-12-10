@@ -4238,6 +4238,22 @@ pub fn refuse_folded_in_set(store: &mut Store, path: &[u8], id: Id, what: &str) 
   Ok(())
 }
 
+/// Refuse a command of nv's that makes a commit itself where Git's configuration has Git make one
+/// otherwise (`commit.gpgSign`, `i18n.commitEncoding`), as `git commit` is refused there, before
+/// anything is recorded (mizchi/newvcs#94: `nv commit` made unsigned the commit `nv git commit`
+/// refused, and `nv push` published it). Beside Git, a commit `nv commit` or a checkpoint makes is
+/// made by Git, which signs it if it signs: `by_git` says the command's commit is made so there.
+pub fn refuse_unspoken_commit(dir: &Path, what: &str, by_git: bool) -> Result<()> {
+  let Some(root) = top_of(dir) else { return Ok(()) };
+  if by_git && crate::colocated::shared(&root) {
+    return Ok(());
+  }
+  match crate::gitcli::commit_not_spoken(&root) {
+    Some(why) => Err(format!("{what} makes a commit of nv's own, and is refused: {why}. Nothing was changed")),
+    None => Ok(()),
+  }
+}
+
 /// Who a commit made here is by, and when, as Git would say it: the
 /// environment first, then the workspace's own `user.name` and `user.email`,
 /// then the user's Git configuration; the time now, in the zone this

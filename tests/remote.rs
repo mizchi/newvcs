@@ -8236,3 +8236,61 @@ fn a_workspace_whose_commits_made_again_a_fork_pushed_has_a_way_on() {
   assert_eq!(log.lines().collect::<Vec<_>>(), ["three", "two", "one", "theirs", "init"], "{log}");
   assert_eq!(script(&root, "cat c/f.txt").1, "A\n2\n3\n4\nC\n6\n7\n8\nB\n");
 }
+
+/// mizchi/newvcs#94: a commit made on a local branch, `experiment`, was pushed to the shared ref
+/// `main` by `nv push`, beside Git and with no Git beside it alike, and `nv pending` had said
+/// nothing was waiting. The workspace publishes from the branch it was joined to its ref on: from
+/// another, push and sync are refused with nothing touched, and the ref never sees the branch.
+/// Joined to a ref of its own from the branch, the workspace publishes the branch there.
+#[test]
+fn a_local_branch_is_not_pushed_to_the_ref_the_workspace_publishes_from() {
+  let Some((root, url)) = shared_file("local-branch") else { return };
+  let run = |dir: &str, text: &str| {
+    std::fs::create_dir_all(root.join(dir)).unwrap();
+    script(&root.join(dir), &format!("{{ {text}; }} 2>&1"))
+  };
+  let (code, said) = run("first", &format!("$NV git clone -q ../repo . && $NV remote . {url} main && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  for beside_git in [true, false] {
+    let dir = if beside_git { "beside-git" } else { "nv-only" };
+    let start = if beside_git {
+      format!("git clone -q ../repo . && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync .")
+    } else {
+      format!("$NV clone {url} main .")
+    };
+    let git = if beside_git { "git" } else { "$NV git" };
+    let (code, said) = run(
+      dir,
+      &format!(
+        "{start} >/dev/null && {git} switch -q -c experiment && echo wip > wip.txt && {git} add wip.txt && {git} commit -qm 'WIP experiment, do not publish'"
+      ),
+    );
+    assert_eq!(code, 0, "{dir}: {said}");
+    let (_, pending) = run(dir, "$NV pending .");
+    assert!(pending.contains("is on `experiment`, and the workspace publishes from `main`"), "{dir}: {pending}");
+    for command in ["push .", "sync ."] {
+      let (code, said) = run(dir, &format!("$NV {command}"));
+      assert_eq!(code, 2, "{dir} {command}: {said}");
+      assert!(said.contains("is on `experiment`, and the workspace publishes from `main`, to `main` on"), "{dir} {command}: {said}");
+      assert!(said.contains("nothing was touched"), "{dir} {command}: {said}");
+    }
+    let (_, log) = run("first", "$NV sync . >/dev/null && $NV git log --format=%s");
+    assert!(!log.contains("WIP experiment"), "{dir}: the branch's commit is on the shared ref: {log}");
+    // Back on the branch it publishes from, it goes ahead, and the branch stays its own.
+    let (code, said) = run(dir, &format!("{git} switch -q main && echo m > {dir}.txt && $NV commit . 'from {dir}' && $NV push ."));
+    assert_eq!(code, 0, "{dir}: {said}");
+    let (_, log) = run("first", "$NV sync . >/dev/null && $NV git log --format=%s");
+    assert!(log.contains(&format!("from {dir}")) && !log.contains("WIP experiment"), "{dir}: {log}");
+    // Joined from the branch to a ref of its own, it publishes the branch there.
+    let (code, said) = run(
+      dir,
+      &format!(
+        "{git} switch -q experiment && $NV remote . {url} experiment-{dir} >/dev/null && $NV push . && {git} log -1 --format='tip %h %s'"
+      ),
+    );
+    assert_eq!(code, 0, "{dir}: {said}");
+    let tip = said.lines().last().unwrap_or_default();
+    assert!(tip.ends_with(" WIP experiment, do not publish"), "{dir}: {said}");
+    assert!(said.contains(&format!("`experiment-{dir}` on {url} is now at {}", &tip[4..11])), "{dir}: {said}");
+  }
+}

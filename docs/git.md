@@ -644,7 +644,11 @@ There Git is Git:
   committed with `git commit`, from the files. So what
   `.git/info/exclude`, `core.excludesFile`, a clean filter or
   `core.autocrlf` keeps out or changes is kept out or changed; the author
-  is Git's; a `pre-commit` hook runs, may change what is committed, and
+  is Git's, and so is the signature where Git signs (`commit.gpgSign`;
+  a checkpoint under `[commit] each` is Git's commit too); what nv makes
+  of commits itself here, `nv rebuild` and `nv publish`, is refused under
+  `commit.gpgSign` or `i18n.commitEncoding`, nothing changed (see
+  `docs/limitations.md`); a `pre-commit` hook runs, may change what is committed, and
   its refusal is a refusal. The hook runs in the environment nv was
   given: the paths are handed to Git as pathspecs of their own taken
   literally (`:(literal)<path>`), not by setting `GIT_LITERAL_PATHSPECS`,
@@ -776,6 +780,31 @@ There Git is Git:
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then
 brought along in the same command.
+
+A workspace publishes from one branch: the one Git is on when it is
+joined to its ref (`nv remote`), noted in `.nv/publishes-from` (with Git
+on no branch, no branch). While Git is on another branch, or on none,
+`nv push`, `nv sync`, `nv publish`, and `nv restore <dir> before-sync` or
+`pushed`, are refused with exit 2 before anything is touched, naming the
+branch Git is on, the one the workspace publishes from, and the ref:
+Git's own `git push` from a branch goes to the branch of its name, or is
+refused for want of one, and its `git pull` there does not bring in
+another branch's. `nv status`, `nv pending` and `nv check` say so in a
+line. What is committed on the other branch is Git's affair: `nv commit`
+there is Git's commit on that branch, as `git commit` is, and the ref
+never sees it. `git switch <branch>` back, and the commands go ahead;
+`nv remote <dir> <url> <ref>` run on the other branch has the workspace
+publish from that branch, to that ref, from then on (a ref of its own
+leaves the first as it is). A branch renamed (`git branch -m`) is another
+branch until `nv remote` is run on it. A workspace joined before the
+branch was noted publishes from the branch of its ref's name, where Git
+has one, and otherwise from the branch its next push or sync is made on,
+which is noted then. With no Git beside it the same holds of the branch
+`nv git` is on (`nv clone` notes the ref's). Before the thirty-second
+round's review (mizchi/newvcs#94), `nv push` from a local branch
+`experiment` put its commit on the shared `main`, and `nv pending` had
+said nothing was waiting; reading the branch costs two small files read,
+and only where the workspace has a ref.
 
 A commit the step makes after the command that started it was killed is
 the workspace's own: the step notes which commit it made, on which

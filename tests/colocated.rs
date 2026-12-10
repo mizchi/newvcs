@@ -3317,3 +3317,101 @@ fn a_watcher_gives_up_a_restore_cut_short_once_git_moved() {
     assert_eq!(ok(&dir, "git show HEAD --format=%s --name-only; git status --porcelain"), "agent\n\na.txt", "{started}");
   }
 }
+
+/// mizchi/newvcs#94: beside Git, a workspace publishes from the branch Git was on when it was
+/// joined to its ref (`nv remote`). On another branch, or on none, what moves work between the
+/// workspace and the ref is refused, naming both branches, with nothing touched, as Git's own
+/// `git push` there goes to a branch of that name or is refused; what only looks says so. A commit
+/// there is Git's, on Git's branch, as `git commit` is. Before, the commit of a local branch was
+/// pushed to the shared ref, and `nv pending` said nothing was waiting.
+#[test]
+fn on_another_branch_than_the_one_it_publishes_from_nothing_goes_to_the_ref() {
+  let dir = adopted("other-branch");
+  let url = "http://127.0.0.1:9/t/other-branch";
+  ok(&dir, &format!("$NV remote . {url} main"));
+  ok(&dir, "git switch -q -c experiment && echo e >> a.txt && git commit -qam 'WIP experiment'");
+  let state = || {
+    ok(
+      &dir,
+      "cat .nv/workspace .nv/git-synced .nv/publishes-from; git rev-parse HEAD main experiment; git status --porcelain; find .nv -type f -not -name '*.lock' | sort | xargs cksum",
+    )
+  };
+  let before = state();
+  for command in ["push .", "sync .", "publish . --message x", "restore . before-sync", "restore . pushed"] {
+    let out = sh(&dir, &format!("$NV {command}"));
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{command}: {said}");
+    assert!(
+      said.contains("Git is on `experiment`, and the workspace publishes from `main`, to `main` on")
+        && said.contains("nothing was touched"),
+      "{command}: {said}"
+    );
+    assert!(said.contains("`git switch main`"), "{command}: {said}");
+    assert_eq!(state(), before, "{command} changed something");
+  }
+  // What only looks says so.
+  for command in ["status .", "pending .", "check ."] {
+    let said = text(&sh(&dir, &format!("$NV {command}")));
+    assert!(said.contains("Git is on `experiment`, and the workspace publishes from `main`"), "{command}: {said}");
+    assert!(said.contains("`nv push` and `nv sync` are refused until it is back on `main`"), "{command}: {said}");
+  }
+  // A commit there is Git's, on Git's branch.
+  ok(&dir, "echo f >> a.txt && $NV commit . 'more experiment' >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s main"), "base");
+  assert_eq!(ok(&dir, "git log --format=%s experiment"), "more experiment\nWIP experiment\nbase");
+  // On no branch, as on another.
+  ok(&dir, "git switch -q --detach main");
+  let said = text(&sh(&dir, "$NV push ."));
+  assert!(said.contains("Git is on no branch, and the workspace publishes from `main`"), "{said}");
+  // Back on the branch, it goes ahead: here to a server that is not there.
+  ok(&dir, "git switch -q main");
+  let said = text(&sh(&dir, "$NV push ."));
+  assert!(!said.contains("publishes from") && !said.contains("Git is on"), "{said}");
+  assert!(!text(&sh(&dir, "$NV status .")).contains("publishes from"));
+  // Joined to a ref from another branch, the workspace publishes from that one from then on.
+  ok(&dir, &format!("git switch -q experiment && $NV remote . {url} experiment"));
+  assert_eq!(ok(&dir, "cat .nv/publishes-from"), "branch experiment");
+  let said = text(&sh(&dir, "$NV push ."));
+  assert!(!said.contains("publishes from"), "{said}");
+  // A workspace joined before the branch was noted publishes from the branch of the ref's name,
+  // where Git has one; and its first push or sync from there notes it.
+  ok(&dir, &format!("$NV remote . {url} main && rm .nv/publishes-from"));
+  let said = text(&sh(&dir, "$NV sync ."));
+  assert!(said.contains("Git is on `experiment`, and the workspace publishes from `main`"), "{said}");
+  assert!(!dir.join(".nv/publishes-from").exists());
+  ok(&dir, "git switch -q main");
+  let _ = sh(&dir, "$NV sync .");
+  assert_eq!(ok(&dir, "cat .nv/publishes-from"), "branch main");
+}
+
+/// Beside Git, `nv commit` is Git's commit, and Git signs it where it signs (`commit.gpgSign`):
+/// nothing of nv's stands in for that. What nv makes of commits itself there (`nv rebuild`,
+/// `nv publish`) is refused under it, nothing changed, as nv signs nothing (mizchi/newvcs#94).
+#[test]
+fn beside_git_git_signs_the_commit_and_nv_makes_none_unsigned() {
+  let dir = adopted("signed");
+  // A signing program of the test's own, which says what gpg says once it has signed.
+  let gpg = dir.join("../colocated-signed-gpg");
+  std::fs::write(
+    &gpg,
+    "#!/bin/sh\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1700000000 X\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nsigned\\n-----END PGP SIGNATURE-----\\n'\n",
+  )
+  .unwrap();
+  ok(
+    &dir,
+    &format!("chmod +x {0} && git config commit.gpgSign true && git config gpg.program {0} && git config user.signingKey X", gpg.display()),
+  );
+  ok(&dir, "echo four >> a.txt && $NV commit . 'signed by Git' >/dev/null");
+  assert!(ok(&dir, "git cat-file -p HEAD").contains("\ngpgsig -----BEGIN PGP SIGNATURE-----"), "Git signed nv's commit");
+  assert_eq!(ok(&dir, "$NV check ."), "in step");
+  let state = || ok(&dir, "cat .nv/workspace; git log --format='%H %s'; git status --porcelain");
+  let before = state();
+  for command in ["rebuild . 1 'made again'", "publish . --message 'made again'"] {
+    let out = sh(&dir, &format!("$NV {command}"));
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{command}: {said}");
+    assert!(said.contains("commit.gpgSign") && said.contains("Nothing was changed"), "{command}: {said}");
+    assert_eq!(state(), before, "{command} changed something");
+  }
+  let _ = std::fs::remove_file(&gpg);
+}
