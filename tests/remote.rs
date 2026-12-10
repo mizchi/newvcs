@@ -9406,3 +9406,83 @@ fn a_commit_the_ref_has_the_changes_of_already_is_not_merged_again() {
     assert!(said.ends_with("second\nb adds A\ninit\n"), "{name}: {said}");
   }
 }
+
+/// Thirty-eighth round: a view edited a file another writer moved out of the view. The sync said
+/// to make the edit again where the ref has the file, which the view does not have: push and sync
+/// went on refusing. It says the way on that a view has, and the way works.
+#[test]
+fn a_view_told_its_file_moved_out_of_it_is_given_a_way_on_it_can_take() {
+  let Some((root, url)) = shared_file("view-moved-out") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main seed && mkdir -p seed/v seed/o && seq -f 'a%g' 1 5 > seed/v/a.txt && echo o > seed/o/keep.txt \
+     && $NV commit seed 'add v and o' >/dev/null && $NV remote seed {url} main >/dev/null && $NV push seed >/dev/null 2>&1 \
+     && $NV clone {url} main c >/dev/null && $NV clone {url} main V v >/dev/null \
+     && mv c/v/a.txt c/o/a.txt && $NV commit c 'move a out of v' >/dev/null && $NV push c >/dev/null 2>&1 \
+     && echo VIEWLINE >> V/v/a.txt && $NV commit V 'view edits a' >/dev/null"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync V");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("moved to o/a.txt"), "{said}");
+  assert!(said.contains("outside this view") && said.contains("nv clone <url> <ref> <dir> o"), "{said}");
+  // The way said: the work set aside, the view caught up, the edit made where the file is.
+  let (code, said) = run(&format!(
+    "$NV restore V pushed >/dev/null && $NV sync V >/dev/null && $NV clone {url} main W o >/dev/null \
+     && echo VIEWLINE >> W/o/a.txt && $NV commit W 'edit a where it is' >/dev/null && $NV push W >/dev/null 2>&1 \
+     && $NV sync V && $NV clone {url} main check >/dev/null && cat check/o/a.txt"
+  ));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("a5\nVIEWLINE\n"), "{said}");
+}
+
+/// Thirty-eighth round: a push behind the ref carrying a large file sent the whole file before it
+/// was refused, and again on every attempt, the one that landed included, though the server held
+/// it since the first. A large file the repository took is noted, and not sent to it again.
+#[test]
+fn a_large_file_the_server_took_is_not_sent_again() {
+  let Some((root, url)) = shared_file("large-once") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main seed && echo a > seed/f.txt && $NV commit seed init >/dev/null \
+     && $NV remote seed {url} main >/dev/null && $NV push seed >/dev/null 2>&1 \
+     && $NV clone {url} main a >/dev/null && $NV clone {url} main b >/dev/null \
+     && head -c 3000000 /dev/urandom > a/big.bin && echo A >> a/f.txt && $NV commit a big >/dev/null \
+     && echo B >> b/f.txt && $NV commit b b >/dev/null && $NV push b >/dev/null 2>&1"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let large_puts = |said: &str| said.lines().filter(|l| l.contains("http PUT /") && l.contains("/objects/")).count();
+  let mut puts = 0;
+  for _ in 0..3 {
+    let (code, said) = run("NV_TRACE_HTTP=1 $NV push a");
+    assert_ne!(code, 0, "{said}");
+    puts += large_puts(&said);
+  }
+  assert_eq!(puts, 1, "sent once, before the first refusal");
+  let (code, said) =
+    run("$NV sync a >/dev/null 2>&1; sed -i '/^[<=>]\\{7\\}/d' a/f.txt && $NV commit a >/dev/null && NV_TRACE_HTTP=1 $NV push a");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(large_puts(&said), 0, "{said}");
+  let (code, said) = run(&format!("$NV clone {url} main check >/dev/null && cmp check/big.bin a/big.bin"));
+  assert_eq!(code, 0, "{said}");
+}
+
+/// A note of a large file taken that the repository does not bear out (here, one of another
+/// repository's) costs one refused push, which drops the note: the next push sends the file.
+#[test]
+fn a_note_of_a_large_file_the_repository_lacks_costs_one_refusal() {
+  let Some((root, url)) = shared_file("large-note-wrong") else { return };
+  let other = format!("{url}-other");
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main a && head -c 3000000 /dev/urandom > a/big.bin && $NV commit a big >/dev/null \
+     && $NV remote a {other} main >/dev/null && $NV push a >/dev/null 2>&1 \
+     && sed -i 's|^{other} |{url} |' a/.nv/large-sent && $NV remote a {url} main >/dev/null"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV push a");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("sent again by the next push"), "{said}");
+  let (code, said) = run(&format!("$NV push a >/dev/null && $NV clone {url} main check >/dev/null && cmp check/big.bin a/big.bin"));
+  assert_eq!(code, 0, "{said}");
+}

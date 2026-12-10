@@ -1121,13 +1121,17 @@
     pushed, cannot sync or push: the edit "cannot be merged as text", and
     the advice to make it again where the ref has the file is about a path
     the view does not have. A full clone follows the move and keeps the
-    edit. The way on in the view is to set the work aside
+    edit. The sync says so, and the way on a view has: set the work aside
     (`nv restore <dir> pushed`, the edit kept as a state to go back to)
-    and make it again from a workspace that has both directories.
+    and make it again in a workspace that has the directory the file went
+    to (`nv clone <url> <ref> <dir> <that directory>`).
   - A push behind the ref that carries a large file sends the whole file
-    before it is refused for paths the ref took, and again on each attempt,
-    the one that lands included, though the server holds it since the
-    first: 6 MB of base64 was sent four times in the reviewer's run.
+    before it is refused for paths the ref took. Since the thirty-eighth
+    round it is sent once: the workspace notes the large files a repository
+    took (`.nv/large-sent`) and does not send them to it again. A note the
+    repository does not bear out costs one refused push, which drops the
+    notes. Another workspace, or a fork made before the upload, sends it
+    again.
   - A sync refuses a file that both commits changed in the same lines where
     the file also has changes not committed (Git's `pull --rebase` refuses
     over any change not committed). The change is committed first, and then

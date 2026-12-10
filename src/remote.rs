@@ -1539,7 +1539,10 @@ fn push_on(
       heard();
       // A server from before contents were sent compressed takes each frame for the content.
       let older = if answer["error"].as_str().is_some_and(|said| said.contains("was not sent")) {
-        "\n(A server older than this nv says this of every push: it does not take contents compressed, and has to be brought up to date.)"
+        // What this workspace noted the repository took is not taken on its word again: the same
+        // push sends every large file anew.
+        let _ = std::fs::remove_file(large_sent_note(ws));
+        "\n(Large files this workspace noted the repository had are sent again by the next push. A server older than this nv says this of every push: it does not take contents compressed, and has to be brought up to date.)"
       } else {
         ""
       };
@@ -1866,6 +1869,31 @@ fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: 
 /// One request for all of a push's commits, as it is sent: they land together or not at all,
 /// checked against everything the ref took since this workspace last looked. Whether it states
 /// paths merged by union goes beside it.
+/// Where a workspace notes the large files a repository took from it: a line of the repository's
+/// address and the content's id for each.
+fn large_sent_note(ws: &Workspace) -> std::path::PathBuf {
+  ws.root.join(crate::workspace::META).join("large-sent")
+}
+
+/// The large files the repository at `url` took from this workspace, as noted.
+fn large_sent(ws: &Workspace, url: &str) -> std::collections::HashSet<Id> {
+  let text = std::fs::read_to_string(large_sent_note(ws)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| line.rsplit_once(' '))
+    .filter(|(at, _)| *at == url)
+    .filter_map(|(_, id)| unhex(id).and_then(|bytes| Id::try_from(bytes).ok()))
+    .collect()
+}
+
+/// Note that the repository at `url` took a large file. A line lost to a kill only sends it again.
+fn note_large_sent(ws: &Workspace, url: &str, id: &Id) {
+  use std::io::Write;
+  if let Ok(mut file) = std::fs::File::options().append(true).create(true).open(large_sent_note(ws)) {
+    let _ = file.write_all(format!("{url} {}\n", hex(id)).as_bytes());
+  }
+}
+
 fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], done: &mut Pushed) -> Result<(Vec<u8>, bool)> {
   // Where linked directories came from is in a file of the latest published commit.
   let links_root = match ws.base {
@@ -1914,6 +1942,11 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
     return Err(not_here(id));
   }
   let mut packer = zstd::bulk::Compressor::new(PACK_LEVEL).map_err(|e| format!("cannot compress contents for the push: {e}"))?;
+  // Large files the repository took already, by an upload of this workspace's: not sent again
+  // (thirty-eighth round: a push refused for paths the ref took sent a large file on every attempt,
+  // the one that landed included). The server keeps what it was given; where it says a content was
+  // not sent, the note goes.
+  let sent_before = large_sent(ws, url);
   // By itself and ahead of the push: it is streamed into the bucket and never passes through the
   // object that orders the ref, which could not hold it.
   let by_itself = |id: &Id, bytes: &[u8], done: &mut Pushed| -> Result<()> {
@@ -1933,6 +1966,7 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
       return Err(format!("the server refused a large file ({status}): {}", String::from_utf8_lossy(&answer)));
     }
     done.large_sent += 1;
+    note_large_sent(ws, url, id);
     Ok(())
   };
   // Each content to go with the push: its name, its bytes, and its frame where it has one.
@@ -1944,6 +1978,9 @@ fn push_body(store: &mut Store, ws: &Workspace, url: &str, chain: &[Commit], don
     // hundred kilobytes go with the push like any other content.
     let packed = packed_for_push(&bytes, &mut packer)?;
     if packed.as_ref().map_or(bytes.len(), Vec::len) >= LARGE {
+      if sent_before.contains(&id) {
+        continue;
+      }
       by_itself(&id, &bytes, done)?;
     } else {
       going.push((id, bytes, packed));
@@ -3832,6 +3869,7 @@ fn arrive_from(
     // went, where the ref has it under another name (twenty-seventh round: a file moved on the ref
     // and edited here was refused as text that does not merge, and the way on dropped the edit).
     let mut gone = Vec::new();
+    let mut outside: Vec<String> = Vec::new();
     for path in &clash {
       let bytes = path.as_bytes();
       if !theirs.iter().any(|(other, entry)| other == bytes && entry.is_none()) {
@@ -3848,9 +3886,22 @@ fn arrive_from(
         .filter(|(other, entry)| other != bytes && entry.is_some_and(|e| was.iter().any(|w| w.id == e.id)))
         .map(|(other, _)| name(other))
         .collect();
+      outside.extend(to.iter().filter(|to| !in_view(&ws.prefixes, to.as_bytes(), false)).cloned());
       gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });
     }
-    return Err(cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some()));
+    let mut said = cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some());
+    // Where it went is outside the view, the edit cannot be made again here (thirty-eighth round:
+    // told to, a view went on being refused): the way on a view has is said.
+    if !outside.is_empty() {
+      let dirs: std::collections::BTreeSet<&str> = outside.iter().map(|to| to.rsplit_once('/').map_or(".", |(dir, _)| dir)).collect();
+      said.push_str(&format!(
+        "
+{} is outside this view: set the work aside with `nv restore <dir> pushed`, and make the edit again in a workspace that has it (`nv clone <url> <ref> <dir> {}`).",
+        outside.join(", "),
+        dirs.into_iter().collect::<Vec<_>>().join(" ")
+      ));
+    }
+    return Err(said);
   }
   done.merged = merged_published.len() + merges;
 

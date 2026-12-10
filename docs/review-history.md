@@ -5745,8 +5745,16 @@ a model of what each writer committed as its oracle: 240 seeds. Five findings:
   commit of someone else's that made the very changes one of this workspace's made is taken for
   what the ref has of it; only one with its message says a push of its own landed
   (`a_commit_the_ref_has_the_changes_of_already_is_not_merged_again`).
-- **A view stuck on a file moved out of it**, and **a large file sent again on every push that is
-  refused**: written down (`docs/limitations.md`).
+- **A view stuck on a file moved out of it.** Told to make the edit again where the ref has the
+  file, which the view does not have, it went on being refused. The sync says the way a view has:
+  set the work aside and make the edit in a clone of the directory the file went to
+  (`a_view_told_its_file_moved_out_of_it_is_given_a_way_on_it_can_take`). Following the move into
+  a path the view does not have is left (`docs/limitations.md`).
+- **A large file sent again on every push that is refused**, and on the one that landed: 6 MB
+  four times. A large file the repository took is noted, and not sent to it again; a note the
+  repository does not bear out costs one refused push and is dropped
+  (`a_large_file_the_server_took_is_not_sent_again`,
+  `a_note_of_a_large_file_the_repository_lacks_costs_one_refusal`).
 
 Another reviewer ran a random tester of `nv git` with no Git beside it against a Git twin: 1,038
 seeds, 99,928 steps. No data was lost and every commit id agreed. Findings:
