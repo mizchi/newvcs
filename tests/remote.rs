@@ -4570,6 +4570,16 @@ fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
       assert!(code == 0 || code == 1, "{point}, {edit}: {said}");
       assert_eq!(run("w2", "$NV git show HEAD:b.txt").1, "B\n", "{point}, {edit}: the ref's change is in the commit");
       assert!(run("w2", "$NV git show HEAD:a.txt").1.contains("W2"), "{point}, {edit}");
+      // Removed before the ref's version was written, the removal is of a file the writer never
+      // saw the ref's change in: the ref's version is put back, and named (thirty-sixth round:
+      // standing as the writer's, the next push took the other writer's change off the ref).
+      if point == "arrive-noted" && edit == "rm b.txt" {
+        assert!(said.contains("b.txt"), "{point}, {edit}: {said}");
+        assert_eq!(run("w2", "cat b.txt").1, "B\n", "{point}, {edit}: {said}");
+        let (code, said) = run("w2", "$NV git push -q 2>&1");
+        assert_eq!(code, 0, "{point}, {edit}: {said}");
+        continue;
+      }
       let (code, said) = run("w2", "$NV git status --porcelain 2>&1");
       assert_eq!(code, 0, "{point}, {edit}: {said}");
       assert!(said.contains("b.txt"), "{point}, {edit}: the writer's change stands: {said}");

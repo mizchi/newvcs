@@ -119,6 +119,11 @@
   state is restored, or `git reset --hard <commit>` in its place, stands on them again. Where
   one of them was made again in place of a commit already pushed, the restore of that state is
   refused as one from before Git moved, and the same `git reset` is the way back.
+- A sync cut short before it wrote the ref's version of a file, and that file then removed, is
+  finished with the ref's version put back and named. Made a directory or a link instead, the
+  writer's directory or link stands, on top of what arrived, and is shown as a change not
+  committed; the sync does not name it, and a commit of it takes the ref's change to the file
+  with the file.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case do not

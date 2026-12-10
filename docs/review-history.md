@@ -5651,7 +5651,10 @@ failed. Four findings, each reproduced.
   the file; the removal was taken for the writer's word, nothing was said, and the next commit
   and push removed another writer's line. Not cut short, the same removal is refused as a clash.
   The ref's version is now put back, and named; removing it again is the writer's to do
-  (`a_file_removed_while_a_sync_is_cut_short_is_put_back_as_the_ref_has_it_and_named`).
+  (`a_file_removed_while_a_sync_is_cut_short_is_put_back_as_the_ref_has_it_and_named`). The
+  thirteenth round's test of the same removal, which asked only that the workspace not be wedged
+  and took the removal for the writer's, now asks for this. A directory or link made in the
+  file's place still stands, unnamed (`docs/limitations.md`).
 - **Beside Git, a file settled to the ref's version in a held commit with more in it had no way
   on.** The commit advised was refused by Git as empty, every time. A file settled to what the
   held commit has already needs nothing more of it, and the push goes

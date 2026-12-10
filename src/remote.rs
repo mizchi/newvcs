@@ -4091,7 +4091,13 @@ fn arrive_from(
             // and named. Not cut short, the same removal is refused as a clash; taken for the
             // writer's word, the next commit took another writer's change off the ref, and nothing
             // said so (thirty-sixth round). Removing it again is the writer's, knowing what it holds.
-            None if ours.is_none() && wanted.is_some_and(|w| Some(w) != on_disk && w.mode != crate::manifest::MODE_LINK) => {
+            // Only where nothing stands at the path: a directory or a link put there is the writer's.
+            None
+              if ours.is_none()
+                && wanted.is_some_and(|w| Some(w) != on_disk && w.mode != crate::manifest::MODE_LINK)
+                && std::fs::symlink_metadata(ws.root.join(workspace::to_path(&path)))
+                  .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
               let entry = wanted.expect("some");
               placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
               note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
