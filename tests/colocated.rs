@@ -1846,6 +1846,37 @@ fn nvs_commit_made_on_the_users_is_taken_in_as_its_own_after_a_kill() {
   assert_eq!(ok(&dir, "git log --format=%s -2"), "agent\ndeveloper");
 }
 
+/// `nv commit` killed while its step was in Git's pre-commit hook, and `nv reconcile` run at once:
+/// it waits for the step, and says what came of it once it has, not what it was when it began (a
+/// review of the thirty-second round's pull request: the lock was found held before the wait, and
+/// reconcile said "no commit was made" of the commit the step went on to make).
+#[test]
+#[cfg(target_os = "linux")]
+fn reconcile_says_what_a_step_it_waited_for_made() {
+  let dir = adopted("reconcile-waits-then-says");
+  ok(&dir, "printf '#!/bin/sh\\nsleep 2\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit");
+  ok(
+    &dir,
+    "echo agent >> a.txt && here=$(pwd -P) && ($NV commit . agent >/dev/null 2>&1 & nv=$!; \
+     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; kill -9 $nv; true)",
+  );
+  assert!(dir.join(".git/index.lock").exists(), "the step holds Git's index while it commits");
+  let said = ok(&dir, "$NV reconcile .");
+  assert!(!said.contains("no commit was made"), "{said}");
+  assert!(said.contains("an earlier `nv commit` made"), "{said}");
+  assert_eq!(ok(&dir, "git log --format=%s -1; git status --porcelain"), "agent");
+  // Not killed: reconcile waits for the workspace as every other command does, and finds the two
+  // in step, rather than take in a commit the living `nv commit` is about to take in itself.
+  ok(
+    &dir,
+    "echo more >> a.txt && here=$(pwd -P) && ($NV commit . more > ../reconcile-waits-committed 2>&1 & \
+     i=0; while ! pgrep -f \"publish-step $here\" >/dev/null && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.01; done; \
+     $NV reconcile . > ../reconcile-waits-said 2>&1; wait)",
+  );
+  assert_eq!(ok(&dir, "cat ../reconcile-waits-said"), "in step");
+  assert_eq!(ok(&dir, "git log --format=%s -2; git status --porcelain"), "more\nagent");
+}
+
 /// Model of the commit beside Git (`formal/colocated`, `wait-git-alive`): `nv commit` and its step
 /// killed after the step started its Git and before that Git took the index nv built for it. The
 /// next command waits for that Git, and does not remove the index from under it: it committed an

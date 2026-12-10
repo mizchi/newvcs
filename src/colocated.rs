@@ -1291,18 +1291,27 @@ fn git_has(store: &mut Store, root: &Path, id: &Id) -> bool {
 
 /// `follow`, as a command: the exit code says whether they are in step now.
 pub fn reconcile(root: &Path) -> Result<(i32, String)> {
-  let mut ws = Workspace::open(root)?;
-  let top = ws.root.clone();
+  let top = Workspace::open(root)?.root;
   let root = top.as_path();
   if !shared(root) {
     return Err("there is no Git repository in this directory".into());
   }
+  // One writer at a time, as for every other command that changes the workspace, and the
+  // workspace read once it is held (a review of the thirty-second round's pull request: run while
+  // `nv commit` was making its commit, it read where nv stood before that commit, and once the
+  // commit was made put Git back there).
+  let _held = crate::workspace::lock(root)?;
+  let mut ws = Workspace::open(root)?;
   let mut store = Store::open(&ws.store)?;
   if read_point(root).is_none() {
     write_point(root, &Point::default())?;
   }
   // What a killed `nv commit` left is taken away as nv follows Git, and said (thirty-second round:
-  // reconcile removed the lock and said only "in step").
+  // reconcile removed the lock and said only "in step"). Said as it is once the step of a
+  // publishing that outlived its command is done, which `follow` waits for, and not as it was
+  // before (a review of the thirty-second round's pull request: a lock held by a step in Git's
+  // pre-commit hook was said to be left with no commit made, and the step made one).
+  wait_for_step(root)?;
   let lock = root.join(".git").join("index.lock");
   let left = std::fs::read(&lock).is_ok_and(|said| held_by_nv(&said)).then(|| left_lock_commit(root));
   let followed = follow(&mut store, &mut ws)?.unwrap_or_else(|| "in step".to_string());
