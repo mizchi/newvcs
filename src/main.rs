@@ -263,7 +263,7 @@ fn claude_hook() -> Option<()> {
   let mut store = Store::open(&ws.store).ok()?;
   workspace::unfold(&mut store, &mut ws).ok()?;
   // Where Git moved on its own, that first: what is recorded is recorded on where the files are.
-  let _ = newvcs::colocated::follow(&mut store, &mut ws);
+  let _ = newvcs::colocated::follow_gits_moves(&mut store, &mut ws);
   let look = match written.as_ref().and_then(|path| path.strip_prefix(&root).ok()) {
     Some(_) => Look::Recorded,
     None => Look::Everywhere,
@@ -2207,7 +2207,17 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     ));
   }
   if s.before.is_some() {
-    text.push_str("\nthe workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up, files and all");
+    // Undoing a sync is refused while a push is not heard back from (thirty-seventh round: it was
+    // offered, and then refused).
+    if Workspace::open(root).is_ok_and(|ws| workspace::unheard_push(&ws).is_some()) {
+      text.push_str("
+the workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up once the last push from here is heard back from (`nv push <dir>` hears back)");
+    } else {
+      text.push_str(
+        "
+the workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up, files and all",
+      );
+    }
   }
   text
 }

@@ -5689,3 +5689,31 @@ held. Four findings:
   it is (`docs/limitations.md`).
 - **On the local stack, a request with no key and a body said but not sent was held 15 s and
   answered with vite's error page.** The dev proxy, not the Worker (`docs/limitations.md`).
+
+Another reviewer wrote a random tester beside Git, with a Git twin in another directory as its
+oracle: about 650 seeds of 100 to 120 steps, 9,440 raw Git commands, 1,989 `nv commit`s, 1,574
+syncs, 1,190 pushes and 155 kills. Every `nv commit` gave Git's commit id, index, status and files;
+418 commits Git's hooks refused were refused alike; every restore gave the mark's files without
+touching Git. Six findings:
+
+- **A sync or push while Git was stopped in a cherry-pick, merge or revert wrote the ref's files.**
+  It refused only when it came to move Git; once the stop was concluded, another writer's files
+  were changes of this writer's, and the next `nv commit` published them as such. It is refused
+  before anything is touched, as `git pull` is
+  (`beside_git_a_sync_while_git_is_stopped_in_a_pick_or_merge_touches_nothing`).
+- **Git's cleaning after a sync killed before Git was brought along took another writer's work off
+  the ref.** Git showed what came as uncommitted changes; `git checkout -- .`, `git reset --hard`
+  or `git clean` took them back, and the next command brought Git to the ref's commit without
+  them, for the next commit to remove. What came and is back byte for byte as it was is put back
+  as the ref has it, and named (`beside_git_files_of_a_killed_sync_discarded_with_git_are_put_back_and_named`).
+- **The watcher moved Git's branch by itself**, at the next write after a sync cut short: under
+  whatever Git command was running. The watcher and the hook after a tool's write take in what
+  Git did and never move Git (`beside_git_a_watcher_does_not_move_gits_branch`).
+- **A sync dropped commits `git pull --rebase` keeps**: one made with `--allow-empty`, and a
+  commit and its revert when they were all there was. Each is made again on the tip
+  (`beside_git_a_sync_keeps_commits_git_s_rebase_keeps`).
+- **After a push not heard back from, a sync offered `before-sync`, which was then refused.** It
+  says that it undoes the sync once the push is heard back from
+  (`beside_git_a_sync_after_an_unheard_push_does_not_offer_what_is_refused`).
+- **In a clean adopted directory `git stash push --all` saved an empty entry**, for `.nv/.git`.
+  Nothing is lost; written down (`docs/limitations.md`).

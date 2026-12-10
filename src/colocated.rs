@@ -452,8 +452,8 @@ pub fn locked(root: &Path) -> Result<()> {
 /// Bring Git to where nv is, after nv caught up with a server: the commits,
 /// whatever HEAD names, and Git's index for the paths that changed. Files
 /// are not touched; nv wrote them as it caught up.
-fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
-  let Some(head) = ws.base else { return Ok(()) };
+fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<String>> {
+  let Some(head) = ws.base else { return Ok(Vec::new()) };
   if let Some(what) = busy(&ws.root) {
     return Err(format!("Git is in the middle of {what}: finish or abort it with Git, and Git will be brought along then"));
   }
@@ -466,6 +466,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
   // is where it was with the new commit staged, and the next command, finding nv ahead of Git,
   // does all of it again.
   let (oid, _) = crate::git::export(store, &head, &ws.root, "refs/nv/mirroring")?;
+  let put_back = put_back_undone(store, ws, was, head)?;
   match was.filter(|was| *was != head) {
     // Told path by path what changed since the two agreed: Git need not compare two trees to find out.
     Some(was) => {
@@ -499,7 +500,41 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
   run_git(&ws.root, &["update-ref", "-m", "nv: where nv is", "HEAD", &hex(&oid)])?;
   let _ = run_git(&ws.root, &["update-ref", "-d", "refs/nv/mirroring"]);
   let (branch, _) = git_head(&ws.root);
-  write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })
+  write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })?;
+  Ok(put_back)
+}
+
+/// Before Git is brought along to what nv caught up with: a file the catching up wrote that is
+/// back, byte for byte, as it was where the two last agreed. Until Git is brought along it shows
+/// what came as changes of the writer's own, and Git's cleaning (`git checkout -- .`, `git reset
+/// --hard`, `git stash`, `git clean`) takes them back; brought along then, Git would hold the
+/// ref's commit with the files undone, and the next commit would take another writer's work off
+/// the ref (thirty-seventh round). What came is put back as the ref has it, and named; what was
+/// there is in the commit both agreed on. A file changed in any other way is the writer's edit.
+fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id) -> Result<Vec<String>> {
+  let Some(was) = was.filter(|was| *was != head) else { return Ok(Vec::new()) };
+  let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
+  let mut put_back = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    let Some(new) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
+    let old = match from {
+      Some(from) => crate::manifest::lookup(store, from, &path)?.filter(|e| !e.is_dir()),
+      None => None,
+    };
+    let as_it_was = match (workspace::content_at(&ws.root, &path), old) {
+      // Nothing at all there, not a directory either: as it was where nothing was.
+      (Ok(None), None) => {
+        std::fs::symlink_metadata(ws.root.join(workspace::to_path(&path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+      }
+      (Ok(Some((mode, bytes))), Some(old)) => mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == old.id,
+      _ => false,
+    };
+    if as_it_was {
+      workspace::place(store, &ws.root, &path, new)?;
+      put_back.push(String::from_utf8_lossy(&path).into_owned());
+    }
+  }
+  Ok(put_back)
 }
 
 /// Moving nv's head to a commit of Git's, with Git asked which files are as
@@ -1185,6 +1220,16 @@ pub fn refuse_off_branch(ws: &Workspace, what: &str, would: &str) -> Result<()> 
   if let Some(why) = off_branch_refusal(ws, what, would) {
     return Err(why);
   }
+  // Catching up writes files before Git is brought along: in the middle of something Git has to
+  // finish itself, what came would be left as changes of this writer's once Git is done, and
+  // published as such (thirty-seventh round). As `git pull` does, nothing is touched.
+  if shared(&ws.root)
+    && let Some(busy) = busy(&ws.root)
+  {
+    return Err(format!(
+      "{what} is refused, and nothing was touched: Git is in the middle of {busy}. Finish or abort it with Git, then run it again"
+    ));
+  }
   if !meta(&ws.root, PUBLISHES_FROM).exists() && on_branch(ws).is_some() {
     note_publishes_from(ws)?;
   }
@@ -1281,6 +1326,18 @@ fn take_in_or_stand(store: &mut Store, root: &Path, oid: &str) -> Result<(Id, Op
 /// was. Nothing either side committed is dropped. Every command of nv's
 /// that builds on where the workspace stands does this first.
 pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
+  follow_as(store, ws, true)
+}
+
+/// What `follow` does where Git moved, and nothing where only nv did: Git is not moved. For what
+/// runs behind the writer, the watcher and the hook after a tool's write, which no command of the
+/// writer's started: Git's HEAD moving then moves it under whatever Git command is running
+/// (thirty-seventh round). The next command of nv's brings Git along.
+pub fn follow_gits_moves(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
+  follow_as(store, ws, false)
+}
+
+fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Option<String>> {
   if shared(&ws.root) {
     wait_for_step(&ws.root)?;
     keep_from_cleaning(&ws.root);
@@ -1329,7 +1386,17 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       Ok(None)
     }
-    Drift::NvMoved => mirror(store, ws, was).map(|()| Some("Git brought along to where nv is".to_string())),
+    Drift::NvMoved if !move_git => Ok(None),
+    Drift::NvMoved => mirror(store, ws, was).map(|put_back| {
+      Some(if put_back.is_empty() {
+        "Git brought along to where nv is".to_string()
+      } else {
+        format!(
+          "Git brought along to where nv is. What a sync cut short had written was back as Git had it before, as Git's own cleaning would leave it, and was put back as the ref has it: {}. To undo the ref's change, edit it and commit",
+          put_back.join(", ")
+        )
+      })
+    }),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
       let stood = standing(ws).is_some();
       let (id, stands) = match &oid {

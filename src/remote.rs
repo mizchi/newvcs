@@ -4215,12 +4215,17 @@ fn arrive_from(
   let mut origins: Vec<(Id, Id)> = Vec::new();
   // Commits of this workspace's own whose changes are all held out until the settling are put on
   // the tip with nothing in them, not dropped with their messages: the settling completes them.
-  let holds = !published.is_empty() || (had_some && !unsettled.is_empty());
+  // Commits of this workspace's own that together change nothing, and are not the ref's own made
+  // again: each is made again on the tip, as Git's rebase makes a commit and its revert, and one
+  // that changed nothing to begin with (thirty-seventh round: they were dropped as having undone
+  // each other, and `git pull --rebase` keeps them).
+  let undoing = published.is_empty() && done.cancelled > 0;
+  let holds = !published.is_empty() || (had_some && !unsettled.is_empty()) || undoing;
   let base = match (holds, ws.base) {
     (true, Some(was)) => {
       // Commits of this workspace's whose change the tip has already: not made again, and said.
       let mut on_the_tip = 0;
-      let replayed: Option<Replayed> = if still_mine > 1 {
+      let replayed: Option<Replayed> = if still_mine > 1 || undoing {
         (|| -> Result<Option<Replayed>> {
           let mut own = Vec::new();
           let mut at_id = Some(was);
@@ -4286,7 +4291,8 @@ fn arrive_from(
             // Its change is on the tip already: it is not made again. But one that changed files
             // left with both versions, and nothing else, is on the tip with nothing in it, until the
             // settling gives it its version of them (`commit_state`).
-            if changes.is_empty() && !left_out {
+            // One that changed nothing to begin with is made again as it is, as Git's rebase keeps it.
+            if changes.is_empty() && !left_out && !c.changes.is_empty() {
               on_the_tip += 1;
               continue;
             }
@@ -4320,10 +4326,13 @@ compared
         None
       };
       match replayed {
+        // Nothing of them could be made again one by one: as before, they are dropped, and said.
+        None if undoing => tip,
         Some((made, owned, made_from)) => {
           origins = made_from;
           ws.log_commits(store, &made)?;
           done.folded = 0;
+          done.cancelled = 0;
           // Dropped among the others, as one dropped alone is (twenty-second round: it went
           // without a word, message and all).
           done.superseded += on_the_tip;

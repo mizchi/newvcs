@@ -451,6 +451,10 @@
   of its own (`.nv/.git`): once that is there, `git clean -fdx` and
   `git stash --all` leave it, but `git clean -ffdx` removes it, and with
   it every snapshot and mark. `git clean -ffdx -e .nv` keeps it.
+  In a clean directory, `git stash push --all` then says `Ignoring path
+  .nv/` and saves an entry with nothing in it, where Git alone says
+  "No local changes to save": the next `git stash pop` pops that empty
+  entry, and the one under it stays in the list (thirty-seventh round).
   `.nv/.git` is made by `nv adopt`, and in a directory adopted before nv
   did this, by the next command that follows Git; until then, or where it
   could not be made (making it is not a reason for a command to fail),

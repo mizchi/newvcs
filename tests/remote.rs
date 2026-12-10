@@ -9170,3 +9170,131 @@ fn a_setting_aside_finished_after_an_edit_names_what_it_set_aside_too() {
   }
   assert_eq!(found, (true, true), "{said}");
 }
+
+/// Thirty-seventh round: beside Git, a sync or push during a cherry-pick, merge or revert that
+/// stopped caught up and wrote the ref's files first, and refused only when it came to move Git.
+/// Once the stop was concluded the other writer's files were uncommitted changes, and the next
+/// `nv commit` published them as this writer's. As `git pull` does, it refuses and touches nothing.
+#[test]
+fn beside_git_a_sync_while_git_is_stopped_in_a_pick_or_merge_touches_nothing() {
+  for (name, stop) in
+    [("stopped-pick", "git cherry-pick side"), ("stopped-merge", "git merge -q side"), ("stopped-revert", "git revert --no-edit HEAD~0")]
+  {
+    let Some((root, url)) = shared_file(name) else { return };
+    // In `d`, `side` and `main` change line 2 apart; the stop is on that. For the revert,
+    // `main`'s last commit is undone over one that changed the same line after it.
+    let make_stop = if name == "stopped-revert" {
+      "perl -pi -e 's/^line 2$/R1/' shared.txt && git commit -qam r1 && perl -pi -e 's/^R1$/R2/' shared.txt && git commit -qam r2 && (git revert --no-edit HEAD~1 >/dev/null 2>&1; true)".to_string()
+    } else {
+      format!(
+        "git switch -q -c side && perl -pi -e 's/^line 2$/SIDE/' shared.txt && git commit -qam side && git switch -q main && perl -pi -e 's/^line 2$/MAIN/' shared.txt && git commit -qam main1 && ({stop} >/dev/null 2>&1; true)"
+      )
+    };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV sync . >/dev/null && cd ../c && echo c >> a.txt && echo new > bx && git add bx && git commit -qam 'c 2' && $NV push . >/dev/null && cd ../d && {make_stop} && git status --porcelain > ../before"
+      ),
+    );
+    assert_eq!(code, 0, "{name}: {said}");
+    for command in ["sync", "push"] {
+      let (code, said) = script(&root.join("d"), &format!("$NV {command} . 2>&1"));
+      assert_ne!(code, 0, "{name}: {command}: {said}");
+      assert!(said.contains("in the middle of"), "{name}: {command}: {said}");
+      let (code, now) =
+        script(&root.join("d"), "git status --porcelain | diff ../before - && test ! -e bx && ! grep -q '^c$' a.txt && echo same");
+      assert_eq!((code, now.as_str()), (0, "same\n"), "{name}: {command}: {said}");
+    }
+  }
+}
+
+/// Thirty-seventh round: beside Git, a sync killed after it wrote the ref's files and before Git
+/// was brought along leaves Git showing them as uncommitted changes of this writer's. Discarded
+/// with Git (`git checkout -- .`, `git clean -fd`, `git reset --hard`), the next command brought
+/// Git to the ref's commit without them, and the next commit and push took the other writer's
+/// work off the ref. They are put back as the ref has them, and named.
+#[test]
+fn beside_git_files_of_a_killed_sync_discarded_with_git_are_put_back_and_named() {
+  for (name, discard) in
+    [("discarded-checkout", "git checkout -q -- . && git clean -qfd"), ("discarded-reset", "git reset -q --hard && git clean -qfd")]
+  {
+    let Some((root, url)) = shared_file(name) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV sync . >/dev/null && cd ../c && echo c >> a.txt && echo new > bx && git add bx && git commit -qam 'c 2' && $NV push . >/dev/null && cd ../d && (NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; true) && {discard} && $NV reconcile . 2>&1"
+      ),
+    );
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(said.contains("bx") && said.contains("a.txt"), "{name}: {said}");
+    let (code, now) = script(&root.join("d"), "cat bx && tail -1 a.txt && git status --porcelain && git log -1 --format=%s");
+    assert_eq!((code, now.as_str()), (0, "new\nc\nc 2\n"), "{name}: {said}");
+    let (code, said) = script(
+      &root.join("d"),
+      "$NV sync . >/dev/null && echo d > dx && git add dx && $NV commit . 'd 2' >/dev/null && $NV push . >/dev/null && cd ../c && $NV sync . >/dev/null 2>&1 && cat bx && tail -1 a.txt",
+    );
+    assert_eq!((code, said.as_str()), (0, "new\nc\n"), "{name}: {said}");
+  }
+}
+
+/// Thirty-seventh round: a watcher, after a sync cut short before Git was brought along, moved
+/// Git's branch to the ref's commit at the next write, with no command run: Git's HEAD moved under
+/// whatever Git command was running. The watcher takes in what Git did, and never moves Git.
+#[test]
+fn beside_git_a_watcher_does_not_move_gits_branch() {
+  let Some((root, url)) = shared_file("watcher-moves-git") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV sync . >/dev/null && cd ../c && echo c >> a.txt && git commit -qam 'c 2' && $NV push . >/dev/null && cd ../d && $NV watch . --start >/dev/null && (NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; true) && git log -1 --format=%s > ../before && echo mine > mine.txt && sleep 3 && git log -1 --format=%s | diff ../before - && echo same; $NV sync . >/dev/null 2>&1; $NV watch . --stop >/dev/null 2>&1; true"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.lines().any(|line| line == "same"), "{said}");
+}
+
+/// Thirty-seventh round: after a push not heard back from, a sync that left a file with both
+/// versions said `nv restore <dir> before-sync` undoes it, and that was then refused for the push
+/// not heard back from. What it says is what it would do.
+#[test]
+fn beside_git_a_sync_after_an_unheard_push_does_not_offer_what_is_refused() {
+  let Some((root, url)) = shared_file("unheard-before-sync") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && $NV clone {url} main e >/dev/null && cd c && echo g > g && git add g && git commit -qm 'add g' && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true) && cd ../e && $NV sync . >/dev/null 2>&1; perl -pi -e 's/^line 2$/E/' shared.txt && $NV commit . e >/dev/null && $NV push . >/dev/null && cd ../c && perl -pi -e 's/^line 2$/C/' shared.txt && git commit -qam 'c edits' && $NV sync . 2>&1"
+    ),
+  );
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("shared.txt"), "{said}");
+  if said.contains("undoes this catching-up, files and all") {
+    let (code, refused) = script(&root.join("c"), "$NV restore . before-sync 2>&1");
+    assert_eq!(code, 0, "offered, and then: {refused}\n{said}");
+  }
+}
+
+/// Thirty-seventh round: a sync dropped commits made here that `git pull --rebase` keeps: one made
+/// with `git commit --allow-empty`, and a commit and its revert when they were all there was ("undid
+/// each other"). `nv push` kept them. A commit that changed nothing to begin with is made again as
+/// it is; commits that together change nothing are each made again.
+#[test]
+fn beside_git_a_sync_keeps_commits_git_s_rebase_keeps() {
+  for (name, made, expected) in [
+    ("keeps-empty", "git commit -q --allow-empty -m marker && echo y > g && git add g && git commit -qm 'add g'", "add g|marker|e|first|"),
+    ("keeps-empty-alone", "git commit -q --allow-empty -m marker", "marker|e|first|"),
+    (
+      "keeps-revert",
+      "echo y > g && git add g && git commit -qm 'add g' && git revert --no-edit HEAD >/dev/null",
+      "Revert \"add g\"|add g|e|first|",
+    ),
+  ] {
+    let Some((root, url)) = shared_file(name) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && $NV clone {url} main e >/dev/null && cd e && echo e > ex && $NV commit . e >/dev/null && $NV push . >/dev/null && cd ../c && {made} && $NV sync . >/dev/null 2>&1 && git log --format=%s | tr '\\n' '|' && git status --porcelain"
+      ),
+    );
+    assert_eq!((code, said.as_str()), (0, expected), "{name}: {said}");
+  }
+}
