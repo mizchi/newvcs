@@ -4590,7 +4590,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
-fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
+fn rm(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let states = repo.states()?;
   let mut staged = repo.staged();
   // What the index has: HEAD's files and what was added, less what was removed.
@@ -4604,6 +4604,9 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
   }
   paths_as_written("rm", &positional("rm", args))?;
   let mut doomed: Vec<Vec<u8>> = Vec::new();
+  // Files named by a directory above them: Git says each of the index's entries of these, so an
+  // unmerged one as many times as it has stages, where a file named as itself is said once.
+  let mut by_dir = std::collections::HashSet::new();
   for arg in positional("rm", args) {
     let path = repo.inside(arg)?;
     // Beyond a link is somewhere else's file: Git removes it there when forced, and nv does not go
@@ -4622,6 +4625,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     if files.iter().any(|f| **f != path) && !has(args, "-r") {
       return fatal(128, format!("fatal: not removing '{arg}' recursively without -r"));
     }
+    by_dir.extend(files.iter().filter(|f| ***f != path).map(|f| (*f).clone()));
     doomed.extend(files.into_iter().cloned());
   }
   // A path named twice is one file to remove, and is said once.
@@ -4672,6 +4676,12 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
     }
   }
   doomed.sort();
+  let said = said_as_by_git(&mut repo, &doomed, &by_dir)?;
+  let say = |path: &Vec<u8>| {
+    for _ in 0..said.get(path).copied().unwrap_or(1) {
+      out(&[b"rm '".as_slice(), path, b"'\n"].concat());
+    }
+  };
   // Git takes every file out of its index, says so, and then removes them from the disk, where a
   // directory standing in the first one's place stops it with nothing written (sixteenth round:
   // the file was taken out of the index). One in a later file's place is passed over, as by Git.
@@ -4681,7 +4691,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
   {
     if !quiet(args) {
       for path in &doomed {
-        out(&[b"rm '".as_slice(), path, b"'\n"].concat());
+        say(path);
       }
     }
     return fatal(128, format!("fatal: git rm: '{}': Is a directory", String::from_utf8_lossy(first)));
@@ -4701,7 +4711,7 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
         staged.remove(path);
       }
       if !quiet(args) {
-        out(&[b"rm '".as_slice(), path, b"'\n"].concat());
+        say(path);
       }
       continue;
     }
@@ -4722,12 +4732,44 @@ fn rm(repo: Repo, args: &[&str]) -> Res<i32> {
       staged.remove(path);
     }
     if !quiet(args) {
-      out(&[b"rm '".as_slice(), path, b"'\n"].concat());
+      say(path);
     }
   }
   repo.set_staged(&staged)?;
   repo.index_written(false)?;
   Ok(0)
+}
+
+/// How many times Git says each of `doomed` as it removes it: once for each entry its index has
+/// of a file a stopped merge left unmerged (the common ancestor's, ours and theirs, where each has
+/// it), when the file was named by a directory above it; once otherwise.
+fn said_as_by_git(
+  repo: &mut Repo,
+  doomed: &[Vec<u8>],
+  by_dir: &std::collections::HashSet<Vec<u8>>,
+) -> Res<std::collections::HashMap<Vec<u8>, usize>> {
+  let mut said = std::collections::HashMap::new();
+  let unmerged: Vec<Vec<u8>> = repo.unmerged().into_iter().filter(|p| by_dir.contains(p) && doomed.contains(p)).collect();
+  let (Some(head), Some((theirs, _))) = (repo.ws.head, repo.merging()) else { return Ok(said) };
+  if unmerged.is_empty() {
+    return Ok(said);
+  }
+  let (ours_all, theirs_all) = (ancestors(&mut repo.store, head)?, ancestors(&mut repo.store, theirs)?);
+  let base = best_common(&mut repo.store, &ours_all, &theirs_all)?.first().copied();
+  let mut roots = vec![root_of(&mut repo.store, &head)?, root_of(&mut repo.store, &theirs)?];
+  if let Some(base) = base {
+    roots.push(root_of(&mut repo.store, &base)?);
+  }
+  for path in unmerged {
+    let mut stages = 0;
+    for root in roots.iter().flatten() {
+      if crate::manifest::lookup(&mut repo.store, *root, &path)?.is_some_and(|e| !e.is_dir()) {
+        stages += 1;
+      }
+    }
+    said.insert(path, stages.max(1));
+  }
+  Ok(said)
 }
 
 fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
@@ -5182,6 +5224,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // none it is left as it is, and where the commit has another, nv does not write over it.
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
+      let (mut checkout_eols, mut written_again): (Option<crate::eol::Eols>, Vec<(Vec<u8>, Entry)>) = (None, Vec::new());
       for (path, state) in &states {
         let (Some(_), None) = (state.head, state.index) else { continue };
         // One the rules leave out is not in the look's answer, and is on disk all the same
@@ -5194,7 +5237,15 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         };
         match at {
           None => let_go.push((path, mode, bytes)),
-          Some(e) if e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes) => {}
+          // The commit's content: Git checks it out all the same, by the rules as they are, which
+          // may write it otherwise (fortieth round: nv left it with LF where Git writes CRLF).
+          Some(e) if e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes) => {
+            let eols =
+              checkout_eols.get_or_insert_with(|| crate::eol::Eols::of_checkout(&repo.ws.root, &repo.store.dir, Default::default()));
+            if mode != MODE_LINK && crate::eol::to_worktree(eols.how(&path), &bytes).is_some_and(|written| written != *bytes) {
+              written_again.push((path, e));
+            }
+          }
           Some(_) => blocking.push(String::from_utf8_lossy(&path).into_owned()),
         }
       }
@@ -5237,6 +5288,11 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         .collect();
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
       let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
+      for (path, entry) in written_again {
+        if !planned.files.iter().any(|(p, ..)| *p == path) {
+          planned.files.push((path, Some((entry.mode, entry.id)), workspace::Becomes::File(entry)));
+        }
+      }
       if let Some(here) = written_where_run(&repo, &planned) {
         return fatal(
           128,

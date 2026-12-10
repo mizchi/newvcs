@@ -7545,13 +7545,19 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       (dir, entry.filter(|entry| entry.mode & 0o170000 == 0o100000).map(|entry| entry.id))
     })
     .collect();
-  let mut eols = if planned.keep_index { Eols::of_worktree(&ws.root) } else { Eols::of_checkout(&ws.root, &ws.store, attributes) };
+  let mut eols = if planned.keep_index {
+    Eols::of_stopped_merge(&ws.root, &ws.store, attributes)
+  } else {
+    Eols::of_checkout(&ws.root, &ws.store, attributes)
+  };
   // What goes, first: a file may be written where a directory of files that go stood.
   let mut order: Vec<&Moved> = planned.files.iter().collect();
   order.sort_by_key(|(_, _, becomes)| matches!(becomes, Becomes::File(_) | Becomes::Bytes(_)));
   let mut kept = Vec::new();
   // Nothing is removed once the first file is written, so a directory seen then is one still.
   let mut ways = Ways::default();
+  // What `nv git` staged over the index, read when a file gone from disk is first removed.
+  let mut gits_index: Option<crate::gitcli::Staged> = None;
   for (path, was, becomes) in order {
     let after = match becomes {
       Becomes::File(entry) => Some((entry.mode, entry.id)),
@@ -7591,7 +7597,19 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
     match becomes {
       Becomes::Gone => {
         if write {
-          unplace(&ws.root, path);
+          // A file gone from disk that Git's index still has is an entry the move takes out, and
+          // the directories it leaves empty go with it, as Git's removal of the entry takes them
+          // (fortieth round: nv left them). One Git's index had let go of is not the move's to
+          // remove, and its directories stay (thirty-eighth round).
+          let in_gits_index = match gits_index.get_or_insert_with(|| crate::gitcli::staged_of(&ws.root)).get(path) {
+            Some(staged) => staged.is_some(),
+            None => index.get(path).is_some(),
+          };
+          if in_gits_index && std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err() {
+            unplace_left(&ws.root, path);
+          } else {
+            unplace(&ws.root, path);
+          }
           ways.forget();
         }
         if !planned.keep_index {

@@ -5832,3 +5832,34 @@ which lines each writer had made as its oracle. Two findings:
   (`a_sync_refuses_a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other`).
   A move is a file of the same content: one edited as it moved is not seen as a move
   (`docs/limitations.md`).
+
+Another reviewer wrote a random tester of `nv git` with a twin directory of plain Git as its
+oracle: about 3,800 seeds and 160,000 steps of edits, line endings and attributes, merges,
+switches, resets, moves and removals, with both outputs, the index and every byte on disk
+compared. Seven findings, each now a case that failed first:
+
+- **`commit -a` and `add <dir>` read the rules of a `.gitattributes` already removed.** Git
+  stages in its index's order, so a removed rules file is out of its index before the files
+  after it are read, while a directory's rules read for an earlier file are kept for the rest of
+  that directory. nv read them all by the rules as they stood before; the commit had another id
+  (case 175). A file whose times leave Git in doubt has its rules read before anything is
+  staged; nv does not follow that ([`docs/git.md`](git.md)).
+- **A conflict the merge cannot settle line by line rewrote ours.** Git leaves a binary or
+  `-merge` file as it is on disk when the merge keeps ours; nv wrote ours back, with the line
+  endings the rules gave it then, or over a removal not staged (case 176).
+- **`checkout` in a merge whose files are all settled was refused**, in `switch`'s words, and a
+  later commit was a merge commit. Git goes, carrying what is staged, and leaves the merge
+  behind. `commit -a` after that, with a file still unmerged, now stages it and commits (case 177).
+- **A file gone from the disk and still in the index left its directories behind** when a
+  switch or `reset --hard` took the entry out: Git removes the directories it empties (case 178).
+- **`reset --hard` left a file the index had let go of with LF** where the commit's content,
+  written by the rules, has CRLF: Git writes it again (case 179).
+- **A merge that stopped on `.gitattributes` itself wrote the files it brought by the rules on
+  disk before the merge.** Git writes the rules file, markers and all, and reads it (case 180).
+- **`rm` of an unmerged file said it once.** Git says it once for each entry its index has of
+  the file where a directory named it, and once where the file was named itself (case 181).
+
+Not followed: `switch` listing a file it had just written as modified, which Git itself does in
+some runs and not others, by the second the file was written in; and the wording of three
+messages on stderr (a failed `mv`, an attribute name Git rejects, line-ending warnings), which
+`docs/limitations.md` already says may differ.
