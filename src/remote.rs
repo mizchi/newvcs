@@ -918,6 +918,9 @@ pub struct Pushed {
   /// the server did not have them (history imported from Git, or taken from another repository),
   /// and a ref begins on a commit the repository has, or on nothing (thirty-second round).
   pub history: usize,
+  /// A ref this push started at the commit the workspace stands on, which the repository had on
+  /// another ref: the workspace made nothing itself, and nothing was given but that commit.
+  pub begun: bool,
   pub synced: Synced,
 }
 
@@ -1192,8 +1195,26 @@ fn push_on(
     Some(oldest) => oldest.parents.first().copied(),
     None => ws.base,
   };
+  let had = match below {
+    Some(base) => server_has(&url, &base)?,
+    None => false,
+  };
+  // A workspace that made nothing itself, on a commit the repository has (on another ref): the ref
+  // begins there, and the push carries that commit alone, which the server has (a review of the
+  // thirty-second round's pull request: nothing went, the catching up that followed found no ref,
+  // and the command said nothing was wrong). A push of a commit the repository has on another ref
+  // starts a ref on it as any other push does.
+  let mut begun = false;
+  if had
+    && chain.is_empty()
+    && let Some(base) = below
+  {
+    chain.push(Commit::load(store, &base)?);
+    history = 1;
+    begun = true;
+  }
   if let Some(base) = below
-    && !server_has(&url, &base)?
+    && !had
   {
     let mut at = Some(base);
     while let Some(id) = at {
@@ -1223,7 +1244,9 @@ fn push_on(
     return Ok(done);
   }
   let own_commits = chain.len() - history;
-  done.history = history;
+  // A commit the repository had is not history it was given.
+  done.history = if begun { 0 } else { history };
+  done.begun = begun;
   // A server takes so many commits in one push (`PUSH_COMMITS_MAX`, `server/src/index.ts`), and
   // a push lands whole: more are made fewer here, by the writer, before anything is sent. The
   // history the workspace stands on is not the writer's to make fewer: what of it does not fit
@@ -1272,7 +1295,7 @@ fn push_on(
   // Every content the history and the push name, here before any of it is sent: a part of the
   // history that lands starts the ref, and a refusal after it would not be one of a push that sent
   // nothing (a review of the thirty-second round's pull request: refused so, the ref had begun).
-  if history > 0 {
+  if history > 0 && !begun {
     for (_, entry) in chain.iter().flat_map(|commit| &commit.changes) {
       let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != MODE_GITLINK) else { continue };
       if !store.contains(&entry.id) && store.get(&entry.id)?.is_none() {
@@ -1303,7 +1326,10 @@ fn push_on(
   done.flattened = merged_lines;
   // The history that does not fit in the push goes ahead of it, from its first commit, a push at
   // a time; the push then stands on the last of them.
-  let ahead = chain.len() - within_a_push(chain.iter().rev(), own_commits);
+  // The push carries one commit at least: history alone whose last commit is past what a part of it
+  // carries goes as that commit alone, last (a review of the thirty-second round's pull request:
+  // all of it went ahead, and the push had nothing left to carry).
+  let ahead = chain.len() - within_a_push(chain.iter().rev(), own_commits).max(1);
   if ahead > 0 {
     let (tip, seq) = send_ahead(store, ws, &url, &name, &chain[..ahead], &mut done)?;
     chain.drain(..ahead);
@@ -1316,7 +1342,15 @@ fn push_on(
     ws.pushed = chain[0].parents.first().copied();
   }
   let seen_before = ws.pushed;
-  let (body, stated) = push_body(store, ws, &url, &chain, &mut done)?;
+  // A commit the repository has names what it has: it goes alone, and a workspace that sees part of
+  // the tree needs nothing of the rest of it.
+  let (body, stated) = if begun {
+    let mut body = Vec::new();
+    frame(&mut body, &chain[0].encode());
+    (body, false)
+  } else {
+    push_body(store, ws, &url, &chain, &mut done)?
+  };
   // From here until an answer is heard, the push may land without this workspace knowing.
   let last = object_id(Kind::Commit, &chain.last().expect("a push carries a commit").encode());
   // And after where it was sent: sent again so, it gets the answer it got, or the one it would.

@@ -5017,6 +5017,59 @@ fn a_push_of_history_from_git_alone_starts_the_ref_with_it() {
   assert!(said.starts_with("nothing to push: `main`") && !said.contains("of history"), "{said}");
 }
 
+/// A review of the thirty-second round's pull request: a Git repository published on a second ref
+/// of a repository that has it on a first. The server had the commit the workspace stands on, so
+/// no history went, and the push caught up with a ref that was not there: it said nothing was
+/// wrong, and the ref was never made.
+#[test]
+fn a_push_of_history_the_repository_has_on_another_ref_starts_the_ref_there() {
+  let Some((root, url)) = shared_file("history-had") else { return };
+  sh(&root.join("repo"), "echo two > b.txt && git add b.txt && git commit -qm second");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w2 && $NV remote w2 {url} other >/dev/null && cd w2 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains(&format!("`other` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was started at the commit this workspace stands on") && !said.contains("nothing to push"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} other fay >/dev/null && cat fay/b.txt && cd fay && $NV git log --format=%H"));
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert_eq!(said, format!("two\n{theirs}"));
+  // Pushed again, there is nothing to push: the ref is at that commit.
+  let (code, said) = script(&root.join("w2"), "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("nothing to push: `other`") && !said.contains("was started"), "{said}");
+}
+
+/// A review of the thirty-second round's pull request: history alone, its last commit past the
+/// 16 MiB of commits a push of history carries (and within the 32 MiB a server takes in one
+/// body). All of it went ahead of the push, which had no commit left to carry, and nv panicked
+/// after the ref had begun.
+#[test]
+fn history_alone_whose_last_commit_is_past_a_part_ends_in_a_push_of_it() {
+  use std::io::Write;
+  let Some((root, url)) = shared_file("history-heavy-last") else { return };
+  // 17,000 paths of 989 bytes: a commit of 17.5 MB.
+  let dirs = format!("{}/{}/{}", "a".repeat(250), "b".repeat(250), "c".repeat(250));
+  let mut stream = Vec::new();
+  write!(stream, "blob\nmark :1\ndata 5\nsame\n\ncommit refs/heads/main\ncommitter c <c@example.com> 1700000000 +0000\ndata 6\nheavy\nfrom refs/heads/main^0\n").unwrap();
+  for i in 0..17_000 {
+    writeln!(stream, "M 100644 :1 {dirs}/{i:05}-{}", "f".repeat(230)).unwrap();
+  }
+  std::fs::write(root.join("heavy.fi"), &stream).unwrap();
+  sh(&root.join("repo"), "git fast-import --quiet < ../heavy.fi && git reset -q --hard && rm ../heavy.fi");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  assert!(said.contains(&format!("`main` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was given the 2 commits of history"), "{said}");
+  let (code, said) = script(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/main"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\"seq\":2"), "{said}");
+  let _ = std::fs::remove_dir_all(&root);
+}
+
 /// History from elsewhere with a merge in it is a line the ref cannot hold as it is: said, nothing
 /// sent; `--flatten` sends it as one line.
 #[test]

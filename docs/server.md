@@ -878,13 +878,25 @@ What the fifteenth round's server reviewer asked to have written down:
   on (`GET commits/<id>`), and where it does not, sends the commits
   below it, with every content they name, in pushes of at most 4,096
   commits, 100,000 paths and 16 MiB of commits (half of a body; a
-  commit says up to 1 MiB), the last of them with its own. A workspace
-  that made no commit of its own (`nv git clone` of a Git repository,
-  to publish it) starts the ref with that history alone, and the ref
-  ends on the commit the workspace stands on. A merge in that history
-  is refused before anything is sent, as any push of a merge is, and
-  `--flatten` sends each as one commit; so is a content of it the store
-  lacks, looked for in every commit before the first push goes. A push
+  commit says up to 1 MiB), the last of them with its own. A commit
+  past 16 MiB by itself (thousands of long paths) goes alone, in a push
+  past 16 MiB of commits: what the server takes in one body (32 MiB)
+  and in one push (100,000 paths) still bounds it, and past those it is
+  refused. A workspace that made no commit of its own (`nv git clone`
+  of a Git repository, to publish it) starts the ref with that history
+  alone, and the ref ends on the commit the workspace stands on; the
+  last push carries one commit of it at least. Where the repository has
+  that commit already (on another ref), nothing of the history goes:
+  the push carries that commit alone, without contents, and the ref
+  starts there. A merge in that history is refused before anything is
+  sent, as any push of a merge is, and `--flatten` sends each as one
+  commit; so is a content the store lacks that a commit names, looked
+  for in every commit before the first push goes. A content below a
+  directory a commit sets whole (a linked directory), which the server
+  may find for itself, is looked for only when the push that carries
+  that commit is made, after the parts before it may have landed: the
+  push stops there, saying the content is not in this store, and once
+  the store has it the push again goes on from where the ref is. A push
   stopped after part of the history landed goes on, the next time, from
   where the ref is: the commits from the one the workspace was made at
   down to the ref are history still, not the workspace's own. `nv push`

@@ -947,7 +947,10 @@
   round): every content every commit of it names, a push of at most 4,096
   commits, 100,000 paths and 16 MiB of commits at a time, the last of
   them with the workspace's own commits (or alone, where the workspace
-  made none). For a history of many years that is what `git push` of it
+  made none, with one commit of it at least). A commit past 16 MiB by
+  itself goes alone, and that push is past 16 MiB of commits; the
+  server's own bounds (32 MiB a body, 100,000 paths a push) still hold
+  it, and past them it is refused. For a history of many years that is what `git push` of it
   to an empty remote is, and it is done once. What does not fit in one
   push goes ahead in pushes of its own, which are not undone if a later
   one fails; the push again goes on from where the ref is. Another
@@ -977,7 +980,16 @@
     and not those of 1 MiB or more that the ref removed before) cannot
     give that history to another repository: the push says which content
     and sends nothing. Nothing fetches an older commit's contents on its
-    own.
+    own. That is looked for before anything is sent only for contents a
+    commit names itself. One below a directory a commit sets whole (a
+    linked directory), which the server may find for itself, is looked
+    for when the push that carries that commit is made: parts of the
+    history before it may have landed and started the ref, and the push
+    stops there. Where the commit is in the history, it says how many
+    commits of history the ref took; where it is one of the workspace's
+    own, after history went ahead, it still says that nothing was sent.
+    Once the store has the content, the push again goes on from where
+    the ref is.
   - A ref begun on history the server was never given before the
     thirty-second round still cannot be taken from the server alone; the
     way on is a store that has that commit's files, as `nv clone` says.

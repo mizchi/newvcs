@@ -5177,7 +5177,8 @@ coordinator, found five things; each is a test that failed first.
   for its size (the server cut the connection), and the same push again was the same push. The
   history now goes in pushes of 16 MiB of commits at most too, the workspace's own commits still
   whole in the last (`history_of_long_commits_goes_in_pushes_a_server_takes`, and
-  `history_goes_in_pushes_the_server_takes` counts the bytes).
+  `history_goes_in_pushes_the_server_takes` counts the bytes). A commit past 16 MiB by itself goes
+  alone, in a push past that: the server's own bounds (a body of 32 MiB, 100,000 paths) hold it.
 - **A push stopped once part of the history landed was not taken up again.** The ref was there,
   so the push again took the rest of the history for the workspace's own commits: thousands of
   them were refused as too many, with advice to squash them, and a few long ones were one push
@@ -5205,3 +5206,23 @@ coordinator, found five things; each is a test that failed first.
   `a_push_of_nothing_to_a_ref_that_is_not_says_so` now has such a workspace start the ref, and
   `a_sync_undone_after_an_empty_one_is_refused_for_what_happened` takes a second writer that never
   synced, as its setup's sync now finds the ref the first writer started.
+
+The reviewer, given the change that fixed these, found two more, each a test that failed first,
+and two places where the documentation said more than the code does.
+
+- **A Git repository published on a second ref of a repository that had it was never published
+  there.** The server had the commit the workspace stood on, so no history went, and the push
+  caught up with a ref that was not there: it said nothing was wrong, and no ref was made. The
+  push now carries that commit alone, without contents, and the ref starts there; a ref already
+  at it is still nothing to push
+  (`a_push_of_history_the_repository_has_on_another_ref_starts_the_ref_there`).
+- **History alone whose last commit was past 16 MiB panicked.** All of it went ahead of the push,
+  as none of it fitted in the last, which then had no commit to carry: nv panicked, after the
+  ref had begun. The last push carries one commit at least
+  (`history_alone_whose_last_commit_is_past_a_part_ends_in_a_push_of_it`: 17,000 paths of 989
+  bytes, a commit of 17.5 MB).
+- **The documentation said every content was looked for before the first part went, and that a
+  part carried 16 MiB of commits at most.** A content below a linked directory is looked for when
+  the push that carries it is made, and a commit past 16 MiB goes alone; both are written down as
+  they are (`docs/server.md`, `docs/limitations.md`), with the message of a workspace's own push
+  that still says nothing was sent after history went ahead of it.

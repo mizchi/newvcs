@@ -1604,7 +1604,7 @@ fn run(args: &[String]) -> Result<()> {
       let landed = done.updated + done.rebased;
       let quiet = args.iter().any(|a| a == "--quiet") && done.synced.conflicts.is_empty();
       // Or only history from elsewhere, where the workspace made nothing itself: the ref is now that.
-      if (landed > 0 || done.found > 0 || done.history > 0) && !quiet {
+      if (landed > 0 || done.found > 0 || done.history > 0 || done.begun) && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
         // Not by a workspace that sees part of the tree, which would fetch what is outside its
@@ -1668,6 +1668,13 @@ fn run(args: &[String]) -> Result<()> {
           if n == 1 { "commit" } else { "commits" }
         );
       }
+      // Or begun at the commit the workspace stands on, which the repository had on another ref.
+      if done.begun && !quiet {
+        println!(
+          "`{}` was started at the commit this workspace stands on, which the repository has on another ref: no commit was made in this workspace",
+          ws.remote_ref.as_deref().unwrap_or("?")
+        );
+      }
       if !done.merged_on_server.is_empty() && !quiet {
         println!("{}", merged_on_server(&done));
       }
@@ -1694,7 +1701,7 @@ fn run(args: &[String]) -> Result<()> {
             ms(started)
           );
         }
-      } else if landed == 0 && done.contents_sent == 0 && done.synced.conflicts.is_empty() && !quiet {
+      } else if landed == 0 && !done.begun && done.contents_sent == 0 && done.synced.conflicts.is_empty() && !quiet {
         // Every commit is on the ref already (dogfooding: "0 file contents sent" read as a failure).
         println!(
           "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",
