@@ -376,7 +376,7 @@ nv push bob
 
 ```
 the push was refused: the ref took 1 commit since this workspace last saw it, and has changes to the same paths: greet.py.
-`nv sync` brings them in and merges them with yours; then push again
+`nv sync` brings them in and merges them with yours where they merge as text, and names any that do not; then push again
 ```
 
 `nv sync` brings in `alice`'s commit and puts `bob`'s on top of it. Where

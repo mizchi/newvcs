@@ -323,7 +323,7 @@ fn cannot_merge(paths: &[String], gone: &[String], unheard: bool) -> String {
     String::new()
   } else {
     format!(
-      "\nThe ref removed {}: what it has there is no file, so making a path what the ref has drops the edit made here to it; to keep the edit, make it again where the ref has the file.",
+      "\nThe ref removed {}: what it has there is no file, so making a path what the ref has drops the edit made here to it, and a commit of yours that changed nothing else is dropped with it, message and all; to keep the edit, make it again where the ref has the file.",
       gone.join(", ")
     )
   };
@@ -1456,7 +1456,7 @@ fn push_on(
         .map(|n| format!(" took {n} {} since this workspace last saw it, and", if n == 1 { "commit" } else { "commits" }))
         .unwrap_or_default();
       return Err(format!(
-        "the push was refused: the ref{behind} has changes to the same paths: {}.\n`nv sync` brings them in and merges them with yours; then push again{}",
+        "the push was refused: the ref{behind} has changes to the same paths: {}.\n`nv sync` brings them in and merges them with yours where they merge as text, and names any that do not; then push again{}",
         paths.join(", "),
         remade.unwrap_or_default()
       ));
@@ -2587,21 +2587,48 @@ fn arrival_done(ws: &Workspace) -> Result<()> {
 /// before it, says of itself: the last one's author and committer, and the lines of all of them
 /// (a summary line each, joined by `; `, the bodies one after another). Under the last one's
 /// message alone, the others' lines were lost (twelfth round: notes `nv publish` had made).
-/// Provisional lines, the runner's, say nothing where there are others.
-fn folded_rest(store: &mut Store, last: Id, count: usize, common: Option<Id>) -> Result<Vec<u8>> {
+/// Provisional lines, the runner's, say nothing where there are others. Only those that changed
+/// a path the one commit has (`has`; `carried` says where a path the ref moved went) are named,
+/// and how many is said: one whose changes came to nothing there is not (mizchi/newvcs#93:
+/// "Explain wrap" named an edit the commit did not have). Where none did, all are.
+fn folded_rest(
+  store: &mut Store,
+  last: Id,
+  count: usize,
+  common: Option<Id>,
+  has: &[Vec<u8>],
+  carried: &std::collections::HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<(Vec<u8>, usize)> {
   let commit = Commit::load(store, &last)?;
   if count <= 1 {
-    return Ok(commit.rest);
+    return Ok((commit.rest, count));
   }
-  let mut messages = Vec::new();
+  let mut all = Vec::new();
   let mut at = Some(last);
-  while let Some(id) = at.filter(|id| Some(*id) != common && messages.len() < count) {
+  while let Some(id) = at.filter(|id| Some(*id) != common && all.len() < count) {
     let c = Commit::load(store, &id)?;
-    let said = String::from_utf8_lossy(&c.rest).into_owned();
-    messages.push(said.split_once("\n\n").map(|(_, m)| m.trim_end().to_string()).unwrap_or_default());
+    let named = c.changes.iter().any(|(path, _)| {
+      let path = carried.get(path).unwrap_or(path);
+      has.iter().any(|kept| paths_conflict(kept, path))
+    });
     at = c.parents.first().copied();
+    all.push((named, c.rest));
   }
-  messages.reverse();
+  all.reverse();
+  if all.iter().any(|(named, _)| *named) {
+    all.retain(|(named, _)| *named);
+  }
+  if let [(_, rest)] = &all[..] {
+    return Ok((rest.clone(), 1));
+  }
+  let named = all.len();
+  let messages: Vec<String> = all
+    .iter()
+    .map(|(_, rest)| {
+      let said = String::from_utf8_lossy(rest).into_owned();
+      said.split_once("\n\n").map(|(_, m)| m.trim_end().to_string()).unwrap_or_default()
+    })
+    .collect();
   let said = String::from_utf8_lossy(&commit.rest).into_owned();
   let head = said.split_once("\n\n").map_or(said.as_str(), |(h, _)| h).to_string();
   let mut subjects: Vec<String> = Vec::new();
@@ -2623,7 +2650,7 @@ fn folded_rest(store: &mut Store, last: Id, count: usize, common: Option<Id>) ->
   if !bodies.is_empty() {
     message = format!("{message}\n\n{}", bodies.join("\n\n"));
   }
-  Ok(format!("{head}\n\n{message}\n").into_bytes())
+  Ok((format!("{head}\n\n{message}\n").into_bytes(), named))
 }
 
 /// Finish an arrival that a killed process left half done. Its files may be
@@ -3137,7 +3164,7 @@ fn arrive_from(
   let _ = mine_since;
   // What the files have become since the last commit made here: kept apart from that commit all
   // the way through. Merged with theirs as if it were committed, it would come out committed.
-  let unpublished = diff_keeping(store, base_root, head_root, &whole)?;
+  let mut unpublished = diff_keeping(store, base_root, head_root, &whole)?;
   // The commits made here and not yet on the ref.
   let still_mine = mine_since - own_landed.map_or(0, |(_, _, count)| count);
   let chain = |_: &mut Store| -> Result<usize> { Ok(still_mine) };
@@ -3217,6 +3244,66 @@ fn arrive_from(
       None => None,
     })
   };
+  // A file the ref moved, and this workspace changed: the change goes where the file went, as
+  // Git's rebase takes it there (mizchi/newvcs#93: refused as text that does not merge, the way
+  // on dropped the edit). A move is a path the ref removed, and the one path it added whose
+  // content is what the removed one had where the two sides last agreed. Only the paths the two
+  // sides changed are looked at, never the tree; a content the ref put under two names, or under
+  // a name this workspace changed too, is no move, and refused as before.
+  // A file removed here, committed or not, is not followed: its removal meets the ref's move as
+  // before, at the name it had.
+  let mut edited: std::collections::HashSet<&[u8]> =
+    published.iter().chain(&unpublished).filter(|(_, now)| file(now).is_some()).map(|(path, _)| path.as_slice()).collect();
+  for (path, now) in published.iter().chain(&unpublished) {
+    if now.is_none() {
+      edited.remove(path.as_slice());
+    }
+  }
+  // The files the ref wrote, by content: looked up once for each file it removed that was edited
+  // here, so that the cost is the ref's changes and this workspace's, not their product.
+  let mut written: std::collections::HashMap<Id, Vec<&Vec<u8>>> = Default::default();
+  if !edited.is_empty() {
+    for (other, entry) in &theirs {
+      if let Some(entry) = file(entry) {
+        written.entry(entry.id).or_default().push(other);
+      }
+    }
+  }
+  let mut moves: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+  for (path, entry) in &theirs {
+    if entry.is_some() || !edited.contains(path.as_slice()) || !in_view(&ws.prefixes, path, false) {
+      continue;
+    }
+    let Some(was) = file(&at(store, merge_base, path)?) else { continue };
+    let mut to = Vec::new();
+    for other in written.get(&was.id).into_iter().flatten() {
+      if at(store, merge_base, other)?.is_none() {
+        to.push(*other);
+      }
+    }
+    if let [to] = to[..]
+      && in_view(&ws.prefixes, to, false)
+      && !published.iter().chain(&unpublished).any(|(mine, _)| paths_conflict(mine, to))
+    {
+      moves.push((path.clone(), to.clone()));
+    }
+  }
+  drop(edited);
+  // Two files of the same content that went to one name: neither is known to be the one moved.
+  let mut taken: std::collections::HashMap<&[u8], usize> = Default::default();
+  for (_, to) in &moves {
+    *taken.entry(to.as_slice()).or_default() += 1;
+  }
+  let carried: std::collections::HashMap<Vec<u8>, Vec<u8>> = moves.iter().filter(|(_, to)| taken[to.as_slice()] == 1).cloned().collect();
+  drop(taken);
+  // Where each carried change came from: what it is merged on is what was there.
+  let came_from: std::collections::HashMap<Vec<u8>, Vec<u8>> = carried.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+  let origin = |path: &[u8]| -> Vec<u8> { came_from.get(path).cloned().unwrap_or_else(|| path.to_vec()) };
+  for (path, _) in published.iter_mut().chain(unpublished.iter_mut()) {
+    if let Some(to) = carried.get(path) {
+      *path = to.clone();
+    }
+  }
   // The contents this store lacks: what is to be written inside the view, and theirs of every
   // file that has to be merged. One request.
   // Nothing too long or too deep for this file system, from where the workspace is, before a
@@ -3384,7 +3471,7 @@ fn arrive_from(
           }
         }
         (Some(ours), Some(their)) => {
-          let was = at(store, merge_base, path)?;
+          let was = at(store, merge_base, &origin(path))?;
           match three_way(store, path, was, ours, their)? {
             Some((text, true, mode)) => {
               merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &text, Some(ours.id))? });
@@ -3467,7 +3554,7 @@ fn arrive_from(
     if *now == new {
       continue;
     }
-    let was = at(store, base_root, path)?;
+    let was = at(store, base_root, &origin(path))?;
     // Finishing an arrival a kill cut short, what cannot be merged was changed since the kill: the
     // arrival began, as no sync begins over a clash, and is finished. The writer's file stands as
     // it is, on top of what arrives, a change not committed, and that is said (twenty-fifth round:
@@ -3536,8 +3623,8 @@ fn arrive_from(
       outcome.insert(path.clone(), Outcome::Both(bytes, mode));
       continue;
     }
-    let (was, their) = (at(store, merge_base, path)?, moved(path).flatten());
-    let ours = file(&at(store, head_root, path)?).or(file(&at(store, base_root, path)?));
+    let (was, their) = (at(store, merge_base, &origin(path))?, moved(path).flatten());
+    let ours = file(&at(store, head_root, &origin(path))?).or(file(&at(store, base_root, &origin(path))?));
     match (ours, their) {
       (Some(ours), Some(their)) => match three_way(store, path, was, ours, their)? {
         Some((text, _, mode)) => {
@@ -3985,12 +4072,19 @@ fn arrive_from(
             let (parent_root, running_root) = (root(store, c.parents.first().copied())?, root(store, Some(prev))?);
             let mut changes = Vec::new();
             let mut left_out = false;
-            for (path, entry) in &c.changes {
+            for (from, entry) in &c.changes {
+              // A change of a file the ref moved is made where the file went.
+              let path = carried.get(from).unwrap_or(from);
               if clashed.contains(path) {
                 left_out = true;
                 continue;
               }
-              let (was_there, now) = (at(store, parent_root, path)?, at(store, running_root, path)?);
+              let (was_there, now) = (at(store, parent_root, from)?, at(store, running_root, path)?);
+              // Where these commits together leave a path as the ref has it, a change one of them
+              // made there that does not merge on the way is not made at all (mizchi/newvcs#93: an
+              // edit of a file the ref removed, then its removal here, folded every commit into
+              // one whose message named the edit).
+              let given_up = !published.iter().any(|(mine, _)| paths_conflict(mine, path));
               let new = if now == was_there {
                 *entry
               } else if now == *entry {
@@ -3999,8 +4093,10 @@ fn arrive_from(
                 match (now, *entry) {
                   (Some(theirs), Some(ours)) => match three_way(store, path, was_there, ours, theirs)? {
                     Some((text, true, mode)) => Some(Entry { mode, id: store.put(Kind::Blob, &text, Some(ours.id))? }),
+                    _ if given_up => continue,
                     _ => return Ok(None),
                   },
+                  _ if given_up => continue,
                   _ => return Ok(None),
                 }
               };
@@ -4056,7 +4152,13 @@ compared
           *made.last().expect("not empty")
         }
         None => {
-          let rest = folded_rest(store, was, still_mine, common)?;
+          let has: Vec<Vec<u8>> = published.iter().map(|(path, _)| path.clone()).chain(unsettled.iter().cloned()).collect();
+          let (rest, named) = folded_rest(store, was, still_mine, common, &has, &carried)?;
+          // Those it does not name are dropped, and said to be, as those whose change the tip has.
+          if still_mine > 1 {
+            done.superseded += still_mine - named;
+            done.folded = named;
+          }
           let id = Commit { parents: vec![tip], rest, changes: published.clone() }.store(store)?;
           root_of(store, &id)?;
           // A commit of this workspace's own, like the one it stands for: logged once it is stored.

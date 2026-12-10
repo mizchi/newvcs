@@ -5502,3 +5502,31 @@ sentence of the documentation that said more than the code does.
 - **The documentation said `nv push` sends a push not heard back from again first.** A sync cut
   short since comes before it, and where finishing that sync leaves a file with both versions,
   nothing is sent until the file is settled. Written down in [Not done](limitations.md).
+
+### The practicality evaluation (thirty-second round)
+
+Five writers on click 8.1.7 through the dev server, 15 real changes, nine runs with nv and nine
+with Git (mizchi/newvcs#93). One writer renamed `_textwrap.py` to `_wrap.py` and pushed; another
+had two commits not pushed, an edit of `util.py` and then one of the old name. It happened in all
+nine runs.
+
+- **A file the ref moved and a commit here edited stopped the sync.** The refused push said the
+  sync would merge; the sync refused, as text that does not merge, and with the edit not
+  committed it named the new name and put nothing there. Git's `pull --rebase` carries the edit
+  to the new name. A sync now does where the ref moved the file without changing it: the edit is
+  made at the new name, in the commit that made it, under its message, and one not committed goes
+  there still not committed (`an_edit_of_a_file_the_ref_moved_goes_to_where_it_moved`,
+  `an_edit_not_committed_of_a_file_the_ref_moved_goes_to_where_it_moved`). A file moved and
+  edited, which Git follows by likeness, is not followed (`docs/limitations.md`).
+- **The way on the refusal named folded an unrelated commit into one that said what it did not
+  do.** The old name removed and committed, the sync put the three commits on the tip as one,
+  "Make util return 2; Explain wrap; Take the ref's removal", which changed `util.py` only. A
+  change that does not merge on the way, at a path the commits together leave as the ref has it,
+  is no longer made, and a commit left with nothing is dropped and said to be: `Make util return
+  2` lands alone, under its own message
+  (`taking_the_ref_s_removal_drops_the_commit_that_edited_the_file_and_keeps_the_others`). Where
+  commits are still made one, the message names only those that changed a path the one commit
+  changes (`commits_folded_into_one_are_named_only_where_the_one_has_what_they_changed`).
+- **The refused push promised a merge.** It now says the sync merges what merges as text and
+  names what does not; the refusal over a file the ref removed says that a commit that changed
+  nothing else is dropped with the edit, message and all.

@@ -2625,13 +2625,15 @@ fn commits_a_sync_makes_one_keep_all_their_lines() {
   assert_eq!(run("bob", "$NV git show --name-only --format= HEAD~1").1.trim(), "f");
   assert_eq!(run("bob", "cat f").1, "bob\n2\n3\n4\nann\n");
   assert!(!said.contains("now one commit"), "{said}");
-  // Where they cannot be put on it one by one (the first clashes with theirs, the second takes
-  // it back), they are one commit as before, under the lines of all of them.
+  // Where they cannot be put on it one by one (the first clashes with theirs, the second makes
+  // the line what theirs has, and changes another), they are one commit as before, under the
+  // lines of all of them. (A first commit the second takes back altogether comes to nothing on
+  // the tip, and is dropped rather than named: mizchi/newvcs#93.)
   run("bob", "$NV push . >/dev/null");
   run("ann", "$NV sync . >/dev/null; perl -pi -e 's/^3$/ann3/' f && $NV commit . 'Ann edits three' >/dev/null && $NV push . >/dev/null");
   let (code, said) = run(
     "bob",
-    "perl -pi -e 's/^3$/bob3/' f && $NV commit . 'Step C' >/dev/null && perl -pi -e 's/^bob3$/3/' f && echo k > k && $NV commit . 'Step D' >/dev/null && $NV push . ; $NV sync .",
+    "perl -pi -e 's/^3$/bob3/' f && $NV commit . 'Step C' >/dev/null && perl -pi -e 's/^bob3$/ann3/; s/^bob$/bob1/' f && echo k > k && $NV commit . 'Step D' >/dev/null && $NV push . ; $NV sync .",
   );
   assert_eq!(code, 0, "{said}");
   assert_eq!(run("bob", "$NV git log -2 --format=%s").1, "Step C; Step D\nAnn edits three\n", "{said}");
@@ -3127,7 +3129,7 @@ fn a_sync_that_folds_says_what_the_settling_completes() {
     &root,
     &format!(
       r##"
-      git init -q -b main src && cd src && printf '1\n2\n3\n' > f && printf 'one\n' > g
+      git init -q -b main src && cd src && printf '1\n2\n3\n4\n5\n6\n7\n' > f && printf 'one\n' > g
       git add -A && git commit -q -m seed && cd ..
       {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
       (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
@@ -3149,10 +3151,16 @@ fn a_sync_that_folds_says_what_the_settling_completes() {
     );
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
   };
-  run("ann", "printf '1\\n2\\nann\\n' > f && echo 'one by ann' > g && $NV commit . 'Ann' >/dev/null && $NV push . >/dev/null");
+  // The first commit's line 1 does not merge with Ann's by itself, and the second's does: the two
+  // are one. (A first commit undone by the second altogether comes to nothing on the tip, and is
+  // dropped rather than named: mizchi/newvcs#93.)
+  run(
+    "ann",
+    "printf 'ann\\n2\\n3\\n4\\n5\\n6\\n7\\n' > f && echo 'one by ann' > g && $NV commit . 'Ann' >/dev/null && $NV push . >/dev/null",
+  );
   run(
     "bob",
-    "printf '1\\n2\\nbob\\n' > f && $NV commit . 'Bob tries' >/dev/null && printf '1\\n2\\n3\\n' > f && echo 'one by bob' > g && echo h > h && $NV commit . 'Bob instead' >/dev/null",
+    "printf 'bob\\n2\\n3\\n4\\n5\\n6\\n7\\n' > f && $NV commit . 'Bob tries' >/dev/null && printf 'ann\\n2\\n3\\n4\\n5\\n6\\nbob\\n' > f && echo 'one by bob' > g && echo h > h && $NV commit . 'Bob instead' >/dev/null",
   );
   let (code, said) = run("bob", "$NV push . ; $NV sync .");
   assert_eq!(code, 1, "{said}");
@@ -7452,8 +7460,98 @@ fn a_settling_that_joins_two_commits_says_so() {
 fn a_sync_refused_over_a_file_the_ref_moved_says_where_it_went() {
   // The twenty-seventh round's dogfooding: a file renamed on the ref and edited here was refused as
   // "cannot be merged as text", and "make those paths what the ref has" did not say that the ref
-  // has no file there, so that taking its side drops the edit.
+  // has no file there, so that taking its side drops the edit. A move to one name is followed
+  // since mizchi/newvcs#93; a file the ref put under two names is not one move, and is refused.
   let Some((root, url)) = shared_file("moved-edited") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("notes.txt", "one\ntwo\nthree\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  std::fs::remove_file(ann.dir.join("notes.txt")).unwrap();
+  ann.write("docs/notes.txt", "one\ntwo\nthree\n");
+  ann.write("old/notes.txt", "one\ntwo\nthree\n");
+  ann.commit("move notes");
+  ann.push().unwrap();
+  bob.write("notes.txt", "one\ntwo, bob's\nthree\n");
+  let why = bob.sync().unwrap_err();
+  assert!(why.contains("cannot be merged as text: notes.txt"), "{why}");
+  assert!(why.contains("The ref removed notes.txt (moved to docs/notes.txt, old/notes.txt)"), "{why}");
+  assert!(why.contains("drops the edit"), "{why}");
+}
+
+/// The subject line and the paths of each commit this workspace has not pushed, oldest first.
+fn pending_said(peer: &mut Peer) -> Vec<(String, Vec<String>)> {
+  let chain = workspace::pending(&mut peer.store, &peer.ws).unwrap();
+  chain
+    .iter()
+    .map(|(_, c)| {
+      let said = String::from_utf8_lossy(&c.rest).into_owned();
+      let subject = said.split_once("\n\n").map(|(_, m)| m.lines().next().unwrap_or_default().to_string()).unwrap_or_default();
+      (subject, c.changes.iter().map(|(p, _)| String::from_utf8_lossy(p).into_owned()).collect())
+    })
+    .collect()
+}
+
+const WRAP: &str = "import textwrap\n\n\ndef wrap(s, width):\n    return textwrap.wrap(s, width)\n";
+const WRAP_EXPLAINED: &str =
+  "import textwrap\n\n\n# Wrap at width, never past it.\ndef wrap(s, width):\n    return textwrap.wrap(s, width)\n";
+
+/// Two writers on a small package; bob has two commits not pushed, one of `pkg/util.py` and then
+/// one of `pkg/_textwrap.py`.
+fn package_with_two_commits_unpushed(name: &str) -> Option<(Peer, Peer)> {
+  let (root, url) = shared_file(name)?;
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("pkg/_textwrap.py", WRAP);
+  ann.write("pkg/__init__.py", "from ._textwrap import wrap\n");
+  ann.write("pkg/util.py", "def util():\n    return 1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  bob.write("pkg/util.py", "def util():\n    return 2\n");
+  bob.commit("Make util return 2");
+  bob.write("pkg/_textwrap.py", WRAP_EXPLAINED);
+  bob.commit("Explain wrap");
+  Some((ann, bob))
+}
+
+#[test]
+fn an_edit_of_a_file_the_ref_moved_goes_to_where_it_moved() {
+  // mizchi/newvcs#93: a file renamed on the ref and edited in a commit here was refused as "cannot
+  // be merged as text", after a refused push had said the sync would merge; the way on that the
+  // refusal named folded an unrelated commit into one whose message named an edit not in it.
+  // Git's rebase carries the edit to the new name, and so does a sync.
+  let Some((mut ann, mut bob)) = package_with_two_commits_unpushed("moved-carried") else { return };
+  std::fs::remove_file(ann.dir.join("pkg/_textwrap.py")).unwrap();
+  ann.write("pkg/_wrap.py", WRAP);
+  ann.write("pkg/__init__.py", "from ._wrap import wrap\n");
+  ann.commit("Rename _textwrap to _wrap");
+  ann.push().unwrap();
+  let why = bob.push().unwrap_err();
+  assert!(why.contains("the push was refused") && !why.contains("merges them with yours;"), "{why}");
+  let done = bob.sync().unwrap();
+  assert_eq!((done.folded, done.superseded), (0, 0), "{done:?}");
+  assert_eq!(bob.read("pkg/_wrap.py").as_deref(), Some(WRAP_EXPLAINED));
+  assert_eq!(bob.read("pkg/_textwrap.py"), None);
+  assert_eq!(bob.read("pkg/__init__.py").as_deref(), Some("from ._wrap import wrap\n"));
+  assert_eq!(
+    pending_said(&mut bob),
+    vec![
+      ("Make util return 2".to_string(), vec!["pkg/util.py".to_string()]),
+      ("Explain wrap".to_string(), vec!["pkg/_wrap.py".to_string()])
+    ]
+  );
+  bob.push().unwrap();
+  ann.sync().unwrap();
+  assert_eq!(ann.read("pkg/_wrap.py").as_deref(), Some(WRAP_EXPLAINED));
+  assert_eq!(ann.read("pkg/util.py").as_deref(), Some("def util():\n    return 2\n"));
+}
+
+#[test]
+fn an_edit_not_committed_of_a_file_the_ref_moved_goes_to_where_it_moved() {
+  // mizchi/newvcs#93: with the edit not committed, the refusal named where the file went "and
+  // still put nothing there". It is carried there, still not committed.
+  let Some((root, url)) = shared_file("moved-uncommitted") else { return };
   let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
   ann.write("notes.txt", "one\ntwo\nthree\n");
   ann.commit("start");
@@ -7464,10 +7562,91 @@ fn a_sync_refused_over_a_file_the_ref_moved_says_where_it_went() {
   ann.commit("move notes");
   ann.push().unwrap();
   bob.write("notes.txt", "one\ntwo, bob's\nthree\n");
+  bob.sync().unwrap();
+  assert_eq!(bob.read("docs/notes.txt").as_deref(), Some("one\ntwo, bob's\nthree\n"));
+  assert_eq!(bob.read("notes.txt"), None);
+  assert_eq!(bob.ws.base, bob.ws.pushed, "nothing was committed");
+  bob.commit("bob's two");
+  assert_eq!(pending_said(&mut bob), vec![("bob's two".to_string(), vec!["docs/notes.txt".to_string()])]);
+}
+
+#[test]
+fn taking_the_ref_s_removal_drops_the_commit_that_edited_the_file_and_keeps_the_others() {
+  // mizchi/newvcs#93: following the refusal's way on (make the path what the ref has, commit,
+  // sync) put the three commits on the ref's tip as one, "Make util return 2; Explain wrap; Take
+  // the ref's removal", which changed `pkg/util.py` only. Each commit keeps its own message, and
+  // one that comes to nothing on the tip is dropped, and said to be.
+  let Some((mut ann, mut bob)) = package_with_two_commits_unpushed("removed-taken") else { return };
+  std::fs::remove_file(ann.dir.join("pkg/_textwrap.py")).unwrap();
+  ann.write("pkg/__init__.py", "def wrap(s, width):\n    return [s]\n");
+  ann.commit("Drop _textwrap");
+  ann.push().unwrap();
   let why = bob.sync().unwrap_err();
-  assert!(why.contains("cannot be merged as text: notes.txt"), "{why}");
-  assert!(why.contains("The ref removed notes.txt (moved to docs/notes.txt)"), "{why}");
-  assert!(why.contains("drops the edit"), "{why}");
+  assert!(why.contains("cannot be merged as text: pkg/_textwrap.py") && why.contains("The ref removed pkg/_textwrap.py:"), "{why}");
+  std::fs::remove_file(bob.dir.join("pkg/_textwrap.py")).unwrap();
+  bob.commit("Take the ref's removal");
+  let done = bob.sync().unwrap();
+  assert_eq!((done.folded, done.superseded), (0, 2), "{done:?}");
+  assert_eq!(pending_said(&mut bob), vec![("Make util return 2".to_string(), vec!["pkg/util.py".to_string()])]);
+}
+
+/// mizchi/newvcs#93: a sync that takes edits to where the ref moved their file, killed at each
+/// point of its arrival, is finished by the next with the same result: the committed edit in its
+/// commit at the new name, the edit not committed on top of it, and nothing left at the old name.
+#[test]
+fn a_sync_carrying_edits_to_a_moved_file_killed_on_the_way_is_finished() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for at in ["arrive-noted", "arrive-removed", "arrive-written", "arrive-head"] {
+    let (root, run) = two_writers(&format!("moved-killed-{at}"));
+    assert_eq!(run("w1", "$NV git mv a.txt moved.txt && $NV git commit -qm move && $NV git push -q").0, 0);
+    let mine = "echo y > b.txt && $NV commit . 'B b' >/dev/null && perl -pi -e 's/^2$/two/' a.txt && $NV commit . 'B two' >/dev/null";
+    assert_eq!(run("w2", &format!("{mine} && perl -pi -e 's/^5$/five/' a.txt")).0, 0);
+    run("w2", &format!("NV_DIE_AT={at} $NV sync . >/dev/null 2>&1; true"));
+    let (code, said) = run("w2", "$NV sync .");
+    assert_eq!(code, 0, "{at}: {said}");
+    assert!(!root.join("w2/.nv/arriving").exists(), "{at}");
+    assert_eq!(std::fs::read_to_string(root.join("w2/moved.txt")).unwrap(), "1\ntwo\n3\n4\nfive\n6\n", "{at}");
+    assert!(!root.join("w2/a.txt").exists(), "{at}");
+    assert_eq!(run("w2", "$NV git log --format=%s -3").1, "B two\nB b\nmove\n", "{at}");
+    assert_eq!(run("w2", "$NV git show --format= --name-only HEAD").1, "moved.txt\n", "{at}");
+    assert_eq!(
+      run("w2", "$NV git diff").1.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).collect::<Vec<_>>(),
+      ["+five"],
+      "{at}"
+    );
+  }
+}
+
+#[test]
+fn commits_folded_into_one_are_named_only_where_the_one_has_what_they_changed() {
+  // mizchi/newvcs#93: commits put on the tip as one are named in its message; one whose changes
+  // came to nothing there (a file added and removed again) is not named in it.
+  let Some((root, url)) = shared_file("folded-named") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  bob.sync().unwrap();
+  replace_line(&ann, "shared.txt", 5, "ann's five");
+  ann.commit("ann's");
+  ann.push().unwrap();
+  bob.write("a.txt", "two\n");
+  bob.commit("B a");
+  // The first does not merge with the ref's on its own, and the second makes it: they are one.
+  replace_line(&bob, "shared.txt", 5, "bob's five");
+  bob.commit("B five");
+  replace_line(&bob, "shared.txt", 5, "ann's five");
+  replace_line(&bob, "shared.txt", 10, "bob's ten");
+  bob.commit("B ten");
+  bob.write("tmp.txt", "scratch\n");
+  bob.commit("B scratch");
+  std::fs::remove_file(bob.dir.join("tmp.txt")).unwrap();
+  bob.commit("B no scratch");
+  let done = bob.sync().unwrap();
+  assert_eq!((done.folded, done.superseded), (3, 2), "{done:?}");
+  let said = pending_said(&mut bob);
+  assert_eq!(said.len(), 1, "{said:?}");
+  assert_eq!(said[0].0, "B a; B five; B ten", "{said:?}");
 }
 
 #[test]

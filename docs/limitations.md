@@ -607,16 +607,34 @@
   then; where its version does not merge clean, it is one commit with the
   one after it, under the lines of both. While such a commit waits, the
   settling cannot be made a commit of its own (`nv commit <dir>
-  <message>` is refused and says to give no message). Where none of this
-  can be (a commit clashes with the ref on the way though the commits
-  together do not; a directory set whole), they are one commit,
-  under the lines of all of them (their summary lines joined by `; `, their
-  bodies one after another), and the sync says so. The model in
+  <message>` is refused and says to give no message). A change that does
+  not merge on the way, at a path the commits together leave as the ref
+  has it (an edit of a file the ref removed, removed here since), is not
+  made; a commit left with nothing is dropped, and said to be. Where none
+  of this can be (a commit clashes with the ref on the way though the
+  commits together do not; a directory set whole), they are one commit,
+  under the lines of those of them that changed a path it changes (their
+  summary lines joined by `; `, their bodies one after another), and the
+  sync says so; one whose changes came to nothing on the tip is not named,
+  and is said to be dropped. The model in
   `formal/sync` folds them always: it does not cover the commits put on the
-  tip one by one.
+  tip one by one, nor a file the ref moved.
+- A sync follows a file the ref moved only where the ref did not change it
+  (mizchi/newvcs#93): the content at the new name has to be exactly what
+  the old name had where the two sides last agreed, and no other name the
+  ref added may have it. Git's rebase also follows a file moved and edited
+  (50% alike by default, as `diffcore-delta` measures it); nv refuses that
+  as before, a file the ref removed and edited here. gitoxide's measure is
+  not borrowed: it is private to `gix-diff`'s rewrite tracker, which wants
+  Git's object ids and a store of its own to read from. Nor is a move made
+  here followed: a file renamed in this workspace and edited on the ref
+  clashes at the old name, where Git's rebase takes the ref's edit to the
+  new one. A file the ref put under two names is refused, and both named.
 - The server compares paths. Two changes to different functions of one file
   need a sync and a second push from one of the writers; the merge is the
-  client's. A push that was refused stays on the server as a row nobody
+  client's. Nor does it follow a move: a push that edits a file the ref
+  moved is refused at the old path, and the sync makes the edit at the
+  new one. A push that was refused stays on the server as a row nobody
   reads or removes.
 - A ref has to be started from history its writers share. The server knows
   the ref's own commits and the one before the first; a workspace on
