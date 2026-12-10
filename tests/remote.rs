@@ -8763,7 +8763,7 @@ fn a_pushed_commit_made_again_is_merged_on_what_was_pushed() {
   assert_eq!(run("w1", "$NV git reset -q --soft HEAD~1 && $NV git commit -qm 'w1, again, again'").0, 0);
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("the ref already has the changes they made"), "{said}");
+  assert!(said.contains("are dropped") && said.contains("the ref already has"), "{said}");
   assert_eq!(run("w1", "$NV git log -1 --format=%s && $NV status .").1.lines().next(), Some("w1, again"));
 }
 
