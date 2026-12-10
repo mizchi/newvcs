@@ -8516,3 +8516,74 @@ fn a_clone_of_one_directory_fetches_nothing_else_and_pushes_from_there() {
   let (code, said) = script(&root, &format!("$NV clone {url} main bad ../x; said=$?; test ! -e bad && exit $said"));
   assert_eq!(code, 2, "{said}");
 }
+
+/// The thirty-second round's practicality evaluation (mizchi/newvcs#95): `nv git fetch` said
+/// "origin/main is at" nv's id, where `push` and `nv git log origin/main` give Git's. A fetch names
+/// the ref's tip, and where it was, by Git's id, as a push does.
+#[test]
+fn a_fetch_names_the_tip_by_git_s_id_as_a_push_does() {
+  let Some((root, url)) = shared_file("fetch-git-id") else { return };
+  std::fs::create_dir_all(root.join("ann")).unwrap();
+  let (code, said) = script(
+    &root.join("ann"),
+    &format!(
+      "$NV git init -q -b main . && echo a > a.txt && $NV commit . one >/dev/null && $NV remote . {url} main >/dev/null && $NV push . 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} main bob >/dev/null && cd bob && $NV git rev-parse HEAD | cut -c1-7"));
+  assert_eq!(code, 0, "{said}");
+  let was = said.trim().to_string();
+  let (code, said) = script(
+    &root.join("ann"),
+    "echo b >> a.txt && $NV commit . two >/dev/null && $NV push . >/dev/null 2>&1 && $NV git rev-parse HEAD | cut -c1-7",
+  );
+  assert_eq!(code, 0, "{said}");
+  let tip = said.trim().to_string();
+  let (code, said) = script(&root.join("bob"), "$NV git fetch");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains(&format!("origin/main is at {tip} (was {was})")), "{said}");
+  let (code, said) = script(&root.join("bob"), "$NV git fetch");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains(&format!("origin/main is at {tip}, as it was")), "{said}");
+}
+
+/// Dogfooding (mizchi/newvcs#95): a pushed commit made again with a line of it changed was refused,
+/// as it should be, with "`nv sync` takes the ref's back, and drops what of yours it already has";
+/// the sync then put the commit's own line against its new version, both between markers. What a
+/// workspace published is its own: a file it changed again after pushing is merged on what it
+/// pushed, so its newer version stands, beside what someone else changed since; a file its new
+/// commit did not touch keeps what was pushed. And a commit made again as it was is dropped.
+#[test]
+fn a_pushed_commit_made_again_is_merged_on_what_was_pushed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remade-own");
+  // w1 pushes a change to two files, then makes the commit again with one line of a.txt changed.
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/two/' a.txt && echo y > b.txt && $NV git commit -qam w1 && $NV push . >/dev/null").0, 0);
+  // Someone else changes another line of a.txt after it.
+  assert_eq!(
+    run("w2", "$NV sync . >/dev/null && perl -pi -e 's/^6$/six by w2/' a.txt && $NV git commit -qam w2 && $NV push . >/dev/null").0,
+    0
+  );
+  assert_eq!(
+    run("w1", "$NV git reset -q --soft HEAD~1 && echo x > b.txt && perl -pi -e 's/^two$/TWO/' a.txt && $NV git commit -qam 'w1, again'").0,
+    0
+  );
+  let (code, said) = run("w1", "$NV push .");
+  assert_eq!(code, 2, "{said}");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "cat a.txt b.txt").1, "1\nTWO\n3\n4\n5\nsix by w2\ny\n", "{said}");
+  let (code, said) = run("w1", "$NV push . && $NV git log --format=%s");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("w1, again\nw2\nw1\ninit\n"), "{said}");
+  // Made again as it was: nothing of it is left to put on the ref.
+  assert_eq!(run("w1", "$NV git reset -q --soft HEAD~1 && $NV git commit -qm 'w1, again, again'").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("the ref already has the changes they made"), "{said}");
+  assert_eq!(run("w1", "$NV git log -1 --format=%s && $NV status .").1.lines().next(), Some("w1, again"));
+}

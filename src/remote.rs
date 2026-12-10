@@ -1442,7 +1442,7 @@ fn push_on(
           said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
         });
         format!(
-          "\nThe ref is at {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back, and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
+          "\nThe ref is at {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what was changed again (a file changed again is merged on what was pushed, so its newer version stands), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
           // Beside Git, by the id Git has for it.
           crate::git::git_id_of(store, &pushed).map_or_else(|_| hex(&pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
           subject.unwrap_or_default()
@@ -3042,7 +3042,7 @@ fn arrive_from(
   // killed after it landed): the ref's commits since the common point, in order, that are these
   // commits again (the same message, the same changes) on whatever the server put them on. The
   // last of them is where the two agree now, and only what came after is this workspace's to merge.
-  let (mine_since, own_landed) = {
+  let (mine_since, own_landed, refs) = {
     let walk = |store: &mut Store, from: Option<Id>| -> Result<Vec<Id>> {
       let mut out = Vec::new();
       let mut at = from;
@@ -3085,7 +3085,7 @@ fn arrive_from(
       }
       break;
     }
-    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)))
+    (mine.len(), matched.map(|(own, on_ref)| (own, on_ref, count)), refs)
   };
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.
@@ -3102,6 +3102,30 @@ fn arrive_from(
   // common point: a line it changed again (or back) after them is its change, not a match for
   // theirs. Where they changed a file, nobody else did before they landed, or they would not
   // have; where they did not, what they left is what the old common point had.
+  // Commits this workspace made, pushed, and then made again (an amend, a reset and a commit),
+  // as the first the ref took since where the two agree: what they changed is this workspace's
+  // own, and a file its commits made again changed too is merged on what was pushed, so that its
+  // newer version stands (mizchi/newvcs#95: an amended line was put against its pushed version,
+  // both between markers). A file the commits made again did not touch keeps what was pushed:
+  // nothing is taken back that was not changed again. Only commits this workspace's log says it
+  // made count; what anyone else changed is merged as it always is.
+  let mut remade = false;
+  if own_landed.is_none() && ws.base != common && !refs.is_empty() {
+    let made_here: std::collections::HashSet<String> =
+      ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+    let pushed = refs.iter().take_while(|id| made_here.contains(&hex(*id))).count();
+    if pushed > 0 {
+      let pushed_root = root(store, Some(refs[pushed - 1]))?;
+      let made_again: std::collections::HashSet<Vec<u8>> =
+        diff_keeping(store, from, base_root, &whole)?.into_iter().map(|(path, _)| path).collect();
+      let changed_again: Vec<Change> =
+        diff_keeping(store, from, pushed_root, &whole)?.into_iter().filter(|(path, _)| made_again.contains(path)).collect();
+      if !changed_again.is_empty() {
+        published_from = Some(crate::manifest::apply(store, from, &changed_again)?);
+      }
+      remade = true;
+    }
+  }
   let merge_base = published_from.unwrap_or(from);
   // And what the ref did is taken from there too: the changes of the landed commits are not
   // theirs, and what the ref did to a file those commits added is (twenty-fifth round: `d/z.txt`,
@@ -3118,7 +3142,12 @@ fn arrive_from(
   let still_mine = mine_since - own_landed.map_or(0, |(_, _, count)| count);
   let chain = |_: &mut Store| -> Result<usize> { Ok(still_mine) };
   if published.is_empty() && ws.base != common && Some(tip) != ws.base {
-    done.cancelled = chain(store)?;
+    // Made again as they were pushed, they are the ref's already.
+    if remade {
+      done.superseded = chain(store)?;
+    } else {
+      done.cancelled = chain(store)?;
+    }
   }
   // What the ref has that this workspace published is this workspace's own work, landed: not a
   // change of theirs.

@@ -3450,3 +3450,21 @@ fn a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it() {
   assert_eq!(ok(&ws, "cat f"), "2");
   assert_eq!(ok(&ws, "$NV status ."), "");
 }
+
+/// The thirty-second round's practicality evaluation (mizchi/newvcs#95): `nv checkout <store>
+/// main` of a workspace's store was refused, its ref being `heads/main`, though the guide names
+/// branches so. A name that is not a ref is looked for as a tag, then as a branch, in the order
+/// Git looks; a name that is none of them is still refused, and nothing is made.
+#[test]
+fn a_branch_or_tag_is_checked_out_by_its_short_name() {
+  let dir = workspace("checkout-short-name");
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam second && $NV git tag v1 HEAD~1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store main ../agent-short-main >/dev/null && cat ../agent-short-main/a.txt"), "a2");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store v1 ../agent-short-tag >/dev/null && cat ../agent-short-tag/a.txt"), "a1");
+  let (code, said) = code_of(&dir, "$NV checkout .nv/store nothing ../agent-short-none 2>&1; test ! -e ../agent-short-none");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("unknown revision `nothing`"), "{said}");
+  for left in ["agent-short-main", "agent-short-tag"] {
+    let _ = std::fs::remove_dir_all(dir.join("..").join(left));
+  }
+}

@@ -513,7 +513,15 @@ fn run(args: &[String]) -> Result<()> {
     }
     "checkout" => {
       let mut store = Store::open(Path::new(arg(1)?))?;
-      let commit = store.resolve(arg(2)?).ok_or_else(|| unknown_revision(&store, &args[2]))?;
+      // A name that is not a ref is a tag's, then a branch's, as Git looks (the thirty-second
+      // round's practicality evaluation: `main` of a workspace's store, whose ref is `heads/main`,
+      // was refused).
+      let named = arg(2)?;
+      let commit = store
+        .resolve(named)
+        .or_else(|| store.read_ref(&format!("tags/{named}")))
+        .or_else(|| store.read_ref(&format!("heads/{named}")))
+        .ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       // Checked out by a branch's name, not by `HEAD` or an id: `nv remote` puts it on that branch
@@ -1825,7 +1833,20 @@ fn run(args: &[String]) -> Result<()> {
       let (mut ws, mut store) = opened(arg(1)?)?;
       let done = remote::fetch(&mut store, &mut ws)?;
       let name = ws.remote_ref.clone().unwrap_or_default();
-      let short = |id: &Option<newvcs::Id>| id.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string());
+      // Named by Git's id, as a push names the tip and `nv git log origin/<ref>` shows it (the
+      // thirty-second round's practicality evaluation: nv's id was said, which nothing of Git's
+      // takes). Its contents are fetched for it as a push fetches them; a view, which would fetch
+      // what is outside it to say an id, says nv's and that it is nv's.
+      if ws.prefixes.is_empty() && done.tip.is_some() && !newvcs::colocated::shared(&ws.root) {
+        let _ = remote::fetch_for_export(&mut store, &ws);
+      }
+      let mut short = |id: &Option<newvcs::Id>| match id {
+        None => "nothing".to_string(),
+        Some(id) => match newvcs::git::git_id_of(&mut store, id) {
+          Ok(oid) => hex(&oid)[..7].to_string(),
+          Err(_) => format!("{} (nv's id)", &hex(id)[..12]),
+        },
+      };
       if done.tip == done.was && !args.iter().any(|a| a == "--quiet") {
         println!("nothing new on `{name}`: origin/{name} is at {}, as it was", short(&done.tip));
       } else if !args.iter().any(|a| a == "--quiet") && newvcs::colocated::shared(&ws.root) {
@@ -1838,15 +1859,14 @@ fn run(args: &[String]) -> Result<()> {
           None => "nothing".to_string(),
         };
         println!(
-          "fetched {commits} of `{name}`: its tip is {} (Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
-          short(&done.tip)
+          "fetched {commits} of `{name}`: its tip is {} (nv's id; Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
+          done.tip.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string())
         );
       } else if !args.iter().any(|a| a == "--quiet") {
         let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
+        let (tip, was) = (short(&done.tip), short(&done.was));
         println!(
-          "fetched {commits} of `{name}`: origin/{name} is at {} (was {}); nothing on disk changed, `nv sync` puts the workspace on it",
-          short(&done.tip),
-          short(&done.was)
+          "fetched {commits} of `{name}`: origin/{name} is at {tip} (was {was}); nothing on disk changed, `nv sync` puts the workspace on it"
         );
       }
     }

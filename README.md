@@ -66,7 +66,7 @@ nv import <git-repo> <store> [rev] [max]   import history, checking each commit 
 nv verify <store>                          recompute every Git commit id from the store alone
 nv mirror <store> <dir>                    keep a second copy of the store: append what it appended since
 nv recover <store> <dir>                   put back from that copy what was cut from the store
-nv checkout <store> <rev> <dir> [prefix…]  a workspace of the given path prefixes (all, if none)
+nv checkout <store> <rev> <dir> [prefix…]  a workspace of the given path prefixes (all, if none); <rev> is an id, a tag or a branch
 nv fork <dir> <new-dir>                    clone a workspace copy-on-write, build output included
 
 nv status <dir> [--unrecorded]             what is not committed, recorded or not
