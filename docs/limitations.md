@@ -111,6 +111,14 @@
   takes the workspace off the commits made after it was set back. They leave `nv pending`;
   the restore names each of them and the state that goes back to them, files and all. It is
   not refused: going back to what one marked is what was asked, and nothing is lost by it.
+- Beside Git, `restore pushed` brings Git along to the ref as last seen, and restoring the
+  state it set aside does not bring Git back: Git stays on the pushed commit, and the commits
+  set aside come back as their files only, uncommitted on top of it. Where Git is is Git's to
+  say, and nv moves it only to where the ref is. The commits are still Git's (`git reflog`
+  names them, `HEAD@{1}` right after `restore pushed`): `git reset --soft <commit>` once the
+  state is restored, or `git reset --hard <commit>` in its place, stands on them again. Where
+  one of them was made again in place of a commit already pushed, the restore of that state is
+  refused as one from before Git moved, and the same `git reset` is the way back.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case do not

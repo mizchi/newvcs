@@ -8938,6 +8938,13 @@ fn a_pushed_commit_made_again_without_a_file_is_refused_until_synced() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("which this workspace pushed and has since made again"), "{said}");
   assert!(run("w1", "test ! -e secret").0 == 0, "nothing was written back: {said}");
+  // Refused, the workspace still knows the ref has what it pushed: a second push is refused too,
+  // and `origin/main` is where it was (thirty-fifth round: the refusal took the ref back to the
+  // commit below, and the second push landed on the tip it had made again).
+  let (code, said) = run("w1", "$NV push .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("which this workspace pushed and has since made again"), "{said}");
+  assert_eq!(run("w1", "$NV git log -1 --format=%s origin/main").1, "add secret\n");
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("taken back") && said.contains("secret"), "{said}");
@@ -9005,5 +9012,58 @@ fn beside_git_a_held_commit_settled_to_the_ref_s_version_has_a_way_on() {
     assert_eq!(code, 0, "{said}");
     let (code, said) = script(&root.join("d"), "git log --format=%s && git status --short");
     assert_eq!((code, said.as_str()), (0, format!("{}c 2\nfirst\n", if after.is_empty() { "" } else { "d a\n" }).as_str()), "{said}");
+  }
+}
+
+/// Thirty-fifth round: a fork shares a commit its parent made and had not pushed. The parent put it
+/// on a newer tip (a sync that merged a file) and pushed it; the fork, meanwhile, committed the
+/// removal of a file that commit added. The fork's sync dropped both commits as "what they come to
+/// ... the ref already has", and the file came back on disk and stayed on the ref. What the fork
+/// committed after the shared commit is its own, and is put on the ref's.
+#[test]
+fn a_fork_s_commit_after_one_its_parent_rebuilt_and_pushed_is_kept() {
+  let Some((root, url)) = shared_file("fork-rebuilt-later") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "printf '1\\n-\\n-\\n2\\n-\\n-\\n3\\n' > s0 && $NV git init -q -b main p && cp s0 p/s && echo k > p/k && $NV commit p init >/dev/null \
+     && $NV remote p {url} main >/dev/null && $NV push p >/dev/null 2>&1 && $NV clone {url} main b >/dev/null \
+     && echo x > p/x && sed -i 's/^1$/P1/' p/s && echo k2 > p/k && $NV commit p 'add x, edit s and k' >/dev/null \
+     && sed -i 's/^3$/B3/' b/s && $NV commit b 'b edits s' >/dev/null && $NV push b >/dev/null 2>&1 \
+     && $NV fork p f >/dev/null && $NV sync p >/dev/null 2>&1 \
+     && rm f/x && echo k > f/k && $NV commit f 'remove x, take k back' >/dev/null && $NV push p >/dev/null 2>&1"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync f");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("are dropped"), "{said}");
+  assert_eq!(run("ls f").1, "k\ns\n", "{said}");
+  assert_eq!(run("cat f/k").1, "k\n", "{said}");
+  assert_eq!(run("cat f/s").1, "P1\n-\n-\n2\n-\n-\nB3\n", "{said}");
+  let (code, said) = run("$NV push f");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run(&format!("$NV clone {url} main r >/dev/null && ls r && cat r/k"));
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "k\ns\nk\n");
+}
+
+/// Thirty-fifth round: in a view of `d1`, an edit committed to a file the ref moved out of the
+/// view was refused as "The ref removed d1/x", with no word of where it went, while the same edit
+/// not committed was told "(moved to d2/x)". Both say where the file went.
+#[test]
+fn in_a_view_a_committed_edit_of_a_file_moved_out_is_told_where_it_went() {
+  let Some((root, url)) = shared_file("view-moved-out") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main w && mkdir w/d1 w/d2 && printf '1\\n2\\n3\\n4\\n5\\n' > w/d1/x && echo s > w/d2/s \
+     && $NV commit w init >/dev/null && $NV remote w {url} main >/dev/null && $NV push w >/dev/null 2>&1 \
+     && $NV clone {url} main v d1 >/dev/null && $NV clone {url} main v2 d1 >/dev/null \
+     && $NV git -C w mv d1/x d2/x && $NV commit w 'move x to d2' >/dev/null && $NV push w >/dev/null 2>&1 \
+     && sed -i 's/^3$/V3/' v/d1/x && $NV commit v 'v edits x' >/dev/null && sed -i 's/^3$/V3/' v2/d1/x"
+  ));
+  assert_eq!(code, 0, "{said}");
+  for dir in ["v", "v2"] {
+    let (code, said) = run(&format!("$NV sync {dir}"));
+    assert_ne!(code, 0, "{said}");
+    assert!(said.contains("d1/x (moved to d2/x)"), "{dir}: {said}");
   }
 }

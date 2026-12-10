@@ -1162,6 +1162,18 @@ fn push_on(
   let unheard = workspace::unheard_push(ws);
   // What the workspace last heard the ref was at, before it asks where it stands.
   let heard_at = ws.pushed;
+  // A commit this workspace pushed and has since made again is not pushed on top of itself: where
+  // the commit made again touches no path of what the ref took, the server would put it on the
+  // tip, and what it took back would stay there (thirty-fourth round, F5: a file amended out came
+  // back on disk and on the ref). The sync takes it back, and names it; nothing is sent. Refused
+  // before the workspace asks where it stands: asked, the place found is the commit below the one
+  // made again, and kept, it had the next push land on the ref's tip after all (thirty-fifth
+  // round).
+  if unheard.is_none()
+    && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)
+  {
+    return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &pushed)));
+  }
   if unheard.is_some() {
     (ws.pushed, ws.seq) = (None, 0);
   }
@@ -1242,16 +1254,6 @@ fn push_on(
       ask_again(store, ws, &url, &name, false, &mut done)?;
     }
     return Ok(done);
-  }
-  // A commit this workspace pushed and has since made again is not pushed on top of itself: where
-  // the commit made again touches no path of what the ref took, the server would put it on the
-  // tip, and what it took back would stay there (thirty-fourth round, F5: a file amended out came
-  // back on disk and on the ref). The sync takes it back, and names it; nothing is sent.
-  if known
-    && unheard.is_none()
-    && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)
-  {
-    return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &pushed)));
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
@@ -3029,6 +3031,63 @@ fn settled_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<b
     };
     differing.push((base, sent.id, made.id));
   }
+  keeps_lines(store, url, differing)
+}
+
+/// Whether `landed` is `own` as a sync puts it on a newer tip and its writer pushed it: the same
+/// header and message; each change of `own` either made as it was, merged with what the newer
+/// tip had there (every line `own` added there still in it), or left out where the tip had it
+/// already. A workspace forked before its parent did so holds the commit as it was made
+/// (thirty-fifth round: the fork merged its own later commits on the old common point, took the
+/// file the commit added and that a later one removed for one the ref added, and dropped them).
+fn replayed_from(store: &mut Store, url: &str, own: &Id, landed: &Id) -> Result<bool> {
+  let (own, landed) = (Commit::load(store, own)?, Commit::load(store, landed)?);
+  if crate::commit::unsigned(&own.rest) != crate::commit::unsigned(&landed.rest) || landed.changes.len() > own.changes.len() {
+    return Ok(false);
+  }
+  let below = |store: &mut Store, commit: &Commit| match commit.parents.first() {
+    Some(parent) => root_of(store, parent),
+    None => Ok(None),
+  };
+  let (own_below, landed_below) = (below(store, &own)?, below(store, &landed)?);
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    Ok(match root {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    })
+  };
+  let file = |e: &Option<Entry>| e.filter(|e| e.mode & MODE_KIND == MODE_FILE);
+  let mut differing: Differing = Vec::new();
+  let mut made = landed.changes.iter().peekable();
+  for (path, sent) in &own.changes {
+    match made.peek() {
+      Some((other, entry)) if other == path => {
+        let entry = *entry;
+        made.next();
+        if entry == *sent {
+          continue;
+        }
+        let (Some(sent), Some(entry)) = (file(sent), file(&entry)) else { return Ok(false) };
+        let base = file(&at(store, own_below, path)?).map(|e| e.id);
+        differing.push((base, sent.id, entry.id));
+      }
+      // Not made: the newer tip had it so already.
+      _ => {
+        if at(store, landed_below, path)? != *sent {
+          return Ok(false);
+        }
+      }
+    }
+  }
+  if made.next().is_some() {
+    return Ok(false);
+  }
+  keeps_lines(store, url, differing)
+}
+
+/// Whether each of these contents, as made again, still has every line the first added to what
+/// was below it, and has what it took out no more often than it was.
+fn keeps_lines(store: &mut Store, url: &str, differing: Differing) -> Result<bool> {
   let mut missing: Vec<(Id, Option<Id>)> = Vec::new();
   for (base, sent, made) in &differing {
     for id in base.iter().chain([sent, made]) {
@@ -3178,6 +3237,7 @@ fn arrive_from(
               differ_only_by_union(store, landed_with, &changes, &wanted.1)? && merged_from(store, url, own, &candidate)?
             })
             || settled_from(store, url, own, &candidate)?
+            || replayed_from(store, url, own, &candidate)?
         } {
           matched = Some((*own, candidate));
           count += 1;
@@ -3734,15 +3794,15 @@ fn arrive_from(
       if !theirs.iter().any(|(other, entry)| other == bytes && entry.is_none()) {
         continue;
       }
-      let was = match at(store, base_root, bytes)? {
-        Some(entry) => Some(entry),
-        None => at(store, merge_base, bytes)?,
-      };
+      // What it was where the two last agreed, or, where it was not there, as committed here: a
+      // file the ref moved has that content where it went, not the one a commit here edited it to
+      // (thirty-fifth round: an edit committed in a view was told the file was removed, and not
+      // where it went).
+      let was: Vec<Entry> =
+        [at(store, merge_base, bytes)?, at(store, base_root, bytes)?].into_iter().flatten().filter(|e| !e.is_dir()).collect();
       let to: Vec<String> = theirs
         .iter()
-        .filter(|(other, entry)| {
-          other != bytes && was.is_some_and(|was| !was.is_dir()) && entry.is_some_and(|e| Some(e.id) == was.map(|w| w.id))
-        })
+        .filter(|(other, entry)| other != bytes && entry.is_some_and(|e| was.iter().any(|w| w.id == e.id)))
         .map(|(other, _)| name(other))
         .collect();
       gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });

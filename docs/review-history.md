@@ -5603,3 +5603,36 @@ files and of every workspace agreeing with a fresh clone at the end. 434 seeds; 
   The index of a view now learns nothing outside it, and a reset that keeps the files and would
   move anything outside the view is refused, exit 125, nothing moved; a hard reset is done
   (`in_a_view_a_reset_never_takes_what_is_outside_it_for_gone`, `docs/limitations.md`).
+
+## The thirty-fifth round
+
+A reviewer given the build of the thirty-fourth round wrote a random tester of its own (writers
+without Git, beside Git, in views and in forks, against a model of each writer's committed and
+uncommitted lines), and turned what it found into scripts. Four findings, each reproduced.
+
+- **A refused push took the workspace's view of the ref backwards, and the next push landed.**
+  The refusal of a pushed commit made again (thirty-fourth round) came after the workspace had
+  asked where it stands; asked, it found the commit below the one made again, and kept it. A
+  second `nv push` then passed the refusal, and the commit made again landed on the one it was
+  made in place of, the file it took out still on the ref; `restore pushed` and `since pushed`
+  went to the commit below too. The refusal now comes before the workspace asks, and nothing
+  of what it knows moves (`a_pushed_commit_made_again_without_a_file_is_refused_until_synced`).
+- **A fork's commits after one its parent rebuilt and pushed were dropped.** Forked while its
+  parent held an unpushed commit, the fork removed a file that commit added, and took back an
+  edit of it, and committed. The parent's sync put the commit on a newer tip, merging a file,
+  and pushed it. The fork's sync did not know the commit on the ref for the one it held, merged
+  its commits on the point before both, and dropped them as what the ref already had: the file
+  came back on disk and stayed on the ref. A commit the ref has with the same header and
+  message, each change made as it was, merged with what the tip had there (every line it added
+  still there), or left out where the tip had it already, is now known for the one the
+  workspace holds, and what came after it is put on the ref
+  (`a_fork_s_commit_after_one_its_parent_rebuilt_and_pushed_is_kept`).
+- **Beside Git, a state `restore pushed` set aside came back without its commits.** Git stays
+  on the pushed commit, and the commits come back as uncommitted changes, or the restore is
+  refused where one of them was made again in place of a pushed one. Not changed: where Git
+  stands is Git's to say. Written down, with the `git reset` that goes back
+  (`docs/limitations.md`).
+- **In a view, a committed edit of a file the ref moved out of the view was told "removed".**
+  The same edit uncommitted was told where the file went. Where it went is found from what the
+  file was where the two last agreed as well as from what was committed here
+  (`in_a_view_a_committed_edit_of_a_file_moved_out_is_told_where_it_went`).
