@@ -8824,3 +8824,18 @@ fn a_local_branch_is_not_pushed_to_the_ref_the_workspace_publishes_from() {
     assert!(said.contains(&format!("`experiment-{dir}` on {url} is now at {}", &tip[4..11])), "{dir}: {said}");
   }
 }
+
+/// Beside Git, the same with Git's own amend: what the amend changed again stands, as a commit on
+/// top of the one the ref has, and nothing is between markers (mizchi/newvcs#95).
+#[test]
+fn a_pushed_commit_amended_with_git_is_synced_on_what_was_pushed() {
+  let Some((root, url)) = shared_file("amended-synced") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && sed 's/^line 2$/two/' shared.txt > s && mv s shared.txt && $NV commit . two >/dev/null && $NV push . >/dev/null && sed 's/^two$/TWO/' shared.txt > s && mv s shared.txt && git commit -q -a --amend --no-edit && $NV reconcile . >/dev/null && $NV sync . && $NV push . >/dev/null && sed -n 2p shared.txt && git log --format=%s && git status --porcelain"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\nTWO\ntwo\ntwo\nfirst\n") && !said.contains("<<<<<<<"), "{said}");
+}
