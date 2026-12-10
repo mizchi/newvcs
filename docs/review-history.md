@@ -5812,3 +5812,23 @@ matched the twin's, and no command hung. Two findings:
 CI found case 173 of the round before flaky: a second that began between `git add` and the
 writing of Git's index left Git trusting the file's time where nv looked at it again. The case
 now gives the file a time after the index's, so that both look again.
+
+## The fortieth round
+
+A reviewer wrote a random tester of many writers against the dev server: workspaces sharing a
+ref, each committing, syncing, pushing and restoring, with some commands killed, and a model of
+which lines each writer had made as its oracle. Two findings:
+
+- **A sync killed while it wrote a file with both versions left the file empty or cut short.**
+  The sync that finished the arrival took that file for the writer's own edit, and the line the
+  workspace had committed was gone. The file is written under a temporary name and renamed into
+  place, as every other file is
+  (`a_sync_killed_while_it_writes_both_versions_leaves_no_file_half_written`).
+- **A sync merged a file moved on one side and removed, or moved elsewhere, on the other.** A
+  removal here was taken for the ref's own once the ref had moved the file, and dropped; a
+  removal on the ref met by a move here, or two moves, kept one side. Git's rebase stops there,
+  and `nv git merge` already refused; a sync now refuses too, with nothing touched, naming the
+  path and what each side did
+  (`a_sync_refuses_a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other`).
+  A move is a file of the same content: one edited as it moved is not seen as a move
+  (`docs/limitations.md`).

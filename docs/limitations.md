@@ -124,6 +124,10 @@
   writer's directory or link stands, on top of what arrived, and is shown as a change not
   committed; the sync does not name it, and a commit of it takes the ref's change to the file
   with the file.
+- A sync sees a move only where the file kept its content. A file the ref moved and edited in
+  one commit, where a commit here removed it, is taken as the ref's removal and a new file: the
+  sync goes on, the file under its new name, where Git's rebase stops on a rename/delete. The
+  removal made here is kept at the old name, but the new name is not removed.
 - The model in `formal/sync` is checked for two writers, one file of two lines and a ref of
   three commits. A bug that needs more than that is not ruled out by it.
 - Two writers who each add a file whose names differ only in case do not
