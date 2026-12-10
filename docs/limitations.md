@@ -376,7 +376,14 @@
   segment) stays with it and is worked out again by the next, which costs
   each such look what the snapshots since the last commit changed
   (thirty-first round: the first `nv status` after a snapshot appended
-  its trees to `objects.seg` and `roots.map`). The one exception is what
+  its trees to `objects.seg` and `roots.map`; thirty-second round: after
+  a snapshot back to a state seen before, whose trees the store had, it
+  still appended the state's root to `roots.map`). `nv git status`,
+  `nv git diff` and Git's other looks, said where no Git is beside the
+  workspace, are not among them: to answer in Git's terms they set the
+  snapshots aside (`folded`), which moves where the workspace stands, and
+  write the trees they work out, as a command that records does. Beside
+  Git, `nv git` is Git, and writes nothing of nv's. The one exception is what
   is taken in from elsewhere: `since`, which builds on where the
   workspace stands, takes Git's commits in where Git moved, as every
   command that builds does, and writes them as it goes, every few
@@ -686,8 +693,18 @@
   `publish`, `export`, `link`, `unlink`, `links --update` and `rebuild`
   refuse. The paths nv cannot have are Git's alone: nv does not record
   an edit to one, `nv commit` does not publish it (Git's `git commit -a`
-  would), and a restore leaves it as it is. A new file of such a name
-  that Git does not have stops a snapshot, as anywhere. A state recorded
+  would), and a restore leaves it as it is. So is a file of such a name
+  that Git has in its index and not in its commit (staged again by a
+  `git reset --soft` of the commit that added it): nv records nothing of
+  it, never writes or removes it, `nv commit` leaves it staged, and
+  `nv status` says so (thirty-second round: snapshot, mark, commit and
+  restore refused it as a new file, and the watcher ended, while
+  `nv check` said "in step"). Telling it apart costs a look one
+  `git ls-files` of those paths, and only a look that finds one. A new
+  file of such a name that Git does not have (taken out of Git with
+  `git rm --cached`) stops a snapshot, as anywhere, until it is renamed,
+  removed or left out by a rule; `nv status` says so, and `nv check`,
+  which looks at no file, does not. A state recorded
   before Git went to that commit is somewhere to go, as any is, only
   once Git is back where the state stood. Following Git while standing
   costs one `git merge-base` and one `git diff-tree` of the two
@@ -875,7 +892,15 @@
     nv's change back out, as it would after Git itself was killed at that
     point: the files say nv's change and the index the commit before it.
     Not fixed: nothing of nv's may write Git's index before a commit
-    exists, nor wrap Git's commit to stay alive with it.
+    exists, nor wrap Git's commit to stay alive with it. Until the lock
+    is gone, `nv check` and `nv status` say it is there, whether Git made
+    the commit (and which) or the command was killed before any was made,
+    and that `nv reconcile .` takes it away; `nv reconcile` says that it
+    removed it (thirty-second round: `check` spoke of nv's commit where
+    none was made, `status` said nothing, and `reconcile` only "in
+    step"). Where Git made the commit, telling which costs a look at
+    HEAD's log since the publishing began, in `check` and `status` alike,
+    and only while such a lock is there.
   - A commit a pre-commit hook makes from the index nv handed Git, of
     nothing but nv's paths as the files are, is nv's commit, under the
     hook's message, also when nv was killed while the hook ran: the next

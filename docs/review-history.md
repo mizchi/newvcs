@@ -5312,3 +5312,61 @@ a push not heard back from says how many of its commits are that history; sent a
 server has it, the history goes no more (the server knows a push sent again by its last commit),
 and only the workspace's own commits are counted
 (`a_push_sent_again_after_a_sync_says_it_pushed`, now also on the contents sent).
+
+### Beside Git (thirty-second round)
+
+One reviewer, beside Git, with a random tester (35,920 steps in 361 episodes, kills by SIGKILL,
+SIGTERM and SIGINT) whose oracles are a twin directory where only Git is used and a model of what
+`nv commit` makes (mizchi/newvcs#90). Raw Git behaved as in the twin in every comparison, and
+nothing committed by either side was lost. Of three findings, three are fixed, each with a test
+that failed first (`tests/colocated.rs`); what was given up is written down in
+[Not done](limitations.md) and in [Git](git.md).
+
+- **A look appended to `roots.map` at a state seen before.** After a snapshot that brought the
+  files back to a state the store had (the commit's, or an earlier snapshot's), the first
+  `nv status`, `nv status --unrecorded` or `nv since . base` appended 65 bytes to
+  `.nv/store/roots.map`, beside Git and with none: the state's trees were in the store, so
+  nothing waited to be written with its root, and the root went straight to the file, past what
+  the thirty-first round made a look keep to itself. A root a look works out now waits with the
+  rest of what it worked out, and is written only where the look takes something in from Git
+  (`a_command_that_only_looks_leaves_the_store_byte_for_byte_at_a_state_seen_before`, beside Git
+  and with no Git beside it). With no Git beside the workspace, `nv git status` and `nv git diff`
+  are not looks: they set the snapshots aside, which moves where the workspace stands, and write
+  the trees they work out; the limitations now say so.
+- **A name nv refuses, staged in Git's index, stopped every command that records.** After
+  `git reset --soft HEAD~1` of a commit that added `d/.NV` (or a 1,025-byte path), the file was
+  staged; snapshot, mark, commit and restore refused it as a new file, the watcher ended as it
+  started, and `nv check` said "in step". Git has it, in its index, so it is Git's, as the paths
+  of a commit nv stands on have been since the thirty-first round: a look that finds such a name
+  beside Git asks `git ls-files` of those paths alone and leaves out the ones Git's index has. nv
+  records nothing of them, never writes or removes them, `nv commit` leaves them staged, and
+  `nv status` says so; Git's commit of one is then stood on as before
+  (`a_name_nv_cannot_have_staged_in_git_is_left_to_git`, for `.NV` in a subdirectory and for a
+  1,025-byte path, each followed by a snapshot, a mark, a restore, the watcher, `nv commit`,
+  Git's commit of the file, and its removal with `git rm --cached` and `--amend`). A file of
+  such a name that Git does not have, as after `git rm --cached` and `--amend`, is still refused
+  where it would be recorded; `nv status` now says so and how to get past it. `nv check`, which
+  looks at no file, does not.
+- **What was said after `nv commit` was killed while it prepared.** `nv check` said that
+  `nv reconcile` brings Git's index up to nv's commit, where no commit was made; `nv status` said
+  nothing of the lock on Git's index, though Git refused every write until it was gone; and
+  `nv reconcile` removed it and said only "in step". `check` and `status` now say the lock is
+  there, whether Git made the commit (and which) or none was made, and that `nv reconcile .`
+  takes it away; `reconcile` says it removed it, and what of the commit
+  (`what_a_killed_commit_left_is_said_as_it_is`).
+- **`nv check` said "in step" while a restore cut short stopped all recording.** Found by the
+  reviewer's tester run on the fixes: a restore cut by SIGTERM, and every snapshot, mark, commit
+  and other restore was refused until it was finished, as designed and as `nv status` said,
+  while `nv check` said only "in step". It now says what was cut short and what finishes it
+  (`check_says_what_was_cut_short`).
+
+The reviewer's tester was run on the fixes: 300 episodes (29,239 steps) with its model as given,
+and 120 more (11,927 steps) with its model of `nv commit` told that a name nv refuses, staged in
+Git's index, is Git's and no reason to refuse. Every episode that ended in a finding was looked
+at: the model's refusal for such a staged name (11, each one passing on replay with the model
+told); a lock a killed `nv commit` left taken away by the next snapshot or reconcile, which the
+tester counts as a change to Git (2); and refusals of `nv commit` the model does not have, each
+written down where it is made, and the same on 1b44e46 where they replay: a removal staged by the user with the
+file still on disk (3), a path staged where a file became a directory (1), a restore cut short
+(1, which gave the `check` change above), and a file Git's index has staged in part (1). Raw Git
+behaved as in the twin in every comparison.

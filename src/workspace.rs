@@ -2168,6 +2168,11 @@ pub struct Looked {
   /// A look that left the index unsaved found it not yet noted as about this directory
   /// (`index.root`): noted by `note_place` where the caller writes what it found.
   pub unnoted: bool,
+  /// Beside Git, files whose name no tree of nv's may have that Git's index has (staged after a
+  /// `git reset --soft`): Git's, left out of what was found (`colocated::in_gits_index`).
+  pub left_to_git: Vec<Vec<u8>>,
+  /// Beside Git, the other files found of such a name: what a snapshot refuses, for a look to say.
+  pub unnameable: Vec<Vec<u8>>,
 }
 
 /// Why what is at a path is not known.
@@ -3386,6 +3391,26 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, 
     && let Some(left_out) = crate::colocated::left_out_of_git(ws)
   {
     out.retain(|(path, _, _)| !left_out.contains(path));
+  }
+  // Nor is a file of such a name that Git's index has, staged and not committed (thirty-second
+  // round: after a `git reset --soft` of the commit that added `d/.NV`, every command that records
+  // refused it as a new file). It is Git's, as the paths of a commit nv stands on are: left out of
+  // what nv records, never written or removed by nv, and left staged when nv publishes. Git is
+  // asked only where such a name was found; a new file of one that Git does not have is still
+  // refused where it would be recorded.
+  // Where Git cannot say, none is: recording refuses them, as it would anywhere.
+  let beside_git = !out.is_empty() && crate::colocated::shared(&ws.root);
+  let unnameable: Vec<Vec<u8>> = out
+    .iter()
+    .filter(|_| beside_git)
+    .filter(|(path, new, _)| crate::manifest::unrecordable(path, new.as_ref().map(|(mode, _)| *mode)).is_some())
+    .map(|(path, _, _)| path.clone())
+    .collect();
+  if !unnameable.is_empty() {
+    // Only the paths asked about: a pathspec names what is below it too.
+    let gits = crate::colocated::in_gits_index(&ws.root, &unnameable).unwrap_or_default();
+    (looked.left_to_git, looked.unnameable) = unnameable.into_iter().partition(|path| gits.contains(path));
+    out.retain(|(path, _, _)| !looked.left_to_git.contains(path));
   }
   if !refreshed.is_empty() {
     outlived_notes(ws, refreshed.iter().map(|(path, now, _)| (path.as_slice(), now.entry.id)));

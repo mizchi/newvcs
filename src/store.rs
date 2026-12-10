@@ -1235,8 +1235,12 @@ impl Store {
     record.extend_from_slice(&commit);
     record.push(root.is_some() as u8);
     record.extend_from_slice(&root.unwrap_or([0; 32]));
-    // Not before the tree it names is in the segment: another process reads this file.
-    if self.pending.is_empty() {
+    // Not before the tree it names is in the segment: another process reads this file. In a
+    // process that only looks, kept to itself with what else it worked out, even where the tree
+    // was in the store already (thirty-second round: at a state seen before, nothing waited with
+    // the root, and the first `nv status` appended it to `roots.map`).
+    let kept = ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in;
+    if self.pending.is_empty() && !kept {
       self.roots_log.write_all(&record).map_err(|e| format!("cannot write the roots map: {e}"))
     } else {
       self.pending_roots.extend_from_slice(&record);
