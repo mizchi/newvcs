@@ -2030,6 +2030,8 @@ pub struct Synced {
   /// Files a commit this workspace pushed changed, and that commits made again in its place took
   /// back: taken back on the ref too.
   pub taken_back: Vec<String>,
+  /// Files removed since a sync was cut short that the ref changed: put back as the ref has them.
+  pub put_back: Vec<String>,
 }
 
 impl Synced {
@@ -2058,6 +2060,7 @@ impl Synced {
     all.stood_over.extend(self.stood_over);
     all.stood_over_removed.extend(self.stood_over_removed);
     all.taken_back.extend(self.taken_back);
+    all.put_back.extend(self.put_back);
     all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
     all
   }
@@ -3712,7 +3715,18 @@ fn arrive_from(
         // Where the ref removed it, taking the ref's is removing it: `restore` would put back the
         // index and leave the file (a review of the pull request).
         match new {
-          None => done.stood_over_removed.push(name(path)),
+          // Moved, where it went is said (thirty-sixth round: in a view, told only that the ref
+          // removed it, the writer committed it back beside where it went).
+          None => {
+            let to: Vec<String> = theirs
+              .iter()
+              .filter(|(other, entry)| {
+                other != path && was.is_some_and(|w| !w.is_dir()) && entry.is_some_and(|e| Some(e.id) == was.map(|w| w.id))
+              })
+              .map(|(other, _)| name(other))
+              .collect();
+            done.stood_over_removed.push(if to.is_empty() { name(path) } else { format!("{} (moved to {})", name(path), to.join(", ")) })
+          }
           Some(_) => done.stood_over.push(name(path)),
         }
       } else {
@@ -4072,6 +4086,19 @@ fn arrive_from(
                 None => index.remove(&path),
               }
               done.conflicts.push(name(&path));
+            }
+            // Removed here since the kill, and changed by the ref: the ref's version is put back,
+            // and named. Not cut short, the same removal is refused as a clash; taken for the
+            // writer's word, the next commit took another writer's change off the ref, and nothing
+            // said so (thirty-sixth round). Removing it again is the writer's, knowing what it holds.
+            None if ours.is_none() && wanted.is_some_and(|w| Some(w) != on_disk && w.mode != crate::manifest::MODE_LINK) => {
+              let entry = wanted.expect("some");
+              placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+              note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
+              if Some(entry) != new {
+                pending.push((path.clone(), Some(entry)));
+              }
+              done.put_back.push(name(&path));
             }
             // Removed on one side and written on the other, or not text: the file as the writer
             // left it, a change of the workspace's own on top of what arrives.

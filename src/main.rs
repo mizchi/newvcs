@@ -1372,6 +1372,13 @@ fn run(args: &[String]) -> Result<()> {
               hex(&id)
             );
           }
+          if let Some(id) = done.began_with {
+            println!(
+              "it was cut short and finished after files were edited: that state is the edits on top of what it had written, and what it was asked to set aside is {} (`nv since <dir> {}` lists it)",
+              hex(&id),
+              &hex(&id)[..12]
+            );
+          }
           done
         }
         _ => {
@@ -2147,6 +2154,12 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.cancelled
     ));
   }
+  if !s.put_back.is_empty() {
+    text.push_str(&format!(
+      "\nremoved here since the sync was cut short, and changed on the ref: {}. Put back as the ref has it: remove it again to remove it, with what the ref brought",
+      s.put_back.join(", ")
+    ));
+  }
   if !s.taken_back.is_empty() {
     text.push_str(&format!(
       "\ntaken back on the ref, as the commits made again in place of ones pushed take them back: {} (`nv restore <dir> before-sync` goes back to before this sync)",
@@ -2180,7 +2193,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if !s.stood_over_removed.is_empty() {
     text.push_str(&format!(
-      "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal",
+      "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal; one moved is kept where it went, and an edit of it is made again there",
       s.stood_over_removed.join(", ")
     ));
   }

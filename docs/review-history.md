@@ -5636,3 +5636,31 @@ uncommitted lines), and turned what it found into scripts. Four findings, each r
   The same edit uncommitted was told where the file went. Where it went is found from what the
   file was where the two last agreed as well as from what was committed here
   (`in_a_view_a_committed_edit_of_a_file_moved_out_is_told_where_it_went`).
+
+## The thirty-sixth round
+
+A reviewer wrote a random tester of three to five writers on one ref (without Git, beside Git,
+views, and forks of each), weighted towards kills mid-command followed by edits, removals and
+renames before anything finished what was cut short, against a model of each writer's lines.
+820 seeds: about 4,000 pushes, 1,100 clashes, 1,560 kills, 4,800 renames, 1,100 forks. No
+panic, no "is not in the store", no exit code outside those documented, `nv verify` never
+failed. Four findings, each reproduced.
+
+- **A file removed while a sync was cut short took the ref's edit of it off the ref.** Killed
+  before it wrote the ref's version, the sync was finished after the writer removed or renamed
+  the file; the removal was taken for the writer's word, nothing was said, and the next commit
+  and push removed another writer's line. Not cut short, the same removal is refused as a clash.
+  The ref's version is now put back, and named; removing it again is the writer's to do
+  (`a_file_removed_while_a_sync_is_cut_short_is_put_back_as_the_ref_has_it_and_named`).
+- **Beside Git, a file settled to the ref's version in a held commit with more in it had no way
+  on.** The commit advised was refused by Git as empty, every time. A file settled to what the
+  held commit has already needs nothing more of it, and the push goes
+  (`beside_git_a_file_settled_to_what_its_held_commit_has_needs_no_commit`).
+- **A setting aside finished after an edit named a state without what it set aside.** The state
+  named had the edit made after the kill on top of what had been written; the uncommitted edit it
+  was asked to set aside was only in the state below it. Both are named
+  (`a_setting_aside_finished_after_an_edit_names_what_it_set_aside_too`).
+- **In a view, an edit made while a sync was cut short, of a file the ref moved out of the
+  view, was told the file was removed.** Where it went is said, and that an edit of a file moved
+  is made again where it went
+  (`in_a_view_an_edit_made_while_a_sync_was_cut_short_is_told_where_its_file_went`).

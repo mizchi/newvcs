@@ -9067,3 +9067,96 @@ fn in_a_view_a_committed_edit_of_a_file_moved_out_is_told_where_it_went() {
     assert!(said.contains("d1/x (moved to d2/x)"), "{dir}: {said}");
   }
 }
+
+/// Thirty-sixth round: a sync cut short before it wrote the ref's version of a file, and the file
+/// then removed (or moved away) by the writer: the sync that finished it took the removal for the
+/// writer's word, said nothing, and the next commit and push took another writer's line off the
+/// ref. Not cut short, the same removal is refused as a clash. The ref's version is put back, and
+/// named: removing it again is the writer's to do, knowing what it holds.
+#[test]
+fn a_file_removed_while_a_sync_is_cut_short_is_put_back_as_the_ref_has_it_and_named() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for how in ["rm a.txt", "mv a.txt moved.txt"] {
+    let (_root, run) = two_writers(&format!("removed-cut-short-{}", how.len()));
+    assert_eq!(run("w1", "perl -pi -e 's/^6$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+    run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+    assert_eq!(run("w2", how).0, 0);
+    let (code, said) = run("w2", "$NV sync .");
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("a.txt"), "{how}: {said}");
+    assert!(run("w2", "cat a.txt").1.contains("W1"), "{how}: {said}");
+    run("w2", "$NV commit . mine >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+    let (code, text) = run("w1", "$NV sync . >/dev/null && cat a.txt");
+    assert_eq!(code, 0, "{how}: {text}");
+    assert!(text.contains("W1"), "{how}: {text}");
+  }
+}
+
+/// Thirty-sixth round: beside Git, a commit a sync held a file out of, with something else in it
+/// and a commit after it, and the file settled to the ref's version: the push advised a commit Git
+/// refused as empty, every time, and only undoing the sync went on. A file settled to what the
+/// held commit has already needs nothing more of it: the push goes, the commit as it is.
+#[test]
+fn beside_git_a_file_settled_to_what_its_held_commit_has_needs_no_commit() {
+  for (name, after) in [("settled-held-head", ""), ("settled-held-under", " && echo z >> b2 && git add b2 && git commit -qm 'd b2'")] {
+    let Some((root, url)) = shared_file(name) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && perl -pi -e 's/^line 2$/C/' shared.txt && git commit -qam 'c 2' && $NV push . >/dev/null && cd ../d && perl -pi -e 's/^line 2$/D/' shared.txt && echo d >> a.txt && git commit -qam 'd 2'{after} && $NV sync . >/dev/null; cp ../c/shared.txt . && git add shared.txt && $NV push . 2>&1"
+      ),
+    );
+    assert_eq!(code, 0, "{name}: {said}");
+    let (code, said) = script(&root.join("d"), "git log --format=%s && git status --short && grep -c C shared.txt && tail -1 a.txt");
+    let expected = format!("{}d 2\nc 2\nfirst\n1\nd\n", if after.is_empty() { "" } else { "d b2\n" });
+    assert_eq!((code, said.as_str()), (0, expected.as_str()), "{name}: {said}");
+  }
+}
+
+/// Thirty-sixth round: in a view of `d`, a sync cut short while the ref moved `d/f` out of the
+/// view, and `d/f` edited before it was finished: the finishing sync said the ref removed it, and
+/// advised a commit, which put the whole file back beside where it went. Where it went is said.
+#[test]
+fn in_a_view_an_edit_made_while_a_sync_was_cut_short_is_told_where_its_file_went() {
+  let Some((root, url)) = shared_file("view-cut-moved-out") else { return };
+  let run = |line: &str| script(&root, line);
+  let (code, said) = run(&format!(
+    "$NV git init -q -b main w && mkdir w/d w/e && printf '1\\n2\\n3\\n' > w/d/f && echo g > w/e/g \
+     && $NV commit w init >/dev/null && $NV remote w {url} main >/dev/null && $NV push w >/dev/null 2>&1 \
+     && $NV clone {url} main v d >/dev/null && mv w/d/f w/e/f && $NV commit w 'move f out' >/dev/null && $NV push w >/dev/null 2>&1 \
+     && (NV_DIE_AT=arrive-noted $NV sync v >/dev/null 2>&1; true) && echo mine >> v/d/f"
+  ));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync v");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("d/f (moved to e/f)"), "{said}");
+}
+
+/// Thirty-sixth round: `restore pushed` cut short after it wrote files, a file it wrote edited, and
+/// the setting aside finished: the state it named as set aside had the edit made after the kill
+/// and not the uncommitted edit it was asked to set aside, which only a snapshot no output named
+/// held. Both are named.
+#[test]
+fn a_setting_aside_finished_after_an_edit_names_what_it_set_aside_too() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("aside-finished-after-edit");
+  assert_eq!(run("w2", "echo c1 >> a.txt && $NV commit . c1 >/dev/null && echo uncommitted >> b.txt").0, 0);
+  run("w2", "NV_DIE_AT=restore-written $NV restore . pushed >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "echo after-kill >> b.txt").0, 0);
+  let (code, said) = run("w2", "$NV restore . pushed");
+  assert_eq!(code, 0, "{said}");
+  let named: Vec<&str> = said.split(|c: char| !c.is_ascii_hexdigit()).filter(|w| w.len() == 64).collect();
+  let mut found = (false, false);
+  for id in named {
+    let text = run("w2", &format!("rm -rf ../co && $NV checkout .nv/store {id} ../co >/dev/null && cat ../co/b.txt")).1;
+    found.0 |= text.contains("uncommitted");
+    found.1 |= text.contains("after-kill");
+  }
+  assert_eq!(found, (true, true), "{said}");
+}

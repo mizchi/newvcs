@@ -4938,6 +4938,9 @@ pub struct Restored {
   pub kept: Option<Id>,
   pub written: usize,
   pub removed: usize,
+  /// Setting aside finished after an edit made since it was cut short: the state it set aside
+  /// when it began, below `kept`, whose files are the edit's on top of what was written.
+  pub began_with: Option<Id>,
 }
 
 /// Make the files what they were at `target`, a snapshot or a commit.
@@ -5227,7 +5230,7 @@ fn restore_noted(
     None => None,
   };
   let to = root_of(store, &target)?;
-  let mut done = Restored { kept, written: 0, removed: 0 };
+  let mut done = Restored { kept, written: 0, removed: 0, began_with: None };
   let mut stuck: Vec<String> = Vec::new();
   let mut index = ws.load_index();
   let mut placed = Placed::default();
@@ -5897,6 +5900,10 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
     ws.log("set-aside", &kept)?;
   }
   done.kept = kept;
+  // That state has the files as they are after the edit, over what the setting aside wrote: what
+  // it was asked to set aside is the state it began with, and is named too (thirty-sixth round: only
+  // a snapshot no output named held an edit not committed).
+  done.began_with = was.filter(|was| Some(*was) != kept);
   Ok(done)
 }
 
@@ -6506,8 +6513,41 @@ fn committed_apart(store: &mut Store, base: Id, short: Id, paths: &[Vec<u8>]) ->
   Ok(false)
 }
 
+/// Whether every file a sync held out of `short`, a commit with something else in it, is settled
+/// on disk to what `short` has already (the ref's version, as the sync put the commit on the tip):
+/// settling leaves nothing to put in it, and it goes as it is (thirty-sixth round: beside Git, the
+/// commit advised was refused by Git as empty, every time, and only undoing the sync went on).
+fn settled_as_held(store: &mut Store, ws: &Workspace, short: Id, paths: &[Vec<u8>]) -> Result<bool> {
+  if Commit::load(store, &short)?.changes.is_empty() {
+    return Ok(false);
+  }
+  let held = root_of(store, &short)?;
+  let (mut eols, modes) = (Eols::of_workspace(&ws.root, &ws.store), modes_trusted(&ws.root));
+  for path in paths {
+    let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { return Ok(false) };
+    if crate::drivers::holds_a_marker(&ws.root, path, &bytes) {
+      return Ok(false);
+    }
+    let there = match held {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    let same = there.is_some_and(|e| {
+      (e.mode == mode && e.id == crate::store::object_id(Kind::Blob, &bytes))
+        || recorded_as(&ws.root.join(to_path(path)), path, None, &mut eols, modes) == Some(e)
+    });
+    if !same {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
 pub fn settled_uncommitted(store: &mut Store, ws: &Workspace) -> Result<Vec<String>> {
   let Some((short, paths)) = incomplete(store, ws)? else { return Ok(Vec::new()) };
+  if settled_as_held(store, ws, short, &paths)? {
+    return Ok(Vec::new());
+  }
   let (base, stopped) = (ws.base.map_or(Ok(None), |id| root_of(store, &id))?, root_of(store, &short)?);
   let at = |store: &mut Store, root: Option<Id>, path: &[u8]| match root {
     Some(root) => crate::manifest::lookup(store, root, path),
