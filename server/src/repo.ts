@@ -23,11 +23,17 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, hex, idOf, MAX_PATH, MODE_LINK, nameText, pathOk, refBeside } from "./commit.ts";
+import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, refBeside, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
+import { objectId } from "./hash.ts";
+
+/// A commit's id, by the compiled BLAKE3: the JavaScript one is a twentieth of the speed, and a
+/// commit of a large message or many paths was hashed several times at that speed (round 32: 0.6 s
+/// a MiB of message).
+const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 
 /// What a key may do in a repository. Writing includes reading.
 export type May = "read" | "write";
@@ -77,7 +83,7 @@ export type Landed = { status: "updated" | "rebased"; commit: string; commits: s
 export type PushResult =
   | Landed
   | { status: "conflict"; commit: string; tip: string; paths: string[]; behind: number }
-  | { status: "unknown-base"; tip: string };
+  | { status: "unknown-base"; tip: string | null };
 
 /// A path's entry, as a pusher states it and as the server knows it.
 export type Stated = { mode: number; id: string };
@@ -396,6 +402,8 @@ export class Repo extends DurableObject<Env> {
       // A file is a file: a directory handed over is not a file's content.
       if (this.trees(files).size > 0) throw new Error("the commit gives a file the id of a directory");
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
+      // Asked for what came after a position the ref has not come to: nobody was told of one.
+      if (after !== null && after > (at?.seq ?? 0)) throw new Error(`\`after\` is past the end of the ref, which is at position ${at?.seq ?? 0}`);
       const tip = at ? new Uint8Array(at.tip) : null;
       const since = () => (after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)));
       // A ref that is started stands beside the others as Git could hold them: a name is not
@@ -410,12 +418,17 @@ export class Repo extends DurableObject<Env> {
       // Started on a commit one of the repository's refs holds, it holds what that commit holds,
       // and is checked against it from its first push on (round 31: `readme` landed beside
       // `README` as a new ref's first commit, and the pushes after it were checked against what
-      // the ref itself had added). Started on one the server was never given, it begins on
-      // history from elsewhere (`docs/server.md`), which no check here can see into. One the
-      // repository has but on no ref (a push kept aside) has a tree nothing here says.
+      // the ref itself had added). One the repository has but on no ref (a push kept aside) has a
+      // tree nothing here says. And one it was never given is no base at all: answered as a push
+      // to a ref that never was at its base is (round 32: begun on one, a ref was checked against
+      // nothing, took `a` beside the `A` of a commit named first and given after, and stood on
+      // another repository's commit). A workspace on history from elsewhere sends that history.
       const startedOn = !at && first.parents[0] ? this.originOf(first.parents[0]) : null;
-      if (!at && first.parents[0] && !startedOn && this.commit(first.parents[0]) !== null) {
-        throw new Error("the push starts the ref on a commit this repository has on none of its refs (a push kept aside): start it on a commit a ref has, or push that commit itself");
+      if (!at && first.parents[0] && !startedOn) {
+        if (this.commit(first.parents[0]) !== null) {
+          throw new Error("the push starts the ref on a commit this repository has on none of its refs (a push kept aside): start it on a commit a ref has, or push that commit itself");
+        }
+        return { status: "unknown-base", tip: null };
       }
 
       // Landed before, as it was or moved: the same answer again.
@@ -460,14 +473,11 @@ export class Repo extends DurableObject<Env> {
           chain.length,
           (i, previous) => {
             if (!previous || status !== "rebased") return chain[i]!;
-            // One parent, the first 32 bytes after the count of them: only those change.
-            if (parents[from + i]) {
-              const moved = chain[i]!.slice();
-              moved.set(previous, 4);
-              return moved;
-            }
+            // The parent, and a signature made over the old one dropped, as Git's rebase drops
+            // it (round 32): nothing else changes.
+            if (parents[from + i]) return movedOnto(chain[i]!, previous);
             const commit = decode(chain[i]!);
-            return encode({ ...commit, parents: [previous, ...commit.parents.slice(1)] });
+            return encode({ ...commit, rest: unsigned(commit.rest), parents: [previous, ...commit.parents.slice(1)] });
           },
           (i) => changesOf[from + i]!,
           onto,
@@ -867,7 +877,10 @@ export class Repo extends DurableObject<Env> {
       });
       remade.forEach((commit, i) => {
         const was = commits[i]!;
-        if (hex(commit.rest) !== hex(was.rest) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
+        // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
+        // parent and the tree (a review of the thirty-second round's pull request: held to the
+        // signed header, a signed push that needed a union merge was refused).
+        if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
         commit.changes.forEach((c, j) => {
           const w = was.changes[j]!;
           if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");

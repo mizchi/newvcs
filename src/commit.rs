@@ -58,6 +58,31 @@ pub fn rest_ok(rest: &[u8]) -> bool {
     && !header.split(|&b| b == b'\n').any(|line| line.starts_with(b"tree ") || line.starts_with(b"parent "))
 }
 
+/// A commit's header and message without its signatures (`gpgsig`, `gpgsig-sha256`, each with the
+/// lines that go on from it): what a server that puts a commit on a newer tip leaves of it, as
+/// Git's rebase does, since a signature is made over the parent and the tree (`unsigned` on the
+/// server, thirty-second round). A commit made again is known by what it says less that.
+pub fn unsigned(rest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+  let end = rest.windows(2).position(|pair| pair == b"\n\n").map_or(rest.len(), |at| at + 1);
+  let signature = |line: &[u8]| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ");
+  if !rest[..end].split_inclusive(|&b| b == b'\n').any(signature) {
+    return std::borrow::Cow::Borrowed(rest);
+  }
+  let mut out = Vec::with_capacity(rest.len());
+  let mut dropping = false;
+  for line in rest[..end].split_inclusive(|&b| b == b'\n') {
+    if dropping && line.starts_with(b" ") {
+      continue;
+    }
+    dropping = signature(line);
+    if !dropping {
+      out.extend_from_slice(line);
+    }
+  }
+  out.extend_from_slice(&rest[end..]);
+  std::borrow::Cow::Owned(out)
+}
+
 /// Whether a commit's header is one Git's `fsck` takes, as Git checks an author or committer line
 /// (`fsck_ident`): a name, ` <email>`, a date of digits not padded with zeros, and a time zone of a
 /// sign and four digits, then the end of the line; the author first, the committer next, neither
@@ -112,6 +137,12 @@ pub fn header_as_git_takes(rest: &[u8]) -> bool {
 }
 
 impl Commit {
+  /// How many bytes `encode` makes of it, without making them.
+  pub fn encoded_len(&self) -> usize {
+    let changes: usize = self.changes.iter().map(|(path, entry)| 4 + path.len() + if entry.is_some() { 1 + 4 + 32 } else { 1 }).sum();
+    4 + 32 * self.parents.len() + 4 + self.rest.len() + 4 + changes
+  }
+
   pub fn encode(&self) -> Vec<u8> {
     let mut out = Vec::new();
     put_u32(&mut out, self.parents.len());
@@ -283,6 +314,20 @@ pub fn root_of(store: &mut Store, id: &Id) -> Result<Option<Id>> {
 #[cfg(test)]
 mod tests {
   const TEST_REST: &[u8] = b"author a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nm\n";
+
+  /// As the server's `unsigned` leaves a commit it puts on a newer tip (`server/test/refs.test.ts`):
+  /// the signature and the lines that go on from it, and nothing of the message.
+  #[test]
+  fn a_commit_unsigned_keeps_all_but_its_signature() {
+    let header = "author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n";
+    let signed = format!(
+      "{header}gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAAB\n -----END PGP SIGNATURE-----\nencoding UTF-8\n\nsigned q\n gpgsig x\n"
+    );
+    assert_eq!(&*super::unsigned(signed.as_bytes()), format!("{header}encoding UTF-8\n\nsigned q\n gpgsig x\n").as_bytes());
+    let sha256 = format!("{header}gpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n abc\n -----END SSH SIGNATURE-----\n\nm\n");
+    assert_eq!(&*super::unsigned(sha256.as_bytes()), format!("{header}\nm\n").as_bytes());
+    assert!(matches!(super::unsigned(TEST_REST), std::borrow::Cow::Borrowed(_)));
+  }
 
   /// Another repository's commit is its Git id and twelve zero bytes: other bytes there would be a
   /// second nv id for one Git commit (seventeenth round), in a commit and in a tree.

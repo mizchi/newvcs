@@ -1603,7 +1603,8 @@ fn run(args: &[String]) -> Result<()> {
       }
       let landed = done.updated + done.rebased;
       let quiet = args.iter().any(|a| a == "--quiet") && done.synced.conflicts.is_empty();
-      if (landed > 0 || done.found > 0) && !quiet {
+      // Or only history from elsewhere, where the workspace made nothing itself: the ref is now that.
+      if (landed > 0 || done.found > 0 || done.history > 0 || done.begun) && !quiet {
         // Git's id of the tip needs the content of every version of every file since the last
         // id known, those the server merged and nobody fetched among them: fetched as `nv git` does.
         // Not by a workspace that sees part of the tree, which would fetch what is outside its
@@ -1647,25 +1648,30 @@ fn run(args: &[String]) -> Result<()> {
           0 => String::new(),
           _ => format!("pushed {landed} {}: {} as they were, {} put on a newer tip{yours}", plural(landed), done.updated, done.rebased),
         };
-        let said: Vec<String> = [pushed, found].into_iter().filter(|part| !part.is_empty()).collect();
+        let said: Vec<String> = [pushed, found].into_iter().filter(|part| !part.is_empty()).map(|part| part + "; ").collect();
         println!(
-          "{}; `{}` on {} is now at {}",
-          said.join("; "),
+          "{}`{}` on {} is now at {}",
+          said.concat(),
           ws.remote_ref.as_deref().unwrap_or("?"),
           ws.remote.as_deref().unwrap_or("?"),
           tip.unwrap_or_default()
         );
       }
-      // A ref begun on a commit the server was never given is one only a workspace that has that
-      // commit can join: said where it is begun, since the next writer finds out by being refused.
-      if let (Some(parent), false) = (done.begun_on, quiet) {
-        let named = match newvcs::git::git_id_of(&mut store, &parent) {
-          // Whole, so that `nv checkout <store> <commit>` takes it as it is said.
-          Ok(oid) => hex(&oid),
-          Err(_) => format!("{} (nv's id)", hex(&parent)),
-        };
+      // A ref begins on a commit the repository has, or on nothing: the history from elsewhere
+      // that this workspace stood on went with the push, and is said apart from what was made here
+      // (thirty-second round).
+      if done.history > 0 && !quiet {
+        let n = done.history;
         println!(
-          "`{}` begins on {named}, a commit the server was not given (this workspace stood on it, with history from elsewhere): a workspace that has that history joins the ref with `nv remote`, and one that has not cannot take it from the server (`nv clone` is refused)",
+          "`{}` was given the {n} {} of history this workspace stands on first, which the server did not have (from Git, or from another repository): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole",
+          ws.remote_ref.as_deref().unwrap_or("?"),
+          if n == 1 { "commit" } else { "commits" }
+        );
+      }
+      // Or begun at the commit the workspace stands on, which the repository had on another ref.
+      if done.begun && !quiet {
+        println!(
+          "`{}` was started at the commit this workspace stands on, which the repository has on another ref: no commit was made in this workspace",
           ws.remote_ref.as_deref().unwrap_or("?")
         );
       }
@@ -1695,7 +1701,7 @@ fn run(args: &[String]) -> Result<()> {
             ms(started)
           );
         }
-      } else if landed == 0 && done.contents_sent == 0 && done.synced.conflicts.is_empty() && !quiet {
+      } else if landed == 0 && !done.begun && done.contents_sent == 0 && done.synced.conflicts.is_empty() && !quiet {
         // Every commit is on the ref already (dogfooding: "0 file contents sent" read as a failure).
         println!(
           "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",

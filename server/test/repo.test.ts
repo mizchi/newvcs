@@ -54,6 +54,11 @@ function chain(parent: Uint8Array | null, n: number, size: number, tag = "m"): U
 }
 
 const last = (c: Uint8Array[]) => idOf(c[c.length - 1]!);
+/// A first commit that adds `paths`, for changes after it to remove, all of one content, `held`.
+const holding = (paths: string[]) => [
+  encode({ parents: [], rest: said("base"), changes: paths.map((p) => ({ path: text(p), entry: { mode: 0o100644, id: new Uint8Array(32).fill(7) } })) }),
+];
+const held = [{ id: new Uint8Array(32).fill(7), pack: null, at: 0, length: 1 }];
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
 test("a commit larger than a row is kept, and handed back as it was sent", () => {
@@ -114,10 +119,11 @@ test("a push from behind a large history lands and is told all it missed", async
 
 test("a large commit kept aside and then dropped leaves no part of it behind", () => {
   const r = repo();
-  // Started on a parent the repository does not hold, the ref's paths are not all known to it, and
-  // a removal is taken without its path being looked for: changes here need no contents.
-  const base = chain(new Uint8Array(32).fill(7), 1, 100);
-  r.push("main", base, null);
+  // A ref that holds `f`: a removal of it is a change that needs no contents. (Until the
+  // thirty-second round this began on a parent the repository did not hold, whose paths it did not
+  // know; a ref begins there no more.)
+  const base = holding(["f"]);
+  assert.equal(r.push("main", base, null, held).status, "updated");
   // Two writers change nothing at the same path, so a clash needs a path: kept aside needs a
   // refusal, which a change to the same file makes. Without contents, a removal is a change.
   const theirs = encode({ parents: [last(base)], rest: said("theirs"), changes: [{ path: text("f"), entry: null }] });
@@ -138,9 +144,9 @@ test("a push that begins with commits the ref has lands the rest on them", () =>
   // Twenty-third round: a workspace and its fork share the commits made before the fork, and the
   // second to push was refused, those commits' changes taken for someone else's.
   const r = repo();
-  // On a parent the repository does not hold: a removal is a change that needs no contents.
-  const base = chain(new Uint8Array(32).fill(7), 1, 10, "base");
-  r.push("main", base, null);
+  // A ref that holds the paths removed: a removal is a change that needs no contents.
+  const base = holding(["b", "b2", "f"]);
+  assert.equal(r.push("main", base, null, held).status, "updated");
   const change = (parent: Uint8Array, path: string, message: string) =>
     encode({ parents: [parent], rest: said(message), changes: [{ path: text(path), entry: null }] });
   const shared = change(last(base), "b", "B");

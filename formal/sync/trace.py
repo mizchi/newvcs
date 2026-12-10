@@ -124,7 +124,7 @@ def render(v, field=None):
 
 
 ID_VARS = ("own", "noted")
-keep = ("hist", "seen", "chain", "disk", "unsettled", "waiting", "standing", "kept", "alive", "own", "noted", "incomplete")
+keep = ("hist", "seen", "chain", "disk", "unsettled", "waiting", "standing", "kept", "alive", "own", "noted", "request", "incomplete", "cut")
 for step in steps[1:]:
     head, *rest = step.split("\n")
     print(head)
@@ -140,9 +140,16 @@ for step in steps[1:]:
                             return "{" + ", ".join(id_name(y) for y in x[1]) + "}"
                         return id_name(x)
                     body = "[" + ", ".join(f"{n} |-> {ids(x)}" for n, x in v[1]) + "]"
-                elif name == "waiting" and v[0] == "rec":
-                    body = "[" + ", ".join(
-                        f"{n} |-> " + ("-" if x == ("seq", [("str", "none")]) else f"push on {x[1][1][1]}") for n, x in v[1]) + "]"
+                elif name in ("waiting", "request") and v[0] == "rec":
+                    # What a push sent, <<chain, base>>, or for a push sent again (`ask_again`),
+                    # <<"again", what it sent, the place found>>.
+                    def sent(x):
+                        if x == ("seq", [("str", "none")]):
+                            return "-"
+                        if x[1] and x[1][0] == ("str", "again"):
+                            return f"push on {x[1][1][1][1][1]} again"
+                        return f"push on {x[1][1][1]}"
+                    body = "[" + ", ".join(f"{n} |-> {sent(x)}" for n, x in v[1]) + "]"
                 else:
                     body = render(v)
             except (IndexError, KeyError):

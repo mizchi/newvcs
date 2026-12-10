@@ -96,16 +96,18 @@ fn three_workspaces_write_to_one_ref() {
   );
   let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
   let url = format!("{}/t/remote-test-{unique}", server.trim_end_matches('/'));
-  // Three imports of one history give the same ids, so the three never exchange it.
+  // Three imports of one history give the same ids: the first to push gives it to the server, and
+  // the others find themselves on it.
   let mut ann = Peer::new(&root, "ann", &[], &url);
   let mut bob = Peer::new(&root, "bob", &["pkg/core"], &url);
   let mut cat = Peer::new(&root, "cat", &[], &url);
 
-  // Ann starts the ref.
+  // Ann starts the ref, and gives it the history the three imported (thirty-second round): its
+  // first commit and four contents, which the other two find there.
   ann.write("pkg/ui/b.ts", "export const b = 20;\n");
   ann.commit("ann: ui");
   let pushed = ann.push().unwrap();
-  assert_eq!((pushed.updated, pushed.rebased, pushed.contents_sent), (1, 0, 1));
+  assert_eq!((pushed.updated, pushed.rebased, pushed.history, pushed.contents_sent), (1, 0, 1, 5));
 
   // Bob, who holds pkg/core alone and has never looked at the ref, has a commit of his own.
   bob.write("pkg/core/a.ts", "export const a = 10;\n");
@@ -265,12 +267,14 @@ fn what_a_push_holds_goes_compressed_and_comes_back_whole() {
   writer.write("tasks/all.snap", &snapshot);
   writer.commit("five files");
   let pushed = writer.push().unwrap();
-  assert_eq!((pushed.contents_sent, pushed.large_sent), (5, 0), "a large file that compresses goes with the push");
+  // And the README of the commit imported from Git that the ref begins on, which the server did not
+  // have (thirty-second round).
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (6, 0), "a large file that compresses goes with the push");
   let stored = || -> serde_json::Value {
     serde_json::from_str(&sh(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap()
   };
-  let raw = (source.len() + noise.len() + 2 + snapshot.len()) as u64;
-  assert_eq!((stored()["contents"].as_u64(), stored()["raw"].as_u64(), stored()["direct"].as_u64()), (Some(5), Some(raw), Some(0)));
+  let raw = (source.len() + noise.len() + 2 + snapshot.len() + "readme\n".len()) as u64;
+  assert_eq!((stored()["contents"].as_u64(), stored()["raw"].as_u64(), stored()["direct"].as_u64()), (Some(6), Some(raw), Some(0)));
   // The source went as a frame a tenth its size; what does not compress, and what is too small
   // to be worth it, went as it is.
   let bytes = stored()["bytes"].as_u64().unwrap();
@@ -362,13 +366,15 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   std::fs::write(writer.dir.join("model.bin"), &big).unwrap();
   writer.commit("fifty small files and a large one");
   let pushed = writer.push().unwrap();
-  assert_eq!((pushed.contents_sent, pushed.large_sent), (51, 1), "the large file went by itself");
-  // The repository has fifty-one contents in two objects of the bucket: one pack, one large file.
+  // And the README of the commit imported from Git that the ref begins on, which the server did not
+  // have (thirty-second round).
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (52, 1), "the large file went by itself");
+  // The repository has fifty-two contents in two objects of the bucket: one pack, one large file.
   let storage: serde_json::Value =
     serde_json::from_str(&sh(&root, &format!("curl -s -H \"Authorization: Bearer $NV_TOKEN\" {url}/storage/now"))).unwrap();
   assert_eq!(
     (storage["contents"].as_u64(), storage["packs"].as_u64(), storage["direct"].as_u64()),
-    (Some(51), Some(1), Some(1)),
+    (Some(52), Some(1), Some(1)),
     "{storage}"
   );
   let synced = reader.sync().unwrap();
@@ -404,7 +410,9 @@ fn a_push_past_what_the_server_takes_in_one_body_sends_the_rest_by_itself() {
   }
   writer.commit("three files of zeros");
   let pushed = writer.push().unwrap();
-  assert_eq!((pushed.contents_sent, pushed.large_sent), (3, 2), "{pushed:?}");
+  // And the README of the commit imported from Git that the ref begins on, which the server did not
+  // have (thirty-second round).
+  assert_eq!((pushed.contents_sent, pushed.large_sent), (4, 2), "{pushed:?}");
   // And thirty-four of a megabyte less a little that do not compress: each goes with a push, and
   // all of them are past the 32 MB a push's body may be.
   let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -470,7 +478,9 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   }
   std::fs::write(one.dir.join("lib/src/data.bin"), &big).unwrap();
   let lib_commit = one.commit("the library");
-  assert_eq!(one.push().unwrap().contents_sent, 31);
+  // And the README of the commit imported from Git that the ref begins on, which the server did not
+  // have (thirty-second round).
+  assert_eq!(one.push().unwrap().contents_sent, 32);
   newvcs::links::name(&one.store, &lib_name, lib_commit).unwrap();
 
   // An application in the same store links the library's directory, and pushes to its own repository.
@@ -481,8 +491,9 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib/src", AUTHOR).unwrap(), 31);
   workspace::commit(&mut one.store, &mut app, AUTHOR, "link the library", Look::Everywhere).unwrap().unwrap();
   let pushed = remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
-  // Only the file that lists the links was sent. The library's files changed hands on the server.
-  assert_eq!((pushed.contents_sent, pushed.large_sent, pushed.adopted), (1, 0, 31), "{pushed:?}");
+  // Only the file that lists the links was sent, and the README of the commit imported from Git that
+  // the ref begins on (thirty-second round). The library's files changed hands on the server.
+  assert_eq!((pushed.contents_sent, pushed.large_sent, pushed.adopted, pushed.history), (2, 0, 31, 1), "{pushed:?}");
 
   // Someone who has never seen the library gets the directory, large file and all.
   let mut two = Peer::new(&root, "two", &[], &app_url);
@@ -498,12 +509,13 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   remote::sync(&mut one.store, &mut app, AUTHOR).unwrap();
   assert_eq!(std::fs::read_to_string(root.join("ws-app/vendor/lib/f7.rs")).unwrap(), "pub fn f7() { changed() }\n");
 
-  // What the library's repository on the server never had is sent by the writer: here, a file
-  // that came with the import and was never pushed.
+  // The whole of it: the file that came with the import went to both repositories as the history
+  // their refs begin on (thirty-second round: before, the library's repository never had it and the
+  // writer sent it here), and the application's has every other file already. Only the list goes.
   assert_eq!(newvcs::links::link(&mut one.store, &mut app, "third/all", &lib_name, "", AUTHOR).unwrap(), 32);
   workspace::commit(&mut one.store, &mut app, AUTHOR, "link all of it", Look::Everywhere).unwrap().unwrap();
   let pushed = remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
-  assert_eq!((pushed.contents_sent, pushed.adopted), (2, 0), "{pushed:?}");
+  assert_eq!((pushed.contents_sent, pushed.adopted), (1, 0), "{pushed:?}");
   two.sync().unwrap();
   assert_eq!(two.read("third/all/README.md").as_deref(), Some("readme\n"));
   assert_eq!(two.read("third/all/lib/src/f29.rs").as_deref(), Some("pub fn f29() {}\n"));
@@ -873,7 +885,8 @@ fn a_ref_started_with_several_commits_has_them_all() {
   ann.write("c2.txt", "c2\n");
   ann.commit("c2");
   let pushed = ann.push().unwrap();
-  assert_eq!((pushed.updated, pushed.contents_sent), (2, 2), "{pushed:?}");
+  // And the two files of the commit imported from Git that the ref begins on (thirty-second round).
+  assert_eq!((pushed.updated, pushed.history, pushed.contents_sent), (2, 1, 4), "{pushed:?}");
   let synced = bob.sync().unwrap();
   assert_eq!((synced.commits, synced.written), (2, 2), "{synced:?}");
   assert_eq!((bob.read("c1.txt").as_deref(), bob.read("c2.txt").as_deref()), (Some("c1\n"), Some("c2\n")));
@@ -4916,12 +4929,13 @@ fn a_push_of_nothing_to_a_ref_that_is_not_says_so() {
   let (code, said) = script(&root.join("ann"), "echo a > a.txt && $NV commit . one >/dev/null && $NV push . && $NV push .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit") && !said.contains("does not exist"), "{said}");
-  // The same of a workspace made at a commit imported from Git, with none of its own.
+  // Not of a workspace made at a commit imported from Git, with none of its own: it starts the ref
+  // with that history (`a_push_of_history_from_git_alone_starts_the_ref_with_it`).
   let other = format!("{url}-imported");
   let zed = Peer::new(&root, "zed", &[], &other);
   let (code, said) = script(&zed.dir, "$NV push .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("nothing to push") && said.contains("does not exist"), "{said}");
+  assert!(said.contains("was given the 1 commit of history") && !said.contains("nothing to push"), "{said}");
 }
 
 /// Found by dogfooding: a push with nothing to push said "0 file contents sent; nothing else came
@@ -4945,31 +4959,140 @@ fn a_push_or_fetch_of_nothing_and_a_remote_say_so() {
 }
 
 /// A ref started by a workspace that stands on history the server was never given (a clone of a
-/// Git repository, its commits imported) begins on a commit only such workspaces have: nobody
-/// else can take the ref from the server alone. The push that starts it says so, once.
+/// Git repository, its commits imported) began on a commit only such workspaces had, and was
+/// checked against nothing (thirty-second round: a ref begun so took `a` beside an `A` the server
+/// could not see). A ref begins on a commit the repository has, or on nothing: the push that starts
+/// it gives it that history first, says so once, and anyone can take the ref from the server.
 #[test]
-fn a_push_that_starts_a_ref_on_history_the_server_lacks_says_so() {
+fn a_push_that_starts_a_ref_on_history_the_server_lacks_gives_it_that_history() {
   let Some((root, url)) = shared_file("push-begins") else { return };
   let zed = Peer::new(&root, "zed", &[], &url);
   let (code, said) = script(&zed.dir, "echo z > z.txt && $NV commit . one >/dev/null && $NV push .");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("pushed 1 commit"), "{said}");
-  assert!(said.contains("`main` begins on") && said.contains("was not given") && said.contains("nv clone"), "{said}");
-  // Named so that `nv checkout` takes it (dogfooding: seven digits of Git's id were not taken).
-  let named = said.split("begins on ").nth(1).and_then(|rest| rest.split([' ', ',']).next()).unwrap_or_default();
-  let mut store = Store::open(&root.join("store-zed")).unwrap();
-  assert!(store.resolve(named).is_some(), "{named} is not a revision: {said}");
+  assert!(
+    said.contains("`main` was given the 1 commit of history this workspace stands on first") && !said.contains("not given"),
+    "{said}"
+  );
   // Not of a later push, nor of a ref started from nothing.
   let (code, said) = script(&zed.dir, "echo z2 > z.txt && $NV commit . two >/dev/null && $NV push .");
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("pushed 1 commit") && !said.contains("begins on"), "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("of history"), "{said}");
   std::fs::create_dir_all(root.join("ann")).unwrap();
   let (code, said) = script(
     &root.join("ann"),
     &format!("$NV git init -q -b main . && echo a > a.txt && $NV commit . one >/dev/null && $NV remote . {url}-whole main && $NV push ."),
   );
   assert_eq!(code, 0, "{said}");
-  assert!(said.contains("pushed 1 commit") && !said.contains("begins on"), "{said}");
+  assert!(said.contains("pushed 1 commit") && !said.contains("of history"), "{said}");
+  // Taken from the server alone, history and all, as Git has it.
+  let (code, said) = script(&root, &format!("$NV clone {url} main fay && cat fay/a.txt fay/z.txt && cd fay && $NV git log --format=%s"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("one\nz2\ntwo\none\nfirst\n"), "{said}");
+  let (_, theirs) = script(&root.join("repo"), "git log --format=%H");
+  let (_, mine) = script(&root.join("fay"), "$NV git log --format=%H");
+  assert!(mine.ends_with(&theirs), "{mine} does not end in Git's own history {theirs}");
+}
+
+/// A Git repository published as it is: a workspace that holds only the history it took from Git
+/// (`nv git clone`, no commit of its own) starts the ref with that history, which ends on the
+/// commit the workspace stands on (the coordinator of the thirty-second round's pull request: such
+/// a push said there was nothing to push, and the ref was never made).
+#[test]
+fn a_push_of_history_from_git_alone_starts_the_ref_with_it() {
+  let Some((root, url)) = shared_file("history-alone") else { return };
+  sh(&root.join("repo"), "echo two > b.txt && git add b.txt && git commit -qm second");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  assert!(said.contains(&format!("`main` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was given the 2 commits of history") && !said.contains("nothing to push"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} main fay >/dev/null && cat fay/b.txt && cd fay && $NV git log --format=%H"));
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert_eq!(said, format!("two\n{theirs}"));
+  // Pushed again, there is nothing to push.
+  let (code, said) = script(&root.join("w1"), "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("nothing to push: `main`") && !said.contains("of history"), "{said}");
+}
+
+/// A review of the thirty-second round's pull request: a Git repository published on a second ref
+/// of a repository that has it on a first. The server had the commit the workspace stands on, so
+/// no history went, and the push caught up with a ref that was not there: it said nothing was
+/// wrong, and the ref was never made.
+#[test]
+fn a_push_of_history_the_repository_has_on_another_ref_starts_the_ref_there() {
+  let Some((root, url)) = shared_file("history-had") else { return };
+  sh(&root.join("repo"), "echo two > b.txt && git add b.txt && git commit -qm second");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w2 && $NV remote w2 {url} other >/dev/null && cd w2 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains(&format!("`other` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was started at the commit this workspace stands on") && !said.contains("nothing to push"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} other fay >/dev/null && cat fay/b.txt && cd fay && $NV git log --format=%H"));
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert_eq!(said, format!("two\n{theirs}"));
+  // Pushed again, there is nothing to push: the ref is at that commit.
+  let (code, said) = script(&root.join("w2"), "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("nothing to push: `other`") && !said.contains("was started"), "{said}");
+}
+
+/// A review of the thirty-second round's pull request: history alone, its last commit past the
+/// 16 MiB of commits a push of history carries (and within the 32 MiB a server takes in one
+/// body). All of it went ahead of the push, which had no commit left to carry, and nv panicked
+/// after the ref had begun.
+#[test]
+fn history_alone_whose_last_commit_is_past_a_part_ends_in_a_push_of_it() {
+  use std::io::Write;
+  let Some((root, url)) = shared_file("history-heavy-last") else { return };
+  // 17,000 paths of 989 bytes: a commit of 17.5 MB.
+  let dirs = format!("{}/{}/{}", "a".repeat(250), "b".repeat(250), "c".repeat(250));
+  let mut stream = Vec::new();
+  write!(stream, "blob\nmark :1\ndata 5\nsame\n\ncommit refs/heads/main\ncommitter c <c@example.com> 1700000000 +0000\ndata 6\nheavy\nfrom refs/heads/main^0\n").unwrap();
+  for i in 0..17_000 {
+    writeln!(stream, "M 100644 :1 {dirs}/{i:05}-{}", "f".repeat(230)).unwrap();
+  }
+  std::fs::write(root.join("heavy.fi"), &stream).unwrap();
+  sh(&root.join("repo"), "git fast-import --quiet < ../heavy.fi && git reset -q --hard && rm ../heavy.fi");
+  let (code, said) = script(&root, &format!("$NV git clone -q repo w1 && $NV remote w1 {url} main >/dev/null && cd w1 && $NV push ."));
+  assert_eq!(code, 0, "{said}");
+  let tip = sh(&root.join("repo"), "git rev-parse --short=7 HEAD");
+  assert!(said.contains(&format!("`main` on {url} is now at {}", tip.trim())), "{said}");
+  assert!(said.contains("was given the 2 commits of history"), "{said}");
+  let (code, said) = script(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/main"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\"seq\":2"), "{said}");
+  let _ = std::fs::remove_dir_all(&root);
+}
+
+/// History from elsewhere with a merge in it is a line the ref cannot hold as it is: said, nothing
+/// sent; `--flatten` sends it as one line.
+#[test]
+fn history_from_elsewhere_with_a_merge_is_flattened_or_not_sent() {
+  let Some((root, url)) = shared_file("push-begins-merge") else { return };
+  sh(
+    &root.join("repo"),
+    "git checkout -q -b side && echo s > s.txt && git add s.txt && git commit -qm side && git checkout -q main && echo m > m.txt && git add m.txt && git commit -qm main && git merge -q --no-ff -m merged side",
+  );
+  let zed = Peer::new(&root, "zed", &[], &url);
+  let (code, said) = script(&zed.dir, "echo z > z.txt && $NV commit . one >/dev/null && $NV push .");
+  assert_eq!(code, 2, "{said}");
+  assert!(
+    said.contains("\"merged\" is a merge") && said.contains("history this workspace stands on") && said.contains("--flatten"),
+    "{said}"
+  );
+  assert!(!said.contains("pushed 1"), "{said}");
+  let (code, said) = script(&zed.dir, "$NV push . --flatten");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && said.contains("was given the 3 commits of history"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} main fay && cat fay/s.txt fay/m.txt fay/z.txt"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("s\nm\nz\n"), "{said}");
 }
 
 /// A dirty `git pull --rebase` is refused before anything is fetched (review of
@@ -5056,25 +5179,15 @@ fn a_ref_is_taken_from_the_server_by_a_workspace_that_has_nothing() {
   assert!(code == 0 || code == 1, "{said}");
   assert!(said.contains("mine"), "what was there is not written over: {said}");
 
-  // A ref started on history imported from Git stands on a commit the server never had: said,
-  // with nothing left behind.
+  // A ref started on history imported from Git is given that history (thirty-second round), and
+  // is taken whole as any other.
   let other = format!("{url}-imported");
   let mut zed = Peer::new(&root, "zed", &[], &other);
   zed.write("a.txt", "zed\n");
   zed.commit("zed");
-  zed.push().unwrap();
-  let (code, said) = script(&root, &format!("$NV clone {other} main fay; ls fay 2>/dev/null"));
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("which the server was never given") && said.contains("nv import") && !root.join("fay").exists(), "{said}");
-  // The way it gives is one that can be followed as written: the commit it names is one
-  // `nv checkout` takes (dogfooding: a 12-digit prefix was "unknown revision").
-  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default();
-  run(
-    ".",
-    &format!(
-      "$NV import repo store-fay >/dev/null && $NV checkout store-fay {rev} fay >/dev/null && $NV remote fay {other} main && $NV sync fay >/dev/null && test \"$(cat fay/a.txt)\" = zed"
-    ),
-  );
+  assert_eq!(zed.push().unwrap().history, 1);
+  let said = run(".", &format!("$NV clone {other} main fay && cat fay/a.txt fay/shared.txt | head -2"));
+  assert!(said.ends_with("zed\nline 1\n"), "{said}");
 }
 
 #[test]
@@ -7680,7 +7793,8 @@ fn a_state_on_what_an_undone_sync_brought_is_not_gone_back_to() {
   assert!(said.starts_with("a1\nb1\n") && !said.contains(" fa"), "{said}");
   let (code, pending) = run("w2", "$NV commit . 'adds fb' >/dev/null && $NV pending .");
   assert_eq!(code, 0, "{pending}");
-  assert!(pending.contains("fb") && !pending.contains("fa"), "{pending}");
+  // By the paths it lists: an id may hold `fa` too.
+  assert!(pending.lines().any(|l| l.ends_with(" fb")) && !pending.lines().any(|l| l.ends_with(" fa")), "{pending}");
 }
 
 /// Thirtieth round: a fork holds a commit its parent had not pushed; the parent's push of it is
@@ -7771,7 +7885,9 @@ fn a_sync_undone_after_an_empty_one_is_refused_for_what_happened() {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
   }
-  let (_root, run) = two_writers("empty-sync-undo");
+  // The second writer has not synced: the first started the ref with the history the two share,
+  // which a sync of the second's would find (and bring nothing of).
+  let (_root, run) = two_writers_fresh("empty-sync-undo");
   let (code, said) = run("w2", "$NV restore . before-sync");
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("has not synced since it was made"), "{said}");
@@ -7852,10 +7968,11 @@ fn a_sync_that_cannot_merge_after_a_push_not_heard_back_from_names_a_way_on() {
 }
 
 /// The thirty-first round: a clone of a ref begun on history made by nv in another repository
-/// said the history was "imported from a Git repository". It says where such history comes
-/// from, and the way on fits both.
+/// was refused, as that history was not on the server; and the thirty-second, that a ref begun on
+/// another repository's commit was checked against nothing. The push that starts the ref gives it
+/// that history, and the ref is taken from the server alone.
 #[test]
-fn a_clone_of_a_ref_begun_on_another_repositorys_history_says_so() {
+fn a_ref_begun_on_another_repositorys_history_is_given_that_history() {
   let Ok(server) = std::env::var("NV_SERVER") else {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
@@ -7870,25 +7987,23 @@ fn a_clone_of_a_ref_begun_on_another_repositorys_history_says_so() {
     &root,
     &format!(
       "$NV git init -q -b main w && echo x > w/a.txt && $NV commit w first >/dev/null && $NV remote w {a} main >/dev/null && $NV push w >/dev/null 2>&1 &&
-       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v >/dev/null 2>&1"
+       $NV clone {a} main v >/dev/null 2>&1 && $NV remote v {b} main >/dev/null && echo y > v/b.txt && $NV commit v second >/dev/null && $NV push v"
     ),
   );
   assert_eq!(code, 0, "{said}");
-  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
-  assert_eq!(code, 2, "{said}");
-  assert!(said.contains("which the server was never given"), "{said}");
-  assert!(!said.contains("history imported from a Git repository"), "{said}");
-  assert!(said.contains("another repository"), "{said}");
+  assert!(said.contains("pushed 1 commit") && said.contains("was given the 1 commit of history"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {b} main u >/dev/null && cat u/a.txt u/b.txt && cd u && $NV git log --format=%s"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("x\ny\nsecond\nfirst\n"), "{said}");
 }
 
-/// A review of the pull request (CodeRabbit): the advice for a ref begun on another repository's
-/// history said a new `nv clone` of that repository makes a store that has it. A clone holds the
-/// contents of the ref's tip, not of every commit: where the other ref had since removed a file
-/// that is not handed over with its commits (1 MiB or more), the checkout the advice names was
-/// refused for the file's content, and the way on ended there. The advice names the store of a
-/// workspace that stood on that commit, and that way works.
+/// A review of the thirty-first round's pull request (CodeRabbit): a clone holds the contents of
+/// the ref's tip, not of every commit, and a file of 1 MiB or more that the ref removed is not
+/// handed over with its commits. A workspace whose history names such a file, which its store
+/// has, gives it to the ref it starts elsewhere with that history; one whose store lacks it says
+/// so, and sends nothing.
 #[test]
-fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
+fn a_ref_begun_on_another_repositorys_history_is_given_its_large_files() {
   let Ok(server) = std::env::var("NV_SERVER") else {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
@@ -7898,7 +8013,8 @@ fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
   std::fs::create_dir_all(&root).unwrap();
   let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
   let server = server.trim_end_matches('/');
-  let (a, b) = (format!("{server}/t/begun-big-a-{unique}"), format!("{server}/t/begun-big-b-{unique}"));
+  let (a, b, c) =
+    (format!("{server}/t/begun-big-a-{unique}"), format!("{server}/t/begun-big-b-{unique}"), format!("{server}/t/begun-big-c-{unique}"));
   let (code, said) = script(
     &root,
     &format!(
@@ -7909,24 +8025,152 @@ fn the_way_on_from_a_ref_begun_on_another_repositorys_history_works_as_said() {
     ),
   );
   assert_eq!(code, 0, "{said}");
-  let (code, said) = script(&root, &format!("$NV clone {b} main u"));
-  assert_eq!(code, 2, "{said}");
-  let rev = said.split("nv checkout <store> ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap_or_default().to_string();
-  assert_eq!(rev.len(), 64, "{said}");
-  // A new clone of the other repository holds its tip's contents: not a store the advice may name.
-  let (code, fresh) = script(&root, &format!("$NV clone {a} main c >/dev/null 2>&1 && $NV checkout c/.nv/store {rev} x"));
-  assert_ne!(code, 0, "{fresh}");
-  assert!(!said.contains("nv clone <url> <ref> <dir> makes one"), "the advice names a store that lacks the files: {said}");
-  // The store of the workspace that stood on that commit, as the advice says.
-  assert!(said.contains("stood on that commit"), "{said}");
-  let (code, done) = script(
+  let (code, said) = script(&root, &format!("$NV clone {b} main u >/dev/null && cat u/b.txt && cmp u/big.bin v/big.bin"));
+  assert_eq!(code, 0, "{said}");
+  // A new clone of the other repository holds its tip's contents: not the file its history names.
+  let (code, said) = script(
     &root,
     &format!(
-      "$NV checkout v/.nv/store {rev} y >/dev/null && $NV remote y {b} main >/dev/null && $NV sync y && cat y/b.txt && cmp y/big.bin v/big.bin"
+      "$NV clone {a} main t >/dev/null 2>&1 && $NV remote t {c} main >/dev/null && echo z > t/c.txt && $NV commit t third >/dev/null && $NV push t"
     ),
   );
-  assert_eq!(code, 0, "{done}");
-  assert!(done.contains("y\n"), "{done}");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is not in this store") && said.contains("Nothing was sent"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {c} main s"));
+  assert_eq!(code, 2, "a ref was started: {said}");
+}
+
+/// A Git repository at `root/repo` of `commits` commits on `main`, each with a message of a
+/// megabyte less a little (a commit's header and message are 1 MiB at most on a server), so that
+/// a few of them are past what a server takes in one body. Each changes `a.txt`; where `big` says,
+/// the `from`th commit adds a 2 MB file that does not compress and the `to`th removes it.
+fn wordy_history(root: &Path, commits: usize, big: Option<(usize, usize)>) {
+  use std::io::Write;
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  sh(&root.join("repo"), "git init -q -b main .");
+  let mut stream = Vec::new();
+  let mut noise = 0x9E37_79B9_7F4A_7C15u64;
+  for i in 1..=commits {
+    let mut message = format!("commit {i}\n\n").into_bytes();
+    while message.len() < 1_000_000 {
+      message.extend_from_slice(format!("line {} of commit {i}, said at length\n", message.len()).as_bytes());
+    }
+    write!(stream, "commit refs/heads/main\nmark :{i}\ncommitter c <c@example.com> {} +0000\ndata {}\n", 1_700_000_000 + i, message.len())
+      .unwrap();
+    stream.extend_from_slice(&message);
+    if i > 1 {
+      writeln!(stream, "from :{}", i - 1).unwrap();
+    }
+    let a = format!("{i}\n");
+    write!(stream, "M 100644 inline a.txt\ndata {}\n{a}\n", a.len()).unwrap();
+    if big.is_some_and(|(from, _)| from == i) {
+      let bytes: Vec<u8> = (0..2_000_000)
+        .map(|_| {
+          noise ^= noise << 13;
+          noise ^= noise >> 7;
+          noise ^= noise << 17;
+          noise as u8
+        })
+        .collect();
+      write!(stream, "M 100644 inline big.bin\ndata {}\n", bytes.len()).unwrap();
+      stream.extend_from_slice(&bytes);
+      stream.push(b'\n');
+    }
+    if big.is_some_and(|(_, to)| to == i) {
+      stream.extend_from_slice(b"D big.bin\n");
+    }
+  }
+  std::fs::write(root.join("history.fi"), &stream).unwrap();
+  sh(&root.join("repo"), "git fast-import --quiet < ../history.fi && git checkout -q main && rm ../history.fi");
+}
+
+/// A review of the thirty-second round's pull request: history sent ahead of a push went in
+/// pushes of so many commits and so many paths, and not of so many bytes. Thirty-six commits of a
+/// megabyte each were one push of 36 MB, past the 32 MiB a server takes in one body: refused
+/// (413), and the same push again was the same push.
+#[test]
+fn history_of_long_commits_goes_in_pushes_a_server_takes() {
+  let Some((root, url)) = shared_file("wordy-history") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  wordy_history(&root, 36, None);
+  let mut zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  zed.commit("one");
+  let pushed = zed.push().unwrap();
+  assert_eq!((pushed.updated, pushed.history), (1, 36), "{pushed:?}");
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`).
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main fay >/dev/null && cd fay && for i in 1 2 3 4; do $NV sync . >/dev/null || exit 1; done && $NV git log --format=%H"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert!(said.ends_with(&theirs) && said.lines().count() == 37, "{said} does not end in Git's own history {theirs}");
+}
+
+/// A review of the thirty-second round's pull request: a push that starts a ref and gives it the
+/// history the workspace stands on, stopped once the first part of that history had landed, was
+/// not taken up again. The ref was there, so the push again took the rest of the history for the
+/// workspace's own commits, and sent it in one push: past what a server takes in one (here a body
+/// of 32 MiB; with thousands of commits, refused for their number, with advice to squash them).
+#[test]
+fn a_push_stopped_while_it_gives_a_ref_its_history_goes_on_from_there() {
+  let Some((root, url)) = shared_file("wordy-resumed") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  wordy_history(&root, 52, None);
+  let zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  let (code, said) = script(&zed.dir, "$NV commit . one >/dev/null && NV_DIE_AT=push-history-part $NV push .");
+  assert_eq!(code, 137, "{said}");
+  // The first part of the history is on the ref.
+  let (code, said) = script(&root, &format!("curl -sf -H \"Authorization: Bearer $NV_TOKEN\" {url}/refs/main"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\"seq\":16"), "{said}");
+  let (code, said) = script(&zed.dir, "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("pushed 1 commit") && said.contains("commits of history this workspace stands on first"), "{said}");
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`).
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main fay >/dev/null && cd fay && for i in 1 2 3 4; do $NV sync . >/dev/null || exit 1; done && $NV git log --format=%H"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let theirs = sh(&root.join("repo"), "git log --format=%H");
+  assert!(said.ends_with(&theirs) && said.lines().count() == 53, "{said} does not end in Git's own history {theirs}");
+}
+
+/// A review of the thirty-second round's pull request: a push that gives a ref the history the
+/// workspace stands on refused for a content that history names and the store lacks, "Nothing was
+/// sent", once the first part of that history had landed and started the ref. Every content the
+/// history and the push name is found before anything is sent.
+#[test]
+fn a_content_the_history_lacks_is_found_before_any_of_it_is_sent() {
+  let Some((root, url)) = shared_file("wordy-lacking") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  // The large file is added near the end, after the first part, and removed before the tip: a
+  // clone does not hand it over.
+  wordy_history(&root, 24, Some((21, 23)));
+  let mut zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  zed.commit("one");
+  assert_eq!(zed.push().unwrap().history, 24);
+  // A sync catches up 16 MiB of commits at a time (`docs/limitations.md`), and takes the contents
+  // of where it ends: not the large file.
+  let other = format!("{url}-other");
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main v >/dev/null 2>&1 && $NV sync v >/dev/null && $NV sync v >/dev/null && $NV remote v {other} main >/dev/null && echo y > v/b.txt && $NV commit v two >/dev/null && $NV push v"
+    ),
+  );
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is not in this store") && said.contains("Nothing was sent"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {other} main s"));
+  assert_eq!(code, 2, "a ref was started: {said}");
 }
 
 /// mizchi/newvcs#83, found by the thirty-first round and by the model of pushing and syncing

@@ -150,6 +150,15 @@ before:
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
   that was killed before it heard back repeats the push and goes on.
+- **A commit put on a newer tip is put there unsigned**, as Git's rebase
+  puts one: its `gpgsig` and `gpgsig-sha256` lines go when its first
+  parent changes, and when the server merges a file for it. A signature
+  is over the commit as its signer made it; kept on another parent, it
+  vouched for a tree the signer never saw, and no checker could verify
+  it (thirty-second round: kept).
+  A commit that lands as it was sent keeps its signature. The client
+  knows its own commits put on the tip by their header and message, the
+  signature left out.
 - **A ref started by a workspace holds every commit made since the
   workspace was**, not only the newest; the workspace remembers the commit
   it was made at.
@@ -415,7 +424,17 @@ written once:
   each is in the pack is a row in the repository's own table.
 - `objects/<id>`: one content by itself, for what a writer sends outside a
   push because it is large (a megabyte or more). It is streamed into the
-  bucket and hashed on the way, and never held whole.
+  bucket under its own name and hashed on the way, and never held whole:
+  the last piece is held back until the hash is known, and bytes that do
+  not hash to the id fail the write, which the bucket then never keeps.
+  Before (thirty-second round) it was written under a name of its own,
+  checked, copied and removed: a wrong id cost the bucket a write, a
+  copy's read and a removal of all of it. A content the bucket has is
+  read through and checked, and not written again. On `cf dev` (one run
+  each, the code before and after in turn), contents of 8 and 15 MiB
+  are written in 393 and 531 ms where they took 868 and 1,238 ms, and a
+  wrong id of 64 MiB is refused in 2.6 to 3.0 s where it took 3.4 to
+  3.6 s.
 
 Names are not per repository, so the same content is stored once for all
 of them. What a repository may read is what its table says it was given:
@@ -596,7 +615,19 @@ What the fifteenth round's server reviewer asked to have written down:
 - **What one request may be.** A push's body, a list of ids and the
   directories handed over are held whole in memory, and are 32 MiB at
   most; a content sent by itself is streamed into the bucket, and is
-  4 GiB at most. A length said up front past either is refused (413)
+  4 GiB at most, the most a file nv records may be. What a push's
+  commits carry is bounded too, and looked at in their bytes before any
+  of them is decoded: 100,000 paths changed over all its commits, and a
+  commit's header and message of 1 MiB; past either the push is refused
+  (413) and nothing of it is taken. Within the body's 32 MiB, one commit
+  of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
+  40 s and 14 to 19 s, every other request waiting behind it (thirty-second
+  round; **A push holds the server for as long as its paths**, below).
+  The client keeps a push within the paths and the body: what it gives a
+  new ref of the history below it goes in as many pushes as that takes. Its own
+  commits past the bound are refused by the server, which says to push
+  fewer at a time or to make a commit that changes more as several.
+  A length said up front past either is refused (413)
   before a byte of the body is read, and a body that runs past it, said
   or not, is refused when it does. A body that has not come whole within
   30 s and a second for each 256 KiB it said it would be is given up on
@@ -777,10 +808,12 @@ What the fifteenth round's server reviewer asked to have written down:
   refused (400). Before (thirtieth round), `commits=1&commits=5000` was a
   push of one commit and `commits=5000&commits=1` was refused as too
   many; which of two a request meant is not the server's to guess.
-- **`since` after a position past the ref's** answers with no commits
-  and the ref where it is, as it does for a position that is the ref's:
-  nothing is after it. So does a push sent again with `after=` past
-  where it landed.
+- **A position past the ref's end is refused** (400), for `since`, `log`
+  and a push alike: nothing has been there for anyone to have seen.
+  Before (thirty-second round), `since` and `log` answered with no
+  commits and the ref where it was, and a push with `after=` past the end
+  was taken as if it were at the end. `z` and `stated` are 1 or 0, and
+  anything else is refused (400), where before any value but 1 was 0.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
   where no key has that label. A request it began whose body was still
@@ -827,12 +860,47 @@ What the fifteenth round's server reviewer asked to have written down:
   push's: starting a ref on a commit of 100,000 paths takes 0.26 s on
   node and 0.7 to 4.7 s on `cf dev` (a 4-core Linux VM shared with other
   servers; the next push to it is 1 ms on node), and the ref keeps rows
-  of its own for every path, as `main` does. A ref started on a commit
-  the server was never given (history imported from Git) begins on
-  history from elsewhere and is checked from its first push on, as
-  before; one started on a commit the repository has on none of its refs
-  (a push kept aside as a conflict), whose tree nothing here says, is
-  refused (400), and that commit itself may start it.
+  of its own for every path, as `main` does. A ref is not started on a
+  commit the repository was not given: that push is refused as
+  `unknown-base` (409), as a push to a ref that never was at its base is,
+  and the client gives the ref the history it stands on first (below).
+  Before (thirty-second round), a ref began there, checked against
+  nothing: a commit named first and pushed to another ref after had its
+  `A`, and a ref begun on it took `a` beside it; and it named a commit
+  that no request could fetch. One started on a commit the repository
+  has on none of its refs (a push kept aside as a conflict), whose tree
+  nothing here says, is refused (400), and that commit itself may start
+  it.
+- **A workspace that stands on history the server does not have** (from
+  Git, or from another repository) gives a new ref that history first,
+  from its first commit, as `git push` to an empty remote does: the
+  client asks whether the server has the commit its own commits stand
+  on (`GET commits/<id>`), and where it does not, sends the commits
+  below it, with every content they name, in pushes of at most 4,096
+  commits, 100,000 paths and 16 MiB of commits (half of a body; a
+  commit says up to 1 MiB), the last of them with its own. A commit
+  past 16 MiB by itself (thousands of long paths) goes alone, in a push
+  past 16 MiB of commits: what the server takes in one body (32 MiB)
+  and in one push (100,000 paths) still bounds it, and past those it is
+  refused. A workspace that made no commit of its own (`nv git clone`
+  of a Git repository, to publish it) starts the ref with that history
+  alone, and the ref ends on the commit the workspace stands on; the
+  last push carries one commit of it at least. Where the repository has
+  that commit already (on another ref), nothing of the history goes:
+  the push carries that commit alone, without contents, and the ref
+  starts there. A merge in that history is refused before anything is
+  sent, as any push of a merge is, and `--flatten` sends each as one
+  commit; so is a content the store lacks that a commit names, looked
+  for in every commit before the first push goes. A content below a
+  directory a commit sets whole (a linked directory), which the server
+  may find for itself, is looked for only when the push that carries
+  that commit is made, after the parts before it may have landed: the
+  push stops there, saying the content is not in this store, and once
+  the store has it the push again goes on from where the ref is. A push
+  stopped after part of the history landed goes on, the next time, from
+  where the ref is: the commits from the one the workspace was made at
+  down to the ref are history still, not the workspace's own. `nv push`
+  says how many commits of history went.
 - **A push costs each name on its way once.** The directories a push
   names are numbered once each, folded once each, looked up a hundred at
   a time, and what changed is written a hundred rows to a statement; each
@@ -859,6 +927,32 @@ What the fifteenth round's server reviewer asked to have written down:
   (`server/test/push-bench.ts`). On `cf dev` the repositories and the
   Worker share one thread, and a push holds the others for as long as
   its repository's step takes.
+- **A push holds the server for as long as its paths, and its paths are
+  bounded.** Its cost a path is a statement's share of writing it, and
+  the commit decoded in the Worker and again in the repository: 62 to
+  96 µs a path on `cf dev` now, as `AGENTS.md` has it (74 ms for 1,000),
+  where it was 105 to 145.
+  A commit's id was hashed five times by BLAKE3 in JavaScript, 0.6 s for
+  each MiB of its message, and is hashed once by the compiled hash. So
+  that no push holds the others for longer than 100,000 paths take, a
+  push changes 100,000 paths at most and a commit's header and message
+  are 1 MiB at most (**What one request may be**, above). The reviewer's
+  scripts on `cf dev` (a 4-core Linux VM shared with other servers, load
+  8 to 11; a small `refs` of another repository every 0.1 s while the
+  push ran; the code before and after in turn, two runs each, four of
+  100,000 paths):
+
+  | Push | Before | After | Longest wait of a `refs`, before | After |
+  | --- | ---: | ---: | ---: | ---: |
+  | one commit of 100,000 paths (5.2 MiB) | 10.5 to 14.5 s | 6.2 to 9.6 s | 10.5 to 14.4 s | 6.1 to 9.5 s |
+  | one commit of 300,000 paths (15.5 MiB) | 33.9 / 40.3 s | refused, 0.6 / 0.1 s | 33.6 / 40.4 s | 0.5 / 0.1 s |
+  | a message of 30 MiB | 13.9 / 19.1 s | refused, 0.7 / 0.3 s | 13.6 / 18.7 s | 0.6 / 0.2 s |
+  | a message of 1,023 KiB | 0.7 / 1.0 s | 0.2 / 0.1 s | 0.7 / 1.0 s | 0.2 / 0.04 s |
+
+  `workerd`'s peak over what it held before turned on what it held
+  then, more than on the code: +46 to +175 MB for the 100,000 paths
+  before, +35 to +300 MB after (the most in a fresh process), and +428
+  to +438 MB for the 300,000 before. A `refs` alone took 28 to 56 ms.
 - **The directories a push names come to 16 MiB of paths at most**, each
   directory counted once in each commit that names it (413, before the
   repository is asked anything). The repository keeps a row for each, and

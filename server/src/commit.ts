@@ -183,6 +183,61 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
   return ident(lines[0], "author ") && ident(lines[1], "committer ") && !lines.slice(2).some((l) => l.startsWith("author ") || l.startsWith("committer "));
 }
 
+/// A commit's header and message without its signatures (`gpgsig`, `gpgsig-sha256`, each with the
+/// lines that go on from it), as Git's rebase makes a commit again: a signature is made over the
+/// parent and the tree, and a commit put on another parent is not what was signed (round 32: kept,
+/// Git called it bad). `commit::unsigned` on the other side. The same bytes where there is none.
+export function unsigned(rest: Uint8Array): Uint8Array {
+  let end = rest.length;
+  for (let i = 0; i + 1 < rest.length; i++) {
+    if (rest[i] === 10 && rest[i + 1] === 10) {
+      end = i + 1;
+      break;
+    }
+  }
+  const lines: [number, number][] = [];
+  for (let at = 0; at < end; ) {
+    const next = rest.indexOf(10, at);
+    const stop = next < 0 || next >= end ? end : next + 1;
+    lines.push([at, stop]);
+    at = stop;
+  }
+  const starts = (at: number, word: string) => word.split("").every((c, i) => rest[at + i] === c.charCodeAt(0));
+  const kept: Uint8Array[] = [];
+  let dropping = false;
+  let dropped = false;
+  for (const [from, to] of lines) {
+    if (dropping && rest[from] === 0x20) continue;
+    dropping = starts(from, "gpgsig ") || starts(from, "gpgsig-sha256 ");
+    if (dropping) dropped = true;
+    else kept.push(rest.subarray(from, to));
+  }
+  if (!dropped) return rest;
+  kept.push(rest.subarray(end));
+  const out = new Uint8Array(kept.reduce((n, p) => n + p.length, 0));
+  kept.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+}
+
+/// An encoded commit of one parent or more put on `parent` in place of its first, unsigned: only the
+/// parent and the header change, and nothing else of it is read.
+export function movedOnto(bytes: Uint8Array, parent: Uint8Array): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parents = view.getUint32(0, true);
+  if (parents < 1) throw new Error("a commit put on a parent has one");
+  const at = 4 + 32 * parents;
+  const length = view.getUint32(at, true);
+  const rest = bytes.subarray(at + 4, at + 4 + length);
+  const plain = unsigned(rest);
+  const out = new Uint8Array(bytes.length - rest.length + plain.length);
+  out.set(bytes.subarray(0, at), 0);
+  out.set(parent, 4);
+  new DataView(out.buffer).setUint32(at, plain.length, true);
+  out.set(plain, at + 4);
+  out.set(bytes.subarray(at + 4 + length), at + 4 + plain.length);
+  return out;
+}
+
 export const MODE_LINK = 0o120000;
 
 /// Whether a link's content is somewhere a file system can make a link lead (`manifest::link_ok`
