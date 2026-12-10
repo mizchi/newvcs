@@ -9517,3 +9517,59 @@ fn a_sync_killed_while_it_writes_both_versions_leaves_no_file_half_written() {
     assert!(a.contains("\nMINE\n") && a.contains("\nTHEIRS\n"), "{first}: the workspace's own line is lost: {a}\n{said}");
   }
 }
+
+/// Fortieth round: a file moved on one side and removed, or moved elsewhere, on the other was
+/// merged by a sync without a word, one side's work lost: the removal undone, or one of the two
+/// moves dropped. Git's rebase stops there (rename/delete, rename/rename), as `nv git merge`
+/// refuses; so does a sync, with nothing touched, and says the path and what each side did.
+#[test]
+fn a_sync_refuses_a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let cases = [
+    ("moved-removed", "mkdir -p c && $NV git mv b.txt c/b.txt", "$NV git rm -q b.txt", "c/b.txt"),
+    ("removed-moved", "$NV git rm -q b.txt", "mkdir -p e && $NV git mv b.txt e/b.txt", "e/b.txt"),
+    ("moved-moved", "mkdir -p c && $NV git mv b.txt c/b.txt", "mkdir -p d && $NV git mv b.txt d/b.txt", "d/b.txt"),
+  ];
+  for (name, theirs, mine, named) in cases {
+    let (root, run) = two_writers(&format!("rename-{name}"));
+    assert_eq!(run("w1", &format!("{theirs} && $NV git commit -qm theirs && $NV git push -q")).0, 0, "{name}");
+    assert_eq!(run("w2", &format!("{mine} && $NV git commit -qm mine")).0, 0, "{name}");
+    let listing = |root: &Path| run_listing(&root.join("w2"));
+    let before = listing(&root);
+    let head = run("w2", "$NV git rev-parse HEAD").1;
+    let (code, said) = run("w2", "$NV sync .");
+    assert_ne!(code, 0, "{name}: one side's move or removal was merged away: {said}");
+    assert!(said.contains("b.txt") && said.contains("Nothing was touched"), "{name}: {said}");
+    assert!(!named.is_empty() && said.contains(named) || name == "moved-removed", "{name}: where it went is said: {said}");
+    assert_eq!(listing(&root), before, "{name}: nothing touched");
+    assert_eq!(run("w2", "$NV git rev-parse HEAD").1, head, "{name}");
+    // The way on it gives goes on.
+    let (code, said) = run("w2", "$NV restore . pushed && $NV sync .");
+    assert_eq!(code, 0, "{name}: {said}");
+    assert!(root.join("w2").join(if name == "removed-moved" { "a.txt" } else { "c/b.txt" }).is_file(), "{name}: {said}");
+  }
+}
+
+/// The files of a directory below `.nv`, each with what it holds.
+fn run_listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
+  let mut found = Vec::new();
+  let mut todo = vec![dir.to_path_buf()];
+  while let Some(at) = todo.pop() {
+    for entry in std::fs::read_dir(&at).unwrap().flatten() {
+      let path = entry.path();
+      if path.file_name().is_some_and(|n| n == ".nv" || n == ".git") {
+        continue;
+      }
+      if path.is_dir() {
+        todo.push(path);
+      } else {
+        found.push((path.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&path).unwrap()));
+      }
+    }
+  }
+  found.sort();
+  found
+}

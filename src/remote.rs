@@ -3376,6 +3376,53 @@ fn arrive_from(
       done.cancelled = chain(store)?;
     }
   }
+  // A file removed on both sides is one thing done alike, unless one side moved it and the other
+  // did not move it there: Git's rebase stops (rename/delete, rename/rename), as `nv git merge`
+  // refuses. Refused, before anything is written (fortieth round: the sync took the removal for
+  // the ref's own and dropped it, or kept one move and lost the other). A move is a file added
+  // with the content the removed one had where the two sides last agreed; looked for only then.
+  if !resuming {
+    let they_removed: std::collections::HashSet<&Vec<u8>> = theirs.iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p).collect();
+    let gone_on_both: Vec<&Vec<u8>> = published.iter().filter(|(p, e)| e.is_none() && they_removed.contains(p)).map(|(p, _)| p).collect();
+    let mut split = Vec::new();
+    let in_base = |store: &mut Store, path: &[u8]| -> Result<Option<Entry>> {
+      Ok(match merge_base {
+        Some(root) => crate::manifest::lookup(store, root, path)?,
+        None => None,
+      })
+    };
+    for path in gone_on_both {
+      let Some(was) = in_base(store, path)?.filter(|e| !e.is_dir()) else { continue };
+      let mut went = [Vec::new(), Vec::new()];
+      for (side, changes) in [&theirs, &published].into_iter().enumerate() {
+        for (to, entry) in changes {
+          if entry.is_some_and(|e| !e.is_dir() && e.id == was.id) && in_base(store, to)?.is_none() {
+            went[side].push(String::from_utf8_lossy(to).into_owned());
+          }
+        }
+        went[side].sort();
+      }
+      if went[0] != went[1] && (!went[0].is_empty() || !went[1].is_empty()) {
+        let said = |side: &[String], who: &str| match side {
+          [] => format!("{who} removed it"),
+          to => format!("{who} moved it to {}", to.join(", ")),
+        };
+        split.push(format!("{} ({}; {})", String::from_utf8_lossy(path), said(&went[0], "the ref"), said(&went[1], "a commit here")));
+      }
+    }
+    if !split.is_empty() {
+      landed_though_refused(ws, false, strict_landed)?;
+      let first = if workspace::unheard_push(ws).is_some() {
+        "\nThe last push from here was not heard back from, and nothing is set aside until it is: `nv push <dir>` sends it again and hears back."
+      } else {
+        ""
+      };
+      return Err(format!(
+        "a file moved on one side and removed, or moved elsewhere, on the other: {}. Nothing was touched.\nGit stops a rebase here for a person to choose; so does nv.{first} Set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+        split.join(", ")
+      ));
+    }
+  }
   // What the ref has that this workspace published is this workspace's own work, landed: not a
   // change of theirs.
   let landed: Vec<Change> = published.iter().filter(|p| theirs.contains(p)).cloned().collect();
