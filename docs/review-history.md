@@ -5452,3 +5452,53 @@ fetched, all written down). What is left of words: `rm` of a file with staged ch
 `blame` of a boundary commit (written down); a fetch that follows tags of a file or a directory
 lists them in another order, in the column of its branches; and one sequence of flavour b in
 which a merge leaves a directory empty where Git removes it, not found again by hand.
+
+### The pull request's review, second part (thirty-second round)
+
+An automated reviewer of the pull request that brought this round's fixes together found eight
+things more. Seven were so in the code, and each is a test or a case that failed first; one was a
+sentence of the documentation that said more than the code does.
+
+- **A gitlink was found by a path Git does not take as written.** `rev-parse HEAD:/sm` and
+  `HEAD:d//sub` printed the gitlink's id: the path was put in order before it was held to what a
+  path after `<rev>:` may be. `HEAD:sm/` was found too, and `HEAD:a/` of a file, where a path
+  ended by `/` names a directory and nothing else. Each is held to that before it is looked for,
+  in one place for a gitlink and for anything else (case 170).
+- **A file where a gitlink was staged or committed was taken for the gitlink.** After
+  `reset --soft` between two commits with different gitlinks at one path, a file at that path was
+  not read, and `commit -a` recorded the staged gitlink; one the last commit had was the same, and
+  `status` showed no change of type. A file or a link there is read as any other is. `reset
+  --hard` back to the gitlink, with the file there, stopped half-way at "File exists"; the file
+  makes way for the directory, as a file is written over by a file (case 171).
+- **`fsck` passed a branch that names a file.** Once a tag could name a file or a directory, a
+  branch that did was looked through as a tag is, and nothing was said. It is said as Git says it,
+  `refs/heads/<name>: not a commit`, with Git's exit for a wrong ref, 8
+  (`fsck_finds_a_branch_that_names_a_file`).
+- **A reset run from inside an empty gitlink's directory removed it.** Git refuses the reset,
+  saying the directory is the one it is run from; nv does now, and a gitlink's directory is not
+  removed from under whoever stands in it (case 172).
+- **`nv reconcile` looked at Git's index lock before it waited for a publishing's step.** With
+  `nv commit` killed while its step was in a pre-commit hook, reconcile said no commit was made,
+  and the step went on to make one. It also did not hold the workspace: run beside a living `nv
+  commit`, it read where nv stood before that commit and, once it was made, put Git back there
+  (`git reflog` showed HEAD go back one commit, and forward again at the next command). It holds
+  the workspace, reads it once it holds it, waits for the step, and only then looks
+  (`reconcile_says_what_a_step_it_waited_for_made`).
+- **A push sent again left out history the ref did not have.** Whether the server had the commit
+  that history led to was asked of the repository, not of the ref. With the ref begun since on the
+  first commit of the history, and the rest of it on another ref, the push sent again was refused
+  as standing on an unknown base, where the push as it was sent would have landed, and the note
+  that it may have landed went with the refusal. The ref is asked now; and a push sent again
+  without its history and refused on its base keeps that note, since the refusal says nothing of
+  the push as it was sent (`a_push_sent_again_leaves_out_only_history_the_ref_has`, with a new stop
+  point, `NV_DIE_AT=push-asked-again`, and against a lying server
+  `a_push_sent_again_without_its_history_and_refused_on_its_base_is_still_unheard`).
+- **A finished arrival was not said when the question after it failed.** A sync or a push that
+  finishes a sync cut short, and leaves a file with both versions, then asks how far the ref has
+  gone on, only to say so. An answer cut short there was the command's error, after the files were
+  written and the note of the arrival removed, and what it had written and left was not said. The
+  question is said to have failed, and the rest as before
+  (`a_finished_arrival_is_said_when_the_question_after_it_fails`).
+- **The documentation said `nv push` sends a push not heard back from again first.** A sync cut
+  short since comes before it, and where finishing that sync leaves a file with both versions,
+  nothing is sent until the file is settled. Written down in [Not done](limitations.md).
