@@ -94,6 +94,29 @@ fn fsck_finds_an_object_that_is_not_what_its_name_says() {
   assert!(git(&["fsck"]).status.success());
 }
 
+/// A tag may name a file, and a branch may not: `fsck` says so of a branch that does, as Git says
+/// it, and of the tag nothing (a review of the thirty-second round's pull request: once a tag
+/// could name a file, so could a branch, and `fsck` found nothing wrong).
+#[test]
+fn fsck_finds_a_branch_that_names_a_file() {
+  let sh = nv_sh("fsck-branch-of-a-file");
+  let (code, said) = sh(
+    r#"set -e
+git init -q -b main up && cd up && echo a > f && git add f && git commit -q -m one && git tag file HEAD:f && cd ..
+$NV git clone -q up w && cd w
+$NV git fsck && echo sound
+mkdir -p .nv/store/refs/remotes/origin && cp .nv/store/refs/tags/file .nv/store/refs/remotes/origin/file
+$NV git fsck && echo "sound with origin's"
+cp .nv/store/refs/tags/file .nv/store/refs/heads/broken
+set +e
+$NV git fsck 2>&1; echo "fsck: $?"
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("sound\nsound with origin's\n"), "{said}");
+  assert!(said.ends_with("error: refs/heads/broken: not a commit\nfsck: 8\n"), "{said}");
+}
+
 /// A tag of the name of a branch only origin has: Git checks the tag out with no branch, which nv
 /// does not do, and `switch` says a branch is expected (fourth pass: nv made the branch).
 #[test]

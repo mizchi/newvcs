@@ -122,7 +122,10 @@ Three things are checked:
 `fsck` is nv's own check behind Git's name: every object is read and hashed
 against its name, and from every ref each commit's parents, trees and files
 must be there. Like Git's it prints nothing when nothing is wrong; a test
-flips single bytes of the store and expects it to say so.
+flips single bytes of the store and expects it to say so. A tag may name
+a file or a directory and a branch may not: one that does is said as Git
+says it (`refs/heads/<name>: not a commit`), with Git's exit for a wrong
+ref, 8 (9 with anything else wrong, which is 1 by itself).
 
 The index is real: `git add` takes the content as it is then, a commit
 records that and nothing else, and `status` and `diff` tell the last commit,
@@ -264,7 +267,14 @@ Where it is not Git even inside those commands:
   <rev>:<path>` prints its id, `cat-file` and `show` of it find no object,
   and its directory is not looked into: there, it is as committed, and
   gone, it is removed, as to Git (thirty-second round: every look at a
-  commit with one died of "a blob is missing from the store"). `log` and
+  commit with one died of "a blob is missing from the store"). A file or
+  a link at its name is a change of type, staged and committed as that
+  file, and `reset --hard` puts the directory back in its place. A path
+  after `<rev>:` is held to what Git holds it to before one is looked for
+  (`HEAD:/sm`, `HEAD:d//sub` and `HEAD:sm/` find none), and `reset
+  --hard` run from inside the directory of one it would remove is
+  refused, as Git refuses it (a review of the pull request: each went
+  otherwise). `log` and
   `diff` given `<rev>:<path>` of one say "ambiguous argument" where Git
   says "bad object", with the same exit code. A `.git` that Git could not open as a
   repository (an empty directory, a file that names nothing) does not make

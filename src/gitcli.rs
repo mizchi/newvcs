@@ -978,6 +978,29 @@ impl Repo {
     Ok(Some((format!("heads/{name}"), Some(before), to)))
   }
 
+  /// The path given after `<rev>:`, from the top, once it is found to be one Git looks for; or
+  /// what Git says of it. Taken as written, unless it begins with `./` or `../`: one slash may end
+  /// it, and no part of it is empty or `.` (twenty-second round: `HEAD:d//a` was found as `d/a`).
+  fn tree_path(&self, rev: &str, given: &str) -> Res<Vec<u8>> {
+    let missing = || Fail { code: 128, message: format!("fatal: path '{given}' does not exist in '{rev}'") };
+    if given.starts_with('/') {
+      return Err(missing());
+    }
+    if given.starts_with("./") || given.starts_with("../") {
+      self.inside(given).map_err(|f| if f.code == 128 { self.outside(given, false) } else { f })?;
+    } else {
+      let parts = given.strip_suffix('/').unwrap_or(given);
+      if !parts.is_empty() && parts.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return if std::fs::symlink_metadata(self.ws.root.join(given)).is_ok() {
+          Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
+        } else {
+          Err(missing())
+        };
+      }
+    }
+    Ok(self.rooted_from_top(given))
+  }
+
   /// A path given on the command line, relative to the workspace root.
   /// A path given after `<rev>:`, which Git reads from the top of the tree unless it begins with `./`.
   fn rooted_from_top(&self, path: &str) -> Vec<u8> {
@@ -989,11 +1012,14 @@ impl Repo {
 
   /// Git's id of the commit of another repository (a gitlink) that `<rev>:<path>` names, if it
   /// names one: what `rev-parse` prints of it, and what other commands find is in no store here
-  /// (thirty-second round: it was "not in 'HEAD'").
+  /// (thirty-second round: it was "not in 'HEAD'"). The path is held to what `resolve_any` holds
+  /// it to before it is put in order, and one ended by `/` names a directory, which a gitlink is
+  /// not (a review of the thirty-second round's pull request: `HEAD:/sm` and `HEAD:d//sub` were
+  /// found).
   fn gitlink_named(&mut self, spec: &str) -> Option<String> {
-    let (rev, path) = spec.split_once(':').filter(|(rev, _)| !rev.is_empty())?;
+    let (rev, given) = spec.split_once(':').filter(|(rev, _)| !rev.is_empty())?;
     let commit = self.resolve(rev).ok()?;
-    let path = self.rooted_from_top(path);
+    let path = self.tree_path(rev, given).ok().filter(|_| !given.ends_with('/'))?;
     let root = root_of(&mut self.store, &commit).ok()??;
     let entry = crate::manifest::lookup(&mut self.store, root, &path).ok()??;
     (entry.mode == MODE_GITLINK).then(|| hex(&entry.id[..20]))
@@ -1150,31 +1176,16 @@ impl Repo {
         return unsupported_revision(spec, "what the index has at a path");
       }
       let commit = self.resolve(rev)?;
-      let missing = || Fail { code: 128, message: format!("fatal: path '{path}' does not exist in '{rev}'") };
-      if path.starts_with('/') {
-        return Err(missing());
-      }
-      if path.starts_with("./") || path.starts_with("../") {
-        self.inside(path).map_err(|f| if f.code == 128 { self.outside(path, false) } else { f })?;
-      }
       let given = path;
-      // Taken as written, unless it begins with `./` or `../`: one slash may end it, and no part of
-      // it is empty or `.` (twenty-second round: `HEAD:d//a` was found as `d/a`).
-      if !given.starts_with("./") && !given.starts_with("../") {
-        let parts = given.strip_suffix('/').unwrap_or(given);
-        if !parts.is_empty() && parts.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-          return if std::fs::symlink_metadata(self.ws.root.join(given)).is_ok() {
-            Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
-          } else {
-            Err(missing())
-          };
-        }
-      }
-      let path = self.rooted_from_top(path);
+      let path = self.tree_path(rev, given)?;
       // One written from where the command is run is named from the top, as Git names it
       // (thirty-second round: `HEAD:./nope` from `d` was `./nope`, where Git says `d/nope`).
-      let named =
-        if given.starts_with("./") || given.starts_with("../") { String::from_utf8_lossy(&path).into_owned() } else { given.to_string() };
+      let named = if given.starts_with("./") || given.starts_with("../") {
+        let slash = if given.ends_with('/') && !path.is_empty() { "/" } else { "" };
+        format!("{}{slash}", String::from_utf8_lossy(&path))
+      } else {
+        given.to_string()
+      };
       let missing = || Fail { code: 128, message: format!("fatal: path '{named}' does not exist in '{rev}'") };
       let root = match root_of(&mut self.store, &commit)? {
         Some(root) => root,
@@ -1184,13 +1195,23 @@ impl Repo {
       if path.is_empty() {
         return Ok(root);
       }
+      // Ended by `/`, it names a directory and nothing else, in the commit and on disk (a review
+      // of the thirty-second round's pull request: `HEAD:a/` was the file `a`).
+      let mut on_disk = self.ws.root.join(std::ffi::OsStr::from_bytes(&path)).into_os_string();
+      if given.ends_with('/') {
+        on_disk.push("/");
+      }
       return match crate::manifest::lookup(&mut self.store, root, &path)? {
+        Some(entry) if given.ends_with('/') && !entry.is_dir() => match std::fs::symlink_metadata(&on_disk) {
+          Ok(_) => Err(Fail { code: 128, message: format!("fatal: path '{named}' exists on disk, but not in '{rev}'") }),
+          Err(_) => Err(missing()),
+        },
         Some(entry) if entry.mode != crate::manifest::MODE_GITLINK => Ok(entry.id),
         // Another repository's commit is named, and is in no store here: Git finds its id and
         // then no object (`gitlink_named` has the id, for the commands that print it).
         Some(_) => Err(Fail { code: 128, message: format!("fatal: bad object {spec}") }),
         // As Git tells the two apart: a file the work tree has and the commit has not.
-        _ if std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() => {
+        _ if std::fs::symlink_metadata(&on_disk).is_ok() => {
           Err(Fail { code: 128, message: format!("fatal: path '{named}' exists on disk, but not in '{rev}'") })
         }
         _ => Err(missing()),
@@ -1415,7 +1436,13 @@ impl Repo {
         (_, Some(_)) if workspace::link_on_the_way(&self.ws.root, &path).is_none() && unknowable(&self.ws.root, &path) => (None, true),
         // Another repository's commit is not read from its directory: there is as staged, gone
         // is gone (thirty-second round: a gitlink staged by `reset --soft` was taken for gone).
-        (_, Some(staged)) if staged.mode == MODE_GITLINK => {
+        // A file or a link at its name is read as any other (a review of the thirty-second
+        // round's pull request: it was taken for the gitlink, and `commit -a` recorded that).
+        (_, Some(staged))
+          if staged.mode == MODE_GITLINK
+            && !std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path)))
+              .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink()) =>
+        {
           (None, std::fs::symlink_metadata(self.ws.root.join(std::ffi::OsStr::from_bytes(&path))).is_ok())
         }
         // As Git's index believes it is by its times, whatever its rules now store of it.
@@ -8629,10 +8656,16 @@ fn written_where_run(repo: &Repo, planned: &workspace::Move) -> Option<String> {
     return None;
   }
   let here = repo.prefix.strip_suffix(b"/").unwrap_or(&repo.prefix);
+  // A path that goes is the directory run from only where it is another repository's commit,
+  // whose directory it is (a review of the thirty-second round's pull request: it was removed).
   planned
     .files
     .iter()
-    .filter(|(_, _, becomes)| !matches!(becomes, workspace::Becomes::Gone | workspace::Becomes::Untracked))
+    .filter(|(path, _, becomes)| match becomes {
+      workspace::Becomes::Untracked => false,
+      workspace::Becomes::Gone => here == path.as_slice(),
+      _ => true,
+    })
     .map(|(path, ..)| path)
     .find(|path| here == path.as_slice() || (here.starts_with(path) && here[path.len()] == b'/'))
     .map(|path| String::from_utf8_lossy(path).into_owned())
@@ -9912,7 +9945,20 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
 /// there. Like Git's, it says nothing when nothing is wrong.
 fn fsck(mut repo: Repo) -> Res<i32> {
   let (_, mut wrong) = repo.store.check()?;
-  let mut tips: Vec<Id> = ["heads", "tags", "remotes/origin"].iter().flat_map(|p| repo.store.refs_under(p)).map(|(_, id)| id).collect();
+  let mut tips: Vec<Id> = Vec::new();
+  // A branch names a commit, and one that names anything else is said to, as Git says it, with
+  // Git's exit for a wrong ref (a review of the thirty-second round's pull request: once a tag
+  // could name a file, a branch that did passed).
+  let mut wrong_refs = 0;
+  for prefix in ["heads", "tags", "remotes/origin"] {
+    for (name, id) in repo.store.refs_under(prefix) {
+      if prefix == "heads" && repo.store.kind_of(&id)?.is_some_and(|kind| kind != Kind::Commit) {
+        wrong.push(format!("refs/heads/{name}: not a commit"));
+        wrong_refs += 1;
+      }
+      tips.push(id);
+    }
+  }
   tips.extend(repo.ws.head);
   // A ref, or a tag, may name a tree or a file, as Git's may (thirty-second round: read as a
   // commit, and a sound store called corrupt): its directories are looked through as a commit's.
@@ -9972,7 +10018,8 @@ fn fsck(mut repo: Repo) -> Res<i32> {
   for problem in &wrong {
     eprintln!("error: {problem}");
   }
-  Ok(if wrong.is_empty() { 0 } else { 1 })
+  // As Git's, an exit of 8 says a ref is wrong, 1 anything else, and 9 both.
+  Ok(if wrong_refs > 0 { 8 } else { 0 } | if wrong.len() > wrong_refs { 1 } else { 0 })
 }
 
 #[cfg(test)]

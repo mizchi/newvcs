@@ -168,3 +168,6 @@
 167-a-pull-or-a-commit-in-a-stopped-merge.sh
 168-a-pull-or-a-merge-that-cannot-go-forward.sh
 169-what-git-2-56-says-where-2-43-said-otherwise.sh
+170-a-gitlink-named-by-a-path-written-otherwise.sh
+171-a-gitlink-replaced-by-a-file.sh
+172-a-reset-from-inside-a-gitlinks-directory.sh

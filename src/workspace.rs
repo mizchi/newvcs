@@ -910,6 +910,12 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
   match if file { None } else { std::fs::symlink_metadata(&dest).ok() } {
     Some(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&dest).map_err(|e| fail("remove the link at", &dest, e))?,
     Some(meta) if meta.is_dir() && job.entry.mode != MODE_GITLINK => remove_empty(&dest).map_err(|e| fail("write", &dest, e))?,
+    // A file where a submodule's directory is to be makes way, as one where a file is to be is
+    // renamed over (a review of the thirty-second round's pull request: `reset --hard` stopped
+    // half-way at "File exists").
+    Some(meta) if !meta.is_dir() && job.entry.mode == MODE_GITLINK => {
+      std::fs::remove_file(&dest).map_err(|e| fail("remove the file at", &dest, e))?
+    }
     _ => {}
   }
   if job.entry.mode == MODE_GITLINK {
@@ -1294,21 +1300,23 @@ pub(crate) fn unplace(root: &Path, path: &[u8]) -> bool {
     return true;
   }
   let dest = root.join(to_path(path));
-  // Gone already is as good as removed; still there afterwards is not. A submodule's directory
-  // goes where nothing is in it, as Git removes it (`rmdir_or_warn`), and stays where something is.
-  if std::fs::remove_file(&dest).is_err() {
-    let _ = std::fs::remove_dir(&dest);
-  }
-  let removed = std::fs::symlink_metadata(&dest).is_err();
-  crate::limits::die_at("unplace-file");
   // The directories it leaves empty go too, but not the one the command was run from, nor one
   // above it: someone stands there, and Git leaves it (twelfth round: the caller's next command
   // found its own directory gone).
   let standing = std::env::current_dir().ok();
+  let stood_in = |d: &Path| standing.as_ref().is_some_and(|cwd| std::fs::canonicalize(d).is_ok_and(|d| cwd.starts_with(d)));
+  // Gone already is as good as removed; still there afterwards is not. A submodule's directory
+  // goes where nothing is in it, as Git removes it (`rmdir_or_warn`), and stays where something
+  // is, or where someone stands (a review of the thirty-second round's pull request: a reset run
+  // from inside it removed it).
+  if std::fs::remove_file(&dest).is_err() && !stood_in(&dest) {
+    let _ = std::fs::remove_dir(&dest);
+  }
+  let removed = std::fs::symlink_metadata(&dest).is_err();
+  crate::limits::die_at("unplace-file");
   let mut dir = dest.parent();
   while let Some(d) = dir.filter(|d| *d != root) {
-    let stood_in = standing.as_ref().is_some_and(|cwd| std::fs::canonicalize(d).is_ok_and(|d| cwd.starts_with(d)));
-    if stood_in || std::fs::remove_dir(d).is_err() {
+    if stood_in(d) || std::fs::remove_dir(d).is_err() {
       break;
     }
     dir = d.parent();
@@ -2363,12 +2371,21 @@ fn beyond_link(root: &Path, path: &[u8], known: &mut crate::store::PathMap<bool>
 fn compare(ws: &Workspace, path: &[u8], known: Option<&Indexed>, found: &mut Compared, eols: &mut Eols, ctimes: Ctimes) -> Result<()> {
   if let Some(k) = known.filter(|k| k.entry.mode == MODE_GITLINK) {
     // A submodule's directory is not ours to track; nothing at all at its name is the submodule
-    // gone, as Git has it (thirty-second round: nv saw no change).
-    found.looked.stats += 1;
-    if std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-      found.out.push((path.to_vec(), None, Some(k.entry)));
+    // gone, as Git has it (thirty-second round: nv saw no change). A file or a link there is a
+    // change of type, read as any other file is (a review of the thirty-second round's pull
+    // request: it was taken for the submodule, and `commit -a` recorded the submodule again).
+    match std::fs::symlink_metadata(ws.root.join(to_path(path))) {
+      Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {}
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        found.looked.stats += 1;
+        found.out.push((path.to_vec(), None, Some(k.entry)));
+        return Ok(());
+      }
+      _ => {
+        found.looked.stats += 1;
+        return Ok(());
+      }
     }
-    return Ok(());
   }
   // The file's whole path, in a buffer the thread keeps from one file to the next: nothing is
   // allocated for a file that turns out to be as the index has it.
