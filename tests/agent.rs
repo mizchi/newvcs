@@ -3523,3 +3523,16 @@ fn a_branch_or_tag_is_checked_out_by_its_short_name() {
     let _ = std::fs::remove_dir_all(dir.join("..").join(left));
   }
 }
+
+/// The tests work under `target/tmp`, inside the checkout of nv itself: a Git run in one of their
+/// directories that has no repository (removed by another run of the same test, or not made yet)
+/// found nv's own, and a `git add -A` there took the developer's index (a stress run of these tests
+/// left `.git/index.lock` in the checkout). No repository is looked for above `target/tmp`.
+#[test]
+fn a_test_s_git_finds_no_repository_above_the_tests() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-no-repository-above");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let (code, said) = code_of(&dir, "git rev-parse --git-dir");
+  assert_ne!(code, 0, "a Git under the tests found a repository: {said}");
+}

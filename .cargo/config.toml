@@ -1,0 +1,4 @@
+# The tests work under `target/tmp`, inside this checkout. A Git they run in a directory that has
+# no repository must not find this one: no repository is looked for above `target/tmp`.
+[env]
+GIT_CEILING_DIRECTORIES = { value = "target/tmp", relative = true }
