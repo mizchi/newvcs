@@ -3604,3 +3604,34 @@ fn beside_git_git_signs_the_commit_and_nv_makes_none_unsigned() {
   }
   let _ = std::fs::remove_file(&gpg);
 }
+
+/// The thirty-ninth round's random tester beside Git: a file a snapshot recorded and nothing
+/// committed, which a rule then left out, was unchanged to `nv since` until a snapshot let go of
+/// it, and removed after, with no file touched. The answer is the same either side of the snapshot.
+#[test]
+fn since_says_of_a_file_the_rules_now_leave_out_what_the_next_snapshot_does() {
+  let dir = adopted("since-left-out");
+  ok(&dir, "echo u > u.u && $NV mark . m1 >/dev/null 2>&1 && echo '*.u' > .gitignore");
+  let before = ok(&dir, "$NV since . m1 2>/dev/null");
+  ok(&dir, "$NV snapshot . >/dev/null 2>&1");
+  let after = ok(&dir, "$NV since . m1 2>/dev/null");
+  assert_eq!(before, after, "before a snapshot and after one, no file touched");
+  assert_eq!(after, "A .gitignore\nD u.u");
+}
+
+/// The thirty-ninth round's random tester beside Git: with a watcher running, `git rm --cached`
+/// of a file a rule leaves out wrote nothing, and `nv status --unrecorded`, the way to see that a
+/// watcher kept up, listed it. What Git's index lets go of is no write anyone missed; `nv status`
+/// and `nv commit` still have it.
+#[test]
+fn a_removal_from_gits_index_is_not_a_write_the_watcher_missed() {
+  let dir = adopted("unrecorded-dropped");
+  ok(&dir, "echo bee > b.txt && git add -A && git commit -q -m b && $NV reconcile . >/dev/null 2>&1");
+  ok(&dir, "$NV watch . --start >/dev/null && echo b.txt > .gitignore && git rm -q --cached b.txt && sleep 0.3");
+  ok(&dir, "$NV snapshot . --recorded >/dev/null 2>&1");
+  let unrecorded = ok(&dir, "$NV status . --unrecorded 2>/dev/null");
+  let status = ok(&dir, "$NV status . 2>/dev/null");
+  ok(&dir, "$NV watch . --stop >/dev/null");
+  assert_eq!(unrecorded, "", "nothing was written that no snapshot has");
+  assert_eq!(status, "A .gitignore\nD b.txt");
+}

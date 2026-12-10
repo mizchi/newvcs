@@ -5769,3 +5769,46 @@ seeds, 99,928 steps. No data was lost and every commit id agreed. Findings:
   (`a_switch_over_a_staged_file_names_it_staged`).
 - `<rev>:..` from a subdirectory, two line-ending warnings, and six wordings: written down
   (`docs/limitations.md`).
+
+## The thirty-ninth round
+
+One reviewer was given the server's address and a key, and nothing else. It built the protocol
+from what a client sends, through a proxy of its own, and sent what a client never would. Three
+findings:
+
+- **A push carried any number of contents its commits did not name.** One commit of one path and
+  200,000 tiny contents, in 2.6 MB: each was hashed and kept, readable by id, while another
+  repository's requests waited 6.2 s; at 420,000 the runtime failed after 4.7 s, with the pack
+  written. A push now carries no more contents than its commits name, its statement of union paths
+  names, and the directories it sets whole hold, counted before any is hashed (413); where it sets
+  no directory whole, a content none of them names is refused before the bucket is written
+  (`a push carries only contents its commits name, refused before any is hashed`,
+  `server/test/refusals.test.ts`).
+- **A push without `after` was answered with nothing the pusher missed.** That is what it asks
+  for: the server does not know where such a pusher stands. Written down in
+  [`docs/server.md`](server.md); the client always sends it.
+- **A submodule at the all-zero id, and mode 100664, were taken**, and the export warns under
+  `git fsck`. Git's own history has both, and every imported commit gives back its Git id: written
+  down (`docs/limitations.md`).
+
+The rest held: kinds of object taken for one another, a ref given two lines, history the
+repository never had, reads across repositories, replays and races of pushes, forged union rules,
+framing, headers, paths at 1,024 bytes through a link, ref names, and keys taken back mid-body.
+
+Another reviewer wrote a random tester beside Git, with a twin directory of plain Git as its
+oracle: about 1,100 seeds of 60 to 120 steps, a watcher in some, one mutating command in eight
+killed. No commit or file was lost, 1,946 commits of nv's had the twin's Git id, Git's view always
+matched the twin's, and no command hung. Two findings:
+
+- **`nv since` answered two ways for the same files.** A file a snapshot recorded and nothing
+  committed, that a rule then left out, was unchanged until a snapshot let go of it, and removed
+  after. It is removed either way
+  (`since_says_of_a_file_the_rules_now_leave_out_what_the_next_snapshot_does`).
+- **`nv status --unrecorded` listed a removal no write made.** With a watcher that had kept up,
+  `git rm --cached` of a file a rule leaves out was listed as unrecorded. What Git's index lets
+  go of is not a write anyone missed; `nv status` and `nv commit` still have it
+  (`a_removal_from_gits_index_is_not_a_write_the_watcher_missed`).
+
+CI found case 173 of the round before flaky: a second that began between `git add` and the
+writing of Git's index left Git trusting the file's time where nv looked at it again. The case
+now gives the file a time after the index's, so that both look again.

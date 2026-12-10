@@ -6876,9 +6876,24 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
     then.insert(path.clone(), was);
     now.insert(path, entry);
   }
-  for (path, new, old) in status(ws, look)?.0 {
+  let found = status(ws, look)?.0;
+  // What a snapshot added that Git does not track and the rules now leave out is gone from what the
+  // next snapshot records, and so from here (thirty-ninth round: it was unchanged until a snapshot
+  // let go of it, and removed after, with no file touched).
+  let left_out = if ws.head != ws.base && rules_may_have_moved(ws, &found) { left_out_untracked(store, ws)? } else { Vec::new() };
+  for (path, new, old) in found {
     then.entry(path.clone()).or_insert(old);
     now.insert(path, new.map(|(mode, bytes)| Entry { mode, id: object_id(Kind::Blob, &bytes) }));
+  }
+  for (path, _) in left_out {
+    if !then.contains_key(&path) {
+      let was = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|was| !was.is_dir()),
+        None => None,
+      };
+      then.insert(path.clone(), was);
+    }
+    now.insert(path, None);
   }
   // Against the commit, a file Git's index lets go of and its rules leave out is gone: `nv commit`
   // publishes its removal (thirty-first round: it was not listed).

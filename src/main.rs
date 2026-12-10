@@ -603,8 +603,10 @@ fn run(args: &[String]) -> Result<()> {
         listed.entry(path).and_modify(|(n, ..)| *n = now).or_insert((now, old, false));
       }
       // A file Git's index lets go of and Git's rules leave out is a removal `nv commit` publishes,
-      // whatever nv recorded of it (thirty-first round: it was not listed).
-      let dropped = newvcs::colocated::dropped_in_git(&ws)?;
+      // whatever nv recorded of it (thirty-first round: it was not listed). It is no write that
+      // went unrecorded: Git's index changed, not a file (thirty-ninth round: with a watcher that
+      // kept up, `--unrecorded` listed it).
+      let dropped = if unrecorded { Vec::new() } else { newvcs::colocated::dropped_in_git(&ws)? };
       if !dropped.is_empty() {
         let mut store = Store::open(&ws.store)?;
         let base = ws.base.map_or(Ok(None), |base| newvcs::commit::root_of(&mut store, &base))?;
