@@ -197,6 +197,7 @@ type Notes = (std::collections::BTreeMap<Vec<u8>, crate::index::Indexed>, u64);
 
 /// One path in the three places Git compares: the last commit, the index
 /// (what a commit would record), and the working tree.
+#[derive(Clone)]
 struct State {
   head: Option<Entry>,
   index: Option<Entry>,
@@ -4100,10 +4101,94 @@ fn warn_of_line_endings<'a>(repo: &Repo, paths: impl IntoIterator<Item = &'a [u8
   }
 }
 
+/// `states`, with each file a `.gitattributes` staged for removal in the same pass speaks of read
+/// as Git's staging reads it, where that is not as the look read it; `None` where nothing is.
+///
+/// Git stages the files it knows in the index's order, removals with the rest, and then those it
+/// does not know; it reads a file's rules from the disk, or from its index where the disk has none,
+/// and keeps the rules of each directory on the way to a file while the next file is on the same
+/// way (its attribute stack). So a `.gitattributes` gone from the disk still speaks of a file read
+/// before its removal is staged, and of every later file of a directory whose rules were read
+/// then; it speaks of none read after, in a directory first come to after (fortieth round: the
+/// look read them all by the index as it was, and `commit -a` made another commit than Git's).
+/// Git reads the rules, too, of a file whose times leave it in doubt, before it stages anything:
+/// those reads are not followed here (`docs/git.md`).
+fn as_git_stages(
+  repo: &Repo,
+  states: &std::collections::BTreeMap<Vec<u8>, State>,
+  pick: &dyn Fn(&[u8], &State) -> bool,
+) -> Res<Option<std::collections::BTreeMap<Vec<u8>, State>>> {
+  let staging = |path: &[u8], state: &State| pick(path, state) && (state.unmerged || !state.disk_is_index);
+  let dir_of = |path: &[u8]| path.iter().rposition(|&b| b == b'/').map_or(&path[..0], |at| &path[..at]).to_vec();
+  let removed: std::collections::BTreeSet<Vec<u8>> = states
+    .iter()
+    .filter(|(path, state)| staging(path, state) && state.index.is_some() && state.disk.is_none())
+    .filter(|(path, _)| path.rsplit(|&b| b == b'/').next() == Some(&b".gitattributes"[..]))
+    .filter(|(path, _)| std::fs::symlink_metadata(repo.ws.root.join(std::ffi::OsStr::from_bytes(path))).is_err())
+    .map(|(path, _)| dir_of(path))
+    .collect();
+  if removed.is_empty() {
+    return Ok(None);
+  }
+  let read = |state: &State| state.disk.as_ref().is_some_and(|(mode, _)| *mode != MODE_LINK);
+  // The files Git knows, in the index's order with the removals; then those it does not.
+  let known = states.iter().filter(|(path, state)| staging(path, state) && state.index.is_some());
+  let unknown = states.iter().filter(|(path, state)| staging(path, state) && state.index.is_none());
+  let mut gone_now: std::collections::HashSet<&[u8]> = Default::default();
+  // Each directory on the way to the file last read, and whether its file was gone from the
+  // index when the rules were read.
+  let mut stack: Vec<(Vec<u8>, bool)> = Vec::new();
+  let mut again: Vec<(&Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+  for (path, state) in known.chain(unknown) {
+    let dir = dir_of(path);
+    if path.ends_with(b".gitattributes") && removed.contains(&dir) && state.disk.is_none() {
+      gone_now.insert(&path[..path.len() - b".gitattributes".len()]);
+      continue;
+    }
+    if !read(state) {
+      continue;
+    }
+    let mut way: Vec<Vec<u8>> = vec![Vec::new()];
+    way.extend(dir.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| dir[..at].to_vec()));
+    if !dir.is_empty() {
+      way.push(dir.clone());
+    }
+    let kept = stack.iter().zip(&way).take_while(|((held, _), on)| held == *on).count();
+    stack.truncate(kept);
+    for on in &way[kept..] {
+      let file = if on.is_empty() { Vec::new() } else { [on.as_slice(), b"/"].concat() };
+      stack.push((on.clone(), gone_now.contains(file.as_slice())));
+    }
+    let without: Vec<Vec<u8>> = stack.iter().filter(|(_, gone)| *gone).map(|(dir, _)| dir.clone()).collect();
+    if !without.is_empty() {
+      again.push((path, without));
+    }
+  }
+  if again.is_empty() {
+    return Ok(None);
+  }
+  let mut states = states.clone();
+  let mut warnings = repo.line_endings.borrow_mut();
+  for (path, without) in again {
+    let Some((mode, bytes)) = on_disk_as_is(&repo.ws.root, path) else { continue };
+    let mut eols = crate::eol::Eols::of_workspace(&repo.ws.root, &repo.store.dir).without(without);
+    let state = states.get_mut(path).expect("a path of the states");
+    let stored = eols.to_store_at(path, &bytes, state.index.map(|e| e.id));
+    match crate::eol::round_trip_warning(eols.how(path), &bytes, stored.as_deref()) {
+      Some(said) => warnings.insert(path.clone(), said),
+      None => warnings.remove(path),
+    };
+    state.disk = Some((mode, stored.map_or(bytes, std::sync::Arc::new)));
+  }
+  Ok(Some(states))
+}
+
 /// Put into the index what is on disk now, for the paths of `states` that `pick` chooses.
 fn stage(repo: &mut Repo, states: &std::collections::BTreeMap<Vec<u8>, State>, pick: &dyn Fn(&[u8], &State) -> bool) -> Res<()> {
   // What the rules leave out and the index does not have is not added, whatever asked for it.
   let pick = |path: &[u8], state: &State| !state.ignored && pick(path, state);
+  let read_again = as_git_stages(repo, states, &pick)?;
+  let states = read_again.as_ref().unwrap_or(states);
   // A name no tree may have, to Git as to nv (one NTFS or HFS+ takes for `.git`, a link at
   // `.gitmodules`): Git adds none of what it was asked to, and says which path.
   let unnameable = states

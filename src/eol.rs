@@ -218,6 +218,8 @@ pub struct Eols {
   /// asks it when it checks files out, with the `.gitattributes` the move itself sets, by their
   /// directories (`None`, one the move takes out of the index).
   checkout: Option<HashMap<Vec<u8>, Option<crate::Id>>>,
+  /// Directories whose `.gitattributes` is taken for gone from the index too (`without`).
+  gone: std::collections::HashSet<Vec<u8>>,
 }
 
 /// A `.gitattributes` gone from the disk is read from the index, as Git reads the attributes of
@@ -328,6 +330,7 @@ impl Eols {
       from_index: None,
       crlf_stored: HashMap::new(),
       checkout: None,
+      gone: Default::default(),
     }
   }
 
@@ -349,6 +352,13 @@ impl Eols {
     eols
   }
 
+  /// These rules, with the `.gitattributes` of `dirs` read as no file at all: one gone from the
+  /// disk that a pass of Git's staging has taken out of the index by the time it reads a file.
+  pub fn without(mut self, dirs: impl IntoIterator<Item = Vec<u8>>) -> Self {
+    self.gone.extend(dirs);
+    self
+  }
+
   /// The rules of the given `.gitattributes` files: `(directory, content)`.
   pub fn of_files(files: impl IntoIterator<Item = (Vec<u8>, Arc<Vec<u8>>)>) -> Self {
     let files: Vec<(Vec<u8>, Arc<Vec<u8>>)> = files.into_iter().collect();
@@ -365,6 +375,7 @@ impl Eols {
       from_index: None,
       crlf_stored: HashMap::new(),
       checkout: None,
+      gone: Default::default(),
     }
   }
 
@@ -426,7 +437,11 @@ impl Eols {
     let Some(root) = self.root.clone() else { return };
     let from_index = &mut self.from_index;
     let checkout = &self.checkout;
+    let gone = &self.gone;
     let mut file = |dir: &[u8]| {
+      if gone.contains(dir) {
+        return None;
+      }
       let disk = || crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
       match checkout {
         Some(moving) => match moving.get(dir) {

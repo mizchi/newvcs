@@ -445,11 +445,14 @@ all of Git has it by keeping Git in the directory.
   `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
   file whose line endings a checkout would not give back ("CRLF will be
   replaced by LF"). `core.safecrlf` is not read: the warning is given
-  whatever it says, and it never refuses a file. Where `add` of a
-  directory also stages the removal of a `.gitattributes` in it, Git has
-  taken the file out of its index before it reads the files beside it and
-  nv reads them by the index as it was: they are stored as the removed
-  file said. `diff`, `show` and their `--stat` show a file whose
+  whatever it says, and it never refuses a file. Where `commit -a` or
+  `add` of a directory also stages the removal of a `.gitattributes`
+  gone from the disk, the files are read as Git's staging reads them, in
+  the index's order, a directory's rules kept while the files go on
+  under it. Git also reads the rules of a file whose times leave it in
+  doubt, before it stages anything, and keeps them for the files after
+  it: nv does not, and such a file and those after it are stored as no
+  rule says, where Git stores them as the removed file said. `diff`, `show` and their `--stat` show a file whose
   attributes say `-diff` or `binary` as Git shows a binary file, by the
   attributes on disk, for history too, and by the index's for a directory
   whose `.gitattributes` is gone from the disk; a driver named by `diff=<name>` is
