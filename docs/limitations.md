@@ -564,6 +564,11 @@
   landing calls for is done: where that catching-up leaves a file with
   both versions, what was sent again is on the ref and the rest waits.
   There is no `before-sync` for that catching-up, as for any a push makes.
+  A sync cut short since that push comes before it: `nv push` finishes
+  the sync first, and where that leaves a file with both versions, nothing
+  is sent, the push not heard back from included, until the file is
+  settled and committed (nothing moves while a file is unsettled); the
+  push after that sends it again first.
 - After `nv sync` stops, Git's verbs go on as at a `pull --rebase` that
   stopped: `git add` the settled file and `git rebase --continue`, or
   `git commit -m <message>`; while a file is not yet added both refuse,
@@ -908,7 +913,13 @@
     none was made, `status` said nothing, and `reconcile` only "in
     step"). Where Git made the commit, telling which costs a look at
     HEAD's log since the publishing began, in `check` and `status` alike,
-    and only while such a lock is there.
+    and only while such a lock is there. `nv reconcile` holds the
+    workspace as other commands do, waits for a step of a publishing
+    that outlived its command, and only then looks at the lock: what it
+    says is what came of the step (a review of the pull request: it
+    looked first, and said no commit was made of one the step went on
+    to make; run beside a living `nv commit`, it read where nv stood
+    before that commit and put Git back there).
   - A commit a pre-commit hook makes from the index nv handed Git, of
     nothing but nv's paths as the files are, is nv's commit, under the
     hook's message, also when nv was killed while the hook ran: the next

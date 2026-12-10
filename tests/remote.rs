@@ -8336,6 +8336,68 @@ fn a_push_sent_again_after_a_sync_says_it_pushed() {
   assert!(said.contains("nothing to push"), "{said}");
 }
 
+/// A push to begin the ref, with the history imported from Git ahead of the workspace's commit,
+/// not heard back from; the ref begun since by another on the first commit of that history, and
+/// the rest of it on another ref. Sent again, the push goes as it was sent, and lands: the
+/// history it would leave out is the ref's to have, not the repository's (a review of the
+/// thirty-second round's pull request: sent without it, on a commit the ref did not have, it was
+/// refused as a push on an unknown base, and the note that it may have landed went with it).
+#[test]
+fn a_push_sent_again_leaves_out_only_history_the_ref_has() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-resend-history-elsewhere");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/resend-history-elsewhere-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main seed && cd seed && echo 1 > a.txt && git add -A && git commit -q -m h0
+      echo 2 > b.txt && git add -A && git commit -q -m h1 && cd ..
+      git clone -q seed seed0 && git -C seed0 reset -q --hard HEAD~1
+      {nv} git clone -q seed w2 && {nv} remote w2 {url} main
+      {nv} git clone -q seed0 w1 && {nv} remote w1 {url} main
+      {nv} git clone -q seed w3 && {nv} remote w3 {url} other
+      "##
+    ),
+  );
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run("w2", "echo c > c.txt && $NV commit . c");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1").0, 137, "killed where it was meant to be");
+  let (code, said) = run("w1", "$NV push .");
+  assert_eq!(code, 0, "main begun on h0 alone: {said}");
+  let (code, said) = run("w3", "$NV push .");
+  assert_eq!(code, 0, "other begun on h0 and h1: {said}");
+  let (code, said) = run("w2", "NV_DIE_AT=push-asked-again $NV push .");
+  assert_eq!(code, 137, "{said}");
+  let (_, log) = run("w1", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(log, "c\nh1\nh0\n", "the push sent again landed");
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("nothing to push"), "{said}");
+}
+
 /// Thirty-second round: a sync killed once it had noted what it would write, and `nv push`: the
 /// push finished the sync, which wrote the ref's file and another with both versions, and was
 /// then refused for markers "from the last sync", with nothing said of what it had written. It

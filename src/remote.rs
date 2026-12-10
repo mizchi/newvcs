@@ -1096,7 +1096,7 @@ fn push_on(
   // what it did: nothing is pushed until they are settled (thirty-second round: refused for
   // markers "from the last sync", the push had written them, and the files around them, unsaid).
   if let Some(stopped) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
-    stopped.ref_ahead = ref_ahead(ws, &url, &name)?;
+    stopped.ref_ahead = ref_ahead_said(ws, &url, &name);
     done.synced = Synced::default().after(finished.take());
     return Ok(done);
   }
@@ -1132,7 +1132,8 @@ fn push_on(
   // the one it would have. Refused, it never lands, the first sending neither (fifteenth round:
   // the workspace stayed unsure, and the setting aside a refused sync advised was refused for it).
   if known && unheard.is_some() {
-    ask_again(store, ws, &url, &name, &mut done)?;
+    ask_again(store, ws, &url, &name, true, &mut done)?;
+    crate::limits::die_at("push-asked-again");
   }
   // Sent again and landed (or found there) by this command: the catching-up that follows is this
   // push's, as for any push put on a newer tip, and keeps nothing to undo. Going back to before it
@@ -1185,7 +1186,7 @@ fn push_on(
     // A ref that is not there yet: the push not heard back from was to start it, and is sent
     // again as it was sent.
     if !known && unheard.is_some() {
-      ask_again(store, ws, &url, &name, &mut done)?;
+      ask_again(store, ws, &url, &name, false, &mut done)?;
     }
     return Ok(done);
   }
@@ -1573,7 +1574,8 @@ fn push_on(
 /// The server answers a push that landed with where it landed; one that did not is checked now,
 /// against everything the ref took since that position, which only grows. Refused, it never
 /// lands, and the note goes. Landed, the note stays until the catching up finds it on the ref.
-fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done: &mut Pushed) -> Result<()> {
+/// `known`: the ref is there.
+fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known: bool, done: &mut Pushed) -> Result<()> {
   let Some((count, last, Some(after))) = workspace::unheard_sent(ws) else { return Ok(()) };
   let mut chain = Vec::new();
   let mut at = Some(last);
@@ -1591,12 +1593,18 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
   // goes no more: the server knows a push sent again by its last commit, and what is counted is
   // the workspace's own (thirty-second round: "pushed 2 commits", the first commit imported from
   // Git among them, and its files sent again).
+  // The ref, where it is there, has to have it in its own history: a commit the repository has on
+  // another ref is no base for a push to this one, which the server refuses as on an unknown base,
+  // where the push as it was sent would land (a review of the thirty-second round's pull request).
+  // A ref not there yet is begun on a commit another ref has, as a push begins one.
   let history = workspace::unheard_history(ws).min(count.saturating_sub(1));
+  let mut left_out = false;
   if history > 0
     && let Some(base) = chain[history].parents.first().copied()
-    && server_has(url, &base)?
+    && if known { ref_holds(url, name, &base)? } else { server_has(url, &base)? }
   {
     chain.drain(..history);
+    left_out = true;
   }
   let (sent, count) = (chain.len(), count - history);
   let mut sending = Pushed::default();
@@ -1607,6 +1615,9 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     return Err(unheard_push_said(status, &answer));
   }
   match json(&answer)?["status"].as_str() {
+    // Sent without the history it carried, it is not the push as it was sent: refused on its
+    // base, it says nothing of whether that push landed, and the note stays (the review above).
+    Some("unknown-base") if left_out => {}
     Some("conflict" | "unknown-base") => {
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
@@ -1701,6 +1712,16 @@ fn server_has(url: &str, id: &Id) -> Result<bool> {
     200 => Ok(true),
     404 => Ok(false),
     _ => Err(not_answered("whether it has the commit the ref would begin on", status, &answer)),
+  }
+}
+
+/// Whether the ref has this commit in its own history: what a push on it is checked against.
+fn ref_holds(url: &str, name: &str, id: &Id) -> Result<bool> {
+  let (status, answer) = send(("POST", &format!("{url}/locate/{name}")), Some(id.as_slice()))?;
+  match status {
+    200 => Ok(json(&answer).ok().and_then(|answer| id_of(&answer["id"]).ok()) == Some(*id)),
+    404 => Ok(false),
+    _ => Err(not_answered("whether the ref has the commit a push sent again would stand on", status, &answer)),
   }
 }
 
@@ -2048,7 +2069,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // that is what this sync did.
   *finished = resume(store, ws, &url, author)?;
   if let Some(done) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
-    done.ref_ahead = ref_ahead(ws, &url, &name)?;
+    done.ref_ahead = ref_ahead_said(ws, &url, &name);
     return Ok(Synced::default());
   }
   settled(store, ws)?;
@@ -2114,6 +2135,17 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
 /// How many commits the ref has past where the workspace now stands on it: said where a command
 /// stops at files an arrival it finished left with both versions, short of the ref's tip
 /// (thirty-second round: nothing said the ref had gone on). One request, of where the ref is.
+/// `ref_ahead`, asked after an arrival cut short has been finished, only to say how far the ref
+/// has gone on: a question that fails is said, and takes nothing from what the arrival did, which
+/// is done and said all the same (a review of the thirty-second round's pull request: the files
+/// were written and the note gone, and only the failed question was said).
+fn ref_ahead_said(ws: &Workspace, url: &str, name: &str) -> usize {
+  ref_ahead(ws, url, name).unwrap_or_else(|why| {
+    eprintln!("nv: how far `{name}` has gone on since is not known: {why}");
+    0
+  })
+}
+
 fn ref_ahead(ws: &Workspace, url: &str, name: &str) -> Result<usize> {
   let (status, answer) = send(("GET", &format!("{url}/refs/{name}")), None)?;
   if status != 200 {

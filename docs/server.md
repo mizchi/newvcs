@@ -902,7 +902,12 @@ What the fifteenth round's server reviewer asked to have written down:
   last push carries one commit of it at least. Where the repository has
   that commit already (on another ref), nothing of the history goes:
   the push carries that commit alone, without contents, and the ref
-  starts there. A merge in that history is refused before anything is
+  starts there. Such a push not heard back from is sent again without
+  that history only where the ref, if it is there, has it in its own
+  history; where it has not, the push goes as it was sent. Refused then
+  as standing on a commit the ref has not, it is not the push as sent
+  that was refused, and the workspace still takes it as one that may
+  have landed. A merge in that history is refused before anything is
   sent, as any push of a merge is, and `--flatten` sends each as one
   commit; so is a content the store lacks that a commit names, looked
   for in every commit before the first push goes. A content below a
