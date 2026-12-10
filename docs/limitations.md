@@ -282,10 +282,11 @@
   they are, unpacked by the server: what it costs is what the answer
   holds, as a read of any content by itself is. What one push unpacks is
   bounded (["The server"](server.md), "What one request may be").
-- A commit whose message holds a NUL, or that gives a file mode 100664,
-  is taken, by the server and the client: Git's history has both, and
-  every imported commit has to give back its Git id. `git fsck --strict`
-  of such a history warns.
+- A commit whose message holds a NUL, that gives a file mode 100664, or
+  a submodule at the all-zero id, is taken, by the server and the client:
+  Git's history has them, and every imported commit has to give back its
+  Git id. `git fsck` of such a history warns (`--strict` says `nullSha1`
+  as an error); a remote that refuses warnings refuses its export.
 - Changes in another order, or a removal of a path the parent does not
   have, make a commit another nv id for the same Git commit; neither the
   server nor the client refuses them (seventeenth round). The order

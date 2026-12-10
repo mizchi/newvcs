@@ -527,7 +527,8 @@ test("an adoption takes over what the repository it names has, in parts, and nam
   const n = 40_000;
   const contents = Array.from({ length: n }, (_, i) => text(`content ${i}\n`));
   const theirs = contents.filter((_, i) => i % 2 === 0);
-  const first = commit(null, [["readme", contents[0]!]]);
+  // Named by a commit: a push carries only what its commits name (round 39).
+  const first = commit(null, theirs.map((c, i) => [`t${i}`, c] as [string, Uint8Array]));
   const sent = new Uint8Array(theirs.reduce((size, c) => size + 4 + c.length, 0));
   theirs.reduce((at, c) => (sent.set(u32(c.length), at), sent.set(c, at + 4), at + 4 + c.length), 0);
   assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: cat(u32(first.length), first, sent) })).status, 200);

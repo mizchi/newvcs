@@ -640,7 +640,11 @@ What the fifteenth round's server reviewer asked to have written down:
   u32 counts what follows) starts with a byte: 0, and the bytes as they
   are; or 1, a little-endian u32 of how many bytes the content holds
   unpacked (not the length of what follows it), and the zstd frame, to
-  the frame's end. A zstd frame is one with nothing after it, no
+  the frame's end. `after` is where the pusher last saw the ref; the
+  answer carries what the ref took after it. A push without one is
+  taken, and its answer carries nothing the pusher missed: the server
+  does not know where it stands. The client always sends it.
+  A zstd frame is one with nothing after it, no
   dictionary, no checksum, a window of 16 MB at most, and exactly the
   bytes it said it holds; anything else is refused (`server/unpacker`).
   A client takes a frame the server hands it when it unpacks to exactly
@@ -653,7 +657,16 @@ What the fifteenth round's server reviewer asked to have written down:
   commits carry is bounded too, and looked at in their bytes before any
   of them is decoded: 100,000 paths changed over all its commits, and a
   commit's header and message of 1 MiB; past either the push is refused
-  (413) and nothing of it is taken. Within the body's 32 MiB, one commit
+  (413) and nothing of it is taken. Its contents are the ones its
+  commits name, what its statement names to merge with, and the files
+  the repository could not find below a directory it sets whole: more
+  frames than those come to are refused (413) before any is hashed, and
+  where it sets no directory whole, a content none of them names is
+  refused (400) before anything is written to the bucket. Before (thirty-
+  ninth round), a push of one path carried 200,000 tiny contents nothing
+  named, in 2.6 MB: each was hashed and kept, readable by id, while
+  another repository's requests waited 6.2 s; 420,000 failed in the
+  runtime after 4.7 s, its pack written. Within the body's 32 MiB, one commit
   of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
   40 s and 14 to 19 s, every other request waiting behind it (thirty-second
   round; **A push holds the server for as long as its paths**, below).

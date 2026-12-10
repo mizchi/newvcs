@@ -287,3 +287,25 @@ test("what one push carries is bounded: 100,000 paths, and a commit's header and
   // At the bounds, taken.
   assert.equal((await push(repo, "main", [encode({ parents: [], rest: said((1 << 20) - 100), changes: [{ path: text("a"), entry: file("p\n") }] })], ["p\n"])).status, 200);
 });
+
+test("a push carries only contents its commits name, refused before any is hashed", async () => {
+  // Round 39: one commit of one path, and 200,000 tiny contents nothing names, in 2.6 MB: each was
+  // hashed and kept, and another repository's requests waited 6.2 s; 420,000 failed in the
+  // runtime after 4.7 s, with its pack written.
+  const repo = fresh();
+  const before = packs();
+  const extra = Array.from({ length: 200_000 }, (_, i) => `x${i}`);
+  const started = performance.now();
+  const pushed = await push(repo, "main", [commit(null, [["a", file("a\n")]])], ["a\n", ...extra]);
+  assert.equal(pushed.status, 413, JSON.stringify(pushed.answer));
+  assert.match(pushed.answer.error ?? "", /contents its commits name/);
+  assert.ok(performance.now() - started < 1_500, `refused after ${performance.now() - started} ms`);
+  // A few unnamed, within the count, are refused too: by name, once hashed.
+  const few = await push(repo, "main", [commit(null, [["a", file("a\n")], ["b", file("b\n")]])], ["a\n", "stray\n"]);
+  assert.equal(few.status, 400, JSON.stringify(few.answer));
+  assert.match(few.answer.error ?? "", /no commit of the push names/);
+  assert.equal(packs(), before, "refused, and its contents were written to the bucket");
+  assert.equal((await call(`${repo}/refs/main`)).status, 404);
+  // What it names, taken; the same content named twice is sent once or twice.
+  assert.equal((await push(repo, "main", [commit(null, [["a", file("a\n")], ["b", file("a\n")]])], ["a\n", "a\n"])).status, 200);
+});
