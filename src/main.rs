@@ -1445,6 +1445,16 @@ fn run(args: &[String]) -> Result<()> {
         done.removed,
         ms(started)
       );
+      if !done.left.is_empty() {
+        let mut left: Vec<String> = done.left.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+        left.sort();
+        eprintln!(
+          "nv: changed after the restore was cut short, where it had nothing to write, and left as {} on top of the state: {}{}",
+          if left.len() == 1 { "it is" } else { "they are" },
+          left.join(", "),
+          done.kept.map(|id| format!(" (all of it is in {}, kept)", &hex(&id)[..12])).unwrap_or_default()
+        );
+      }
     }
     "mark" => {
       let (mut ws, mut store) = opened(arg(1)?)?;

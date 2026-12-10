@@ -3583,7 +3583,7 @@ fn fetched(repo: &mut Repo, say: bool) -> Res<Fetched> {
 
 /// Whether `ancestor` is `from` or one of its ancestors: a walk back from `from` that stops once
 /// it is found.
-fn reaches(store: &mut Store, from: Id, ancestor: Id) -> crate::Result<bool> {
+pub(crate) fn reaches(store: &mut Store, from: Id, ancestor: Id) -> crate::Result<bool> {
   let mut seen = std::collections::HashSet::from([from]);
   let mut todo = vec![from];
   while let Some(at) = todo.pop() {

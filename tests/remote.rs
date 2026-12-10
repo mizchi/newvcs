@@ -9573,3 +9573,37 @@ fn run_listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
   found.sort();
   found
 }
+
+/// Forty-first round: a mark made on a commit that `restore pushed` then set aside, restored after
+/// a commit was pushed on top of where the workspace was set back to. Going back onto the commit
+/// set aside would take the workspace off the one it pushed since, unsaid, and the sync after the
+/// refused push published that commit's undoing. A restore never takes the workspace off what it
+/// published: it stays on it, with the state's files on top, uncommitted.
+#[test]
+fn a_restore_does_not_take_the_workspace_off_a_commit_it_pushed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("restore-off-pushed");
+  let (code, said) = run(
+    "w1",
+    "echo b > b && $NV commit . B >/dev/null && echo m > m && $NV mark . m >/dev/null \
+     && $NV restore . pushed >/dev/null && echo c > c && $NV commit . C >/dev/null && $NV push . >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let head = run("w1", "$NV git rev-parse HEAD").1;
+  let (code, said) = run("w1", "$NV restore . m");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV git rev-parse HEAD").1, head, "the workspace stays on what it pushed: {said}");
+  for (file, there) in [("b", true), ("m", true), ("c", false)] {
+    assert_eq!(root.join("w1").join(file).exists(), there, "{file}: the state's files: {said}");
+  }
+  // What it publishes next is the state's files on top of what it pushed, and nothing else.
+  let (code, said) = run("w1", "$NV commit . again >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && ls && $NV git log --format=%s");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\nC\n") || said.contains("C\n"), "C stays in the ref's history: {said}");
+  assert!(!root.join("w2").join("c").exists(), "the commit after it removed c, as asked: {said}");
+}

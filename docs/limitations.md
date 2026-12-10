@@ -111,6 +111,10 @@
   takes the workspace off the commits made after it was set back. They leave `nv pending`;
   the restore names each of them and the state that goes back to them, files and all. It is
   not refused: going back to what one marked is what was asked, and nothing is lost by it.
+  Where a commit was pushed since, the workspace stays on it: the commits set aside come back
+  as their files only, uncommitted on top of what was pushed, as a restore of any state from
+  before that push does. What was published is not undone unless a commit of those files says
+  so.
 - Beside Git, `restore pushed` brings Git along to the ref as last seen, and restoring the
   state it set aside does not bring Git back: Git stays on the pushed commit, and the commits
   set aside come back as their files only, uncommitted on top of it. Where Git is is Git's to

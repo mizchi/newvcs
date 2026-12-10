@@ -4993,6 +4993,9 @@ pub struct Restored {
   /// Setting aside finished after an edit made since it was cut short: the state it set aside
   /// when it began, below `kept`, whose files are the edit's on top of what was written.
   pub began_with: Option<Id>,
+  /// Finishing one cut short: the paths changed after it was cut short that it had nothing to
+  /// write at, left as they are on top of the state (forty-first round: they were not named).
+  pub left: Vec<Vec<u8>>,
 }
 
 /// Make the files what they were at `target`, a snapshot or a commit.
@@ -5166,7 +5169,16 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         published.insert(id);
         at = Commit::parents_of(store, &id)?.first().copied();
       }
-      if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str())) {
+      if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str()))
+        // Only where what the workspace pushed is below it: one set aside by `restore pushed`, with
+        // a commit pushed since, would take the workspace off that commit, and the sync after the
+        // push it refuses would publish the commit's undoing (forty-first round). The workspace
+        // stays on what it published, with the state's files on top of it.
+        && match ws.pushed {
+          Some(pushed) => crate::gitcli::reaches(store, *stood_on, pushed)?,
+          None => true,
+        }
+      {
         return restore_noted(store, ws, target, author, look, Going::State, Some(*stood_on));
       }
     }
@@ -5282,7 +5294,7 @@ fn restore_noted(
     None => None,
   };
   let to = root_of(store, &target)?;
-  let mut done = Restored { kept, written: 0, removed: 0, began_with: None };
+  let mut done = Restored { kept, written: 0, removed: 0, began_with: None, left: Vec::new() };
   let mut stuck: Vec<String> = Vec::new();
   let mut index = ws.load_index();
   let mut placed = Placed::default();
@@ -5498,6 +5510,7 @@ fn restore_noted(
         None if had.is_none() => continue,
         None => None,
       };
+      done.left.push(path.clone());
       edited.push((path, now));
     }
     if let (false, Some(went)) = (edited.is_empty(), went_from.or(ws.head)) {

@@ -5863,3 +5863,25 @@ Not followed: `switch` listing a file it had just written as modified, which Git
 some runs and not others, by the second the file was written in; and the wording of three
 messages on stderr (a failed `mv`, an attribute name Git rejects, line-ending warnings), which
 `docs/limitations.md` already says may differ.
+
+## The forty-first round
+
+A reviewer wrote a random tester of one workspace and a fork of it with no Git beside them,
+pushing and syncing on the dev server: files of every kind written, moved and swapped,
+recorded by every means nv has, restored to marks, ids, `pushed` and `before-sync`, the watcher
+started and killed, and every recording command killed at 0.5 to 40 ms. Its oracle was a map of
+every state's id to the files on disk when it was recorded. 2,106 seeds and about 163,000
+steps: nothing hung, `nv verify` never failed, no state checked out wrong, no kill left a file
+neither old nor new, and the watcher missed no write. Two findings:
+
+- **A restore of a mark took the workspace off a commit it had pushed since, unsaid.** A mark
+  made on a commit that `restore pushed` then set aside, restored after another commit was
+  pushed: the workspace went back to standing on the commit set aside, the next push was
+  refused, and the sync after it published the pushed commit's undoing under the other's
+  message. A restore no longer takes the workspace off what it pushed: it stays on it, with the
+  state's files on top, uncommitted, as a restore of any state from before that push does
+  (`a_restore_does_not_take_the_workspace_off_a_commit_it_pushed`).
+- **Finishing a restore cut short named nothing it left.** A file removed, or a new one made,
+  after the kill, where the restore had nothing to write, stayed as it was (recorded, in the
+  state the restore keeps) and the restore said only that it was done. It now names each, and
+  the state that has them (`a_restore_cut_short_names_what_it_leaves_as_it_is`).

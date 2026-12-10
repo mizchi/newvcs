@@ -3580,3 +3580,26 @@ fn in_a_view_a_reset_never_takes_what_is_outside_it_for_gone() {
   let said = ok(&root.join("V"), "$NV git reset -q --soft HEAD~1 && $NV git status --short");
   assert_eq!(said, "M  d1/f");
 }
+
+/// Forty-first round: a restore cut short, and then a file it had nothing to write at removed,
+/// and a new file made. The restore that finishes it said it was at the state, and named neither.
+/// They are changes made after the kill, on top of what the restore wrote, and stay (as the
+/// twenty-fourth round has an edit stay); the restore names each, and the state that keeps them.
+#[test]
+fn a_restore_cut_short_names_what_it_leaves_as_it_is() {
+  let dir = workspace("restore-cut-short-removed-since");
+  ok(&dir, "$NV mark . A && echo a2 > a.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "rm b.txt && echo made > new.txt && $NV restore . A");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1", "{said}");
+  assert!(said.contains("b.txt") && said.contains("new.txt"), "what it leaves as it is is named: {said}");
+  let mut since: Vec<String> = ok(&dir, "$NV since . A").lines().map(str::to_string).collect();
+  since.sort();
+  assert_eq!(since, ["A new.txt", "D b.txt"], "{said}");
+  // What was made since is kept, in the state the finished restore names.
+  let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("names what it kept: {said}")));
+  ok(&dir, &format!("$NV restore . {kept}"));
+  assert_eq!(ok(&dir, "cat new.txt"), "made");
+}
