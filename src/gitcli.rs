@@ -2529,7 +2529,7 @@ fn encoded_otherwise(root: &Path) -> Option<String> {
 /// only where it makes a commit or stops is asked there (`unspoken_in_a_merge`).
 fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   let top = workspace::top_of(at).and_then(|top| std::fs::canonicalize(top).ok());
-  let root = top.unwrap_or_else(|| at.to_path_buf());
+  let root = top.clone().unwrap_or_else(|| at.to_path_buf());
   let looks_at_files =
     ["add", "rm", "mv", "restore", "reset", "commit", "status", "diff", "blame", "checkout", "switch", "merge", "pull", "clone"];
   // An excludes file that is a directory Git cannot read, and dies where it first reads it:
@@ -2636,7 +2636,13 @@ fn unspoken_configuration(at: &Path, command: &str, args: &[&str]) -> Res<()> {
   // Where the file system tells case apart, core.ignoreCase=true has Git take `a.txt` for the
   // tracked `A.txt`; nv tells names apart as the file system does (twenty-ninth round: it staged a
   // second file). Where the file system folds case, nv folds too, as Git does there.
-  let folds = root.join(workspace::META.to_ascii_uppercase()).join("workspace").is_file();
+  // Outside a workspace (a `clone` run in a Git checkout), the file system is asked: the name of
+  // a directory on the way spelt in the other case (macOS CI: a clone inside a checkout was
+  // refused, as no workspace there said that the file system folds).
+  let folds = match &top {
+    Some(_) => root.join(workspace::META.to_ascii_uppercase()).join("workspace").is_file(),
+    None => folds_case(&root),
+  };
   if looks_at_files.contains(&command) && !folds && switched_on(&root, "core", "ignorecase") {
     return unsupported(format_args!(
       "{command}` (core.ignoreCase is set on a file system that tells case apart: Git would take names that differ in case for one)"
@@ -3697,6 +3703,23 @@ fn clone(at: &Path, args: &[&str]) -> Res<i32> {
 }
 
 /// Whether two paths are one directory or file to the file system.
+/// Whether the file system `dir` is on takes names that differ in case for one: the nearest
+/// directory on the way whose name has a letter, spelt with each ASCII letter in the other case,
+/// is the same directory. Nothing is written.
+fn folds_case(dir: &Path) -> bool {
+  let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+  for at in dir.ancestors() {
+    let Some(name) = at.file_name().and_then(|name| name.to_str()) else { continue };
+    if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+      continue;
+    }
+    let other: String =
+      name.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect();
+    return same_file(at, &at.with_file_name(other));
+  }
+  false
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   match (std::fs::metadata(a), std::fs::metadata(b)) {

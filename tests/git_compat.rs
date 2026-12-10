@@ -1353,8 +1353,8 @@ fn a_clone_of_a_directory_inside_a_checkout_is_not_a_clone_of_the_checkout() {
   assert_eq!(code, Some(0), "{said}");
   for at in ["git checkout -q --detach", "git checkout -q main"] {
     for source in ["w", "plain"] {
-      let (code, said) = sh(&format!("cd outer && {at} && $NV git clone -q {source} copied; echo $?; ls -d copied"));
-      assert_eq!(code, Some(2), "{at} {source}: {said}");
+      let (code, said) = sh(&format!("cd outer && {at} && $NV git clone -q {source} copied; echo $?; test ! -e copied"));
+      assert_eq!(code, Some(0), "{at} {source}: {said}");
       assert!(said.contains("\n128\n") || said.starts_with("128\n"), "{at} {source}: {said}");
       assert!(said.contains(&format!("fatal: repository '{source}' does not exist\n")), "{at} {source}: {said}");
     }
