@@ -181,10 +181,26 @@ before:
   length only: lines of seven are text there. The refusals say so. The
   attribute is read from the files on disk, as `merge` is, when a command
   writes or looks for markers, and a marker is 255 long at most (the
-  merge borrowed from gitoxide counts in a byte; Git has no limit). What cannot be merged as text (a file one side
-  removed, a binary file, a file `.gitattributes` says is not merged)
-  stops the sync with nothing touched. The way on
-  from there is `nv restore <dir> pushed`: the workspace goes to the ref
+  merge borrowed from gitoxide counts in a byte; Git has no limit). A file
+  the ref moved to another name without changing it, and that the
+  workspace changed, is followed, as Git's rebase follows it: the change
+  is made at the new name, in the commit that made it, merged with what
+  is there as any file is, and an edit not committed goes there too, still
+  not committed (mizchi/newvcs#93). A move is a path the ref removed and
+  the one path it added whose content is what the removed one had where
+  the two sides last agreed; only the paths the two sides changed are
+  looked at. The server does not follow moves: a push that changes a file
+  the ref moved meets the ref at the old path and is refused, and the
+  sync makes the change where the file went. What cannot be merged as
+  text (a file one side removed, a binary file, a file `.gitattributes`
+  says is not merged) stops the sync with nothing touched, and the push
+  refused before it says the sync names what does not merge. The ways on
+  from there are two. The path made what the ref has (removed, for a
+  file the ref removed) and committed: the sync then puts each commit on
+  the tip with its own message, and a commit whose change comes to
+  nothing there (an edit of the file removed since) is dropped, and said
+  to be, rather than named in a commit that does not have it. Or
+  `nv restore <dir> pushed`: the workspace goes to the ref
   as it last saw it, and what it had beyond that (commits not pushed,
   snapshots, the files) is set aside under an id it prints, to be read
   with `nv since` or written out beside the workspace with `nv checkout`.

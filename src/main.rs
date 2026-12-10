@@ -2034,7 +2034,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if s.superseded > 0 {
     text.push_str(&format!(
-      "\n{} commits made here and not yet pushed are dropped: the ref already has the changes they made, under commits of its own",
+      "\n{} commits made here and not yet pushed are dropped: what they come to with the commits after them, the ref already has, under commits of its own",
       s.superseded
     ));
   }
