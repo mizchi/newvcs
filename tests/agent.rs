@@ -3426,3 +3426,27 @@ fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("already exists") && !said.contains("killed"), "{said}");
 }
+
+/// Thirty-second round: `restore <state>` of a state set aside, while the workspace stands on a
+/// commit made after it went back to that state, said the workspace was at that state, which
+/// stands on an older commit; the next `restore pushed` set aside that state again, under its
+/// old id, and the commit was in nothing it named. Going back to a state that does not stand on
+/// the commit the workspace stands on leaves the workspace at a new state on that commit, with
+/// the state's files: what is set aside next has the commit.
+#[test]
+fn a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it() {
+  let dir = fresh("restore-aside-commit");
+  ok(&dir, "git init -q -b main seed && (cd seed && echo 0 > f && git add -A && git commit -q -m init) && $NV git clone -q seed ws");
+  let ws = dir.join("ws");
+  ok(&ws, "echo 1 > f && $NV commit . c1 >/dev/null && echo 2 > f");
+  let s = id_of(&ok(&ws, "$NV restore . pushed"));
+  ok(&ws, &format!("$NV restore . {s} >/dev/null && $NV commit . c2 >/dev/null && $NV restore . {s}"));
+  assert_eq!(ok(&ws, "$NV git log --format=%s"), "c2\nc1\ninit", "the workspace still stands on c2");
+  let t = id_of(&ok(&ws, "$NV restore . pushed"));
+  assert_ne!(t, s, "what is set aside now holds c2, which the state set aside before does not");
+  assert_eq!(ok(&ws, "cat f"), "0");
+  ok(&ws, &format!("$NV restore . {t} >/dev/null"));
+  assert_eq!(ok(&ws, "$NV git log --format=%s"), "c2\nc1\ninit", "c2 is in what was set aside");
+  assert_eq!(ok(&ws, "cat f"), "2");
+  assert_eq!(ok(&ws, "$NV status ."), "");
+}

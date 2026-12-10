@@ -3625,6 +3625,14 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
   Some((count, last, text.split_whitespace().nth(2).and_then(|seq| seq.parse().ok())))
 }
 
+/// Of the commits a push not heard back from carried, how many, from the first, are the history
+/// the workspace stands on (imported from Git, or taken from another repository) that a ref begun
+/// by it was given ahead of its own commits. Notes from before it was noted have none.
+pub fn unheard_history(ws: &Workspace) -> usize {
+  let text = std::fs::read_to_string(unheard(ws)).ok();
+  text.and_then(|text| text.split_whitespace().nth(4).and_then(|n| n.parse().ok())).unwrap_or(0)
+}
+
 /// The workspace's own last commit a push not heard back from carried: the one it sent, unless a
 /// merge was sent flattened. Notes from before it was noted have none.
 pub fn unheard_own(ws: &Workspace) -> Option<Id> {
@@ -4985,7 +4993,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
       if passed.iter().any(|id| brought.contains(id) && !committed.contains(hex(id).as_str())) {
         return Err(format!(
-          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+          "that state stands on what the last sync brought, and that sync was undone: its files here would be the ref's commits made again as changes of this workspace's own, and the next commit would publish them as yours. Nothing was touched.\nTo go back to it, take the ref's commits in again first: nv sync <dir>, then nv restore <dir> <state>. That goes while the ref is still where the sync undone left it; once the ref has gone on, the state is from before the last catching-up and is refused, and its files are to be had in a directory of their own, as below\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
           store.dir.display(),
           hex(&target)
         ));
@@ -5434,10 +5442,17 @@ fn restore_noted(
   // What it wrote, on the disk before its note goes (`crate::sync_written`).
   crate::sync_written(&ws.root, written.iter().map(Vec::as_slice))?;
   ws.log("restore", &target)?;
-  ws.head = Some(target);
   if stand_on.is_some() {
     ws.base = stand_on;
   }
+  // A state that does not stand on the commit the workspace stands on (one recorded before a
+  // commit made since, or an older commit) is its files on that commit: recorded so, and the
+  // workspace at that, never at the state itself (thirty-second round: at the state, the next
+  // `restore pushed` set it aside again under its old id, without the commit made since).
+  ws.head = Some(match going {
+    Going::State => on_where_it_stands(store, ws, target, author)?,
+    _ => target,
+  });
   placed.into_index(&mut index);
   // On the disk before the note goes: a file system that keeps renames in no order could keep the
   // note's removal and not the workspace's file, and the files written be taken for an edit of
@@ -5477,6 +5492,52 @@ fn restore_noted(
     ));
   }
   Ok(done)
+}
+
+/// The state a restore to `target` leaves the workspace at: `target` where it stands on the commit
+/// the workspace stands on, and otherwise a state of its own on that commit with `target`'s files.
+/// What lies between is snapshots; the first commit met that this workspace published, synced to
+/// or was made at, and is not that commit, is one `target` stands on instead.
+fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &str) -> Result<Id> {
+  let Some(base) = ws.base.filter(|base| *base != target) else { return Ok(target) };
+  // Usually a few snapshots on it: found so without reading the log.
+  let mut at = Some(target);
+  for _ in 0..64 {
+    let Some(id) = at.filter(|id| Some(*id) != ws.pushed && Some(*id) != ws.start) else { break };
+    if id == base {
+      return Ok(target);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  let logged = ws.operations();
+  let published: std::collections::HashSet<&str> =
+    logged.iter().filter(|(_, what, _)| what == "commit" || what == "sync").map(|(_, _, id)| id.as_str()).collect();
+  let mut at = Some(target);
+  for _ in 0..65536 {
+    let Some(id) = at else { break };
+    if id == base {
+      return Ok(target);
+    }
+    if Some(id) == ws.pushed || Some(id) == ws.start || published.contains(hex(&id).as_str()) {
+      break;
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  // A directory a snapshot above that commit set whole, and that still is that directory, stays one change.
+  let whole = whole_since(store, Some(target), at)?;
+  let (from, to) = (root_of(store, &base)?, root_of(store, &target)?);
+  let changes = crate::manifest::diff_keeping(store, from, to, &whole)?;
+  if changes.is_empty() {
+    return Ok(base);
+  }
+  let said = format!("the files of {}, gone back to on the commit the workspace stands on", &hex(&target)[..12]);
+  let id = Commit { parents: vec![base], rest: rest_of(author, &said), changes }.store(store)?;
+  root_of(store, &id)?;
+  store.durable()?;
+  // Logged as where a restore went, not as a state recorded: `~N` counts what was recorded, and
+  // `~0` after a restore is still what was on disk when it ran.
+  ws.log("restore", &id)?;
+  Ok(id)
 }
 
 /// Where a workspace stood before it last caught up with its ref: enough to
@@ -5527,6 +5588,19 @@ impl Standing {
       Ok(note) => crate::write_durable(&Self::pushing(ws), note),
       Err(_) => Ok(()),
     }
+  }
+
+  /// What the workspace had before the catching-up, recorded again with what was written while it
+  /// was cut short (`from` then, `to` now): undoing it goes back to that. Only where the
+  /// catching-up kept is the one that began at `from`.
+  pub(crate) fn moved_head(ws: &Workspace, from: Id, to: Id) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(Self::file(ws)) else { return Ok(()) };
+    let mut fields: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if fields.first().map(String::as_str) != Some(hex(&from).as_str()) {
+      return Ok(());
+    }
+    fields[0] = hex(&to);
+    crate::write_whole(&Self::file(ws), format!("{}\n", fields.join(" ")))
   }
 
   /// Note the commit the catching-up left the workspace on: undoing it is offered only while the
@@ -5606,7 +5680,7 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
       std::fs::read_to_string(mark_file(ws, BEFORE_UNDO)).ok().and_then(|text| unhex(text.trim())).and_then(|b| Id::try_from(b).ok());
     let kept = kept.map_or(String::new(), |id| {
       format!(
-        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it",
+        ". What was on disk when it was undone is kept as `{BEFORE_UNDO}` ({}): once `nv sync <dir>` has taken the ref's commits in again, `nv restore <dir> {BEFORE_UNDO}` goes back to it, while the ref is still where the sync undone left it; after that, `nv checkout <store> <state> <new-dir>` writes its files out in a directory of their own",
         hex(&id)
       )
     });

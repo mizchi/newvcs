@@ -5093,6 +5093,9 @@ Not changed: an empty `blame.ignoreRevsFile` after one that names commits clears
 
 ## The thirty-second round
 
+What reviewers found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed.
+
 ### The server (thirty-second round)
 
 Found by the reviewer who had the server's address and a key and nothing else (mizchi/newvcs#89),
@@ -5226,3 +5229,86 @@ and two places where the documentation said more than the code does.
   the push that carries it is made, and a commit past 16 MiB goes alone; both are written down as
   they are (`docs/server.md`, `docs/limitations.md`), with the message of a workspace's own push
   that still says nothing was sent after history went ahead of it.
+
+### The writers (thirty-second round)
+
+A reviewer drove many writers and forks against one ref with a random tester whose oracle keeps
+"what was" and "what was meant" after each kill (about 24,400 steps against the development
+server, over 800 kills), and wrote a reproduction of each failure. No lost update and no
+published markers were found.
+
+- **A commit made after going back to a state set aside dropped out of the next `restore
+  pushed`.** `restore S`, S set aside before a commit c2 was made on it, left the workspace on c2
+  and said it was at S, whose line goes to c2's parent; the next `restore pushed` set S aside
+  again under its old id, and c2 was in nothing it named. A restore to a state that does not
+  stand on the commit the workspace stands on now leaves the workspace at a new state on that
+  commit with the state's files, and says so: what is set aside next has the commit
+  (`a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it`).
+- **Undoing a sync that finished one cut short took away what was written after the kill.** A
+  sync killed once it had noted or written the ref's files, a file written after the kill, a sync
+  that finished the cut-short one, and `restore before-sync`: the file was gone, kept only as
+  `before-undo`, and `restore before-undo` was refused, first for the sync undone and then, once
+  the ref had moved, for being from before the last catching-up. Finishing an arrival after a
+  kill records what was written since, in files the arrival does not touch as well as in those it
+  does, on what the workspace had, and `before-sync` goes back to that: undoing the sync keeps
+  it, as undoing one not cut short keeps what was there before it
+  (`undoing_a_sync_that_finished_one_cut_short_keeps_what_was_written_after_the_kill`, killed at
+  `arrive-noted`, `arrive-written` and `arrive-removed`). The refusals of a state on an undone
+  sync's commits say that a sync and a restore reach it only while the ref is where that sync
+  left it, and name the checkout that has its files otherwise (`docs/limitations.md`).
+- **A push sent again after one not heard back from was said not to be on the ref, and an undo
+  was offered that forgot it.** The push sent again landed on a newer tip; the catching-up after
+  it left a file with both versions, and the command said the push "is not on the ref as it was
+  sent" and offered `restore before-sync`, which put the workspace back to before the landing:
+  `pending` listed the commit again, and the next push said "pushed 1 commit" a second time. The
+  push sent again is said as what it did, the catching-up a landing calls for keeps no undo, as
+  for any push, and nothing after it goes until the file is settled
+  (`a_push_heard_back_from_that_then_cannot_merge_stops_and_keeps_what_landed`). The reviewer
+  read the order as a sync and then a push of the commits below the file; what was pushed is the
+  push not heard back from, sent again before the sync, and what comes after the sync was never
+  sent, before or after this round.
+- **A refused push finished a killed sync without a word.** After a sync killed at
+  `arrive-noted`, `nv push` finished it (the ref's file written, another left with both
+  versions) and was then refused for markers "from the last sync". It says that it finished the
+  sync, what that wrote and left, and that nothing was pushed, and exits 1 as a sync does
+  (`a_push_that_finishes_a_sync_cut_short_says_what_it_wrote`).
+- **A sync that finished one cut short stopped short of the tip unsaid.** It goes to where the
+  ref was when the cut-short one began; where it stops there at a file with both versions (one
+  the writer edited after the kill), it asks where the ref is and says how many commits it has
+  past that, for `nv sync` once the file is settled and committed
+  (`a_sync_that_finishes_one_cut_short_says_the_ref_has_gone_on`).
+- **"nothing to push" in the command that landed the commit.** A push not heard back from, sent
+  again after a sync had made its commit again on the new tip, landed and was not counted; the
+  command said "nothing to push". It is counted, whichever way it lands
+  (`a_push_sent_again_after_a_sync_says_it_pushed`).
+- **"what is on disk is what you left there", where it was not.** A commit changed a line, an
+  edit not committed put it back, and the ref changed it: the sync left the file with the ref's
+  line and no markers. The outcome stands: the commit and the edit together leave the line as it
+  was before the commit, so the ref's change is what was meant, and the commit, settled so, is
+  dropped as empty, as Git's rebase drops it. The wording was wrong, and is what was done: the
+  edit merged with the ref's change from where the file was before the commit, the ref's lines
+  where the edit put back what the commit changed
+  (`a_stop_whose_file_has_no_markers_does_not_say_it_has`, which had the same case and asserted
+  only "no markers").
+
+The reviewer's tester, run again on the fixes: its two traces (`t62000000`, the undo that took
+away what was written after a kill, and `t64000002`, which ended with no model that agreed) replay
+clean, and seeds 56000000 to 56000006 and 71000000 to 71000003, 80 steps each, pass (880 steps,
+1,926 commands, 23 kills). The first run of those seeds failed at 56000006, on the fixes
+themselves: "nothing was pushed", added for a push that finished a sync cut short and held its
+commits back, was said too by a push from a workspace with no commit the ref lacked, whose
+catching-up left an edit with both versions; the tester took it for a push, and the catching-up's
+undo for one nothing had kept. Nothing was held back there, and it says "nothing to push", as any
+push of nothing does
+(`a_push_of_nothing_whose_catching_up_stops_says_there_was_nothing_to_push`). The notes it leaves
+that are not failures are refusals its model allows, and "short of tip" where a sync finishing
+one cut short now says how far the ref has gone on.
+
+Merged with the server's refusal of a ref begun on a commit it was never given, two of the tests
+above failed: the push killed before it was sent was now the one to begin the ref, with the
+commit imported from Git ahead of the workspace's own, and sent again after the ref was begun by
+another writer it said "pushed 2 commits" and sent the imported commit's files again. The note of
+a push not heard back from says how many of its commits are that history; sent again where the
+server has it, the history goes no more (the server knows a push sent again by its last commit),
+and only the workspace's own commits are counted
+(`a_push_sent_again_after_a_sync_says_it_pushed`, now also on the contents sent).

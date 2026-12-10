@@ -1091,9 +1091,17 @@ fn push_on(
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   *finished = resume(store, ws, &url, author)?;
+  let mut done = Pushed::default();
+  // Where finishing it left files with both versions, that is this command's doing, and said as
+  // what it did: nothing is pushed until they are settled (thirty-second round: refused for
+  // markers "from the last sync", the push had written them, and the files around them, unsaid).
+  if let Some(stopped) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
+    stopped.ref_ahead = ref_ahead(ws, &url, &name)?;
+    done.synced = Synced::default().after(finished.take());
+    return Ok(done);
+  }
   settled(store, ws)?;
   not_left_empty(store, ws)?;
-  let mut done = Pushed::default();
   // The last push was not heard back from, and may have landed: where the workspace stands is
   // asked for, not taken from what it last heard, so that what landed is not sent again (the
   // oracle of formal/stop: a workspace that had synced sent it again, and could be killed before
@@ -1126,13 +1134,35 @@ fn push_on(
   if known && unheard.is_some() {
     ask_again(store, ws, &url, &name, &mut done)?;
   }
+  // Sent again and landed (or found there) by this command: the catching-up that follows is this
+  // push's, as for any push put on a newer tip, and keeps nothing to undo. Going back to before it
+  // would have the workspace forget what it knows landed (thirty-second round: `pending` listed the
+  // commit again, and the next push said it pushed it a second time).
+  let heard_landed = done.updated + done.rebased + done.found > 0;
+  let pushed_since = |ws: &Workspace, synced: &mut Synced, landed: bool| {
+    if landed {
+      workspace::Standing::forget(
+        ws,
+        "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
+      );
+      synced.before = None;
+    }
+  };
   if known && unheard.is_some() && workspace::unheard_push(ws).is_some() {
     // Said before a file is written: what the files become is a sync's doing, which was not asked
     // for by name (mizchi/newvcs#7: said only after, or not at all where the push was refused).
-    eprintln!(
-      "nv: the last push from here was not heard back from and is not on the ref as it was sent: catching up with the ref first (a sync), then pushing what is left"
-    );
+    if heard_landed {
+      eprintln!(
+        "nv: the last push from here, not heard back from, was sent again and is on the ref, under ids of the server's making: catching up with the ref first (a sync), then pushing what is left"
+      );
+    } else {
+      eprintln!(
+        "nv: the last push from here was not heard back from and is not on the ref as it was sent: catching up with the ref first (a sync), then pushing what is left"
+      );
+    }
     done.synced = sync(store, ws, author)?;
+    pushed_since(ws, &mut done.synced, heard_landed);
+    // What is left is not pushed while a file holds both versions: the push stops here.
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
     }
@@ -1145,6 +1175,8 @@ fn push_on(
       "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
     );
     done.synced = sync(store, ws, author)?;
+    // The workspace knows that push landed: no undo of this catching-up forgets it.
+    pushed_since(ws, &mut done.synced, true);
     if !done.synced.conflicts.is_empty() {
       return Ok(done);
     }
@@ -1359,7 +1391,10 @@ fn push_on(
   store.durable()?;
   // And the workspace's own last commit, which is the one sent unless a merge was flattened.
   let own = ws.base.map_or("-".to_string(), |id| hex(&id));
-  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own}\n", chain.len(), hex(&last), ws.seq))?;
+  // And how many of those sent, from the first, are the history a ref begun here is given: sent
+  // again where the ref has it, they are not this workspace's to send or to count.
+  let given = history.saturating_sub(ahead);
+  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
@@ -1551,10 +1586,23 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     return Ok(());
   }
   chain.reverse();
+  // A push to begin the ref carried the history the workspace stands on ahead of its own commits.
+  // Where the server has that history now (the ref was begun since, by that push or another), it
+  // goes no more: the server knows a push sent again by its last commit, and what is counted is
+  // the workspace's own (thirty-second round: "pushed 2 commits", the first commit imported from
+  // Git among them, and its files sent again).
+  let history = workspace::unheard_history(ws).min(count.saturating_sub(1));
+  if history > 0
+    && let Some(base) = chain[history].parents.first().copied()
+    && server_has(url, &base)?
+  {
+    chain.drain(..history);
+  }
+  let (sent, count) = (chain.len(), count - history);
   let mut sending = Pushed::default();
   let (body, stated) = push_body(store, ws, url, &chain, &mut sending)?;
   let stated_flag = if stated { "&stated=1" } else { "" };
-  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={count}{stated_flag}&z=1")), Some(&body))?;
+  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={sent}{stated_flag}&z=1")), Some(&body))?;
   if status >= 500 {
     return Err(unheard_push_said(status, &answer));
   }
@@ -1574,20 +1622,7 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
       // Found there, not landed now: said as such (twenty-seventh round: told "pushed", with the
       // tip the first push left, the ref having gone on since).
       // Landed now where the first never reached the server: said as pushed.
-      if let Ok(answer) = json(&answer) {
-        if given_again(&answer) {
-          done.found += count;
-        } else if how == "updated" {
-          done.updated += count;
-        } else {
-          done.rebased += count;
-        }
-        if how == "rebased" {
-          done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
-        }
-      }
-      done.contents_sent += sending.contents_sent;
-      done.large_sent += sending.large_sent;
+      said_landed(done, &answer, how, count, &sending);
       (ws.pushed, ws.seq) = (None, 0);
       if find_place(store, ws, url, name)? {
         landed_unheard(store, ws)?;
@@ -1605,7 +1640,10 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     // Noted as the workspace's own commit, where a merge was sent flattened: the one sent is on
     // no line of the workspace's, and `pending` and `restore pushed` would not know it (a review
     // of the pull request).
-    Some("updated" | "rebased") => {
+    Some(how @ ("updated" | "rebased")) => {
+      // Said as what this push did, as above: sent now and landed, or found there (thirty-second
+      // round: "nothing to push", in the command that had just landed the commit).
+      said_landed(done, &answer, how, count, &sending);
       let own = match workspace::unheard_own(ws) {
         Some(own) if holds_commit(store, ws.base, ws.pushed, own)? => own,
         _ => last,
@@ -1616,6 +1654,26 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, done:
     _ => {}
   }
   Ok(())
+}
+
+/// A push sent again that landed now, or was found landed: counted as what it is, with what it sent.
+fn said_landed(done: &mut Pushed, answer: &[u8], how: &str, count: usize, sending: &Pushed) {
+  if let Ok(answer) = json(answer) {
+    if given_again(&answer) {
+      done.found += count;
+    } else if how == "updated" {
+      done.updated += count;
+    } else {
+      done.rebased += count;
+    }
+    if how == "rebased" {
+      let landed: Vec<Id> = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+      // The workspace's own, the last of them: history sent ahead of them is not.
+      done.landed = landed[landed.len().saturating_sub(count)..].to_vec();
+    }
+  }
+  done.contents_sent += sending.contents_sent;
+  done.large_sent += sending.large_sent;
 }
 
 /// The furthest step on the ref an answer tells of: its position and commit.
@@ -1889,6 +1947,9 @@ pub struct Synced {
   pub stood_over: Vec<String>,
   /// Of those, the ones the ref removed: taking the ref's is removing the file.
   pub stood_over_removed: Vec<String>,
+  /// Where the command stopped at files an arrival cut short left with both versions: how many
+  /// commits the ref has gone on past where that arrival went, which it did not bring.
+  pub ref_ahead: usize,
 }
 
 impl Synced {
@@ -1916,6 +1977,7 @@ impl Synced {
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
     all.stood_over.extend(self.stood_over);
     all.stood_over_removed.extend(self.stood_over_removed);
+    all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
     all
   }
 }
@@ -1985,7 +2047,8 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // An arrival a kill cut short is finished first, and where it leaves files with both versions,
   // that is what this sync did.
   *finished = resume(store, ws, &url, author)?;
-  if finished.as_ref().is_some_and(|done| !done.conflicts.is_empty()) {
+  if let Some(done) = finished.as_mut().filter(|done| !done.conflicts.is_empty()) {
+    done.ref_ahead = ref_ahead(ws, &url, &name)?;
     return Ok(Synced::default());
   }
   settled(store, ws)?;
@@ -2046,6 +2109,23 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // Those of the ref's commits since the workspace last looked that are not its own, landed.
   done.commits = came.saturating_sub(done.own_landed);
   Ok(done)
+}
+
+/// How many commits the ref has past where the workspace now stands on it: said where a command
+/// stops at files an arrival it finished left with both versions, short of the ref's tip
+/// (thirty-second round: nothing said the ref had gone on). One request, of where the ref is.
+fn ref_ahead(ws: &Workspace, url: &str, name: &str) -> Result<usize> {
+  let (status, answer) = send(("GET", &format!("{url}/refs/{name}")), None)?;
+  if status != 200 {
+    return Ok(0);
+  }
+  let answer = json(&answer)?;
+  let tip = id_of(&answer["tip"]).ok();
+  let seq = answer["seq"].as_u64().unwrap_or(0);
+  if tip.is_none() || tip == ws.pushed || seq <= ws.seq {
+    return Ok(0);
+  }
+  Ok(usize::try_from(seq - ws.seq).unwrap_or(usize::MAX))
 }
 
 /// For a workspace with no commit, which takes a ref from its first commit: the commits come into
@@ -3495,9 +3575,41 @@ fn arrive_from(
         edited.push((path.clone(), entry));
       }
     }
+    // And a file the arrival does not touch, written since the kill: the writer's too, from before
+    // the sync that finishes this one. Recorded on what the workspace had, so that undoing the
+    // sync keeps it, as undoing one not cut short keeps what was there before it (thirty-second
+    // round: left out, `before-sync` removed it, and the state it was kept as was refused).
+    // Not one at, above or below a path the arrival touches: that one stands on its own, as the
+    // writer's on top of what arrives (a file made a directory, its files with it).
+    for (path, now, _) in workspace::status(ws, Look::Everywhere)?.0 {
+      if !in_view(&ws.prefixes, &path, false)
+        || wrote.keys().any(|other| paths_conflict(other, &path))
+        || paths.iter().any(|(other, _)| paths_conflict(other, &path))
+        || edited.iter().any(|(other, _)| paths_conflict(other, &path))
+      {
+        continue;
+      }
+      let had = at(store, head_root, &path)?.filter(|e| !e.is_dir());
+      let entry = match now {
+        Some((mode, bytes)) => {
+          let id = crate::store::object_id(Kind::Blob, &bytes);
+          if had.is_some_and(|e| e.mode == mode && e.id == id) {
+            continue;
+          }
+          Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
+        }
+        None if had.is_none() => continue,
+        None => None,
+      };
+      edited.push((path, entry));
+    }
     if !edited.is_empty() {
       let id = workspace::carry(store, head, edited, author)?;
-      store.flush()?;
+      store.durable()?;
+      // What `before-sync` goes back to is what the workspace had with them, where it is this
+      // arrival's: first, so that a kill before the head is saved leaves it the one with them, and
+      // the next run, finding them again, records the same files.
+      workspace::Standing::moved_head(ws, head, id)?;
       ws.head = Some(id);
       ws.save()?;
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);

@@ -1362,6 +1362,16 @@ fn run(args: &[String]) -> Result<()> {
           done
         }
       };
+      // A state that does not stand on the commit the workspace stands on: the workspace is at its
+      // files on that commit, a state of its own, and that is the id to name (thirty-second round).
+      let recorded_as = match (ws.head, ws.base) {
+        (Some(head), Some(base)) if head != target && !["before-sync", "pushed"].contains(&arg(2)?) => format!(
+          "; it does not stand on {}, the commit this workspace stands on, and the workspace is at its files on that commit, {}",
+          &hex(&base)[..12],
+          hex(&head)
+        ),
+        _ => String::new(),
+      };
       // Beside Git, Git goes with nv at once: a commit made with Git before the next command of
       // nv's would otherwise be made on where the workspace was, and undo what it went back over.
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
@@ -1370,7 +1380,7 @@ fn run(args: &[String]) -> Result<()> {
       let named = if arg(2)? == "before-sync" { format!(" (`{}`)", workspace::BEFORE_UNDO) } else { String::new() };
       let kept = done.kept.map(|id| format!("; what was on disk is kept as {}{named}", hex(&id))).unwrap_or_default();
       println!(
-        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}",
+        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}{recorded_as}",
         &hex(&target)[..12],
         done.written,
         done.removed,
@@ -1710,6 +1720,22 @@ fn run(args: &[String]) -> Result<()> {
           describe(&done.synced, &ws.root),
           ms(started)
         );
+      } else if landed == 0 && done.found == 0 && done.contents_sent == 0 && !done.synced.conflicts.is_empty() {
+        // Nothing went out: what the command did is what the catching-up did (thirty-second round:
+        // a push that finished a sync cut short wrote files with both versions, and did not say so).
+        // Where the workspace has no commit the ref lacks, nothing was held back: said as any push
+        // of nothing is.
+        if ws.base.is_some() && ws.base == ws.pushed {
+          println!(
+            "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",
+            ws.remote_ref.as_deref().unwrap_or("?"),
+            ws.remote.as_deref().unwrap_or("?"),
+            describe(&done.synced, &ws.root),
+            ms(started)
+          );
+        } else {
+          println!("nothing was pushed: {} in {:.0} ms", describe(&done.synced, &ws.root), ms(started));
+        }
       } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
@@ -1967,6 +1993,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   // An edit not committed, put back on top, may have taken the lines both changed with it: such
   // a file holds no markers, and is said to hold none (sixteenth round: told it held both versions).
+  // Merged from where the file was before the commit, the edit and the ref's change: what is on
+  // disk is that merge, which is what was left there only where the edit made the lines the
+  // ref's. Where the edit put back what the commit had changed, the ref's lines are there
+  // (thirty-second round: it said "what is on disk is what you left there", and it was not).
   let (marked, unmarked): (Vec<&String>, Vec<&String>) = s.conflicts.iter().partition(|path| {
     newvcs::workspace::regular_file_at(root, path.as_bytes())
       .is_some_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes))
@@ -1974,11 +2004,11 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   let holding = match (marked.is_empty(), unmarked.is_empty()) {
     (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
     (true, _) => format!(
-      "{} no markers: the edit not committed, put back on top, took the lines both changed with it, and what is on disk is what you left there",
+      "{} no markers: the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed; what is on disk is that merge, which has the ref's lines where your edit put back what your commit had changed",
       if unmarked.len() == 1 { "It has" } else { "They have" }
     ),
     (false, false) => format!(
-      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, put back on top, took the lines both changed with it",
+      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed (what is on disk is that merge)",
       marked.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", "),
       unmarked.iter().map(|p| format!("{p} has")).collect::<Vec<_>>().join(", ")
     ),
@@ -2061,6 +2091,15 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal",
       s.stood_over_removed.join(", ")
+    ));
+  }
+  // Finished, a sync cut short goes as far as it was going when it began: where the ref went on
+  // since, that is said, with what takes it in (thirty-second round: it stopped short unsaid).
+  if s.ref_ahead > 0 {
+    text.push_str(&format!(
+      "\nthe sync finished goes to where the ref was when it began, and the ref has {} more since, not taken in: once the files above are settled and committed, `nv sync <dir>` takes {} in",
+      counted(s.ref_ahead, "commit"),
+      if s.ref_ahead == 1 { "it" } else { "them" }
     ));
   }
   if s.before.is_some() {
