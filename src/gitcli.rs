@@ -5454,7 +5454,9 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     Ok(())
   };
-  if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some()) {
+  // So are files a merge left unmerged when it was left behind by `checkout -b` (fortieth round:
+  // refused as unmerged, where Git stages them and commits).
+  if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some() || !repo.unmerged().is_empty()) {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some() || state.unmerged)?;
   }
@@ -8954,7 +8956,16 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     }
   }
   let here = command == "checkout" && value(args, &[create_flag]).is_some() && plain.is_empty();
-  if repo.merging().is_some() && !here {
+  // `checkout` goes, where every file of the merge is settled: what is staged comes along, and the
+  // merge is left behind as HEAD moves (fortieth round: refused in `switch`'s words, and the next
+  // commit was a merge). `switch` does not.
+  let leaving = command == "checkout" && repo.merging().is_some() && repo.unmerged().is_empty();
+  let merge_left = |planned: &mut workspace::Move| {
+    if leaving {
+      planned.meta.push(("git-merge".to_string(), None));
+    }
+  };
+  if repo.merging().is_some() && !here && !leaving {
     // `checkout` asks first whether the index is merged, as Git does; `switch` whether a merge is
     // under way (twenty-third round: exit 128 where Git says which file needs merging, exit 1).
     let unmerged = if command == "checkout" { repo.unmerged() } else { Default::default() };
@@ -9057,6 +9068,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     match start {
       Some(start) if Some(start) != repo.ws.head => {
         let mut planned = switch_planned(&mut repo, start, command)?;
+        merge_left(&mut planned);
         // Made before anything moves, where there is still none: one another workspace made
         // since the look, at this commit or another, is not taken for this one's, and HEAD and
         // the files stay (a review of the thirty-first round's pull request: one at the same
@@ -9085,7 +9097,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
         // under way, and one killed in between finds it under way on the branch, at the commit
         // it stopped at (a review of the thirty-first round's pull request: it was forgotten
         // first, and a refusal left HEAD where it was with no merge).
-        if leaves_merge {
+        if leaves_merge || leaving {
           let _ = std::fs::remove_file(repo.meta("git-merge"));
         }
       }
@@ -9124,6 +9136,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   {
     crate::limits::pause_at("branch-looked");
     let mut planned = switch_planned(&mut repo, theirs, command)?;
+    merge_left(&mut planned);
     // Made before anything moves, where there is still none, as `checkout -b` makes one: a branch
     // another workspace made under the name since the look is neither written over nor taken
     // for this one's (a review of the thirty-first round's pull request: it was written over).
@@ -9155,6 +9168,7 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   };
   let already = repo.branch().as_deref() == Some(name);
   let mut planned = switch_planned(&mut repo, tip, command)?;
+  merge_left(&mut planned);
   planned.meta.push(Repo::branch_noted(name));
   carry(&mut repo, planned)?;
   carried(&mut repo)?;
@@ -9670,8 +9684,23 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     // The merge stops here: what could be merged is in the files and in the index, and the
     // rest is in the files for someone to settle, add and commit.
     their_changes.retain(|(path, _)| !marked.iter().any(|(p, _)| p == path));
+    // A file that keeps ours whole (binary, `-merge`) is no file to write: Git leaves what is on
+    // disk as it was, a removal not staged included (fortieth round: nv wrote ours back over it,
+    // or by rules that would write it otherwise now).
+    let index = repo.ws.load_index();
+    let unwritten: std::collections::HashSet<&Vec<u8>> = marked
+      .iter()
+      .filter(|(path, bytes)| {
+        let mode = marked_mode.get(path).copied().unwrap_or(0o100644);
+        kept_whole.contains(path)
+          && index.get(path).is_some_and(|known| known.entry == Entry { mode, id: crate::store::object_id(Kind::Blob, bytes) })
+      })
+      .map(|(path, _)| path)
+      .collect();
+    drop(index);
+    let written = || marked.iter().filter(|(path, _)| !unwritten.contains(path));
     let states = repo.states_of_tracked()?;
-    let touched = their_changes.iter().map(|(p, _)| p).chain(marked.iter().map(|(p, _)| p));
+    let touched = their_changes.iter().map(|(p, _)| p).chain(written().map(|(p, _)| p));
     let in_the_way: Vec<String> =
       touched.filter(|p| overwrites_in(&repo.ws.root, &states, p)).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     if !in_the_way.is_empty() {
@@ -9686,7 +9715,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     // What nv does not track, in the way of their files and of the ones with both versions in
     // them alike: found before the first is written.
     let mut writes = their_changes.clone();
-    writes.extend(marked.iter().map(|(path, bytes)| {
+    writes.extend(written().map(|(path, bytes)| {
       let mode = marked_mode.get(path).copied().unwrap_or(0o100644);
       (path.clone(), Some(Entry { mode, id: crate::store::object_id(Kind::Blob, bytes) }))
     }));
@@ -9699,7 +9728,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     // Their files, the ones with both versions in them, and Git's state of a merge that stopped:
     // one move, the workspace's commit and its index left where they are.
     let mut planned = stopped_merge(repo, &their_changes)?;
-    for (path, bytes) in &marked {
+    for (path, bytes) in written() {
       let id = repo.store.put(Kind::Blob, bytes, None)?;
       let was = repo.ws.load_index().get(path).map(|known| (known.entry.mode, known.entry.id));
       let mode = marked_mode.get(path).copied().unwrap_or(0o100644);
