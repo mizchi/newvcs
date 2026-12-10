@@ -3513,13 +3513,25 @@ fn a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it() {
 #[test]
 fn a_branch_or_tag_is_checked_out_by_its_short_name() {
   let dir = workspace("checkout-short-name");
+  for left in ["agent-short-main", "agent-short-tag", "agent-short-annotated", "agent-short-full-tag", "agent-short-full-head"] {
+    let _ = std::fs::remove_dir_all(dir.join("..").join(left));
+  }
   ok(&dir, "echo a2 > a.txt && $NV git commit -qam second && $NV git tag v1 HEAD~1");
   assert_eq!(ok(&dir, "$NV checkout .nv/store main ../agent-short-main >/dev/null && cat ../agent-short-main/a.txt"), "a2");
   assert_eq!(ok(&dir, "$NV checkout .nv/store v1 ../agent-short-tag >/dev/null && cat ../agent-short-tag/a.txt"), "a1");
+  // An annotated tag is its commit (thirty-third round: "a commit object is cut short"), and a
+  // ref may be named in full, as the refusal lists them.
+  ok(&dir, "$NV git tag -a -m release v2 HEAD~1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store v2 ../agent-short-annotated >/dev/null && cat ../agent-short-annotated/a.txt"), "a1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store refs/tags/v2 ../agent-short-full-tag >/dev/null && cat ../agent-short-full-tag/a.txt"), "a1");
+  assert_eq!(
+    ok(&dir, "$NV checkout .nv/store refs/heads/main ../agent-short-full-head >/dev/null && cat ../agent-short-full-head/a.txt"),
+    "a2"
+  );
   let (code, said) = code_of(&dir, "$NV checkout .nv/store nothing ../agent-short-none 2>&1; test ! -e ../agent-short-none");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("unknown revision `nothing`"), "{said}");
-  for left in ["agent-short-main", "agent-short-tag"] {
+  for left in ["agent-short-main", "agent-short-tag", "agent-short-annotated", "agent-short-full-tag", "agent-short-full-head"] {
     let _ = std::fs::remove_dir_all(dir.join("..").join(left));
   }
 }

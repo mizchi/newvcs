@@ -520,12 +520,17 @@ fn run(args: &[String]) -> Result<()> {
       // A name that is not a ref is a tag's, then a branch's, as Git looks (the thirty-second
       // round's practicality evaluation: `main` of a workspace's store, whose ref is `heads/main`,
       // was refused).
+      // Named in full too (`refs/tags/v1`), and an annotated tag is the commit it names (thirty-third
+      // round: "a commit object is cut short").
       let named = arg(2)?;
-      let commit = store
+      let short = named.strip_prefix("refs/").unwrap_or(named);
+      let found = store
         .resolve(named)
-        .or_else(|| store.read_ref(&format!("tags/{named}")))
-        .or_else(|| store.read_ref(&format!("heads/{named}")))
+        .or_else(|| store.read_ref(short))
+        .or_else(|| store.read_ref(&format!("tags/{short}")))
+        .or_else(|| store.read_ref(&format!("heads/{short}")))
         .ok_or_else(|| unknown_revision(&store, &args[2]))?;
+      let commit = newvcs::git::peel(&mut store, found)?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       // Checked out by a branch's name, not by `HEAD` or an id: `nv remote` puts it on that branch
@@ -2140,6 +2145,12 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\n{} commits made here and not yet pushed undid each other: there was nothing of them to put on the ref, and they are not on it",
       s.cancelled
+    ));
+  }
+  if !s.taken_back.is_empty() {
+    text.push_str(&format!(
+      "\ntaken back on the ref, as the commits made again in place of ones pushed take them back: {} (`nv restore <dir> before-sync` goes back to before this sync)",
+      s.taken_back.join(", ")
     ));
   }
   if s.superseded > 0 {

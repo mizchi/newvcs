@@ -5541,3 +5541,31 @@ built for it, and the Git committed the empty index, a commit that removed every
 now notes itself before it begins; until then it shares the step's lock, which the next command
 waits for (`the_git_a_step_killed_before_it_noted_it_is_waited_for`, killed at that point with
 `NV_DIE_AT=step-git-unnoted`).
+
+## The thirty-third round
+
+One reviewer, given the binary, the documentation and the use case of many writers who amend
+what they pushed, on the branch that closes mizchi/newvcs#93, #94 and #95. Five findings, each
+reproduced, each now a test.
+
+- **A commit of one's own the server put on a newer tip was not counted as one's own.** A push
+  that landed on a tip someone else had moved came back as a commit nv had not made, and a later
+  amend of it was taken for somebody else's work to merge with. The commits a push lands are
+  noted as the workspace's (`landed` in the operation log), so a commit made again in place of one
+  of them is merged on what was pushed
+  (`a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed`).
+- **What a commit made again took back came back.** Where an amend took a whole file back, the
+  sync merged the amend with what was pushed and the pushed version stood. The rule is now one:
+  each file is merged on what was pushed, so the newer version stands, and what the commits made
+  again take back is taken back, and named
+  (`what_a_pushed_commit_made_again_takes_back_is_taken_back_and_said`).
+- **`nv checkout` did not take an annotated tag, nor `refs/heads/<name>`.** It now looks a name up
+  as an id, a ref, a tag and a branch, and peels a tag to its commit
+  (`a_branch_or_tag_is_checked_out_by_its_short_name`).
+- **The refused push named the wrong commit as the ref's.** It said the workspace's tip where it
+  meant the ref's; it now says "The ref has" and names the commit there.
+- **In a view, `origin/<ref>` after a fetch was a name Git's commands died on.** `nv git log
+  origin/main` said "blob … is not in the store" and exited 128: Git's id of the fetched tip needs
+  files outside the view, and nothing fetched them. `nv git` now fetches them for the ref's tip as
+  it does for the workspace's own commit; the fetch itself still fetches nothing outside the view
+  and names the tip by nv's id (`in_a_view_the_fetched_tip_is_logged_by_its_remote_name`).

@@ -463,7 +463,8 @@ impl Repo {
         caught_up(&mut store, &ws)?;
         // History that came from a server came without the files of commits this workspace never
         // had on disk, and Git's id of a commit is over all of its files. They are fetched once.
-        if fetching && ws.remote.is_some() && ws.base.is_some_and(|base| store.git_of(&base).is_none()) {
+        let tip = workspace::ref_as_seen(&ws);
+        if fetching && ws.remote.is_some() && [ws.base, tip].iter().flatten().any(|at| store.git_of(at).is_none()) {
           let _ = crate::remote::fetch_for_export(&mut store, &ws);
         }
         let prefix = start.strip_prefix(dir).map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();

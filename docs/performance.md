@@ -231,7 +231,10 @@ request too, and is not sent what is outside it. Before, it asked for
 none and then for each in a second request (seventeenth round: 35 ms of a
 127 ms sync on the local server). A view of more than 64 directories asks
 as before. Nor does a push from a view fetch what is outside it to say Git's
-id of the tip: where the store cannot give it, nv's id is said. The client keeps
+id of the tip: where the store cannot give it, nv's id is said. A fetch does
+not either; `nv git` there, which names commits only by Git's ids, fetches
+what the ids of the workspace's commit and of the ref's tip need, once
+(thirty-third round). The client keeps
 only a content that a commit of the answer names, under the id it hashes
 to (`tests/lying_server.rs`).
 

@@ -657,7 +657,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     // A sync's own line names where the ref was, not anything made here: back from another ref
     // whose tip a sync took, that tip would pass for the workspace's own (twenty-ninth round).
     let own: std::collections::HashSet<String> =
-      ws.operations().into_iter().filter(|(_, what, _)| what != "sync").map(|(_, _, id)| id).collect();
+      ws.operations().into_iter().filter(|(_, what, _)| what != "sync" && what != "landed").map(|(_, _, id)| id).collect();
     let mut at = ws.base;
     let mut stands = false;
     while let Some(id) = at {
@@ -1442,7 +1442,7 @@ fn push_on(
           said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
         });
         format!(
-          "\nThe ref is at {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what was changed again (a file changed again is merged on what was pushed, so its newer version stands), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
+          "\nThe ref has {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what the commits made again change of what was pushed (each file is merged on what was pushed, so its newer version stands, and what they took back is taken back, and named), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
           // Beside Git, by the id Git has for it.
           crate::git::git_id_of(store, &pushed).map_or_else(|_| hex(&pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
           subject.unwrap_or_default()
@@ -1488,6 +1488,7 @@ fn push_on(
   }
   // Its own commits as they landed: taken with the others', and not counted among them.
   done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
+  log_landed(ws, &done.landed);
   take_commits(store, &url, &answer)?;
   let came: Vec<Id> = steps(&answer).collect();
   let kept = keep_inlined(store, &came, inlined)?;
@@ -1655,6 +1656,7 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
       // Said as what this push did, as above: sent now and landed, or found there (thirty-second
       // round: "nothing to push", in the command that had just landed the commit).
       said_landed(done, &answer, how, count, &sending);
+      log_landed(ws, &done.landed);
       let own = match workspace::unheard_own(ws) {
         Some(own) if holds_commit(store, ws.base, ws.pushed, own)? => own,
         _ => last,
@@ -1971,6 +1973,9 @@ pub struct Synced {
   /// Where the command stopped at files an arrival cut short left with both versions: how many
   /// commits the ref has gone on past where that arrival went, which it did not bring.
   pub ref_ahead: usize,
+  /// Files a commit this workspace pushed changed, and that commits made again in its place took
+  /// back: taken back on the ref too.
+  pub taken_back: Vec<String>,
 }
 
 impl Synced {
@@ -1998,6 +2003,7 @@ impl Synced {
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
     all.stood_over.extend(self.stood_over);
     all.stood_over_removed.extend(self.stood_over_removed);
+    all.taken_back.extend(self.taken_back);
     all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
     all
   }
@@ -2006,6 +2012,18 @@ impl Synced {
 /// Bring the workspace to the ref's tip, keeping its own unpushed work on
 /// top. One request for the commits, and one for the contents of the files
 /// that changed inside the view, if any did.
+/// The commits of a push as they landed, noted in the workspace's log as its own: where the server
+/// put them on a newer tip, under ids of its making that nothing else here names (thirty-third
+/// round: such a commit, made again, was merged as someone else's). A note lost to a kill only
+/// leaves such a commit taken for someone else's, as before.
+fn log_landed(ws: &Workspace, landed: &[Id]) {
+  let made: std::collections::HashSet<String> =
+    ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
+  for id in landed.iter().filter(|id| !made.contains(&hex(id.as_slice()))) {
+    let _ = ws.log("landed", id);
+  }
+}
+
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
   let mut finished = None;
   let synced = sync_on(store, ws, author, &mut finished)?;
@@ -2443,7 +2461,11 @@ fn fetch_some(store: &mut Store, url: &str, wanted: &[(Id, Option<Id>)]) -> Resu
 /// gave a Git id: the versions between the ones a sync brought, and files
 /// outside the workspace's view. They are fetched here, if there are any.
 pub fn fetch_for_export(store: &mut Store, ws: &Workspace) -> Result<usize> {
-  let fetched = fetch_history(store, ws, ws.base);
+  // And of the ref's tip as the workspace last saw it, which `origin/<ref>` names to Git's
+  // commands (thirty-third round: after a fetch into a view, `nv git log origin/main` died on a
+  // content outside the view).
+  let tip = workspace::ref_as_seen(ws).filter(|tip| Some(*tip) != ws.base);
+  let fetched = fetch_history(store, ws, ws.base).and_then(|n| Ok(n + fetch_history(store, ws, tip)?));
   let mut unfetched = UNFETCHED.lock().unwrap_or_else(|e| e.into_inner());
   unfetched.retain(|(dir, _)| *dir != store.dir);
   if let Err(why) = &fetched {
@@ -3129,30 +3151,42 @@ fn arrive_from(
   // common point: a line it changed again (or back) after them is its change, not a match for
   // theirs. Where they changed a file, nobody else did before they landed, or they would not
   // have; where they did not, what they left is what the old common point had.
-  // Commits this workspace made, pushed, and then made again (an amend, a reset and a commit),
-  // as the first the ref took since where the two agree: what they changed is this workspace's
-  // own, and a file its commits made again changed too is merged on what was pushed, so that its
-  // newer version stands (mizchi/newvcs#95: an amended line was put against its pushed version,
-  // both between markers). A file the commits made again did not touch keeps what was pushed:
-  // nothing is taken back that was not changed again. Only commits this workspace's log says it
-  // made count; what anyone else changed is merged as it always is.
+  // Commits this workspace made and pushed, on the ref since where the two agree, and then made
+  // again (an amend, a reset and a commit): what they changed is this workspace's own, and the
+  // commits made again are its word on every file they changed that nobody else has since. Such
+  // a file is merged on what was pushed, so that its newer version stands (mizchi/newvcs#95: an
+  // amended line was put against its pushed version, both between markers), and what the commits
+  // made again took back is taken back, and said (thirty-third round: a file taken back whole
+  // came back, while a line taken back beside another change stood). Commits the workspace's log
+  // says it made, or the server landed for it under ids of its own making, count; a file anyone
+  // else changed before the last of them is merged as it always is.
   let mut remade = false;
+  let mut taken_back: Vec<Vec<u8>> = Vec::new();
   if own_landed.is_none() && ws.base != common && !refs.is_empty() {
     let made_here: std::collections::HashSet<String> =
-      ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
-    let pushed = refs.iter().take_while(|id| made_here.contains(&hex(*id))).count();
-    if pushed > 0 {
-      let pushed_root = root(store, Some(refs[pushed - 1]))?;
-      let made_again: std::collections::HashSet<Vec<u8>> =
-        diff_keeping(store, from, base_root, &whole)?.into_iter().map(|(path, _)| path).collect();
-      let changed_again: Vec<Change> =
-        diff_keeping(store, from, pushed_root, &whole)?.into_iter().filter(|(path, _)| made_again.contains(path)).collect();
-      if !changed_again.is_empty() {
-        published_from = Some(crate::manifest::apply(store, from, &changed_again)?);
+      ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
+    let own = |id: &Id| made_here.contains(&hex(id.as_slice()));
+    if let Some(last) = refs.iter().rposition(own) {
+      let (mut mine, mut others): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+      for id in &refs[..=last] {
+        let paths = Commit::load(store, id)?.changes.into_iter().map(|(path, _)| path);
+        if own(id) { mine.extend(paths) } else { others.extend(paths) }
+      }
+      let pushed_root = root(store, Some(refs[last]))?;
+      let stands: Vec<Change> = diff_keeping(store, from, pushed_root, &whole)?
+        .into_iter()
+        .filter(|(path, _)| mine.iter().any(|m| paths_conflict(m, path)) && !others.iter().any(|o| paths_conflict(o, path)))
+        .collect();
+      if !stands.is_empty() {
+        let made_again: std::collections::HashSet<Vec<u8>> =
+          diff_keeping(store, from, base_root, &whole)?.into_iter().map(|(path, _)| path).collect();
+        taken_back = stands.iter().filter(|(path, _)| !made_again.contains(path)).map(|(path, _)| path.clone()).collect();
+        published_from = Some(crate::manifest::apply(store, from, &stands)?);
       }
       remade = true;
     }
   }
+  done.taken_back = taken_back.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
   let merge_base = published_from.unwrap_or(from);
   // And what the ref did is taken from there too: the changes of the landed commits are not
   // theirs, and what the ref did to a file those commits added is (twenty-fifth round: `d/z.txt`,

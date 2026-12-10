@@ -8731,8 +8731,9 @@ fn a_fetch_names_the_tip_by_git_s_id_as_a_push_does() {
 /// as it should be, with "`nv sync` takes the ref's back, and drops what of yours it already has";
 /// the sync then put the commit's own line against its new version, both between markers. What a
 /// workspace published is its own: a file it changed again after pushing is merged on what it
-/// pushed, so its newer version stands, beside what someone else changed since; a file its new
-/// commit did not touch keeps what was pushed. And a commit made again as it was is dropped.
+/// pushed, so its newer version stands, beside what someone else changed since; a file the new
+/// commit put back as it was before the push (`b.txt`) is taken back, and said. And a commit made
+/// again as it was is dropped.
 #[test]
 fn a_pushed_commit_made_again_is_merged_on_what_was_pushed() {
   if std::env::var("NV_SERVER").is_err() {
@@ -8755,7 +8756,8 @@ fn a_pushed_commit_made_again_is_merged_on_what_was_pushed() {
   assert_eq!(code, 2, "{said}");
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 0, "{said}");
-  assert_eq!(run("w1", "cat a.txt b.txt").1, "1\nTWO\n3\n4\n5\nsix by w2\ny\n", "{said}");
+  assert_eq!(run("w1", "cat a.txt b.txt").1, "1\nTWO\n3\n4\n5\nsix by w2\nx\n", "{said}");
+  assert!(said.contains("taken back") && said.contains("b.txt"), "{said}");
   let (code, said) = run("w1", "$NV push . && $NV git log --format=%s");
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("w1, again\nw2\nw1\ninit\n"), "{said}");
@@ -8838,4 +8840,80 @@ fn a_pushed_commit_amended_with_git_is_synced_on_what_was_pushed() {
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("\nTWO\ntwo\ntwo\nfirst\n") && !said.contains("<<<<<<<"), "{said}");
+}
+
+/// A seventh-round-style random tester (thirty-third round): a pushed commit the server put on a
+/// newer tip, made again, was not taken for the workspace's own, and its line was put against
+/// the new version between markers. Its ids are of the server's making, and the push notes them.
+#[test]
+fn a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remade-rebased");
+  assert_eq!(run("w1", "echo other > g.txt && $NV commit . 'w1 adds g' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "perl -pi -e 's/^2$/two/' a.txt && $NV commit . 'w2 edits a' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("put on a newer tip"), "{said}");
+  assert_eq!(
+    run("w2", "perl -pi -e 's/^two$/TWO/' a.txt && $NV git reset -q --soft HEAD~1 && $NV git commit -qam 'w2 edits a again'").0,
+    0
+  );
+  // The refusal says the ref has the commit pushed, not that it is at it: it has gone on since.
+  assert_eq!(run("w1", "echo more > h.txt && $NV commit . 'w1 adds h' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("The ref has ") && said.contains("(w2 edits a), which this workspace pushed"), "{said}");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "cat a.txt g.txt h.txt").1, "1\nTWO\n3\n4\n5\n6\nother\nmore\n", "{said}");
+}
+
+/// The same tester: a pushed commit made again without a file it had added, and with a line of
+/// another file taken back, had both put back by the sync, while a line taken back beside another
+/// change stood. The commits made again are the workspace's word on every file its pushed commits
+/// changed and nobody else has since: what they take back is taken back, and said.
+#[test]
+fn what_a_pushed_commit_made_again_takes_back_is_taken_back_and_said() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remade-taken-back");
+  assert_eq!(
+    run(
+      "w1",
+      "echo secret > oops && perl -pi -e 's/^2$/two/' a.txt && $NV commit . 'add oops, edit a' >/dev/null && $NV push . >/dev/null"
+    )
+    .0,
+    0
+  );
+  assert_eq!(run("w1", "rm oops && perl -pi -e 's/^two$/2/' a.txt && echo y > b.txt && $NV git reset -q --soft HEAD~1 && $NV git add -A && $NV git commit -qm 'edit b instead'").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("taken back") && said.contains("oops") && said.contains("a.txt"), "{said}");
+  assert_eq!(run("w1", "ls; cat a.txt b.txt").1, "a.txt\nb.txt\n1\n2\n3\n4\n5\n6\ny\n", "{said}");
+  let (code, said) = run("w1", "$NV push . && $NV git log --format=%s");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("edit b instead\nadd oops, edit a\ninit\n"), "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && ls && cat a.txt b.txt").1, "a.txt\nb.txt\n1\n2\n3\n4\n5\n6\ny\n");
+}
+
+/// In a view, `origin/<ref>` after a fetch is a name Git's commands take: `nv git log` fetches
+/// what Git's ids of the fetched commits need, as it does for the workspace's own (thirty-third
+/// round: `nv git log origin/main` died with "blob … is not in the store", exit 128).
+#[test]
+fn in_a_view_the_fetched_tip_is_logged_by_its_remote_name() {
+  let Some((root, url)) = shared_file("view-fetch-log") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV git init -q -b main a >/dev/null && mkdir -p a/v a/o && echo 1 > a/v/x && echo 2 > a/o/y && $NV commit a init >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null && $NV clone {url} main c >/dev/null && $NV checkout c/.nv/store heads/main view v >/dev/null && $NV remote view {url} main >/dev/null && $NV sync view >/dev/null && echo 3 > a/v/x && echo 5 > a/o/y && $NV commit a two >/dev/null && $NV push a >/dev/null && $NV fetch view >/dev/null && cd view && $NV git log --format=%s origin/main && $NV git rev-parse origin/main && cd ../a && $NV git rev-parse HEAD"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let lines: Vec<&str> = said.lines().collect();
+  assert_eq!(&lines[..2], ["two", "init"], "{said}");
+  assert_eq!(lines[2], lines[3], "the view's origin/main is the pusher's commit, by Git's id: {said}");
 }

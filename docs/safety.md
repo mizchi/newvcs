@@ -182,12 +182,18 @@ were. Its counterexamples, each then reproduced with nv against the server:
   goes forward, and the amend is refused.
 - Where it is made again all the same (a reset and a commit, or Git's own amend beside Git),
   the push is refused and the sync no longer puts the workspace's pushed lines against their
-  new version (mizchi/newvcs#95): commits the workspace's log says it made, first on the ref
-  since where the two agree, are its own, and a file its commits made again changed too is
-  merged on what was pushed, so its newer version stands beside what others changed since. A
-  file the new commits left as it was keeps what was pushed; nothing is taken back that was not
-  changed again. Commits made again as they were are dropped
-  (`a_pushed_commit_made_again_is_merged_on_what_was_pushed`).
+  new version (mizchi/newvcs#95). Commits the workspace's log says it made, or that the server
+  landed for it under ids of its own making, are its own wherever they are on the ref since
+  where the two agree. The commits made again are the workspace's word on every file those
+  commits changed that nobody else changed before the last of them: such a file is merged on
+  what was pushed, so its newer version stands beside what others changed since, and what the
+  commits made again took back, a line or a whole file, is taken back on the ref, and the sync
+  names it (thirty-third round: a file taken back whole came back, while a line taken back
+  beside another change stood). `nv restore <dir> before-sync` goes back to before it. Commits
+  made again as they were are dropped
+  (`a_pushed_commit_made_again_is_merged_on_what_was_pushed`,
+  `a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed`,
+  `what_a_pushed_commit_made_again_takes_back_is_taken_back_and_said`).
 
 ## What the model of stopping found
 
