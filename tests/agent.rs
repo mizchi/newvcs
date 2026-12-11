@@ -1751,7 +1751,7 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   // with size and time put back, is an edit in the fork too.
   ok(
     &dir,
-    "$NV commit . settled >/dev/null; sleep 1.2; $NV status . --unrecorded >/dev/null 2>&1; printf 'other, longer\\n' > a.txt && $NV mark . m1 >/dev/null && $NV restore . base >/dev/null && sleep 1.2",
+    "$NV commit . settled >/dev/null; sleep 1.2; $NV status . --unrecorded >/dev/null 2>&1; printf 'other, longer\\n' > a.txt && $NV mark . m1 >/dev/null && $NV restore . A0 >/dev/null && sleep 1.2",
   );
   ok(
     &dir,
@@ -2066,7 +2066,7 @@ fn what_a_tenth_reviewer_found_in_recording_stays_fixed() {
   if folds {
     ok(&dir, "echo 1 > a.txt && $NV record . a.txt A.TXT && $NV snapshot . --recorded >/dev/null");
     assert_eq!(ok(&dir, "$NV since . base"), "M a.txt");
-    ok(&dir, "$NV commit . 'one path' >/dev/null && $NV restore . base >/dev/null && $NV status . --unrecorded 2>/dev/null");
+    ok(&dir, "$NV commit . 'one path' >/dev/null && $NV restore . A0 >/dev/null && $NV status . --unrecorded 2>/dev/null");
   }
   // A link to a pipe is a link: nothing waits on what it leads to.
   let started = std::time::Instant::now();
@@ -2748,7 +2748,7 @@ fn a_restore_finished_after_a_crash_names_what_it_kept() {
   assert_eq!(out.status.code(), Some(0), "{}", text(&out));
   // What the kill left of the log, less the line the snapshot of the edits added.
   ok(&dir, "truncate -s $(cat ../oplog-size) .nv/oplog");
-  ok(&dir, "$NV restore . base >/dev/null");
+  ok(&dir, "$NV restore . A0 >/dev/null");
   let named = ok(&dir, "$NV log . | awk '{print $3}'");
   let mut found = false;
   for id in named.lines() {
@@ -4197,4 +4197,64 @@ fn a_restore_over_an_unrecorded_link_names_the_link() {
   assert!(said.contains(": x\n") || said.contains(": x,") || said.contains(", x"), "{said}");
   assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
   assert_eq!(ok(&w, "readlink x"), "../outside");
+}
+
+/// Fifty-second round: a restore killed after it wrote a file whose name is not UTF-8 could not be
+/// finished. Finishing it took the file it had written itself for one in its way: the name was
+/// compared as printed, with the byte that is not UTF-8 replaced, and the refusal named a file of
+/// that printed name, which there was none of. Every other command waited on the restore.
+#[test]
+fn a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished() {
+  for kind in ["file", "link"] {
+    let dir = workspace(&format!("cut-short-not-utf8-{kind}"));
+    let make = if kind == "file" { "printf 'x\\n' > \"a/$(printf 'n\\377')\"" } else { "ln -s nowhere \"a/$(printf 'n\\377')\"" };
+    ok(&dir, &format!("$NV mark . A0 && mkdir -p a && {make} && $NV mark . B && $NV restore . A0 >/dev/null"));
+    assert!(!ok(&dir, "ls -A").contains("a\n"), "{kind}: the restore took a/ away");
+    let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . B");
+    assert!(dir.join(".nv/restoring").exists(), "{kind}: the restore was cut short");
+    let (code, said) = code_of(&dir, "$NV restore . B");
+    assert_eq!(code, 0, "{kind}: {said}");
+    assert!(!dir.join(".nv/restoring").exists(), "{kind}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded"), "", "{kind}");
+  }
+}
+
+/// A name that is not UTF-8 in the way of a restore is said so that it can be found: quoted, with
+/// the byte escaped, as Git prints it, not with that byte replaced by one that is not in the name.
+#[test]
+fn a_name_that_is_not_utf8_in_the_way_is_named_as_it_is() {
+  let dir = workspace("not-utf8-in-the-way");
+  ok(&dir, "$NV mark . A0 && mkdir -p a && printf 'x\\n' > \"a/$(printf 'n\\377')\" && $NV mark . B && $NV restore . A0 >/dev/null");
+  ok(&dir, "mkdir -p a && printf 'mine\\n' > \"a/$(printf 'n\\377')\" && echo 'a/' >> .gitignore");
+  let (code, said) = code_of(&dir, "$NV restore . B");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(r#""a/n\377""#), "{said}");
+  assert_eq!(ok(&dir, "cat \"a/$(printf 'n\\377')\""), "mine");
+}
+
+/// Fifty-second round: a checkout of a store starts on a commit other workspaces have, and that
+/// one may be on a ref already. Amending it made the workspace a history of its own that no ref
+/// reaches, and every push and sync after was refused. It is refused, as amending the ref's tip
+/// is; amending a commit the workspace made itself is not.
+#[test]
+fn a_checkout_does_not_amend_the_commit_it_started_on() {
+  let dir = workspace("amend-start");
+  for left in ["../amend-start-k", "../amend-new"] {
+    let _ = std::fs::remove_dir_all(dir.join(left));
+  }
+  ok(&dir, "echo one > f.txt && $NV commit . first >/dev/null && $NV checkout .nv/store heads/main ../amend-start-k >/dev/null");
+  let k = dir.join("../amend-start-k");
+  ok(&k, "echo two >> f.txt");
+  let (code, said) = code_of(&k, "$NV git commit -a --amend -m amended");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot amend"), "{said}");
+  assert_eq!(ok(&k, "$NV git log --format=%s"), ok(&dir, "$NV git log --format=%s"));
+  // A commit of its own is its own to amend.
+  ok(&k, "$NV git commit -qam mine && echo three >> f.txt && $NV git commit -qa --amend -m 'mine, amended'");
+  assert_eq!(ok(&k, "$NV git log -1 --format=%s"), "mine, amended");
+  // And the first commit of a workspace that started from nothing.
+  ok(
+    &dir,
+    "mkdir ../amend-new && cd ../amend-new && $NV git init -q && echo x > x && $NV commit . x >/dev/null && echo y > x && $NV git commit -qa --amend -m again",
+  );
 }

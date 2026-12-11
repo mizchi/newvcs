@@ -179,7 +179,10 @@ were. Its counterexamples, each then reproduced with nv against the server:
   before it is sent until its answer is heard or a sync finds its commits on the ref, and
   those three are refused while it is there.
 - Found beside it: **amending a commit that was pushed and heard** did the same. A ref only
-  goes forward, and the amend is refused.
+  goes forward, and the amend is refused. So is amending the commit a workspace was made at
+  (a checkout of a store, a clone), which other workspaces have and a ref may have before this
+  workspace has heard from it (fifty-second round: a checkout amended a ref's first commit and
+  stood on a history no ref reaches, and every push and sync after was refused).
 - Where it is made again all the same (a reset and a commit, or Git's own amend beside Git),
   the push is refused and the sync no longer puts the workspace's pushed lines against their
   new version (mizchi/newvcs#95). Commits the workspace's log says it made, or that the server

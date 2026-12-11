@@ -5713,6 +5713,15 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if amend && repo.ws.head.is_some() && repo.ws.pushed == repo.ws.head {
     return fatal(128, "fatal: HEAD is on the ref -- cannot amend: the ref only goes forward.\nCommit the change as a new commit on top.");
   }
+  // Nor is the commit the workspace was made at (a checkout of a store, a clone): other
+  // workspaces have it, and it may be on a ref this one has not heard from yet (fifty-second
+  // round: a checkout amended the ref's first commit, and stood on a history no ref reaches).
+  if amend && repo.ws.head.is_some() && repo.ws.start == repo.ws.head {
+    return fatal(
+      128,
+      "fatal: HEAD is the commit this workspace was made at, which other workspaces have and a ref may have -- cannot amend.\nCommit the change as a new commit on top.",
+    );
+  }
   // And a commit a push carried may be on the ref without this workspace having heard.
   if amend && workspace::unheard_push(&repo.ws).is_some() {
     return fatal(

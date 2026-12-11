@@ -167,7 +167,7 @@ fn remove_empty(dir: &Path) -> std::io::Result<()> {
 
 /// What stands, in a directory where a file is about to be written, that is not among the files
 /// about to be removed: files nv does not track, which no recorded state could give back.
-fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<String> {
+fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<Vec<u8>> {
   let leaving: std::collections::HashSet<&[u8]> =
     changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path.as_slice()).collect();
   let mut found = Vec::new();
@@ -185,7 +185,7 @@ fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<String> 
       }
       let Ok(listing) = std::fs::read_dir(&dir) else {
         // What cannot be listed cannot be shown to hold nothing.
-        found.push(dir.strip_prefix(root).unwrap_or(&dir).display().to_string());
+        found.push(dir.strip_prefix(root).unwrap_or(&dir).as_os_str().as_bytes().to_vec());
         continue;
       };
       for entry in listing.flatten() {
@@ -195,13 +195,27 @@ fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<String> 
         } else if let Ok(relative) = full.strip_prefix(root)
           && !leaving.contains(relative.as_os_str().as_bytes())
         {
-          found.push(relative.display().to_string());
+          found.push(relative.as_os_str().as_bytes().to_vec());
         }
       }
     }
   }
   found.sort();
   found
+}
+
+/// A path as a message names it: as it is where it is UTF-8, and otherwise quoted with its bytes
+/// escaped, as Git prints it, so that the file can be found by what is said (fifty-second round:
+/// a byte that is not UTF-8 was replaced by one that is not in the name).
+pub(crate) fn shown(path: &[u8]) -> String {
+  match std::str::from_utf8(path) {
+    Ok(path) => path.to_string(),
+    Err(_) => String::from_utf8_lossy(&crate::gitcli::quoted(path, false)).into_owned(),
+  }
+}
+
+fn shown_all(paths: &[Vec<u8>]) -> Vec<String> {
+  paths.iter().map(|path| shown(path)).collect()
 }
 
 /// The name of the file the file system is asked with, before the number of the process asking.
@@ -1450,7 +1464,13 @@ fn place_all(files_dir: &Path, root: &Path, jobs: &[Job]) -> Result<Vec<(u64, u1
 /// written (to the file system's mind: on one that folds case, `WAY` is where `way` goes), or a
 /// file where a directory has to be made. A link where a directory has to be is counted too,
 /// unless the commit left tracks a file at that very path.
-fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, changes: &[Change], links_make_way: bool) -> Result<Vec<String>> {
+fn untracked_in_the_way(
+  store: &mut Store,
+  root: &Path,
+  from: Option<Id>,
+  changes: &[Change],
+  links_make_way: bool,
+) -> Result<Vec<Vec<u8>>> {
   let leaving: std::collections::HashSet<Vec<u8>> =
     changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| Names::fold(path)).collect();
   let tracked = |store: &mut Store, path: &[u8]| -> Result<bool> {
@@ -1496,7 +1516,7 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
         None => false,
       };
       if !(links_make_way && meta.file_type().is_symlink() && was_dir) {
-        found.insert(String::from_utf8_lossy(parent).into_owned());
+        found.insert(parent.to_vec());
       }
       break;
     }
@@ -1512,7 +1532,7 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
       && (known || all_plain || link_on_the_way(root, path).is_none())
       && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| !meta.is_dir())
     {
-      found.insert(String::from_utf8_lossy(path).into_owned());
+      found.insert(path.clone());
     }
   }
   Ok(found.into_iter().collect())
@@ -5785,7 +5805,7 @@ fn restore_noted(
       // (forty-sixth round: refused as never recorded, the restore could never be finished).
       let written = resuming && entry.is_none() && to.map_or(Ok(None), |to| crate::manifest::lookup(store, to, &rel))?.is_some_and(is);
       if !recorded.is_some_and(is) && !written {
-        blocking.push(String::from_utf8_lossy(&rel).into_owned());
+        blocking.push(rel.clone());
       }
       continue;
     }
@@ -5815,7 +5835,7 @@ fn restore_noted(
             || !may(libc::W_OK | libc::X_OK)
         });
         if closed {
-          blocking.push(dir.strip_prefix(&ws.root).unwrap_or(dir).display().to_string());
+          blocking.push(dir.strip_prefix(&ws.root).unwrap_or(dir).as_os_str().as_bytes().to_vec());
         }
         break;
       }
@@ -5835,7 +5855,7 @@ fn restore_noted(
         match std::fs::read_dir(&dir) {
           Ok(listing) if writable => todo.extend(listing.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path())),
           _ => {
-            blocking.push(dir.strip_prefix(&ws.root).unwrap_or(&dir).display().to_string());
+            blocking.push(dir.strip_prefix(&ws.root).unwrap_or(&dir).as_os_str().as_bytes().to_vec());
             break;
           }
         }
@@ -5850,7 +5870,7 @@ fn restore_noted(
     }
     // A pipe, a socket, a device: nothing nv tracks, so nothing it may remove.
     if !meta.is_file() && !meta.file_type().is_symlink() {
-      blocking.push(String::from_utf8_lossy(path).into_owned());
+      blocking.push(path.clone());
       continue;
     }
     // A file the state left has nothing at this path of: nv did not record it (the rules leave it
@@ -5870,14 +5890,14 @@ fn restore_noted(
     // since or not, and an edit is recorded below, as kept (nineteenth round: it was refused as
     // a file nv does not track, and there was no way on but to move the writer's file away).
     if (entry.is_some() && !known && !same && !resuming) || unreadable {
-      blocking.push(String::from_utf8_lossy(path).into_owned());
+      blocking.push(path.clone());
     }
   }
   // And a file where a directory has to be made for one of them.
   blocking.extend(
     untracked_in_the_way(store, &ws.root, from, &changes, true)?
       .into_iter()
-      .filter(|path| !changes.iter().any(|(changed, _)| changed.as_slice() == path.as_bytes())),
+      .filter(|path| !changes.iter().any(|(changed, _)| changed == path)),
   );
   if !blocking.is_empty() {
     blocking.sort();
@@ -5891,7 +5911,7 @@ fn restore_noted(
     };
     return Err(format!(
       "these are not recorded (nv does not track them, or may not read them), and stand where the state restored has something else: {}\n{kept}",
-      blocking.join(", ")
+      blocking.iter().map(|path| shown(path)).collect::<Vec<_>>().join(", ")
     ));
   }
   // Only once nothing stands in the way: a restore refused leaves no note of one cut short. The
@@ -8435,16 +8455,16 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
     if std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir())
       && found.iter().any(|(at, new, old)| old.is_none() && new.is_some() && below(at))
     {
-      blocking.push(String::from_utf8_lossy(path).into_owned());
+      blocking.push(path.clone());
     }
   }
   // What is staged and not committed there is not untracked: Git goes over it and drops it; nv
   // refuses, as it cannot give it back, and says it in its own words (thirty-eighth round: called
   // untracked, in Git's words for what Git refuses).
-  let named: Vec<Vec<u8>> = blocking.iter().map(|path| path.as_bytes().to_vec()).collect();
-  let added: Vec<Vec<u8>> = staged_entries(&ws.root, &named).into_iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p).collect();
-  let (staged_there, blocking): (Vec<String>, Vec<String>) =
-    blocking.into_iter().partition(|path| staged.iter().chain(&added).any(|s| s.as_slice() == path.as_bytes()));
+  let added: Vec<Vec<u8>> = staged_entries(&ws.root, &blocking).into_iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p).collect();
+  let (staged_there, blocking): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+    blocking.into_iter().partition(|path| staged.iter().chain(&added).any(|s| s == path));
+  let (staged_there, blocking) = (shown_all(&staged_there), shown_all(&blocking));
   if !blocking.is_empty() {
     return Err(format!("Updating the following directories would lose untracked files in them:\n\t{}\n", blocking.join("\n\t")));
   }
@@ -8456,11 +8476,10 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   }
   let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes, false)?;
   untracked.retain(|path| {
-    !kept.iter().any(|k| k.as_slice() == path.as_bytes())
-      && !found
-        .iter()
-        .any(|(p, new, _)| p.as_slice() == path.as_bytes() && changes.iter().any(|(c, entry)| c == p && already(p, new, entry)))
+    !kept.iter().any(|k| k == path)
+      && !found.iter().any(|(p, new, _)| p == path && changes.iter().any(|(c, entry)| c == p && already(p, new, entry)))
   });
+  let untracked = shown_all(&untracked);
   if !untracked.is_empty() {
     return Err(format!(
       "The following untracked working tree files would be overwritten by checkout:\n\t{}\nPlease move or remove them before you switch branches.",
@@ -8499,7 +8518,7 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
   blocking.extend(untracked_in_the_way(store, &ws.root, from, changes, false)?);
   blocking.sort();
   blocking.dedup();
-  Ok(blocking)
+  Ok(shown_all(&blocking))
 }
 
 /// What nv does not track and that stands in the way of putting every tracked file back as the
@@ -8524,10 +8543,10 @@ pub fn hard_reset_blocked(
   blocking.extend(in_the_way(&ws.root, &changes));
   blocking.extend(untracked_in_the_way(store, &ws.root, from, &changes, true)?);
   // Less what the reset removes itself before it writes: files added and in no commit.
-  blocking.retain(|path| !going.iter().any(|gone| gone.as_slice() == path.as_bytes()));
+  blocking.retain(|path| !going.contains(path));
   blocking.sort();
   blocking.dedup();
-  Ok(blocking)
+  Ok(shown_all(&blocking))
 }
 
 /// Make the workspace's files what `changes` say, on top of what it has.
@@ -8610,7 +8629,10 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();
-    return Err(format!("The following untracked working tree files would be overwritten by merge:\n\t{}", blocking.join("\n\t")));
+    return Err(format!(
+      "The following untracked working tree files would be overwritten by merge:\n\t{}",
+      shown_all(&blocking).join("\n\t")
+    ));
   }
   Ok(changes.clone())
 }

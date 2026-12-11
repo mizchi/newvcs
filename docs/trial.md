@@ -84,18 +84,22 @@ not counted as clean. The fifty-first lost a reported edit beside Git, to a file
 and a rule of what is left out matched; it found checkouts at once taking each other's tree
 away, a killed commit that the workspace did not stand on, a restore that could not write one
 file naming nothing it kept, and a check of a candidate that ran its code with a key that could
-promote. All are fixed, and the fifty-first is not counted as clean.
+promote. All are fixed, and the fifty-first is not counted as clean. The fifty-second lost
+work beside Git: a file Git took away and a writer wrote again before nv followed was in no
+state, and a reset took it. It found a checkout that amended a ref's first commit and could not
+push again, a restore cut short that could not be finished over a name that is not UTF-8, and a
+check run by root whose candidate could read the checker's key. All are fixed, and the
+fifty-second is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
-- beside Git, against plain Git in a twin directory: over 95 seeds, about 44,000 commands, 218
-  kills of nv and 24 of Git (the fifty-first round);
-- snapshots, restores, checkouts and forks: 71 seeds, 92,074 commands, 5,522 kills and 1,681
+- beside Git, against plain Git in a twin directory: about 141 seed runs, 16,130 nv commands,
+  314,294 Git invocations, 1,564 kills of nv and 299 of Git (the fifty-second round);
+- snapshots, restores, checkouts and forks: 132 seeds, 73,250 commands, 2,411 kills and 2,534
   groups of commands at once;
-- many writers on one server: 281 seeds, 129,636 commands, 2,240 kills and 1,290 pushes, and
-  900 scenarios;
-- the promotion of candidates: 88 seeds and about 33,700 requests against a model, 751 kills,
-  1,651 candidates and 428 promotions.
+- many writers on one server: about 204 seeds, 77,900 commands, 6,045 kills and 4,727 pushes;
+- the promotion of candidates: 39 runs and about 26,135 requests against a model, 1,071 kills,
+  1,174 candidates and 419 promotions.
 
 ## Keep Git as where the work lives
 

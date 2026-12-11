@@ -6389,3 +6389,48 @@ promotion of candidates (#98), on a local server.
 
 Counted towards three clean rounds: not this one. A reported edit was lost beside Git inside the
 range.
+
+## The fifty-second round
+
+Kept to the safe range, on 32a1a47, with the same three random testers and the adversary of the
+promotion of candidates (#98), on a local server.
+
+- **Beside Git**, against Git in a twin directory: about 141 seed runs, 16,130 nv commands
+  (2,278 commits, 1,977 restores), 314,294 Git invocations, 1,564 kills of nv and 299 of Git;
+  and a race tester of 44 seeds, 1,760 rounds, 518 kills of nv and 162 of Git.
+  - **Work lost inside the range.** A file Git took off the disk (`git rm` and a commit, a
+    switch to a branch without it) and a writer wrote again before nv followed was taken for
+    one Git stopped tracking, and what it held was in no state: a `git reset --hard` or a
+    `git switch -f` afterwards took it. Where what it holds is not what Git had, nv keeps it
+    as a state of its own, never published, and says so
+    (`a_file_git_removed_and_written_again_before_nv_looked_is_kept`, `docs/git.md`).
+  - A squash merge whose files were put back by hand left `SQUASH_MSG`, and `nv commit` said
+    to abort it with Git, which has no abort for a squash. It says that `git commit` concludes
+    it and `git reset` gives it up.
+- **Many writers on a local server**, against a model of what each writer committed: about 204
+  seeds, 77,900 commands, 6,045 kills, 4,727 pushes, 11,077 syncs, 223 forks and 511 checkouts
+  of a shared store, about 60 seeds behind a proxy that dropped 325 answers. No committed line
+  was lost.
+  - A checkout of a store amended the commit it started on, the ref's first, and stood on a
+    root commit of its own: every push and sync after was refused. Amending the commit a
+    workspace was made at is refused, as amending the ref's tip is
+    (`a_checkout_does_not_amend_the_commit_it_started_on`, `docs/safety.md`).
+- **The promotion of candidates**, against its model: 39 runs, about 26,135 requests, 8,583 nv
+  commands, 1,071 kills, 1,174 candidates, 419 promotions and 1,367 checks. Main never moved
+  but as the model said.
+  - **A check run by root let the candidate's code read the checker's key**, from the
+    environment of the processes above it. Run by root, the candidate's commands run as
+    `nobody` (`docs/server.md`).
+  - A checker key granted more in another repository is not asked about: the server has no
+    index across repositories yet (`docs/limitations.md`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: 132 seeds, 73,250
+  commands, 2,411 kills, 2,534 groups of commands at once, 8,768 checkouts, 3,999 restores, 684
+  forks; and large restores, a writer that never stops, torn writes of up to 12 MB and a full
+  disk, about 17,000 commands and 247 kills more. Nothing was lost.
+  - A restore killed after it wrote a name that is not UTF-8 could not be finished: it took the
+    file it had written for one in its way, comparing names as printed, and named a file with
+    the byte replaced, which there was none of (the forty-eighth round's TODO). Names in the
+    way are compared as bytes, and a name that is not UTF-8 is printed quoted, as Git prints it
+    (`a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished`).
+
+Counted towards three clean rounds: not this one. Work was lost beside Git inside the range.
