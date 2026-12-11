@@ -1067,6 +1067,43 @@ fn a_checkout_after_a_ready_tree_was_retired_half_way_is_whole() {
 }
 
 #[test]
+fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
+  // Forty-seventh round: a checkout of a state put the store's ready copy of its tree under the
+  // tree's id before the tree was written to the store. Killed in between, it left a copy naming
+  // a tree no store had, and every checkout built from it after, and `nv verify`, said the tree
+  // was not in the store.
+  let dir = fresh("ready-named");
+  ok(
+    &dir,
+    "mkdir o && cd o && $NV git init -q -b main . && for i in 1 2 3 4 5 6; do mkdir -p d$i && echo $i > d$i/f$i; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  let state = |n: usize| id_of(&ok(&dir, &format!("echo {n} > o/d1/n{n} && $NV snapshot o")));
+  let (a, b, c, x) = (state(1), state(2), state(3), state(4));
+  for (id, to) in [(&a, "ca"), (&b, "cb"), (&c, "cc")] {
+    ok(&dir, &format!("$NV checkout o/.nv/store {id} {to} >/dev/null"));
+  }
+  ok(&dir, &format!("NV_DIE_AT=tree-placed $NV checkout o/.nv/store {x} cx >/dev/null 2>&1 || true"));
+  ok(&dir, &format!("rm -rf ca && $NV checkout o/.nv/store {a} ca >/dev/null"));
+  assert_eq!(ok(&dir, "cat ca/d1/n1"), "1");
+  ok(&dir, "$NV verify o/.nv/store >/dev/null");
+  // A store an earlier build left with such a copy: it is not built on, and `verify` takes it away.
+  let bogus = "ab".repeat(32);
+  ok(
+    &dir,
+    &format!("cd o/.nv/store/trees && t=$(ls | grep -v meta | head -1) && cp -a $t {bogus} && cp -a $t.meta {bogus}.meta && touch {bogus}"),
+  );
+  let y = state(5);
+  ok(&dir, &format!("$NV checkout o/.nv/store {y} cy >/dev/null && cat cy/d1/n5"));
+  ok(&dir, &format!("rm -rf ca && $NV checkout o/.nv/store {a} ca >/dev/null"));
+  let said = sh_with(&dir, "$NV verify o/.nv/store", "");
+  if std::path::Path::new(&dir.join("o/.nv/store/trees").join(&bogus)).exists() {
+    assert!(text(&said).contains("does not have"), "{}", text(&said));
+  }
+  ok(&dir, "$NV verify o/.nv/store >/dev/null");
+  assert!(!dir.join("o/.nv/store/trees").join(&bogus).exists());
+}
+
+#[test]
 fn going_back_gives_files_the_line_endings_they_had() {
   // mizchi/newvcs#25: under `eol=crlf`, a file of LF lines, or of mixed ones, is recorded as Git
   // stores it; going back to it wrote what the rule makes of that, not what was there.

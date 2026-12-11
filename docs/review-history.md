@@ -6135,3 +6135,38 @@ oracle of its own.
     the oldest. A tree has the time it was built now.
 - A push with nothing to send that only caught up is undone as a sync, with `before-sync`
   (`a_push_with_nothing_to_send_that_caught_up_is_undone_as_a_sync`).
+
+## The forty-seventh round
+
+Kept to the safe range, on 6bd5c62, with the same three random testers as the forty-sixth.
+
+- **Many writers**, against a model of tokens: 126 seeds, about 100,000 commands, 4,100 kills,
+  6,550 pushes (3,890 accepted) and 4,000 fresh clones checked against the model, with scripts
+  for concurrent syncs killed (seed 223 of the last round was not made again in 180 kills),
+  forks sharing a store's logs, and `before-sync` of killed syncs. Nothing was found.
+- **Beside Git**, against Git and a model of states: about 177 seeds, 20,000 steps, 470 kills of
+  nv and 70 of Git.
+  - **A state recorded under a conversion by the hook, the watcher, `checkpoint` or `adopt`
+    noted nothing**, and a restore to it once nothing converted gave LF where the file had
+    CRLF, inside the safe range. The note is now written where the workspace logs any state it
+    recorded, and at `adopt`
+    (`a_state_recorded_under_a_conversion_by_any_command_makes_restores_outside_the_safe_range`).
+  - Beside Git, `nv commit --recorded` after `git mv a.txt c.txt` with `a.txt` reported published
+    the removal and left `c.txt` staged. This is `git commit --only`, and the user's staging is
+    the user's ("What must hold"): two earlier rounds' tests hold it. It is in the limitations,
+    not changed.
+  - `~0` after a restore is not the state the last snapshot recorded; nothing is lost. In the
+    TODO.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 252 seeds, 44,049
+  steps, 98,179 commands, 4,693 kills, 13,827 checkouts (3,395 in pairs at once), 1,168 forks.
+  - **A ready tree was named before its tree was in the store.** A checkout put the copy of a
+    tree under the tree's id, and wrote the tree to the store after: killed in between, or
+    looked at by another checkout or `nv verify` in between, the copy named a tree no store had,
+    and every checkout built from it, and `verify`, failed until something wrote that tree (5 of
+    5 seeds with a kill; 16 of 100 checkouts at once with none). The store is written first now;
+    a copy an earlier build left that way is not built on, and `verify` takes it away
+    (`a_ready_tree_is_named_only_once_its_tree_is_in_the_store`). The reviewer's scripts gave
+    0 of 110 after.
+  - A snapshot killed after it logged its state and before the workspace stood on it leaves the
+    log a state ahead; the next snapshot records the same state, and nothing is lost. The log is
+    written first on purpose ("a state is logged before anything names it").

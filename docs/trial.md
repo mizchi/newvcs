@@ -63,8 +63,11 @@ for CRLF, beside Git with `core.autocrlf=true`; it is fixed, and going back wher
 are converted is now outside the range. The forty-sixth found, inside the range, staging of
 `nv git` that `--recorded` did not see, a state recorded under a conversion rule and restored
 after the rule was gone, a ready tree of the store left with some of its files by a kill, and a
-killed restore that could not be finished; all of it is fixed, and the count starts again from
-the forty-seventh.
+killed restore that could not be finished; all of it is fixed. The forty-seventh found nothing
+lost among many writers; beside Git, states recorded under a conversion by the hook, the
+watcher, `checkpoint` and `adopt` that a restore gave back with other line endings; and a ready
+tree of the store named before its tree was written, which stopped checkouts and `nv verify`
+until something wrote it. Both are fixed, and the count starts again from the forty-eighth.
 
 Inside the range, the last random testers ran, among others:
 

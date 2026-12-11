@@ -1621,10 +1621,18 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
     let named = entry.file_name().to_str().and_then(crate::unhex).and_then(|bytes| Id::try_from(bytes).ok());
     let Some(root) = named.filter(|_| dir.is_dir()) else { continue };
     let mut expected: Vec<(Vec<u8>, Entry)> = Vec::new();
-    crate::manifest::walk(store, root, &[], &mut |path, file| {
+    let walked = crate::manifest::walk(store, root, &[], &mut |path, file| {
       expected.push((path.to_vec(), file));
       Ok(())
-    })?;
+    });
+    // A copy of a tree the store does not have names nothing (forty-seventh round: a checkout
+    // killed between the two left one, and `verify` stopped at it).
+    if walked.is_err() && !store.contains(&root) {
+      retire_tree(&trees, &hex(&root));
+      wrong.push(format!("{}: the ready copy of a tree the store does not have, and was removed", dir.display()));
+      continue;
+    }
+    walked?;
     let mut eols = Eols::of_worktree(&dir);
     let differs = expected.iter().filter(|(_, file)| file.mode != MODE_GITLINK).any(|(path, file)| {
       let full = dir.join(to_path(path));
@@ -1724,8 +1732,11 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
 
   let near = others.first().map(|(_, id)| *id).filter(|id| trees.join(format!("{}.meta", hex(id))).join("index").exists());
   let mut built = false;
-  if let Some(from) = near {
-    let changes = crate::manifest::diff(store, Some(from), Some(root))?;
+  // A copy whose tree the store does not have (left by a build before the forty-seventh round) is
+  // not built on: the tree is written afresh.
+  if let Some((from, changes)) =
+    near.and_then(|from| crate::manifest::diff(store, Some(from), Some(root)).ok().map(|changes| (from, changes)))
+  {
     let mut entries: std::collections::BTreeMap<Vec<u8>, Indexed> =
       Index::open(&trees.join(format!("{}.meta", hex(&from)))).entries().into_iter().collect();
     // Past a point, writing afresh is cheaper than cloning and undoing. And a change of
@@ -1806,6 +1817,10 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   // another has from that one: it is made the time the tree was built (forty-sixth round: the
   // tree just built, or the one a checkout was about to clone, was the one taken away).
   let _ = std::fs::File::open(&tree_tmp).and_then(|dir| dir.set_modified(std::time::SystemTime::now()));
+  // The tree is in the store before a copy is named by it: a copy put in place first, and the
+  // command killed before the store was written, named a tree no store had, and every checkout
+  // built from it said so (forty-seventh round).
+  store.flush()?;
   // Into place under its name. If another process got there first, its tree is as good.
   if std::fs::rename(&tree_tmp, &tree).is_ok() {
     let _ = std::fs::remove_dir_all(&meta);
@@ -1813,6 +1828,7 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   } else {
     let _ = (std::fs::remove_dir_all(&tree_tmp), std::fs::remove_dir_all(&meta_tmp));
   }
+  crate::limits::die_at("tree-placed");
   // Keep the newest few. A tree shares its blocks with the workspaces cloned
   // from it, so what an old one holds on to is mostly names.
   for (_, id) in others.iter().skip(TREES_KEPT - 1) {
