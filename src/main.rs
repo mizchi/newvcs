@@ -145,9 +145,11 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv remote <dir> <url-of-repository> <ref>
         Point the workspace at a server: http://host/<owner>/<repo> and a ref,
         e.g. http://localhost:8799/me/project main
-  nv clone <url-of-repository> <ref> [<dir>]
+  nv clone <url-of-repository> <ref> [<dir> [<path>...]]
         A new workspace of a ref, taken from the server from its first commit
-        (a ref started on history imported from Git needs that import instead)
+        (a ref started on history imported from Git needs that import instead);
+        given paths, a workspace of those directories alone, whose contents
+        are all it fetches
   nv key <url> [--forget]
         Keep the key a server gave for a repository (or for all of a server:
         http(s)://host), read from standard input; every request below that
@@ -187,6 +189,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
         Take in where Git went, now (any command that needs to does it anyway)
   nv shell-init
         A shell function that sends `git` to `nv git` inside a workspace
+  nv safe [on|off]
+        Keep to the safe range, for this user: views, links, and a fork of
+        commits not pushed are refused. NV_SAFE=1 or 0 says it for one command
   nv name <store> /<owner>/<repo> <rev>
         Give a commit a repository's name in the store, or move the name
   nv names <store>
@@ -214,6 +219,10 @@ then push again); 125 `nv git` does not speak what it was given.
 ";
 
 use newvcs::AUTHOR;
+
+/// What `nv push` and `nv publish` would do from another branch than the one the workspace
+/// publishes from (`colocated::refuse_off_branch`).
+const PUBLISH_WOULD: &str = "publish what is on {now} there";
 
 /// The state the conditions passed on, when `nv commit` ran them before taking the workspace.
 static GATED: std::sync::OnceLock<newvcs::Id> = std::sync::OnceLock::new();
@@ -257,7 +266,7 @@ fn claude_hook() -> Option<()> {
   let mut store = Store::open(&ws.store).ok()?;
   workspace::unfold(&mut store, &mut ws).ok()?;
   // Where Git moved on its own, that first: what is recorded is recorded on where the files are.
-  let _ = newvcs::colocated::follow(&mut store, &mut ws);
+  let _ = newvcs::colocated::follow_gits_moves(&mut store, &mut ws);
   let look = match written.as_ref().and_then(|path| path.strip_prefix(&root).ok()) {
     Some(_) => Look::Recorded,
     None => Look::Everywhere,
@@ -285,6 +294,22 @@ fn claude_hook() -> Option<()> {
 
 /// A workspace and its store, for a command that builds on where the workspace
 /// stands: if Git shares the directory and has moved, that is taken in first.
+/// The directories of a view, as given to `checkout` or `clone`: each a path a tree may have,
+/// with a slash at either end taken away.
+fn view_of(given: &[String]) -> Result<Vec<Vec<u8>>> {
+  given
+    .iter()
+    .map(|path| {
+      let trimmed = path.trim_matches('/');
+      if newvcs::manifest::path_ok(trimmed.as_bytes()) {
+        Ok(trimmed.as_bytes().to_vec())
+      } else {
+        Err(format!("`{path}` is not a path a tree may have: nothing was written"))
+      }
+    })
+    .collect()
+}
+
 fn opened(dir: &str) -> Result<(Workspace, Store)> {
   let mut ws = Workspace::open(Path::new(dir))?;
   let mut store = Store::open(&ws.store)?;
@@ -392,6 +417,53 @@ fn warn_outside(ws: &Workspace) {
   }
 }
 
+/// Where the safe range is on, the commands outside it are refused here, before anything is
+/// opened for writing (`newvcs::safe`).
+fn outside_the_safe_range(args: &[String]) -> Result<()> {
+  let given = |i: usize| args.get(i).map(String::as_str);
+  let view = |from: usize| args.iter().skip(from).any(|a| !a.starts_with("--"));
+  match given(0) {
+    Some("link") => newvcs::safe::refuse("`nv link`"),
+    Some("unlink") => newvcs::safe::refuse("`nv unlink`"),
+    Some("links") if args.iter().any(|a| a == "--update") => newvcs::safe::refuse("`nv links --update`"),
+    Some("clone") if view(4) => newvcs::safe::refuse("a clone of some directories of the tree (a view)"),
+    Some("checkout") if view(4) => newvcs::safe::refuse("a checkout of some directories of the tree (a view)"),
+    Some(command @ ("commit" | "sync" | "push" | "publish" | "rebuild" | "restore")) => {
+      let Some(dir) = given(1) else { return Ok(()) };
+      if newvcs::safe::on()? && Workspace::open(Path::new(dir)).is_ok_and(|ws| !ws.prefixes.is_empty()) {
+        return newvcs::safe::refuse(&format!("`nv {command}` in a workspace of some directories of the tree (a view)"));
+      }
+      // Going back where line endings are converted: the forty-fourth and forty-fifth rounds
+      // found states that gave back other line endings than the disk had.
+      if command == "restore" && newvcs::safe::on()? && newvcs::eol::converted_somewhere(Path::new(dir)) {
+        return newvcs::safe::refuse(
+          "`nv restore` where line endings are converted (`core.autocrlf`, or a `text`, `eol` or `crlf` rule in `.gitattributes`)",
+        );
+      }
+      Ok(())
+    }
+    // Commits not pushed would be the fork's and the parent's both, and either could make them
+    // again: the forty-fourth round lost a removal that way.
+    Some("fork") => {
+      let Some(dir) = given(1) else { return Ok(()) };
+      if !newvcs::safe::on()? {
+        return Ok(());
+      }
+      let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
+      let mut store = Store::open(&ws.store)?;
+      let pending = workspace::pending(&mut store, &ws)?.len();
+      if pending > 0 {
+        return newvcs::safe::refuse(&format!(
+          "a fork of a workspace with {} not pushed (push them first, then fork)",
+          counted(pending, "commit")
+        ));
+      }
+      Ok(())
+    }
+    _ => Ok(()),
+  }
+}
+
 fn run(args: &[String]) -> Result<()> {
   let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(|| USAGE.to_string());
   let started = *STARTED.get_or_init(Instant::now);
@@ -408,6 +480,7 @@ fn run(args: &[String]) -> Result<()> {
       Look::Everywhere
     }
   };
+  outside_the_safe_range(args)?;
   match arg(0)? {
     "import" => {
       let mut store = Store::create(Path::new(arg(2)?))?;
@@ -510,9 +583,28 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "checkout" => {
+      // The directories of a view are held to what a tree may have before anything is made, as
+      // a clone's are (forty-third round: `./a`, `../x`, `.nv` made an empty workspace).
+      let prefixes = view_of(&args[4.min(args.len())..])?;
       let mut store = Store::open(Path::new(arg(1)?))?;
-      let commit = store.resolve(arg(2)?).ok_or_else(|| unknown_revision(&store, &args[2]))?;
-      let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
+      // A name that is not a ref is a tag's, then a branch's, as Git looks (the thirty-second
+      // round's practicality evaluation: `main` of a workspace's store, whose ref is `heads/main`,
+      // was refused).
+      // Named in full too (`refs/tags/v1`), and an annotated tag is the commit it names (thirty-third
+      // round: "a commit object is cut short").
+      let named = arg(2)?;
+      let short = named.strip_prefix("refs/").unwrap_or(named);
+      let found = store
+        .resolve(named)
+        .or_else(|| store.read_ref(short))
+        .or_else(|| store.read_ref(&format!("tags/{short}")))
+        .or_else(|| store.read_ref(&format!("heads/{short}")))
+        .or_else(|| {
+          let oid = newvcs::unhex(named).and_then(|b| <[u8; 20]>::try_from(b).ok())?;
+          newvcs::git::by_git_id(&mut store, &oid)
+        })
+        .ok_or_else(|| unknown_revision(&store, &args[2]))?;
+      let commit = newvcs::git::peel(&mut store, found)?;
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       // Checked out by a branch's name, not by `HEAD` or an id: `nv remote` puts it on that branch
       // where the store has none of the ref's yet (DA3), and leaves one checked out otherwise as it is.
@@ -584,8 +676,10 @@ fn run(args: &[String]) -> Result<()> {
         listed.entry(path).and_modify(|(n, ..)| *n = now).or_insert((now, old, false));
       }
       // A file Git's index lets go of and Git's rules leave out is a removal `nv commit` publishes,
-      // whatever nv recorded of it (thirty-first round: it was not listed).
-      let dropped = newvcs::colocated::dropped_in_git(&ws)?;
+      // whatever nv recorded of it (thirty-first round: it was not listed). It is no write that
+      // went unrecorded: Git's index changed, not a file (thirty-ninth round: with a watcher that
+      // kept up, `--unrecorded` listed it).
+      let dropped = if unrecorded { Vec::new() } else { newvcs::colocated::dropped_in_git(&ws)? };
       if !dropped.is_empty() {
         let mut store = Store::open(&ws.store)?;
         let base = ws.base.map_or(Ok(None), |base| newvcs::commit::root_of(&mut store, &base))?;
@@ -635,11 +729,24 @@ fn run(args: &[String]) -> Result<()> {
       if newvcs::watch::unwatched(&ws.root) {
         eprintln!("nv: {}", newvcs::watch::status(&ws.root));
       }
+      // A lock on Git's index, which a killed `nv commit` may have left: Git refuses to stage until
+      // it is gone (thirty-second round: not said here). Said with Git's move where Git moved.
       if let Some(said) = newvcs::colocated::moved_said(&ws, "this is against") {
         eprintln!("nv: {said}");
+      } else if let Some(lock) = newvcs::colocated::lock_said(&ws.root) {
+        eprintln!("nv: {lock}");
       }
       if let Some(standing) = newvcs::colocated::standing(&ws) {
         eprintln!("nv: {}", newvcs::colocated::standing_short(&standing));
+      }
+      if !looked.left_to_git.is_empty() {
+        eprintln!("nv: {}", newvcs::colocated::left_to_git_said(&looked.left_to_git));
+      }
+      if !looked.unnameable.is_empty() {
+        eprintln!("nv: {}", newvcs::colocated::unnameable_said(&looked.unnameable));
+      }
+      if let Some(said) = newvcs::colocated::off_branch_said(&ws) {
+        eprintln!("nv: {said}");
       }
       // What is recorded and waits only to be published is said, and what publishes it: of the
       // list, or, listing only what no snapshot has, besides it.
@@ -695,6 +802,15 @@ fn run(args: &[String]) -> Result<()> {
       newvcs::colocated::refuse_another_index(Path::new(arg(1)?))?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       warn_outside(&ws);
+      // A merge `nv git merge` stopped is concluded by `nv git commit`, which gives the commit both
+      // parents, or undone by `nv git merge --abort`, as beside Git, where Git concludes it
+      // (forty-third round: the commit had one parent, and the next `nv git commit` concluded the
+      // merge with nothing of the other side's files).
+      if !newvcs::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() {
+        return Err(
+          "`nv git merge` stopped, and is not concluded: `nv git commit` concludes it, once its files are settled and added, or `nv git merge --abort` undoes it. Nothing was touched".into(),
+        );
+      }
       let unsettled = workspace::unsettled(&ws);
       if !unsettled.is_empty() {
         return Err(format!(
@@ -900,7 +1016,13 @@ fn run(args: &[String]) -> Result<()> {
             "nothing to commit under this message: the files the last sync held out of a commit of this workspace's are settled, and what is left is to complete that commit. `nv commit <dir>` with no message completes it, under its own message; `nv restore <dir> before-sync` undoes the sync".into(),
           );
         }
-        None => println!("nothing to commit"),
+        // The files are what the last commit has: what `nv git add` set apart against it is spent,
+        // as after a commit (forty-third round: `nv git rm --cached` of every file was left staged,
+        // and the next `nv git commit` made a commit with no files).
+        None => {
+          let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
+          println!("nothing to commit");
+        }
       }
     }
     "checkpoint" => {
@@ -912,6 +1034,9 @@ fn run(args: &[String]) -> Result<()> {
       if args.iter().any(|a| a == "--until-still") {
         newvcs::checks::run_until_still(&root, &config, AUTHOR)?;
         return Ok(());
+      }
+      if config.commit_each {
+        workspace::refuse_unspoken_commit(&root, "`nv checkpoint` (`[commit] each`)", true)?;
       }
       let run = newvcs::checks::run_alone(&root, &config, AUTHOR)?;
       eprint!("{}", run.said());
@@ -935,6 +1060,9 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} passed every condition, in {:.1} ms", hex(&run.state), ms(started));
     }
     "publish" => {
+      // Its commits are nv's making beside Git as well.
+      workspace::refuse_unspoken_commit(Path::new(arg(1)?), "`nv publish`", false)?;
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv publish`", PUBLISH_WOULD)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv publish`")?;
       // `--message <line>`: the line comes after the directory, as the arguments are laid out.
@@ -1143,6 +1271,9 @@ fn run(args: &[String]) -> Result<()> {
       if let Some(said) = newvcs::colocated::moved_said(&ws, "what is listed stands on") {
         eprintln!("nv: {said}");
       }
+      if let Some(said) = newvcs::colocated::off_branch_said(&ws) {
+        eprintln!("nv: {said}");
+      }
       let chain = workspace::pending(&mut store, &ws)?;
       if chain.is_empty() {
         println!("nothing committed here that is not pushed");
@@ -1264,6 +1395,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "rebuild" => {
+      workspace::refuse_unspoken_commit(Path::new(arg(1)?), "`nv rebuild`", false)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
       let rest = &args[2..];
@@ -1306,6 +1438,14 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} not pushed made again as {}, in {:.0} ms; `nv pending` lists them", counted(before, "commit"), made.len(), ms(started));
     }
     "restore" => {
+      // Going to where the ref was is a move of the branch the workspace publishes from.
+      if matches!(arg(2)?, "before-sync" | "pushed") {
+        newvcs::colocated::refuse_off_branch(
+          &Workspace::open(Path::new(arg(1)?))?,
+          &format!("`nv restore <dir> {}`", arg(2)?),
+          "put {now} where the ref was",
+        )?;
+      }
       let (mut ws, mut store) = opened(arg(1)?)?;
       let target = workspace::state_named(&mut store, &ws, arg(2)?)?;
       newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
@@ -1320,6 +1460,13 @@ fn run(args: &[String]) -> Result<()> {
               &hex(&id)[..12],
               ws.store.display(),
               hex(&id)
+            );
+          }
+          if let Some(id) = done.began_with {
+            println!(
+              "it was cut short and finished after files were edited: that state is the edits on top of what it had written, and what it was asked to set aside is {} (`nv since <dir> {}` lists it)",
+              hex(&id),
+              &hex(&id)[..12]
             );
           }
           done
@@ -1362,6 +1509,16 @@ fn run(args: &[String]) -> Result<()> {
           done
         }
       };
+      // A state that does not stand on the commit the workspace stands on: the workspace is at its
+      // files on that commit, a state of its own, and that is the id to name (thirty-second round).
+      let recorded_as = match (ws.head, ws.base) {
+        (Some(head), Some(base)) if head != target && !["before-sync", "pushed"].contains(&arg(2)?) => format!(
+          "; it does not stand on {}, the commit this workspace stands on, and the workspace is at its files on that commit, {}",
+          &hex(&base)[..12],
+          hex(&head)
+        ),
+        _ => String::new(),
+      };
       // Beside Git, Git goes with nv at once: a commit made with Git before the next command of
       // nv's would otherwise be made on where the workspace was, and undo what it went back over.
       if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
@@ -1370,12 +1527,22 @@ fn run(args: &[String]) -> Result<()> {
       let named = if arg(2)? == "before-sync" { format!(" (`{}`)", workspace::BEFORE_UNDO) } else { String::new() };
       let kept = done.kept.map(|id| format!("; what was on disk is kept as {}{named}", hex(&id))).unwrap_or_default();
       println!(
-        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}",
+        "restored to {}: {} files written, {} removed, in {:.1} ms{kept}{recorded_as}",
         &hex(&target)[..12],
         done.written,
         done.removed,
         ms(started)
       );
+      if !done.left.is_empty() {
+        let mut left: Vec<String> = done.left.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+        left.sort();
+        eprintln!(
+          "nv: changed after the restore was cut short, where it had nothing to write, and left as {} on top of the state: {}{}",
+          if left.len() == 1 { "it is" } else { "they are" },
+          left.join(", "),
+          done.kept.map(|id| format!(" (all of it is in {}, kept)", &hex(&id)[..12])).unwrap_or_default()
+        );
+      }
     }
     "mark" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
@@ -1432,6 +1599,8 @@ fn run(args: &[String]) -> Result<()> {
           newvcs::write_whole(&head_file, format!("ref: {name}\n"))?;
         }
       }
+      // The branch it is on is the one it publishes from (mizchi/newvcs#94).
+      newvcs::colocated::note_publishes_from(&ws)?;
       println!("{said}");
     }
     "key" => {
@@ -1472,6 +1641,10 @@ fn run(args: &[String]) -> Result<()> {
     }
     "clone" => {
       let (url, name) = server_ref(arg(1)?, arg(2)?)?;
+      // The directories of a view: each a path a tree may have, as the workspace has it (thirty-
+      // second round's practicality evaluation, mizchi/newvcs#95: a writer of one directory had to
+      // take every content of the ref first).
+      let view = view_of(&args[4.min(args.len())..])?;
       // Into a directory named after the repository, unless one is given.
       let dir = match args.get(3) {
         Some(dir) => PathBuf::from(dir),
@@ -1518,8 +1691,12 @@ fn run(args: &[String]) -> Result<()> {
         newvcs::write_whole(&dir.join(".nv").join("git-head"), format!("ref: {name}\n"))?;
         let mut ws = Workspace::open(&dir)?;
         if !stopped {
+          if !view.is_empty() {
+            ws.set_view(view.clone())?;
+          }
           ws.set_remote(url, name)?;
         }
+        newvcs::colocated::note_publishes_from(&ws)?;
         let mut store = Store::open(&ws.store)?;
         let done = remote::sync(&mut store, &mut ws, AUTHOR)?;
         if ws.base.is_none() {
@@ -1539,6 +1716,8 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "push" => {
+      // Before Git's moves are taken in: refused, it touches nothing.
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv push`", PUBLISH_WOULD)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv push`")?;
       newvcs::colocated::locked(&ws.root)?;
@@ -1710,6 +1889,22 @@ fn run(args: &[String]) -> Result<()> {
           describe(&done.synced, &ws.root),
           ms(started)
         );
+      } else if landed == 0 && done.found == 0 && done.contents_sent == 0 && !done.synced.conflicts.is_empty() {
+        // Nothing went out: what the command did is what the catching-up did (thirty-second round:
+        // a push that finished a sync cut short wrote files with both versions, and did not say so).
+        // Where the workspace has no commit the ref lacks, nothing was held back: said as any push
+        // of nothing is.
+        if ws.base.is_some() && ws.base == ws.pushed {
+          println!(
+            "nothing to push: `{}` on {} has every commit of this workspace; {} in {:.0} ms",
+            ws.remote_ref.as_deref().unwrap_or("?"),
+            ws.remote.as_deref().unwrap_or("?"),
+            describe(&done.synced, &ws.root),
+            ms(started)
+          );
+        } else {
+          println!("nothing was pushed: {} in {:.0} ms", describe(&done.synced, &ws.root), ms(started));
+        }
       } else if !quiet {
         println!(
           "{} sent{for_merge}{linked}; {} in {:.0} ms",
@@ -1728,6 +1923,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "sync" => {
+      newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv sync`", "bring the ref's commits onto {now}")?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv sync`")?;
       newvcs::colocated::locked(&ws.root)?;
@@ -1770,7 +1966,20 @@ fn run(args: &[String]) -> Result<()> {
       let (mut ws, mut store) = opened(arg(1)?)?;
       let done = remote::fetch(&mut store, &mut ws)?;
       let name = ws.remote_ref.clone().unwrap_or_default();
-      let short = |id: &Option<newvcs::Id>| id.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string());
+      // Named by Git's id, as a push names the tip and `nv git log origin/<ref>` shows it (the
+      // thirty-second round's practicality evaluation: nv's id was said, which nothing of Git's
+      // takes). Its contents are fetched for it as a push fetches them; a view, which would fetch
+      // what is outside it to say an id, says nv's and that it is nv's.
+      if ws.prefixes.is_empty() && done.tip.is_some() && !newvcs::colocated::shared(&ws.root) {
+        let _ = remote::fetch_for_export(&mut store, &ws);
+      }
+      let mut short = |id: &Option<newvcs::Id>| match id {
+        None => "nothing".to_string(),
+        Some(id) => match newvcs::git::git_id_of(&mut store, id) {
+          Ok(oid) => hex(&oid)[..7].to_string(),
+          Err(_) => format!("{} (nv's id)", &hex(id)[..12]),
+        },
+      };
       if done.tip == done.was && !args.iter().any(|a| a == "--quiet") {
         println!("nothing new on `{name}`: origin/{name} is at {}, as it was", short(&done.tip));
       } else if !args.iter().any(|a| a == "--quiet") && newvcs::colocated::shared(&ws.root) {
@@ -1783,15 +1992,14 @@ fn run(args: &[String]) -> Result<()> {
           None => "nothing".to_string(),
         };
         println!(
-          "fetched {commits} of `{name}`: its tip is {} (Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
-          short(&done.tip)
+          "fetched {commits} of `{name}`: its tip is {} (nv's id; Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
+          done.tip.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string())
         );
       } else if !args.iter().any(|a| a == "--quiet") {
         let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
+        let (tip, was) = (short(&done.tip), short(&done.was));
         println!(
-          "fetched {commits} of `{name}`: origin/{name} is at {} (was {}); nothing on disk changed, `nv sync` puts the workspace on it",
-          short(&done.tip),
-          short(&done.was)
+          "fetched {commits} of `{name}`: origin/{name} is at {tip} (was {was}); nothing on disk changed, `nv sync` puts the workspace on it"
         );
       }
     }
@@ -1825,6 +2033,15 @@ fn run(args: &[String]) -> Result<()> {
     "adopt" if args.get(2).is_some_and(|a| a == "--undo") => println!("{}", newvcs::colocated::unadopt(Path::new(arg(1)?))?),
     "adopt" => println!("{}", newvcs::colocated::adopt(Path::new(arg(1)?))?),
     "shell-init" => print!("{}", newvcs::colocated::SHELL_INIT),
+    "safe" => {
+      let to = match args.get(1).map(String::as_str) {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("`nv safe` takes on or off, not `{other}`: nothing was changed")),
+      };
+      println!("{}", if newvcs::safe::set(to)? { "on" } else { "off" });
+    }
     "name" => {
       let mut store = Store::open(Path::new(arg(1)?))?;
       let commit = store.resolve(arg(3)?).ok_or_else(|| format!("unknown revision `{}`", args[3]))?;
@@ -1842,8 +2059,14 @@ fn run(args: &[String]) -> Result<()> {
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv link`")?;
       let sub = args.get(4).map_or("", String::as_str);
-      let paths = newvcs::links::link(&mut store, &mut ws, arg(2)?, arg(3)?, sub, AUTHOR)?;
-      println!("linked {} to {}: {paths} paths, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      let (paths, finished) = newvcs::links::link(&mut store, &mut ws, arg(2)?, arg(3)?, sub, AUTHOR)?;
+      // One cut short and finished now wrote what it wrote before this one looked (forty-third
+      // round: "0 paths", as if nothing had been done).
+      if finished && paths == 0 {
+        println!("finished the change that was cut short: {} is linked to {}, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      } else {
+        println!("linked {} to {}: {paths} paths, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      }
     }
     "unlink" => {
       let (mut ws, mut store) = opened(arg(1)?)?;
@@ -1967,6 +2190,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   // An edit not committed, put back on top, may have taken the lines both changed with it: such
   // a file holds no markers, and is said to hold none (sixteenth round: told it held both versions).
+  // Merged from where the file was before the commit, the edit and the ref's change: what is on
+  // disk is that merge, which is what was left there only where the edit made the lines the
+  // ref's. Where the edit put back what the commit had changed, the ref's lines are there
+  // (thirty-second round: it said "what is on disk is what you left there", and it was not).
   let (marked, unmarked): (Vec<&String>, Vec<&String>) = s.conflicts.iter().partition(|path| {
     newvcs::workspace::regular_file_at(root, path.as_bytes())
       .is_some_and(|bytes| newvcs::drivers::holds_a_marker(root, path.as_bytes(), &bytes))
@@ -1974,11 +2201,11 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   let holding = match (marked.is_empty(), unmarked.is_empty()) {
     (false, true) => "Each holds both versions between <<<<<<< and >>>>>>> markers".to_string(),
     (true, _) => format!(
-      "{} no markers: the edit not committed, put back on top, took the lines both changed with it, and what is on disk is what you left there",
+      "{} no markers: the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed; what is on disk is that merge, which has the ref's lines where your edit put back what your commit had changed",
       if unmarked.len() == 1 { "It has" } else { "They have" }
     ),
     (false, false) => format!(
-      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, put back on top, took the lines both changed with it",
+      "{} hold both versions between <<<<<<< and >>>>>>> markers; {} no markers, since the edit not committed, merged with the ref's change from where the file was before your commit, left no clash in the lines both changed (what is on disk is that merge)",
       marked.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", "),
       unmarked.iter().map(|p| format!("{p} has")).collect::<Vec<_>>().join(", ")
     ),
@@ -2032,9 +2259,21 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.cancelled
     ));
   }
+  if !s.put_back.is_empty() {
+    text.push_str(&format!(
+      "\nremoved here since the sync was cut short, and changed on the ref: {}. Put back as the ref has it: remove it again to remove it, with what the ref brought",
+      s.put_back.join(", ")
+    ));
+  }
+  if !s.taken_back.is_empty() {
+    text.push_str(&format!(
+      "\ntaken back on the ref, as the commits made again in place of ones pushed take them back: {} (`nv restore <dir> before-sync` goes back to before this sync)",
+      s.taken_back.join(", ")
+    ));
+  }
   if s.superseded > 0 {
     text.push_str(&format!(
-      "\n{} commits made here and not yet pushed are dropped: the ref already has the changes they made, under commits of its own",
+      "\n{} commits made here and not yet pushed are dropped: what they come to with the commits after them, the ref already has, under commits of its own",
       s.superseded
     ));
   }
@@ -2059,12 +2298,31 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if !s.stood_over_removed.is_empty() {
     text.push_str(&format!(
-      "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal",
+      "\nremoved on the ref, and changed here while the sync was cut short: {}. Each is left as it is on disk, a file the ref does not have and a change not committed: commit it to keep it, or remove it (`rm <path>`) to take the ref's removal; one moved is kept where it went, and an edit of it is made again there",
       s.stood_over_removed.join(", ")
     ));
   }
+  // Finished, a sync cut short goes as far as it was going when it began: where the ref went on
+  // since, that is said, with what takes it in (thirty-second round: it stopped short unsaid).
+  if s.ref_ahead > 0 {
+    text.push_str(&format!(
+      "\nthe sync finished goes to where the ref was when it began, and the ref has {} more since, not taken in: once the files above are settled and committed, `nv sync <dir>` takes {} in",
+      counted(s.ref_ahead, "commit"),
+      if s.ref_ahead == 1 { "it" } else { "them" }
+    ));
+  }
   if s.before.is_some() {
-    text.push_str("\nthe workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up, files and all");
+    // Undoing a sync is refused while a push is not heard back from (thirty-seventh round: it was
+    // offered, and then refused).
+    if Workspace::open(root).is_ok_and(|ws| workspace::unheard_push(&ws).is_some()) {
+      text.push_str("
+the workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up once the last push from here is heard back from (`nv push <dir>` hears back)");
+    } else {
+      text.push_str(
+        "
+the workspace as it was before is kept: `nv restore <dir> before-sync` undoes this catching-up, files and all",
+      );
+    }
   }
   text
 }
@@ -2144,7 +2402,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("since", 2, 2, &["--recorded", "--tracked"]),
   ("agent-init", 1, 1, &[]),
   ("remote", 3, 3, &[]),
-  ("clone", 2, 3, &[]),
+  ("clone", 2, usize::MAX, &[]),
   ("key", 1, 1, &["--forget"]),
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),
@@ -2158,6 +2416,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("check", 1, 1, &[]),
   ("reconcile", 1, 1, &[]),
   ("shell-init", 0, 0, &[]),
+  ("safe", 0, 1, &[]),
   ("name", 3, 3, &[]),
   ("names", 1, 1, &[]),
   ("link", 3, 4, &[]),
@@ -2374,6 +2633,14 @@ fn main() -> ExitCode {
   {
     args.retain(|a| a != "--recorded");
   }
+  // Nor are they run for a commit that is refused whatever they say.
+  if args[0] == "commit"
+    && let Some(dir) = args.get(1)
+    && let Err(why) = workspace::refuse_unspoken_commit(Path::new(dir), "`nv commit`", true)
+  {
+    eprintln!("{why}");
+    return ExitCode::from(2);
+  }
   // A commit where conditions are declared is of a state that passed them. They run before the
   // workspace is held: they can take minutes, and each run holds it only to record and to name.
   if args[0] == "commit"
@@ -2403,6 +2670,19 @@ fn main() -> ExitCode {
         }
       },
       Ok(_) => {}
+    }
+  }
+  // A publish refused whatever they say is refused before waiting for them (mizchi/newvcs#94).
+  if args[0] == "publish"
+    && let Some(dir) = args.get(1)
+    && let Ok(ws) = Workspace::open(Path::new(dir))
+  {
+    let refused = workspace::refuse_unspoken_commit(&ws.root, "`nv publish`", false)
+      .err()
+      .or_else(|| newvcs::colocated::off_branch_refusal(&ws, "`nv publish`", PUBLISH_WOULD));
+    if let Some(why) = refused {
+      eprintln!("{why}");
+      return ExitCode::from(2);
     }
   }
   // Waiting for the watcher and the conditions is done before the workspace is held: both
@@ -2440,7 +2720,10 @@ fn main() -> ExitCode {
   // A command that only looks, and may say a great deal, holds the workspace while it reads and
   // not while somebody reads what it says (a pager left open held it against every other
   // command): what it says is kept, and written when the workspace is let go of.
-  if matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
+  // `links` without `--update` says how each link stands, and only looks (forty-third round: it
+  // wrote the trees of the latest state into the store).
+  let lists_links = args.first().is_some_and(|a| a == "links") && !args.iter().any(|a| a == "--update");
+  if lists_links || matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
     newvcs::output::keep();
     newvcs::store::only_looking();
   }

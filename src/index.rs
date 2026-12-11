@@ -47,9 +47,11 @@ const FIXED_BEFORE: usize = 4 + 32 + 8 + 16;
 const REMOVED: u8 = 0;
 const SET_BEFORE: u8 = 1;
 const SET: u8 = 2;
-/// The log is merged into the index once it holds this many entries, or a
-/// quarter as many as the index if that is more.
-const MERGE_AT: usize = 256;
+/// The log is merged into the index once it holds a quarter as many entries as the index, and at
+/// least this many: an index of a few hundred files is cheaper written again than read back from a
+/// log of as many (the thirty-second round's practicality evaluation: the first look after a
+/// commit of 129 files noted each of them in the log, and every `status` after read it into a map).
+const MERGE_AT: usize = 16;
 
 fn put_fixed(out: &mut Vec<u8>, i: &Indexed) {
   out.extend_from_slice(&i.entry.mode.to_le_bytes());
@@ -310,6 +312,11 @@ impl Index {
     self.overlay.insert(path.to_vec(), None);
   }
 
+  /// About how many files the index has: those of its base and those set or removed since.
+  pub fn size(&self) -> usize {
+    self.count + self.overlay.len()
+  }
+
   pub fn seen(&self) -> Seen {
     Seen { base: Vec::new(), other: BTreeSet::new() }
   }
@@ -387,8 +394,11 @@ impl Index {
       return Ok(());
     }
     // An index from another boot is written again whole, each entry not looked at since in
-    // doubt, before the log may say anything of this one.
-    if self.in_doubt || self.overlay.len() >= MERGE_AT.max(self.count / 4) || self.fixed != FIXED {
+    // doubt, before the log may say anything of this one. So is one that has nothing but a log:
+    // every open of it reads the log into a map, where an index is mapped and searched (the
+    // thirty-second round's practicality evaluation: a workspace of 129 files kept its first
+    // commit's entries as a log, and each `status` read it twice).
+    if self.in_doubt || self.base.is_none() || self.overlay.len() >= MERGE_AT.max(self.count / 4) || self.fixed != FIXED {
       let entries = self.entries();
       // The mapping of the old file goes before the file does.
       (self.base, self.count) = (None, 0);
@@ -508,8 +518,12 @@ mod tests {
     let mut index = Index::open(&d);
     index.insert(b"a".to_vec(), file(1));
     index.save().unwrap();
-    assert!(!d.join("index").exists(), "written as a log");
+    // Written whole now (`the_first_save_where_there_is_no_index_writes_it_whole`), and of this boot.
     assert_eq!(Index::open(&d).get(b"a"), Some(file(1)));
+    let mut index = Index::open(&d);
+    index.insert(b"b".to_vec(), file(2));
+    index.save().unwrap();
+    assert_eq!(Index::open(&d).get(b"b"), Some(file(2)), "the log after it is of this boot too");
   }
 
   /// What is below a directory is found by a search, base and log together, and is what a pass
@@ -600,19 +614,39 @@ mod tests {
     let _ = std::fs::remove_dir_all(&d);
   }
 
+  /// The thirty-second round's practicality evaluation (mizchi/newvcs#95): a workspace's first
+  /// commit left its index as a log alone, read into a map by every open. The first save of an
+  /// index with nothing but a log writes the index whole; the next is appended.
+  #[test]
+  fn the_first_save_where_there_is_no_index_writes_it_whole() {
+    let d = dir("first-save");
+    let mut index = Index::open(&d);
+    for i in 0..10u8 {
+      index.insert(vec![b'f', b'0' + i], file(i));
+    }
+    index.save().unwrap();
+    assert!(d.join("index").exists() && !d.join("index.log").exists(), "written whole");
+    let mut index = Index::open(&d);
+    assert_eq!(index.entries().len(), 10);
+    index.insert(b"g".to_vec(), file(3));
+    index.save().unwrap();
+    assert!(d.join("index.log").exists(), "then appended to");
+    assert_eq!(Index::open(&d).entries().len(), 11);
+  }
+
   #[test]
   fn a_long_log_is_merged_and_a_torn_one_is_read_as_far_as_it_goes() {
     let d = dir("merge");
     Index::create(&d, (0..10u8).map(|i| (vec![b'f', b'0' + i], file(i))).collect()).unwrap();
     let mut index = Index::open(&d);
-    for i in 0..MERGE_AT {
+    for i in 0..256 {
       index.insert(format!("new/{i:04}").into_bytes(), file(7));
     }
     index.remove(b"f3");
     index.save().unwrap();
     assert!(!d.join("index.log").exists(), "merged into the index");
     let mut index = Index::open(&d);
-    assert_eq!(index.entries().len(), 10 - 1 + MERGE_AT);
+    assert_eq!(index.entries().len(), 10 - 1 + 256);
     assert_eq!((index.get(b"f3"), index.get(b"f4"), index.get(b"new/0100")), (None, Some(file(4)), Some(file(7))));
 
     index.insert(b"x".to_vec(), file(1));

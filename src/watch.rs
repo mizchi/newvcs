@@ -280,7 +280,7 @@ pub fn caught_up(root: &Path, within: Duration) -> Caught {
 /// commit, did not give the restore up, and ended). What cannot be followed is said, and the
 /// snapshot refuses what it would have refused.
 fn follow_git(store: &mut Store, ws: &mut Workspace) {
-  match crate::colocated::follow(store, ws) {
+  match crate::colocated::follow_gits_moves(store, ws) {
     Ok(Some(done)) => println!("nv: {done}"),
     Ok(None) => {}
     Err(why) => eprintln!("nv: could not follow Git: {why}"),

@@ -17,7 +17,7 @@ use crate::store::{Kind, Store};
 use crate::workspace::{self, Look, Workspace};
 use crate::{Id, Result, hex, unhex};
 
-const FILE: &str = "nv.links";
+pub(crate) const FILE: &str = "nv.links";
 
 fn valid(name: &str) -> bool {
   let part = |p: &str| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
@@ -110,6 +110,37 @@ fn written(links: &[Link]) -> Vec<u8> {
   text.into_bytes()
 }
 
+/// Three lists of links merged line by line, by the path each line is for: a line both sides
+/// changed differently is the one clash. `None` where any of the three is not as nv writes the
+/// list (a hand-edited file is merged as text) or where a line clashes. Two writers that linked
+/// directories beside each other changed neighbouring lines, which a merge of text takes for
+/// one change (forty-fourth round: in a view, where the file is not on disk to be settled, the
+/// workspace's line was dropped).
+pub(crate) fn merged(was: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+  let list = |bytes: &[u8]| -> Option<std::collections::BTreeMap<String, Link>> {
+    if bytes.is_empty() {
+      return Some(Default::default());
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let links = parsed(text);
+    (written(&links) == bytes).then(|| links.into_iter().map(|link| (link.path.clone(), link)).collect())
+  };
+  let (was, ours, theirs) = (list(was)?, list(ours)?, list(theirs)?);
+  let paths: std::collections::BTreeSet<&String> = was.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+  let mut out = Vec::new();
+  for path in paths {
+    let (w, o, t) = (was.get(path), ours.get(path), theirs.get(path));
+    let kept = match () {
+      _ if o == t => o,
+      _ if o == w => t,
+      _ if t == w => o,
+      _ => return None,
+    };
+    out.extend(kept.cloned());
+  }
+  Some(written(&out))
+}
+
 /// The repository the directory at `path` was linked from, by the links file of the tree `root`.
 pub fn source_at(store: &mut Store, root: Id, path: &[u8]) -> Result<Option<String>> {
   let Some(file) = lookup(store, root, FILE.as_bytes())?.filter(|e| !e.is_dir()) else {
@@ -147,6 +178,17 @@ fn standing(store: &mut Store, ws: &Workspace, path: &str) -> Result<Option<Id>>
   }
 }
 
+/// What the workspace's latest state has at `path`.
+fn lookup_head(store: &mut Store, ws: &Workspace, path: &str) -> Result<Option<Entry>> {
+  match ws.head {
+    Some(head) => match root_of(store, &head)? {
+      Some(root) => lookup(store, root, path.as_bytes()),
+      None => Ok(None),
+    },
+    None => Ok(None),
+  }
+}
+
 /// The paths that differ on disk from what is recorded: one walk, for however many links are asked about.
 fn differing(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
   Ok(workspace::status(ws, Look::Everywhere)?.0.into_iter().map(|(path, _, _)| path).collect())
@@ -160,10 +202,11 @@ fn changed_here(differing: &[Vec<u8>], path: &str) -> bool {
 /// Put a directory of the repository `name` at `path`, as it is at the
 /// repository's latest commit, and write the link down. Linking again
 /// follows the repository. Only the files that differ are written; nothing
-/// of the directory is stored again. Returns how many paths changed.
-pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: &str, author: &str) -> Result<usize> {
+/// of the directory is stored again. Returns how many paths changed, and whether a change cut
+/// short was finished first.
+pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: &str, author: &str) -> Result<(usize, bool)> {
   // One cut short is finished first: what it wrote is what this one goes on from.
-  workspace::finish_taking(store, ws)?;
+  let finished = workspace::finish_taking(store, ws)?;
   // A place inside the workspace, named from its top: not above it, not from the root of
   // the file system, and not in the directory the workspace keeps its own state in.
   if path.starts_with('/') {
@@ -196,7 +239,7 @@ pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: 
   workspace::take_changes(store, ws, changes, author, &format!("link <dir> {path} {name} {sub}"))?;
   // The proof that nothing was copied: the directory here is the directory there.
   debug_assert_eq!(standing(store, ws, path)?, Some(theirs));
-  Ok(paths)
+  Ok((paths, finished))
 }
 
 /// How a link stands.
@@ -216,7 +259,14 @@ pub fn links(store: &mut Store, ws: &Workspace) -> Result<Vec<Standing>> {
   for link in recorded(store, ws)? {
     let known = store.get(&link.commit)?.is_some();
     let wanted = if known { dir_of(store, &link.commit, &link.sub).ok() } else { None };
-    let as_linked = wanted.is_some() && standing(store, ws, &link.path)? == wanted && !changed_here(&differing, &link.path);
+    // A file where the directory was is a change made here, as an edit below it is (forty-third
+    // round: the look failed at it, and said nothing of the other links).
+    let here = match standing(store, ws, &link.path) {
+      Ok(here) => here,
+      Err(_) if lookup_head(store, ws, &link.path)?.is_some_and(|entry| !entry.is_dir()) => None,
+      Err(why) => return Err(why),
+    };
+    let as_linked = wanted.is_some() && here == wanted && !changed_here(&differing, &link.path);
     let up_to_date = store.read_ref(&format!("repos{}", link.name)) == Some(link.commit);
     out.push(Standing { link, known, as_linked, up_to_date });
   }
@@ -257,7 +307,7 @@ pub fn update(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Vec
   let mut done = Vec::new();
   for standing in behind {
     let Link { path, name, sub, .. } = standing.link;
-    let paths = link(store, ws, &path, &name, &sub, author)?;
+    let (paths, _) = link(store, ws, &path, &name, &sub, author)?;
     done.push((path, paths));
   }
   Ok(done)

@@ -181,10 +181,26 @@ before:
   length only: lines of seven are text there. The refusals say so. The
   attribute is read from the files on disk, as `merge` is, when a command
   writes or looks for markers, and a marker is 255 long at most (the
-  merge borrowed from gitoxide counts in a byte; Git has no limit). What cannot be merged as text (a file one side
-  removed, a binary file, a file `.gitattributes` says is not merged)
-  stops the sync with nothing touched. The way on
-  from there is `nv restore <dir> pushed`: the workspace goes to the ref
+  merge borrowed from gitoxide counts in a byte; Git has no limit). A file
+  the ref moved to another name without changing it, and that the
+  workspace changed, is followed, as Git's rebase follows it: the change
+  is made at the new name, in the commit that made it, merged with what
+  is there as any file is, and an edit not committed goes there too, still
+  not committed (mizchi/newvcs#93). A move is a path the ref removed and
+  the one path it added whose content is what the removed one had where
+  the two sides last agreed; only the paths the two sides changed are
+  looked at. The server does not follow moves: a push that changes a file
+  the ref moved meets the ref at the old path and is refused, and the
+  sync makes the change where the file went. What cannot be merged as
+  text (a file one side removed, a binary file, a file `.gitattributes`
+  says is not merged) stops the sync with nothing touched, and the push
+  refused before it says the sync names what does not merge. The ways on
+  from there are two. The path made what the ref has (removed, for a
+  file the ref removed) and committed: the sync then puts each commit on
+  the tip with its own message, and a commit whose change comes to
+  nothing there (an edit of the file removed since) is dropped, and said
+  to be, rather than named in a commit that does not have it. Or
+  `nv restore <dir> pushed`: the workspace goes to the ref
   as it last saw it, and what it had beyond that (commits not pushed,
   snapshots, the files) is set aside under an id it prints, to be read
   with `nv since` or written out beside the workspace with `nv checkout`.
@@ -219,9 +235,13 @@ before:
   common among agents, and a commit of another's taken for one's own
   dropped one's own (thirtieth round).
   What the pusher says is checked against the ref's own history wherever
-  it has one: what a path was at the base, the rules at the base. Where the
-  ref has none (the path is as it was before the ref began), it is taken
-  on the pusher's word. That gives a writer nothing it could not have by
+  it has one: what a path was at the base, the rules at the base. A ref
+  started on another ref's commit has that ref's history behind it, and is
+  checked against it, through as many refs as it was started on
+  (thirty-seventh round: the pusher's word was taken there, and a base
+  with another writer's line in it dropped that line). Where no history
+  the server has says (below a directory set whole, or a ref begun before
+  its paths were indexed), it is taken on the pusher's word. That gives a writer nothing it could not have by
   syncing and pushing whatever it liked on top, and a union never drops a
   line of anyone's. Not merged, and refused as before: rules that changed
   on the ref since the base or change in the push, a path removed, a mode
@@ -267,18 +287,32 @@ before:
   it (a mark, or `before-undo`, what the undo wrote over) is refused
   until a sync takes the ref's commits in again, since its files on the
   commits from before would be those commits made again as the writer's
-  own (thirtieth round).
+  own (thirtieth round); and once the ref has gone on past where that sync
+  left it, such a state is from before the last catching-up, and only its
+  files are to be had, in a directory of their own (`nv checkout`). What
+  was written after a sync was killed and before the sync that finished it
+  is the writer's from before that sync: undoing it keeps it (thirty-second
+  round: it was removed, kept only as `before-undo`).
 - **Nothing moves while a file is unsettled.** Until the files a sync left
   with both versions are edited and committed, `nv sync` and `nv push`
   refuse, as `git pull` does. A second sync used to forget which files
-  those were, and the next commit and push published the markers.
+  those were, and the next commit and push published the markers. A push
+  that catches up on the way stops where the catching-up leaves such a
+  file: what it sent before, a push not heard back from sent again, is on
+  the ref, and nothing after it goes. No undo of that catching-up is
+  offered, since going back to before it would have the workspace forget
+  what it knows landed (thirty-second round).
 - **A merge keeps what each side did to a file's mode** as well as to its
   text: one side making a file executable and the other editing it gives
   an executable file with the edit.
 - **A sync that is killed is finished by the next one.** Before it writes
   the first file it notes which tip it is arriving at (`.nv/arriving`);
   whoever finds the note completes that arrival from what is recorded,
-  rather than taking half-written files for the workspace's own work. Forty
+  rather than taking half-written files for the workspace's own work, and
+  says that it did, and what it wrote. It goes to where the ref was when the
+  killed one began: where it stops there at a file with both versions, it
+  says how many commits the ref has past that, for `nv sync` once the file
+  is settled (thirty-second round). Forty
   pushes killed at a random moment each, with another writer moving the
   ref in between, all recover by `nv push || (nv sync && nv push)`.
 - **`nv export` after a sync fetches what it lacks.** A sync brings the
@@ -606,7 +640,11 @@ What the fifteenth round's server reviewer asked to have written down:
   u32 counts what follows) starts with a byte: 0, and the bytes as they
   are; or 1, a little-endian u32 of how many bytes the content holds
   unpacked (not the length of what follows it), and the zstd frame, to
-  the frame's end. A zstd frame is one with nothing after it, no
+  the frame's end. `after` is where the pusher last saw the ref; the
+  answer carries what the ref took after it. A push without one is
+  taken, and its answer carries nothing the pusher missed: the server
+  does not know where it stands. The client always sends it.
+  A zstd frame is one with nothing after it, no
   dictionary, no checksum, a window of 16 MB at most, and exactly the
   bytes it said it holds; anything else is refused (`server/unpacker`).
   A client takes a frame the server hands it when it unpacks to exactly
@@ -619,7 +657,16 @@ What the fifteenth round's server reviewer asked to have written down:
   commits carry is bounded too, and looked at in their bytes before any
   of them is decoded: 100,000 paths changed over all its commits, and a
   commit's header and message of 1 MiB; past either the push is refused
-  (413) and nothing of it is taken. Within the body's 32 MiB, one commit
+  (413) and nothing of it is taken. Its contents are the ones its
+  commits name, what its statement names to merge with, and the files
+  the repository could not find below a directory it sets whole: more
+  frames than those come to are refused (413) before any is hashed, and
+  where it sets no directory whole, a content none of them names is
+  refused (400) before anything is written to the bucket. Before (thirty-
+  ninth round), a push of one path carried 200,000 tiny contents nothing
+  named, in 2.6 MB: each was hashed and kept, readable by id, while
+  another repository's requests waited 6.2 s; 420,000 failed in the
+  runtime after 4.7 s, its pack written. Within the body's 32 MiB, one commit
   of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
   40 s and 14 to 19 s, every other request waiting behind it (thirty-second
   round; **A push holds the server for as long as its paths**, below).
@@ -888,7 +935,12 @@ What the fifteenth round's server reviewer asked to have written down:
   last push carries one commit of it at least. Where the repository has
   that commit already (on another ref), nothing of the history goes:
   the push carries that commit alone, without contents, and the ref
-  starts there. A merge in that history is refused before anything is
+  starts there. Such a push not heard back from is sent again without
+  that history only where the ref, if it is there, has it in its own
+  history; where it has not, the push goes as it was sent. Refused then
+  as standing on a commit the ref has not, it is not the push as sent
+  that was refused, and the workspace still takes it as one that may
+  have landed. A merge in that history is refused before anything is
   sent, as any push of a merge is, and `--flatten` sends each as one
   commit; so is a content the store lacks that a commit names, looked
   for in every commit before the first push goes. A content below a

@@ -902,3 +902,70 @@ fn an_answer_cut_short_is_no_answer() {
   assert_eq!(code, 0, "{said}");
   assert_eq!(ok(&dir, "cat a/k2"), "2");
 }
+
+/// A sync cut short once it had noted what it would write, finished by the next sync or push with
+/// a file left with both versions; the question of how far the ref has gone on since, asked only
+/// to say so, answered with something that is no answer. The arrival is finished and its note
+/// gone all the same, and what it wrote and left is said, as without the question (a review of the
+/// thirty-second round's pull request: only the failed question was said).
+#[test]
+fn a_finished_arrival_is_said_when_the_question_after_it_fails() {
+  for command in ["sync", "push"] {
+    let Some((dir, real)) = setup(&format!("finished-then-{command}")) else { return };
+    let lie = Arc::new(Mutex::new(honest()));
+    let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+    let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+    workspace(&dir, "a", &real);
+    workspace(&dir, "b", &url);
+    ok(&dir, "echo b > b/README && $NV commit b 'b changes README' >/dev/null");
+    ok(&dir, "echo a > a/README && echo a > a/other && $NV commit a 'a changes README' >/dev/null && $NV push a >/dev/null");
+    let (code, said) = code_of(&dir, "NV_DIE_AT=arrive-noted $NV sync b 2>&1");
+    assert_eq!(code, 137, "{command}: {said}");
+    // The question asked once the arrival is finished: where the ref is, answered cut short.
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *lie.lock().unwrap() = Box::new(move |method, path, status, body| {
+      let hit = method == "GET" && path.ends_with("/refs/main") && status == 200 && body.len() > 2;
+      (hit && !once.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| (200, body[..body.len() / 2].to_vec()))
+    });
+    let (code, said) = code_of(&dir, &format!("$NV {command} b 2>&1"));
+    *lie.lock().unwrap() = honest();
+    assert_eq!(code, 1, "{command}: {said}");
+    assert!(said.contains("both sides changed the same lines of: README"), "{command}: {said}");
+    assert_eq!(ok(&dir, "cat b/other"), "a", "{command}: the arrival was finished");
+    assert!(!dir.join("b/.nv/arriving").exists(), "{command}: {said}");
+  }
+}
+
+/// A push to begin the ref, with the history imported from Git ahead of the workspace's commit,
+/// not heard back from, and the ref begun since by another on the first commit of that history.
+/// Sent again, it leaves out the history the server says the ref has; refused then as standing on
+/// a commit the ref has not, it is not the push as it was sent that was refused, and the note
+/// that it may have landed stays (a review of the thirty-second round's pull request: it went).
+#[test]
+fn a_push_sent_again_without_its_history_and_refused_on_its_base_is_still_unheard() {
+  let Some((dir, real)) = setup("resend-base") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  ok(
+    &dir,
+    "cd seed && echo h1 > h1 && git add h1 && git commit -qm h1 && cd .. && git clone -q seed seed0 && git -C seed0 reset -q --hard HEAD~1",
+  );
+  ok(&dir, &format!("$NV git clone -q seed w && $NV remote w {url} main && cd w && echo c > c && $NV commit . c >/dev/null"));
+  let (code, said) = code_of(&dir, "cd w && NV_DIE_AT=push-noted $NV push . 2>&1");
+  assert_eq!(code, 137, "{said}");
+  ok(&dir, &format!("$NV git clone -q seed0 o && $NV remote o {real} main && $NV push o >/dev/null"));
+  // The lie: the ref has h1, the commit the push sent again without its history stands on.
+  *lie.lock().unwrap() = Box::new(|method, path, status, _| {
+    let asked = REQUEST.with(|asked| asked.borrow().clone());
+    (method == "POST" && path.contains("/locate/") && status == 404 && asked.len() == 32)
+      .then(|| (200, serde_json::json!({ "id": hex(&asked), "seq": 1 }).to_string().into_bytes()))
+  });
+  let (code, said) = code_of(&dir, "cd w && NV_DIE_AT=push-asked-again $NV push . 2>&1");
+  assert_eq!(code, 137, "{said}");
+  assert!(dir.join("w/.nv/pushing").exists(), "the push as it was sent may still have landed: {said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "cd w && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "$NV sync o >/dev/null && cd o && $NV git log --format=%s"), "c\nh1\nseed");
+}

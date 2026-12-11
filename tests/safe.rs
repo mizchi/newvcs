@@ -1,0 +1,140 @@
+//! The safe range: with `NV_SAFE=1`, or `nv safe on`, the commands outside what the reviews have
+//! found sound for a while are refused before they write anything.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const NV: &str = env!("CARGO_BIN_EXE_nv");
+
+fn sh(dir: &Path, script: &str) -> Output {
+  let mut c = Command::new("sh");
+  c.arg("-c")
+    .arg(script)
+    .current_dir(dir)
+    .env("NV", NV)
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    .env("XDG_CONFIG_HOME", dir.join("config"))
+    .env_remove("NV_SAFE");
+  for (key, value) in
+    [("AUTHOR_NAME", "A"), ("AUTHOR_EMAIL", "a@example.com"), ("COMMITTER_NAME", "C"), ("COMMITTER_EMAIL", "c@example.com")]
+  {
+    c.env(format!("GIT_{key}"), value);
+  }
+  common::bounded(&mut c)
+}
+
+fn ok(dir: &Path, script: &str) -> String {
+  let out = sh(dir, script);
+  assert!(
+    out.status.success(),
+    "`{script}` failed ({}):\n{}{}",
+    out.status,
+    String::from_utf8_lossy(&out.stdout),
+    String::from_utf8_lossy(&out.stderr)
+  );
+  String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Refused, with exit 2, saying it is outside the safe range.
+fn refused(dir: &Path, script: &str) -> String {
+  let out = sh(dir, script);
+  let said = String::from_utf8_lossy(&out.stderr).to_string();
+  assert_eq!(out.status.code(), Some(2), "`{script}` was not refused:\n{}{said}", String::from_utf8_lossy(&out.stdout));
+  assert!(said.contains("safe range"), "{said}");
+  said
+}
+
+/// A store with a library and an application, and a checkout of the application.
+fn store(name: &str) -> PathBuf {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("safe-{name}"));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "git init -q -b main lib && cd lib && mkdir src && echo a > src/a.rs && git add -A && git commit -q -m lib");
+  ok(&dir, "git init -q -b main app && cd app && mkdir src && echo m > src/main.rs && git add -A && git commit -q -m app");
+  ok(&dir, "$NV import lib store >/dev/null && $NV import app store >/dev/null && $NV name store /o/lib $(git -C lib rev-parse HEAD)");
+  ok(&dir, "$NV checkout store $(git -C app rev-parse HEAD) work >/dev/null");
+  dir
+}
+
+#[test]
+fn views_are_outside_the_safe_range() {
+  let dir = store("views");
+  refused(&dir, "NV_SAFE=1 $NV checkout store $(git -C app rev-parse HEAD) part src");
+  assert!(!dir.join("part").exists());
+  refused(&dir, "NV_SAFE=1 $NV clone http://127.0.0.1:9/o/r main cloned src");
+  assert!(!dir.join("cloned").exists());
+  // A whole checkout is in it.
+  ok(&dir, "NV_SAFE=1 $NV checkout store $(git -C app rev-parse HEAD) whole >/dev/null");
+  // A view made before is refused what writes.
+  ok(&dir, "$NV checkout store $(git -C app rev-parse HEAD) part src >/dev/null && echo x >> part/src/main.rs");
+  refused(&dir, "NV_SAFE=1 $NV commit part edit");
+  refused(&dir, "NV_SAFE=1 $NV sync part");
+  refused(&dir, "NV_SAFE=1 $NV push part");
+  assert!(!ok(&dir, "$NV pending part").contains("edit"));
+}
+
+#[test]
+fn links_are_outside_the_safe_range() {
+  let dir = store("links");
+  ok(&dir, "$NV link work vendor/lib /o/lib src >/dev/null && $NV commit work linked >/dev/null");
+  let before = ok(&dir, "cat work/nv.links");
+  refused(&dir, "NV_SAFE=1 $NV link work vendor/other /o/lib src");
+  refused(&dir, "NV_SAFE=1 $NV unlink work vendor/lib");
+  refused(&dir, "NV_SAFE=1 $NV links work --update");
+  assert_eq!(ok(&dir, "cat work/nv.links"), before);
+  assert!(!dir.join("work/vendor/other").exists());
+  // Looking at them is in it.
+  assert!(ok(&dir, "NV_SAFE=1 $NV links work").starts_with("vendor/lib\t/o/lib@"));
+}
+
+/// A fork that shares commits not yet pushed with its parent: one of them made again on either
+/// side, and the other's taken back, was lost (forty-fourth round). A fork of commits all pushed
+/// shares none that either can make again.
+#[test]
+fn a_fork_of_commits_not_pushed_is_outside_the_safe_range() {
+  let dir = store("fork");
+  ok(&dir, "echo two >> work/src/main.rs && $NV commit work two >/dev/null");
+  refused(&dir, "NV_SAFE=1 $NV fork work forked");
+  assert!(!dir.join("forked").exists());
+  ok(&dir, "$NV fork work forked >/dev/null");
+}
+
+#[test]
+fn the_safe_range_is_set_once_for_the_user() {
+  let dir = store("setting");
+  assert_eq!(ok(&dir, "$NV safe"), "off");
+  ok(&dir, "$NV safe on");
+  assert_eq!(ok(&dir, "$NV safe"), "on");
+  refused(&dir, "$NV link work vendor/lib /o/lib src");
+  // The environment has the last word, for one command.
+  ok(&dir, "NV_SAFE=0 $NV link work vendor/lib /o/lib src >/dev/null");
+  ok(&dir, "$NV safe off");
+  assert_eq!(ok(&dir, "$NV safe"), "off");
+  ok(&dir, "$NV unlink work vendor/lib >/dev/null");
+  // A value that is neither is an error, and nothing is done.
+  let out = sh(&dir, "NV_SAFE=maybe $NV link work vendor/x /o/lib src");
+  assert_eq!(out.status.code(), Some(2));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("NV_SAFE"), "{}", String::from_utf8_lossy(&out.stderr));
+  assert!(!dir.join("work/vendor/x").exists());
+  let out = sh(&dir, "$NV safe maybe");
+  assert_eq!(out.status.code(), Some(2));
+}
+
+/// Going back where line endings are converted: rounds 44 and 45 found states that gave back
+/// other line endings than the disk had. Refused there, whether the rule is Git's configuration
+/// or an attribute; where nothing converts, a restore is in the range.
+#[test]
+fn a_restore_where_line_endings_are_converted_is_outside_the_safe_range() {
+  let dir = store("eol");
+  ok(&dir, "cd app && $NV adopt . >/dev/null && echo two >> src/main.rs && $NV mark . two >/dev/null");
+  ok(&dir, "cd app && NV_SAFE=1 $NV restore . base >/dev/null && NV_SAFE=1 $NV restore . two >/dev/null");
+  ok(&dir, "cd app && git config core.autocrlf input");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && git config --unset core.autocrlf && printf '*.txt text eol=crlf\\n' > .gitattributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  assert!(ok(&dir, "cat app/src/main.rs").ends_with("two"));
+  ok(&dir, "cd app && printf '*.png -text\\n' > .gitattributes && NV_SAFE=1 $NV restore . base >/dev/null");
+}

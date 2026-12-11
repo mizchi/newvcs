@@ -527,7 +527,8 @@ test("an adoption takes over what the repository it names has, in parts, and nam
   const n = 40_000;
   const contents = Array.from({ length: n }, (_, i) => text(`content ${i}\n`));
   const theirs = contents.filter((_, i) => i % 2 === 0);
-  const first = commit(null, [["readme", contents[0]!]]);
+  // Named by a commit: a push carries only what its commits name (round 39).
+  const first = commit(null, theirs.map((c, i) => [`t${i}`, c] as [string, Uint8Array]));
   const sent = new Uint8Array(theirs.reduce((size, c) => size + 4 + c.length, 0));
   theirs.reduce((at, c) => (sent.set(u32(c.length), at), sent.set(c, at + 4), at + 4 + c.length), 0);
   assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: cat(u32(first.length), first, sent) })).status, 200);
@@ -684,6 +685,18 @@ test("a key taken back while its adoption is taken in parts lands between them, 
   // The top was not taken in: a directory that names it is refused as one not handed over.
   const above = tree([["p", 0o40000, treeId(trees[2]!)]]);
   assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(above) })).status, 400);
+});
+
+test("a file below an adopted directory whose id is a directory's is refused, not taken for held", async () => {
+  // Thirty-seventh round: `adopt/trees` answered that nothing was missing for a file entry that
+  // named a directory the repository had been handed, as if a content of that id were held.
+  const { ask } = server();
+  const inner = tree([["a", 0o100644, blobIdOf(text("xx"))]]);
+  assert.equal((await ask("/o/r/adopt/trees", { method: "POST", body: frame(inner) })).status, 200);
+  const outer = tree([["f", 0o100644, treeId(inner)]]);
+  const answer = await ask("/o/r/adopt/trees", { method: "POST", body: frame(outer) });
+  assert.equal(answer.status, 400, await answer.clone().text());
+  assert.match(((await answer.json()) as { error: string }).error, /directory/);
 });
 
 test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {

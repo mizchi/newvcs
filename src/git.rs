@@ -1995,6 +1995,26 @@ pub fn git_id_of(store: &mut Store, id: &Id) -> Result<GitOid> {
   Ok(oid)
 }
 
+/// The commit or tag whose Git id is `oid`, deriving the ids of what the store's refs reach and
+/// has none yet: history a sync brought has no Git ids until something asks for them (forty-second
+/// round: `nv checkout <store> <40 digits>` did not find a commit it had). It costs the commits
+/// with no id, which a ref whose ids are known costs nothing of.
+pub fn by_git_id(store: &mut Store, oid: &GitOid) -> Option<Id> {
+  if let Some(id) = store.of_git(oid) {
+    return Some(id);
+  }
+  for (_, tip) in store.refs_under("") {
+    // A commit whose files never came (a partial view, a history a server sent without them) has
+    // no Git id to derive: that ref is passed over, not the command failed.
+    if git_id_of(store, &tip).is_ok()
+      && let Some(id) = store.of_git(oid)
+    {
+      return Some(id);
+    }
+  }
+  None
+}
+
 /// The commit a ref's object stands for: itself, or what a tag names.
 pub fn peel(store: &mut Store, id: Id) -> Result<Id> {
   let mut at = id;

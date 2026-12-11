@@ -1390,6 +1390,19 @@ export default {
             attested = statement(said);
             if (!attested) return json({ error: "what a push states of its union paths is not well formed" }, 400);
           }
+          // A push carries the contents its commits name, what its statement names to merge with,
+          // and of a directory it sets whole, the files the repository could not find: no more of
+          // them than that, counted before any is hashed (round 39: 200,000 tiny contents nothing
+          // named, in 2.6 MB, were each hashed and kept while other repositories waited 6.2 s).
+          const statedIds = new Set<string>();
+          for (const u of attested?.union ?? []) if (u.base) statedIds.add(u.base.id);
+          for (const a of attested?.attributes ?? []) if (a.entry) statedIds.add(a.entry.id);
+          const sums = dirs.length > 0 ? await repo.sumsOf(dirs) : new Map<string, { files: number }>();
+          const setWhole = dirs.reduce((n, id) => n + (sums.get(hex(id))?.files ?? 0), 0);
+          const carried = all.length - count - (stated ? 1 : 0);
+          if (carried > files.length + statedIds.size + Math.min(setWhole, MAX_FILES)) {
+            return json({ error: `a push carries only the contents its commits name (${(files.length + statedIds.size).toLocaleString("en-US")} here, and the files of the directories it sets whole), and this one carries ${carried.toLocaleString("en-US")}` }, 413);
+          }
           // A name is a promise about the content, so the name is worked out here, not taken:
           // of a content sent compressed, from what the frame holds. One at a time, so that no
           // more than one is ever unpacked.
@@ -1421,6 +1434,14 @@ export default {
           // only as it lands (a name beside one the ref has) is asked there, once.
           {
             const sentIds = new Set(contents.map((c) => hex(c.id)));
+            // Every one named, where no directory is set whole: what is below one is the
+            // repository's to find, and is counted above.
+            if (dirs.length === 0) {
+              const named = new Set(files.map(hex));
+              if (contents.some((c) => !named.has(hex(c.id)) && !statedIds.has(hex(c.id)))) {
+                return json({ error: "the push carries a content no commit of the push names, nor its statement of union paths" }, 400);
+              }
+            }
             const unsent = new Map<string, Uint8Array>();
             for (const id of files) {
               const key = hex(id);
@@ -1437,8 +1458,7 @@ export default {
           // What a push sets whole is bounded as a whole: many directories set to one large tree
           // hold its files many times over (sixth pass: 64 of 2^22 each, in 3 KB).
           if (dirs.length > 0) {
-            const sums = await repo.sumsOf(dirs);
-            const total = dirs.reduce((n, id) => n + (sums.get(hex(id))?.files ?? 0), 0);
+            const total = setWhole;
             if (total > MAX_FILES) return json({ error: `the directories this push sets hold more than ${MAX_FILES} files` }, 400);
           }
           const below = dirs.length > 0 ? await repo.linksBelow(dirs) : { links: [], walked: [] };
@@ -1632,7 +1652,13 @@ export default {
             }
           }
           const files = uniqueIds(everyFile);
-          let missing = picked(files, await heldOf(repo, files), 0);
+          const held = await heldOf(repo, files);
+          // A file is a content: an id this repository holds as a directory is not one (thirty-
+          // seventh round: it was taken for held, and nothing was said to be missing).
+          const heldIds = picked(files, held, 1);
+          const asTrees = Array.from({ length: heldIds.length / 32 }, (_, i) => heldIds.slice(32 * i, 32 * i + 32));
+          if ((await inParts(asTrees, (part) => repo.trees(part))).length > 0) return json({ error: "a file below these has a directory's id" }, 400);
+          let missing = picked(files, held, 0);
           let adopted = 0;
           const theirs: Spots[] = [];
           if (from && missing.length > 0) {

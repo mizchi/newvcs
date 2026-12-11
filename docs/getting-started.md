@@ -333,6 +333,16 @@ nv clone http://localhost:8799/dog/hello-walk-b main carol
 caught up 3 commits: 3 files written, 0 removed, 4 contents fetched, 0 changes outside the view left alone into carol in 85 ms
 ```
 
+A writer of one directory takes that directory alone. Given paths after
+the directory to make, `nv clone` makes a workspace of them and fetches
+the contents of nothing else: in a tree with a `docs/` directory,
+`nv clone <url> main dan docs` makes `dan` of `docs/` alone, and the line
+it prints counts the rest as "changes outside the view left alone". It
+commits, syncs and pushes from there as any workspace does. (This toy
+project has no directories; `tests/remote.rs`,
+`a_clone_of_one_directory_fetches_nothing_else_and_pushes_from_there`,
+runs the steps.)
+
 A workspace of a store that has the history joins the ref without
 fetching it. The second workspace, `bob`, is checked out of the store
 and synced:
@@ -366,7 +376,7 @@ nv push bob
 
 ```
 the push was refused: the ref took 1 commit since this workspace last saw it, and has changes to the same paths: greet.py.
-`nv sync` brings them in and merges them with yours; then push again
+`nv sync` brings them in and merges them with yours where they merge as text, and names any that do not; then push again
 ```
 
 `nv sync` brings in `alice`'s commit and puts `bob`'s on top of it. Where
@@ -544,6 +554,7 @@ Use a mark or a printed id when it matters which state you get.
 
 ## Where to go next
 
+- [Trying nv: the safe range](trial.md): what to keep a trial to, and `nv safe on`.
 - [Git](git.md): what `nv git` speaks, and `nv adopt` in full.
 - [Writers that change files all day](agents.md): the hook, the watcher,
   checkpoints, `nv publish`.

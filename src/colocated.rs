@@ -283,6 +283,53 @@ fn steps_git(root: &Path, pid: i32) -> bool {
     .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().any(|word| word == "commit"))
 }
 
+/// Have the process `command` starts write its own id to `note` between its start and the program
+/// it runs: written whole, under the name `write_whole` would use, with nothing but calls that may
+/// be made there.
+fn note_own_start(command: &mut std::process::Command, note: &Path) {
+  use std::os::unix::ffi::OsStrExt;
+  use std::os::unix::process::CommandExt;
+  let temp = crate::temporary_for(note);
+  let (Ok(temp), Ok(note)) = (std::ffi::CString::new(temp.as_os_str().as_bytes()), std::ffi::CString::new(note.as_os_str().as_bytes()))
+  else {
+    return;
+  };
+  let write = move || -> std::io::Result<()> {
+    // SAFETY: between fork and exec, only calls safe there: getpid, open, write, close, rename,
+    // into a buffer on this stack.
+    unsafe {
+      let mut digits = [0u8; 24];
+      let mut at = digits.len() - 1;
+      digits[at] = b'\n';
+      let mut pid = libc::getpid() as u64;
+      loop {
+        at -= 1;
+        digits[at] = b'0' + (pid % 10) as u8;
+        pid /= 10;
+        if pid == 0 {
+          break;
+        }
+      }
+      let fd = libc::open(temp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o644);
+      if fd >= 0 {
+        let line = &digits[at..];
+        let whole = libc::write(fd, line.as_ptr().cast(), line.len()) == line.len() as isize;
+        libc::close(fd);
+        if whole {
+          libc::rename(temp.as_ptr(), note.as_ptr());
+        } else {
+          libc::unlink(temp.as_ptr());
+        }
+      }
+    }
+    Ok(())
+  };
+  // SAFETY: the closure makes only the calls above, which may be made between fork and exec.
+  unsafe {
+    command.pre_exec(write);
+  }
+}
+
 /// What Git's index lock holds while a publishing of nv's holds it: Git keeps the next index in
 /// that file, and nv nothing, so a lock that says this is nv's, and one that does not is Git's.
 /// It says what to do where nv was killed holding it: removed by hand, it leaves Git's index behind
@@ -405,8 +452,8 @@ pub fn locked(root: &Path) -> Result<()> {
 /// Bring Git to where nv is, after nv caught up with a server: the commits,
 /// whatever HEAD names, and Git's index for the paths that changed. Files
 /// are not touched; nv wrote them as it caught up.
-fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
-  let Some(head) = ws.base else { return Ok(()) };
+fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<String>> {
+  let Some(head) = ws.base else { return Ok(Vec::new()) };
   if let Some(what) = busy(&ws.root) {
     return Err(format!("Git is in the middle of {what}: finish or abort it with Git, and Git will be brought along then"));
   }
@@ -419,6 +466,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
   // is where it was with the new commit staged, and the next command, finding nv ahead of Git,
   // does all of it again.
   let (oid, _) = crate::git::export(store, &head, &ws.root, "refs/nv/mirroring")?;
+  let put_back = put_back_undone(store, ws, was, head)?;
   match was.filter(|was| *was != head) {
     // Told path by path what changed since the two agreed: Git need not compare two trees to find out.
     Some(was) => {
@@ -452,7 +500,41 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<()> {
   run_git(&ws.root, &["update-ref", "-m", "nv: where nv is", "HEAD", &hex(&oid)])?;
   let _ = run_git(&ws.root, &["update-ref", "-d", "refs/nv/mirroring"]);
   let (branch, _) = git_head(&ws.root);
-  write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })
+  write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })?;
+  Ok(put_back)
+}
+
+/// Before Git is brought along to what nv caught up with: a file the catching up wrote that is
+/// back, byte for byte, as it was where the two last agreed. Until Git is brought along it shows
+/// what came as changes of the writer's own, and Git's cleaning (`git checkout -- .`, `git reset
+/// --hard`, `git stash`, `git clean`) takes them back; brought along then, Git would hold the
+/// ref's commit with the files undone, and the next commit would take another writer's work off
+/// the ref (thirty-seventh round). What came is put back as the ref has it, and named; what was
+/// there is in the commit both agreed on. A file changed in any other way is the writer's edit.
+fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id) -> Result<Vec<String>> {
+  let Some(was) = was.filter(|was| *was != head) else { return Ok(Vec::new()) };
+  let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
+  let mut put_back = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    let Some(new) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
+    let old = match from {
+      Some(from) => crate::manifest::lookup(store, from, &path)?.filter(|e| !e.is_dir()),
+      None => None,
+    };
+    let as_it_was = match (workspace::content_at(&ws.root, &path), old) {
+      // Nothing at all there, not a directory either: as it was where nothing was.
+      (Ok(None), None) => {
+        std::fs::symlink_metadata(ws.root.join(workspace::to_path(&path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+      }
+      (Ok(Some((mode, bytes))), Some(old)) => mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == old.id,
+      _ => false,
+    };
+    if as_it_was {
+      workspace::place(store, &ws.root, &path, new)?;
+      put_back.push(String::from_utf8_lossy(&path).into_owned());
+    }
+  }
+  Ok(put_back)
 }
 
 /// Moving nv's head to a commit of Git's, with Git asked which files are as
@@ -730,6 +812,15 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
   if let Some(lock) = lock_said(root) {
     said = format!("{said}\n{lock}");
   }
+  // A command cut short while it wrote files stops every command that records until it is
+  // finished: said here too, as `status` says it (thirty-second round: a restore cut by SIGTERM,
+  // every snapshot and commit refused, and `check` said only "in step").
+  if let Err(why) = workspace::interrupted(&ws) {
+    said = format!("{said}\n{why}");
+  }
+  if let Some(off) = off_branch_said(&ws) {
+    said = format!("{said}\n{off}");
+  }
   Ok((code, said))
 }
 
@@ -743,13 +834,73 @@ fn own_commit_not_taken_in(ws: &Workspace, oid: &Option<String>) -> bool {
 /// What a lock of Git's index left there means, for a command that only looks and so takes
 /// nothing away (thirtieth round: after a killed commit neither `check` nor `status` said why
 /// `git add` was refused).
-fn lock_said(root: &Path) -> Option<&'static str> {
+/// Whether a commit says so, a lock nv left on Git's index: what is said of a publishing killed
+/// before Git made its commit, and of one killed after.
+pub fn lock_said(root: &Path) -> Option<String> {
   let said = std::fs::read(root.join(".git").join("index.lock")).ok()?;
-  Some(if held_by_nv(&said) {
-    "Git's index lock (`.git/index.lock`) is one a publishing of nv's took and did not let go of: it was killed. `nv reconcile .` takes it away and brings Git's index up to nv's commit, as the next command of nv's that records or publishes does; until then Git refuses to stage, and removed by hand, the lock leaves Git's index behind nv's commit."
-  } else {
-    "Git's index lock (`.git/index.lock`) is there: another Git is running, or one was stopped and left it behind. Once no Git is running here, remove it."
+  if !held_by_nv(&said) {
+    return Some(
+      "Git's index lock (`.git/index.lock`) is there: another Git is running, or one was stopped and left it behind. Once no Git is running here, remove it.".into(),
+    );
+  }
+  // Killed before Git made a commit, nothing of the publishing reached Git: its commit is built in
+  // an index of nv's own (thirty-second round: this said that reconcile brings Git's index up to
+  // nv's commit, where none was made).
+  Some(match left_lock_commit(root) {
+    None => "Git's index lock (`.git/index.lock`) is one an `nv commit` took and did not let go of: it was killed while it prepared, and no commit was made. Git's index is as it was, and Git refuses to stage until the lock is gone: `nv reconcile .` takes it away, as the next command of nv's that records or publishes does. What nv recorded is kept, for the next `nv commit`.".into(),
+    Some(made) => format!(
+      "Git's index lock (`.git/index.lock`) is one an `nv commit` took and did not let go of: it was killed after Git made its commit {}. `nv reconcile .` takes it away and brings Git's index up to that commit, as the next command of nv's that records or publishes does; until then Git refuses to stage, and removed by hand, the lock leaves Git's index behind the commit, for the next `git commit` to take nv's change back out.",
+      &made[..made.len().min(7)]
+    ),
   })
+}
+
+/// Of a publishing killed holding Git's index lock, the commit Git made for it, if it made one:
+/// found as `repair_under_left_lock` finds it.
+fn left_lock_commit(root: &Path) -> Option<String> {
+  let head = git_head(root).1;
+  match PublishingNote::read(root) {
+    Some(PublishingNote { before, message, mark: Some(mark), .. }) => made_unsaid(root, &before, mark, head.as_deref(), &message),
+    // A note of an older nv says too little to tell; a step that brought Git's index up to its
+    // commit and was killed before it let go of the lock left no note, and the commit noted as
+    // published.
+    Some(PublishingNote { before, .. }) => head.filter(|head| *head != before),
+    None => noted_published(root).filter(|made| Some(made) == head.as_ref()),
+  }
+}
+
+/// The note a publishing keeps of what it is about to commit (`git-publishing`), as far as its
+/// first line says.
+struct PublishingNote {
+  /// The commit Git was on.
+  before: String,
+  /// How much of the index is nv's to commit: `all`, `some` or `these`.
+  how: String,
+  message: String,
+  /// Where HEAD's log stood (a note of an older nv has none).
+  mark: Option<LogMark>,
+  /// The index nv built for Git, by its name in `.nv` (nor that).
+  own: Option<String>,
+}
+
+impl PublishingNote {
+  fn read(root: &Path) -> Option<PublishingNote> {
+    let bytes = std::fs::read(meta(root, "git-publishing")).ok()?;
+    let first = String::from_utf8_lossy(bytes.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
+    let fields: Vec<&str> = first.split(' ').collect();
+    let mark = fields.get(3).and_then(|mark| {
+      let (len, file) = mark.split_once(':')?;
+      Some(LogMark { len: len.parse().ok()?, file: Some(file.parse::<u64>().ok()?).filter(|&file| file != 0) })
+    });
+    let message = fields.get(2).and_then(|said| unhex(said)).map(|said| String::from_utf8_lossy(&said).into_owned()).unwrap_or_default();
+    Some(PublishingNote {
+      before: fields.first().copied().unwrap_or("-").to_string(),
+      how: fields.get(1).copied().unwrap_or("some").to_string(),
+      message,
+      mark,
+      own: fields.get(4).filter(|name| name.starts_with("git-index-publishing.")).map(|name| name.to_string()),
+    })
+  }
 }
 
 /// What a command that only looks says where Git is not where nv last saw it, `listed` being what
@@ -895,6 +1046,34 @@ pub fn left_out_of_git(ws: &Workspace) -> Option<std::collections::HashSet<Vec<u
   standing(ws).map(|standing| standing.left_out.into_iter().map(|(path, _)| path).collect())
 }
 
+/// Paths named in a line: the first four, and how many more.
+fn named_in_a_line(paths: &[Vec<u8>]) -> (String, &'static str, &'static str) {
+  let named: Vec<String> = paths.iter().take(4).map(|path| format!("`{}`", String::from_utf8_lossy(path))).collect();
+  let more = if paths.len() > named.len() { format!(" and {} more", paths.len() - named.len()) } else { String::new() };
+  let (is, it) = if paths.len() == 1 { ("is", "it") } else { ("are", "them") };
+  (format!("{}{more}", named.join(", ")), is, it)
+}
+
+/// What `status` says of the files of a name no tree of nv's may have that Git's index has
+/// (`Looked::left_to_git`).
+pub fn left_to_git_said(paths: &[Vec<u8>]) -> String {
+  let (named, is, it) = named_in_a_line(paths);
+  format!(
+    "{named} {is} staged in Git's index with a name no tree of nv's may have (one a file system takes for `.git` or `.nv`, or a path past {} bytes): nv leaves {it} to Git. It records nothing of {it}, never writes or removes {it}, and `nv commit` leaves {it} staged. `git commit` commits {it}, and nv then stands on that commit without taking in its history, which stops `nv push` and `nv sync` until the name is out of the history. For nv to record {it}, rename {it} with `git mv`.",
+    crate::manifest::MAX_PATH,
+  )
+}
+
+/// What `status` says of the files of such a name that Git's index does not have
+/// (`Looked::unnameable`): every command that records refuses them.
+pub fn unnameable_said(paths: &[Vec<u8>]) -> String {
+  let (named, is, it) = named_in_a_line(paths);
+  format!(
+    "{named} {is} not in Git's index and {is} named as no tree of nv's may have (one a file system takes for `.git` or `.nv`, or a path past {} bytes): snapshots, marks, restores and `nv commit` refuse {it}, and record nothing, until {it} {is} renamed, removed, or left out with a line in `.gitignore` (or in `.nv/exclude`, which is this workspace's alone).",
+    crate::manifest::MAX_PATH,
+  )
+}
+
 /// What is said of standing on Git's commit without its history, by `check`, `status` and the
 /// command that began to.
 pub fn standing_said(standing: &Standing) -> String {
@@ -945,6 +1124,147 @@ pub fn refuse_standing(ws: &Workspace, what: &str) -> Result<()> {
     None => Ok(()),
     Some(standing) => Err(format!("{what} is refused, and nothing was touched. {}", standing_said(&standing))),
   }
+}
+
+/// The branch a workspace joined to a ref publishes from: the one it was on when it was joined
+/// (`nv remote`, `nv clone`), `branch <name>`, or `no branch` where it was on none.
+const PUBLISHES_FROM: &str = "publishes-from";
+
+/// The branch the workspace is on: beside Git, Git's (`None` inside where Git is on no branch);
+/// with no Git beside it, the one `nv git` is on (`.nv/git-head`). `None` for a workspace with no
+/// Git beside it that `nv git` has never put on a branch or off one: it has no branches.
+fn on_branch(ws: &Workspace) -> Option<Option<String>> {
+  if shared(&ws.root) {
+    return Some(git_head(&ws.root).0);
+  }
+  let head = std::fs::read_to_string(meta(&ws.root, "git-head")).ok()?;
+  Some(head.trim().strip_prefix("ref: ").map(str::to_string))
+}
+
+/// Whether Git has a branch of this name, read from its files.
+fn git_has_branch(root: &Path, name: &str) -> bool {
+  let dir = root.join(".git");
+  dir.join("refs").join("heads").join(name).is_file()
+    || std::fs::read_to_string(dir.join("packed-refs"))
+      .is_ok_and(|packed| packed.lines().any(|line| line.strip_suffix(name).is_some_and(|rest| rest.ends_with(" refs/heads/"))))
+}
+
+/// The branch the workspace publishes from, as noted when it was joined to its ref; for one
+/// joined before that was noted, the branch of the ref's name where there is one. `None` where
+/// nothing says, and the first push or sync notes the branch it is on.
+fn publishes_from(ws: &Workspace) -> Option<Option<String>> {
+  if let Ok(text) = std::fs::read_to_string(meta(&ws.root, PUBLISHES_FROM)) {
+    let text = text.trim_end_matches('\n');
+    if text == "no branch" {
+      return Some(None);
+    }
+    if let Some(name) = text.strip_prefix("branch ") {
+      return Some(Some(name.to_string()));
+    }
+  }
+  let name = ws.remote_ref.as_deref()?;
+  let has = if shared(&ws.root) {
+    git_has_branch(&ws.root, name)
+  } else {
+    // The store's own branches, as `nv git` keeps them, without opening it.
+    ws.store.join("refs").join("heads").join(name).is_file()
+  };
+  has.then(|| Some(name.to_string()))
+}
+
+/// Note the branch the workspace is on as the one it publishes from: when it is joined to a ref.
+pub fn note_publishes_from(ws: &Workspace) -> Result<()> {
+  let Some(now) = on_branch(ws) else { return Ok(()) };
+  let text = match now {
+    Some(name) => format!("branch {name}\n"),
+    None => "no branch\n".to_string(),
+  };
+  crate::write_whole(&meta(&ws.root, PUBLISHES_FROM), text)
+}
+
+/// The branch the workspace is on, and the one it publishes from, where they are not the same.
+fn off_branch(ws: &Workspace) -> Option<(Option<String>, Option<String>)> {
+  ws.remote.as_ref()?;
+  let now = on_branch(ws)?;
+  let from = publishes_from(ws)?;
+  (now != from).then_some((now, from))
+}
+
+fn branch_named(branch: &Option<String>) -> String {
+  branch.as_ref().map_or("no branch".to_string(), |name| format!("`{name}`"))
+}
+
+/// Where it is on another branch than the one it publishes from: who is on which, and from which
+/// the workspace publishes, to which ref.
+fn off_branch_stated(ws: &Workspace, now: &Option<String>, from: &Option<String>) -> String {
+  let who = if shared(&ws.root) { "Git" } else { "`nv git`" };
+  format!(
+    "{who} is on {}, and the workspace publishes from {}, to `{}` on {}",
+    branch_named(now),
+    branch_named(from),
+    ws.remote_ref.as_deref().unwrap_or("?"),
+    ws.remote.as_deref().unwrap_or("?")
+  )
+}
+
+/// Refuse a command that moves work between the workspace and its ref (`push`, `sync`, `publish`,
+/// a restore to where the ref was) while the branch it is on is not the one it publishes from.
+/// Git's own `git push` from another branch goes to a branch of that name, or is refused for want
+/// of one, and its `git pull` there does not bring in the other branch's (mizchi/newvcs#94: the
+/// commit of a local branch was pushed to the shared ref, and nothing said so). Nothing is
+/// touched. Where nothing noted the branch yet, the one it is on is noted, and the command goes on.
+pub fn refuse_off_branch(ws: &Workspace, what: &str, would: &str) -> Result<()> {
+  if ws.remote.is_none() {
+    return Ok(());
+  }
+  if let Some(why) = off_branch_refusal(ws, what, would) {
+    return Err(why);
+  }
+  // Catching up writes files before Git is brought along: in the middle of something Git has to
+  // finish itself, what came would be left as changes of this writer's once Git is done, and
+  // published as such (thirty-seventh round). As `git pull` does, nothing is touched.
+  if shared(&ws.root)
+    && let Some(busy) = busy(&ws.root)
+  {
+    return Err(format!(
+      "{what} is refused, and nothing was touched: Git is in the middle of {busy}. Finish or abort it with Git, then run it again"
+    ));
+  }
+  if !meta(&ws.root, PUBLISHES_FROM).exists() && on_branch(ws).is_some() {
+    note_publishes_from(ws)?;
+  }
+  Ok(())
+}
+
+/// Why `refuse_off_branch` refuses, or `None`; it writes nothing, and is asked before the
+/// workspace is held as well (`nv publish`, before it waits for the watcher and the conditions).
+/// `{now}` in `would` is the branch the workspace is on.
+pub fn off_branch_refusal(ws: &Workspace, what: &str, would: &str) -> Option<String> {
+  let (now, from) = off_branch(ws)?;
+  let git = if shared(&ws.root) { "git" } else { "nv git" };
+  let back = match &from {
+    Some(name) => format!(" `{git} switch {name}` goes back to it."),
+    None => String::new(),
+  };
+  let (url, name) = (ws.remote.as_deref().unwrap_or("?"), ws.remote_ref.as_deref().unwrap_or("?"));
+  let join = match &now {
+    Some(here) => format!(
+      " `nv remote <dir> {url} <ref>` run on `{here}` has the workspace publish from it to that ref from then on: one of its own, such as `{here}`, leaves `{name}` as it is."
+    ),
+    None => format!(" `nv remote <dir> {url} <ref>` run here has the workspace publish from no branch to that ref from then on."),
+  };
+  Some(format!(
+    "{what} is refused, and nothing was touched: {}; {what} would {}.{back}{join}",
+    off_branch_stated(ws, &now, &from),
+    would.replace("{now}", &branch_named(&now)),
+  ))
+}
+
+/// What a command that only looks (`status`, `pending`, `check`) says where the workspace is on
+/// another branch than the one it publishes from. `None` everywhere else.
+pub fn off_branch_said(ws: &Workspace) -> Option<String> {
+  let (now, from) = off_branch(ws)?;
+  Some(format!("{}: `nv push` and `nv sync` are refused until it is back on {}", off_branch_stated(ws, &now, &from), branch_named(&from)))
 }
 
 /// Take in Git's commit `oid`, or, where it cannot be (a name no tree of nv's may have, in it or
@@ -1006,6 +1326,18 @@ fn take_in_or_stand(store: &mut Store, root: &Path, oid: &str) -> Result<(Id, Op
 /// was. Nothing either side committed is dropped. Every command of nv's
 /// that builds on where the workspace stands does this first.
 pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
+  follow_as(store, ws, true)
+}
+
+/// What `follow` does where Git moved, and nothing where only nv did: Git is not moved. For what
+/// runs behind the writer, the watcher and the hook after a tool's write, which no command of the
+/// writer's started: Git's HEAD moving then moves it under whatever Git command is running
+/// (thirty-seventh round). The next command of nv's brings Git along.
+pub fn follow_gits_moves(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
+  follow_as(store, ws, false)
+}
+
+fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Option<String>> {
   if shared(&ws.root) {
     wait_for_step(&ws.root)?;
     keep_from_cleaning(&ws.root);
@@ -1054,7 +1386,17 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       Ok(None)
     }
-    Drift::NvMoved => mirror(store, ws, was).map(|()| Some("Git brought along to where nv is".to_string())),
+    Drift::NvMoved if !move_git => Ok(None),
+    Drift::NvMoved => mirror(store, ws, was).map(|put_back| {
+      Some(if put_back.is_empty() {
+        "Git brought along to where nv is".to_string()
+      } else {
+        format!(
+          "Git brought along to where nv is. What a sync cut short had written was back as Git had it before, as Git's own cleaning would leave it, and was put back as the ref has it: {}. To undo the ref's change, edit it and commit",
+          put_back.join(", ")
+        )
+      })
+    }),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
       let stood = standing(ws).is_some();
       let (id, stands) = match &oid {
@@ -1197,17 +1539,43 @@ fn git_has(store: &mut Store, root: &Path, id: &Id) -> bool {
 
 /// `follow`, as a command: the exit code says whether they are in step now.
 pub fn reconcile(root: &Path) -> Result<(i32, String)> {
-  let mut ws = Workspace::open(root)?;
-  let top = ws.root.clone();
+  let top = Workspace::open(root)?.root;
   let root = top.as_path();
   if !shared(root) {
     return Err("there is no Git repository in this directory".into());
   }
+  // One writer at a time, as for every other command that changes the workspace, and the
+  // workspace read once it is held (a review of the thirty-second round's pull request: run while
+  // `nv commit` was making its commit, it read where nv stood before that commit, and once the
+  // commit was made put Git back there).
+  let _held = crate::workspace::lock(root)?;
+  let mut ws = Workspace::open(root)?;
   let mut store = Store::open(&ws.store)?;
   if read_point(root).is_none() {
     write_point(root, &Point::default())?;
   }
-  Ok((0, follow(&mut store, &mut ws)?.unwrap_or_else(|| "in step".to_string())))
+  // What a killed `nv commit` left is taken away as nv follows Git, and said (thirty-second round:
+  // reconcile removed the lock and said only "in step"). Said as it is once the step of a
+  // publishing that outlived its command is done, which `follow` waits for, and not as it was
+  // before (a review of the thirty-second round's pull request: a lock held by a step in Git's
+  // pre-commit hook was said to be left with no commit made, and the step made one).
+  wait_for_step(root)?;
+  let lock = root.join(".git").join("index.lock");
+  let left = std::fs::read(&lock).is_ok_and(|said| held_by_nv(&said)).then(|| left_lock_commit(root));
+  let followed = follow(&mut store, &mut ws)?.unwrap_or_else(|| "in step".to_string());
+  Ok((
+    0,
+    match left {
+      Some(made) if !lock.exists() => format!(
+        "removed Git's index lock (`.git/index.lock`) that a killed `nv commit` left {}\n{followed}",
+        match made {
+          Some(made) => format!("after Git made its commit {}: Git's index is brought up to it", &made[..made.len().min(7)]),
+          None => "while it prepared: no commit was made, and Git's index is as it was".to_string(),
+        }
+      ),
+      _ => followed,
+    },
+  ))
 }
 
 /// Publish the workspace's snapshots as one commit made by Git: the paths
@@ -2472,6 +2840,7 @@ pub fn publish_step(args: &[String]) -> i32 {
   }
   // Git's hooks are the user's programs: one that does not return is stopped, with Git, after a while.
   let noted = |pid: u32| {
+    crate::limits::die_at("step-git-unnoted");
     let _ = crate::write_whole(&meta(dir, STEPS_GIT), format!("{pid}\n"));
   };
   // Looked for again here, under the locks, the moment before Git starts: a merge begun before nv
@@ -2501,6 +2870,11 @@ pub fn publish_step(args: &[String]) -> i32 {
   let log_from = log_mark(dir);
   crate::limits::interrupt_children_on_signals();
   crate::limits::pause_at("step-gentle");
+  // And the Git notes itself, before it begins: a step killed between Git's start and its own
+  // note left a Git nobody knew of, and the next command removed the index from under it (it
+  // committed the empty index, which removed every file). Until Git begins it shares the step's
+  // lock, so the next command, which waits for that lock, finds the note.
+  note_own_start(&mut commit, &meta(dir, STEPS_GIT));
   let ran = crate::limits::run_noting(&mut commit, crate::limits::git_commit(), "Git's commit, hooks included", noted);
   let _ = std::fs::remove_file(meta(dir, STEPS_GIT));
   drop(commit);
@@ -2558,7 +2932,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     let written = how != "these" && own_written(own);
     crate::limits::trace_step(&format!("written {written}, own there {}", own.exists()));
     if written && how == "some" {
-      staged_by_hooks_only_in_the_commit(dir, own, before, &made);
+      staged_by_hooks_only_in_the_commit(dir, own, before, &made, after.as_deref() == Some(made.as_str()));
     }
     if written && only_what_git_has(dir, own, &made) && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       crate::limits::die_at("publish-step-index-written");
@@ -2671,8 +3045,9 @@ fn only_what_git_has(dir: &Path, own: &Path, made: &str) -> bool {
 /// the index Git made for the commit alone, and not into the one that is the index after it: as
 /// Git alone leaves it, the user's next commit would take what the hook added back out (tenth
 /// round). The paths the commit changed besides those nv gave it, where the index after it still
-/// has what the commit Git was on had, are brought up to the commit, in `own`.
-fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made: &str) {
+/// has what the commit Git was on had, are brought up to the commit, in `own`; and so are nv's own
+/// paths where a hook changed what was committed of them, while the commit is still HEAD.
+fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made: &str, still_head: bool) {
   let Ok(bytes) = std::fs::read(meta(dir, "git-publishing")) else { return };
   let noted: Vec<&[u8]> =
     bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default().split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
@@ -2681,18 +3056,32 @@ fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made
   else {
     return;
   };
-  let others: Vec<std::ffi::OsString> = changed
-    .stdout
-    .split(|&b| b == 0)
-    .filter(|path| !path.is_empty() && !noted.contains(path))
-    .map(|path| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.to_vec()))
-    .collect();
-  if others.is_empty() {
-    return;
+  let os = |path: &[u8]| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.to_vec());
+  let others: Vec<std::ffi::OsString> =
+    changed.stdout.split(|&b| b == 0).filter(|path| !path.is_empty() && !noted.contains(path)).map(os).collect();
+  // nv's own paths: Git's commit of some paths puts them in the index as the files are before the
+  // hooks run, and commits what the hooks staged of them in an index of its own. One that differs
+  // from the commit is one a hook changed and added again: the index takes the commit's, as after
+  // a `git commit` the person ran (forty-first round: it kept them as they were before the hook,
+  // and the next commit made with no hook took the hook's changes back out).
+  // Only while the commit is still where HEAD is: a post-commit hook that amended it made the
+  // commit from the index as Git left it, and that index is the one Git leaves (twenty-ninth round).
+  let mut up = Vec::new();
+  let noted: Vec<std::ffi::OsString> = if still_head { noted.iter().map(|path| os(path)).collect() } else { Vec::new() };
+  for some in noted.chunks(256) {
+    let Ok(differ) = looking(git(dir))
+      .env("GIT_INDEX_FILE", own)
+      .env("GIT_LITERAL_PATHSPECS", "1")
+      .args(["diff-index", "--cached", "--name-only", "-z", made, "--"])
+      .args(some)
+      .output()
+    else {
+      return;
+    };
+    up.extend(differ.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(os));
   }
   // The empty tree, where there was no commit.
   let was = if before == "-" { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { before };
-  let mut up = Vec::new();
   for some in others.chunks(256) {
     let Ok(differ) = looking(git(dir))
       .env("GIT_INDEX_FILE", own)
@@ -3162,27 +3551,18 @@ fn repair_under_left_lock(root: &Path) -> Result<()> {
   if !std::fs::read(root.join(".git").join("index.lock")).is_ok_and(|said| held_by_nv(&said)) {
     return Ok(());
   }
-  let Ok(bytes) = std::fs::read(meta(root, "git-publishing")) else { return Ok(()) };
-  let first = String::from_utf8_lossy(bytes.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
-  let fields: Vec<&str> = first.split(' ').collect();
   // Where HEAD's log stood when the note was written (a note of an older nv has none).
-  let Some(mark) = fields.get(3).and_then(|mark| {
-    let (len, file) = mark.split_once(':')?;
-    Some(LogMark { len: len.parse().ok()?, file: Some(file.parse::<u64>().ok()?).filter(|&file| file != 0) })
-  }) else {
-    return Ok(());
-  };
-  let (before, how) = (fields.first().copied().unwrap_or("-"), fields.get(1).copied().unwrap_or("some"));
-  let message = fields.get(2).and_then(|said| unhex(said)).map(|said| String::from_utf8_lossy(&said).into_owned()).unwrap_or_default();
+  let Some(PublishingNote { before, how, message, mark: Some(mark), own }) = PublishingNote::read(root) else { return Ok(()) };
+  let (before, how) = (before.as_str(), how.as_str());
   let Some(made) = made_unsaid(root, before, mark, git_head(root).1.as_deref(), &message) else { return Ok(()) };
   // The index nv built for Git, by its name in `.nv` (a note of an older nv has none).
-  let own = fields.get(4).filter(|name| name.starts_with("git-index-publishing.")).map(|name| meta(root, name));
+  let own = own.map(|name| meta(root, &name));
   if let Some(own) = own
     && how != "these"
     && own_written(&own)
     && {
       if how == "some" {
-        staged_by_hooks_only_in_the_commit(root, &own, before, &made);
+        staged_by_hooks_only_in_the_commit(root, &own, before, &made, git_head(root).1.as_deref() == Some(made.as_str()));
       }
       only_what_git_has(root, &own, &made) && std::fs::rename(&own, root.join(".git").join("index")).is_ok()
     }

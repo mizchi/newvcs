@@ -231,7 +231,10 @@ request too, and is not sent what is outside it. Before, it asked for
 none and then for each in a second request (seventeenth round: 35 ms of a
 127 ms sync on the local server). A view of more than 64 directories asks
 as before. Nor does a push from a view fetch what is outside it to say Git's
-id of the tip: where the store cannot give it, nv's id is said. The client keeps
+id of the tip: where the store cannot give it, nv's id is said. A fetch does
+not either; `nv git` there, which names commits only by Git's ids, fetches
+what the ids of the workspace's commit and of the ref's tip need, once
+(thirty-third round). The client keeps
 only a content that a commit of the answer names, under the id it hashes
 to (`tests/lying_server.rs`).
 
@@ -654,3 +657,60 @@ each, on a 4-core Linux VM busy with other work, release builds, means of
 
 Working out 30 snapshots' trees is lost in the walk of 10,000 files. The
 `--unrecorded` line was not looked into further.
+
+## Status after the thirty-second round's beside-Git changes
+
+A look beside Git now asks whether a path it found has a name no tree of
+nv's may have (for each path that differs, not each file), reads
+`.git/index.lock` to say whether one is there, and runs `git ls-files`
+only where such a name was found. Measured beside Git on a generated
+tree of 17,000 files of 30 lines in 850 directories, one file recorded
+in a snapshot and one edited since, release builds of 1b44e46 and of the
+change, outputs the same byte for byte. Instructions (callgrind, one
+run each):
+
+| | before | after |
+| --- | ---: | ---: |
+| `nv status` | 80.83 million | 80.85 million |
+| `nv since . base` | 80.63 million | 80.59 million |
+
+Wall times on the same 4-core Linux VM, busy with other builds, were
+within their noise (`hyperfine`, 100 runs, medians: status 42.0 and 44.4
+ms, since 45.2 and 48.3 ms, standard deviations of 10 to 16 ms); the
+instruction counts are the number to go by.
+
+## Status on a small tree
+
+The thirty-second round's practicality evaluation (mizchi/newvcs#95) found
+`nv status` behind `git status` on a tree of 129 files. Two things were
+fixed:
+
+- The walk started a thread for each directory of a level, up to eight,
+  whatever the size of the tree, and starting them cost more than the
+  walk. It now has one thread for each 500 files the index has (as Git's
+  preload of its index has), and as many as before where the index is
+  empty. A tree of 4,000 files or more on a 4-core machine is walked on
+  as many threads as before.
+- A workspace's first commit left its index as a log alone, and the next
+  look added a record for each file: every open of the index read the
+  log into a map, and a look opens it twice (once for the attributes the
+  index has). An index with nothing but a log is now written whole when
+  it is first saved, and a log is merged once it has a quarter as many
+  entries as the index, and at least 16 (it was at least 256).
+
+Measured on generated trees of files of 21 lines, one file edited,
+Git's defaults (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`),
+release builds of 0c2e2c6 and of the change, the binaries and `git
+status` run in turn 201 times after 10 to warm, medians of wall time on
+a 4-core Linux VM:
+
+| Files | nv before | nv after | `git status` |
+| ---: | ---: | ---: | ---: |
+| 129, a workspace made by the change | 2.79 ms | 2.35 ms | 2.30 ms |
+| 400 | 2.99 ms | 2.63 ms | 2.50 ms |
+| 1,200 | 3.33 ms | 3.26 ms | 3.47 ms |
+| 3,000 | 3.99 ms | 3.89 ms | 5.15 ms |
+
+(The rows of 400 files and more were measured with the thread change
+alone.) `nv --version` takes 2.06 ms and `git --version` 2.02 ms on the
+same machine: most of what is left is starting a process.

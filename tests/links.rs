@@ -222,8 +222,10 @@ fn a_link_killed_while_it_writes_is_not_committed_half_written() {
   let said = String::from_utf8_lossy(&commit.stderr).into_owned();
   assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
   assert!(String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).contains("cut short"));
-  // The next link finishes it, and what is committed is the link.
-  ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  // The next link finishes it, says so, and what is committed is the link (forty-third round: it
+  // said "0 paths", as if it had done nothing).
+  let said = ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  assert!(said.contains("cut short") && !said.contains(" 0 paths"), "{said}");
   assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{}", ok(&dir, "$NV links work"));
   ok(&dir, "$NV commit work 'link the library' >/dev/null && $NV export work app refs/heads/main >/dev/null");
   assert_eq!(ok(&dir, "git -C app rev-parse main:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
@@ -294,6 +296,23 @@ fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
   assert_eq!(ok(&dir, "git -C app rev-parse part:d/v"), ok(&dir, "git -C lib rev-parse main:src"));
 }
 
+/// A look in Git's terms between a link made in a view and its commit: the snapshot's change of
+/// `nv.links`, outside the view, was handed back as a write to look at, and the look found no
+/// file there: the commit removed the list of every link (forty-third round).
+#[test]
+fn a_look_in_gits_terms_in_a_view_does_not_make_the_commit_remove_the_links() {
+  let dir = two_repositories("view-look");
+  ok(&dir, "mkdir -p work/d work/e && echo d > work/d/f && $NV link work e/v /mizchi/lib src && $NV commit work 'link e/v' >/dev/null");
+  ok(&dir, "$NV checkout store $(sed -n 's/^head *//p' work/.nv/workspace) part d >/dev/null");
+  ok(&dir, "$NV link part d/v /mizchi/lib src");
+  ok(&dir, "cd part && $NV git log -1 --oneline >/dev/null && $NV git status >/dev/null");
+  let status = ok(&dir, "$NV status part 2>/dev/null");
+  assert!(status.contains("M nv.links") && !status.contains("D nv.links"), "{status}");
+  ok(&dir, "$NV commit part 'link d/v' >/dev/null && $NV export part app refs/heads/part >/dev/null");
+  let listed = ok(&dir, "git -C app show part:nv.links");
+  assert!(listed.contains("e/v\t") && listed.contains("d/v\t"), "{listed}");
+}
+
 /// A review of the pull request: a directory set whole by a link was looked in only where it
 /// stands, not inside. A library whose directory has both `Case` and `case` (Git on Linux takes
 /// both) was linked and committed, and every push of it was refused by the server's decoder.
@@ -315,4 +334,57 @@ fn a_link_to_a_directory_with_names_that_fold_together_is_refused() {
   assert!(!out.status.success(), "{said}");
   assert!(said.contains("Case") && said.contains("case"), "{said}");
   assert_eq!(ok(&dir, "cd work && $NV git rev-parse HEAD"), before, "nothing was committed");
+}
+
+/// Found by the forty-third round: a linked directory made a file and committed, and `nv links`
+/// (a look) failed with "`x/one` is a file here", saying nothing of the other links; `--update`
+/// likewise. The link is one that was changed here, as a directory edited is.
+#[test]
+fn a_link_that_became_a_file_is_listed_as_changed_here() {
+  let dir = two_repositories("became-file");
+  ok(
+    &dir,
+    "$NV link work x/one /mizchi/lib src >/dev/null && $NV link work x/two /mizchi/lib docs >/dev/null && $NV commit work two >/dev/null",
+  );
+  ok(&dir, "rm -r work/x/one && echo now a file > work/x/one && $NV commit work file >/dev/null");
+  let listed = ok(&dir, "$NV links work");
+  assert!(listed.contains("x/one\t") && listed.contains("changed here"), "{listed}");
+  assert!(listed.contains("x/two\t") && listed.contains("as linked, up to date"), "{listed}");
+  // Its repository moves on: following it would write over the file, and that is said.
+  ok(
+    &dir,
+    "cd lib && echo more >> src/a.rs && git commit -q -am more && cd .. && $NV import lib store >/dev/null && $NV name store /mizchi/lib $(git -C lib rev-parse HEAD)",
+  );
+  let out = sh(&dir, "$NV links work --update");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success() && said.contains("`x/one` was changed here"), "{said}");
+  assert_eq!(ok(&dir, "cat work/x/one"), "now a file");
+}
+
+/// Found by the forty-third round: `nv links`, which says how each link stands, wrote the trees
+/// of the workspace's latest state into the store. Looking leaves the store as it was.
+#[test]
+fn listing_the_links_writes_nothing_to_the_store() {
+  let dir = two_repositories("links-look");
+  ok(&dir, "$NV link work x/lib /mizchi/lib src >/dev/null");
+  let sizes = "for f in store/*; do test -f \"$f\" && wc -c < \"$f\"; done | tr '\\n' ' '";
+  let before = ok(&dir, sizes);
+  assert!(ok(&dir, "$NV links work").starts_with("x/lib\t"));
+  assert_eq!(ok(&dir, sizes), before);
+}
+
+/// Found by the forty-third round: `nv checkout` took any directory for a view (`./a`, `a//s`,
+/// `../x`, `.nv`), and made an empty workspace of it, exit 0, where `nv clone` refused them. A
+/// view's directories are paths a tree may have, and a command given wrongly makes nothing.
+#[test]
+fn a_view_of_a_path_no_tree_may_have_is_refused() {
+  let dir = two_repositories("view-paths");
+  for wrong in ["./src", "src//x", "../x", ".nv", ".git/x"] {
+    let out = sh(&dir, &format!("$NV checkout store $(git -C app rev-parse HEAD) part '{wrong}'"));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{wrong}: {said}");
+    assert!(said.contains("not a path a tree may have"), "{wrong}: {said}");
+    assert!(!dir.join("part").exists(), "{wrong}: a workspace was made");
+  }
+  ok(&dir, "$NV checkout store $(git -C app rev-parse HEAD) part /src/ >/dev/null && test -f part/src/main.rs");
 }

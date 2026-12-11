@@ -29,6 +29,7 @@ pub mod manifest;
 pub mod mirror;
 pub mod output;
 pub mod remote;
+pub mod safe;
 pub mod store;
 pub mod textdiff;
 pub mod union;

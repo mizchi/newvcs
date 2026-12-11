@@ -778,9 +778,16 @@ export class Repo extends DurableObject<Env> {
     // change in it at the base was not there, and is not the pusher's to say. Only below a
     // directory set whole, whose files are not listed one by one, is the index silent.
     const whole = sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0;
+    // A ref started on another ref's commit has that commit's history behind it, and the server
+    // has it (thirty-seventh round: the pusher's word was taken there, and a base with another
+    // writer's line in it dropped the line).
     const atBase = (path: string) => {
       const found = this.entryAt(ref, path, base);
-      if (found !== undefined || !whole) return found;
+      if (found !== undefined) return found;
+      if (!whole) {
+        const was = this.entryOf(ref, path, base);
+        return was && { mode: was.mode, id: was.id };
+      }
       return attributeDirs(path).slice(1).some((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR) ? undefined : null;
     };
     const paths = [...new Set(commits.flatMap((c) => c.changes.map((x) => decoder.decode(x.path))))];

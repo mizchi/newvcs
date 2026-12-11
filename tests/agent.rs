@@ -1742,6 +1742,8 @@ fn what_an_eighth_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "cat ../agent-eighth-co/a.txt"), "precious");
   let _ = std::fs::remove_dir_all(dir.join("../agent-eighth-co"));
   // A look in Git's terms, between recording and publishing, changes nothing of what is published.
+  // A file recorded and then left out by the rules before anything added it is not published
+  // either way (forty-third round): to Git it is an ignored file nobody added.
   for look in ["true", "$NV git status >/dev/null && $NV git diff >/dev/null && $NV git log --oneline >/dev/null"] {
     let twin = workspace(if look == "true" { "eighth-plain" } else { "eighth-looked" });
     ok(&twin, "echo s > notes.txt && echo v1 > f && echo v1 > g && $NV record . notes.txt f g && $NV snapshot . --recorded >/dev/null");
@@ -1753,7 +1755,7 @@ fn what_an_eighth_reviewer_found_in_recording_stays_fixed() {
     );
     assert_eq!(
       ok(&twin, "$NV git show --format= --name-status HEAD | sort; $NV git show HEAD:f"),
-      "A\t.gitignore\nA\tf\nA\tnotes.txt\nv2",
+      "A\t.gitignore\nA\tf\nv2",
       "after `{look}`"
     );
   }
@@ -2233,6 +2235,61 @@ fn a_checkpoint_commit_is_signed_by_whoever_the_workspace_says() {
   assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "checkpoint: unit passed", "nothing was committed");
   let waited = ok(&dir, "$NV pending . --wait");
   assert!(waited.ends_with("it was not committed: `nv checkpoint <dir>` says why"), "{waited}");
+}
+
+/// Configuration under which Git makes a commit otherwise than nv would, and which `nv git commit`
+/// refuses (`commit.gpgSign`, `i18n.commitEncoding`), refuses nv's own commands that make one in a
+/// workspace with no Git beside it, before anything is recorded (mizchi/newvcs#94: `nv commit`
+/// made the commit unsigned where `nv git commit` refused, and `nv push` published it).
+#[test]
+fn nvs_own_commits_are_refused_where_git_would_sign_them() {
+  let top = fresh("unspoken-commit");
+  ok(
+    &top,
+    "git init -q -b main src && cd src && echo base > base.txt && printf '[checks.unit]\\nrun = \"true\"\\n\\n[commit]\\neach = true\\n' > nv.toml && git add -A && git -c user.name=a -c user.email=a@x commit -qm conditions && cd .. && $NV git clone -q src ws",
+  );
+  let dir = top.join("ws");
+  let state = || ok(&dir, "cat .nv/workspace && $NV git log --format='%H %s' && $NV git status --porcelain");
+  let signed = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=true";
+  let encoded = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=i18n.commitEncoding GIT_CONFIG_VALUE_0=ISO-8859-1";
+  // A checkpoint that would commit is refused before the conditions run; the runner behind
+  // writes is refused the same way, and says why where `nv pending --wait` sends one to read it.
+  ok(&dir, "echo 1 > one");
+  let before = state();
+  let (code, said) = code_of(&dir, &format!("{signed} $NV checkpoint . 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("commit.gpgSign") && said.contains("Git would sign the commit"), "{said}");
+  assert_eq!(state(), before, "a refused checkpoint changed something");
+  ok(&dir, "$NV checkpoint . >/dev/null 2>&1");
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "checkpoint: unit passed");
+  // Made again, or made at the notes and published: refused, nothing changed.
+  let before = state();
+  for (config, command) in
+    [(signed, "rebuild . 1 'Add one'"), (signed, "publish . --message 'Add one'"), (encoded, "rebuild . 1 'Add one'")]
+  {
+    let (code, said) = code_of(&dir, &format!("{config} $NV {command} 2>&1"));
+    assert_ne!(code, 0, "{config} {command}: {said}");
+    let key = if config == signed { "commit.gpgSign" } else { "i18n.commitEncoding" };
+    assert!(said.contains(key) && said.contains("Nothing was changed"), "{config} {command}: {said}");
+    assert_eq!(state(), before, "{config} {command} changed something");
+  }
+  // `nv commit`, with a message or completing nothing: refused before what is on disk is recorded.
+  ok(&dir, "echo 2 > two");
+  let before = state();
+  for config in [signed, encoded] {
+    let (code, said) = code_of(&dir, &format!("{config} $NV commit . 'Add two' 2>&1"));
+    assert_ne!(code, 0, "{config}: {said}");
+    assert!(said.contains(if config == signed { "commit.gpgSign" } else { "i18n.commitEncoding" }), "{config}: {said}");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert_eq!(state(), before, "{config}: a refused commit changed something");
+  }
+  // Where it says nothing that bears on a commit, the commit is made.
+  ok(
+    &dir,
+    "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=i18n.commitEncoding GIT_CONFIG_VALUE_1=utf-8 $NV commit . 'Add two' >/dev/null",
+  );
+  assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "Add two");
+  assert!(!ok(&dir, "$NV git cat-file -p HEAD").contains("gpgsig"));
 }
 
 /// `nv commit` of files the runner behind writes committed meanwhile (`[commit] each`) is not
@@ -3425,4 +3482,230 @@ fn a_fork_clears_what_a_fork_that_ended_unreaped_left_beside_it() {
   let _ = std::fs::remove_dir_all(&copy);
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("already exists") && !said.contains("killed"), "{said}");
+}
+
+/// Thirty-second round: `restore <state>` of a state set aside, while the workspace stands on a
+/// commit made after it went back to that state, said the workspace was at that state, which
+/// stands on an older commit; the next `restore pushed` set aside that state again, under its
+/// old id, and the commit was in nothing it named. Going back to a state that does not stand on
+/// the commit the workspace stands on leaves the workspace at a new state on that commit, with
+/// the state's files: what is set aside next has the commit.
+#[test]
+fn a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it() {
+  let dir = fresh("restore-aside-commit");
+  ok(&dir, "git init -q -b main seed && (cd seed && echo 0 > f && git add -A && git commit -q -m init) && $NV git clone -q seed ws");
+  let ws = dir.join("ws");
+  ok(&ws, "echo 1 > f && $NV commit . c1 >/dev/null && echo 2 > f");
+  let s = id_of(&ok(&ws, "$NV restore . pushed"));
+  ok(&ws, &format!("$NV restore . {s} >/dev/null && $NV commit . c2 >/dev/null && $NV restore . {s}"));
+  assert_eq!(ok(&ws, "$NV git log --format=%s"), "c2\nc1\ninit", "the workspace still stands on c2");
+  let t = id_of(&ok(&ws, "$NV restore . pushed"));
+  assert_ne!(t, s, "what is set aside now holds c2, which the state set aside before does not");
+  assert_eq!(ok(&ws, "cat f"), "0");
+  ok(&ws, &format!("$NV restore . {t} >/dev/null"));
+  assert_eq!(ok(&ws, "$NV git log --format=%s"), "c2\nc1\ninit", "c2 is in what was set aside");
+  assert_eq!(ok(&ws, "cat f"), "2");
+  assert_eq!(ok(&ws, "$NV status ."), "");
+}
+
+/// The thirty-second round's practicality evaluation (mizchi/newvcs#95): `nv checkout <store>
+/// main` of a workspace's store was refused, its ref being `heads/main`, though the guide names
+/// branches so. A name that is not a ref is looked for as a tag, then as a branch, in the order
+/// Git looks; a name that is none of them is still refused, and nothing is made.
+#[test]
+fn a_branch_or_tag_is_checked_out_by_its_short_name() {
+  let dir = workspace("checkout-short-name");
+  for left in ["agent-short-main", "agent-short-tag", "agent-short-annotated", "agent-short-full-tag", "agent-short-full-head"] {
+    let _ = std::fs::remove_dir_all(dir.join("..").join(left));
+  }
+  ok(&dir, "echo a2 > a.txt && $NV git commit -qam second && $NV git tag v1 HEAD~1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store main ../agent-short-main >/dev/null && cat ../agent-short-main/a.txt"), "a2");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store v1 ../agent-short-tag >/dev/null && cat ../agent-short-tag/a.txt"), "a1");
+  // An annotated tag is its commit (thirty-third round: "a commit object is cut short"), and a
+  // ref may be named in full, as the refusal lists them.
+  ok(&dir, "$NV git tag -a -m release v2 HEAD~1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store v2 ../agent-short-annotated >/dev/null && cat ../agent-short-annotated/a.txt"), "a1");
+  assert_eq!(ok(&dir, "$NV checkout .nv/store refs/tags/v2 ../agent-short-full-tag >/dev/null && cat ../agent-short-full-tag/a.txt"), "a1");
+  assert_eq!(
+    ok(&dir, "$NV checkout .nv/store refs/heads/main ../agent-short-full-head >/dev/null && cat ../agent-short-full-head/a.txt"),
+    "a2"
+  );
+  let (code, said) = code_of(&dir, "$NV checkout .nv/store nothing ../agent-short-none 2>&1; test ! -e ../agent-short-none");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("unknown revision `nothing`"), "{said}");
+  for left in ["agent-short-main", "agent-short-tag", "agent-short-annotated", "agent-short-full-tag", "agent-short-full-head"] {
+    let _ = std::fs::remove_dir_all(dir.join("..").join(left));
+  }
+}
+
+/// The tests work under `target/tmp`, inside the checkout of nv itself: a Git run in one of their
+/// directories that has no repository (removed by another run of the same test, or not made yet)
+/// found nv's own, and a `git add -A` there took the developer's index (a stress run of these tests
+/// left `.git/index.lock` in the checkout). No repository is looked for above `target/tmp`.
+#[test]
+fn a_test_s_git_finds_no_repository_above_the_tests() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-no-repository-above");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let (code, said) = code_of(&dir, "git rev-parse --git-dir");
+  assert_ne!(code, 0, "a Git under the tests found a repository: {said}");
+}
+
+/// In a view, what is outside it is on no disk, and a reset that keeps the files has none there to
+/// keep it: one that would move anything outside is refused, and a hard reset takes the commit's
+/// without taking anything outside for gone (thirty-fourth round, F2: a soft reset, and the commit
+/// made next removed `d2/g`, after which every sync was refused).
+#[test]
+fn in_a_view_a_reset_never_takes_what_is_outside_it_for_gone() {
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-view-soft-reset");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  ok(
+    &root,
+    "$NV git init -q -b main A && mkdir -p A/d1 A/d2 && echo 1 > A/d1/f && echo a > A/d2/g && $NV commit A init >/dev/null && echo 2 >> A/d1/f && echo b > A/d2/g && $NV commit A both >/dev/null && $NV checkout A/.nv/store heads/main V d1 >/dev/null",
+  );
+  // A reset that keeps the files has none here to keep what is outside: refused, nothing moved.
+  for mode in ["--soft", "--mixed", ""] {
+    let (code, said) = code_of(&root.join("V"), &format!("$NV git reset -q {mode} HEAD~1"));
+    assert_eq!(code, 125, "{said}");
+    assert!(said.contains("not supported") && said.contains("d2/g"), "{said}");
+    assert_eq!(ok(&root.join("V"), "$NV git log --format=%s | head -1 && $NV git status --short"), "both");
+  }
+  // A hard reset takes the commit's, outside too, and nothing outside is taken for gone.
+  let shown = ok(
+    &root.join("V"),
+    "$NV git reset -q --hard HEAD~1 && $NV git status --short && echo 3 >> d1/f && $NV commit . remade >/dev/null && $NV git show --stat --format=%s HEAD",
+  );
+  assert!(!shown.contains("d2/g") && shown.contains("d1/f"), "{shown}");
+  assert_eq!(ok(&root.join("V"), "$NV git show HEAD:d2/g"), "a");
+  // One that moves nothing outside the view is a reset as anywhere.
+  let said = ok(&root.join("V"), "$NV git reset -q --soft HEAD~1 && $NV git status --short");
+  assert_eq!(said, "M  d1/f");
+}
+
+/// Forty-first round: a restore cut short, and then a file it had nothing to write at removed,
+/// and a new file made. The restore that finishes it said it was at the state, and named neither.
+/// They are changes made after the kill, on top of what the restore wrote, and stay (as the
+/// twenty-fourth round has an edit stay); the restore names each, and the state that keeps them.
+#[test]
+fn a_restore_cut_short_names_what_it_leaves_as_it_is() {
+  let dir = workspace("restore-cut-short-removed-since");
+  ok(&dir, "$NV mark . A && echo a2 > a.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "rm b.txt && echo made > new.txt && $NV restore . A");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1", "{said}");
+  assert!(said.contains("b.txt") && said.contains("new.txt"), "what it leaves as it is is named: {said}");
+  let mut since: Vec<String> = ok(&dir, "$NV since . A").lines().map(str::to_string).collect();
+  since.sort();
+  assert_eq!(since, ["A new.txt", "D b.txt"], "{said}");
+  // What was made since is kept, in the state the finished restore names.
+  let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("names what it kept: {said}")));
+  ok(&dir, &format!("$NV restore . {kept}"));
+  assert_eq!(ok(&dir, "cat new.txt"), "made");
+}
+
+/// A file a snapshot recorded while nothing left it out, and that the rules then left out before
+/// any commit, staging or `nv git add` took it: to Git it is an ignored file nobody added, and
+/// `nv git status` does not list it. `nv commit` published it (forty-third round: a `.env` with
+/// a key in it, recorded by `nv mark` or a watcher, then put in `.gitignore`).
+#[test]
+fn a_file_recorded_and_then_ignored_before_it_was_added_is_not_published() {
+  let dir = workspace("recorded-then-ignored");
+  ok(&dir, "echo TOKEN=secret > .env && $NV mark . m >/dev/null && echo .env > .gitignore");
+  ok(&dir, "$NV commit . 'ignore .env' >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(!tree.contains(".env") && tree.contains(".gitignore"), "{tree}");
+  assert_eq!(ok(&dir, "cat .env"), "TOKEN=secret", "the file stays where it is");
+  assert_eq!(ok(&dir, "$NV git status --short"), "", "nothing left over: {}", ok(&dir, "$NV status . 2>&1"));
+}
+
+/// A file staged with `nv git add`, then left out by the rules: Git's index tracks it, and the
+/// commit has it. `nv commit` dropped it, and the staging with it; a move staged to a name the
+/// rules leave out took the file off the branch (forty-third round).
+#[test]
+fn a_file_staged_and_then_ignored_is_published() {
+  let dir = workspace("staged-then-ignored");
+  ok(&dir, "mkdir e && echo staged > e/s && $NV git add e/s && echo 'e/' > .gitignore && $NV commit . m >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(tree.contains("e/s"), "{tree}");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  ok(
+    &dir,
+    "echo '*.log' >> .gitignore && $NV git add .gitignore && $NV git commit -q -m rules && $NV git mv a.txt a.log && echo b2 > b.txt && $NV commit . two >/dev/null",
+  );
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(tree.contains("a.log") && !tree.contains("a.txt"), "{tree}");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+}
+
+/// `nv commit` with nothing to commit, after `nv git rm -r --cached .`: the files are what the
+/// last commit has, and the staging that says they are gone is spent, as after a commit. It was
+/// left, and the next `nv git commit` made a commit with no files (forty-third round).
+#[test]
+fn a_commit_with_nothing_to_commit_leaves_no_staging_behind() {
+  let dir = workspace("nothing-to-commit-staging");
+  ok(&dir, "$NV git rm -q -r --cached . && $NV commit . two");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  let _ = sh_with(&dir, "$NV git commit -q -m three", "");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+}
+
+/// `nv commit` while a `nv git merge` that stopped is not concluded: refused, as beside Git,
+/// with the merge as it was. It made a commit of one parent, and the merge was left open
+/// (forty-third round).
+#[test]
+fn a_commit_during_a_merge_that_stopped_is_refused() {
+  let dir = workspace("commit-during-merge");
+  ok(
+    &dir,
+    "$NV git switch -q -c other && echo o > a.txt && $NV git commit -q -am other && $NV git switch -q main && echo m > a.txt && $NV git commit -q -am main",
+  );
+  let out = sh_with(&dir, "$NV git merge other", "");
+  assert!(!out.status.success());
+  let head = ok(&dir, "$NV git rev-parse HEAD");
+  let out = sh_with(&dir, "echo settled > a.txt && $NV commit . settled", "");
+  assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("nv git merge --abort"), "{}", String::from_utf8_lossy(&out.stderr));
+  assert_eq!(ok(&dir, "$NV git rev-parse HEAD"), head);
+  ok(&dir, "$NV git add a.txt && $NV git commit -q --no-edit");
+  assert_eq!(ok(&dir, "$NV git cat-file -p HEAD | grep -c '^parent '"), "2", "a merge of two parents");
+}
+
+/// A file with CRLF a snapshot recorded before `.gitattributes` said `* text=auto`: to Git it was
+/// never added, and the commit after the attributes changed stores it as they say, with LF. It
+/// was published with CRLF, under another id than Git's (forty-third round).
+#[test]
+fn a_file_recorded_before_the_attributes_changed_is_committed_as_they_say() {
+  let dir = workspace("recorded-then-text-auto");
+  ok(
+    &dir,
+    "printf 'a\\r\\nb\\r\\n' > c.txt && $NV mark . m >/dev/null && printf '* text=auto\\n' > .gitattributes && $NV commit . two >/dev/null",
+  );
+  assert_eq!(ok(&dir, "$NV git cat-file -p HEAD:c.txt | od -An -c | tr -s ' '"), "a \\n b \\n");
+  assert_eq!(ok(&dir, "printf 'a\\r\\nb\\r\\n' | cmp - c.txt && echo same"), "same", "the file on disk is as it was");
+}
+
+/// `nv git rm -f` of a file with edits, and `nv git merge --abort` over a file being settled,
+/// record what they take off the disk first, as `reset --hard` does: nv removes only what it can
+/// give back. Both left the edits in no state (forty-third round).
+#[test]
+fn a_forced_removal_and_an_aborted_merge_record_what_they_discard() {
+  let dir = workspace("rm-f-and-abort-record");
+  ok(&dir, "echo precious > a.txt && $NV git rm -q -f a.txt");
+  let state = ok(&dir, "$NV log . | tail -1 | awk '{print $3}'");
+  ok(&dir, &format!("$NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat a.txt"), "precious");
+  let dir = workspace("abort-record");
+  ok(
+    &dir,
+    "$NV git switch -q -c other && echo o > b.txt && $NV git commit -q -am other && $NV git switch -q main && echo m > b.txt && $NV git commit -q -am main",
+  );
+  let _ = sh_with(&dir, "$NV git merge other", "");
+  ok(&dir, "echo 'settling work' > b.txt && $NV git merge --abort");
+  assert_eq!(ok(&dir, "cat b.txt"), "m");
+  let state = ok(&dir, "$NV log . | tail -1 | awk '{print $3}'");
+  ok(&dir, &format!("$NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat b.txt"), "settling work");
 }

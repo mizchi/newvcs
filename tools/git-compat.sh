@@ -65,7 +65,7 @@ for name in "${cases[@]}"; do
   else
     failed=$((failed + 1))
     echo "FAILED   $name (git exited $git_exit, nv exited $nv_exit)"
-    diff "$work/$name.git.out" "$work/$name.nv.out" | head -20 | sed 's/^/           /'
+    diff "$work/$name.git.out" "$work/$name.nv.out" | head -60 | sed 's/^/           /'
     head -5 "$work/$name.nv.err" | sed 's/^/           nv: /'
   fi
 done

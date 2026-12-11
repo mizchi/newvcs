@@ -488,6 +488,26 @@ fn half_written(path: &Path) -> PathBuf {
   path.with_file_name(format!("{name}~{}", std::process::id()))
 }
 
+/// A directory left where a ref is to be written, with no ref in it, which the refs that were in
+/// it leave once they are removed: taken away, as Git takes it away (thirty-second round: a branch
+/// `x` after `x/y` was deleted was refused as one that exists). One with a ref in it stays, and
+/// the write fails.
+fn emptied_away(path: &Path) {
+  fn emptied(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries {
+      let Ok(entry) = entry else { return false };
+      if !entry.file_type().is_ok_and(|t| t.is_dir()) || !emptied(&entry.path()) {
+        return false;
+      }
+    }
+    std::fs::remove_dir(dir).is_ok()
+  }
+  if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+    emptied(path);
+  }
+}
+
 const ROOT_RECORD: usize = 65;
 const ROOTS_IDX_MAGIC: &[u8; 8] = b"nvroots1";
 const ROOTS_IDX_HEADER: usize = 24;
@@ -1235,8 +1255,12 @@ impl Store {
     record.extend_from_slice(&commit);
     record.push(root.is_some() as u8);
     record.extend_from_slice(&root.unwrap_or([0; 32]));
-    // Not before the tree it names is in the segment: another process reads this file.
-    if self.pending.is_empty() {
+    // Not before the tree it names is in the segment: another process reads this file. In a
+    // process that only looks, kept to itself with what else it worked out, even where the tree
+    // was in the store already (thirty-second round: at a state seen before, nothing waited with
+    // the root, and the first `nv status` appended it to `roots.map`).
+    let kept = ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in;
+    if self.pending.is_empty() && !kept {
       self.roots_log.write_all(&record).map_err(|e| format!("cannot write the roots map: {e}"))
     } else {
       self.pending_roots.extend_from_slice(&record);
@@ -1272,6 +1296,7 @@ impl Store {
     }
     #[cfg(test)]
     tests::BETWEEN_LOOK_AND_WRITE.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
+    emptied_away(&path);
     let failed = |e: std::io::Error| format!("cannot write the ref {name}: {e}");
     let temp = half_written(&path);
     std::fs::write(&temp, crate::hex(&new)).map_err(|e| {
@@ -1300,6 +1325,7 @@ impl Store {
     self.sync_files()?;
     // Not between another writer's look and its write.
     let _held = self.refs_held()?;
+    emptied_away(&path);
     let temp = half_written(&path);
     std::fs::write(&temp, crate::hex(&id)).and_then(|_| std::fs::rename(&temp, &path)).map_err(|e| {
       let _ = std::fs::remove_file(&temp);
@@ -1333,6 +1359,19 @@ impl Store {
       Ok(()) => Ok(true),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
       Err(e) => Err(format!("cannot remove the ref {name}: {e}")),
+    }
+  }
+
+  /// The refs that stand where a ref `name` would be made, as Git finds them: one whose name is
+  /// a directory of `name` (`x` for `x/y`), else those whose names begin with `name/`, by name.
+  /// A ref is a file under `refs`, so neither can be made beside the other (thirty-second round:
+  /// a fetch met one and died of the system's "File exists").
+  pub fn refs_in_the_way(&self, name: &str) -> Vec<String> {
+    let refs = self.dir.join("refs");
+    let above = name.match_indices('/').map(|(at, _)| &name[..at]).find(|above| refs.join(above).is_file());
+    match above {
+      Some(above) => vec![above.to_string()],
+      None => self.refs_under(name).into_iter().map(|(below, _)| format!("{name}/{below}")).collect(),
     }
   }
 

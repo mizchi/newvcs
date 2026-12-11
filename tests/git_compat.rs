@@ -94,6 +94,29 @@ fn fsck_finds_an_object_that_is_not_what_its_name_says() {
   assert!(git(&["fsck"]).status.success());
 }
 
+/// A tag may name a file, and a branch may not: `fsck` says so of a branch that does, as Git says
+/// it, and of the tag nothing (a review of the thirty-second round's pull request: once a tag
+/// could name a file, so could a branch, and `fsck` found nothing wrong).
+#[test]
+fn fsck_finds_a_branch_that_names_a_file() {
+  let sh = nv_sh("fsck-branch-of-a-file");
+  let (code, said) = sh(
+    r#"set -e
+git init -q -b main up && cd up && echo a > f && git add f && git commit -q -m one && git tag file HEAD:f && cd ..
+$NV git clone -q up w && cd w
+$NV git fsck && echo sound
+mkdir -p .nv/store/refs/remotes/origin && cp .nv/store/refs/tags/file .nv/store/refs/remotes/origin/file
+$NV git fsck && echo "sound with origin's"
+cp .nv/store/refs/tags/file .nv/store/refs/heads/broken
+set +e
+$NV git fsck 2>&1; echo "fsck: $?"
+"#,
+  );
+  assert_eq!(code, Some(0), "{said}");
+  assert!(said.contains("sound\nsound with origin's\n"), "{said}");
+  assert!(said.ends_with("error: refs/heads/broken: not a commit\nfsck: 8\n"), "{said}");
+}
+
 /// A tag of the name of a branch only origin has: Git checks the tag out with no branch, which nv
 /// does not do, and `switch` says a branch is expected (fourth pass: nv made the branch).
 #[test]
@@ -283,6 +306,57 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
   assert_eq!(files(), "a:2\nb:2\nc:none\nd:2\n");
   assert_eq!(ok("$NV git log -1 --format=%s%n%p | wc -w").trim(), "3", "the merge commit, with its two parents");
   assert_eq!(ok("$NV git status --porcelain"), "");
+}
+
+/// `commit -a` stages every tracked file as it is on disk before it makes the commit. Killed in
+/// between, it left them staged with no commit made, and the next commit, of something else,
+/// published them under its own message (forty-fifth round). Git stages them in an index of its
+/// own, which a kill leaves behind: the index is as it was. So is nv's, once the next command
+/// holds the workspace.
+#[test]
+fn a_commit_all_killed_before_its_commit_leaves_the_staging_as_it_was() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-all");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  ok("$NV git init -q -b main && echo 1 > f && echo 2 > y && echo 3 > s && $NV git add -A && $NV git commit -qm first");
+  // Something staged before, which stays staged.
+  ok("echo staged > s && $NV git add s && rm y && echo changed > f");
+  let (code, ..) = sh("NV_DIE_AT=commit-all-staged $NV git commit -qam second");
+  assert_eq!(code, Some(137), "the commit was killed");
+  assert_eq!(ok("$NV git log --format=%s"), "first\n", "no commit was made");
+  assert_eq!(ok("$NV git status --short"), " M f\nM  s\n D y\n", "what -a staged is not staged");
+  // The next commit is of what it was given and of nothing else.
+  ok("echo new > g && $NV git add g && $NV git commit -qm 'add g'");
+  assert_eq!(ok("$NV git show --name-status --format=%s HEAD"), "add g\n\nA\tg\nM\ts\n");
+  assert_eq!(ok("$NV git status --short"), " M f\n D y\n");
+
+  // Killed once the commit is made: what -a staged is in it, and nothing is put back.
+  let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qam third");
+  assert_eq!(code, Some(137), "the commit was killed");
+  assert_eq!(ok("$NV git log --format=%s"), "third\nadd g\nfirst\n");
+  assert_eq!(ok("$NV git status --short"), "");
+  assert!(!dir.join(".nv").join("git-commit-all").exists(), "the note of it is gone");
 }
 
 /// A move killed after it removed a file and before it removed the directory that file left
@@ -1318,4 +1392,97 @@ echo "f is $(cat f)"
     let at = |line: &str| said.lines().find_map(|l| l.strip_prefix(line)).map(str::to_string);
     assert_eq!(at("new at "), at(&format!("{competitor} at ")), "{competitor}: the other workspace's branch stays: {said}");
   }
+}
+
+/// A clone of a repository whose HEAD is detached is refused, and makes nothing: Git would check
+/// that commit out detached, which nv does not speak (thirty-second round: an empty, unborn
+/// `master`, exit 0). Into a directory that is there and empty, the directory stays as it was.
+#[test]
+fn a_clone_of_a_detached_head_is_refused_and_makes_nothing() {
+  let sh = nv_sh("clone-detached");
+  let (code, said) = sh(
+    "git init -q -b main src && cd src && echo a > a && git add a && git commit -qm one && echo b > b && git add b \
+     && git commit -qm two && git checkout -q --detach HEAD~1 && cd .. && mkdir empty",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  let (code, said) = sh("$NV git clone src w");
+  assert_eq!(code, Some(125), "{said}");
+  assert!(said.contains("is not supported"), "{said}");
+  let (code, said) = sh("$NV git clone -q src empty");
+  assert_eq!(code, Some(125), "{said}");
+  assert_eq!(sh("ls -A; ls -A empty").1, "empty\nsrc\n");
+}
+
+/// What is cloned is the directory named, never a Git checkout around it: a directory that is no
+/// Git repository, inside a checkout whose HEAD is detached (CI's checkout of a pull request) or
+/// on a branch, is refused as Git refuses it, with nothing made (macOS CI: refused as detached;
+/// on a branch, the checkout around it was cloned).
+#[test]
+fn a_clone_of_a_directory_inside_a_checkout_is_not_a_clone_of_the_checkout() {
+  let sh = nv_sh("clone-inside-detached");
+  let (code, said) = sh(
+    "git init -q -b main outer && cd outer && echo a > a && git add a && git commit -qm one && mkdir plain \
+     && $NV git init -q w && cd w && echo f > f && $NV git add f && $NV git commit -qm f",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  for at in ["git checkout -q --detach", "git checkout -q main"] {
+    for source in ["w", "plain"] {
+      let (code, said) = sh(&format!("cd outer && {at} && $NV git clone -q {source} copied; echo $?; test ! -e copied"));
+      assert_eq!(code, Some(0), "{at} {source}: {said}");
+      assert!(said.contains("\n128\n") || said.starts_with("128\n"), "{at} {source}: {said}");
+      assert!(said.contains(&format!("fatal: repository '{source}' does not exist\n")), "{at} {source}: {said}");
+    }
+  }
+}
+
+/// What a tag of a directory or a file names is not read as a commit (thirty-second round:
+/// "a commit object is cut short", exit 128, after `show` had printed the tag). Where nv does
+/// not show it, it refuses, saying nothing else, and changes nothing.
+#[test]
+fn a_tag_of_a_directory_is_refused_where_a_commit_is_meant() {
+  let sh = nv_sh("tag-of-a-directory");
+  let (code, said) = sh(
+    "git init -q -b main src && cd src && echo a > a && git add a && git commit -qm one && git tag -a att -m tree 'HEAD^{tree}' \
+     && git tag -a abt -m blob HEAD:a && cd .. && $NV git clone -q src w",
+  );
+  assert_eq!(code, Some(0), "{said}");
+  for command in
+    ["show att", "log abt", "rev-parse abt^{commit}", "rev-parse att~1", "diff abt", "merge abt", "checkout -b x abt", "ls-tree att"]
+  {
+    let (code, said) = sh(&format!("cd w && $NV git {command}"));
+    assert_eq!(code, Some(125), "{command}: {said}");
+    assert!(said.starts_with("nv: ") && said.contains("is not supported") && said.lines().count() == 1, "{command}: {said}");
+  }
+  assert_eq!(sh("cd w && $NV git status --short && $NV git branch && $NV git log --format=%s").1, "* main\none\n");
+}
+
+/// A file staged as new in a directory that stands where the commit switched to has a file: Git
+/// switches and drops it; nv refuses, as it cannot give it back, and says it is staged, not
+/// untracked (thirty-eighth round: in Git's words for an untracked file, which this is not).
+#[test]
+fn a_switch_over_a_staged_file_names_it_staged() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("switch-over-staged");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let git = |args: &[&str]| {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nv"));
+    command.arg("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com");
+    command.env("GIT_COMMITTER_NAME", "c").env("GIT_COMMITTER_EMAIL", "c@example.com").env("GIT_CONFIG_GLOBAL", "/dev/null");
+    common::bounded(&mut command)
+  };
+  assert!(git(&["init", "-q", "-b", "main"]).status.success());
+  std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+  assert!(git(&["add", "-A"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+  assert!(git(&["rm", "-q", "a.txt"]).status.success());
+  assert!(git(&["commit", "-q", "-m", "gone"]).status.success());
+  std::fs::create_dir(dir.join("a.txt")).unwrap();
+  std::fs::write(dir.join("a.txt/in.txt"), "inside\n").unwrap();
+  assert!(git(&["add", "-A"]).status.success());
+  let out = git(&["checkout", "-b", "f", "HEAD~1"]);
+  let said = String::from_utf8_lossy(&out.stderr);
+  assert_eq!(out.status.code(), Some(1), "{said}");
+  assert!(said.contains("staged and not committed") && said.contains("a.txt/in.txt") && !said.contains("untracked"), "{said}");
+  assert_eq!(String::from_utf8_lossy(&git(&["status", "--porcelain"]).stdout), "A  a.txt/in.txt\n");
+  assert_eq!(std::fs::read_to_string(dir.join("a.txt/in.txt")).unwrap(), "inside\n");
 }

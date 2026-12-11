@@ -122,7 +122,10 @@ Three things are checked:
 `fsck` is nv's own check behind Git's name: every object is read and hashed
 against its name, and from every ref each commit's parents, trees and files
 must be there. Like Git's it prints nothing when nothing is wrong; a test
-flips single bytes of the store and expects it to say so.
+flips single bytes of the store and expects it to say so. A tag may name
+a file or a directory and a branch may not: one that does is said as Git
+says it (`refs/heads/<name>: not a commit`), with Git's exit for a wrong
+ref, 8 (9 with anything else wrong, which is 1 by itself).
 
 The index is real: `git add` takes the content as it is then, a commit
 records that and nothing else, and `status` and `diff` tell the last commit,
@@ -258,13 +261,34 @@ Where it is not Git even inside those commands:
   is a file now as `D` where Git says `M`; `log -- .`, run in a directory
   that was a file, lists the commit that changed the file.
 - A directory with a Git repository of its own inside is left alone: Git
-  would record it as a submodule. A `.git` that Git could not open as a
+  would record it as a submodule. Another repository's commit that a
+  tree from Git holds (a gitlink, mode 160000) is shown as Git shows it:
+  a diff reads it as the line `Subproject commit <id>`, `rev-parse
+  <rev>:<path>` prints its id, `cat-file` and `show` of it find no object,
+  and its directory is not looked into: there, it is as committed, and
+  gone, it is removed, as to Git (thirty-second round: every look at a
+  commit with one died of "a blob is missing from the store"). A file or
+  a link at its name is a change of type, staged and committed as that
+  file, and `reset --hard` puts the directory back in its place. A path
+  after `<rev>:` is held to what Git holds it to before one is looked for
+  (`HEAD:/sm`, `HEAD:d//sub` and `HEAD:sm/` find none), and `reset
+  --hard` run from inside the directory of one it would remove is
+  refused, as Git refuses it (a review of the pull request: each went
+  otherwise). `log` and
+  `diff` given `<rev>:<path>` of one say "ambiguous argument" where Git
+  says "bad object", with the same exit code. A `.git` that Git could not open as a
   repository (an empty directory, a file that names nothing) does not make
   one, as it does not to Git.
 - A staged file under a directory that became a link to itself is gone to
   nv (`AD`), as any file beyond a link is. Git cannot look through the
   loop, says so, and keeps the file staged (`A `), and `commit -a` commits
   it.
+- A tag Git made of a file or a directory is taken in, listed, checked
+  by `fsck` and, of a file, shown as Git shows it; where a command would
+  read it as a commit (`log`, `diff`, `merge`, `checkout -b`, `^{commit}`,
+  a step back from it) or show a directory it names, nv refuses
+  (thirty-second round: read as a commit, "cut short", and a sound store
+  called corrupt by `fsck`).
 - A tag of a tag, the lines of `show` of a merge whose files differ from
   each of its parents (Git's combined diff: their names, with
   `--name-only`, `--name-status` or `--stat`, are shown as Git shows
@@ -281,8 +305,7 @@ Where it is not Git even inside those commands:
 - `status` during a merge with conflicts ends with a different last line;
   `commit --amend` of a commit that changes nothing is made, where Git says
   "No changes"; `init` says it made an nv repository, in `.nv/`; a few
-  exit codes differ where a command fails (`switch` during a merge, a
-  rejected `push`).
+  exit codes differ where a command fails (`switch` during a merge).
 - Some messages are worded otherwise, with the same exit code: `rm` of a
   file with changes, local changes in the way of a `switch`, `checkout`
   or `merge` (Git's advice lines are not printed), a tag that exists,
@@ -307,13 +330,24 @@ Where it is not Git even inside those commands:
   tag it could not take back is said, with exit 128. A pull that fails as
   Git's does, such as a diverged `pull --ff-only` (exit 128), moves
   `origin`'s branches and keeps the tags it fetched, as Git 2.43 does.
+  A ref a fetch would make where another is in the way (`x/y` where
+  there is an `x`, or the other way) is not made, as Git cannot lock it:
+  the others are, each is said in Git's words, and `fetch` and `pull`
+  exit 1, the pull merging nothing (thirty-second round: the pull
+  merged, and both died of the system's "File exists"). Git's hint about
+  pruning is said where the ref in the way is one Git keeps loose, not
+  where it is one a clone made and Git keeps packed; nv notes which those
+  are in `.nv/git-packed`.
 - `clone` of a repository of 20,876 commits and 578 tags takes 25 s where
   `git clone --local` takes 2: the history is converted, not copied. (It
   took 465 s when every tag asked Git for the whole history again.)
 
 What is not spoken at all is a long list, and an ordinary day runs into
 it: `log --graph`, `log --all`, `stash`,
-`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`. A
+`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`,
+and so a `clone` of a repository whose HEAD is detached, which is
+refused with nothing made (thirty-second round: an empty, unborn
+`master`, exit 0). A
 workspace with no Git beside it is for a writer that records and
 publishes, and for scripts that stay within the table. Someone who wants
 all of Git has it by keeping Git in the directory.
@@ -336,6 +370,14 @@ all of Git has it by keeping Git in the directory.
   nothing, and a move with one end outside them is the other end alone.
 - `diff` while a merge has conflicts is refused: Git shows both sides
   against the result, which is not spoken.
+- A `.gitignore` or `.gitattributes` that is a link is not read, as Git
+  does not read it, but nv says nothing of it where Git warns "unable to
+  access '.gitignore': Too many levels of symbolic links" (thirty-second
+  round). Git reads the rules of each directory it walks as it enters
+  it, and warns then; nv reads a directory's rules only when a path
+  there is to be matched by them, so a warning would come at other
+  times than Git's, and to come at Git's it would open a file in every
+  directory a `status` walks.
 - `.gitattributes` is read for line endings (`text`, `text=auto`,
   `eol`, `-text`, `binary`), and for `merge=union`, which `git merge` and
   `nv sync` both honour: where both sides changed the same lines of such a
@@ -403,11 +445,14 @@ all of Git has it by keeping Git in the directory.
   `nv git add`, `commit -a` and `diff` warn, as Git does by default, of a
   file whose line endings a checkout would not give back ("CRLF will be
   replaced by LF"). `core.safecrlf` is not read: the warning is given
-  whatever it says, and it never refuses a file. Where `add` of a
-  directory also stages the removal of a `.gitattributes` in it, Git has
-  taken the file out of its index before it reads the files beside it and
-  nv reads them by the index as it was: they are stored as the removed
-  file said. `diff`, `show` and their `--stat` show a file whose
+  whatever it says, and it never refuses a file. Where `commit -a` or
+  `add` of a directory also stages the removal of a `.gitattributes`
+  gone from the disk, the files are read as Git's staging reads them, in
+  the index's order, a directory's rules kept while the files go on
+  under it. Git also reads the rules of a file whose times leave it in
+  doubt, before it stages anything, and keeps them for the files after
+  it: nv does not, and such a file and those after it are stored as no
+  rule says, where Git stores them as the removed file said. `diff`, `show` and their `--stat` show a file whose
   attributes say `-diff` or `binary` as Git shows a binary file, by the
   attributes on disk, for history too, and by the index's for a directory
   whose `.gitattributes` is gone from the disk; a driver named by `diff=<name>` is
@@ -530,6 +575,11 @@ all of Git has it by keeping Git in the directory.
   and a character assigned or made wide since 15.1 is one column to nv. One difference is left as 2.43 has it: `config --get
   --unset` says "only one action at a time" (2.56: "options '--get' and
   '--unset' cannot be used together"), and the cases avoid that line.
+  A name a branch or a tag may not have is refused in 2.56's words, and
+  `HEAD` is no tag's name, as it is no branch's (2.43 makes a tag
+  `HEAD`, which the thirty-second round's reviewer, on 2.43, found; 2.56
+  says it is not a valid tag name, exit 128): case 129, which needs Git
+  2.56.
   Git's configuration is read as 2.56 reads it, where 2.43 read it
   otherwise: a blank inside a value is kept as it is, a tab too (2.43 made
   each one a space); a comment string may be longer than one character,
@@ -644,7 +694,11 @@ There Git is Git:
   committed with `git commit`, from the files. So what
   `.git/info/exclude`, `core.excludesFile`, a clean filter or
   `core.autocrlf` keeps out or changes is kept out or changed; the author
-  is Git's; a `pre-commit` hook runs, may change what is committed, and
+  is Git's, and so is the signature where Git signs (`commit.gpgSign`;
+  a checkpoint under `[commit] each` is Git's commit too); what nv makes
+  of commits itself here, `nv rebuild` and `nv publish`, is refused under
+  `commit.gpgSign` or `i18n.commitEncoding`, nothing changed (see
+  `docs/limitations.md`); a `pre-commit` hook runs, may change what is committed, and
   its refusal is a refusal. The hook runs in the environment nv was
   given: the paths are handed to Git as pathspecs of their own taken
   literally (`:(literal)<path>`), not by setting `GIT_LITERAL_PATHSPECS`,
@@ -771,11 +825,41 @@ There Git is Git:
   command killed on its way left. The watcher, and `nv watch --stop`,
   follow Git before they look, as a command does. Before the
   thirty-first round, one raw commit of `t/.NV` stopped every command of
-  nv's in the directory for good, and adopting it again failed.
+  nv's in the directory for good, and adopting it again failed. A file
+  of such a name that Git has in its index and not in its commit
+  (`git reset --soft` of the commit that added it) is Git's in the same
+  way: left out of what nv records, never written or removed by nv, and
+  left staged by `nv commit`; `nv status` says so. Before the
+  thirty-second round every command that records refused it.
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then
 brought along in the same command.
+
+A workspace publishes from one branch: the one Git is on when it is
+joined to its ref (`nv remote`), noted in `.nv/publishes-from` (with Git
+on no branch, no branch). While Git is on another branch, or on none,
+`nv push`, `nv sync`, `nv publish`, and `nv restore <dir> before-sync` or
+`pushed`, are refused with exit 2 before anything is touched, naming the
+branch Git is on, the one the workspace publishes from, and the ref:
+Git's own `git push` from a branch goes to the branch of its name, or is
+refused for want of one, and its `git pull` there does not bring in
+another branch's. `nv status`, `nv pending` and `nv check` say so in a
+line. What is committed on the other branch is Git's affair: `nv commit`
+there is Git's commit on that branch, as `git commit` is, and the ref
+never sees it. `git switch <branch>` back, and the commands go ahead;
+`nv remote <dir> <url> <ref>` run on the other branch has the workspace
+publish from that branch, to that ref, from then on (a ref of its own
+leaves the first as it is). A branch renamed (`git branch -m`) is another
+branch until `nv remote` is run on it. A workspace joined before the
+branch was noted publishes from the branch of its ref's name, where Git
+has one, and otherwise from the branch its next push or sync is made on,
+which is noted then. With no Git beside it the same holds of the branch
+`nv git` is on (`nv clone` notes the ref's). Before the thirty-second
+round's review (mizchi/newvcs#94), `nv push` from a local branch
+`experiment` put its commit on the shared `main`, and `nv pending` had
+said nothing was waiting; reading the branch costs two small files read,
+and only where the workspace has a ref.
 
 A commit the step makes after the command that started it was killed is
 the workspace's own: the step notes which commit it made, on which

@@ -5093,6 +5093,9 @@ Not changed: an empty `blame.ignoreRevsFile` after one that names commits clears
 
 ## The thirty-second round
 
+What reviewers found, each reproduced and fixed with a test that failed first, or written down
+where it is not fixed.
+
 ### The server (thirty-second round)
 
 Found by the reviewer who had the server's address and a key and nothing else (mizchi/newvcs#89),
@@ -5226,3 +5229,851 @@ and two places where the documentation said more than the code does.
   the push that carries it is made, and a commit past 16 MiB goes alone; both are written down as
   they are (`docs/server.md`, `docs/limitations.md`), with the message of a workspace's own push
   that still says nothing was sent after history went ahead of it.
+
+### The writers (thirty-second round)
+
+A reviewer drove many writers and forks against one ref with a random tester whose oracle keeps
+"what was" and "what was meant" after each kill (about 24,400 steps against the development
+server, over 800 kills), and wrote a reproduction of each failure. No lost update and no
+published markers were found.
+
+- **A commit made after going back to a state set aside dropped out of the next `restore
+  pushed`.** `restore S`, S set aside before a commit c2 was made on it, left the workspace on c2
+  and said it was at S, whose line goes to c2's parent; the next `restore pushed` set S aside
+  again under its old id, and c2 was in nothing it named. A restore to a state that does not
+  stand on the commit the workspace stands on now leaves the workspace at a new state on that
+  commit with the state's files, and says so: what is set aside next has the commit
+  (`a_commit_made_after_going_back_to_a_state_set_aside_is_set_aside_with_it`).
+- **Undoing a sync that finished one cut short took away what was written after the kill.** A
+  sync killed once it had noted or written the ref's files, a file written after the kill, a sync
+  that finished the cut-short one, and `restore before-sync`: the file was gone, kept only as
+  `before-undo`, and `restore before-undo` was refused, first for the sync undone and then, once
+  the ref had moved, for being from before the last catching-up. Finishing an arrival after a
+  kill records what was written since, in files the arrival does not touch as well as in those it
+  does, on what the workspace had, and `before-sync` goes back to that: undoing the sync keeps
+  it, as undoing one not cut short keeps what was there before it
+  (`undoing_a_sync_that_finished_one_cut_short_keeps_what_was_written_after_the_kill`, killed at
+  `arrive-noted`, `arrive-written` and `arrive-removed`). The refusals of a state on an undone
+  sync's commits say that a sync and a restore reach it only while the ref is where that sync
+  left it, and name the checkout that has its files otherwise (`docs/limitations.md`).
+- **A push sent again after one not heard back from was said not to be on the ref, and an undo
+  was offered that forgot it.** The push sent again landed on a newer tip; the catching-up after
+  it left a file with both versions, and the command said the push "is not on the ref as it was
+  sent" and offered `restore before-sync`, which put the workspace back to before the landing:
+  `pending` listed the commit again, and the next push said "pushed 1 commit" a second time. The
+  push sent again is said as what it did, the catching-up a landing calls for keeps no undo, as
+  for any push, and nothing after it goes until the file is settled
+  (`a_push_heard_back_from_that_then_cannot_merge_stops_and_keeps_what_landed`). The reviewer
+  read the order as a sync and then a push of the commits below the file; what was pushed is the
+  push not heard back from, sent again before the sync, and what comes after the sync was never
+  sent, before or after this round.
+- **A refused push finished a killed sync without a word.** After a sync killed at
+  `arrive-noted`, `nv push` finished it (the ref's file written, another left with both
+  versions) and was then refused for markers "from the last sync". It says that it finished the
+  sync, what that wrote and left, and that nothing was pushed, and exits 1 as a sync does
+  (`a_push_that_finishes_a_sync_cut_short_says_what_it_wrote`).
+- **A sync that finished one cut short stopped short of the tip unsaid.** It goes to where the
+  ref was when the cut-short one began; where it stops there at a file with both versions (one
+  the writer edited after the kill), it asks where the ref is and says how many commits it has
+  past that, for `nv sync` once the file is settled and committed
+  (`a_sync_that_finishes_one_cut_short_says_the_ref_has_gone_on`).
+- **"nothing to push" in the command that landed the commit.** A push not heard back from, sent
+  again after a sync had made its commit again on the new tip, landed and was not counted; the
+  command said "nothing to push". It is counted, whichever way it lands
+  (`a_push_sent_again_after_a_sync_says_it_pushed`).
+- **"what is on disk is what you left there", where it was not.** A commit changed a line, an
+  edit not committed put it back, and the ref changed it: the sync left the file with the ref's
+  line and no markers. The outcome stands: the commit and the edit together leave the line as it
+  was before the commit, so the ref's change is what was meant, and the commit, settled so, is
+  dropped as empty, as Git's rebase drops it. The wording was wrong, and is what was done: the
+  edit merged with the ref's change from where the file was before the commit, the ref's lines
+  where the edit put back what the commit changed
+  (`a_stop_whose_file_has_no_markers_does_not_say_it_has`, which had the same case and asserted
+  only "no markers").
+
+The reviewer's tester, run again on the fixes: its two traces (`t62000000`, the undo that took
+away what was written after a kill, and `t64000002`, which ended with no model that agreed) replay
+clean, and seeds 56000000 to 56000006 and 71000000 to 71000003, 80 steps each, pass (880 steps,
+1,926 commands, 23 kills). The first run of those seeds failed at 56000006, on the fixes
+themselves: "nothing was pushed", added for a push that finished a sync cut short and held its
+commits back, was said too by a push from a workspace with no commit the ref lacked, whose
+catching-up left an edit with both versions; the tester took it for a push, and the catching-up's
+undo for one nothing had kept. Nothing was held back there, and it says "nothing to push", as any
+push of nothing does
+(`a_push_of_nothing_whose_catching_up_stops_says_there_was_nothing_to_push`). The notes it leaves
+that are not failures are refusals its model allows, and "short of tip" where a sync finishing
+one cut short now says how far the ref has gone on.
+
+Merged with the server's refusal of a ref begun on a commit it was never given, two of the tests
+above failed: the push killed before it was sent was now the one to begin the ref, with the
+commit imported from Git ahead of the workspace's own, and sent again after the ref was begun by
+another writer it said "pushed 2 commits" and sent the imported commit's files again. The note of
+a push not heard back from says how many of its commits are that history; sent again where the
+server has it, the history goes no more (the server knows a push sent again by its last commit),
+and only the workspace's own commits are counted
+(`a_push_sent_again_after_a_sync_says_it_pushed`, now also on the contents sent).
+
+### Beside Git (thirty-second round)
+
+One reviewer, beside Git, with a random tester (35,920 steps in 361 episodes, kills by SIGKILL,
+SIGTERM and SIGINT) whose oracles are a twin directory where only Git is used and a model of what
+`nv commit` makes (mizchi/newvcs#90). Raw Git behaved as in the twin in every comparison, and
+nothing committed by either side was lost. Of three findings, three are fixed, each with a test
+that failed first (`tests/colocated.rs`); what was given up is written down in
+[Not done](limitations.md) and in [Git](git.md).
+
+- **A look appended to `roots.map` at a state seen before.** After a snapshot that brought the
+  files back to a state the store had (the commit's, or an earlier snapshot's), the first
+  `nv status`, `nv status --unrecorded` or `nv since . base` appended 65 bytes to
+  `.nv/store/roots.map`, beside Git and with none: the state's trees were in the store, so
+  nothing waited to be written with its root, and the root went straight to the file, past what
+  the thirty-first round made a look keep to itself. A root a look works out now waits with the
+  rest of what it worked out, and is written only where the look takes something in from Git
+  (`a_command_that_only_looks_leaves_the_store_byte_for_byte_at_a_state_seen_before`, beside Git
+  and with no Git beside it). With no Git beside the workspace, `nv git status` and `nv git diff`
+  are not looks: they set the snapshots aside, which moves where the workspace stands, and write
+  the trees they work out; the limitations now say so.
+- **A name nv refuses, staged in Git's index, stopped every command that records.** After
+  `git reset --soft HEAD~1` of a commit that added `d/.NV` (or a 1,025-byte path), the file was
+  staged; snapshot, mark, commit and restore refused it as a new file, the watcher ended as it
+  started, and `nv check` said "in step". Git has it, in its index, so it is Git's, as the paths
+  of a commit nv stands on have been since the thirty-first round: a look that finds such a name
+  beside Git asks `git ls-files` of those paths alone and leaves out the ones Git's index has. nv
+  records nothing of them, never writes or removes them, `nv commit` leaves them staged, and
+  `nv status` says so; Git's commit of one is then stood on as before
+  (`a_name_nv_cannot_have_staged_in_git_is_left_to_git`, for `.NV` in a subdirectory and for a
+  1,025-byte path, each followed by a snapshot, a mark, a restore, the watcher, `nv commit`,
+  Git's commit of the file, and its removal with `git rm --cached` and `--amend`). A file of
+  such a name that Git does not have, as after `git rm --cached` and `--amend`, is still refused
+  where it would be recorded; `nv status` now says so and how to get past it. `nv check`, which
+  looks at no file, does not.
+- **What was said after `nv commit` was killed while it prepared.** `nv check` said that
+  `nv reconcile` brings Git's index up to nv's commit, where no commit was made; `nv status` said
+  nothing of the lock on Git's index, though Git refused every write until it was gone; and
+  `nv reconcile` removed it and said only "in step". `check` and `status` now say the lock is
+  there, whether Git made the commit (and which) or none was made, and that `nv reconcile .`
+  takes it away; `reconcile` says it removed it, and what of the commit
+  (`what_a_killed_commit_left_is_said_as_it_is`).
+- **`nv check` said "in step" while a restore cut short stopped all recording.** Found by the
+  reviewer's tester run on the fixes: a restore cut by SIGTERM, and every snapshot, mark, commit
+  and other restore was refused until it was finished, as designed and as `nv status` said,
+  while `nv check` said only "in step". It now says what was cut short and what finishes it
+  (`check_says_what_was_cut_short`).
+
+The reviewer's tester was run on the fixes: 300 episodes (29,239 steps) with its model as given,
+and 120 more (11,927 steps) with its model of `nv commit` told that a name nv refuses, staged in
+Git's index, is Git's and no reason to refuse. Every episode that ended in a finding was looked
+at: the model's refusal for such a staged name (11, each one passing on replay with the model
+told); a lock a killed `nv commit` left taken away by the next snapshot or reconcile, which the
+tester counts as a change to Git (2); and refusals of `nv commit` the model does not have, each
+written down where it is made, and the same on 1b44e46 where they replay: a removal staged by the user with the
+file still on disk (3), a path staged where a file became a directory (1), a restore cut short
+(1, which gave the `check` change above), and a file Git's index has staged in part (1). Raw Git
+behaved as in the twin in every comparison.
+
+### The nv git twin (thirty-second round)
+
+A reviewer ran `nv git` in a workspace with no Git beside it against real Git 2.43 in a twin
+directory, with random sequences of commands in three flavours, and kept a reproduction of each
+difference (mizchi/newvcs#91). What they found, each with a case or a test that failed first, or
+written down where it is not fixed.
+
+State or exit code:
+
+- **A ref in the way of a fetch** (findings 1 and 6, case 159). Origin replaced a branch `x` with
+  `x/y`, or gained `rel/1` beside a local tag `rel`: `pull` fast-forwarded and wrote the files and
+  then died of the system's "File exists" (exit 128), and `fetch` said `[new branch]` of a ref it
+  had not made. Each ref in the way is now said in Git's "cannot lock ref" words with its `!`
+  line, the other refs are made, `fetch` exits 1 and `pull` exits 1 with nothing merged. Git's
+  hint about `remote prune` is said where the ref in the way is loose to Git, not where a clone
+  made it and Git keeps it packed (`.nv/git-packed`). A ref made where one under its name had
+  been deleted was refused as existing: the empty directory left among the store's refs is
+  removed under the refs lock.
+- **Another repository's commit in a tree** (finding 2, case 160). A gitlink (mode 160000) from
+  Git imported with its id and then broke `show`, `log -p`, `diff`, `status` after `rm --cached`,
+  a pull that merged one, `commit --amend` and `reset --soft`, all with "a blob is missing from
+  the store". It is shown as Git shows it ("Subproject commit <id>"), named by `rev-parse`, and
+  "bad object" where Git has no object; a directory of its name moved or removed is handled.
+  Commands nv refuses on one (`checkout <rev> -- <path>`) stay refused: written down.
+- **A clone of an origin whose HEAD is detached** (finding 3) made an empty unborn `master` with
+  exit 0. It is refused, with nothing made
+  (`a_clone_of_a_detached_head_is_refused_and_makes_nothing`); a clone of a branch with no commit
+  warns as Git does (case 161).
+- **Tags of a file or a directory** (finding 4, case 162): `fsck` called a sound store corrupt and
+  `show` of an annotated tag of a file died. `fsck` follows them; `show` shows the tag and the
+  file; where a commit is meant they are refused
+  (`a_tag_of_a_directory_is_refused_where_a_commit_is_meant`).
+- **`merge` after `checkout -b` in a stopped merge** (finding 5, case 163) said "Already up to
+  date" or merged over the unmerged file. Git refuses any merge while a file is unmerged (exit
+  128), `status` offers no merge to abort and says how to unstage the file, and a branch made
+  where HEAD is is made there, except by a quiet `checkout -b`.
+
+Output (cases 164 to 166):
+
+- `branch -d` named origin's branch of the deleted branch's own name, not the one it follows
+  (7); a new branch's tracking line came before the files that differ (8); `push` said nothing
+  (9), and says what moved, or "Everything up-to-date".
+- A merge refused for a staged move named both of its paths, where Git names where it went, and
+  left the directory the file left empty, which Git's setting aside and putting back removes
+  (11).
+- Paths written from a directory were said as typed: a path of a revision (also in `cat-file`,
+  `log` and `diff`, which now say what is wrong with the path, not that it is ambiguous), and
+  what `mv` refuses; an untracked directory moved is "empty" to Git, and one that would land on
+  something "already exists". `add` warns of a directory its names begin with that is not
+  there. With no remote, `fetch` does nothing, `pull` exits 1 and `push` 128, each in Git's
+  words (13).
+
+Written down, not changed: `tag HEAD` (10), which Git 2.43 makes and 2.56 refuses, as nv does
+(case 129 needs Git 2.56); a `.gitignore` or `.gitattributes` that is a link, of which Git warns
+when it enters each directory it walks and nv, which reads a directory's rules only when a path
+there is matched, says nothing (12).
+
+The twin, rerun once these were fixed, found more where the fixes had made output comparable
+(cases 164 and 166 to 168): `pull` in a stopped merge fetched before its merge was refused,
+where Git says before it fetches that pulling is not possible, or that the merge is not
+concluded; `commit -F` with a file not there said so where Git first says a file is unmerged; a
+refused `push` said nv's own words, where Git says `! [rejected]`, "fetch first" or
+"non-fast-forward", and its hints; `mv` named a directory gone from disk by one of its files, and
+said a file moved to its own name was in its own way, where Git says it cannot be moved into
+itself; and a pull or a merge that cannot go forward said its last line without Git's hints.
+Two changed more than words: a fast-forward over a staged removal of a file still on disk moved
+and left the file untracked, where Git refuses to take away a file it does not track (case 165);
+and in a merge, `checkout -b` of a branch that exists said the merge was in the way, where Git
+says the branch exists (case 163). A pull on a branch whose branch on origin was deleted merged
+with what was still here of it, where Git fetches no such ref and says so (case 168), and an
+untracked file moved onto itself was "not under version control" where Git first says it cannot
+be moved into itself (case 166).
+
+The twin's reviewer's script was run for 300 sequences of 50 steps in each of its three flavours
+while these were being fixed, and then for 200 in each with all of them: no difference in state
+is left that the script does not already know (as `reset --hard` over an untracked file nv
+refuses, `commit --amend` of nothing, and a fetch that takes a tag that points into nothing it
+fetched, all written down). What is left of words: `rm` of a file with staged changes and
+`blame` of a boundary commit (written down); a fetch that follows tags of a file or a directory
+lists them in another order, in the column of its branches; and one sequence of flavour b in
+which a merge leaves a directory empty where Git removes it, not found again by hand.
+
+### The pull request's review, second part (thirty-second round)
+
+An automated reviewer of the pull request that brought this round's fixes together found eight
+things more. Seven were so in the code, and each is a test or a case that failed first; one was a
+sentence of the documentation that said more than the code does.
+
+- **A gitlink was found by a path Git does not take as written.** `rev-parse HEAD:/sm` and
+  `HEAD:d//sub` printed the gitlink's id: the path was put in order before it was held to what a
+  path after `<rev>:` may be. `HEAD:sm/` was found too, and `HEAD:a/` of a file, where a path
+  ended by `/` names a directory and nothing else. Each is held to that before it is looked for,
+  in one place for a gitlink and for anything else (case 170).
+- **A file where a gitlink was staged or committed was taken for the gitlink.** After
+  `reset --soft` between two commits with different gitlinks at one path, a file at that path was
+  not read, and `commit -a` recorded the staged gitlink; one the last commit had was the same, and
+  `status` showed no change of type. A file or a link there is read as any other is. `reset
+  --hard` back to the gitlink, with the file there, stopped half-way at "File exists"; the file
+  makes way for the directory, as a file is written over by a file (case 171).
+- **`fsck` passed a branch that names a file.** Once a tag could name a file or a directory, a
+  branch that did was looked through as a tag is, and nothing was said. It is said as Git says it,
+  `refs/heads/<name>: not a commit`, with Git's exit for a wrong ref, 8
+  (`fsck_finds_a_branch_that_names_a_file`).
+- **A reset run from inside an empty gitlink's directory removed it.** Git refuses the reset,
+  saying the directory is the one it is run from; nv does now, and a gitlink's directory is not
+  removed from under whoever stands in it (case 172).
+- **`nv reconcile` looked at Git's index lock before it waited for a publishing's step.** With
+  `nv commit` killed while its step was in a pre-commit hook, reconcile said no commit was made,
+  and the step went on to make one. It also did not hold the workspace: run beside a living `nv
+  commit`, it read where nv stood before that commit and, once it was made, put Git back there
+  (`git reflog` showed HEAD go back one commit, and forward again at the next command). It holds
+  the workspace, reads it once it holds it, waits for the step, and only then looks
+  (`reconcile_says_what_a_step_it_waited_for_made`).
+- **A push sent again left out history the ref did not have.** Whether the server had the commit
+  that history led to was asked of the repository, not of the ref. With the ref begun since on the
+  first commit of the history, and the rest of it on another ref, the push sent again was refused
+  as standing on an unknown base, where the push as it was sent would have landed, and the note
+  that it may have landed went with the refusal. The ref is asked now; and a push sent again
+  without its history and refused on its base keeps that note, since the refusal says nothing of
+  the push as it was sent (`a_push_sent_again_leaves_out_only_history_the_ref_has`, with a new stop
+  point, `NV_DIE_AT=push-asked-again`, and against a lying server
+  `a_push_sent_again_without_its_history_and_refused_on_its_base_is_still_unheard`).
+- **A finished arrival was not said when the question after it failed.** A sync or a push that
+  finishes a sync cut short, and leaves a file with both versions, then asks how far the ref has
+  gone on, only to say so. An answer cut short there was the command's error, after the files were
+  written and the note of the arrival removed, and what it had written and left was not said. The
+  question is said to have failed, and the rest as before
+  (`a_finished_arrival_is_said_when_the_question_after_it_fails`).
+- **The documentation said `nv push` sends a push not heard back from again first.** A sync cut
+  short since comes before it, and where finishing that sync leaves a file with both versions,
+  nothing is sent until the file is settled. Written down in [Not done](limitations.md).
+
+### The practicality evaluation (thirty-second round)
+
+Five writers on click 8.1.7 through the dev server, 15 real changes, nine runs with nv and nine
+with Git (mizchi/newvcs#93). One writer renamed `_textwrap.py` to `_wrap.py` and pushed; another
+had two commits not pushed, an edit of `util.py` and then one of the old name. It happened in all
+nine runs.
+
+- **A file the ref moved and a commit here edited stopped the sync.** The refused push said the
+  sync would merge; the sync refused, as text that does not merge, and with the edit not
+  committed it named the new name and put nothing there. Git's `pull --rebase` carries the edit
+  to the new name. A sync now does where the ref moved the file without changing it: the edit is
+  made at the new name, in the commit that made it, under its message, and one not committed goes
+  there still not committed (`an_edit_of_a_file_the_ref_moved_goes_to_where_it_moved`,
+  `an_edit_not_committed_of_a_file_the_ref_moved_goes_to_where_it_moved`). A file moved and
+  edited, which Git follows by likeness, is not followed (`docs/limitations.md`).
+- **The way on the refusal named folded an unrelated commit into one that said what it did not
+  do.** The old name removed and committed, the sync put the three commits on the tip as one,
+  "Make util return 2; Explain wrap; Take the ref's removal", which changed `util.py` only. A
+  change that does not merge on the way, at a path the commits together leave as the ref has it,
+  is no longer made, and a commit left with nothing is dropped and said to be: `Make util return
+  2` lands alone, under its own message
+  (`taking_the_ref_s_removal_drops_the_commit_that_edited_the_file_and_keeps_the_others`). Where
+  commits are still made one, the message names only those that changed a path the one commit
+  changes (`commits_folded_into_one_are_named_only_where_the_one_has_what_they_changed`).
+- **The refused push promised a merge.** It now says the sync merges what merges as text and
+  names what does not; the refusal over a file the ref removed says that a commit that changed
+  nothing else is dropped with the edit, message and all.
+
+### A test that failed once (thirty-second round)
+
+`the_git_a_killed_step_started_is_waited_for_before_it_reads_its_index` failed once in about
+sixteen runs of the whole suite, and passed every time alone. It kills the step of a commit beside
+Git as soon as the step's Git is seen to run. The step noted that Git only once it had started it,
+and a kill between the two left a Git nobody knew of: the next command removed the index nv had
+built for it, and the Git committed the empty index, a commit that removed every file. The Git
+now notes itself before it begins; until then it shares the step's lock, which the next command
+waits for (`the_git_a_step_killed_before_it_noted_it_is_waited_for`, killed at that point with
+`NV_DIE_AT=step-git-unnoted`).
+
+## The thirty-third round
+
+One reviewer, given the binary, the documentation and the use case of many writers who amend
+what they pushed, on the branch that closes mizchi/newvcs#93, #94 and #95. Five findings, each
+reproduced, each now a test.
+
+- **A commit of one's own the server put on a newer tip was not counted as one's own.** A push
+  that landed on a tip someone else had moved came back as a commit nv had not made, and a later
+  amend of it was taken for somebody else's work to merge with. The commits a push lands are
+  noted as the workspace's (`landed` in the operation log), so a commit made again in place of one
+  of them is merged on what was pushed
+  (`a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed`).
+- **What a commit made again took back came back.** Where an amend took a whole file back, the
+  sync merged the amend with what was pushed and the pushed version stood. The rule is now one:
+  each file is merged on what was pushed, so the newer version stands, and what the commits made
+  again take back is taken back, and named
+  (`what_a_pushed_commit_made_again_takes_back_is_taken_back_and_said`).
+- **`nv checkout` did not take an annotated tag, nor `refs/heads/<name>`.** It now looks a name up
+  as an id, a ref, a tag and a branch, and peels a tag to its commit
+  (`a_branch_or_tag_is_checked_out_by_its_short_name`).
+- **The refused push named the wrong commit as the ref's.** It said the workspace's tip where it
+  meant the ref's; it now says "The ref has" and names the commit there.
+- **In a view, `origin/<ref>` after a fetch was a name Git's commands died on.** `nv git log
+  origin/main` said "blob … is not in the store" and exited 128: Git's id of the fetched tip needs
+  files outside the view, and nothing fetched them. `nv git` now fetches them for the ref's tip as
+  it does for the workspace's own commit; the fetch itself still fetches nothing outside the view
+  and names the tip by nv's id (`in_a_view_the_fetched_tip_is_logged_by_its_remote_name`).
+
+## The thirty-fourth round
+
+One reviewer wrote a random tester rather than scenarios: two or three writers on one ref (beside
+Git, without it, and in views), at random editing, committing, pushing, syncing, fetching, and
+amending or resetting commits already pushed, against an oracle of each writer's own lines and
+files and of every workspace agreeing with a fresh clone at the end. 434 seeds; no panic, no
+"is not in the store", no exit code outside those documented. Five findings, each reproduced.
+
+- **A pushed commit made again without a file landed, and the file came back.** Made again in
+  place of a pushed commit that added `secret`, without it, the commit touched only `f`; the
+  server put it on the tip it had made again, and `secret` stayed on the ref and came back on
+  disk. The refusal of a commit made again came only where the server found a clash. It now
+  comes before anything is sent, wherever the ref as last seen has a commit this workspace
+  pushed that it no longer stands on; the sync takes `secret` back, and names it
+  (`a_pushed_commit_made_again_without_a_file_is_refused_until_synced`).
+- **A refused push called another writer's commit this workspace's.** A commit of another
+  writer's, reset here, was said to be one this workspace pushed and made again. Only the
+  workspace's own (committed or landed here) are
+  (`a_refused_push_over_another_writer_s_commit_reset_here_does_not_call_it_ours`).
+- **Without Git, a commit held out of a file settled to the ref's version was pushed empty.**
+  With a commit after it, `nv commit` said the settling "was committed apart" and the commit
+  stayed, with nothing in it. It is dropped, as Git's rebase drops a commit left empty
+  (`a_held_commit_settled_to_the_ref_s_version_under_a_later_one_is_dropped`).
+- **Beside Git, the same settling had no way on.** The amend or commit advised was refused by
+  Git as empty, and the push kept advising it. Where every file held out is settled to what the
+  ref has and the commit has nothing else, the way on said is `git rebase --onto <c>~1 <c>`,
+  which drops it (`beside_git_a_held_commit_settled_to_the_ref_s_version_has_a_way_on`).
+- **In a view, a soft reset and a commit removed a file outside the view.** What the reset
+  moved outside the view went into the index, which no file on that disk could answer for: the
+  next commit removed `d2/g`, and every sync after it was refused as text that does not merge.
+  The index of a view now learns nothing outside it, and a reset that keeps the files and would
+  move anything outside the view is refused, exit 125, nothing moved; a hard reset is done
+  (`in_a_view_a_reset_never_takes_what_is_outside_it_for_gone`, `docs/limitations.md`).
+
+## The thirty-fifth round
+
+A reviewer given the build of the thirty-fourth round wrote a random tester of its own (writers
+without Git, beside Git, in views and in forks, against a model of each writer's committed and
+uncommitted lines), and turned what it found into scripts. Four findings, each reproduced.
+
+- **A refused push took the workspace's view of the ref backwards, and the next push landed.**
+  The refusal of a pushed commit made again (thirty-fourth round) came after the workspace had
+  asked where it stands; asked, it found the commit below the one made again, and kept it. A
+  second `nv push` then passed the refusal, and the commit made again landed on the one it was
+  made in place of, the file it took out still on the ref; `restore pushed` and `since pushed`
+  went to the commit below too. The refusal now comes before the workspace asks, and nothing
+  of what it knows moves (`a_pushed_commit_made_again_without_a_file_is_refused_until_synced`).
+- **A fork's commits after one its parent rebuilt and pushed were dropped.** Forked while its
+  parent held an unpushed commit, the fork removed a file that commit added, and took back an
+  edit of it, and committed. The parent's sync put the commit on a newer tip, merging a file,
+  and pushed it. The fork's sync did not know the commit on the ref for the one it held, merged
+  its commits on the point before both, and dropped them as what the ref already had: the file
+  came back on disk and stayed on the ref. A commit the ref has with the same header and
+  message, each change made as it was, merged with what the tip had there (every line it added
+  still there), or left out where the tip had it already, is now known for the one the
+  workspace holds, and what came after it is put on the ref
+  (`a_fork_s_commit_after_one_its_parent_rebuilt_and_pushed_is_kept`).
+- **Beside Git, a state `restore pushed` set aside came back without its commits.** Git stays
+  on the pushed commit, and the commits come back as uncommitted changes, or the restore is
+  refused where one of them was made again in place of a pushed one. Not changed: where Git
+  stands is Git's to say. Written down, with the `git reset` that goes back
+  (`docs/limitations.md`).
+- **In a view, a committed edit of a file the ref moved out of the view was told "removed".**
+  The same edit uncommitted was told where the file went. Where it went is found from what the
+  file was where the two last agreed as well as from what was committed here
+  (`in_a_view_a_committed_edit_of_a_file_moved_out_is_told_where_it_went`).
+
+## The thirty-sixth round
+
+A reviewer wrote a random tester of three to five writers on one ref (without Git, beside Git,
+views, and forks of each), weighted towards kills mid-command followed by edits, removals and
+renames before anything finished what was cut short, against a model of each writer's lines.
+820 seeds: about 4,000 pushes, 1,100 clashes, 1,560 kills, 4,800 renames, 1,100 forks. No
+panic, no "is not in the store", no exit code outside those documented, `nv verify` never
+failed. Four findings, each reproduced.
+
+- **A file removed while a sync was cut short took the ref's edit of it off the ref.** Killed
+  before it wrote the ref's version, the sync was finished after the writer removed or renamed
+  the file; the removal was taken for the writer's word, nothing was said, and the next commit
+  and push removed another writer's line. Not cut short, the same removal is refused as a clash.
+  The ref's version is now put back, and named; removing it again is the writer's to do
+  (`a_file_removed_while_a_sync_is_cut_short_is_put_back_as_the_ref_has_it_and_named`). The
+  thirteenth round's test of the same removal, which asked only that the workspace not be wedged
+  and took the removal for the writer's, now asks for this. A directory or link made in the
+  file's place still stands, unnamed (`docs/limitations.md`).
+- **Beside Git, a file settled to the ref's version in a held commit with more in it had no way
+  on.** The commit advised was refused by Git as empty, every time. A file settled to what the
+  held commit has already needs nothing more of it, and the push goes
+  (`beside_git_a_file_settled_to_what_its_held_commit_has_needs_no_commit`).
+- **A setting aside finished after an edit named a state without what it set aside.** The state
+  named had the edit made after the kill on top of what had been written; the uncommitted edit it
+  was asked to set aside was only in the state below it. Both are named
+  (`a_setting_aside_finished_after_an_edit_names_what_it_set_aside_too`).
+- **In a view, an edit made while a sync was cut short, of a file the ref moved out of the
+  view, was told the file was removed.** Where it went is said, and that an edit of a file moved
+  is made again where it went
+  (`in_a_view_an_edit_made_while_a_sync_was_cut_short_is_told_where_its_file_went`).
+
+## The thirty-seventh round
+
+One reviewer was given the server's address and the documentation, and nothing else; it worked
+the wire format out from the answers and sent about 3,500 requests. Keys, reads across
+repositories, names, folding, links, headers, compressed frames, refs and repeated pushes all
+held. Four findings:
+
+- **On a ref started on another ref's commit, a union push was merged on the base and rules the
+  pusher stated.** A base with another writer's line in it dropped that line, and rules the ref
+  never had merged where Git conflicts; on `main` both were refused. Since the thirty-first round
+  every ref begins on a commit a ref of the repository has, so the server can say what was there,
+  and now does, through the commit the ref was started on (`server/test/refs.test.ts`: a union
+  push to a ref started on another ref's commit is merged on that commit's base and rules).
+- **`adopt/trees` took a file entry naming a directory for a content it held.** Nothing was said
+  to be missing; the push that set the directory was still refused. It is refused at the adoption
+  now (`server/test/worker.test.ts`).
+- **The time an upload of a megabyte or more takes says whether another repository holds it.**
+  Contents are stored once for every repository; the writer must already have the bytes. Left as
+  it is (`docs/limitations.md`).
+- **On the local stack, a request with no key and a body said but not sent was held 15 s and
+  answered with vite's error page.** The dev proxy, not the Worker (`docs/limitations.md`).
+
+Another reviewer wrote a random tester beside Git, with a Git twin in another directory as its
+oracle: about 650 seeds of 100 to 120 steps, 9,440 raw Git commands, 1,989 `nv commit`s, 1,574
+syncs, 1,190 pushes and 155 kills. Every `nv commit` gave Git's commit id, index, status and files;
+418 commits Git's hooks refused were refused alike; every restore gave the mark's files without
+touching Git. Six findings:
+
+- **A sync or push while Git was stopped in a cherry-pick, merge or revert wrote the ref's files.**
+  It refused only when it came to move Git; once the stop was concluded, another writer's files
+  were changes of this writer's, and the next `nv commit` published them as such. It is refused
+  before anything is touched, as `git pull` is
+  (`beside_git_a_sync_while_git_is_stopped_in_a_pick_or_merge_touches_nothing`).
+- **Git's cleaning after a sync killed before Git was brought along took another writer's work off
+  the ref.** Git showed what came as uncommitted changes; `git checkout -- .`, `git reset --hard`
+  or `git clean` took them back, and the next command brought Git to the ref's commit without
+  them, for the next commit to remove. What came and is back byte for byte as it was is put back
+  as the ref has it, and named (`beside_git_files_of_a_killed_sync_discarded_with_git_are_put_back_and_named`).
+- **The watcher moved Git's branch by itself**, at the next write after a sync cut short: under
+  whatever Git command was running. The watcher and the hook after a tool's write take in what
+  Git did and never move Git (`beside_git_a_watcher_does_not_move_gits_branch`).
+- **A sync dropped commits `git pull --rebase` keeps**: one made with `--allow-empty`, and a
+  commit and its revert when they were all there was. Each is made again on the tip
+  (`beside_git_a_sync_keeps_commits_git_s_rebase_keeps`).
+- **After a push not heard back from, a sync offered `before-sync`, which was then refused.** It
+  says that it undoes the sync once the push is heard back from
+  (`beside_git_a_sync_after_an_unheard_push_does_not_offer_what_is_refused`).
+- **In a clean adopted directory `git stash push --all` saved an empty entry**, for `.nv/.git`.
+  Nothing is lost; written down (`docs/limitations.md`).
+
+## The thirty-eighth round
+
+One reviewer wrote a random tester of many writers on one ref (clones, forks, views, kills), with
+a model of what each writer committed as its oracle: 240 seeds. Five findings:
+
+- **A fork that set its parent's commit aside took it off the ref.** The fork held a commit its
+  parent had not pushed, set it aside (`nv restore <fork> pushed`, or `nv git reset --hard
+  HEAD~1`), and the parent pushed it; the fork's next commit, of another file, was put on the ref
+  as made on that commit and removed its line, exit 0. The fork's log is its parent's up to the
+  fork and said it made the commit; a commit made again took back what commits of its own on the
+  ref changed. What counts now is what this workspace sent in a push since it was forked: a push
+  notes its commits in the log before it sends them, and a fork notes where its own log begins
+  (`a_fork_that_set_its_parents_commit_aside_does_not_undo_it_on_the_ref`, the parent setting it
+  aside and the fork pushing it as well).
+- **Settling took a change not committed into the commit made again.** A file whose commit
+  clashed with the ref's, with an edit not committed elsewhere in it, was left with both versions,
+  the workspace's being the file with the edit; `nv commit <dir>` put the edit into the settled
+  commit, in a fork under the parent's name. Such a sync is refused with nothing touched, as Git's
+  `pull --rebase` is; once committed, the edit is a commit of its own
+  (`a_sync_leaves_no_edit_not_committed_for_a_settled_commit_to_take_in`; the sixteenth round's
+  `a_stop_whose_file_has_no_markers_does_not_say_it_has` is refused the same way now).
+- **A commit whose changes the ref had already, built on by another, was merged again.** Two
+  writers made the same edit; one built on it and synced: a removal was refused and an appended
+  line was put between markers, where Git's rebase drops the commit whose patch is upstream. A
+  commit of someone else's that made the very changes one of this workspace's made is taken for
+  what the ref has of it; only one with its message says a push of its own landed
+  (`a_commit_the_ref_has_the_changes_of_already_is_not_merged_again`).
+- **A view stuck on a file moved out of it.** Told to make the edit again where the ref has the
+  file, which the view does not have, it went on being refused. The sync says the way a view has:
+  set the work aside and make the edit in a clone of the directory the file went to
+  (`a_view_told_its_file_moved_out_of_it_is_given_a_way_on_it_can_take`). Following the move into
+  a path the view does not have is left (`docs/limitations.md`).
+- **A large file sent again on every push that is refused**, and on the one that landed: 6 MB
+  four times. A large file the repository took is noted, and not sent to it again; a note the
+  repository does not bear out costs one refused push and is dropped
+  (`a_large_file_the_server_took_is_not_sent_again`,
+  `a_note_of_a_large_file_the_repository_lacks_costs_one_refusal`).
+
+Another reviewer ran a random tester of `nv git` with no Git beside it against a Git twin: 1,038
+seeds, 99,928 steps. No data was lost and every commit id agreed. Findings:
+
+- **`restore .` judged the files by the attributes it was replacing.** A file the old rules
+  called clean was left with CRLF, and nv's own status then called it modified. An attributes file
+  put back is written first and the rest looked at again (case 173).
+- **`reset --hard` removed a directory the user's `rm` had left empty.** Git removes only the
+  directories its own removals empty, and so does nv (case 174).
+- **A switch over a file staged in a directory where the commit has a file called it
+  untracked.** Git switches and drops it; nv refuses, and says it is staged
+  (`a_switch_over_a_staged_file_names_it_staged`).
+- `<rev>:..` from a subdirectory, two line-ending warnings, and six wordings: written down
+  (`docs/limitations.md`).
+
+## The thirty-ninth round
+
+One reviewer was given the server's address and a key, and nothing else. It built the protocol
+from what a client sends, through a proxy of its own, and sent what a client never would. Three
+findings:
+
+- **A push carried any number of contents its commits did not name.** One commit of one path and
+  200,000 tiny contents, in 2.6 MB: each was hashed and kept, readable by id, while another
+  repository's requests waited 6.2 s; at 420,000 the runtime failed after 4.7 s, with the pack
+  written. A push now carries no more contents than its commits name, its statement of union paths
+  names, and the directories it sets whole hold, counted before any is hashed (413); where it sets
+  no directory whole, a content none of them names is refused before the bucket is written
+  (`a push carries only contents its commits name, refused before any is hashed`,
+  `server/test/refusals.test.ts`).
+- **A push without `after` was answered with nothing the pusher missed.** That is what it asks
+  for: the server does not know where such a pusher stands. Written down in
+  [`docs/server.md`](server.md); the client always sends it.
+- **A submodule at the all-zero id, and mode 100664, were taken**, and the export warns under
+  `git fsck`. Git's own history has both, and every imported commit gives back its Git id: written
+  down (`docs/limitations.md`).
+
+The rest held: kinds of object taken for one another, a ref given two lines, history the
+repository never had, reads across repositories, replays and races of pushes, forged union rules,
+framing, headers, paths at 1,024 bytes through a link, ref names, and keys taken back mid-body.
+
+Another reviewer wrote a random tester beside Git, with a twin directory of plain Git as its
+oracle: about 1,100 seeds of 60 to 120 steps, a watcher in some, one mutating command in eight
+killed. No commit or file was lost, 1,946 commits of nv's had the twin's Git id, Git's view always
+matched the twin's, and no command hung. Two findings:
+
+- **`nv since` answered two ways for the same files.** A file a snapshot recorded and nothing
+  committed, that a rule then left out, was unchanged until a snapshot let go of it, and removed
+  after. It is removed either way
+  (`since_says_of_a_file_the_rules_now_leave_out_what_the_next_snapshot_does`).
+- **`nv status --unrecorded` listed a removal no write made.** With a watcher that had kept up,
+  `git rm --cached` of a file a rule leaves out was listed as unrecorded. What Git's index lets
+  go of is not a write anyone missed; `nv status` and `nv commit` still have it
+  (`a_removal_from_gits_index_is_not_a_write_the_watcher_missed`).
+
+CI found case 173 of the round before flaky: a second that began between `git add` and the
+writing of Git's index left Git trusting the file's time where nv looked at it again. The case
+now gives the file a time after the index's, so that both look again.
+
+## The fortieth round
+
+A reviewer wrote a random tester of many writers against the dev server: workspaces sharing a
+ref, each committing, syncing, pushing and restoring, with some commands killed, and a model of
+which lines each writer had made as its oracle. Two findings:
+
+- **A sync killed while it wrote a file with both versions left the file empty or cut short.**
+  The sync that finished the arrival took that file for the writer's own edit, and the line the
+  workspace had committed was gone. The file is written under a temporary name and renamed into
+  place, as every other file is
+  (`a_sync_killed_while_it_writes_both_versions_leaves_no_file_half_written`).
+- **A sync merged a file moved on one side and removed, or moved elsewhere, on the other.** A
+  removal here was taken for the ref's own once the ref had moved the file, and dropped; a
+  removal on the ref met by a move here, or two moves, kept one side. Git's rebase stops there,
+  and `nv git merge` already refused; a sync now refuses too, with nothing touched, naming the
+  path and what each side did
+  (`a_sync_refuses_a_file_moved_on_one_side_and_removed_or_moved_elsewhere_on_the_other`).
+  A move is a file of the same content: one edited as it moved is not seen as a move
+  (`docs/limitations.md`).
+
+Another reviewer wrote a random tester of `nv git` with a twin directory of plain Git as its
+oracle: about 3,800 seeds and 160,000 steps of edits, line endings and attributes, merges,
+switches, resets, moves and removals, with both outputs, the index and every byte on disk
+compared. Seven findings, each now a case that failed first:
+
+- **`commit -a` and `add <dir>` read the rules of a `.gitattributes` already removed.** Git
+  stages in its index's order, so a removed rules file is out of its index before the files
+  after it are read, while a directory's rules read for an earlier file are kept for the rest of
+  that directory. nv read them all by the rules as they stood before; the commit had another id
+  (case 175). A file whose times leave Git in doubt has its rules read before anything is
+  staged; nv does not follow that ([`docs/git.md`](git.md)).
+- **A conflict the merge cannot settle line by line rewrote ours.** Git leaves a binary or
+  `-merge` file as it is on disk when the merge keeps ours; nv wrote ours back, with the line
+  endings the rules gave it then, or over a removal not staged (case 176).
+- **`checkout` in a merge whose files are all settled was refused**, in `switch`'s words, and a
+  later commit was a merge commit. Git goes, carrying what is staged, and leaves the merge
+  behind. `commit -a` after that, with a file still unmerged, now stages it and commits (case 177).
+- **A file gone from the disk and still in the index left its directories behind** when a
+  switch or `reset --hard` took the entry out: Git removes the directories it empties (case 178).
+- **`reset --hard` left a file the index had let go of with LF** where the commit's content,
+  written by the rules, has CRLF: Git writes it again (case 179).
+- **A merge that stopped on `.gitattributes` itself wrote the files it brought by the rules on
+  disk before the merge.** Git writes the rules file, markers and all, and reads it (case 180).
+- **`rm` of an unmerged file said it once.** Git says it once for each entry its index has of
+  the file where a directory named it, and once where the file was named itself (case 181).
+
+Not followed: `switch` listing a file it had just written as modified, which Git itself does in
+some runs and not others, by the second the file was written in; and the wording of three
+messages on stderr (a failed `mv`, an attribute name Git rejects, line-ending warnings), which
+`docs/limitations.md` already says may differ.
+
+## The forty-first round
+
+A reviewer wrote a random tester of one workspace and a fork of it with no Git beside them,
+pushing and syncing on the dev server: files of every kind written, moved and swapped,
+recorded by every means nv has, restored to marks, ids, `pushed` and `before-sync`, the watcher
+started and killed, and every recording command killed at 0.5 to 40 ms. Its oracle was a map of
+every state's id to the files on disk when it was recorded. 2,106 seeds and about 163,000
+steps: nothing hung, `nv verify` never failed, no state checked out wrong, no kill left a file
+neither old nor new, and the watcher missed no write. Two findings:
+
+- **A restore of a mark took the workspace off a commit it had pushed since, unsaid.** A mark
+  made on a commit that `restore pushed` then set aside, restored after another commit was
+  pushed: the workspace went back to standing on the commit set aside, the next push was
+  refused, and the sync after it published the pushed commit's undoing under the other's
+  message. A restore no longer takes the workspace off what it pushed: it stays on it, with the
+  state's files on top, uncommitted, as a restore of any state from before that push does
+  (`a_restore_does_not_take_the_workspace_off_a_commit_it_pushed`).
+- **Finishing a restore cut short named nothing it left.** A file removed, or a new one made,
+  after the kill, where the restore had nothing to write, stayed as it was (recorded, in the
+  state the restore keeps) and the restore said only that it was done. It now names each, and
+  the state that has them (`a_restore_cut_short_names_what_it_leaves_as_it_is`).
+
+Another reviewer wrote a random tester beside Git with a twin of plain Git as its oracle: a
+person's Git (commits, amends, resets, switches, merges, rebases, cherry-picks and reverts left
+stopped and continued, stashes, moves and removals) and an agent's nv interleaved, nv's commands
+killed at 2 to 120 ms, with `core.fileMode=false`, `core.autocrlf=input` and hooks in some
+seeds. About 1,700 seeds and 120,000 steps: Git's commit ids, refs, index and files matched the
+twin's, `git fsck` was clean, no commit was lost, and every state nv named gave back its files.
+Findings:
+
+- **With something staged by the person, a pre-commit hook's changes were not in Git's index
+  after `nv commit`.** The commit is then one of some paths (`git commit --only`), and Git puts
+  those paths in the index as the files were before the hook, committing what the hook added
+  again from an index of its own. The commit and the files had the hook's formatting and the
+  index did not, so the next commit made without the hook took it back out. nv's own paths that
+  differ from the commit in the index Git leaves are now brought up to the commit, as after a
+  `git commit` the person ran
+  (`what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index`).
+- **The `nv checkout` that a refused restore offers writes a file's line endings as stored**,
+  where `restore` writes those it was recorded with under `core.autocrlf=input`. Which bytes a
+  file was recorded from is the workspace's note, and a checkout is of a store: written down
+  (`docs/limitations.md`).
+- Two differences under `core.autocrlf` (a commit refusing a file as staged in part, and `since`
+  listing a file a restore then wrote with the same bytes) were seen once each, after a kill,
+  and did not come again on rerunning the seed.
+
+## The forty-second round
+
+One reviewer was given the server's address and a key, and nothing else, and built a client from
+what went over the wire. Nothing of one repository reached another, no ref went back, no
+writer's commit was lost, nothing was stored that a client could not decode, and no request did
+work out of proportion to what was sent. What it found, and why it stands:
+
+- **A NUL byte in a commit's message, and a link at `.gitattributes`, `.gitignore` or `.mailmap`,
+  are taken.** `.gitmodules` as a link, or as a directory, is refused, as Git's fsck refuses it.
+  These four are warnings to Git's fsck (`nulInCommit`, `gitattributesSymlink`,
+  `gitignoreSymlink`, `mailmapSymlink`), which a Git server checking objects takes by default,
+  and histories have them: refused, such a history could not be pushed, and every imported
+  commit has to give back its Git id. Neither side follows such a link: with `.gitattributes`
+  and `.gitignore` links to rules outside the workspace, `nv git add -A` stages as Git does,
+  by none of those rules (checked again on this build).
+- **Paths in a push's statement of union rules are not checked where no merge is needed.** Where
+  one is, every made-up or escaping path the reviewer tried was refused (409 or 400); where none
+  is, the statement is not read.
+- **The dev server's front end** (not the Worker) holds a request that announces a body and
+  sends none for 15 s, and answers 500 with a page naming where it is installed; and
+  `PUT objects/<id>` takes a body of any length, hashed as it streams (memory stayed under
+  256 MB at 600 MB sent, and a body that is not its id is refused at its end): its cost is what
+  is sent.
+
+Another wrote a random tester of many writers against the dev server, with a model of what each
+writer committed as its oracle, and ran 1,401 seeds, and 68 runs of writers pushing to one ref at
+once with commands killed at random and then finished. No writer's committed work was lost: every
+line of every push that was taken was on the ref at the end. It found two things, each fixed with a test that failed first:
+
+- **A commit a sync brought could not be checked out by its Git id.** `nv checkout <store> <40
+  digits>` said "unknown revision" until an `nv git` command had derived the Git ids of what the
+  sync brought. It now derives the ids of what the store's refs reach and has none yet, which
+  costs the commits with none.
+- **A conflict settled to the ref's version was advised `git commit`**, which has nothing to
+  commit there. It is now advised what completes the settling and drops the commit left empty:
+  `nv commit <dir>`, or `git rebase --continue`.
+
+## The forty-third round
+
+This round broke the run of rounds that lost nothing a writer committed.
+
+One reviewer wrote a random tester of views, links and forks, with a model of each workspace's
+files as its oracle: 2,074 seeds, about 141,000 commands, 5,848 of them killed and then
+finished. Each finding was fixed with a test that failed first:
+
+- **A sync dropped a removal committed after commits the ref had made again.** A fork (or a
+  rebuild) pushed a workspace's earlier commits; the workspace's own sync then took the ref's
+  copies for someone else's, and its later commit that removed a file came out of the fold
+  with the file back. An edit in the same place clashed with itself. A path the ref has as one
+  of the workspace's own commits set it is now the workspace's, and its later change stands.
+- **In a view, a look in Git's terms made the next commit remove `nv.links`** (and `unlink`
+  remove every link): paths outside the view were put in the index the look built, and the
+  commit found no file there. They are left out of it.
+- **Two commits, one a link, were made one by a sync**, though nothing clashed, and a fork that
+  held them could then not take its parent's pushed commits for its own: its push was refused
+  and its sync left the edit with both versions. A directory set whole is now made again as it
+  was set, where the tip has what was below it; one the ref changed too still makes them one.
+- **`nv links` failed in a view** ("nv.links is not in the store"): the view's clone fetched no
+  content outside it. The list of links is fetched with every view, and not written to its
+  files. It also **failed where a link had become a file**, saying nothing of the others: such
+  a link is listed as changed here, and `--update` says so. And it **wrote the latest state's
+  trees into the store**: it now only looks.
+- **`nv checkout` took any directory for a view** (`./a`, `a//s`, `../x`, `.nv`) and made an
+  empty workspace, exit 0. A view's directories are held to what a tree may have, as `nv
+  clone`'s were, before anything is made.
+
+Another wrote a random tester of `nv git` against real Git in a twin directory: about 2,730
+seeds and 130,000 operations. Each finding was fixed with a test or a case that failed first,
+or is written down:
+
+- **A file recorded by a snapshot, then ignored before anything added it, was published** (a
+  `.env` among them). To Git it is an ignored file nobody added; `nv commit` now leaves it out.
+  The eighth round's test of the same steps had it published both with a look and without; it
+  is now left out both ways. **A file staged and then ignored was dropped**, and a move staged
+  to an ignored name took the file off the branch: what is staged is committed, as Git commits
+  it.
+- **A file recorded before `.gitattributes` changed was committed as recorded**, CRLF and all;
+  it is read again under the attributes as they are.
+- **`nv commit` during a stopped `nv git merge` made a commit of one parent** and left the merge
+  open. It is refused, with the ways on.
+- **`nv commit` with nothing to commit left the staging behind**, and the next `git commit`
+  emptied the tree by it. The staging is spent, as after a commit.
+- **`git rm -f` and `git merge --abort` threw away edits nothing had recorded.** What they
+  discard is recorded first, as `restore` records what it writes over.
+- Differences from Git: control characters in names were quoted in octal where Git writes `\a
+  \b \v \f \r` (case 182); `reset HEAD <path>` before the first commit unstaged, where Git exits
+  128 (183); `config` of the keys `git init` writes answered nothing (184); of `--ff`, `--no-ff`
+  and `--ff-only` the first given held, where Git takes the last (185); `diff HEAD -- .` in a
+  directory that had replaced a file listed the file, and `ls-tree -r <rev> d/` was refused by
+  what is on disk (186); short ids had seven characters where Git prints eight from 16,384
+  objects on.
+- What stands: renames paired where the tester's Git 2.43 does not pair them, and blame's
+  eighth character, are Git 2.56's (case 187 is checked against 2.56 on macOS); the hint lines
+  of an invalid branch name are 2.56's too. A push to a checked-out branch ignores
+  `receive.denyCurrentBranch`, `nv commit` keeps a message's blank lines, and `log -p`,
+  `log --stat` and `diff` of distant commits take about twice Git's time on 20,000 files:
+  [limitations](limitations.md).
+
+Cases 175 to 181 had been written and never added to the list the check runs; they are now, and
+pass.
+
+## The forty-fourth round
+
+Two random testers with oracles of their own, on c1af1ca. One drove writers on a server with
+views, links, forks, `rebuild`, kills and five writers at once, and checked a fresh clone of
+the ref after every push (582 seeds, 142,833 commands, 6,436 kills). The other kept an adopted
+repository beside a twin driven by plain Git, with line-ending rules, filters, hooks and a
+watcher, and compared everything after each step (800 seeds, 71,401 steps, 1,582 kills of nv
+and 207 of Git).
+
+- **A view's sync dropped its own lines of `nv.links`.** A view without `nv.links` on its disk
+  linked a directory (or followed one with `links --update`) and committed; another writer
+  linked one beside it. The two lists were merged as text, the neighbouring lines clashed, and
+  a file left with both versions outside the view was simply dropped from the view's commit:
+  the directory stayed on the ref with no line, or the line named the old commit. `nv.links` is
+  now merged line by line, by path; and a file outside the view that cannot be merged refuses
+  the sync, its side kept.
+- **A fork lost a removal of a linked directory.** A fork made its parent's commits again as
+  one (or the parent did, and pushed), then took the link back; the sync took the directory on
+  the ref for someone else's and kept it. A directory set whole that one of the workspace's own
+  commits had, as the ref has it, is the workspace's own work now, as a file was since the
+  forty-third round.
+- **A restore kept a file's line endings in name only.** Under `core.autocrlf=input`, a file
+  whose line endings alone changed is the same content, and no look records it; the restore
+  wrote over it, said it kept what was on disk, and the state given back had LF. The bytes are
+  now noted before the file is written over.
+- **The safe range** ([trying nv](trial.md)): `nv safe on`, or `NV_SAFE=1`, refuses views,
+  links and a fork of commits not pushed, where these rounds still find losses, before
+  anything is written.
+- What stands, in [limitations](limitations.md) and `TODO.md`: a restore over 10,000 files
+  takes about twice Git's time and more under load, one `fdatasync` a file; a restore round
+  trip can leave an ignored file behind; a view's clone killed in its first milliseconds is
+  not finished by the next; four wordings.
+
+## The forty-fifth round
+
+The first round kept to the safe range (`NV_SAFE=1`, [trying nv](trial.md)), on 4bb5164.
+Beside Git, against a twin driven by plain Git: 396 seeds, 26,815 steps, 1,127 kills of nv and
+163 of Git, with line-ending rules, filters, hooks and a watcher varied per seed.
+
+- **A restore's kept state gave back LF where Git had written CRLF** (`core.autocrlf=true`,
+  `* text=auto`). nv had noted that it recorded the file with LF; Git wrote it again with CRLF,
+  the same content; the restore wrote over it, and the state it said it kept took the note's
+  LF. A note the file on disk no longer matches is now taken back before the file is written
+  over. The reviewer reduced the seed to six commands: the note has to come from `nv commit`,
+  Git has to write the same content again (`reset --hard`), and the disk has to differ from the
+  last recorded state so that the restore keeps something. The test
+  (`a_restore_does_not_keep_line_endings_the_file_no_longer_has`) is those commands, and gives
+  LF without the fix.
+- Going back where line endings are converted is now outside the safe range: two rounds in a
+  row found losses there.
+- Many writers, against a model of every world the runs allow: 1,478 seeds, about 317,000
+  commands, 6,567 kills, 33,775 pushes (4,977 accepted), 2,897 rounds of concurrent pushes, and
+  a fresh clone checked against the model after every push. No accepted push lost or changed
+  work, and `nv verify` was clean throughout.
+- **A `nv git commit -a` killed before its commit left what `-a` staged staged**, and the next
+  commit, of one new file, published them under its own message. Git stages `-a`'s files in an
+  index of its own, which a kill leaves behind. nv now notes the staging as it was, with the
+  commit it was on, before `-a` stages anything; the next command to hold the workspace puts it
+  back unless the commit was made (`a_commit_all_killed_before_its_commit_leaves_the_staging_as_it_was`).
+- A push with nothing to send that caught up still leaves a `before-sync`; nothing is lost, and
+  it stays in the TODO with the wording items.
+- What stands, in [limitations](limitations.md): after `nv commit` beside Git, Git's index keeps
+  the old size of a file whose line endings alone changed; a file not read since a rule of
+  `.gitattributes` was taken away is not read again. `nv status` was level with `git status`
+  on 21,000 files under a load of 6 on 4 cores (35.8 ms against 34.4 with hyperfine), where it
+  has to stay ahead: within the noise, and to be measured again on a quiet machine.

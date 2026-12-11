@@ -504,6 +504,7 @@ pub fn passed_on_tree(root: &Path, tree: &Id) -> Vec<String> {
 /// it wrote since stays recorded on top.
 pub fn commit_checkpoint(root: &Path, config: &Config, state: &Id, author: &str) -> Result<Option<Id>> {
   let names: Vec<&str> = config.checks.iter().map(|c| c.name.as_str()).collect();
+  workspace::refuse_unspoken_commit(root, "the conditions' runner", true)?;
   let _held = workspace::lock(root)?;
   let mut ws = Workspace::open(root)?;
   let mut store = Store::open(&ws.store)?;
