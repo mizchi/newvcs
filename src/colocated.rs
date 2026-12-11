@@ -1512,6 +1512,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           crate::manifest::diff(store, agreed, to)?.into_iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path).collect();
         let staged = in_gits_index(&root, &gone)?;
         let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
+        keep_what_git_did_not_have(store, ws, agreed, &gone)?;
         let gone_set: std::collections::HashSet<&Vec<u8>> = gone.iter().collect();
         for (path, _) in differ {
           if !gone_set.contains(&path) {
@@ -1687,9 +1688,17 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // round).
   // A conflict the index holds unsettled is named, path by path, where what is staged is read.
   let squash = || (shared(&ws.root) && ws.root.join(".git").join("SQUASH_MSG").exists()).then_some("a squash merge");
-  if let Some(what) = busy(&ws.root).or_else(squash) {
+  if let Some(what) = busy(&ws.root) {
     return Err(format!(
       "Git is in the middle of {what}: conclude it or abort it with Git first. Nothing was touched, and what nv recorded is kept."
+    ));
+  }
+  // Git has no abort for a squash: its note goes with the commit that concludes it, or with a
+  // reset (fifty-second round: the advice was to abort it, and a squash whose files had been put
+  // back by hand left the developer nothing to run).
+  if let Some(what) = squash() {
+    return Err(format!(
+      "Git is in the middle of {what}: `git commit` concludes it, and `git reset` gives it up (it leaves the files as they are and unstages what is staged). Nothing was touched, and what nv recorded is kept."
     ));
   }
   locked(&ws.root)?;
@@ -2677,6 +2686,48 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
     return Ok(Vec::new());
   }
   dropped_from_git(&ws.root, removed)
+}
+
+/// Of the files taken for ones Git stopped tracking, those on disk that hold what Git did not have
+/// where the two last agreed: Git took the file away (`git rm`, a switch to a branch without it)
+/// and a writer wrote it again before nv followed, or a writer wrote over one Git let go of. Left
+/// out from here on, as Git leaves it out, what it holds now would be in no commit and no state,
+/// and a Git command that writes over untracked files would take it (fifty-second round). It is
+/// kept as a state of its own, on the one the workspace stands on, and said; never published.
+fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<Id>, gone: &[Vec<u8>]) -> Result<()> {
+  let mut changes = Vec::new();
+  for path in gone {
+    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
+    let had = match agreed {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
+    if had.is_some_and(|had| had.id == id && had.mode == mode) {
+      continue;
+    }
+    store.put(crate::store::Kind::Blob, &bytes, had.map(|had| had.id))?;
+    changes.push((path.clone(), Some(Entry { mode, id })));
+  }
+  if changes.is_empty() {
+    return Ok(());
+  }
+  let named: Vec<String> = changes.iter().map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
+  let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+  let author = crate::AUTHOR;
+  let rest = format!(
+    "author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat files Git no longer tracks held when nv followed Git: kept, not published\n"
+  );
+  let id = Commit { parents: ws.head.into_iter().collect(), rest: rest.into_bytes(), changes }.store(store)?;
+  root_of(store, &id)?;
+  store.durable()?;
+  ws.log("snapshot", &id)?;
+  eprintln!(
+    "nv: Git does not track {} any more, and what is on disk is not what Git had: left out as Git leaves it out, and kept as {} (`nv restore <dir> <id>` gives it back)",
+    named.join(", "),
+    hex(&id)
+  );
+  Ok(())
 }
 
 /// What Git's index had staged as removed when it was last asked, by `dropped_in_git`.

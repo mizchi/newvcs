@@ -3901,3 +3901,55 @@ fn a_commit_waits_for_a_squash_merge_that_applied_clean() {
   ok(&dir, "git commit -q --no-edit && $NV commit . 'agent work' >/dev/null");
   assert_eq!(ok(&dir, "git show --name-only --format= HEAD; git log --format=%s -2 | tail -1"), "a.txt\nSquashed commit of the following:");
 }
+
+/// Fifty-second round: a squash merge whose files were put back by hand (`git restore --staged
+/// --worktree .`) leaves `SQUASH_MSG`, and `nv commit` waits on it. What it said to do was to
+/// abort it with Git, which has no abort for a squash: it says what concludes it and what gives it
+/// up, and the second works.
+#[test]
+fn a_squash_merge_given_up_by_hand_says_how_to_be_done_with_it() {
+  let dir = adopted("squash-given-up");
+  ok(&dir, "git checkout -qb feature && echo s > s.txt && git add s.txt && git commit -qm 'feature work' && git checkout -q main");
+  ok(
+    &dir,
+    "git merge -q --squash feature && git restore -q --staged --worktree . && test ! -e s.txt && echo agent >> a.txt && $NV record . a.txt",
+  );
+  let out = sh(&dir, "$NV commit . 'agent work'");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("`git commit` concludes it") && text(&out).contains("`git reset`"), "{}", text(&out));
+  assert!(!text(&out).contains("--abort"), "{}", text(&out));
+  ok(&dir, "git reset -q && $NV commit . 'agent work' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format=%s HEAD"), "agent work\n\na.txt");
+}
+
+/// Fifty-second round: a file Git took off the disk (`git rm` and a commit, a switch to a branch
+/// without it) and a writer then wrote again, before nv followed Git's move, was taken for one Git
+/// stopped tracking: left out of every look, and its content in no state. A Git command that then
+/// wrote over it (`git reset --hard`, `git switch -f`) lost it. What it holds, where that is not
+/// what Git had, is kept as a state of its own and said, and it is still not published.
+#[test]
+fn a_file_git_removed_and_written_again_before_nv_looked_is_kept() {
+  for (case, remove, overwrite) in [
+    ("rm", "git rm -q f5 && git commit -qm 'drop f5'", "git reset -q --hard HEAD~1"),
+    ("switch", "git switch -q side", "git switch -q -f main"),
+  ] {
+    let dir = adopted(&format!("rewritten-after-git-rm-{case}"));
+    ok(
+      &dir,
+      "echo old > f5 && git add f5 && git commit -qm 'add f5' && git switch -qc side && git rm -q f5 && git commit -qm 'side drops f5' && git switch -q main && $NV reconcile . >/dev/null",
+    );
+    let said = ok(&dir, &format!("{remove} && echo 'agent work' > f5 && $NV record . f5 2>&1 && $NV snapshot . 2>&1"));
+    ok(&dir, overwrite);
+    assert_eq!(ok(&dir, "cat f5"), "old", "{case}");
+    // Somewhere nv can go back to.
+    let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+    let kept = ids.lines().any(|id| {
+      let out = dir.join(format!("../kept-{case}-{}", &id[..12]));
+      let _ = std::fs::remove_dir_all(&out);
+      sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+        && std::fs::read_to_string(out.join("f5")).is_ok_and(|text| text == "agent work\n")
+    });
+    assert!(kept, "{case}: the writer's f5 is in no state: {said}");
+    assert!(said.contains("f5"), "{case}: nothing said of f5: {said}");
+  }
+}

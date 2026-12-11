@@ -821,7 +821,15 @@ There Git is Git:
   command looks at every file once. A file is taken for one Git stopped
   tracking when Git had it where the two last agreed, whatever it holds
   now: written again before nv looked, or removed in nv and put back by
-  Git (fifty-first round: those were published again). What nv does not
+  Git (fifty-first round: those were published again). Where what the
+  file holds then is not what Git had, nobody but nv has it: Git let go
+  of it, or took it away (`git rm`, a switch to a branch without it) and
+  a writer wrote it again before nv followed, and the next `git reset
+  --hard` or `git switch -f` writes over it. nv keeps it, as a state of
+  its own on the one the workspace stands on, never published, and says
+  so with the state's id (fifty-second round: it was in no state, and a
+  reset took it). Later writes to the file are not recorded, as for any
+  file Git does not track. What nv does not
   see is a commit made and undone with Git between two nv commands: HEAD
   is then where nv left it, and the file is a new file like any other.
   Nor can a name with a newline be noted.
