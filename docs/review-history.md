@@ -6323,3 +6323,69 @@ promotion of candidates (#98), on a local server.
 
 Counted towards three clean rounds: not this one. Nothing was lost, but a workspace was stuck
 inside the range and a commit was published that said less than its writer committed.
+
+## The fifty-first round
+
+Kept to the safe range, on d6afb80, with the same three random testers and the adversary of the
+promotion of candidates (#98), on a local server.
+
+- **Beside Git**, against Git in a twin directory: over 95 seeds, about 44,000 commands, 218 kills
+  of nv and 24 of Git.
+  - **A reported edit lost inside the range.** A file Git's index had (put there by `git add -f`,
+    or left by a soft reset) and a rule of what is left out matched was not looked at: a write
+    reported to it was in no state, and a `git checkout` afterwards took it. A file Git's index
+    has is tracked now, whatever the rules say (`docs/git.md`).
+  - A file Git stopped tracking was published again where it had been written again before nv
+    looked, or removed in nv and put back by Git. It is taken by what Git had where the two last
+    agreed.
+  - `nv commit` published a `git merge --squash`, which leaves no `MERGE_HEAD`, under the
+    agent's message. It waits for Git's commit or a reset now, as `restore` does.
+  - Left in the TODO: a commit made and undone with Git between two nv commands, and a name
+    with a newline, which cannot be noted as one Git stopped tracking.
+- **Many writers on a local server**, against a model of what each writer committed: 281 seeds,
+  129,636 commands, 2,240 kills and 1,290 pushes, and 900 scenarios. No committed line was lost.
+  - A commit joined for a settled file was joined with the next commit only, where the settling
+    completed one further on: it is joined up to that one now, and the settling says so.
+  - A checkout of a snapshot stands on it as a commit, and a push from it publishes it
+    (`docs/limitations.md` and the TODO).
+- **The promotion of candidates**, against its model: 88 seeds, about 33,700 requests, 751
+  kills, 1,651 candidates and 428 promotions. Main never moved but as the model said.
+  - **`nv team check` ran the candidate's code with whatever key it was given**, one that may
+    pin and promote included. It asks the server what its key may do first, and runs nothing
+    with a key that may not record a check or that may also promote; on Linux the check is not
+    dumpable before the candidate's code runs.
+  - A ref started on another ref's commit could not be cloned (its history starts on that ref).
+    `GET /refs/<ref>` names where it started, and the clone takes that ref's history first
+    (`a_ref_started_on_another_refs_commit_can_be_cloned`). A follow's place is kept per
+    repository and label.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 71 seeds, 92,074
+  commands, 5,522 kills, 1,681 groups of commands at once, 11,862 checkouts, 6,147 restores and
+  817 forks.
+  - **Checkouts at once from one store took each other's ready tree away** (84 of 160 failed).
+    A checkout holds the tree it clones, and retiring passes over a held one
+    (`checkouts_at_once_from_one_store_each_get_their_tree`).
+  - A `nv commit` killed after its log line and before the workspace named the commit left the
+    commit in the log and the workspace a state behind it; the next command finishes it
+    (`a_commit_killed_after_its_log_line_is_finished_by_the_next_command`). A `watch --stop`
+    killed once the signal was sent left no watcher and none expected, and a write made then was
+    missing from a `--recorded` mark; what is expected goes only once the watcher is gone
+    (`a_stop_killed_once_the_watcher_is_gone_leaves_it_expected`).
+  - A restore that could not write a file stopped there, exit 2, without naming the state it
+    had kept; with a mount point in the workspace (no rename across it) every command then
+    refused. It writes the rest, leaves that file, and names it and the state kept, exit 1
+    (`a_restore_that_cannot_write_one_file_names_what_it_kept`). Writing under a mount point is
+    in `docs/limitations.md`.
+  - A restore over a recorded link to a directory outside the workspace listed what the link led
+    to and refused, naming a file outside as one to move away. Nothing beyond a link is listed
+    now; a recorded link makes way and one not recorded is named
+    (`a_restore_over_a_recorded_link_does_not_look_beyond_it`), and the forty-eighth round's
+    TODO of the same kind is done.
+  - A walk failed on a directory that went away while it walked, and `nv verify` took a file
+    beside a directory of its stem for damage. The test of the first, run in the full check
+    under load, found two more of its kind: a file gone or made a directory between being
+    looked at and being read, and a look that found a directory made a file and back as both,
+    a file and files below it. The first is taken as gone; the second is looked at again, up
+    to five times, and then refused with nothing recorded.
+
+Counted towards three clean rounds: not this one. A reported edit was lost beside Git inside the
+range.

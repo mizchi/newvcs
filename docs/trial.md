@@ -80,17 +80,22 @@ nothing either, but among many writers a sync left a workspace whose every push 
 and a commit went out without its own version of a file again; beside Git, a file Git stopped
 tracking was published by other ways in; and the promotion of candidates (#98) let a policy
 taken back and given again pass candidates it had stopped. All are fixed, and the fiftieth is
-not counted as clean.
+not counted as clean. The fifty-first lost a reported edit beside Git, to a file Git's index had
+and a rule of what is left out matched; it found checkouts at once taking each other's tree
+away, a killed commit that the workspace did not stand on, a restore that could not write one
+file naming nothing it kept, and a check of a candidate that ran its code with a key that could
+promote. All are fixed, and the fifty-first is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
-- beside Git, against plain Git in a twin directory: about 505 seed runs, 38,000 commands, 840
-  kills of nv and 100 of Git (the fiftieth round);
-- snapshots, restores, checkouts and forks: 350 seeds, 59,985 commands and 4,014 kills;
-- many writers on one server: 177 seeds, 108,147 commands and 3,307 kills, and 500 scenarios
-  of one series against the ref's edits;
-- the promotion of candidates: about 120 seeds and 15,000 requests against a model, and 395
-  kills of `check` and `promote`.
+- beside Git, against plain Git in a twin directory: over 95 seeds, about 44,000 commands, 218
+  kills of nv and 24 of Git (the fifty-first round);
+- snapshots, restores, checkouts and forks: 71 seeds, 92,074 commands, 5,522 kills and 1,681
+  groups of commands at once;
+- many writers on one server: 281 seeds, 129,636 commands, 2,240 kills and 1,290 pushes, and
+  900 scenarios;
+- the promotion of candidates: 88 seeds and about 33,700 requests against a model, 751 kills,
+  1,651 candidates and 428 promotions.
 
 ## Keep Git as where the work lives
 

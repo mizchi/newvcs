@@ -4122,3 +4122,79 @@ fn a_commit_killed_after_its_log_line_is_finished_by_the_next_command() {
   assert_eq!(ok(&w, "$NV git log --format=%s"), "next\nkilled\nfirst");
   assert_eq!(ok(&w, "$NV git show --name-only --format= HEAD~1"), "b");
 }
+
+/// Fifty-first round: a restore that had kept what was on disk and written some files, and then
+/// could not write one (an immutable file here; a full disk or an I/O error elsewhere), stopped
+/// with "cannot write" and exit 2, and named the state that kept the files it had written over
+/// nowhere. It writes what it can, leaves the file it could not as it was, and says both, with the
+/// state kept, as a restore that went through in part.
+#[test]
+fn a_restore_that_cannot_write_one_file_names_what_it_kept() {
+  let dir = fresh("restore-unwritable");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir a b && echo a1 > a/x && echo b1 > b/y && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "echo a2 > a/x && echo b2 > b/y");
+  if !sh_with(&w, "chattr +i b/y", "").status.success() {
+    eprintln!("no chattr here: left out");
+    return;
+  }
+  let out = sh_with(&w, "$NV restore . m", "");
+  let _ = sh_with(&w, "chattr -i b/y", "");
+  let said = text(&out);
+  assert_eq!(out.status.code(), Some(1), "{said}");
+  assert!(said.contains("b/y"), "{said}");
+  let kept = ok(&w, "$NV log . | awk '$2==\"snapshot\"{id=$3} END{print id}'");
+  assert!(said.contains(&kept[..12]), "{said}");
+  assert_eq!(ok(&w, "cat a/x"), "a1");
+  assert_eq!(ok(&w, "cat b/y"), "b2");
+  assert_eq!(ok(&w, "$NV since . m --recorded"), "M b/y");
+  assert_eq!(ok(&w, "$NV status . 2>/dev/null"), "M b/y");
+  ok(&w, &format!("$NV restore . {kept}"));
+  assert_eq!(ok(&w, "cat a/x b/y"), "a2\nb2");
+}
+
+/// Fifty-first round: a directory replaced by a link to a directory outside the workspace, the
+/// link recorded, and a restore back to the state with the directory. It looked through the link,
+/// listed what was outside, and refused naming a file there as one to move away. The recorded
+/// link makes way for the directory, and nothing beyond it is read or written.
+#[test]
+fn a_restore_over_a_recorded_link_does_not_look_beyond_it() {
+  let dir = fresh("restore-over-link");
+  ok(&dir, "mkdir -p outside/sub && echo secret > outside/sub/f2");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir x && echo f > x/sub && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "rm -r x && ln -s ../outside x && $NV snapshot . >/dev/null");
+  let out = sh_with(&w, "$NV restore . m", "");
+  let said = text(&out);
+  assert!(out.status.success(), "{said}");
+  assert!(!said.contains("f2"), "{said}");
+  assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
+  assert_eq!(ok(&w, "test -d x && test ! -L x && cat x/sub"), "f");
+}
+
+/// And a link nv did not record, standing where the state has a directory, is in the way: named
+/// itself, not what is beyond it.
+#[test]
+fn a_restore_over_an_unrecorded_link_names_the_link() {
+  let dir = fresh("restore-over-unrecorded-link");
+  ok(&dir, "mkdir -p outside/sub && echo secret > outside/sub/f2");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir x && echo f > x/sub && echo t > t && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "rm -r x && echo x > .gitignore && $NV snapshot . >/dev/null && ln -s ../outside x");
+  let out = sh_with(&w, "$NV restore . m", "");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(!said.contains("f2"), "{said}");
+  assert!(said.contains(": x\n") || said.contains(": x,") || said.contains(", x"), "{said}");
+  assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
+  assert_eq!(ok(&w, "readlink x"), "../outside");
+}

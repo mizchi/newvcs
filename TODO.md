@@ -32,8 +32,6 @@
   note says why. Nothing is lost; restores are refused by `converted-once`.
 - [ ] A killed restore that wrote a file whose name is not UTF-8 cannot be finished: it names
   that file as untracked and in its way. Moving the file aside finishes it.
-- [ ] A restore to a state with a file `x/x`, where a recorded link `x -> a` stands and `a/x/deep`
-  is recorded, refuses naming `x/x/deep`, a path beyond the link. Moving the link finishes it.
 - [ ] Two `nv watch --start` at once: one fails ("the watcher ended as it started"), and once a
   watcher was said to be running as a process with no id. The `--recorded` commands walk then.
 

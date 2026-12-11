@@ -172,6 +172,12 @@ fn in_the_way(root: &Path, changes: &[(Vec<u8>, Option<Entry>)]) -> Vec<String> 
     changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path.as_slice()).collect();
   let mut found = Vec::new();
   for (path, _) in changes.iter().filter(|(_, entry)| entry.is_some()) {
+    // Seen through a link, it is not in the workspace: the link is what stands there, and the
+    // callers judge it. Nothing beyond it is listed (fifty-first round: a restore named the files
+    // of a directory outside the workspace as ones to move away).
+    if link_on_the_way(root, path).is_some() {
+      continue;
+    }
     let mut todo = vec![root.join(to_path(path))];
     while let Some(dir) = todo.pop() {
       if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
@@ -2663,7 +2669,30 @@ fn compare_at(
       found.looked.unreadable.push(path.to_vec());
       return Ok(());
     }
-    _ => read_content(full, &meta)?,
+    // Gone between being listed and being read (its directory taken away by a build, say): gone,
+    // as one found gone when it was looked at (fifty-first round, under load: the snapshot failed).
+    Err(e) if vanished(&e) => {
+      if let Some(k) = known {
+        found.out.push((path.to_vec(), None, Some(k.entry)));
+      }
+      return Ok(());
+    }
+    _ => match read_content(full, &meta) {
+      Ok(content) => content,
+      // Or made something else since it was looked at: a directory, say.
+      Err(_)
+        if match std::fs::symlink_metadata(full) {
+          Err(e) => vanished(&e),
+          Ok(now) => now.file_type() != meta.file_type(),
+        } =>
+      {
+        if let Some(k) = known {
+          found.out.push((path.to_vec(), None, Some(k.entry)));
+        }
+        return Ok(());
+      }
+      Err(e) => return Err(e),
+    },
   };
   // A write of one call sets the file's times as it begins, and its size grows as it goes on: read
   // part way through, the file is noted by its times from before the look and its size once the
@@ -4210,6 +4239,23 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   snapshot_on(store, ws, author, look, false)
 }
 
+/// A path a look found as a file (or link) with something found below it, set too: the look
+/// crossed a change of the files.
+fn crossed(found: &[Difference]) -> Option<(Vec<u8>, Vec<u8>)> {
+  let set: std::collections::HashSet<&[u8]> =
+    found.iter().filter(|(_, new, _)| new.is_some()).map(|(path, _, _)| path.as_slice()).collect();
+  for path in &set {
+    let mut at = path.len();
+    while let Some(slash) = path[..at].iter().rposition(|&b| b == b'/') {
+      if set.contains(&path[..slash]) {
+        return Some((path[..slash].to_vec(), path.to_vec()));
+      }
+      at = slash;
+    }
+  }
+  None
+}
+
 fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, arriving: bool) -> Result<(Option<Id>, Looked)> {
   forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
@@ -4227,8 +4273,27 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
   let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
   // What was reported up to here is what this look takes in; what is reported after it stays.
   let seen = reported_so_far(ws)?;
-  let began = now_nanos();
-  let (mut found, looked) = status(ws, look)?;
+  // A look is not one moment: a directory made a file and back while it walked can be found as
+  // both, a file and files below it, which no tree holds. Looked at again, a few times; then
+  // refused, recording nothing (fifty-first round: a build's churn failed the snapshot with "a
+  // commit sets `b` and something below it").
+  let mut tries = 0;
+  let (began, mut found, looked) = loop {
+    let began = now_nanos();
+    let (found, looked) = status(ws, look)?;
+    tries += 1;
+    match crossed(&found) {
+      None => break (began, found, looked),
+      Some(_) if tries < 5 => continue,
+      Some((file, below)) => {
+        return Err(format!(
+          "files changed while they were looked at: `{}` was a file and `{}` was below it. Nothing was recorded; look again once they stand still.",
+          String::from_utf8_lossy(&file),
+          String::from_utf8_lossy(&below)
+        ));
+      }
+    }
+  };
   found.extend(tracked_though_left_out(store, ws, &found)?);
   found.extend(staged_though_left_out(store, ws, &found)?);
   found.extend(read_again_under_new_attributes(store, ws, &found)?);
@@ -5691,6 +5756,8 @@ fn restore_noted(
   let to = root_of(store, &target)?;
   let mut done = Restored { kept, written: 0, removed: 0, began_with: None, left: Vec::new() };
   let mut stuck: Vec<String> = Vec::new();
+  let mut unwritten: Vec<String> = Vec::new();
+  let mut left_as_was: Vec<Vec<u8>> = Vec::new();
   let mut index = ws.load_index();
   let mut placed = Placed::default();
   let mut eols = Eols::of_worktree(&ws.root);
@@ -6026,8 +6093,24 @@ fn restore_noted(
           Some(raw) => store.get(raw)?,
           None => None,
         };
-        placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways)?);
-        done.written += 1;
+        // One that cannot be written (a full disk, an I/O error, a file made immutable) is left as
+        // it was, and the rest are written: what was there before is kept, and the restore says
+        // which it could not write and where the rest went (fifty-first round: it stopped at the
+        // first, and named the state kept of the files it had written over nowhere).
+        match place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways) {
+          Ok(indexed) => {
+            placed.add(path.clone(), indexed);
+            done.written += 1;
+          }
+          Err(e) => {
+            // The index has what it held when it was recorded: given the state's entry and a time
+            // not to trust, the next look reads the file and finds it differs from the state.
+            placed.add(path.clone(), Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+            left_as_was.push(path.clone());
+            ways.forget();
+            unwritten.push(format!("{} ({e})", String::from_utf8_lossy(&path)));
+          }
+        }
       }
       None => {
         // The state gone back to does not have it, so neither does the index: if the file
@@ -6044,10 +6127,14 @@ fn restore_noted(
           done.removed += 1;
         } else {
           stuck.push(String::from_utf8_lossy(&path).into_owned());
+          left_as_was.push(path.clone());
         }
       }
     }
   }
+  // What is left as it was differs from the state, and no writer reported it: the next command
+  // that trusts reported writes is told to look.
+  ws.note(&left_as_was)?;
   // What `nv git` staged of a file written or removed here was staged of a file that is no more
   // (forty-sixth round: a staged removal outlived the restore that put the file back, and the next
   // `git commit -a` removed it). The file as it was is in the state kept.
@@ -6092,6 +6179,15 @@ fn restore_noted(
   // What was on disk is named where the restore went through only in part too (fiftieth round:
   // it exited with a refusal's code, and the state that held a removed file was named nowhere).
   let kept = done.kept.map(|id| format!(" What was on disk before it is kept as {}.", hex(&id))).unwrap_or_default();
+  if !unwritten.is_empty() {
+    return Err(format!(
+      "restored, except that these could not be written and are left as they were: {}{}\n{} files written, {} removed.{kept}",
+      unwritten.join(", "),
+      if stuck.is_empty() { String::new() } else { format!("; and these could not be removed and are still there: {}", stuck.join(", ")) },
+      done.written,
+      done.removed
+    ));
+  }
   if !stuck.is_empty() {
     return Err(format!(
       "restored, except that these could not be removed and are still there: {}\n{} files written, {} removed.{kept}",

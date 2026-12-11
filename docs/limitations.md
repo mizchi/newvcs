@@ -804,6 +804,22 @@
   says so and records; until then `nv status` says that it will be
   (thirty-first round: every one of them was refused, the watcher
   ended, and the advice named a restore that only gave it up).
+- A restore that cannot write a file (a full disk, an I/O error, a file
+  made immutable) writes the rest, leaves that file as it was, and exits 1
+  naming it and the state that keeps what was on disk before. The
+  workspace then stands on the state restored, and the file is a change
+  not yet recorded, which the next look finds (fifty-first round: it
+  stopped at the first such file, exit 2, and named the state kept
+  nowhere). A directory of the workspace that is a mount point of another
+  file system is such a place: nv writes each file in `.nv` and renames it
+  into place, which cannot cross file systems, so nothing under it is
+  written by a restore, a sync or a checkout. Git writes there in place.
+- A look at the files is not one moment. A file removed, or made a
+  directory, while a snapshot looks is taken as gone; one the look found
+  both as a file and as a directory with files in it is looked at again,
+  up to five times, and a snapshot that still finds both records nothing
+  and says so (fifty-first round: a build replacing directories while a
+  snapshot walked).
 
 - Beside Git, a commit of Git's that has a name no tree of nv's may have
   (`.nv` in any case, a path past 1,024 bytes), or stands on one that
