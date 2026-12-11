@@ -177,7 +177,12 @@
   bits in `roots.map` and `git.map` 130 times and `verify` passed 109 of
   them, without a wrong checkout or a wrong id coming of any. A whole
   tree's ready copy is cloned without being read; `nv verify` reads it,
-  and the index kept with it.
+  and the index kept with it. One that differs is taken away, which is the
+  one thing `verify` writes: a ready copy is made again from the store when
+  next needed, and is not the store.
+- A restore lets go of what `nv git` had staged at the paths it writes: the
+  file is the state's after it, and what was staged of the file before is not
+  what is there. What was staged elsewhere stays staged.
 - A file under an `eol` or `text` rule of `.gitattributes` comes back from
   `restore` with the line endings it had when it was recorded, but only
   where it differs from the workspace in what it stores: one whose stored

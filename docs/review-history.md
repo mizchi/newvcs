@@ -6077,3 +6077,61 @@ Beside Git, against a twin driven by plain Git: 396 seeds, 26,815 steps, 1,127 k
   `.gitattributes` was taken away is not read again. `nv status` was level with `git status`
   on 21,000 files under a load of 6 on 4 cores (35.8 ms against 34.4 with hyperfine), where it
   has to stay ahead: within the noise, and to be measured again on a quiet machine.
+
+## The forty-sixth round
+
+Kept to the safe range (`NV_SAFE=1`), on 7e5c0ce, with three random testers, each with an
+oracle of its own.
+
+- **Many writers**, against a model of tokens: 255 seeds, 114,403 commands, 4,671 kills,
+  13,566 pushes (5,243 accepted), 2,670 rounds of concurrent commands.
+  - **What `nv git` had staged was not seen by `--recorded` or `--tracked`.** After
+    `nv git mv a.txt b.txt` (or `git add` of a new file), `nv commit --recorded` or `--tracked`
+    published the removal of `a.txt` and nothing of `b.txt`, and dropped the staging: pushed,
+    the content was gone from the ref. What is staged now counts as reported, for both
+    (`what_nv_git_staged_is_looked_at_by_recorded_and_tracked`).
+  - **A restore left the staging of the files it wrote**, and the next commit published what
+    had been staged before it. A restore now lets go of what was staged at the paths it writes
+    (`a_restore_lets_go_of_what_was_staged_of_the_files_it_writes`).
+  - **`mark --recorded` after a sync that clashed left out the files the sync wrote with both
+    versions.** A sync now reports them as written
+    (`a_mark_recorded_after_a_sync_that_clashed_has_what_the_sync_wrote`).
+  - Not explained, and not made again by two scripts of 60 to 80 kills of syncs each: after a concurrent sync was
+    killed, a file held only its first line (seed 223). It is in the TODO.
+- **Beside Git**, against a twin driven by plain Git: about 850 seeds, 64,000 steps, 1,450
+  kills of nv and 110 of Git.
+  - **A state recorded while a rule converted line endings, restored after the rule was gone,
+    gave back other bytes.** Where the safe range is on, a workspace now notes
+    (`.nv/converted-once`) that it recorded under a conversion, and its restores are refused
+    from then on.
+  - **Rules in the user's attributes file (`core.attributesFile`, or the default under
+    `$XDG_CONFIG_HOME`) and in the `.gitattributes` of directories below the top were not seen**
+    by the refusal; nor were `working-tree-encoding`, `filter` and `ident`. They are now
+    (`a_restore_where_line_endings_are_or_were_converted_is_outside_the_safe_range`).
+- **Snapshots and restores**, against a model of states: 2,106 seeds, about 163,000 steps;
+  scripts that killed 750 restores, 1,700 checkouts, and made 40 forks during restores.
+  - **A restore killed while it made a link of a directory could not be finished**: the next
+    restore found the link in its way and refused, about a third of the time in trees with many
+    such changes. A link the restore itself made, at the path and pointing where the state says,
+    is now taken as written
+    (`a_restore_that_made_a_link_of_a_directory_is_finished_and_looks_at_links_not_through_them`).
+  - **Looking for untracked files in a restore's way went on through a link** to the directory
+    beyond it, outside the workspace. It now stops at the first parent that is not a directory
+    (the same test).
+  - **A fork made during a restore logged the other state**: its files were one state, its log's
+    `fork <id>` the state before or after. The fork read where the workspace stood before it had
+    the workspace's lock; it reads it with the lock now
+    (`a_fork_made_while_a_restore_runs_logs_the_state_it_copied`).
+  - **A ready tree of the store had some of its files.** The store keeps the newest two whole
+    trees ready to clone, and removed an older one where it stood: killed half-way, the tree
+    stayed under its name with its index, and every checkout of it after had some of its files
+    (2,536 of 3,000, once in 85 kills of a script with the old build; none in 60 with the new,
+    which is too few to tell the two apart: the kill point is what the test fixes).
+    A tree is now taken away by moving its index aside, then the tree, and only then removing
+    them; a checkout checks after its clone that the tree it cloned is still there, the same
+    directory with its index, and builds it again if not
+    (`a_checkout_after_a_ready_tree_was_retired_half_way_is_whole`). The trees were also kept
+    by the wrong time: a tree cloned from another had that one's, so the one taken away was not
+    the oldest. A tree has the time it was built now.
+- A push with nothing to send that only caught up is undone as a sync, with `before-sync`
+  (`a_push_with_nothing_to_send_that_caught_up_is_undone_as_a_sync`).

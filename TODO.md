@@ -1,5 +1,16 @@
 # TODO
 
+## From the forty-sixth round
+
+- [ ] Seen once, not made again in two scripts of 60 to 80 kills each (seed 223 of the many-writers tester): after a
+  concurrent `nv sync` was killed, `s0.txt` held only its first line. The edit made then and
+  the finishing sync left the ref's and the workspace's own lines out of the file; `restore
+  before-sync` gave back the file from before the kill, and the edit only under `before-undo`.
+  A sync writes merged files whole (through `.nv/writing` and a rename), so how the file came
+  to have one line is not known.
+- [ ] `git rm --cached` of a file that a rule also ignores: `nv status` and the states nv
+  records said different things of it (beside Git, minor).
+
 ## From the forty-fourth round
 
 - [ ] Wording: an `nv commit` beside Git that loses to a slow `git commit` of a person's ends

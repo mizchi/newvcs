@@ -138,3 +138,34 @@ fn a_restore_where_line_endings_are_converted_is_outside_the_safe_range() {
   assert!(ok(&dir, "cat app/src/main.rs").ends_with("two"));
   ok(&dir, "cd app && printf '*.png -text\\n' > .gitattributes && NV_SAFE=1 $NV restore . base >/dev/null");
 }
+
+/// Line endings converted by rules the range had not looked at (forty-sixth round): the user's
+/// own attributes file, the one `core.attributesFile` names, a `.gitattributes` below the top, and
+/// `working-tree-encoding` and filters, which convert as surely. And a state recorded while the
+/// files were converted, gone back to once nothing converts any more: what it noted of them was
+/// as the rules then wrote them, and comes back as they are now (CRLF made LF).
+#[test]
+fn a_restore_where_line_endings_are_or_were_converted_is_outside_the_safe_range() {
+  let dir = store("eol-elsewhere");
+  ok(&dir, "cd app && $NV adopt . >/dev/null && echo two >> src/main.rs && NV_SAFE=1 $NV mark . two >/dev/null");
+  ok(&dir, "mkdir -p config/git && printf '* text=auto\\n' > config/git/attributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "rm config/git/attributes && printf '* text=auto\\n' > attrs && cd app && git config core.attributesFile ../attrs");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && git config --unset core.attributesFile && printf '*.rs text eol=crlf\\n' > src/.gitattributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && printf '*.u16 working-tree-encoding=UTF-16LE\\n' > src/.gitattributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && printf '*.rs filter=lfs\\n' > src/.gitattributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && rm src/.gitattributes && NV_SAFE=1 $NV restore . base >/dev/null");
+  assert_eq!(ok(&dir, "cat app/src/main.rs"), "m");
+
+  // Recorded under a conversion, gone back to without it.
+  let dir = store("eol-was");
+  ok(&dir, "cd app && printf 'one\\r\\ntwo\\r\\n' > f.txt && git add f.txt && git commit -qm crlf && git config core.autocrlf true");
+  ok(&dir, "cd app && rm f.txt && git checkout -- f.txt && $NV adopt . >/dev/null && NV_SAFE=1 $NV mark . m >/dev/null");
+  ok(&dir, "cd app && git config --unset core.autocrlf && echo changed > f.txt");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . m");
+  assert_eq!(ok(&dir, "cat app/f.txt"), "changed");
+}

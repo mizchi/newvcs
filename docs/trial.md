@@ -36,15 +36,18 @@ A command refused is refused with exit 2, "is outside the safe range", and nothi
 | --- | --- |
 | A clone or checkout of some directories of the tree (a view), and `commit`, `sync`, `push`, `publish`, `rebuild`, `restore` in a view made before | the forty-third and forty-fourth rounds lost work there: a line of `nv.links` dropped at a sync |
 | `nv link`, `nv unlink`, `nv links --update` | the same rounds: a directory left on the ref with its line gone, a link's commit forgotten |
-| `nv restore` (`before-sync` and `pushed` included) where line endings are converted: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol` or `crlf` rule in the `.gitattributes` at the top or in `.git/info/attributes` | the forty-fourth and forty-fifth rounds found states that gave back other line endings than the disk had (CRLF made LF). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`) |
+| `nv restore` (`before-sync` and `pushed` included) where line endings are converted, or were when something was recorded: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol`, `crlf`, `working-tree-encoding`, `filter` or `ident` rule in any attributes file Git reads (the `.gitattributes` of any directory the index has, `.git/info/attributes`, the user's and the system's) | the forty-fourth to forty-sixth rounds found states that gave back other bytes than the disk had (CRLF made LF; a state recorded under a rule and restored after the rule was gone). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`). A workspace notes, in `.nv/converted-once`, that it recorded something while the configuration or a rule at the top converted; from then on its restores are refused |
 | `nv fork` of a workspace with commits not pushed | the fork and its parent then share commits that either can make again (`rebuild`); a removal the other made on top of them was lost (forty-fourth round). Push first, then fork |
 
 What those rounds found is fixed, each with a test. The range stays where it is until the
 reviews have gone over it again with nothing found.
 
 What is not refused, and is outside the range all the same: `nv git` in a view made before
-the range was turned on, and a restore where only a `.gitattributes` below the top converts
-line endings.
+the range was turned on, and a restore in a workspace where only a `.gitattributes` below the
+top converted line endings when something was recorded, and no longer does (the note is
+written from the top rules and the configuration; a rule below the top is looked at only when
+the restore runs). The note is written only with the range on: a workspace that recorded
+before it was turned on is not known to have converted.
 
 ## How far it has been tried
 
@@ -53,8 +56,11 @@ commits made again; the forty-fourth found views and links losing lines of `nv.l
 losing a removal, and a restore that kept a file's line endings in name only. All of it is
 fixed. The forty-fifth, the first kept to the range, found one more state that gave back LF
 for CRLF, beside Git with `core.autocrlf=true`; it is fixed, and going back where line endings
-are converted is now outside the range. The count of rounds in a row with nothing lost starts
-again from the forty-sixth.
+are converted is now outside the range. The forty-sixth found, inside the range, staging of
+`nv git` that `--recorded` did not see, a state recorded under a conversion rule and restored
+after the rule was gone, a ready tree of the store left with some of its files by a kill, and a
+killed restore that could not be finished; all of it is fixed, and the count starts again from
+the forty-seventh.
 
 Inside the range, the last random testers ran, among others:
 

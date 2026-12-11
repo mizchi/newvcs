@@ -9935,3 +9935,40 @@ fn a_push_with_nothing_to_send_that_caught_up_is_undone_as_a_sync() {
   bob("$NV sync . >/dev/null 2>&1 && $NV restore . before-undo >/dev/null");
   assert_eq!(bob("cat f.txt g.txt"), "two\nmine\n", "and comes back");
 }
+
+/// A sync that leaves a file holding both versions writes it, and nobody reported that write: a
+/// look given `--recorded` after it took the file for what the index had, and a mark said to
+/// record what was on disk named a state without the writer's side (forty-sixth round). What a
+/// sync leaves differing from the index is reported by the sync itself.
+#[test]
+fn a_mark_recorded_after_a_sync_that_clashed_has_what_the_sync_wrote() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-mark-after-clash");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/mark-clash-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf '1\n2\n3\n4\n5\n6\n' > f && git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD a >/dev/null && {nv} remote a {url} main
+      (cd a && {nv} push . >/dev/null) && {nv} fork a b >/dev/null
+      (cd a && printf '1\n2a\n3\n4\n5\n6\n' > f && {nv} commit . a >/dev/null && {nv} push . >/dev/null)
+      cd b && printf '1\n2b\n3\n4\n5\n6b\n' > f && {nv} commit . b >/dev/null && {{ {nv} sync . >/dev/null 2>&1 || true; }}
+      "##
+    ),
+  );
+  let b = |script: &str| sh(&root.join("b"), &script.replace("$NV", nv));
+  let synced = b("cat f");
+  assert!(synced.contains("<<<<<<<") && synced.contains("6b"), "{synced}");
+  b("$NV mark . green --recorded >/dev/null");
+  assert_eq!(b("$NV since . green"), "", "the mark is what is on disk");
+  b("printf 'other\\n' > g && $NV record . g && $NV restore . green >/dev/null");
+  assert_eq!(b("cat f"), synced, "going back to the mark gives back what the sync wrote");
+}

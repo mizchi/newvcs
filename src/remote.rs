@@ -4571,6 +4571,10 @@ compared
   }
   crate::limits::die_at("arrive-written");
   done.conflicts.sort();
+  // A file left with both versions is a write of the sync's own that nobody reported: noted, for
+  // a look that trusts reported writes to read it (forty-sixth round: a mark given `--recorded`
+  // took it for the commit's, and going back to the mark wrote the ref's version over it).
+  ws.note(&done.conflicts.iter().map(|path| path.as_bytes().to_vec()).collect::<Vec<_>>())?;
   workspace::set_unsettled(ws, &done.conflicts, &given)?;
   if !done.conflicts.is_empty() {
     // What the files were settled against is named by Git's ids: what Git does not have of

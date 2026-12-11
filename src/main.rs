@@ -419,6 +419,22 @@ fn warn_outside(ws: &Workspace) {
 
 /// Where the safe range is on, the commands outside it are refused here, before anything is
 /// opened for writing (`newvcs::safe`).
+/// In the safe range, a command that records what is on disk notes it was run where files are
+/// converted: a state it records may hold them as the rules wrote them, and going back to it is
+/// refused from then on, the rules gone or not. Only the top's rules are looked at here, which
+/// costs nothing in the size of the tree.
+fn note_converted(command: &str, dir: &str) -> Result<()> {
+  if matches!(command, "sync" | "push" | "publish" | "rebuild") || !newvcs::safe::on()? {
+    return Ok(());
+  }
+  let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
+  let note = ws.root.join(".nv").join(newvcs::eol::CONVERTED_ONCE);
+  if !note.exists() && newvcs::eol::converted_somewhere(&ws.root, false) {
+    newvcs::write_whole(&note, b"")?;
+  }
+  Ok(())
+}
+
 fn outside_the_safe_range(args: &[String]) -> Result<()> {
   let given = |i: usize| args.get(i).map(String::as_str);
   let view = |from: usize| args.iter().skip(from).any(|a| !a.starts_with("--"));
@@ -433,15 +449,23 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
       if newvcs::safe::on()? && Workspace::open(Path::new(dir)).is_ok_and(|ws| !ws.prefixes.is_empty()) {
         return newvcs::safe::refuse(&format!("`nv {command}` in a workspace of some directories of the tree (a view)"));
       }
-      // Going back where line endings are converted: the forty-fourth and forty-fifth rounds
-      // found states that gave back other line endings than the disk had.
-      if command == "restore" && newvcs::safe::on()? && newvcs::eol::converted_somewhere(Path::new(dir)) {
-        return newvcs::safe::refuse(
-          "`nv restore` where line endings are converted (`core.autocrlf`, or a `text`, `eol` or `crlf` rule in `.gitattributes`)",
-        );
+      // Going back where line endings are converted, or were when something was recorded: the
+      // forty-fourth to forty-sixth rounds found states that gave back other line endings than
+      // the disk had.
+      if command == "restore" && newvcs::safe::on()? {
+        let once = Workspace::open(Path::new(dir)).is_ok_and(|ws| ws.root.join(".nv").join(newvcs::eol::CONVERTED_ONCE).exists());
+        if once || newvcs::eol::converted_somewhere(Path::new(dir), true) {
+          return newvcs::safe::refuse(
+            "`nv restore` where line endings are converted, or were when something was recorded (`core.autocrlf`, or a `text`, `eol`, `crlf`, `working-tree-encoding` or `filter` rule in any attributes file)",
+          );
+        }
       }
-      Ok(())
+      note_converted(command, dir)
     }
+    Some(command @ ("snapshot" | "mark" | "record" | "hook")) => match given(1) {
+      Some(dir) if newvcs::safe::on()? => note_converted(command, dir),
+      _ => Ok(()),
+    },
     // Commits not pushed would be the fork's and the parent's both, and either could make them
     // again: the forty-fourth round lost a removal that way.
     Some("fork") => {

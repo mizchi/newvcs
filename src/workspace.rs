@@ -1458,8 +1458,11 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
         continue;
       }
       all_plain = false;
+      // Whatever stands here, file or link, nothing below it is in the workspace: what a link
+      // leads to is not looked at (forty-sixth round: a file of that name in a directory outside
+      // was taken for one in the way).
       if leaving.contains(&Names::fold(parent)) || tracked(store, parent)? {
-        continue;
+        break;
       }
       // A link standing where the commit left has a directory is that directory replaced: to a
       // hard reset, which puts the directory back as Git does, it makes way (and is recorded
@@ -1472,6 +1475,7 @@ fn untracked_in_the_way(store: &mut Store, root: &Path, from: Option<Id>, change
       if !(links_make_way && meta.file_type().is_symlink() && was_dir) {
         found.insert(String::from_utf8_lossy(parent).into_owned());
       }
+      break;
     }
     // The file itself, where the commit left has none of that name. (Seen through a link, it is
     // not in the workspace at all: the link is what stands there.)
@@ -1621,8 +1625,7 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
     let index_differs = listed.len() != expected.len()
       || listed.iter().zip(&expected).any(|((path, known), (wanted, file))| path != wanted || known.entry != *file);
     if differs || index_differs {
-      let _ = std::fs::remove_dir_all(&dir);
-      let _ = std::fs::remove_dir_all(trees.join(format!("{}.meta", hex(&root))));
+      retire_tree(&trees, &hex(&root));
       wrong.push(format!("{}: the ready copy of this tree had a file with other bytes, and was removed", dir.display()));
     }
   }
@@ -1631,6 +1634,39 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
 
 /// Whole trees kept in the store, ready to be cloned.
 const TREES_KEPT: usize = 2;
+
+/// Take the store's ready copy of a tree out of use, and away. The index that goes with it is
+/// moved aside first, then the tree, and only what is aside is removed: a tree with no index is
+/// never cloned, so a kill at any point leaves no copy with some of its files under its name, and a
+/// checkout that chose it before finds, after its clone, that it is not there (forty-sixth round:
+/// removed where it stood, a tree killed half-way stayed, with its index, and every checkout of it
+/// after had some of its files).
+fn retire_tree(trees: &Path, name: &str) {
+  let me = std::process::id();
+  let (tree, meta) = (trees.join(name), trees.join(format!("{name}.meta")));
+  let (tree_aside, meta_aside) = (trees.join(format!("{name}.gone.tmp{me}")), trees.join(format!("{name}.meta.gone.tmp{me}")));
+  let _ = (std::fs::remove_dir_all(&tree_aside), std::fs::remove_dir_all(&meta_aside));
+  if std::fs::rename(&meta, &meta_aside).is_err() && std::fs::symlink_metadata(&meta).is_ok() {
+    return;
+  }
+  crate::limits::die_at("tree-retiring");
+  if std::fs::rename(&tree, &tree_aside).is_ok() {
+    let _ = std::fs::remove_dir_all(&tree_aside);
+  }
+  let _ = std::fs::remove_dir_all(&meta_aside);
+}
+
+/// Which directory is at `path`, to tell, after it was cloned, that it was there all along.
+fn which_dir(path: &Path) -> Option<(u64, u64)> {
+  use std::os::unix::fs::MetadataExt;
+  std::fs::symlink_metadata(path).ok().filter(|meta| meta.is_dir()).map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Whether the ready tree at `tree`, which was `was` before it was cloned, is still that tree with
+/// its index: if it was taken away meanwhile, the clone may have some of its files.
+fn still_ready(tree: &Path, meta: &Path, was: Option<(u64, u64)>) -> bool {
+  was.is_some() && which_dir(tree) == was && meta.join("index").is_file()
+}
 
 /// The store's own copy of the tree `root`, complete on disk, and the index
 /// that goes with it: `(tree, directory holding the index, files written)`.
@@ -1646,6 +1682,11 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   let (tree, meta) = (trees.join(hex(&root)), trees.join(format!("{}.meta", hex(&root))));
   if tree.is_dir() && meta.join("index").exists() {
     return Ok((tree, meta, 0));
+  }
+  // A tree there without its index is one whose retiring was cut short: away with it first, or
+  // the one built here would not take its place.
+  if std::fs::symlink_metadata(&tree).is_ok() {
+    retire_tree(&trees, &hex(&root));
   }
   // The trees there are, newest first. And what a command killed while it built one left
   // under its own name (`<id>.tmp<pid>`, `<id>.meta.tmp<pid>`): removed here, where the next
@@ -1678,7 +1719,14 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
     // Past a point, writing afresh is cheaper than cloning and undoing. And a change of
     // line-ending rules changes files that did not change: then too, afresh.
     if changes.len() <= entries.len() / 2 + 64 && !changes.iter().any(|(path, _)| is_attributes(path)) {
-      clone_tree(&trees.join(hex(&from)), &tree_tmp).map_err(|e| fail("clone into", &tree_tmp, e))?;
+      let (from_tree, from_meta) = (trees.join(hex(&from)), trees.join(format!("{}.meta", hex(&from))));
+      let was = which_dir(&from_tree);
+      // Taken away while it was cloned, it is not built on: the tree is written afresh.
+      built = clone_tree(&from_tree, &tree_tmp).is_ok() && still_ready(&from_tree, &from_meta, was);
+    }
+    if !built {
+      let _ = std::fs::remove_dir_all(&tree_tmp);
+    } else {
       let mut eols = Eols::of_worktree(&tree_tmp);
       // What goes, first: a file may be written where a directory of files that go stood.
       for (path, entry) in &removals_first(changes.clone()) {
@@ -1698,7 +1746,6 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
         }
       }
       Index::create(&meta_tmp, entries.into_iter().collect())?;
-      built = true;
     }
   }
   if !built {
@@ -1743,6 +1790,10 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   }
   // (For a test to have the command killed here, with the tree built and under no name but its own.)
   crate::limits::pause_at("tree-built");
+  // The trees are kept newest first by the time of their directory, which a tree cloned from
+  // another has from that one: it is made the time the tree was built (forty-sixth round: the
+  // tree just built, or the one a checkout was about to clone, was the one taken away).
+  let _ = std::fs::File::open(&tree_tmp).and_then(|dir| dir.set_modified(std::time::SystemTime::now()));
   // Into place under its name. If another process got there first, its tree is as good.
   if std::fs::rename(&tree_tmp, &tree).is_ok() {
     let _ = std::fs::remove_dir_all(&meta);
@@ -1753,8 +1804,7 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
   // Keep the newest few. A tree shares its blocks with the workspaces cloned
   // from it, so what an old one holds on to is mostly names.
   for (_, id) in others.iter().skip(TREES_KEPT - 1) {
-    let _ = std::fs::remove_dir_all(trees.join(hex(id)));
-    let _ = std::fs::remove_dir_all(trees.join(format!("{}.meta", hex(id))));
+    retire_tree(&trees, &hex(id));
   }
   Ok((tree, meta, written))
 }
@@ -1868,7 +1918,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     finishing = stopped_here()?;
   }
   if let (true, true, Some(root)) = (prefixes.is_empty(), vacant, root_of(store, &commit)?) {
-    let (tree, meta, written) = whole_tree(store, root)?;
+    let (mut tree, mut meta, written) = whole_tree(store, root)?;
     // The clone is made in a directory of this process's own beside the target, and put in the
     // target's place whole, with a note of the checkout in it: a kill leaves no directory, an
     // empty one, or one that says what it is, and not some of the files with nothing of nv's
@@ -1924,22 +1974,42 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     let making = beside.join("files");
     std::fs::create_dir(&beside).map_err(|e| fail("create", &beside, e))?;
     std::fs::write(beside.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &beside.join(CHECKING_OUT), e))?;
-    let placed = clone_tree(&tree, &making).map_err(|e| fail("clone into", &making, e)).and_then(|()| {
+    // The store's copy is cloned, and is then still the copy it was, with its index: one taken
+    // away while it was cloned may have given some of its files, and is chosen again.
+    let mut listed = Err("the store's copy of the tree was taken away each time it was cloned".to_string());
+    for _ in 0..3 {
+      let was = which_dir(&tree);
+      crate::limits::pause_at("tree-chosen");
+      let cloned = clone_tree(&tree, &making);
+      let entries = Index::open(&meta).entries();
+      if still_ready(&tree, &meta, was) {
+        listed = cloned.map(|()| entries).map_err(|e| fail("clone into", &making, e));
+        break;
+      }
+      let _ = std::fs::remove_dir_all(&making);
+      match whole_tree(store, root) {
+        Ok((again, its_meta, _)) => (tree, meta) = (again, its_meta),
+        Err(e) => {
+          listed = Err(e);
+          break;
+        }
+      }
+    }
+    let placed = listed.and_then(|entries| {
       let noted = making.join(META);
       std::fs::create_dir_all(&noted).map_err(|e| fail("create", &noted, e))?;
       held = Some(lock(&making)?);
       std::fs::write(noted.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &noted.join(CHECKING_OUT), e))?;
       let _ = std::fs::remove_dir(target);
-      std::fs::rename(&making, target).map_err(|e| fail("put the files at", target, e))
+      std::fs::rename(&making, target).map_err(|e| fail("put the files at", target, e)).map(|()| entries)
     });
     clear(&beside);
-    placed?;
+    let entries = placed?;
     crate::limits::die_at("checkout-placed");
     // The clone keeps each file's time, so the tree's index describes the
     // workspace too. Only the times of files written a moment ago are not
     // taken on trust, and those there are only in a tree just built.
     let now = now_nanos();
-    let entries = Index::open(&meta).entries();
     Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, now))).collect())?;
     note_here(target)?;
     let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
@@ -2691,6 +2761,19 @@ impl Walk<'_> {
   }
 }
 
+/// The paths a look that trusts what it was told looks at: those reported, and those `nv git`
+/// staged apart from the last commit.
+fn reported_or_staged(ws: &Workspace) -> Vec<Vec<u8>> {
+  let mut paths = ws.recorded();
+  let staged = staged_paths(&ws.root);
+  if !staged.is_empty() {
+    paths.extend(staged);
+    paths.sort();
+    paths.dedup();
+  }
+  paths
+}
+
 /// How the workspace differs from the commit it was last recorded as.
 ///
 /// A file whose time the index could not trust is read once; if it is what
@@ -2701,12 +2784,15 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
     Look::Everywhere => status_at(ws, false, &[Vec::new()]),
     // What the index knows, and besides it what was reported: a file recorded once and since made
     // "not tracked" again (by a look that shows snapshots as changes) is among the reported.
-    Look::Tracked => status_at(ws, true, &ws.recorded()),
+    // So is what `nv git` staged (`add`, `mv`, `rm`): a write nobody reported, which a walk
+    // would find (forty-sixth round: a rename staged was committed as its removal alone, and the
+    // staging thrown away).
+    Look::Tracked => status_at(ws, true, &reported_or_staged(ws)),
     Look::Recorded => {
       let index = ws.load_index();
       let mut rules = crate::ignore::Checker::new(&ws.root);
       let mut todo = Vec::new();
-      let reported = ws.recorded();
+      let reported = reported_or_staged(ws);
       // A change to the rules of what is left out changes which files there are to record, anywhere
       // below it: no list of reported paths says which, so every file is looked at.
       if reported.iter().any(|path| path.rsplit(|&b| b == b'/').next().is_some_and(|name| name == b".gitignore"))
@@ -5412,12 +5498,15 @@ fn restore_noted(
         Some(root) => crate::manifest::lookup(store, root, &rel)?,
         None => None,
       };
-      let same = recorded.is_some_and(|entry| {
+      let is = |entry: Entry| {
         std::fs::symlink_metadata(&link).is_ok_and(|meta| {
           read_content(&link, &meta).is_ok_and(|(mode, bytes)| mode == entry.mode && object_id(Kind::Blob, &bytes) == entry.id)
         })
-      });
-      if !same {
+      };
+      // Finishing one cut short, the link the state gone to has there is one the restore wrote
+      // (forty-sixth round: refused as never recorded, the restore could never be finished).
+      let written = resuming && entry.is_none() && to.map_or(Ok(None), |to| crate::manifest::lookup(store, to, &rel))?.is_some_and(is);
+      if !recorded.is_some_and(is) && !written {
         blocking.push(String::from_utf8_lossy(&rel).into_owned());
       }
       continue;
@@ -5741,6 +5830,10 @@ fn restore_noted(
       }
     }
   }
+  // What `nv git` staged of a file written or removed here was staged of a file that is no more
+  // (forty-sixth round: a staged removal outlived the restore that put the file back, and the next
+  // `git commit -a` removed it). The file as it was is in the state kept.
+  let_go_of_staging(ws, &written)?;
   if undo.is_some() {
     crate::limits::die_at("undo-written");
   } else {
@@ -6767,6 +6860,22 @@ pub fn settled_uncommitted(store: &mut Store, ws: &Workspace) -> Result<Vec<Stri
     out.push(String::from_utf8_lossy(&path).into_owned());
   }
   Ok(out)
+}
+
+/// What `nv git` staged of `paths` is no longer staged.
+fn let_go_of_staging(ws: &Workspace, paths: &[Vec<u8>]) -> Result<()> {
+  let file = ws.root.join(META).join("git-staged");
+  let Ok(text) = std::fs::read_to_string(&file) else { return Ok(()) };
+  let gone: std::collections::HashSet<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+  let kept: String = text
+    .lines()
+    .filter(|line| line.split(' ').next().and_then(unhex).is_none_or(|path| !gone.contains(path.as_slice())))
+    .map(|line| format!("{line}\n"))
+    .collect();
+  if kept != text {
+    crate::write_whole(&file, kept)?;
+  }
+  Ok(())
 }
 
 /// The paths `nv git add` (or `rm`) staged apart from what the last commit has.
@@ -8504,9 +8613,15 @@ const FORKING: &str = "forking";
 fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
   // The index goes along with the files. It is brought up to date first, with nobody else at the
   // workspace: an edit the index has not seen would otherwise be, in the fork, an edit nobody can see.
-  let differing = {
+  // Where the workspace stands is read with the lock held, as the files are copied: a restore that
+  // ran before it was taken would otherwise leave the fork's log naming a state its files are not
+  // (forty-sixth round).
+  let (differing, head) = {
+    crate::limits::pause_at("fork-opened");
     let _lock = lock(from)?;
-    let (found, _) = status(&Workspace::open(from)?, Look::Everywhere)?;
+    let now = Workspace::open(from)?;
+    let head = now.head;
+    let (found, _) = status(&now, Look::Everywhere)?;
     crate::limits::pause_at("fork-looked");
     // A store inside the workspace is not copied with it byte for byte where it need not be.
     #[cfg(target_os = "linux")]
@@ -8532,7 +8647,7 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     // changed, by the original's file system, is what says so; looked at once more, now.
     let mut moved = changed_since_looked(&Workspace::open(from)?);
     moved.extend(found.into_iter().map(|(path, _, _)| path));
-    moved
+    (moved, head)
   };
   // The watcher of the workspace forked from is not the fork's, nor is one meant to run there
   // (seventeenth round: a fresh fork said its watcher was not running).
@@ -8558,7 +8673,7 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     index.save()?;
   }
   // Where the fork's own log begins: what the parent pushed before it is not the fork's.
-  log_at(to, "fork", &[opened.head.unwrap_or([0; 32])])?;
+  log_at(to, "fork", &[head.unwrap_or([0; 32])])?;
   // The note of which directory the index is about, written last and saying "a copy": every file
   // of the fork changed, to the file system, before this did, and one that changes later is an edit.
   crate::write_whole(&to.join(META).join("index.root"), FORKED)
