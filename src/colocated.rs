@@ -185,10 +185,18 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   Ok(false)
 }
 
-/// Beside Git, what Git is in the middle of and has to finish itself, if anything: a merge, a
-/// rebase, a cherry-pick that stopped.
-pub fn stopped_in(root: &Path) -> Option<&'static str> {
-  if shared(root) { busy(root) } else { None }
+/// Beside Git, work Git brought into the files that its next commit is to hold and nv's states do
+/// not: what it is in the middle of, a squash merge (stopped or not, it leaves no MERGE_HEAD), or a
+/// conflict its index holds unsettled (a `cherry-pick -n`, a `stash pop`). Read once by a restore,
+/// which would write that work away and have the next commit undo it (forty-ninth round).
+pub fn bringing_in(root: &Path) -> Option<&'static str> {
+  if !shared(root) {
+    return None;
+  }
+  busy(root).or_else(|| root.join(".git").join("SQUASH_MSG").exists().then_some("a squash merge")).or_else(|| {
+    let index = gix_index::File::at(root.join(".git").join("index"), gix_index::hash::Kind::Sha1, false, Default::default()).ok()?;
+    index.entries().iter().any(|entry| entry.stage_raw() != 0).then_some("a conflict its index holds unsettled")
+  })
 }
 
 /// Whether Git is in the middle of something it has to finish itself.
@@ -1489,8 +1497,16 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       if ws.head != id {
         let (from, to) = (root_of(store, ws.head)?, root_of(store, id)?);
         let index = ws.load_index();
-        for (path, _) in crate::manifest::diff(store, from, to)? {
-          if workspace::still_as_indexed(ws, &index, &path) {
+        let differ: Vec<_> =
+          crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| workspace::still_as_indexed(ws, &index, path)).collect();
+        // One Git's commit does not have and its index does not either (`git rm --cached` and a
+        // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
+        // takes it for one too, and publishes it no more (forty-ninth round: the next `nv commit`
+        // put it back in Git).
+        let gone: Vec<Vec<u8>> = differ.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path.clone()).collect();
+        let staged = in_gits_index(&root, &gone)?;
+        for (path, entry) in differ {
+          if entry.is_some() || staged.contains(&path) {
             let _ = ws.record(&path);
           }
         }

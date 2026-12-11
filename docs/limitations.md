@@ -128,6 +128,11 @@
   writer's directory or link stands, on top of what arrived, and is shown as a change not
   committed; the sync does not name it, and a commit of it takes the ref's change to the file
   with the file.
+- A sync rebases a series of commits by what each changed, and the ref's change to a file
+  meets the series' result for it. A commit that edited a file, followed by one that removed it,
+  where the ref removed it too, gives no conflict: the edit is in no commit of the ref (it is in
+  the workspace's log). Where a commit's own version of a file the sync held out does not merge
+  clean with what settled it, that commit is joined with the next, under both messages.
 - A sync sees a move only where the file kept its content. A file the ref moved and edited in
   one commit, where a commit here removed it, is taken as the ref's removal and a new file: the
   sync goes on, the file under its new name, where Git's rebase stops on a rename/delete. The
@@ -1357,3 +1362,14 @@
   (`git read-tree HEAD`), Git sees the file as changed and nv does not
   (forty-fifth round).
 
+## Teams (mizchi/newvcs#98)
+
+- A checker clones the whole source ref for each check: the cost is a
+  clone's, not a checkout of one commit from a store already there.
+- The policy's commands run as the checker's user in the clean checkout,
+  with nothing more between them and the machine than any condition of
+  `nv.toml` has. Approving a policy is trusting its commands.
+- `nv team follow` can give an event twice after a kill (never none); the
+  event's number tells the two apart.
+- Scope declarations of what a worker is changing, and their expiry, are
+  not there.

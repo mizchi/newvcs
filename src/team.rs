@@ -1,0 +1,308 @@
+//! A team's commands (mizchi/newvcs#98): workers push to one ref, a supervisor pins a commit of it
+//! as a candidate for another ref that only promotion moves, a checker runs the checks of an
+//! approved policy on that very commit in a clean checkout, and the supervisor promotes it. The
+//! server decides; these commands ask it, and the checker's is the one that does work here.
+
+use crate::checks::{self, Outcome};
+use crate::remote::{self, repository};
+use crate::store::{Kind, Store};
+use crate::{Result, hex};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The id of a check policy: the id of the content of the file the checks are read from, as the
+/// store names a file. A checker takes the policy from the target's tip the candidate expects,
+/// and holds its id to the one the candidate was pinned with.
+pub fn policy_of(bytes: &[u8]) -> String {
+  hex(&crate::store::object_id(Kind::Blob, bytes))
+}
+
+fn answered(what: &str, status: u16, answer: &[u8]) -> Result<serde_json::Value> {
+  let said: serde_json::Value = serde_json::from_slice(answer).unwrap_or(serde_json::Value::Null);
+  if status == 200 {
+    return Ok(said);
+  }
+  let why =
+    said["error"].as_str().map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&answer[..answer.len().min(200)]).into_owned());
+  Err(format!("{what} ({status}): {why}"))
+}
+
+fn id64(id: &str, what: &str) -> Result<()> {
+  if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    return Ok(());
+  }
+  Err(format!("{what} is an id of 64 lowercase hex digits, not `{id}`"))
+}
+
+fn number(n: &str) -> Result<u64> {
+  n.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("a candidate is named by its number, not `{n}`"))
+}
+
+/// Put a ref under the rule that only promotion moves it, or take the rule away (`none`).
+pub fn rule(url: &str, name: &str, rule: &str) -> Result<()> {
+  let at = repository(url)?;
+  let (status, answer) = match rule {
+    "promoted" => remote::send(("POST", &format!("{at}/rule/{name}?rule=promoted")), Some(b""))?,
+    "none" => remote::send(("DELETE", &format!("{at}/rule/{name}")), None)?,
+    _ => return Err(format!("a ref is under the rule `promoted`, or `none`, not `{rule}`")),
+  };
+  if status == 204 {
+    return Ok(());
+  }
+  answered("the server set no rule", status, &answer).map(|_| ())
+}
+
+/// Approve a policy by its id, or take the approval back: every candidate pinned under it is
+/// stale from then on.
+pub fn approve(url: &str, policy: &str, approved: bool) -> Result<()> {
+  let at = repository(url)?;
+  id64(policy, "a policy")?;
+  let (status, answer) = if approved {
+    remote::send(("POST", &format!("{at}/policy/{policy}")), Some(b""))?
+  } else {
+    remote::send(("DELETE", &format!("{at}/policy/{policy}")), None)?
+  };
+  if status == 204 {
+    return Ok(());
+  }
+  answered(if approved { "the server approved nothing" } else { "the server took nothing back" }, status, &answer).map(|_| ())
+}
+
+/// Where a ref of the server stands: its tip's id, or `None` where it does not exist.
+fn tip(at: &str, name: &str) -> Result<Option<String>> {
+  let (status, answer) = remote::send(("GET", &format!("{at}/refs/{name}")), None)?;
+  if status == 404 {
+    return Ok(None);
+  }
+  let head = answered(&format!("the server did not say where `{name}` is"), status, &answer)?;
+  Ok(head["tip"].as_str().map(str::to_string))
+}
+
+/// Pin a commit of `from` (its tip, unless one is named) as a candidate for `target`, which is
+/// expected to stay where it is now until the candidate is promoted, to pass the checks of
+/// `policy`. The answer is the candidate's number. A later push to `from` is not this candidate.
+pub fn pin(url: &str, target: &str, from: &str, policy: &str, commit: Option<&str>) -> Result<(u64, String, String)> {
+  let at = repository(url)?;
+  id64(policy, "a policy")?;
+  let expect = tip(&at, target)?.ok_or_else(|| format!("`{target}` is not a ref of {at}: a candidate is pinned for a ref that exists"))?;
+  let commit = match commit {
+    Some(commit) => {
+      id64(commit, "a commit")?;
+      commit.to_string()
+    }
+    None => tip(&at, from)?.ok_or_else(|| format!("`{from}` is not a ref of {at}"))?,
+  };
+  let query = format!("{at}/pin/{target}?from={from}&commit={commit}&expect={expect}&policy={policy}");
+  let (status, answer) = remote::send(("POST", &query), Some(b""))?;
+  let pinned = answered("the server pinned nothing", status, &answer)?;
+  let n = pinned["candidate"].as_u64().ok_or("the server's answer has no candidate in it")?;
+  Ok((n, commit, expect))
+}
+
+/// A candidate as the server has it.
+pub struct Candidate {
+  pub target: String,
+  pub source: String,
+  pub commit: String,
+  pub expect: String,
+  pub policy: String,
+}
+
+pub fn candidate(url: &str, n: &str) -> Result<(Candidate, serde_json::Value)> {
+  let at = repository(url)?;
+  let n = number(n)?;
+  let (status, answer) = remote::send(("GET", &format!("{at}/candidate/{n}")), None)?;
+  let c = answered(&format!("the server did not say what candidate {n} is"), status, &answer)?;
+  let field = |name: &str| c[name].as_str().map(str::to_string).ok_or_else(|| format!("the server's candidate has no `{name}`"));
+  let found = Candidate {
+    target: field("ref")?,
+    source: field("source")?,
+    commit: field("commit")?,
+    expect: field("expect")?,
+    policy: field("policy")?,
+  };
+  for id in [&found.commit, &found.expect, &found.policy] {
+    id64(id, "what the server said of the candidate")?;
+  }
+  Ok((found, c))
+}
+
+/// A directory of this process's own, removed when it is dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+/// What a checker found of a candidate.
+pub struct Checked {
+  pub attempt: String,
+  pub results: Vec<(String, Outcome, Duration)>,
+  pub passed: bool,
+}
+
+/// Check a candidate: clone the ref it came from into a directory of its own, take the policy
+/// from the target's tip the candidate expects (never from the candidate), hold the policy's id
+/// to the one it was pinned with, check out the candidate's exact commit, run the policy's
+/// conditions there, and record how they went. A run that does not finish, a policy that is not
+/// the one pinned, a commit that is not there: nothing is recorded.
+pub fn check(url: &str, n: &str) -> Result<Checked> {
+  let (c, _) = candidate(url, n)?;
+  let at = repository(url)?;
+  let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+  let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+  let attempt = format!("{}-{}-{}", n, std::process::id(), started.as_millis());
+  let scratch = Scratch(std::env::temp_dir().join(format!("nv-check-{attempt}")));
+  std::fs::create_dir_all(&scratch.0).map_err(|e| format!("cannot create {}: {e}", scratch.0.display()))?;
+  check_in(&scratch.0, &exe, &at, &c, &attempt, n)
+}
+
+fn check_in(dir: &Path, exe: &Path, at: &str, c: &Candidate, attempt: &str, n: &str) -> Result<Checked> {
+  // What the commands it runs say goes to a log, and is shown only where one fails.
+  let nv = |args: &[&std::ffi::OsStr], what: &str| -> Result<()> {
+    let log_path = dir.join("steps.log");
+    let log =
+      std::fs::File::options().create(true).append(true).open(&log_path).map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    let mut command = std::process::Command::new(exe);
+    command.args(args).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
+    match crate::limits::run(&mut command, None, what)? {
+      status if status.success() => Ok(()),
+      status => {
+        let said = std::fs::read_to_string(&log_path).unwrap_or_default();
+        Err(format!("{what} failed ({status}): nothing was recorded\n{}", said.trim_end()))
+      }
+    }
+  };
+  let clone = dir.join("source");
+  nv(&["clone".as_ref(), at.as_ref(), c.source.as_ref(), clone.as_os_str()], &format!("a clone of `{}`", c.source))?;
+  let mut store = Store::open(&clone.join(".nv").join("store"))?;
+  let unhexed = |id: &str| -> Result<crate::Id> {
+    crate::unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| format!("`{id}` is not an id"))
+  };
+  let (commit, expect) = (unhexed(&c.commit)?, unhexed(&c.expect)?);
+  for (id, what) in [(&commit, "the candidate's commit"), (&expect, "the tip it expects")] {
+    if !matches!(store.kind_of(id)?, Some(Kind::Commit)) {
+      return Err(format!("{what}, {}, is not on `{}`: nothing was recorded", &hex(id)[..12], c.source));
+    }
+  }
+  // The checks are the policy's, read from where the target stands for this candidate: what the
+  // candidate says its checks are is part of what is checked, not what checks it.
+  let root = crate::commit::root_of(&mut store, &expect)?.ok_or("the tip the candidate expects has no tree")?;
+  let entry = crate::manifest::lookup(&mut store, root, checks::FILE.as_bytes())?
+    .ok_or_else(|| format!("`{}` at {} has no {}: there are no checks to run", c.target, &c.expect[..12], checks::FILE))?;
+  let text = store.get(&entry.id)?.ok_or_else(|| format!("{} at the expected tip is not in the clone's store", checks::FILE))?;
+  let policy = policy_of(&text);
+  if policy != c.policy {
+    return Err(format!(
+      "the policy at the tip the candidate expects is {}, which is not the one it was pinned with ({}): nothing was recorded",
+      &policy[..12],
+      &c.policy[..12]
+    ));
+  }
+  let config = checks::parse(std::str::from_utf8(&text).map_err(|_| format!("{} at the expected tip is not UTF-8", checks::FILE))?)?;
+  let tree = dir.join("tree");
+  nv(
+    &["checkout".as_ref(), clone.join(".nv").join("store").as_os_str(), c.commit.as_ref(), tree.as_os_str()],
+    "a checkout of the candidate",
+  )?;
+  let results = checks::run_in(&tree, &dir.join("logs"), &c.commit, &config)?;
+  let passed = results.iter().all(|(_, outcome, _)| *outcome == Outcome::Passed);
+  let outcome = if passed { "pass" } else { "fail" };
+  let query = format!("{at}/check/{}?attempt={attempt}&policy={}&outcome={outcome}", number(n)?, c.policy);
+  let (status, answer) = remote::send(("POST", &query), Some(b""))?;
+  answered("the server recorded no check", status, &answer)?;
+  Ok(Checked { attempt: attempt.to_string(), results, passed })
+}
+
+/// Promote a candidate: the server's receipt.
+pub fn promote(url: &str, n: &str) -> Result<serde_json::Value> {
+  let at = repository(url)?;
+  let n = number(n)?;
+  let (status, answer) = remote::send(("POST", &format!("{at}/promote/{n}")), Some(b""))?;
+  answered(&format!("candidate {n} was not promoted"), status, &answer)
+}
+
+/// Say what is to be repaired, to the key with a label, as an event.
+pub fn say(url: &str, to: &str, about: Option<&str>, text: &str) -> Result<u64> {
+  let at = repository(url)?;
+  let query = match about {
+    Some(n) => format!("{at}/say/{to}?candidate={}", number(n)?),
+    None => format!("{at}/say/{to}"),
+  };
+  let (status, answer) = remote::send(("POST", &query), Some(text.as_bytes()))?;
+  let said = answered("nothing was said", status, &answer)?;
+  said["event"].as_u64().ok_or_else(|| "the server's answer has no event in it".to_string())
+}
+
+/// The events after a cursor, in order, and whether there are more.
+pub fn events(url: &str, after: u64) -> Result<(Vec<serde_json::Value>, bool)> {
+  let at = repository(url)?;
+  let (status, answer) = remote::send(("GET", &format!("{at}/events/all?after={after}")), None)?;
+  let page = answered("the server gave no events", status, &answer)?;
+  let events = page["events"].as_array().cloned().unwrap_or_default();
+  let mut last = after;
+  for event in &events {
+    let seq = event["seq"].as_u64().ok_or("an event without a number")?;
+    if seq <= last {
+      return Err(format!("the server gave event {seq} after {last}: events are given in order"));
+    }
+    last = seq;
+  }
+  Ok((events, page["more"].as_bool().unwrap_or(false)))
+}
+
+/// One line for an event, as `nv team events` prints it and `nv inbox` gives it.
+pub fn line(event: &serde_json::Value) -> String {
+  let s = |name: &str| event[name].as_str().unwrap_or_default().to_string();
+  let short = |name: &str| s(name).chars().take(12).collect::<String>();
+  let n = event["candidate"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+  let seq = event["seq"].as_u64().unwrap_or_default();
+  let said = match s("kind").as_str() {
+    "pinned" => format!("candidate {n} pinned for `{}`: {} of `{}`, expecting {}", s("ref"), short("commit"), s("source"), short("expect")),
+    "checked" => format!("candidate {n} checked by {}: {}", s("checker"), s("outcome")),
+    "promoted" => format!("candidate {n} promoted: `{}` is at {} (it was at {})", s("ref"), short("to"), short("from")),
+    "said" => {
+      let text: String = s("text").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+      if n.is_empty() { format!("to {}: {text}", s("to")) } else { format!("to {} of candidate {n}: {text}", s("to")) }
+    }
+    other => other.to_string(),
+  };
+  format!("#{seq} {said}")
+}
+
+/// Where a workspace has read the events up to.
+fn cursor_file(root: &Path) -> PathBuf {
+  root.join(crate::workspace::META).join("team-events")
+}
+
+pub fn cursor(root: &Path) -> u64 {
+  std::fs::read_to_string(cursor_file(root)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Take the events past this workspace's cursor into its inbox, in order: what is said to another
+/// label is passed over. The inbox is written before the cursor moves, so that a kill between
+/// the two gives an event again, with its number, never loses one. Run with the workspace held.
+pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<usize> {
+  let mut after = cursor(root);
+  let mut told = 0;
+  loop {
+    let (events, more) = events(url, after)?;
+    let Some(last) = events.last().and_then(|e| e["seq"].as_u64()) else { break };
+    for event in &events {
+      let to = event["to"].as_str();
+      if event["kind"] == "said" && label.is_some() && to != label {
+        continue;
+      }
+      checks::tell(root, &line(event))?;
+      told += 1;
+    }
+    crate::write_whole(&cursor_file(root), format!("{last}\n"))?;
+    after = last;
+    if !more {
+      break;
+    }
+  }
+  Ok(told)
+}

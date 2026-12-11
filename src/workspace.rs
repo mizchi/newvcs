@@ -1625,6 +1625,9 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
     let dir = entry.path();
     let named = entry.file_name().to_str().and_then(crate::unhex).and_then(|bytes| Id::try_from(bytes).ok());
     let Some(root) = named.filter(|_| dir.is_dir()) else { continue };
+    let meta_dir = trees.join(format!("{}.meta", hex(&root)));
+    let was = which_dir(&dir);
+    crate::limits::pause_at("copies-checking");
     let mut expected: Vec<(Vec<u8>, Entry)> = Vec::new();
     let walked = crate::manifest::walk(store, root, &[], &mut |path, file| {
       expected.push((path.to_vec(), file));
@@ -1646,9 +1649,15 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
       object_id(Kind::Blob, &bytes) != file.id
         && crate::eol::to_store(eols.how(path), &bytes).is_none_or(|stored| object_id(Kind::Blob, &stored) != file.id)
     });
-    let listed = Index::open(&trees.join(format!("{}.meta", hex(&root)))).entries();
+    let listed = Index::open(&meta_dir).entries();
     let index_differs = listed.len() != expected.len()
       || listed.iter().zip(&expected).any(|((path, known), (wanted, file))| path != wanted || known.entry != *file);
+    // A copy a checkout took away, or put in place again, while it was read is not damage
+    // (forty-ninth round: `verify` beside checkouts of other states removed good copies, and
+    // exited 2 on a whole store).
+    if (differs || index_differs) && !still_ready(&dir, &meta_dir, was) {
+      continue;
+    }
     if differs || index_differs {
       retire_tree(&trees, &hex(&root));
       wrong.push(format!("{}: the ready copy of this tree had a file with other bytes, and was removed", dir.display()));
@@ -4060,7 +4069,7 @@ pub fn cut_short_said(cut: &CutShort) -> String {
   }
 }
 
-pub const UNDO_CUT_SHORT: &str = "an undo of the last catching-up was cut short while it was writing files here: `nv restore <dir> before-sync` (or `git rebase --abort`) finishes it, and nothing is recorded or committed until then";
+pub const UNDO_CUT_SHORT: &str = "an undo of the last catching-up was cut short while it was writing files here: `nv restore <dir> before-sync` (or `nv git rebase --abort`, and beside Git `git rebase --abort`) finishes it, and nothing is recorded or committed until then";
 
 /// The rules of what is left out that are not files of the tree, and so are never reported: the
 /// workspace's `.nv/exclude`, and Git's `info/exclude` where Git shares the directory. Their
@@ -4803,21 +4812,27 @@ fn commit_state_with(
       // with what the settling brought in that the last version did not have, where that merges
       // clean. As a rebase that stopped at each of them would have them settled.
       let settled: Vec<Change> = changes.iter().filter(|(path, _)| paths.contains(path)).cloned().collect();
-      let earlier = earlier_settled(store, ws, &chain[..at_short], short, &settled)?;
-      // A commit the sync left with nothing in it until now, whose version of the files does not
-      // merge clean, is not left empty: it is one with the commit after it, under the lines of both.
-      let empty: Vec<bool> = (0..at_short).map(|k| chain[k].1.changes.is_empty() && earlier[k].is_empty()).collect();
+      let (earlier, unmerged) = earlier_settled(store, ws, &chain[..at_short], short, &settled)?;
+      // A commit whose own version of the files does not merge clean is not left without it: it is
+      // one with the commit after it, under the lines of both, and what else it changed with it.
+      let empty: Vec<bool> = (0..at_short).map(|k| (chain[k].1.changes.is_empty() && earlier[k].is_empty()) || unmerged[k]).collect();
       let first = (0..at_short).find(|&k| !earlier[k].is_empty() || empty[k]).unwrap_or(at_short);
       let lines = settling_lines(ws, &changes);
       let mut parents = chain[first].1.parents.clone();
       let mut made = None;
       let mut carried: Option<Vec<u8>> = None;
+      let mut carried_changes: Vec<Change> = Vec::new();
       for (j, (_, c)) in chain.iter().enumerate().skip(first) {
         if j < at_short && empty[j] {
           carried = Some(match carried.take() {
             Some(before) => joined_rest(&before, &c.rest),
             None => c.rest.clone(),
           });
+          // What else it changed goes with it, under what the next changes of the same paths.
+          for change in c.changes.iter().chain(&earlier[j]) {
+            carried_changes.retain(|(p, _)| p != &change.0);
+            carried_changes.push(change.clone());
+          }
           continue;
         }
         // Left with nothing in it by a settling to what the ref has, the commit goes, as Git's
@@ -4849,7 +4864,9 @@ fn commit_state_with(
         } else {
           changes.iter().filter(|(path, _)| (j == at_short && paths.contains(path)) || (last && !paths.contains(path))).cloned().collect()
         };
-        let mut whole = c.changes.clone();
+        let mut whole: Vec<Change> =
+          std::mem::take(&mut carried_changes).into_iter().filter(|(p, _)| !c.changes.iter().any(|(q, _)| q == p)).collect();
+        whole.extend(c.changes.iter().cloned());
         // A path the commit did not change, whose parent has it as settled already, is not a
         // change of this commit (twenty-third round: C2 said it changed x.txt, which C1 had
         // settled, and the server would take C2 for a writer of it).
@@ -5324,7 +5341,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
   // While Git is in the middle of a merge or a rebase, its files are half of what Git brought in,
   // which Git's index holds and nv's states do not: written back to a state, they are what the
   // commit that ends it would undo, unsaid (forty-eighth round).
-  if let Some(what) = crate::colocated::stopped_in(&ws.root) {
+  if let Some(what) = crate::colocated::bringing_in(&ws.root) {
     return Err(format!(
       "Git is in the middle of {what}: going back to a state now would undo, in the next commit, what it brought in. Finish or abort it with Git, then restore"
     ));
@@ -5714,8 +5731,15 @@ fn restore_noted(
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();
+    // Finishing one cut short, nothing has been recorded since the cut: a file written since is in
+    // no state, and saying it was would send it to be lost (forty-ninth round).
+    let kept = if resuming {
+      "Nothing was written. Nothing has been recorded since the restore was cut short, these included: move them out of the workspace, restore again, and put them back"
+    } else {
+      "Move them away and restore again. Nothing was written; what was on disk and could be recorded, is."
+    };
     return Err(format!(
-      "these are not recorded (nv does not track them, or may not read them), and stand where the state restored has something else: {}\nMove them away and restore again. Nothing was written; what was on disk and could be recorded, is.",
+      "these are not recorded (nv does not track them, or may not read them), and stand where the state restored has something else: {}\n{kept}",
       blocking.join(", ")
     ));
   }
@@ -6480,10 +6504,18 @@ fn settling_lines(ws: &Workspace, changes: &[Change]) -> Vec<(String, String)> {
 /// before the sync, as it would have them settled: three-way, from the version the last of them
 /// had, to this commit's own, and to the settling. A file that does not merge clean is left as
 /// the tip has it, as before: those commits are what the sync made of them.
-fn earlier_settled(store: &mut Store, ws: &Workspace, earlier: &[(Id, Commit)], short: Id, settled: &[Change]) -> Result<Vec<Vec<Change>>> {
+fn earlier_settled(
+  store: &mut Store,
+  ws: &Workspace,
+  earlier: &[(Id, Commit)],
+  short: Id,
+  settled: &[Change],
+) -> Result<(Vec<Vec<Change>>, Vec<bool>)> {
   let mut out = vec![Vec::new(); earlier.len()];
+  // Which of them had a version of their own of a settled file that is not in what they get.
+  let mut unmerged = vec![false; earlier.len()];
   let from = made_from(ws);
-  let Some(last) = from.get(&short).copied() else { return Ok(out) };
+  let Some(last) = from.get(&short).copied() else { return Ok((out, unmerged)) };
   let last_root = root_of(store, &last)?;
   let content = |store: &mut Store, entry: Option<Entry>| -> Result<std::sync::Arc<Vec<u8>>> {
     match entry {
@@ -6492,14 +6524,18 @@ fn earlier_settled(store: &mut Store, ws: &Workspace, earlier: &[(Id, Commit)], 
     }
   };
   for (path, entry) in settled {
-    let Some(settling) = entry.filter(|e| e.mode & 0o170000 == 0o100000) else { continue };
     let had = match last_root {
       Some(root) => crate::manifest::lookup(store, root, path)?,
       None => None,
     };
     for (k, (id, _)) in earlier.iter().enumerate() {
       let Some(origin) = from.get(id) else { continue };
-      let Some((_, Some(own))) = Commit::load(store, origin)?.changes.into_iter().find(|(p, _)| p == path) else { continue };
+      let Some((_, own)) = Commit::load(store, origin)?.changes.into_iter().find(|(p, _)| p == path) else { continue };
+      // It changed the file before the sync. Whatever it does not get of its own version here, it
+      // is one with the commit after it (forty-ninth round: left with the ref's version under its
+      // own message, it said it changed the file, and its version was on no commit of the ref).
+      unmerged[k] = true;
+      let (Some(own), Some(settling)) = (own, entry.filter(|e| e.mode & 0o170000 == 0o100000)) else { continue };
       if own.mode & 0o170000 != 0o100000 {
         continue;
       }
@@ -6515,10 +6551,11 @@ fn earlier_settled(store: &mut Store, ws: &Workspace, earlier: &[(Id, Commit)], 
       if clean {
         let id = store.put(Kind::Blob, &text, Some(own.id))?;
         out[k].push((path.clone(), Some(Entry { mode: own.mode, id })));
+        unmerged[k] = false;
       }
     }
   }
-  Ok(out)
+  Ok((out, unmerged))
 }
 
 /// `rest` with these lines at the end of its message, as Git's trailers are, those it has already
@@ -8812,7 +8849,7 @@ mod tests {
   /// than was read, is in doubt.
   #[test]
   fn a_file_that_moved_while_it_was_read_is_in_doubt() {
-    let dir = std::env::temp_dir().join(format!("nv-in-flux-{}", std::process::id()));
+    let dir = crate::test_dir("nv-in-flux");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a");
@@ -8829,7 +8866,7 @@ mod tests {
   /// noted as read by the times it had when staged, and the commit took the old bytes for it.
   #[test]
   fn a_file_changed_after_the_look_began_is_noted_in_doubt() {
-    let dir = std::env::temp_dir().join(format!("nv-noted-as-read-{}", std::process::id()));
+    let dir = crate::test_dir("nv-noted-as-read");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (old, new) = (dir.join("old"), dir.join("new"));
@@ -8877,7 +8914,7 @@ mod tests {
   /// `core.fileMode` is read once a look, not once a process: a watcher sees it changed.
   #[test]
   fn git_s_file_mode_setting_is_read_again_for_each_look() {
-    let root = std::env::temp_dir().join(format!("nv-modes-{}", std::process::id()));
+    let root = crate::test_dir("nv-modes");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::write(root.join(".git/config"), "[core]\n\tfilemode = false\n").unwrap();
@@ -8892,7 +8929,7 @@ mod tests {
   /// The markers of a stop are read from a regular file at the path, never through a link.
   #[test]
   fn a_regular_file_is_read_and_nothing_through_a_link() {
-    let root = std::env::temp_dir().join(format!("nv-regular-at-{}", std::process::id()));
+    let root = crate::test_dir("nv-regular-at");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("d")).unwrap();
     std::fs::write(root.join("f"), b"text").unwrap();
@@ -8915,7 +8952,7 @@ mod tests {
   /// there (reviewed with the twelfth round's fixes).
   #[test]
   fn content_at_reads_files_and_links_and_nothing_else() {
-    let root = std::env::temp_dir().join(format!("nv-content-at-{}", std::process::id()));
+    let root = crate::test_dir("nv-content-at");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("d")).unwrap();
     std::fs::write(root.join("f"), b"text").unwrap();

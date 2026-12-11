@@ -339,7 +339,8 @@ reads anything else of the request.
   answers every request with 503: a deployment that forgot it is closed,
   not open. (`pnpm dev` writes one into `.dev.vars` for the local server,
   `local-dev-key-not-a-secret`, which is what the tests bear.)
-- **A key of a repository** may read it, or read it and write to it.
+- **A key of a repository** may read it, or read it and write to it,
+  or be one of the kinds a team that promotes candidates uses (below).
   `nv grant <url> <label> read|write` asks the server to make one: 32
   random bytes, said once in the answer and kept on the server only as
   their SHA-256, under the label. `nv keys <url>` lists labels and what
@@ -446,6 +447,90 @@ Not done: a key that expires; a key for one ref, or for reading some
 paths and not others; a limit on how much or how often a key may write;
 a record of which key pushed which commit; a key anyone may read a
 public repository with.
+
+## Promoting a candidate (mizchi/newvcs#98)
+
+A team of writers pushes to one ref, `dev`, in parallel. Another ref,
+`main`, is moved by nothing but promotion: a supervisor pins a commit of
+`dev` as a candidate, a checker records how the checks went on that very
+commit, and the server advances `main` to it in one step, only if what
+the candidate was pinned with still holds. The first experiment the issue
+describes, on the local server: the server's half below, and the client's
+in `nv team` (after the list).
+
+- **Kinds of key.** Besides `read` and `write`, a key may be a `worker`
+  (it reads and writes as `write` does), a `checker` (it reads, and
+  records checks), or a `supervisor` (it reads, pins, promotes, and says
+  what is to be repaired). `write` and `worker` keys do not check, pin or
+  promote; checkers and supervisors do not push.
+- **A ref only promotion moves**: `POST /<o>/<r>/rule/<ref>?rule=promoted`
+  with the server's own key (`DELETE` takes the rule away). A push to it
+  is refused (403) before its body is read, and again in the step that
+  would write, whoever sends it, the server's own key included.
+- **Approved policies**: `POST /<o>/<r>/policy/<id>` with the server's
+  own key approves the check policy with that id (the id of the content
+  of the file the checks are read from); `DELETE` takes it back, and
+  every candidate pinned under it is stale from then on.
+- **Pin**: `POST /<o>/<r>/pin/main?from=dev&commit=<id>&expect=<id>&policy=<id>`,
+  by a supervisor. Refused (409) unless the policy is approved, `main` is
+  at `expect`, and `commit` is on `dev` past `expect`. The answer is the
+  candidate's number. A later push to `dev` is not this candidate.
+- **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
+  by a checker. Under the candidate's own policy or refused (409); an
+  attempt is recorded once, with who recorded it, and recorded again only
+  as it was. A check that never finished records nothing.
+- **Promote**: `POST /<o>/<r>/promote/<n>`, by a supervisor. In one
+  transaction of the repository: the last check recorded on the candidate
+  passed, under its policy, by a key that may still check; the policy is
+  still approved; `main` is at the tip the candidate expects; and the
+  commits of `dev` from there to the candidate are a line, each on the
+  one before. Then `main` takes those commits as they are, ending at the
+  candidate's exact id, and a `promoted` event is appended. Anything else
+  is refused (409) with `main` where it was. Two promotions from the same
+  tip advance it once: the second finds `main` moved. A promotion asked
+  again after its answer was lost gets the receipt it had, and no second
+  event.
+- **Events**: `GET /<o>/<r>/events/all?after=<seq>`, by any key that
+  reads, gives the events after a cursor in order (`pinned`, `checked`,
+  `promoted`, `said`), each with a number that never changes, a thousand
+  at most at a time. `POST /<o>/<r>/say/<label>?candidate=<n>` lets a
+  supervisor say what is to be repaired, to the key with that label, as
+  one more event (4 KiB at most).
+
+The client (`nv team`, each with the key kept for the repository):
+
+```sh
+nv team rule $URL main promoted          # the server's own key
+P=$(nv team policy nv.toml)              # the id of main's nv.toml
+nv team approve $URL $P                  # the server's own key
+N=$(nv team pin $URL main dev $P)        # a supervisor: dev's tip, main where it is now
+nv team check $URL $N                    # a checker
+nv team promote $URL $N                  # a supervisor; asked again, the same receipt
+nv team say $URL w 'f fails: make it pass' $N
+nv team follow ./w w                     # a worker: the events since its cursor, into `nv inbox`
+```
+
+- `nv team check` clones the candidate's source ref into a directory of
+  its own (removed after), reads `nv.toml` from the tip of the target the
+  candidate expects, never from the candidate, and records nothing unless
+  that file's id is the policy the candidate was pinned with. It checks
+  out the candidate's exact commit, which a later push to the source does
+  not change, runs the policy's conditions there, and records `pass` or
+  `fail` under an attempt of its own. It exits 1 on a failed check. A
+  clone or a checkout that fails, or a run that ends without an outcome,
+  records nothing.
+- `nv team follow` takes the events after the workspace's cursor
+  (`.nv/team-events`) into its inbox, in order; what is said to another
+  label is passed over. The inbox is written before the cursor moves: a
+  kill between the two gives an event again, with its number, and never
+  loses one.
+
+Tested in `server/test/promote.test.ts`, through the Worker, and end to
+end in `a_team_promotes_the_checked_candidate_and_nothing_else`
+(`tests/remote.rs`). Not done: file scope declarations and their expiry,
+a checker that reuses a checkout instead of cloning the source each time,
+and a check run in a sandbox (the policy's commands run as the checker's
+user, in the clean checkout).
 
 ## Where the server keeps contents
 

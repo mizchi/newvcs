@@ -106,7 +106,7 @@ fn body(response: ureq::Response) -> Result<Vec<u8>> {
 /// that does not know who asks, or does not let them, says so of every request alike, and what
 /// to do about it is the same wherever it was asked. The request bears the key this user has
 /// for its address, if there is one.
-fn send((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+pub(crate) fn send((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
   let started = std::time::Instant::now();
   let done = send_untimed((method, url), payload);
   // `NV_TRACE_HTTP=1`: each request on standard error, with its path (no query, which may name
@@ -158,7 +158,7 @@ fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(
 }
 
 /// A repository's address, as the commands about keys take it.
-fn repository(url: &str) -> Result<String> {
+pub(crate) fn repository(url: &str) -> Result<String> {
   let at = crate::keys::address(url)?;
   if at.split('/').count() != 5 {
     return Err(format!("`{url}` is not a repository on a server: http(s)://host/<owner>/<repo>"));
@@ -189,14 +189,15 @@ pub fn granted(url: &str) -> Result<Vec<(String, String, String)>> {
   Ok(listed.as_array().into_iter().flatten().map(|row| (field(row, "label"), field(row, "may"), field(row, "hash"))).collect())
 }
 
-/// Make a key of a repository under a label, which may `read` or `write`: the key, which the
+/// Make a key of a repository under a label, which may `read` or `write` or is one of a team's
+/// kinds (`worker`, `checker`, `supervisor`): the key, which the
 /// server says this once and keeps only the hash of. Or, with `same_as`, give the key that has
 /// this label in another repository the same label here: nothing new to hand to anyone.
 pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<Option<String>> {
   let at = repository(url)?;
   label_ok(label)?;
-  if may != "read" && may != "write" {
-    return Err(format!("a key may `read` or `write`, not `{may}`"));
+  if !["read", "write", "worker", "checker", "supervisor"].contains(&may) {
+    return Err(format!("a key may `read` or `write`, or be a `worker`, a `checker` or a `supervisor`, not `{may}`"));
   }
   let hash = match same_as {
     Some(other) => {

@@ -2491,7 +2491,7 @@ mod config_tests {
   /// The conditions of an `includeIf`, as Git decides them (case 84 has them against Git).
   #[test]
   fn an_include_under_a_condition_is_read_where_the_condition_holds() {
-    let dir = std::env::temp_dir().join(format!("nv-config-includeif-{}", std::process::id()));
+    let dir = crate::test_dir("nv-config-includeif");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("repo").join(".nv")).unwrap();
     std::fs::write(dir.join("repo").join(".nv").join("git-head"), "ref: refs/heads/feat/x\n").unwrap();
@@ -2522,7 +2522,7 @@ mod config_tests {
   /// read once and the lookup ends; one that is not there says nothing.
   #[test]
   fn an_included_file_is_read_where_it_is_named_and_a_circle_ends() {
-    let dir = std::env::temp_dir().join(format!("nv-config-includes-{}", std::process::id()));
+    let dir = crate::test_dir("nv-config-includes");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("more")).unwrap();
     let around = "\tpath = top\n\tpath = more/inner\n".repeat(6);

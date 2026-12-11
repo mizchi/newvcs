@@ -1105,6 +1105,32 @@ fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
   assert!(!dir.join("o/.nv/store/trees").join(&bogus).exists());
 }
 
+/// Forty-ninth round: `nv verify` beside checkouts of other states read a ready tree a checkout
+/// was retiring, found its files gone, called it damaged, and exited 2 on a whole store. A copy
+/// taken away while it was read is not damage.
+#[test]
+fn verify_beside_checkouts_takes_no_retired_tree_for_damage() {
+  let dir = fresh("verify-beside-checkouts");
+  ok(
+    &dir,
+    "git init -q -b main g && echo a > g/a && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm i && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let state = |n: usize| id_of(&ok(&dir, &format!("echo {n} > w/top && $NV snapshot w")));
+  let (a, b, c, d) = (state(1), state(2), state(3), state(4));
+  ok(&dir, &format!("$NV checkout store {a} ca >/dev/null && $NV checkout store {b} cb >/dev/null"));
+  // The checkouts of two other states retire both trees there were while `verify` reads one.
+  let said = sh_with(
+    &dir,
+    &format!(
+      "(NV_PAUSE_AT=copies-checking $NV verify store > verify.out 2>&1; echo \"exit $?\" >> verify.out) & sleep 0.5; \
+       $NV checkout store {c} cc >/dev/null && $NV checkout store {d} cd >/dev/null; wait; cat verify.out"
+    ),
+    "",
+  );
+  assert!(text(&said).contains("exit 0"), "{}", text(&said));
+  ok(&dir, "$NV verify store >/dev/null && cat ca/top cc/top cd/top");
+}
+
 /// Forty-eighth round: `nv verify` run while another workspace appended to the store found the
 /// record being written cut short, and said the store was damaged. A record being appended is
 /// whole once the segment is let go of, and is waited for.
@@ -3678,6 +3704,45 @@ fn in_a_view_a_reset_never_takes_what_is_outside_it_for_gone() {
   // One that moves nothing outside the view is a reset as anywhere.
   let said = ok(&root.join("V"), "$NV git reset -q --soft HEAD~1 && $NV git status --short");
   assert_eq!(said, "M  d1/f");
+}
+
+/// mizchi/newvcs#98: `nv team` given wrongly asks no server and writes nothing.
+#[test]
+fn a_team_command_given_wrongly_does_nothing() {
+  let dir = workspace("team-given-wrongly");
+  let (code, said) = code_of(&dir, "$NV team pin http://127.0.0.1:9/o/r main 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("not a form it takes"), "{said}");
+  let (code, said) = code_of(&dir, "printf 'not toml' > p.toml && $NV team policy p.toml 2>&1");
+  assert_ne!(code, 0, "a file the checks cannot be read from is no policy: {said}");
+  let (code, said) = code_of(&dir, "$NV team approve http://127.0.0.1:9/o/r 1234 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("64 lowercase hex"), "{said}");
+  let (code, said) = code_of(&dir, "$NV team check http://127.0.0.1:9/o/r 0 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("by its number"), "{said}");
+  let (code, said) = code_of(&dir, "$NV team follow . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("follows no ref"), "{said}");
+}
+
+/// Forty-ninth round: an edit nv was not told of, a `--recorded` restore cut short, then the edit
+/// reported. Finishing the restore leaves it, as a change made since, and said it changed after the
+/// cut, which it had not. It says what it cannot tell apart, and that restoring again writes it.
+#[test]
+fn a_cut_restore_does_not_say_an_edit_reported_late_was_made_after_it() {
+  let dir = workspace("restore-cut-short-reported-late");
+  ok(&dir, "$NV mark . A && echo unreported > a.txt");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A --recorded");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "$NV record . a.txt && $NV restore . A --recorded");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "unreported", "{said}");
+  assert!(!said.contains("changed after the restore"), "{said}");
+  assert!(said.contains("reported only since") && said.contains("`nv restore` again"), "{said}");
+  let (code, said) = code_of(&dir, "$NV restore . A --recorded");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1", "{said}");
 }
 
 /// Forty-first round: a restore cut short, and then a file it had nothing to write at removed,

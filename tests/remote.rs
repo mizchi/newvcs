@@ -5278,6 +5278,126 @@ fn git_moved_on_after_a_sync_was_killed_is_followed_with_what_the_sync_never_fet
   }
 }
 
+/// mizchi/newvcs#98: a worker pushes to `dev`, a supervisor pins a commit of it for `main`, a
+/// checker runs the checks of the approved policy (main's `nv.toml`, never the candidate's) on
+/// that exact commit in a clean checkout, and the supervisor promotes it. A later push to `dev`
+/// is not the candidate; a failed check, a stale policy or a revoked checker leaves `main` as it
+/// is; a promotion asked again is the same receipt and one event; a worker reads the events from
+/// its cursor into its inbox, in order and once.
+#[test]
+fn a_team_promotes_the_checked_candidate_and_nothing_else() {
+  let Some((root, url)) = shared_file("team") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  for (label, may) in [("w", "worker"), ("c", "checker"), ("c2", "checker"), ("s", "supervisor")] {
+    let key = ok("admin", &format!("$NV grant {url} {label} {may} 2>/dev/null"));
+    ok(label, &format!("printf '%s' '{}' | $NV key {url} >/dev/null", key.trim()));
+  }
+  // The server's own key starts `main`, with the checks in it, and puts it under promotion.
+  ok(
+    "admin",
+    &format!(
+      "$NV git init -q -b main m && printf '[checks.good]\\nrun = \"grep -q good f\"\\n' > m/nv.toml && echo good > m/f && $NV commit m first --no-checks >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1"
+    ),
+  );
+  ok("admin", &format!("$NV team rule {url} main promoted"));
+  let policy = ok("admin", "$NV team policy m/nv.toml").trim().to_string();
+  assert_eq!(policy.len(), 64, "{policy}");
+  ok("admin", &format!("$NV team approve {url} {policy}"));
+  let (code, said) = run("admin", "echo more > m/g && $NV commit m more --no-checks >/dev/null && $NV push m 2>&1");
+  assert_ne!(code, 0, "a push to main is refused, the server's own key's too: {said}");
+  assert!(said.contains("promot"), "{said}");
+
+  // The worker writes on `dev`, and may not push to `main`.
+  ok(
+    "w",
+    &format!(
+      "$NV clone {url} main w >/dev/null 2>&1 && $NV trust w >/dev/null && $NV remote w {url} dev >/dev/null && echo 'good two' > w/f && $NV commit w two --no-checks >/dev/null && $NV push w >/dev/null 2>&1"
+    ),
+  );
+  let (code, said) = run(
+    "w",
+    &format!(
+      "$NV clone {url} main wm >/dev/null 2>&1 && $NV trust wm >/dev/null && echo x > wm/x && $NV commit wm x --no-checks >/dev/null && $NV push wm 2>&1"
+    ),
+  );
+  assert_ne!(code, 0, "{said}");
+  // Nor may a worker pin, nor a checker promote.
+  let (code, said) = run("w", &format!("$NV team pin {url} main dev {policy} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+
+  // The supervisor pins dev's tip; the worker goes on, and what dev has next fails the checks.
+  let pinned = ok("s", &format!("$NV team pin {url} main dev {policy} 2>/dev/null"));
+  let n: u64 = pinned.trim().parse().unwrap_or_else(|_| panic!("the candidate's number: {pinned}"));
+  ok("w", "echo bad > w/f && $NV commit w bad --no-checks >/dev/null && $NV push w >/dev/null 2>&1");
+  let (code, said) = run("c", &format!("$NV team check {url} {n} 2>&1"));
+  assert_eq!(code, 0, "the pinned commit passes, whatever dev has since: {said}");
+  assert!(said.contains("good") && said.contains("passed"), "{said}");
+  let (code, said) = run("c", &format!("$NV team promote {url} {n} 2>&1"));
+  assert_ne!(code, 0, "a checker does not promote: {said}");
+  let receipt = ok("s", &format!("$NV team promote {url} {n} 2>&1"));
+  assert_eq!(ok("s", &format!("$NV team promote {url} {n} 2>&1")), receipt, "asked again, the same receipt");
+  ok("s", &format!("$NV clone {url} main look >/dev/null 2>&1"));
+  assert_eq!(std::fs::read_to_string(root.join("look/f")).unwrap(), "good two\n");
+
+  // dev's tip fails: checked, recorded as failed, and main is where it was.
+  let n2 = ok("s", &format!("$NV team pin {url} main dev {policy} 2>/dev/null")).trim().to_string();
+  let (code, said) = run("c", &format!("$NV team check {url} {n2} 2>&1"));
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("failed"), "{said}");
+  let (code, said) = run("s", &format!("$NV team promote {url} {n2} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+
+  // A policy approved, but not main's nv.toml: the checker records nothing.
+  let other = ok("admin", "printf '[checks.other]\\nrun = \"true\"\\n' > other.toml && $NV team policy other.toml").trim().to_string();
+  ok("admin", &format!("$NV team approve {url} {other}"));
+  let n3 = ok("s", &format!("$NV team pin {url} main dev {other} 2>/dev/null")).trim().to_string();
+  let (code, said) = run("c", &format!("$NV team check {url} {n3} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("not the one it was pinned with") && said.contains("nothing was recorded"), "{said}");
+
+  // A pass recorded by a checker since revoked promotes nothing.
+  ok("w", "echo 'good three' > w/f && $NV commit w three --no-checks >/dev/null && $NV push w >/dev/null 2>&1");
+  let n4 = ok("s", &format!("$NV team pin {url} main dev {policy} 2>/dev/null")).trim().to_string();
+  ok("c2", &format!("$NV team check {url} {n4}"));
+  ok("admin", &format!("$NV revoke {url} c2 2>/dev/null"));
+  let (code, said) = run("s", &format!("$NV team promote {url} {n4} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  // And a policy taken back leaves every candidate pinned under it stale.
+  ok("c", &format!("$NV team check {url} {n4}"));
+  ok("admin", &format!("$NV team retire {url} {policy}"));
+  let (code, said) = run("s", &format!("$NV team promote {url} {n4} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("stale"), "{said}");
+  ok("s", &format!("rm -rf look && $NV clone {url} main look >/dev/null 2>&1"));
+  assert_eq!(std::fs::read_to_string(root.join("look/f")).unwrap(), "good two\n", "main is where the first promotion left it");
+
+  // The events, in order: one `promoted`, whatever was asked twice.
+  let events = ok("w", &format!("$NV team events {url}"));
+  assert_eq!(events.matches("promoted").count(), 1, "{events}");
+  let pins = events.find("pinned").unwrap();
+  assert!(pins < events.find("promoted").unwrap(), "{events}");
+  // A worker takes them into its inbox from its cursor: what is said to it, not to others.
+  ok("s", &format!("$NV team say {url} w 'f says bad: make it good' {n2} && $NV team say {url} someone-else 'not for w'"));
+  let told = ok("w", "$NV team follow w w && $NV inbox w");
+  assert!(told.contains("make it good") && !told.contains("not for w"), "{told}");
+  assert!(told.find("pinned").unwrap() < told.find("make it good").unwrap(), "{told}");
+  ok("s", &format!("$NV team say {url} w 'and once more'"));
+  let again = ok("w", "$NV team follow w w && $NV inbox w");
+  assert!(again.contains("once more") && !again.contains("pinned") && !again.contains("make it good"), "from the cursor on: {again}");
+}
+
 #[test]
 fn a_repository_is_read_and_written_by_those_given_a_key() {
   // mizchi/newvcs#29: the server took anything from anyone. A request bears a key now, kept by
@@ -7467,6 +7587,61 @@ fn a_settling_that_joins_two_commits_says_so() {
     assert!(said.contains("joined with the commit before it") && said.contains("B first; B second"), "{subjects:?}\n{said}");
   } else {
     assert!(!said.contains("joined"), "{subjects:?}\n{said}");
+  }
+}
+
+#[test]
+fn a_commit_whose_own_version_does_not_merge_clean_keeps_it_by_joining_the_next() {
+  // The forty-ninth round: a commit that changed the settled file and another file, whose own
+  // version of the settled file did not merge clean, was left with the ref's version of it, under
+  // its message: pushed, it said it changed the file and did not, and its version was on no commit
+  // of the ref. As the sync says, such a commit is one with the next, under the lines of both.
+  let Some((root, url)) = shared_file("settle-joins-whole") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("a.txt", "one\nann\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&bob, "shared.txt", 1, "b first");
+  bob.write("other.txt", "other\n");
+  bob.commit("B first");
+  replace_line(&bob, "shared.txt", 1, "b second");
+  bob.commit("B second");
+  replace_line(&ann, "shared.txt", 1, "ann's one");
+  ann.commit("A");
+  ann.push().unwrap();
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["shared.txt".to_string()]);
+  let text = bob.read("shared.txt").unwrap();
+  let kept: String = text
+    .lines()
+    .filter(|l| !l.starts_with("<<<<<<<") && !l.starts_with("=======") && !l.starts_with(">>>>>>>") && !l.starts_with("|||||||"))
+    .map(|l| format!("{l}\n"))
+    .collect();
+  bob.write("shared.txt", &kept);
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let out = common::bounded(Command::new(nv).args(["commit", bob.dir.to_str().unwrap()]));
+  let said = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  let chain = workspace::pending(&mut bob.store, &bob.ws).unwrap();
+  // Every commit that says it changed shared.txt has its own version of it: "b first" is in the
+  // one under "B first", or that one is joined with "B second".
+  for (id, c) in &chain {
+    let subject = String::from_utf8_lossy(&c.rest).split_once("\n\n").unwrap().1.lines().next().unwrap().to_string();
+    let root = newvcs::commit::root_of(&mut bob.store, id).unwrap().unwrap();
+    let entry = newvcs::manifest::lookup(&mut bob.store, root, b"shared.txt").unwrap().unwrap();
+    let held = String::from_utf8_lossy(&bob.store.get(&entry.id).unwrap().unwrap()).into_owned();
+    if subject == "B first" {
+      assert!(held.contains("b first"), "\"B first\" holds no version of its own:\n{held}\n{said}");
+    }
+  }
+  let subjects: Vec<String> =
+    chain.iter().map(|(_, c)| String::from_utf8_lossy(&c.rest).split_once("\n\n").unwrap().1.lines().next().unwrap().to_string()).collect();
+  if subjects.len() == 1 {
+    assert!(subjects[0].contains("B first; B second") && said.contains("joined with the commit before it"), "{subjects:?}\n{said}");
+    let (id, _) = &chain[0];
+    let root = newvcs::commit::root_of(&mut bob.store, id).unwrap().unwrap();
+    assert!(newvcs::manifest::lookup(&mut bob.store, root, b"other.txt").unwrap().is_some(), "the joined commit keeps other.txt");
   }
 }
 

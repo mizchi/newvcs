@@ -155,10 +155,24 @@ nv: an experiment in keeping Git's object ids without Git's storage
         http(s)://host), read from standard input; every request below that
         address bears it. Kept in ~/.config/nv/keys, for this user alone.
         NV_TOKEN gives a key to one command instead.
-  nv grant <url-of-repository> <label> read|write [<url-of-another-repository>]
+  nv grant <url-of-repository> <label> read|write|worker|checker|supervisor [<url-of-another-repository>]
         With the server's own key: make a key of the repository and print it,
         once. Given another repository, the key that has the label there is
         given this repository too, and there is no new key to hand over
+  nv team policy <file>
+  nv team rule <url-of-repository> <ref> promoted|none
+  nv team approve|retire <url-of-repository> <policy>
+  nv team pin <url-of-repository> <ref> <from-ref> <policy> [<commit>]
+  nv team check|promote <url-of-repository> <candidate>
+  nv team say <url-of-repository> <label> <text> [<candidate>]
+  nv team events <url-of-repository> [<after>]
+  nv team follow <dir> [<label>]
+        A team on one server (mizchi/newvcs#98): a ref only promotion moves
+        (`rule`, with the server's own key), check policies approved by their
+        id (the id `policy` prints of the file the checks are read from), a
+        candidate pinned by a supervisor key, checked by a checker key in a
+        clean checkout with the checks of the policy as the ref it is for has
+        it, and promoted. `follow` takes the events into `nv inbox`
   nv revoke <url-of-repository> <label>
         Take a key back
   nv keys <url-of-repository>
@@ -324,6 +338,93 @@ fn opened(dir: &str) -> Result<(Workspace, Store)> {
 /// Write the body of each of these commits (not pushed, oldest first) with the `[body]` hook,
 /// under its summary line, of its change on the one before; where the hook gives none, the commit
 /// keeps what it had, and that is said. The commits made again.
+/// `nv team ...` (mizchi/newvcs#98). Each form is held to its own count of arguments before
+/// anything is asked of a server.
+fn team(args: &[String]) -> Result<()> {
+  use newvcs::team;
+  let given: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+  let wrong = || format!("{}\n{USAGE}", "nv team: not a form it takes");
+  match given.as_slice() {
+    ["policy", file] => {
+      let bytes = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+      // What is approved is what a checker can run: a file that does not parse is not a policy.
+      newvcs::checks::parse(std::str::from_utf8(&bytes).map_err(|_| format!("{file} is not UTF-8"))?)?;
+      println!("{}", team::policy_of(&bytes));
+    }
+    ["rule", url, name, rule] => {
+      team::rule(url, name, rule)?;
+      match *rule {
+        "promoted" => eprintln!("`{name}` is moved by promotion alone"),
+        _ => eprintln!("`{name}` takes pushes again"),
+      }
+    }
+    [verb @ ("approve" | "retire"), url, policy] => {
+      team::approve(url, policy, *verb == "approve")?;
+      match *verb {
+        "approve" => eprintln!("the policy {} is approved", &policy[..12.min(policy.len())]),
+        _ => eprintln!("the policy {} is approved no more: every candidate pinned under it is stale", &policy[..12.min(policy.len())]),
+      }
+    }
+    ["pin", url, target, from, policy, commit @ ..] if commit.len() <= 1 => {
+      let (n, commit, expect) = team::pin(url, target, from, policy, commit.first().copied())?;
+      eprintln!("candidate {n}: {} of `{from}` for `{target}`, which is to be at {} when it is promoted", &commit[..12], &expect[..12]);
+      println!("{n}");
+    }
+    ["check", url, n] => {
+      let checked = team::check(url, n)?;
+      for (name, outcome, took) in &checked.results {
+        println!("{name}: {} in {:.1} s", outcome.word(), took.as_secs_f64());
+      }
+      let said = if checked.passed { "passed" } else { "failed" };
+      println!("candidate {n} {said}: recorded as attempt {}", checked.attempt);
+      if !checked.passed {
+        exit(1);
+      }
+    }
+    ["promote", url, n] => {
+      let receipt = team::promote(url, n)?;
+      let s = |name: &str| receipt[name].as_str().unwrap_or_default().to_string();
+      println!(
+        "candidate {n} promoted: `{}` is at {} (it was at {}), event {}",
+        s("ref"),
+        s("to"),
+        s("from"),
+        receipt["event"].as_u64().unwrap_or_default()
+      );
+    }
+    ["say", url, to, text, about @ ..] if about.len() <= 1 => {
+      let event = team::say(url, to, about.first().copied(), text)?;
+      eprintln!("said to `{to}`, as event {event}");
+    }
+    ["events", url, after @ ..] if after.len() <= 1 => {
+      let mut after: u64 = match after.first() {
+        Some(n) => n.parse().map_err(|_| format!("`{n}` is not the number of an event"))?,
+        None => 0,
+      };
+      loop {
+        let (events, more) = team::events(url, after)?;
+        for event in &events {
+          println!("{}", team::line(event));
+        }
+        match events.last().and_then(|e| e["seq"].as_u64()) {
+          Some(last) if more => after = last,
+          _ => break,
+        }
+      }
+    }
+    ["follow", dir, label @ ..] if label.len() <= 1 => {
+      let root = workspace::top_of(Path::new(dir)).ok_or("not in a workspace")?;
+      let _held = workspace::lock(&root)?;
+      let ws = Workspace::open(&root)?;
+      let url = ws.remote.clone().ok_or("the workspace follows no ref of a server: `nv remote` first")?;
+      let told = team::forward(&root, &url, label.first().copied())?;
+      eprintln!("{} taken into the inbox, up to event {}", counted(told, "event"), team::cursor(&root));
+    }
+    _ => return Err(wrong()),
+  }
+  Ok(())
+}
+
 /// End with a code of its own, where nothing else is coming: a signal that has come ends the
 /// process by itself first (a review of mizchi/newvcs#44: a checkpoint whose conditions failed
 /// could end with 1 while a stop by a signal was under way).
@@ -1539,10 +1640,13 @@ fn run(args: &[String]) -> Result<()> {
         let mut left: Vec<String> = done.left.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
         left.sort();
         eprintln!(
-          "nv: changed after the restore was cut short, where it had nothing to write, and left as {} on top of the state: {}{}",
+          "nv: not as the state has {}, and left as {} on top of it: {}{}. The restore that was cut short had nothing to write there, \
+           so this is a change made since, or one made before and reported only since. `nv restore` again writes the state over {}",
+          if left.len() == 1 { "it" } else { "them" },
           if left.len() == 1 { "it is" } else { "they are" },
           left.join(", "),
-          done.kept.map(|id| format!(" (all of it is in {}, kept)", &hex(&id)[..12])).unwrap_or_default()
+          done.kept.map(|id| format!(" (all of it is in {}, kept)", &hex(&id)[..12])).unwrap_or_default(),
+          if left.len() == 1 { "it" } else { "them" },
         );
       }
     }
@@ -1637,6 +1741,7 @@ fn run(args: &[String]) -> Result<()> {
         }
       }
     }
+    "team" => team(args)?,
     "revoke" => {
       remote::revoke(arg(1)?, arg(2)?)?;
       eprintln!("the key `{}` opens nothing in {} any more", arg(2)?, arg(1)?.trim_end_matches('/'));
@@ -2415,6 +2520,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("key", 1, 1, &["--forget"]),
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),
+  ("team", 2, 6, &[]),
   ("revoke", 2, 2, &[]),
   ("push", 1, 1, &["--no-sync", "--quiet", "--flatten"]),
   ("sync", 1, 1, &["--quiet"]),

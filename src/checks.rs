@@ -101,7 +101,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
-  fn word(self) -> &'static str {
+  pub fn word(self) -> &'static str {
     match self {
       Outcome::Passed => "passed",
       Outcome::Failed => "failed",
@@ -229,7 +229,7 @@ fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
   trusted(root, parse(&String::from_utf8_lossy(&bytes))?)
 }
 
-fn parse(text: &str) -> Result<Config> {
+pub fn parse(text: &str) -> Result<Config> {
   let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
   // A key nv does not know is a mistake, not nothing: a misspelt `after` would run a condition
   // before the one it waits for, and a misspelt `each` would commit nothing, both silently.
@@ -334,6 +334,41 @@ fn in_order(checks: Vec<Check>) -> Result<Vec<Check>> {
 
 fn runs_dir(root: &Path) -> PathBuf {
   root.join(workspace::META).join("checks")
+}
+
+/// Run the conditions of `config` in `dir`, which is no workspace of a writer's (a clean checkout
+/// of a candidate, mizchi/newvcs#98): each as `run` runs it, its output in `logs`, nothing
+/// recorded. `NV_STATE` is the commit checked.
+pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<Vec<(String, Outcome, Duration)>> {
+  std::fs::create_dir_all(logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
+  let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
+  for check in &config.checks {
+    let waited_on = check.after.iter().all(|name| results.iter().any(|(n, o, _)| n == name && *o == Outcome::Passed));
+    if !waited_on {
+      results.push((check.name.clone(), Outcome::NotRun, Duration::ZERO));
+      continue;
+    }
+    let log = std::fs::File::create(logs.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    command
+      .arg("condition-step")
+      .arg(std::process::id().to_string())
+      .arg(&check.run)
+      .current_dir(dir)
+      .env("NV_STATE", state)
+      .stdin(std::process::Stdio::null())
+      .stdout(log.try_clone().map_err(|e| e.to_string())?)
+      .stderr(log);
+    let started = Instant::now();
+    let outcome = match crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name)) {
+      Ok(status) if status.success() => Outcome::Passed,
+      Ok(_) => Outcome::Failed,
+      Err(why) if why.contains("did not finish") => Outcome::TimedOut,
+      Err(why) => return Err(why),
+    };
+    results.push((check.name.clone(), outcome, started.elapsed()));
+  }
+  Ok(results)
 }
 
 /// Record what is on disk, run the conditions against it, and make checkpoints of what passed.
@@ -1251,7 +1286,7 @@ mod tests {
   #[test]
   fn a_walk_back_that_runs_out_is_no_proof_the_files_stayed() {
     use crate::store::Kind;
-    let dir = std::env::temp_dir().join(format!("nv-checks-left-{}", std::process::id()));
+    let dir = crate::test_dir("nv-checks-left");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let (a, b) = (store.put(Kind::Blob, b"a", None).unwrap(), store.put(Kind::Blob, b"b", None).unwrap());

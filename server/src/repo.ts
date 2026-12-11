@@ -36,10 +36,33 @@ import { objectId } from "./hash.ts";
 const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 
 /// What a key may do in a repository. Writing includes reading.
-export type May = "read" | "write";
+/// What a key may do. `read` and `write` as ever; and for a team that promotes candidates
+/// (mizchi/newvcs#98), a `worker` writes as `write` does, a `checker` records how checks went, and
+/// a `supervisor` pins candidates, promotes them and says what is to be repaired. Each reads.
+export type May = "read" | "write" | "worker" | "checker" | "supervisor";
+export const KINDS: readonly May[] = ["read", "write", "worker", "checker", "supervisor"];
+/// What a request asks to do.
+export type Need = "read" | "write" | "check" | "supervise";
 
 /// Whether what a key may do is enough for what it asks.
-export const enough = (has: May | null, needs: May) => has === "write" || (has === "read" && needs === "read");
+export const enough = (has: May | null, needs: Need) =>
+  has !== null &&
+  (needs === "read" ||
+    (needs === "write" && (has === "write" || has === "worker")) ||
+    (needs === "check" && has === "checker") ||
+    (needs === "supervise" && has === "supervisor"));
+
+/// An answer of the promotion's: what to say, and the status to say it with.
+export type Answer = { status: number; body: Record<string, unknown> };
+const refusal = (status: number, error: string): Answer => ({ status, body: { error } });
+/// The rule of a ref that only promotion moves.
+export const PROMOTED = "promoted";
+export const promotedOnly = (ref: string) => `\`${ref}\` moves only by promotion: push to another ref, and have a candidate of it pinned and promoted`;
+const unhexId = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
+/// The most bytes of what a supervisor says to a worker.
+export const SAY_MAX = 4096;
+/// The most events one read hands over.
+export const EVENTS_PAGE = 1000;
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
 /// in an object of its own when `pack` is null.
@@ -192,6 +215,12 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ref_rules (ref TEXT PRIMARY KEY, rule TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS policies (id TEXT PRIMARY KEY, made INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, source TEXT NOT NULL, commit_id TEXT NOT NULL, expect TEXT NOT NULL, policy TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS checks (candidate INTEGER NOT NULL, attempt TEXT NOT NULL, policy TEXT NOT NULL, outcome TEXT NOT NULL, checker TEXT NOT NULL, key TEXT, at INTEGER NOT NULL, PRIMARY KEY (candidate, attempt));
+      CREATE TABLE IF NOT EXISTS promotions (candidate INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -221,7 +250,7 @@ export class Repo extends DurableObject<Env> {
   /// same synchronous step as the write it guards, so that a key taken back before the write is
   /// refused by it, however long the request took to get here (twenty-second round: a push whose
   /// body had come, checked, landed after its key was taken back). `null` is the server's own key.
-  private hold(asker: string | null, needs: May): void {
+  private hold(asker: string | null, needs: Need): void {
     if (asker !== null && !enough(this.may(asker), needs)) throw new Error(TAKEN_BACK);
   }
 
@@ -385,6 +414,9 @@ export class Repo extends DurableObject<Env> {
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
+      // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
+      // the step that would write, as the rule may have been set since the Worker asked.
+      if (this.rule(ref) === PROMOTED) throw new Error(promotedOnly(ref));
       // The contents are in the bucket already. Whatever becomes of the commits, the repository has them.
       this.place(contents);
       if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
@@ -1288,6 +1320,180 @@ export class Repo extends DurableObject<Env> {
   /// The pushes the ref keeps aside, oldest first: each with the first of the paths it clashed on
   /// and how many there were. One kept before only the first were kept has all of them in its row,
   /// and is answered as the others are.
+  /// The rule a ref is under, if any: `promoted` for one only a promotion moves.
+  rule(ref: string): string | null {
+    if (!this.made) return null;
+    return this.ctx.storage.sql.exec<{ rule: string }>("SELECT rule FROM ref_rules WHERE ref = ?", ref).toArray()[0]?.rule ?? null;
+  }
+
+  /// Put a ref under a rule, or take it from under one (`null`).
+  setRule(ref: string, rule: string | null): void {
+    this.schema();
+    if (rule === null) this.ctx.storage.sql.exec("DELETE FROM ref_rules WHERE ref = ?", ref);
+    else this.ctx.storage.sql.exec("INSERT OR REPLACE INTO ref_rules (ref, rule) VALUES (?, ?)", ref, rule);
+  }
+
+  /// Approve a check policy, by its id; or take the approval back, which leaves every candidate
+  /// pinned under it stale.
+  approve(policy: string): void {
+    this.schema();
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO policies (id, made) VALUES (?, ?)", policy, Date.now());
+  }
+  retire(policy: string): boolean {
+    this.schema();
+    return this.ctx.storage.sql.exec("DELETE FROM policies WHERE id = ?", policy).rowsWritten > 0;
+  }
+
+  /// Who a key is, by the label it was granted under; the server's own key is `server`.
+  private labelOf(asker: string | null): string {
+    if (asker === null) return "server";
+    return this.ctx.storage.sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ?", asker).toArray()[0]?.label ?? "?";
+  }
+
+  /// An event, numbered in the order the repository took it: what a worker reads from its cursor.
+  private event(kind: string, body: Record<string, unknown>): number {
+    const sql = this.ctx.storage.sql;
+    sql.exec("INSERT INTO events (kind, at, body) VALUES (?, ?, ?)", kind, Date.now(), JSON.stringify(body));
+    return sql.exec<{ seq: number }>("SELECT last_insert_rowid() AS seq").toArray()[0]!.seq;
+  }
+
+  /// Where a commit is on a ref's history, if it is there.
+  private seqOn(ref: string, id: Uint8Array): number | null {
+    return this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, id).toArray()[0]?.seq ?? null;
+  }
+
+  /// Pin `commit` of `source` as a candidate for `ref`: the exact commit, the tip `ref` is expected
+  /// to be at when it is promoted, and the check policy it is to pass under. A later push to
+  /// `source` is not this candidate; it is a later one's to pin.
+  pin(asker: string | null, ref: string, source: string, commit: string, expect: string, policy: string): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      const sql = this.ctx.storage.sql;
+      if (ref === source) return refusal(400, "a candidate comes from another ref than the one it is promoted to");
+      if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return refusal(409, `the check policy ${policy} is not approved here`);
+      const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
+      if (!at) return refusal(409, `\`${ref}\` has no commit yet: push its first one before it is under a rule`);
+      if (hex(new Uint8Array(at.tip)) !== expect) return refusal(409, `\`${ref}\` is at ${hex(new Uint8Array(at.tip))}, not at the ${expect} expected`);
+      const to = this.seqOn(source, unhexId(commit));
+      if (to === null) return refusal(409, `${commit} is not on \`${source}\``);
+      const from = this.seqOn(source, unhexId(expect));
+      if (from === null || from >= to) return refusal(409, `${commit} is not ahead of \`${ref}\` on \`${source}\`: \`${ref}\`'s tip is not below it there`);
+      const by = this.labelOf(asker);
+      sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now());
+      const candidate = sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").toArray()[0]!.id;
+      const pinned = { candidate, ref, source, commit, expect, policy, by };
+      const seq = this.event("pinned", pinned);
+      return { status: 200, body: { ...pinned, event: seq } };
+    });
+  }
+
+  /// A candidate as it was pinned, the checks recorded on it, and its promotion if it had one.
+  candidate(id: number): Answer {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const c = sql.exec("SELECT id, ref, source, commit_id, expect, policy, by, at FROM candidates WHERE id = ?", id).toArray()[0];
+    if (!c) return refusal(404, "no such candidate");
+    const checks = sql.exec("SELECT attempt, policy, outcome, checker, at FROM checks WHERE candidate = ? ORDER BY rowid", id).toArray();
+    const promoted = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
+    const { commit_id, ...rest } = c as Record<string, unknown>;
+    return { status: 200, body: { ...rest, commit: commit_id, checks, promoted: promoted ? JSON.parse(promoted.receipt) : null } };
+  }
+
+  /// How one attempt to check a candidate went. Under the policy the candidate was pinned with, or
+  /// not at all; an attempt is recorded once, and recorded again only as it was.
+  check(asker: string | null, id: number, attempt: string, policy: string, outcome: "pass" | "fail"): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "check");
+      const sql = this.ctx.storage.sql;
+      const c = sql.exec<{ policy: string }>("SELECT policy FROM candidates WHERE id = ?", id).toArray()[0];
+      if (!c) return refusal(404, "no such candidate");
+      if (c.policy !== policy) return refusal(409, `the candidate is to be checked under the policy ${c.policy}, not ${policy}`);
+      const was = sql.exec<{ outcome: string }>("SELECT outcome FROM checks WHERE candidate = ? AND attempt = ?", id, attempt).toArray()[0];
+      if (was) {
+        if (was.outcome !== outcome) return refusal(409, `the attempt ${attempt} is recorded already, as ${was.outcome}`);
+        return { status: 200, body: { candidate: id, attempt, policy, outcome, again: true } };
+      }
+      const checker = this.labelOf(asker);
+      sql.exec("INSERT INTO checks (candidate, attempt, policy, outcome, checker, key, at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, attempt, policy, outcome, checker, asker, Date.now());
+      const recorded = { candidate: id, attempt, policy, outcome, checker };
+      const seq = this.event("checked", recorded);
+      return { status: 200, body: { ...recorded, event: seq } };
+    });
+  }
+
+  /// Advance the candidate's ref to the candidate's exact commit, in one step: the last check
+  /// recorded on it passed, under its policy, by a checker that still may check; the policy is
+  /// still approved; the ref is at the tip it was pinned expecting; and the commits from there to
+  /// the candidate are a line, each on the one before. A candidate promoted before is answered
+  /// with the receipt it had.
+  promote(asker: string | null, id: number): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      const sql = this.ctx.storage.sql;
+      const c = sql
+        .exec<{ ref: string; source: string; commit_id: string; expect: string; policy: string }>("SELECT ref, source, commit_id, expect, policy FROM candidates WHERE id = ?", id)
+        .toArray()[0];
+      if (!c) return refusal(404, "no such candidate");
+      const done = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
+      if (done) return { status: 200, body: JSON.parse(done.receipt) as Record<string, unknown> };
+      const last = sql.exec<{ outcome: string; policy: string; key: string | null; attempt: string }>("SELECT outcome, policy, key, attempt FROM checks WHERE candidate = ? ORDER BY rowid DESC LIMIT 1", id).toArray()[0];
+      if (!last) return refusal(409, "no check is recorded on the candidate: it stays where it is until one passes");
+      if (last.outcome !== "pass") return refusal(409, `the last check recorded on the candidate (${last.attempt}) did not pass`);
+      if (last.policy !== c.policy) return refusal(409, "the last check recorded on the candidate was under another policy");
+      if (last.key !== null && !enough(this.may(last.key), "check")) return refusal(409, "the key that recorded the passing check may no longer check: check it again");
+      if (sql.exec("SELECT 1 FROM policies WHERE id = ?", c.policy).toArray().length === 0) return refusal(409, `the policy ${c.policy} is no longer approved: the candidate is stale`);
+      const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", c.ref).toArray()[0];
+      if (!at || hex(new Uint8Array(at.tip)) !== c.expect) return refusal(409, `\`${c.ref}\` is no longer at ${c.expect}: pin a candidate on where it is now`);
+      const from = this.seqOn(c.source, unhexId(c.expect));
+      const to = this.seqOn(c.source, unhexId(c.commit_id));
+      if (from === null || to === null || from >= to) return refusal(409, `the candidate is not ahead of \`${c.ref}\` on \`${c.source}\``);
+      const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", c.source, from, to).toArray();
+      const chain: Uint8Array[] = [];
+      const changes: Commit["changes"][] = [];
+      let previous: Uint8Array = unhexId(c.expect);
+      for (const row of ids) {
+        const bytes = this.commit(new Uint8Array(row.id));
+        if (!bytes) return refusal(409, "a commit between the tip and the candidate is not here");
+        const decoded = decode(bytes);
+        if (!decoded.parents[0] || hex(decoded.parents[0]) !== hex(previous)) return refusal(409, "the commits up to the candidate are not a line from the tip: it is not a fast-forward");
+        chain.push(bytes);
+        changes.push(decoded.changes);
+        previous = idOf(bytes);
+      }
+      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => []);
+      if (landed.status !== "updated" || landed.commit !== c.commit_id) throw new Error("a promotion landed on another commit than the candidate's");
+      const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy };
+      const seq = this.event("promoted", receipt);
+      const answer = { ...receipt, event: seq };
+      sql.exec("INSERT INTO promotions (candidate, receipt) VALUES (?, ?)", id, JSON.stringify(answer));
+      return { status: 200, body: answer };
+    });
+  }
+
+  /// Something a supervisor says to a worker (by its key's label), about a candidate or not: what
+  /// to repair, as an event the worker reads from its cursor.
+  say(asker: string | null, to: string, candidate: number | null, text: string): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      if (candidate !== null && this.ctx.storage.sql.exec("SELECT 1 FROM candidates WHERE id = ?", candidate).toArray().length === 0) return refusal(404, "no such candidate");
+      const said = { to, candidate, text, by: this.labelOf(asker) };
+      return { status: 200, body: { ...said, event: this.event("said", said) } };
+    });
+  }
+
+  /// The events after `after`, in order, at most a page of them.
+  events(after: number, limit = EVENTS_PAGE): { seq: number; kind: string; at: number }[] {
+    this.schema();
+    return this.ctx.storage.sql
+      .exec<{ seq: number; kind: string; at: number; body: string }>("SELECT seq, kind, at, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit)
+      .toArray()
+      .map(({ body, ...row }) => ({ ...(JSON.parse(body) as Record<string, unknown>), ...row }));
+  }
+
   divergent(ref: string): { id: string; onto: string; paths: string[]; clashes: number }[] {
     this.schema();
     const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);

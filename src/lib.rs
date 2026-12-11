@@ -31,6 +31,7 @@ pub mod output;
 pub mod remote;
 pub mod safe;
 pub mod store;
+pub mod team;
 pub mod textdiff;
 pub mod union;
 pub mod watch;
@@ -237,6 +238,27 @@ pub(crate) fn temporary_for(path: &std::path::Path) -> std::path::PathBuf {
   }
   let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
   path.with_file_name(format!(".{name}.tmp{}", std::process::id()))
+}
+
+/// Where a unit test keeps its files: under one directory for each run of the tests, in a place
+/// for files of the moment. A run takes away what runs before it left that are not running any
+/// more: each left its directories behind, and runs of them filled a disk (forty-ninth round).
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+  static CLEARED: std::sync::Once = std::sync::Once::new();
+  let all = std::env::temp_dir().join("nv-unit-tests");
+  CLEARED.call_once(|| {
+    for entry in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+      let pid = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
+      // A process that is gone answers a signal of 0 with ESRCH; one of another user's, with EPERM.
+      if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)) {
+        let _ = std::fs::remove_dir_all(entry.path());
+      }
+    }
+  });
+  let dir = all.join(std::process::id().to_string()).join(name);
+  let _ = std::fs::create_dir_all(all.join(std::process::id().to_string()));
+  dir
 }
 
 #[cfg(test)]

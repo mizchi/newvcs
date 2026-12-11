@@ -3726,3 +3726,55 @@ fn a_restore_waits_for_a_merge_git_stopped_in() {
   );
   assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "ag.txt");
 }
+
+#[test]
+// Forty-ninth round: Git brings work in without a MERGE_HEAD as well: a squash merge (stopped or
+// not), a `cherry-pick -n` or a `stash pop` that left a conflict. Written back to a state, that
+// work was undone by the next `nv commit`, unsaid.
+fn a_restore_waits_for_work_git_brought_in_without_a_merge() {
+  for (name, bring) in [
+    ("squash-stopped", "(git merge --squash other >/dev/null 2>&1; true)"),
+    ("squash-clean", "git merge --squash clean >/dev/null 2>&1"),
+    ("pick-n", "(git cherry-pick -n other >/dev/null 2>&1; true)"),
+    (
+      "stash-pop",
+      "printf 'one\\nSTASHED\\nthree\\n' > a.txt && git stash -q && git checkout -q other && (git stash pop >/dev/null 2>&1; true)",
+    ),
+  ] {
+    let dir = adopted(&format!("restore-brought-{name}"));
+    ok(
+      &dir,
+      "git checkout -qb other && printf 'one\\nOTHER\\nthree\\n' > a.txt && echo added > new.txt && git add -A && git commit -qm other \
+       && git checkout -q main && git checkout -qb clean && echo clean > clean.txt && git add clean.txt && git commit -qm clean \
+       && git checkout -q main && printf 'one\\nMAIN\\nthree\\n' > a.txt && git commit -qam main",
+    );
+    ok(&dir, &format!("echo agent > ag.txt && $NV mark . before >/dev/null && {bring}"));
+    let before = ok(&dir, "git status --porcelain | sort");
+    let out = sh(&dir, "$NV restore . before");
+    assert!(!out.status.success(), "{name}: {}", text(&out));
+    assert!(text(&out).contains("Git"), "{name}: {}", text(&out));
+    assert_eq!(ok(&dir, "git status --porcelain | sort"), before, "{name}");
+  }
+}
+
+/// Forty-ninth round: a file the developer stopped tracking with Git (`git rm --cached` and a
+/// commit, or `git reset HEAD~1` of the commit that added it) stays on disk, untracked, as Git has
+/// it. `nv commit --recorded` and `--tracked` published it again with the agent's own edit.
+#[test]
+fn a_file_git_stopped_tracking_is_not_published_again() {
+  for (case, untrack) in [
+    ("rm-recorded", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'"),
+    ("rm-tracked", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'"),
+    ("reset-tracked", "git reset -q HEAD~1"),
+    ("reset-recorded", "git reset -q HEAD~1"),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt && $NV record . a.txt"));
+    let look = if case.ends_with("recorded") { "--recorded" } else { "--tracked" };
+    ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "?? f2.txt", "{case}");
+    assert_eq!(ok(&dir, "cat f2.txt"), "local-only", "{case}");
+  }
+}

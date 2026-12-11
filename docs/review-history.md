@@ -6218,3 +6218,55 @@ Kept to the safe range, on 796b7f3, with the same three random testers as the fo
     where a recorded link stands where the state has a directory, naming a path beyond the link;
     two `nv watch --start` at once leave one failed, and one said a process with no id. Nothing
     is lost in any; in the TODO.
+
+## The forty-ninth round
+
+Kept to the safe range, on 2057251, with the same three random testers.
+
+- **Beside Git**, against Git and a model of states: 468 seeds and about 170,000 commands.
+  Nothing was lost.
+  - **A restore while Git had brought work in without a `MERGE_HEAD`**: a squash merge,
+    stopped or not, a `cherry-pick -n` or a `stash pop` that left a conflict. The forty-eighth
+    round's refusal looked for `MERGE_HEAD` and its like only, and the next nv commit undid what
+    Git had brought in. A restore now refuses also while `SQUASH_MSG` is there or Git's index
+    holds a conflict (`a_restore_waits_for_work_git_brought_in_without_a_merge`).
+  - **A file the developer stopped tracking** (`git rm --cached` and a commit, or `git reset
+    HEAD~1` of the commit that added it) was published again by the next `nv commit --recorded`
+    or `--tracked`: following Git's move, nv handed the path back to the reported writes as if
+    Git had moved without writing it. A path Git's commit and Git's index both lack is left
+    untracked now (`a_file_git_stopped_tracking_is_not_published_again`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: about 56 seeds,
+  50,000 commands and 2,400 kills. Nothing was lost.
+  - **`nv verify` beside checkouts on a standalone store** took a ready tree that a checkout
+    retired, or put in place again, while it was read for damage, and removed it: 31 of 595
+    runs of the reviewer's script failed. A tree is now taken for damaged only if it is still
+    the ready copy once it has been read (`verify_beside_checkouts_takes_no_retired_tree_for_damage`);
+    0 of 602 runs failed after.
+  - A killed restore, then a file written under a directory the state makes a file: finishing
+    the restore refuses, naming the new file, and said "what was on disk and could be recorded,
+    is", which was not so, since nothing is recorded until the restore is finished. It says now
+    to move the file out, restore, and put it back. Nothing is lost; in the TODO.
+- **Many writers on a local server**, against a model of what each writer committed: 1,008
+  seeds, about 418,000 commands, 19,152 kills and 17,081 pushes. No work was lost: every edit
+  committed is in the ref or in the workspace that made it.
+  - **A commit whose own version of a file the sync held out was left without it.** A writer
+    committed an edit to a file and to another file, then a second edit of the same file; the
+    ref changed the file too. Settling it went into the last commit, and the first was pushed
+    with the ref's version and its message, saying it changed a file whose change of its own was
+    on no commit of the ref (it was in the writer's log). Where an earlier commit's own version of
+    a settled file does not merge clean with what settled it, that commit is now one with the
+    next, under both messages and with what else it changed
+    (`a_commit_whose_own_version_does_not_merge_clean_keeps_it_by_joining_the_next`). An edit of
+    a file followed by a commit that removes it, while the ref removed it too, is a series whose
+    result is the ref's: no conflict is named, and the edit is in no commit of the ref. That is
+    the series' net effect, and is in `docs/limitations.md`.
+  - **A `--recorded` restore cut short, then an edit that was made before it reported**:
+    finishing the restore left the file as it was and said it had changed after the cut. It
+    cannot tell the two apart; it says so now, and that restoring again writes the state over
+    the file (`a_cut_restore_does_not_say_an_edit_reported_late_was_made_after_it`).
+  - After a killed `restore before-sync` every command refuses until it is run again, as meant;
+    the refusal also offered `git rebase --abort` where there is no Git. It names `nv git rebase
+    --abort` now, and Git's only beside Git.
+
+Counted towards three clean rounds: not this one. Nothing was lost, but commits were published
+that said less than their writer committed.

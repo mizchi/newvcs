@@ -558,7 +558,7 @@ mod tests {
   use super::*;
 
   fn store(name: &str) -> Store {
-    let dir = std::env::temp_dir().join(format!("newvcs-manifest-{}-{name}", std::process::id()));
+    let dir = crate::test_dir(&format!("newvcs-manifest-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     Store::create(&dir).unwrap()
   }

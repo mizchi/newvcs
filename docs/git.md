@@ -797,6 +797,17 @@ There Git is Git:
   side's files. Recording (`snapshot`, `mark`) goes on working; `restore`
   refuses too, since the files it would write back are what Git brought in,
   and the commit that concludes it would undo them (forty-eighth round).
+  The same holds where Git brought work in and left no `MERGE_HEAD`: a
+  squash merge, stopped or not, until it is committed or reset, and a
+  conflict Git's index holds unsettled after a `cherry-pick -n` or a
+  `stash pop` (forty-ninth round). A `cherry-pick -n` that applied cleanly
+  is only staging, which Git does not tell apart from the user's, and is
+  not refused.
+- **A file Git stopped tracking stays untracked.** After `git rm --cached`
+  and a commit, or `git reset HEAD~1` of the commit that added a file, the
+  file is on disk and in no commit or index of Git's; nv takes it for
+  untracked too, and `nv commit` (with `--recorded` and `--tracked` as
+  well) does not publish it again (forty-ninth round).
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.

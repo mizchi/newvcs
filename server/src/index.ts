@@ -92,7 +92,7 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, promotedOnly, SAY_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
@@ -172,6 +172,16 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "GET storage": [],
   "GET divergent": [],
   "GET commits": [],
+  "POST rule": ["rule"],
+  "DELETE rule": [],
+  "POST policy": [],
+  "DELETE policy": [],
+  "POST pin": ["from", "commit", "expect", "policy"],
+  "GET candidate": [],
+  "POST check": ["attempt", "policy", "outcome"],
+  "POST promote": [],
+  "POST say": ["candidate"],
+  "GET events": ["after"],
 };
 
 /// How long an adoption lets what else the server was asked go first, before each step that
@@ -1258,8 +1268,8 @@ export default {
         if (arg === "all" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "a key's label is 1 to 64 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is not `all`" }, 400);
         if (request.method === "DELETE") return (await repo.revoke(arg)) ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
-        const may = url.searchParams.get("may");
-        if (may !== "read" && may !== "write") return json({ error: "a key may `read` or `write`: ?may=" }, 400);
+        const may = url.searchParams.get("may") as May | null;
+        if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker` or a `supervisor`: ?may=" }, 400);
         // A key someone has already, known here by its hash, for a second repository; or a new
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
@@ -1274,13 +1284,82 @@ export default {
         if ((await repo.grant(arg, hash, may)) !== null) throw new Error("a key just made is under another label already");
         return json({ label: arg, may, hash, key });
       }
+      // A ref's rule and the policies checks run under are the server's key's to set, as keys are.
+      if (what === "rule" || what === "policy") {
+        if (!who.admin) return json({ error: `a ref's rule and an approved policy are set with the server's own key` }, 403);
+        if (what === "rule") {
+          if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+          if (request.method === "DELETE") return (await repo.setRule(arg, null), new Response(null, { status: 204 }));
+          if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+          if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\`: ?rule=${PROMOTED}` }, 400);
+          await repo.setRule(arg, PROMOTED);
+          return json({ ref: arg, rule: PROMOTED });
+        }
+        if (!/^[0-9a-f]{64}$/.test(arg)) return json({ error: "a policy is named by its id: 64 lowercase hex digits" }, 400);
+        if (request.method === "DELETE") return (await repo.retire(arg)) ? new Response(null, { status: 204 }) : json({ error: "no such policy is approved" }, 404);
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        await repo.approve(arg);
+        return json({ policy: arg });
+      }
       const writes = (request.method === "POST" && (what === "push" || what === "adopt")) || (request.method === "PUT" && what === "objects");
+      const needs: Need = writes
+        ? "write"
+        : request.method === "POST" && (what === "pin" || what === "promote" || what === "say")
+          ? "supervise"
+          : request.method === "POST" && what === "check"
+            ? "check"
+            : "read";
       if (!who.admin) {
         const may = await repo.may(who.hash);
-        if (!enough(may, writes ? "write" : "read")) {
-          return json({ error: may ? `this key may read ${name} and not write to it` : `this key opens nothing in ${name}` }, 403);
+        if (!enough(may, needs)) {
+          const not = needs === "write" ? "write to it" : needs === "check" ? "record a check in it" : "pin, promote or say anything in it";
+          return json({ error: may ? `this key (\`${may}\`) may read ${name} and not ${not}` : `this key opens nothing in ${name}` }, 403);
         }
-        still = async () => enough(await repo.may(who.hash), writes ? "write" : "read");
+        still = async () => enough(await repo.may(who.hash), needs);
+      }
+      // A push to a ref only promotion moves is refused before its body is read, whoever sends it.
+      if (request.method === "POST" && what === "push" && (await repo.rule(arg)) === PROMOTED) return json({ error: promotedOnly(arg) }, 403);
+      const answered = (answer: Answer) => json(answer.body, answer.status);
+      const hex64 = (value: string | null) => (value !== null && /^[0-9a-f]{64}$/.test(value) ? value : null);
+      const candidateId = () => (/^[1-9][0-9]{0,15}$/.test(arg) ? Number(arg) : null);
+      if (what === "pin" && request.method === "POST") {
+        const source = url.searchParams.get("from");
+        const [commit, expect, policy] = ["commit", "expect", "policy"].map((k) => hex64(url.searchParams.get(k)));
+        if (!refOk(arg) || !source || !refOk(source)) return json({ error: "a candidate is pinned for a ref, `from` another ref" }, 400);
+        if (!commit || !expect || !policy) return json({ error: "`commit`, `expect` and `policy` are each an id: 64 lowercase hex digits" }, 400);
+        return answered(await repo.pin(who.admin ? null : who.hash, arg, source, commit, expect, policy));
+      }
+      if (what === "candidate" && request.method === "GET") {
+        const id = candidateId();
+        return id === null ? json({ error: "a candidate is named by its number" }, 400) : answered(await repo.candidate(id));
+      }
+      if (what === "check" && request.method === "POST") {
+        const id = candidateId();
+        const attempt = url.searchParams.get("attempt");
+        const policy = hex64(url.searchParams.get("policy"));
+        const outcome = url.searchParams.get("outcome");
+        if (id === null) return json({ error: "a candidate is named by its number" }, 400);
+        if (!attempt || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(attempt)) return json({ error: "an attempt is named by 1 to 64 letters, digits, `.`, `_` and `-`" }, 400);
+        if (!policy) return json({ error: "`policy` is an id: 64 lowercase hex digits" }, 400);
+        if (outcome !== "pass" && outcome !== "fail") return json({ error: "`outcome` is `pass` or `fail`" }, 400);
+        return answered(await repo.check(who.admin ? null : who.hash, id, attempt, policy, outcome));
+      }
+      if (what === "promote" && request.method === "POST") {
+        const id = candidateId();
+        return id === null ? json({ error: "a candidate is named by its number" }, 400) : answered(await repo.promote(who.admin ? null : who.hash, id));
+      }
+      if (what === "say" && request.method === "POST") {
+        const about = url.searchParams.get("candidate");
+        if (about !== null && !/^[1-9][0-9]{0,15}$/.test(about)) return json({ error: "a candidate is named by its number" }, 400);
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "what is said is said to a key's label" }, 400);
+        const said = await readBody(request, { ...BODY, max: SAY_MAX }, still);
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(said);
+        return answered(await repo.say(who.admin ? null : who.hash, arg, about === null ? null : Number(about), text));
+      }
+      if (what === "events" && request.method === "GET") {
+        if (arg !== "all") return json({ error: "events are read as /events/all?after=<seq>" }, 404);
+        const events = await repo.events(Math.max(0, after ?? 0));
+        return json({ events, more: events.length === EVENTS_PAGE });
       }
       // An object is read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth
       // round), and a POST is not an unknown operation.

@@ -1693,7 +1693,7 @@ mod tests {
   fn a_git_id_table_holds_what_another_process_appended_meanwhile() {
     // Round 18: forks append to one `git.map` and each keeps a `git.idx`. A table written by a
     // process that had not taken in what another appended since it looked said it held it.
-    let dir = std::env::temp_dir().join(format!("nv-gitidx-{}", std::process::id()));
+    let dir = crate::test_dir("nv-gitidx");
     let _ = std::fs::remove_dir_all(&dir);
     let mut first = Store::create(&dir).unwrap();
     let (own, own_oid) = given_git_id(&mut first, 1);
@@ -1717,7 +1717,7 @@ mod tests {
   fn a_git_id_is_appended_after_the_last_whole_record() {
     // Round 18: a Git id written with nothing else waiting went straight after a torn end of
     // `git.map`, and every record after it was read out of step.
-    let dir = std::env::temp_dir().join(format!("nv-gitmap-torn-{}", std::process::id()));
+    let dir = crate::test_dir("nv-gitmap-torn");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let (a, a_oid) = given_git_id(&mut store, 1);
@@ -1735,7 +1735,7 @@ mod tests {
 
   #[test]
   fn roots_are_found_in_the_sorted_index_and_after_it() {
-    let dir = std::env::temp_dir().join(format!("nv-roots-{}", std::process::id()));
+    let dir = crate::test_dir("nv-roots");
     let _ = std::fs::remove_dir_all(&dir);
     let id = |n: u32| -> Id { *blake3::hash(&n.to_le_bytes()).as_bytes() };
     {
@@ -1808,7 +1808,7 @@ mod tests {
   }
 
   fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-{}-{name}", std::process::id()));
+    let dir = crate::test_dir(&format!("newvcs-store-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     dir
   }
@@ -2218,7 +2218,7 @@ mod tests {
 
   #[test]
   fn two_writers_on_one_store_do_not_write_over_each_other() {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-two-{}", std::process::id()));
+    let dir = crate::test_dir("newvcs-store-two");
     let _ = std::fs::remove_dir_all(&dir);
     let (mut a, mut b) = (Store::create(&dir).unwrap(), Store::create(&dir).unwrap());
     let text = |who: &str, n: usize| format!("{who} wrote object {n}\n").repeat(40 + n).into_bytes();
@@ -2254,7 +2254,7 @@ mod tests {
 
   #[test]
   fn whole_records_behind_a_damaged_length_are_not_cut_away_as_a_torn_end() {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-damaged-length-{}", std::process::id()));
+    let dir = crate::test_dir("newvcs-store-damaged-length");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let compressible = b"a line that compresses well\n".repeat(200);

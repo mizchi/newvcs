@@ -1,5 +1,12 @@
 # TODO
 
+## From the forty-ninth round
+
+- [ ] A restore killed part way, then a file written under a directory the state makes a file:
+  finishing the restore refuses, naming that file, and nothing records it until the restore is
+  finished. The refusal says to move it out and put it back; a restore that finishes could
+  instead keep the file under the state it leaves, as it keeps an edit to a file it wrote.
+
 ## From the forty-eighth round
 
 - [ ] Beside Git, a file a removed `eol` rule leaves with CRLF is changed to Git (`git status`

@@ -449,7 +449,7 @@ mod tests {
   /// its signal to whatever process had the number a dead watcher left in `watch.pid`.)
   #[test]
   fn asking_whether_a_watcher_lives_is_not_taken_for_one() {
-    let root = std::env::temp_dir().join(format!("nv-watch-asking-{}", std::process::id()));
+    let root = crate::test_dir("nv-watch-asking");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join(".nv")).unwrap();
     std::fs::write(root.join(".nv").join("watch.lock"), b"").unwrap();

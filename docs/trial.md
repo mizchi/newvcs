@@ -72,7 +72,10 @@ recorded as its first 6 MB because it was read while one long write to it went o
 unchanged after; beside Git, a restore during a merge Git had stopped in, which the next commit
 turned into a revert of the other branch. Both are fixed, with a killed clone that nothing said
 was unfinished and a `verify` that took an append for damage, and the count starts again from
-the forty-ninth.
+the forty-ninth. The forty-ninth lost nothing, but among many writers a commit was pushed
+without its own version of a file a sync had held out, the version living on only in the
+writer's log; beside Git, a restore during a squash merge, and a file Git stopped tracking
+published again. All are fixed, and the forty-ninth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
