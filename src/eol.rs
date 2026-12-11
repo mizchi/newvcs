@@ -383,6 +383,19 @@ pub fn converted_somewhere(root: &Path, everywhere: bool) -> bool {
 /// writes them otherwise.
 pub const CONVERTED_ONCE: &str = "converted-once";
 
+/// Where the safe range is on, note in the workspace at `root` that it recorded something while
+/// line endings were converted (the configuration, or a rule at the top or outside the tree): its
+/// restores are outside the range from then on. Every command that records a state comes here, by
+/// the log of it (forty-seventh round: the hook, the watcher, `checkpoint` and `adopt` noted
+/// nothing, and a restore to what they recorded gave LF where the file had CRLF).
+pub fn note_if_converted(root: &Path) -> crate::Result<()> {
+  let note = root.join(".nv").join(CONVERTED_ONCE);
+  if !crate::safe::on().unwrap_or(false) || note.exists() || !converted_somewhere(root, false) {
+    return Ok(());
+  }
+  crate::write_whole(&note, b"")
+}
+
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {

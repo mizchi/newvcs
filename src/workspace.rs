@@ -625,7 +625,18 @@ impl Workspace {
   /// nothing names. A record is one write; a kill can still tear the last one, and the next
   /// record then starts on a line of its own, leaving the torn one to name nothing.
   pub(crate) fn log(&self, what: &str, id: &Id) -> Result<()> {
+    self.note_converted(what)?;
     log_at(&self.root, what, std::slice::from_ref(id))
+  }
+
+  /// A state of the workspace's files recorded while line endings were converted is noted, for
+  /// the safe range (`eol::note_if_converted`). What came from elsewhere (a sync, a landing) was
+  /// not read from these files.
+  fn note_converted(&self, what: &str) -> Result<()> {
+    match what {
+      "sync" | "landed" | "fork" => Ok(()),
+      _ => crate::eol::note_if_converted(&self.root),
+    }
   }
 
   /// `log` of several commits at once, in one write.
@@ -633,6 +644,7 @@ impl Workspace {
     if ids.is_empty() {
       return Ok(());
     }
+    self.note_converted(what)?;
     log_at(&self.root, what, ids)
   }
 

@@ -3861,6 +3861,8 @@ pub fn adopt(root: &Path) -> Result<String> {
   ws.save()?;
   store.flush()?;
   write_point(root, &Point { git: oid, branch: branch.clone(), nv: head })?;
+  // The first state is the files as Git wrote them.
+  crate::eol::note_if_converted(root)?;
   // One look at every file, so that the next is as quick as any.
   let (differences, looked) = workspace::status(&ws, Look::Everywhere)?;
   let adopted = format!(

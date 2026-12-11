@@ -417,24 +417,6 @@ fn warn_outside(ws: &Workspace) {
   }
 }
 
-/// Where the safe range is on, the commands outside it are refused here, before anything is
-/// opened for writing (`newvcs::safe`).
-/// In the safe range, a command that records what is on disk notes it was run where files are
-/// converted: a state it records may hold them as the rules wrote them, and going back to it is
-/// refused from then on, the rules gone or not. Only the top's rules are looked at here, which
-/// costs nothing in the size of the tree.
-fn note_converted(command: &str, dir: &str) -> Result<()> {
-  if matches!(command, "sync" | "push" | "publish" | "rebuild") || !newvcs::safe::on()? {
-    return Ok(());
-  }
-  let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
-  let note = ws.root.join(".nv").join(newvcs::eol::CONVERTED_ONCE);
-  if !note.exists() && newvcs::eol::converted_somewhere(&ws.root, false) {
-    newvcs::write_whole(&note, b"")?;
-  }
-  Ok(())
-}
-
 fn outside_the_safe_range(args: &[String]) -> Result<()> {
   let given = |i: usize| args.get(i).map(String::as_str);
   let view = |from: usize| args.iter().skip(from).any(|a| !a.starts_with("--"));
@@ -460,12 +442,8 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
           );
         }
       }
-      note_converted(command, dir)
+      Ok(())
     }
-    Some(command @ ("snapshot" | "mark" | "record" | "hook")) => match given(1) {
-      Some(dir) if newvcs::safe::on()? => note_converted(command, dir),
-      _ => Ok(()),
-    },
     // Commits not pushed would be the fork's and the parent's both, and either could make them
     // again: the forty-fourth round lost a removal that way.
     Some("fork") => {

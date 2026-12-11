@@ -1,5 +1,12 @@
 # TODO
 
+## From the forty-seventh round
+
+- [ ] `~0` is not the newest recorded state after a restore: mark `one`, edit and snapshot,
+  `restore one`, `snapshot` (nothing changed), edit, `restore '~0'` gives the state from before
+  the restore, not `one`. Nothing is lost (the edit is kept under an id), and "restores are not
+  counted" says as much, but it surprises one who has just taken a snapshot.
+
 ## From the forty-sixth round
 
 - [ ] Seen once, not made again in two scripts of 60 to 80 kills each (seed 223 of the many-writers tester): after a

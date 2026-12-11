@@ -36,7 +36,7 @@ A command refused is refused with exit 2, "is outside the safe range", and nothi
 | --- | --- |
 | A clone or checkout of some directories of the tree (a view), and `commit`, `sync`, `push`, `publish`, `rebuild`, `restore` in a view made before | the forty-third and forty-fourth rounds lost work there: a line of `nv.links` dropped at a sync |
 | `nv link`, `nv unlink`, `nv links --update` | the same rounds: a directory left on the ref with its line gone, a link's commit forgotten |
-| `nv restore` (`before-sync` and `pushed` included) where line endings are converted, or were when something was recorded: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol`, `crlf`, `working-tree-encoding`, `filter` or `ident` rule in any attributes file Git reads (the `.gitattributes` of any directory the index has, `.git/info/attributes`, the user's and the system's) | the forty-fourth to forty-sixth rounds found states that gave back other bytes than the disk had (CRLF made LF; a state recorded under a rule and restored after the rule was gone). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`). A workspace notes, in `.nv/converted-once`, that it recorded something while the configuration or a rule at the top converted; from then on its restores are refused |
+| `nv restore` (`before-sync` and `pushed` included) where line endings are converted, or were when something was recorded: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol`, `crlf`, `working-tree-encoding`, `filter` or `ident` rule in any attributes file Git reads (the `.gitattributes` of any directory the index has, `.git/info/attributes`, the user's and the system's) | the forty-fourth to forty-sixth rounds found states that gave back other bytes than the disk had (CRLF made LF; a state recorded under a rule and restored after the rule was gone). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`). A workspace notes, in `.nv/converted-once`, that it recorded something while the configuration or a rule at the top converted (by any command that records a state: `snapshot`, `mark`, `commit`, the hook, the watcher, `checkpoint`, a restore's kept state, and `adopt`, whose first state is the files Git wrote); from then on its restores are refused |
 | `nv fork` of a workspace with commits not pushed | the fork and its parent then share commits that either can make again (`rebuild`); a removal the other made on top of them was lost (forty-fourth round). Push first, then fork |
 
 What those rounds found is fixed, each with a test. The range stays where it is until the
@@ -47,7 +47,11 @@ the range was turned on, and a restore in a workspace where only a `.gitattribut
 top converted line endings when something was recorded, and no longer does (the note is
 written from the top rules and the configuration; a rule below the top is looked at only when
 the restore runs). The note is written only with the range on: a workspace that recorded
-before it was turned on is not known to have converted.
+before it was turned on is not known to have converted. Until a conversion is noted, each
+state recorded with the range on reads Git's configuration and the attributes files at the top
+and outside the tree once: the hook after a tool wrote a file took 4.4 ms at least against 4.2
+without it (hyperfine, 300 runs, 10,000 files beside Git, a 4-core VM under a load of 4); with
+the range off nothing is read.
 
 ## How far it has been tried
 

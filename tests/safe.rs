@@ -169,3 +169,33 @@ fn a_restore_where_line_endings_are_or_were_converted_is_outside_the_safe_range(
   refused(&dir, "cd app && NV_SAFE=1 $NV restore . m");
   assert_eq!(ok(&dir, "cat app/f.txt"), "changed");
 }
+
+/// A state recorded under a conversion by something other than `snapshot`, `mark` or `commit`
+/// (forty-seventh round): the hook after a tool wrote a file, `nv checkpoint`, and `nv adopt`,
+/// whose first state is the files Git wrote. None of them noted the conversion, and a restore to
+/// that state once nothing converted gave LF where the file had CRLF.
+#[test]
+fn a_state_recorded_under_a_conversion_by_any_command_makes_restores_outside_the_safe_range() {
+  for how in ["hook", "checkpoint", "adopt"] {
+    let dir = store(&format!("eol-by-{how}"));
+    ok(
+      &dir,
+      "cd app && printf 'a\\nb\\n' > a.txt && printf '[checks.ok]\\nrun = \"true\"\\n' > nv.toml && git add -A && git commit -qm init",
+    );
+    if how == "adopt" {
+      ok(&dir, "cd app && git config core.autocrlf true && rm a.txt && git checkout -- a.txt && NV_SAFE=1 $NV adopt . >/dev/null");
+    } else {
+      ok(&dir, "cd app && $NV adopt . >/dev/null && git config core.autocrlf true && printf 'a\\r\\nc\\r\\n' > a.txt");
+      let record = match how {
+        "hook" => {
+          "printf '{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"%s/a.txt\"},\"cwd\":\"%s\"}' \"$PWD\" \"$PWD\" | NV_SAFE=1 $NV hook claude"
+        }
+        _ => "NV_SAFE=1 $NV checkpoint . >/dev/null",
+      };
+      ok(&dir, &format!("cd app && {record}"));
+    }
+    ok(&dir, "cd app && git config --unset core.autocrlf && echo zz > a.txt");
+    refused(&dir, "cd app && NV_SAFE=1 $NV restore . '~0'");
+    assert_eq!(ok(&dir, "cat app/a.txt"), "zz", "{how}");
+  }
+}

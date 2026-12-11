@@ -828,6 +828,17 @@
   staging and stays staged when nv publishes beside it: nv has no record
   of it. `git commit` would commit it.
 
+- Beside Git, `nv commit --recorded` publishes what was reported and
+  nothing the user staged, as `git commit --only <paths>` would: Git's
+  index is the user's. After `git mv a.txt c.txt` with only `a.txt`
+  reported, the commit has the removal of `a.txt`, and `c.txt` stays
+  staged until a commit takes it (`nv commit` without a flag, or with
+  `--tracked`, or `git commit`); a push in between sends the ref without
+  it, though nothing is lost here. A writer that renames reports both
+  names. Where Git is not beside nv, what `nv git` staged is nv's own and
+  is published with reported writes (forty-sixth round). The
+  forty-seventh round took the difference for a loss.
+
 - `since` answers with at most 16 MiB of commits (one commit larger than
   that comes alone). A workspace further behind than that is brought as
   far as the answer goes, to a commit the ref was at, and the next sync
