@@ -470,13 +470,18 @@ in `nv team` (after the list).
 - **Approved policies**: `POST /<o>/<r>/policy/<id>` with the server's
   own key approves the check policy with that id (the id of the content
   of the file the checks are read from); `DELETE` takes it back, and
-  every candidate pinned under it is stale from then on.
+  every candidate pinned under it is stale from then on, for good: no
+  check is recorded on it and it is not promoted, also once the policy is
+  approved again (fiftieth round: a pass recorded while the policy was
+  retired promoted the candidate once it was back). A stale candidate is
+  pinned again.
 - **Pin**: `POST /<o>/<r>/pin/main?from=dev&commit=<id>&expect=<id>&policy=<id>`,
   by a supervisor. Refused (409) unless the policy is approved, `main` is
   at `expect`, and `commit` is on `dev` past `expect`. The answer is the
   candidate's number. A later push to `dev` is not this candidate.
 - **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
-  by a checker. Under the candidate's own policy or refused (409); an
+  by a checker. Under the candidate's own policy, approved, on a
+  candidate that is not stale, or refused (409); an
   attempt is recorded once, with who recorded it, and recorded again only
   as it was. A check that never finished records nothing.
 - **Promote**: `POST /<o>/<r>/promote/<n>`, by a supervisor. In one
@@ -518,15 +523,23 @@ nv team follow ./w w                     # a worker: the events since its cursor
   not change, runs the policy's conditions there, and records `pass` or
   `fail` under an attempt of its own. It exits 1 on a failed check. A
   clone or a checkout that fails, or a run that ends without an outcome,
-  records nothing.
+  records nothing. The policy's commands run what the candidate holds,
+  so they are given none of the checker's keys: no `NV_TOKEN`, no
+  `NV_KEYS`, and a `HOME` and `XDG_CONFIG_HOME` of their own, empty
+  (fiftieth round: a worker's test copied `NV_TOKEN` and recorded a pass
+  with it on a candidate that had failed). A check that was killed leaves
+  its directory; the next check removes those whose process is gone.
 - `nv team follow` takes the events after the workspace's cursor
-  (`.nv/team-events`) into its inbox, in order; what is said to another
+  (`.nv/team-events`, a number in the events of the repository it names:
+  in another repository the workspace starts at the first event) into its
+  inbox, in order; what is said to another
   label is passed over. The inbox is written before the cursor moves: a
   kill between the two gives an event again, with its number, and never
   loses one.
 
 Tested in `server/test/promote.test.ts`, through the Worker, and end to
-end in `a_team_promotes_the_checked_candidate_and_nothing_else`
+end in `a_team_promotes_the_checked_candidate_and_nothing_else` and
+`a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository`
 (`tests/remote.rs`). Not done: file scope declarations and their expiry,
 a checker that reuses a checkout instead of cloning the source each time,
 and a check run in a sandbox (the policy's commands run as the checker's

@@ -3731,6 +3731,31 @@ fn a_team_command_given_wrongly_does_nothing() {
 /// reported. Finishing the restore leaves it, as a change made since, and said it changed after the
 /// cut, which it had not. It says what it cannot tell apart, and that restoring again writes it.
 #[test]
+fn a_restore_that_goes_through_in_part_names_what_it_kept() {
+  // Fiftieth round: with a file it may not read in the way, a restore wrote and removed the rest,
+  // and named nowhere the state that held a file it removed.
+  if !permissions_bind() {
+    return;
+  }
+  let dir = workspace("restore-in-part-names-kept");
+  ok(&dir, "$NV mark . one >/dev/null && echo two > a.txt && echo precious > b.txt && echo secret > u.txt && chmod 000 u.txt");
+  let (code, said) = code_of(&dir, "$NV restore . one 2>&1; chmod 644 u.txt");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("may not be read") && said.contains("u.txt"), "{said}");
+  let kept =
+    said.split("kept as ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_else(|| panic!("no state named: {said}"));
+  assert_eq!(
+    ok(
+      &dir,
+      &format!(
+        "$NV checkout .nv/store {kept} ../restore-in-part-kept >/dev/null && cat ../restore-in-part-kept/b.txt; rm -rf ../restore-in-part-kept"
+      )
+    ),
+    "precious"
+  );
+}
+
+#[test]
 fn a_cut_restore_does_not_say_an_edit_reported_late_was_made_after_it() {
   let dir = workspace("restore-cut-short-reported-late");
   ok(&dir, "$NV mark . A && echo unreported > a.txt");

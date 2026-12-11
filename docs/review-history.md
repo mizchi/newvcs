@@ -6270,3 +6270,56 @@ Kept to the safe range, on 2057251, with the same three random testers.
 
 Counted towards three clean rounds: not this one. Nothing was lost, but commits were published
 that said less than their writer committed.
+
+## The fiftieth round
+
+Kept to the safe range, on 1a8677a, with the same three random testers and an adversary of the
+promotion of candidates (#98), on a local server.
+
+- **Beside Git**, against Git in a twin directory: about 505 seed runs (460 seeds), 38,000
+  commands, 840 kills of nv, 100 of Git and 170 more of `nv commit`. Nothing was lost.
+  - **A file Git stopped tracking, published by other ways in.** The forty-ninth round kept it
+    out of `--recorded` and `--tracked` after Git's move; a plain `nv commit`, a `--recorded` one
+    after an earlier recorded edit of the file, and the commit `nv` advised after Git's commit
+    still published it. What Git stopped tracking is now written down in `.nv/git-untracked`, read
+    as one more rules file of what is left out, until Git tracks it again
+    (`a_file_git_stopped_tracking_stays_out_of_every_look_and_every_commit`, six ways).
+- **Snapshots, restores, checkouts and forks**, against a model of states: 350 seeds, 59,985
+  commands and 4,014 kills. Nothing was lost.
+  - A restore that wrote some files and stopped at one it could not write said so and exited 2,
+    without naming the state it had kept of what was on disk. It names it now
+    (`a_restore_that_goes_through_in_part_names_what_it_kept`); the exit code is in the TODO, as
+    is a killed checkout, seen once, that left no note of what it was.
+- **Many writers on a local server**, against a model of what each writer committed: 177 seeds,
+  108,147 commands and 3,307 kills, and 500 scenarios of one series against the ref's edits.
+  No committed line was lost outright.
+  - **A workspace no push could leave.** A commit joined with the next after a sync held out
+    its file listed, as removed, a file the ref had never had; the server refused every push of
+    it. A joined commit now holds only what differs from its parent
+    (`a_joined_commit_holds_only_what_differs_from_its_parent`). This is inside the range, and
+    nothing was lost, but the workspace was stuck.
+  - **A commit published without its own version of a settled file, again.** The forty-ninth
+    round's join was undone where a later settled file of the same commit merged clean: the
+    clean one cleared what the other had said, and the commit went out with the ref's version
+    under its message. Once one of its files is not had, a commit is now joined however its other
+    files merge (`a_commit_with_one_settled_file_clean_and_one_not_is_joined_all_the_same`).
+  - A commit that changed a line, followed by one that put it back, where the ref changed the
+    line: no conflict, and the first commit's line is in no commit of the ref. That is the
+    series' net effect, as for a file edited and then removed; it is in `docs/limitations.md`.
+- **The promotion of candidates**, against a model of main, candidates, checks, policies, keys
+  and receipts: about 120 seeds, 15,000 requests and 494 bursts of promotes at once, and 395
+  kills of `check` and `promote`. Main never moved but as the model said.
+  - **The checker's key reached the policy's commands**, which run the candidate's code: a test
+    could read `NV_TOKEN` and record a pass of its own. Commands get neither `NV_TOKEN` nor
+    `NV_KEYS`, and a home of their own; a key file kept under the user's home can still be read
+    by its path, which is in `docs/limitations.md`.
+  - **A policy taken back and approved again** passed candidates that had been stale while it
+    was gone. Retiring a policy now marks its unpromoted candidates stale for good.
+  - **A follow's place** was one number for every repository: following another one skipped its
+    events. It is kept per repository now. A killed `check` left its directory; the next one
+    clears those whose process is gone. A push refused by a promoted ref's rule now says so,
+    rather than that the key was refused
+    (`a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository`).
+
+Counted towards three clean rounds: not this one. Nothing was lost, but a workspace was stuck
+inside the range and a commit was published that said less than its writer committed.

@@ -74,6 +74,11 @@ impl Ignores {
     if let Ok(bytes) = std::fs::read(root.join(crate::workspace::META).join("exclude")) {
       read(&bytes, root.join(".nv/exclude"));
     }
+    // Files Git stopped tracking and left on disk: left out as Git leaves them out.
+    let untracked = root.join(crate::workspace::META).join(crate::colocated::UNTRACKED_BY_GIT);
+    if let Ok(bytes) = std::fs::read(&untracked) {
+      read(&bytes, untracked);
+    }
     Ignores { root: root.to_path_buf(), lists, case: case_of(root) }
   }
 

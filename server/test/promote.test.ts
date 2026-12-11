@@ -133,6 +133,25 @@ test("a failed, missing, mismatched or stale-policy check leaves main where it i
   assert.equal(await t.tip("main"), main);
 });
 
+test("a candidate a retired policy made stale stays stale when the policy is approved again", async () => {
+  // Fiftieth round: no check was refused while the policy was retired, and once it was approved
+  // again a pass recorded meanwhile promoted the candidate.
+  const t = await team();
+  const main = hex(idOf(t.base));
+  const stale = (await body(await t.pin(t.dev[1]!))).candidate;
+  assert.equal((await t.ask(`/o/r/policy/${POLICY}`, { method: "DELETE" })).status, 204);
+  assert.equal((await t.check(stale, "pass")).status, 409);
+  assert.equal((await t.ask(`/o/r/policy/${POLICY}`, { method: "POST" })).status, 200);
+  assert.equal((await t.check(stale, "pass", { attempt: "a2" })).status, 409);
+  assert.equal((await t.promote(stale)).status, 409);
+  assert.equal(await t.tip("main"), main);
+  // One pinned since is a candidate like any other.
+  const fresh = (await body(await t.pin(t.dev[1]!))).candidate;
+  assert.equal((await t.check(fresh, "pass")).status, 200);
+  assert.equal((await t.promote(fresh)).status, 200);
+  assert.equal(await t.tip("main"), hex(idOf(t.dev[1]!)));
+});
+
 test("two promotions from the same tip advance main once; a retry gets the same receipt", async () => {
   const t = await team();
   const one = (await body(await t.pin(t.dev[0]!))).candidate;

@@ -1318,7 +1318,7 @@ export default {
         still = async () => enough(await repo.may(who.hash), needs);
       }
       // A push to a ref only promotion moves is refused before its body is read, whoever sends it.
-      if (request.method === "POST" && what === "push" && (await repo.rule(arg)) === PROMOTED) return json({ error: promotedOnly(arg) }, 403);
+      if (request.method === "POST" && what === "push" && (await repo.rule(arg)) === PROMOTED) return json({ error: promotedOnly(arg), rule: PROMOTED }, 403);
       const answered = (answer: Answer) => json(answer.body, answer.status);
       const hex64 = (value: string | null) => (value !== null && /^[0-9a-f]{64}$/.test(value) ? value : null);
       const candidateId = () => (/^[1-9][0-9]{0,15}$/.test(arg) ? Number(arg) : null);

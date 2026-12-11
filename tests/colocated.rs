@@ -3761,6 +3761,61 @@ fn a_restore_waits_for_work_git_brought_in_without_a_merge() {
 /// commit, or `git reset HEAD~1` of the commit that added it) stays on disk, untracked, as Git has
 /// it. `nv commit --recorded` and `--tracked` published it again with the agent's own edit.
 #[test]
+fn a_file_git_stopped_tracking_stays_out_of_every_look_and_every_commit() {
+  // Fiftieth round: a plain `nv commit` (a look at every file) took it for a new file and
+  // published it; so did `--recorded` where nv had recorded an edit of it before Git let go of it,
+  // also after `nv commit` had said to `git commit` the removal and the developer had.
+  for (case, before, untrack, look) in [
+    ("rm-everywhere", "", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'", ""),
+    ("reset-everywhere", "", "git reset -q HEAD~1", ""),
+    (
+      "edited-recorded",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "--recorded",
+    ),
+    (
+      "edited-tracked",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "--tracked",
+    ),
+    (
+      "edited-everywhere",
+      "echo edited > f2.txt && $NV snapshot . >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "",
+    ),
+    (
+      "advised",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null && git rm -q --cached f2.txt && ! $NV commit . early --recorded 2>/dev/null",
+      "git commit -qm 'stop tracking f2'",
+      "--recorded",
+    ),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-50-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, before);
+    let on_disk = ok(&dir, "cat f2.txt");
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt && $NV record . a.txt"));
+    ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "?? f2.txt", "{case}");
+    assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "{case}");
+    // A look at everything after, and a commit of another edit: still not published.
+    ok(&dir, "echo more >> a.txt && $NV snapshot . >/dev/null && $NV commit . more >/dev/null");
+    assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd", "{case}");
+    // Going back leaves it where it is, as it leaves every file Git does not track.
+    ok(&dir, "$NV restore . base >/dev/null 2>&1");
+    assert_eq!(ok(&dir, "cat f2.txt"), on_disk, "{case}");
+    // Added again with Git, it is tracked again, and an edit of it is published.
+    ok(&dir, "git add f2.txt && git commit -qm 'track f2 again' && echo again > f2.txt && $NV commit . again >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD:f2.txt"), "again", "{case}");
+  }
+}
+
+#[test]
 fn a_file_git_stopped_tracking_is_not_published_again() {
   for (case, untrack) in [
     ("rm-recorded", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'"),

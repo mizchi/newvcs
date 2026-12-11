@@ -1503,13 +1503,30 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
         // takes it for one too, and publishes it no more (forty-ninth round: the next `nv commit`
         // put it back in Git).
-        let gone: Vec<Vec<u8>> = differ.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path.clone()).collect();
+        // Only one Git had where the two last agreed: a file nv recorded and never published was
+        // never Git's to stop tracking.
+        let agreed = root_of(store, ws.base)?;
+        let mut gone = Vec::new();
+        for (path, entry) in &differ {
+          if entry.is_none() && agreed.map_or(Ok(None), |root| crate::manifest::lookup(store, root, path))?.is_some() {
+            gone.push(path.clone());
+          }
+        }
         let staged = in_gits_index(&root, &gone)?;
+        let gone_set: std::collections::HashSet<&Vec<u8>> = gone.iter().collect();
         for (path, entry) in differ {
-          if entry.is_some() || staged.contains(&path) {
+          if entry.is_some() || staged.contains(&path) || !gone_set.contains(&path) {
             let _ = ws.record(&path);
           }
         }
+        // And so it stays, to a look at every file as well, and where nv had recorded an edit of
+        // it before: left out as Git leaves it out, until Git's index has it again (fiftieth
+        // round: a plain `nv commit`, or a `--recorded` one after an edit recorded before, put it
+        // back in Git).
+        let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
+        note_untracked_by_git(&root, &gone)?;
+      } else {
+        note_untracked_by_git(&root, &[])?;
       }
       // Git wrote the files as it moved, so only what nv believes has to change. What is taken in
       // is noted first: killed before the point says the two agree there, nv's move is Git's,
@@ -2648,6 +2665,75 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
 
 /// What Git's index had staged as removed when it was last asked, by `dropped_in_git`.
 const REMOVALS_STAGED: &str = "git-removals-staged";
+
+/// The files Git stopped tracking while they stayed on disk (`git rm --cached` and a commit, a
+/// `git reset` of the commit that added them), as rules of what is left out, one anchored path a
+/// line: the walk, `status` and every commit leave them out as Git does, until Git's index has
+/// them again. Read by `ignore::Ignores` beside `.nv/exclude`, and a change to it is one to the
+/// rules of what is left out (`workspace::rules_outside`).
+pub const UNTRACKED_BY_GIT: &str = "git-untracked";
+
+/// A path as a line of `.gitignore` that matches it and nothing else: from the top, with every
+/// character a pattern gives a meaning to taken literally. None for a name no line can hold.
+fn as_rule(path: &[u8]) -> Option<Vec<u8>> {
+  if path.contains(&b'\n') || path.contains(&b'\r') {
+    return None;
+  }
+  let mut line = vec![b'/'];
+  for &byte in path {
+    if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']' | b' ' | b'!' | b'#') {
+      line.push(b'\\');
+    }
+    line.push(byte);
+  }
+  Some(line)
+}
+
+fn from_rule(line: &[u8]) -> Option<Vec<u8>> {
+  let rest = line.strip_prefix(b"/")?;
+  let mut path = Vec::with_capacity(rest.len());
+  let mut bytes = rest.iter();
+  while let Some(&byte) = bytes.next() {
+    path.push(if byte == b'\\' { *bytes.next()? } else { byte });
+  }
+  Some(path)
+}
+
+/// The paths noted as left untracked by Git.
+pub fn untracked_by_git(root: &Path) -> Vec<Vec<u8>> {
+  std::fs::read(meta(root, UNTRACKED_BY_GIT))
+    .map(|bytes| bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).filter_map(from_rule).collect())
+    .unwrap_or_default()
+}
+
+/// Note these paths as left untracked by Git where the file is still on disk, and take out of the
+/// note what Git's index has again, or what is no longer on disk. Written only where it changed:
+/// a change to it is a look at every file for the next `--recorded` command.
+fn note_untracked_by_git(root: &Path, gone: &[Vec<u8>]) -> Result<()> {
+  let noted = untracked_by_git(root);
+  if noted.is_empty() && gone.is_empty() {
+    return Ok(());
+  }
+  let mut all: Vec<Vec<u8>> = noted.iter().chain(gone).cloned().collect();
+  all.sort();
+  all.dedup();
+  all.retain(|path| on_disk(root, path).is_some_and(|meta| !meta.is_dir()) && as_rule(path).is_some());
+  let tracked = in_gits_index(root, &all)?;
+  all.retain(|path| !tracked.contains(path));
+  if all == noted {
+    return Ok(());
+  }
+  if all.is_empty() {
+    let _ = std::fs::remove_file(meta(root, UNTRACKED_BY_GIT));
+    return Ok(());
+  }
+  let mut bytes = Vec::new();
+  for path in &all {
+    bytes.extend(as_rule(path).unwrap_or_default());
+    bytes.push(b'\n');
+  }
+  crate::write_whole(&meta(root, UNTRACKED_BY_GIT), bytes).map_err(|e| e.to_string())
+}
 
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).

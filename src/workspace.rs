@@ -4076,7 +4076,11 @@ pub const UNDO_CUT_SHORT: &str = "an undo of the last catching-up was cut short 
 /// bytes, hashed: a copy of the workspace has the same.
 fn rules_outside(ws: &Workspace) -> String {
   let mut hasher = blake3::Hasher::new();
-  for file in [ws.root.join(META).join("exclude"), ws.root.join(".git").join("info").join("exclude")] {
+  for file in [
+    ws.root.join(META).join("exclude"),
+    ws.root.join(".git").join("info").join("exclude"),
+    ws.root.join(META).join(crate::colocated::UNTRACKED_BY_GIT),
+  ] {
     match std::fs::read(file) {
       Ok(bytes) => hasher.update(&(bytes.len() as u64).to_le_bytes()).update(&bytes),
       Err(_) => hasher.update(b"-"),
@@ -4886,6 +4890,22 @@ fn commit_state_with(
           if had != *entry {
             whole.push((path.clone(), *entry));
           }
+        }
+        // Joined, what the commits before it changed and it changed back is no change of the
+        // joined commit: a file the first added and the second removed is not a removal of a file
+        // the parent never had (fiftieth round: the server refused every push of it).
+        if joined {
+          let mut kept = Vec::with_capacity(whole.len());
+          for (path, entry) in whole {
+            let had = match parent_root {
+              Some(root) => crate::manifest::lookup(store, root, &path)?,
+              None => None,
+            };
+            if had != entry {
+              kept.push((path, entry));
+            }
+          }
+          whole = kept;
         }
         whole.sort_by(|a, b| a.0.cmp(&b.0));
         // Its own version of the settled files being what the commit below has already, and
@@ -6005,9 +6025,12 @@ fn restore_noted(
     let _ = std::fs::remove_file(&note_file);
   }
   crate::limits::die_at("restore-done");
+  // What was on disk is named where the restore went through only in part too (fiftieth round:
+  // it exited with a refusal's code, and the state that held a removed file was named nowhere).
+  let kept = done.kept.map(|id| format!(" What was on disk before it is kept as {}.", hex(&id))).unwrap_or_default();
   if !stuck.is_empty() {
     return Err(format!(
-      "restored, except that these could not be removed and are still there: {}\n{} files written, {} removed",
+      "restored, except that these could not be removed and are still there: {}\n{} files written, {} removed.{kept}",
       stuck.join(", "),
       done.written,
       done.removed
@@ -6019,7 +6042,7 @@ fn restore_noted(
     let mut left: Vec<String> = looked.unreadable.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
     left.sort();
     return Err(format!(
-      "restored, except these, which may not be read: they were not recorded, and are left as they are: {}\n{} files written, {} removed. Make them readable and restore again.",
+      "restored, except these, which may not be read: they were not recorded, and are left as they are: {}\n{} files written, {} removed.{kept} Make them readable and restore again.",
       left.join(", "),
       done.written,
       done.removed
@@ -6534,24 +6557,30 @@ fn earlier_settled(
       // It changed the file before the sync. Whatever it does not get of its own version here, it
       // is one with the commit after it (forty-ninth round: left with the ref's version under its
       // own message, it said it changed the file, and its version was on no commit of the ref).
-      unmerged[k] = true;
-      let (Some(own), Some(settling)) = (own, entry.filter(|e| e.mode & 0o170000 == 0o100000)) else { continue };
-      if own.mode & 0o170000 != 0o100000 {
-        continue;
-      }
-      let (base, ours, theirs) = (content(store, had)?, content(store, Some(own))?, content(store, Some(settling))?);
-      if base.contains(&0)
-        || ours.contains(&0)
-        || theirs.contains(&0)
-        || crate::drivers::merge_of(&ws.root, path) == crate::union::Merge::Binary
-      {
-        continue;
-      }
-      let (text, clean) = crate::drivers::merge_file_marked(&ws.root, path, &base, &ours, &theirs)?;
-      if clean {
-        let id = store.put(Kind::Blob, &text, Some(own.id))?;
-        out[k].push((path.clone(), Some(Entry { mode: own.mode, id })));
-        unmerged[k] = false;
+      // Once one of its files is not had, it is unmerged, whatever its other files do (fiftieth
+      // round: a clean one after it cleared what it said, and it went out with the ref's version).
+      let kept = 'merge: {
+        let (Some(own), Some(settling)) = (own, entry.filter(|e| e.mode & 0o170000 == 0o100000)) else { break 'merge None };
+        if own.mode & 0o170000 != 0o100000 {
+          break 'merge None;
+        }
+        let (base, ours, theirs) = (content(store, had)?, content(store, Some(own))?, content(store, Some(settling))?);
+        if base.contains(&0)
+          || ours.contains(&0)
+          || theirs.contains(&0)
+          || crate::drivers::merge_of(&ws.root, path) == crate::union::Merge::Binary
+        {
+          break 'merge None;
+        }
+        let (text, clean) = crate::drivers::merge_file_marked(&ws.root, path, &base, &ours, &theirs)?;
+        if !clean {
+          break 'merge None;
+        }
+        Some(Entry { mode: own.mode, id: store.put(Kind::Blob, &text, Some(own.id))? })
+      };
+      match kept {
+        Some(kept) => out[k].push((path.clone(), Some(kept))),
+        None => unmerged[k] = true,
       }
     }
   }

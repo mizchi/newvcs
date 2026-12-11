@@ -338,9 +338,14 @@ fn runs_dir(root: &Path) -> PathBuf {
 
 /// Run the conditions of `config` in `dir`, which is no workspace of a writer's (a clean checkout
 /// of a candidate, mizchi/newvcs#98): each as `run` runs it, its output in `logs`, nothing
-/// recorded. `NV_STATE` is the commit checked.
+/// recorded. `NV_STATE` is the commit checked. What runs is what the candidate holds (its own
+/// tests), so it is given none of the checker's keys: no `NV_TOKEN`, no `NV_KEYS`, and a home and
+/// configuration directory of its own, empty (fiftieth round: a worker's test copied `NV_TOKEN`,
+/// and recorded a pass with it on a candidate that had failed).
 pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<Vec<(String, Outcome, Duration)>> {
   std::fs::create_dir_all(logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
+  let home = logs.with_file_name("home");
+  std::fs::create_dir_all(home.join(".config")).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
   let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
   for check in &config.checks {
     let waited_on = check.after.iter().all(|name| results.iter().any(|(n, o, _)| n == name && *o == Outcome::Passed));
@@ -356,6 +361,10 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
       .arg(&check.run)
       .current_dir(dir)
       .env("NV_STATE", state)
+      .env_remove("NV_TOKEN")
+      .env_remove("NV_KEYS")
+      .env("HOME", &home)
+      .env("XDG_CONFIG_HOME", home.join(".config"))
       .stdin(std::process::Stdio::null())
       .stdout(log.try_clone().map_err(|e| e.to_string())?)
       .stderr(log);

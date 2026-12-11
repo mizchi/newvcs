@@ -131,8 +131,12 @@
 - A sync rebases a series of commits by what each changed, and the ref's change to a file
   meets the series' result for it. A commit that edited a file, followed by one that removed it,
   where the ref removed it too, gives no conflict: the edit is in no commit of the ref (it is in
-  the workspace's log). Where a commit's own version of a file the sync held out does not merge
-  clean with what settled it, that commit is joined with the next, under both messages.
+  the workspace's log). The same holds line by line: a commit that changed a line, followed by
+  one that put it back, where the ref changed that line, gives no conflict, and the line the
+  first commit wrote is in no commit of the ref; the first commit goes out with the ref's line.
+  Git's rebase stops on that commit. Where a commit's own version of a file the sync held out
+  does not merge clean with what settled it, that commit is joined with the next, under both
+  messages.
 - A sync sees a move only where the file kept its content. A file the ref moved and edited in
   one commit, where a commit here removed it, is taken as the ref's removal and a new file: the
   sync goes on, the file under its new name, where Git's rebase stops on a rename/delete. The
@@ -1368,7 +1372,13 @@
   clone's, not a checkout of one commit from a store already there.
 - The policy's commands run as the checker's user in the clean checkout,
   with nothing more between them and the machine than any condition of
-  `nv.toml` has. Approving a policy is trusting its commands.
+  `nv.toml` has. Approving a policy is trusting its commands, and where
+  they run the candidate's own tests, trusting whoever wrote the
+  candidate. They are not given the checker's keys (no `NV_TOKEN`, no
+  `NV_KEYS`, a home and configuration directory of their own), but a
+  test that knows where the checker keeps its keys file can still read
+  it, as the same user: a checker whose key matters runs as a user of its
+  own, or in a sandbox, with its keys out of the candidate's reach.
 - `nv team follow` can give an event twice after a kill (never none); the
   event's number tells the two apart.
 - Scope declarations of what a worker is changing, and their expiry, are

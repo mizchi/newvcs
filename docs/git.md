@@ -807,7 +807,18 @@ There Git is Git:
   and a commit, or `git reset HEAD~1` of the commit that added a file, the
   file is on disk and in no commit or index of Git's; nv takes it for
   untracked too, and `nv commit` (with `--recorded` and `--tracked` as
-  well) does not publish it again (forty-ninth round).
+  well) does not publish it again (forty-ninth round). nv notes it
+  (`.nv/git-untracked`, one anchored rule a line, read beside
+  `.nv/exclude`), so that a look at every file leaves it out too, as
+  does a state that had an edit of it recorded before Git let go of it,
+  and `status` and `restore` treat it as the untracked file it is
+  (fiftieth round: a plain `nv commit`, or a `--recorded` one after such
+  an edit, published it again, also after `nv commit` had said to
+  `git commit` its removal and the developer had). Once Git's index has
+  it again (`git add`), it is out of the note at the next move of Git's
+  that nv follows, and tracked like any other file. A change to the note
+  is a change to the rules of what is left out: the next `--recorded`
+  command looks at every file once.
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.

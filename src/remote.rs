@@ -145,6 +145,10 @@ fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(
   };
   if status == 401 || status == 403 {
     let said = json(&answer).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| format!("HTTP {status}"));
+    // Refused by a rule of the ref, whatever the key (fiftieth round: it was said to be the key's).
+    if json(&answer).is_ok_and(|v| v["rule"].is_string()) {
+      return Err(format!("the server refused it: {said}"));
+    }
     // The repository, as `nv key` takes it: scheme, host, owner and name.
     let repository = url.split('?').next().unwrap_or_default().split('/').take(5).collect::<Vec<_>>().join("/");
     return Err(match (status, key.is_some()) {

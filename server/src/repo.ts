@@ -220,6 +220,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, source TEXT NOT NULL, commit_id TEXT NOT NULL, expect TEXT NOT NULL, policy TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS checks (candidate INTEGER NOT NULL, attempt TEXT NOT NULL, policy TEXT NOT NULL, outcome TEXT NOT NULL, checker TEXT NOT NULL, key TEXT, at INTEGER NOT NULL, PRIMARY KEY (candidate, attempt));
       CREATE TABLE IF NOT EXISTS promotions (candidate INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS stale (candidate INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
@@ -1339,9 +1340,23 @@ export class Repo extends DurableObject<Env> {
     this.schema();
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO policies (id, made) VALUES (?, ?)", policy, Date.now());
   }
+  /// Stale is for good: the policy approved again is approved for candidates pinned from then on
+  /// (fiftieth round: a pass recorded while it was retired promoted a candidate once it was back).
   retire(policy: string): boolean {
     this.schema();
-    return this.ctx.storage.sql.exec("DELETE FROM policies WHERE id = ?", policy).rowsWritten > 0;
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("INSERT OR IGNORE INTO stale (candidate) SELECT id FROM candidates WHERE policy = ? AND id NOT IN (SELECT candidate FROM promotions)", policy);
+      return sql.exec("DELETE FROM policies WHERE id = ?", policy).rowsWritten > 0;
+    });
+  }
+
+  /// Why a candidate pinned under `policy` can no longer be checked or promoted, if it cannot.
+  private staleness(id: number, policy: string): string | null {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM stale WHERE candidate = ?", id).toArray().length > 0) return `the policy ${policy} was retired after the candidate was pinned: the candidate is stale. Pin it again`;
+    if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return `the policy ${policy} is no longer approved: the candidate is stale`;
+    return null;
   }
 
   /// Who a key is, by the label it was granted under; the server's own key is `server`.
@@ -1410,6 +1425,8 @@ export class Repo extends DurableObject<Env> {
       const c = sql.exec<{ policy: string }>("SELECT policy FROM candidates WHERE id = ?", id).toArray()[0];
       if (!c) return refusal(404, "no such candidate");
       if (c.policy !== policy) return refusal(409, `the candidate is to be checked under the policy ${c.policy}, not ${policy}`);
+      const stale = this.staleness(id, c.policy);
+      if (stale) return refusal(409, stale);
       const was = sql.exec<{ outcome: string }>("SELECT outcome FROM checks WHERE candidate = ? AND attempt = ?", id, attempt).toArray()[0];
       if (was) {
         if (was.outcome !== outcome) return refusal(409, `the attempt ${attempt} is recorded already, as ${was.outcome}`);
@@ -1439,12 +1456,13 @@ export class Repo extends DurableObject<Env> {
       if (!c) return refusal(404, "no such candidate");
       const done = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
       if (done) return { status: 200, body: JSON.parse(done.receipt) as Record<string, unknown> };
+      const stale = this.staleness(id, c.policy);
+      if (stale) return refusal(409, stale);
       const last = sql.exec<{ outcome: string; policy: string; key: string | null; attempt: string }>("SELECT outcome, policy, key, attempt FROM checks WHERE candidate = ? ORDER BY rowid DESC LIMIT 1", id).toArray()[0];
       if (!last) return refusal(409, "no check is recorded on the candidate: it stays where it is until one passes");
       if (last.outcome !== "pass") return refusal(409, `the last check recorded on the candidate (${last.attempt}) did not pass`);
       if (last.policy !== c.policy) return refusal(409, "the last check recorded on the candidate was under another policy");
       if (last.key !== null && !enough(this.may(last.key), "check")) return refusal(409, "the key that recorded the passing check may no longer check: check it again");
-      if (sql.exec("SELECT 1 FROM policies WHERE id = ?", c.policy).toArray().length === 0) return refusal(409, `the policy ${c.policy} is no longer approved: the candidate is stale`);
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", c.ref).toArray()[0];
       if (!at || hex(new Uint8Array(at.tip)) !== c.expect) return refusal(409, `\`${c.ref}\` is no longer at ${c.expect}: pin a candidate on where it is now`);
       const from = this.seqOn(c.source, unhexId(c.expect));

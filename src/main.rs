@@ -417,8 +417,8 @@ fn team(args: &[String]) -> Result<()> {
       let _held = workspace::lock(&root)?;
       let ws = Workspace::open(&root)?;
       let url = ws.remote.clone().ok_or("the workspace follows no ref of a server: `nv remote` first")?;
-      let told = team::forward(&root, &url, label.first().copied())?;
-      eprintln!("{} taken into the inbox, up to event {}", counted(told, "event"), team::cursor(&root));
+      let (told, up_to) = team::forward(&root, &url, label.first().copied())?;
+      eprintln!("{} taken into the inbox, up to event {up_to}", counted(told, "event"));
     }
     _ => return Err(wrong()),
   }

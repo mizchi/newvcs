@@ -136,6 +136,28 @@ impl Drop for Scratch {
   }
 }
 
+/// The directories of checks whose process is gone (killed before it could remove its own):
+/// each is named `nv-check-<candidate>-<pid>-<millis>` (fiftieth round: they stayed for good).
+fn clear_dead_checks() {
+  let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("nv-check-")) else { continue };
+    let parts: Vec<&str> = rest.split('-').collect();
+    let Some(pid) = (parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+      .then(|| parts[1].parse::<i32>().ok())
+      .flatten()
+      .filter(|pid| *pid > 0)
+    else {
+      continue;
+    };
+    let gone = unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if gone && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+      let _ = std::fs::remove_dir_all(entry.path());
+    }
+  }
+}
+
 /// What a checker found of a candidate.
 pub struct Checked {
   pub attempt: String,
@@ -154,6 +176,7 @@ pub fn check(url: &str, n: &str) -> Result<Checked> {
   let exe = std::env::current_exe().map_err(|e| e.to_string())?;
   let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
   let attempt = format!("{}-{}-{}", n, std::process::id(), started.as_millis());
+  clear_dead_checks();
   let scratch = Scratch(std::env::temp_dir().join(format!("nv-check-{attempt}")));
   std::fs::create_dir_all(&scratch.0).map_err(|e| format!("cannot create {}: {e}", scratch.0.display()))?;
   check_in(&scratch.0, &exe, &at, &c, &attempt, n)
@@ -277,15 +300,25 @@ fn cursor_file(root: &Path) -> PathBuf {
   root.join(crate::workspace::META).join("team-events")
 }
 
-pub fn cursor(root: &Path) -> u64 {
-  std::fs::read_to_string(cursor_file(root)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+/// The cursor is a number in one repository's events: noted with the repository, and taken for
+/// nothing in another (fiftieth round: a workspace pointed at another repository skipped that
+/// one's events up to the number). One noted before it named the repository is taken as this one's.
+fn cursor(root: &Path, at: &str) -> u64 {
+  let noted = std::fs::read_to_string(cursor_file(root)).unwrap_or_default();
+  let mut words = noted.split_whitespace();
+  let Some(seq) = words.next().and_then(|n| n.parse().ok()) else { return 0 };
+  match words.next() {
+    Some(repository) if repository != at => 0,
+    _ => seq,
+  }
 }
 
 /// Take the events past this workspace's cursor into its inbox, in order: what is said to another
 /// label is passed over. The inbox is written before the cursor moves, so that a kill between
 /// the two gives an event again, with its number, never loses one. Run with the workspace held.
-pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<usize> {
-  let mut after = cursor(root);
+pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<(usize, u64)> {
+  let at = repository(url)?;
+  let mut after = cursor(root, &at);
   let mut told = 0;
   loop {
     let (events, more) = events(url, after)?;
@@ -298,11 +331,11 @@ pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<usize> {
       checks::tell(root, &line(event))?;
       told += 1;
     }
-    crate::write_whole(&cursor_file(root), format!("{last}\n"))?;
+    crate::write_whole(&cursor_file(root), format!("{last} {at}\n"))?;
     after = last;
     if !more {
       break;
     }
   }
-  Ok(told)
+  Ok((told, after))
 }

@@ -5318,6 +5318,8 @@ fn a_team_promotes_the_checked_candidate_and_nothing_else() {
   let (code, said) = run("admin", "echo more > m/g && $NV commit m more --no-checks >/dev/null && $NV push m 2>&1");
   assert_ne!(code, 0, "a push to main is refused, the server's own key's too: {said}");
   assert!(said.contains("promot"), "{said}");
+  // The rule refused it, not the key (fiftieth round: it said the key was refused).
+  assert!(!said.contains("refused the key"), "{said}");
 
   // The worker writes on `dev`, and may not push to `main`.
   ok(
@@ -5396,6 +5398,83 @@ fn a_team_promotes_the_checked_candidate_and_nothing_else() {
   ok("s", &format!("$NV team say {url} w 'and once more'"));
   let again = ok("w", "$NV team follow w w && $NV inbox w");
   assert!(again.contains("once more") && !again.contains("pinned") && !again.contains("make it good"), "from the cursor on: {again}");
+}
+
+#[test]
+fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository() {
+  // Fiftieth round: the policy's commands, which run the candidate's own tests, were given the
+  // checker's key (`NV_TOKEN`, and its keys file through `NV_KEYS` and the configuration
+  // directory); a worker copied it and recorded a pass on a candidate that failed. A cursor taken
+  // over to another repository skipped that one's events up to its number; and a killed check
+  // left its clone behind for good.
+  let Some((root, url)) = shared_file("team-keys") else { return };
+  let Some((_, other)) = shared_file("team-keys-other") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  std::fs::create_dir_all(root.join("tmp")).unwrap();
+  let run = |who: &str, text: &str| {
+    script(
+      &root,
+      &format!("export NV_KEYS=\"$PWD/keys-{who}\" TMPDIR=\"$PWD/tmp\" XDG_CONFIG_HOME=\"$PWD/config-{who}\"; unset NV_TOKEN; {text}"),
+    )
+  };
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  let mut checker = String::new();
+  for (label, may, at) in [("w", "worker", &url), ("c", "checker", &url), ("s", "supervisor", &url), ("w", "worker", &other)] {
+    let key = ok("admin", &format!("$NV grant {at} {label} {may} 2>/dev/null")).trim().to_string();
+    if label == "c" {
+      checker = key.clone();
+    }
+    ok(label, &format!("printf '%s' '{key}' | $NV key {at} >/dev/null"));
+  }
+  // The checks run what the candidate holds; what it holds writes down what it was given.
+  ok(
+    "admin",
+    &format!(
+      "$NV git init -q -b main m && printf '[checks.tests]\\nrun = \"sh test.sh\"\\n' > m/nv.toml && echo true > m/test.sh && $NV commit m first --no-checks >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1"
+    ),
+  );
+  ok("admin", &format!("$NV team rule {url} main promoted"));
+  let policy = ok("admin", "$NV team policy m/nv.toml").trim().to_string();
+  ok("admin", &format!("$NV team approve {url} {policy}"));
+  let seen = root.join("seen");
+  ok(
+    "w",
+    &format!(
+      "$NV clone {url} main w >/dev/null 2>&1 && $NV trust w >/dev/null && $NV remote w {url} dev >/dev/null && printf 'printf \"%%s|%%s|%%s|\" \"$NV_TOKEN\" \"$NV_KEYS\" \"$XDG_CONFIG_HOME\" > {}; cat \"${{XDG_CONFIG_HOME:-$HOME/.config}}/nv/keys\" \"$NV_KEYS\" >> {} 2>/dev/null; true\\n' > w/test.sh && $NV commit w leak --no-checks >/dev/null && $NV push w >/dev/null 2>&1",
+      seen.display(),
+      seen.display()
+    ),
+  );
+  // A check that was killed left its clone: a dead process's.
+  let dead = ok("c", "sh -c 'echo $$'").trim().to_string();
+  std::fs::create_dir_all(root.join(format!("tmp/nv-check-1-{dead}-1/source"))).unwrap();
+  let n = ok("s", &format!("$NV team pin {url} main dev {policy} 2>/dev/null")).trim().to_string();
+  // With the key in its environment too, as a checker may run.
+  ok("c", &format!("NV_TOKEN='{checker}' $NV team check {url} {n} >/dev/null"));
+  let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("the check ran nothing: {e}"));
+  assert!(!seen.contains(&checker), "the policy's commands had the checker's key: {seen}");
+  assert!(seen.starts_with('|'), "NV_TOKEN given to the policy: {seen}");
+  assert!(!root.join(format!("tmp/nv-check-1-{dead}-1")).exists(), "a dead check's clone is left");
+  let left: Vec<_> = std::fs::read_dir(root.join("tmp")).unwrap().flatten().map(|e| e.file_name()).collect();
+  assert!(left.is_empty(), "{left:?}");
+
+  // The worker's place in the events is in this repository; in another, it starts at its start.
+  ok("s", &format!("$NV team say {url} w one && $NV team say {url} w two && $NV team say {url} w three"));
+  ok("w", "$NV team follow w w >/dev/null");
+  ok("admin", &format!("$NV team say {other} w 'from the other repository'"));
+  ok("w", &format!("$NV remote w {other} dev >/dev/null 2>&1; $NV team follow w w >/dev/null"));
+  let told = ok("w", "$NV inbox w");
+  assert!(told.contains("from the other repository"), "{told}");
 }
 
 #[test]
@@ -7643,6 +7722,95 @@ fn a_commit_whose_own_version_does_not_merge_clean_keeps_it_by_joining_the_next(
     let root = newvcs::commit::root_of(&mut bob.store, id).unwrap().unwrap();
     assert!(newvcs::manifest::lookup(&mut bob.store, root, b"other.txt").unwrap().is_some(), "the joined commit keeps other.txt");
   }
+}
+
+#[test]
+fn a_joined_commit_holds_only_what_differs_from_its_parent() {
+  // Fiftieth round: the first of two commits joined by a settling added a file the second
+  // removed; the joined commit said it removed a file its parent never had, the server refused
+  // every push of it, and nothing said a way on.
+  let Some((root, url)) = shared_file("settle-joins-net") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("f.txt", "i1\ni2\ni3\ni4\ni5\ni6\n");
+  ann.commit("base");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  replace_line(&ann, "f.txt", 4, "A4");
+  ann.commit("A");
+  ann.push().unwrap();
+  bob.write("x.txt", "X\n");
+  replace_line(&bob, "f.txt", 4, "B4");
+  bob.commit("C1");
+  std::fs::remove_file(bob.dir.join("x.txt")).unwrap();
+  replace_line(&bob, "f.txt", 4, "C4");
+  bob.commit("C2");
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["f.txt".to_string()]);
+  let kept: String = bob
+    .read("f.txt")
+    .unwrap()
+    .lines()
+    .filter(|l| !l.starts_with("<<<<<<<") && !l.starts_with("=======") && !l.starts_with(">>>>>>>") && !l.starts_with("|||||||"))
+    .map(|l| format!("{l}\n"))
+    .collect();
+  bob.write("f.txt", &kept);
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let out = common::bounded(Command::new(nv).args(["commit", bob.dir.to_str().unwrap()]));
+  assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  for (_, c) in workspace::pending(&mut bob.store, &bob.ws).unwrap() {
+    assert!(c.changes.iter().all(|(path, _)| path != b"x.txt"), "a commit names x.txt, which neither it nor its parent has");
+  }
+  bob.push().unwrap();
+}
+
+#[test]
+fn a_commit_with_one_settled_file_clean_and_one_not_is_joined_all_the_same() {
+  // Fiftieth round: C0 changed f.txt and h.txt, both settled. Its own f.txt merged clean and its
+  // h.txt did not; the clean one cleared what the other had said, and C0 was published with the
+  // ref's f.txt under its own message, its first line only in a later commit.
+  let Some((root, url)) = shared_file("settle-joins-any") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("f.txt", "i0\ni1\ni2\ni3\ni4\ni5\ni6\ni7\n");
+  ann.write("h.txt", "h0\nh1\nh2\nh3\nh4\nh5\nh6\nh7\n");
+  ann.write("g.txt", "g\n");
+  ann.commit("base");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  ann.write("f.txt", "i0\ni1\ni2\ni3\ni4\ni5\nA1\ni7\n");
+  ann.write("h.txt", "h0\nh1\nh2\nh3\nh4\nA2\nh5\nh6\nh7\n");
+  ann.commit("A");
+  ann.push().unwrap();
+  bob.write("f.txt", "B3\ni1\ni2\ni3\ni4\ni5\ni6\ni7\n");
+  bob.write("h.txt", "h0\nh1\nh2\nh3\nh4\nB4\nh6\nh7\n");
+  bob.write("g.txt", "g\nc0\n");
+  bob.commit("C0");
+  bob.write("f.txt", "B3\ni1\ni2\nB5\ni4\ni5\ni6\ni7\n");
+  bob.write("g.txt", "g\nc0\nc1\n");
+  bob.commit("C1");
+  bob.write("f.txt", "B3\ni1\ni2\nB5\ni4\ni5\ni6\n");
+  bob.write("g.txt", "g\nc0\nc1\nc2\n");
+  bob.commit("C2");
+  let mut clashed = bob.sync().unwrap().conflicts;
+  clashed.sort();
+  assert_eq!(clashed, vec!["f.txt".to_string(), "h.txt".to_string()]);
+  bob.write("f.txt", "B3\ni1\ni2\nB5\ni4\ni5\ni6\nA1\ni7\n");
+  bob.write("h.txt", "h0\nh1\nh2\nh3\nh4\nB4\nA2\nh5\nh6\nh7\n");
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let out = common::bounded(Command::new(nv).args(["commit", bob.dir.to_str().unwrap()]));
+  let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert!(out.status.success(), "{said}");
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  // Every commit under C0's message holds C0's own first line of f.txt.
+  for (id, c) in workspace::pending(&mut bob.store, &bob.ws).unwrap() {
+    let subject = String::from_utf8_lossy(&c.rest).split_once("\n\n").unwrap().1.lines().next().unwrap().to_string();
+    if subject.split("; ").any(|s| s == "C0") {
+      let root = newvcs::commit::root_of(&mut bob.store, &id).unwrap().unwrap();
+      let entry = newvcs::manifest::lookup(&mut bob.store, root, b"f.txt").unwrap().unwrap();
+      let held = String::from_utf8_lossy(&bob.store.get(&entry.id).unwrap().unwrap()).into_owned();
+      assert!(held.starts_with("B3\n"), "\"{subject}\" holds no version of its own of f.txt:\n{held}\n{said}");
+    }
+  }
+  bob.push().unwrap();
 }
 
 #[test]
