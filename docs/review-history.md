@@ -5909,3 +5909,27 @@ Findings:
 - Two differences under `core.autocrlf` (a commit refusing a file as staged in part, and `since`
   listing a file a restore then wrote with the same bytes) were seen once each, after a kill,
   and did not come again on rerunning the seed.
+
+## The forty-second round
+
+One reviewer was given the server's address and a key, and nothing else, and built a client from
+what went over the wire. Nothing of one repository reached another, no ref went back, no
+writer's commit was lost, nothing was stored that a client could not decode, and no request did
+work out of proportion to what was sent. What it found, and why it stands:
+
+- **A NUL byte in a commit's message, and a link at `.gitattributes`, `.gitignore` or `.mailmap`,
+  are taken.** `.gitmodules` as a link, or as a directory, is refused, as Git's fsck refuses it.
+  These four are warnings to Git's fsck (`nulInCommit`, `gitattributesSymlink`,
+  `gitignoreSymlink`, `mailmapSymlink`), which a Git server checking objects takes by default,
+  and histories have them: refused, such a history could not be pushed, and every imported
+  commit has to give back its Git id. Neither side follows such a link: with `.gitattributes`
+  and `.gitignore` links to rules outside the workspace, `nv git add -A` stages as Git does,
+  by none of those rules (checked again on this build).
+- **Paths in a push's statement of union rules are not checked where no merge is needed.** Where
+  one is, every made-up or escaping path the reviewer tried was refused (409 or 400); where none
+  is, the statement is not read.
+- **The dev server's front end** (not the Worker) holds a request that announces a body and
+  sends none for 15 s, and answers 500 with a page naming where it is installed; and
+  `PUT objects/<id>` takes a body of any length, hashed as it streams (memory stayed under
+  256 MB at 600 MB sent, and a body that is not its id is refused at its end): its cost is what
+  is sent.
