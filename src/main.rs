@@ -733,6 +733,15 @@ fn run(args: &[String]) -> Result<()> {
       newvcs::colocated::refuse_another_index(Path::new(arg(1)?))?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       warn_outside(&ws);
+      // A merge `nv git merge` stopped is concluded by `nv git commit`, which gives the commit both
+      // parents, or undone by `nv git merge --abort`, as beside Git, where Git concludes it
+      // (forty-third round: the commit had one parent, and the next `nv git commit` concluded the
+      // merge with nothing of the other side's files).
+      if !newvcs::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() {
+        return Err(
+          "`nv git merge` stopped, and is not concluded: `nv git commit` concludes it, once its files are settled and added, or `nv git merge --abort` undoes it. Nothing was touched".into(),
+        );
+      }
       let unsettled = workspace::unsettled(&ws);
       if !unsettled.is_empty() {
         return Err(format!(
@@ -938,7 +947,13 @@ fn run(args: &[String]) -> Result<()> {
             "nothing to commit under this message: the files the last sync held out of a commit of this workspace's are settled, and what is left is to complete that commit. `nv commit <dir>` with no message completes it, under its own message; `nv restore <dir> before-sync` undoes the sync".into(),
           );
         }
-        None => println!("nothing to commit"),
+        // The files are what the last commit has: what `nv git add` set apart against it is spent,
+        // as after a commit (forty-third round: `nv git rm --cached` of every file was left staged,
+        // and the next `nv git commit` made a commit with no files).
+        None => {
+          let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
+          println!("nothing to commit");
+        }
       }
     }
     "checkpoint" => {

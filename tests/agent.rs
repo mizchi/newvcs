@@ -1742,6 +1742,8 @@ fn what_an_eighth_reviewer_found_in_recording_stays_fixed() {
   assert_eq!(ok(&dir, "cat ../agent-eighth-co/a.txt"), "precious");
   let _ = std::fs::remove_dir_all(dir.join("../agent-eighth-co"));
   // A look in Git's terms, between recording and publishing, changes nothing of what is published.
+  // A file recorded and then left out by the rules before anything added it is not published
+  // either way (forty-third round): to Git it is an ignored file nobody added.
   for look in ["true", "$NV git status >/dev/null && $NV git diff >/dev/null && $NV git log --oneline >/dev/null"] {
     let twin = workspace(if look == "true" { "eighth-plain" } else { "eighth-looked" });
     ok(&twin, "echo s > notes.txt && echo v1 > f && echo v1 > g && $NV record . notes.txt f g && $NV snapshot . --recorded >/dev/null");
@@ -1753,7 +1755,7 @@ fn what_an_eighth_reviewer_found_in_recording_stays_fixed() {
     );
     assert_eq!(
       ok(&twin, "$NV git show --format= --name-status HEAD | sort; $NV git show HEAD:f"),
-      "A\t.gitignore\nA\tf\nA\tnotes.txt\nv2",
+      "A\t.gitignore\nA\tf\nv2",
       "after `{look}`"
     );
   }
@@ -3602,4 +3604,108 @@ fn a_restore_cut_short_names_what_it_leaves_as_it_is() {
   let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("names what it kept: {said}")));
   ok(&dir, &format!("$NV restore . {kept}"));
   assert_eq!(ok(&dir, "cat new.txt"), "made");
+}
+
+/// A file a snapshot recorded while nothing left it out, and that the rules then left out before
+/// any commit, staging or `nv git add` took it: to Git it is an ignored file nobody added, and
+/// `nv git status` does not list it. `nv commit` published it (forty-third round: a `.env` with
+/// a key in it, recorded by `nv mark` or a watcher, then put in `.gitignore`).
+#[test]
+fn a_file_recorded_and_then_ignored_before_it_was_added_is_not_published() {
+  let dir = workspace("recorded-then-ignored");
+  ok(&dir, "echo TOKEN=secret > .env && $NV mark . m >/dev/null && echo .env > .gitignore");
+  ok(&dir, "$NV commit . 'ignore .env' >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(!tree.contains(".env") && tree.contains(".gitignore"), "{tree}");
+  assert_eq!(ok(&dir, "cat .env"), "TOKEN=secret", "the file stays where it is");
+  assert_eq!(ok(&dir, "$NV git status --short"), "", "nothing left over: {}", ok(&dir, "$NV status . 2>&1"));
+}
+
+/// A file staged with `nv git add`, then left out by the rules: Git's index tracks it, and the
+/// commit has it. `nv commit` dropped it, and the staging with it; a move staged to a name the
+/// rules leave out took the file off the branch (forty-third round).
+#[test]
+fn a_file_staged_and_then_ignored_is_published() {
+  let dir = workspace("staged-then-ignored");
+  ok(&dir, "mkdir e && echo staged > e/s && $NV git add e/s && echo 'e/' > .gitignore && $NV commit . m >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(tree.contains("e/s"), "{tree}");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  ok(
+    &dir,
+    "echo '*.log' >> .gitignore && $NV git add .gitignore && $NV git commit -q -m rules && $NV git mv a.txt a.log && echo b2 > b.txt && $NV commit . two >/dev/null",
+  );
+  let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+  assert!(tree.contains("a.log") && !tree.contains("a.txt"), "{tree}");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+}
+
+/// `nv commit` with nothing to commit, after `nv git rm -r --cached .`: the files are what the
+/// last commit has, and the staging that says they are gone is spent, as after a commit. It was
+/// left, and the next `nv git commit` made a commit with no files (forty-third round).
+#[test]
+fn a_commit_with_nothing_to_commit_leaves_no_staging_behind() {
+  let dir = workspace("nothing-to-commit-staging");
+  ok(&dir, "$NV git rm -q -r --cached . && $NV commit . two");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  let _ = sh_with(&dir, "$NV git commit -q -m three", "");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD"), "a.txt\nb.txt\nd/x.txt");
+}
+
+/// `nv commit` while a `nv git merge` that stopped is not concluded: refused, as beside Git,
+/// with the merge as it was. It made a commit of one parent, and the merge was left open
+/// (forty-third round).
+#[test]
+fn a_commit_during_a_merge_that_stopped_is_refused() {
+  let dir = workspace("commit-during-merge");
+  ok(
+    &dir,
+    "$NV git switch -q -c other && echo o > a.txt && $NV git commit -q -am other && $NV git switch -q main && echo m > a.txt && $NV git commit -q -am main",
+  );
+  let out = sh_with(&dir, "$NV git merge other", "");
+  assert!(!out.status.success());
+  let head = ok(&dir, "$NV git rev-parse HEAD");
+  let out = sh_with(&dir, "echo settled > a.txt && $NV commit . settled", "");
+  assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+  assert!(String::from_utf8_lossy(&out.stderr).contains("nv git merge --abort"), "{}", String::from_utf8_lossy(&out.stderr));
+  assert_eq!(ok(&dir, "$NV git rev-parse HEAD"), head);
+  ok(&dir, "$NV git add a.txt && $NV git commit -q --no-edit");
+  assert_eq!(ok(&dir, "$NV git cat-file -p HEAD | grep -c '^parent '"), "2", "a merge of two parents");
+}
+
+/// A file with CRLF a snapshot recorded before `.gitattributes` said `* text=auto`: to Git it was
+/// never added, and the commit after the attributes changed stores it as they say, with LF. It
+/// was published with CRLF, under another id than Git's (forty-third round).
+#[test]
+fn a_file_recorded_before_the_attributes_changed_is_committed_as_they_say() {
+  let dir = workspace("recorded-then-text-auto");
+  ok(
+    &dir,
+    "printf 'a\\r\\nb\\r\\n' > c.txt && $NV mark . m >/dev/null && printf '* text=auto\\n' > .gitattributes && $NV commit . two >/dev/null",
+  );
+  assert_eq!(ok(&dir, "$NV git cat-file -p HEAD:c.txt | od -An -c | tr -s ' '"), "a \\n b \\n");
+  assert_eq!(ok(&dir, "printf 'a\\r\\nb\\r\\n' | cmp - c.txt && echo same"), "same", "the file on disk is as it was");
+}
+
+/// `nv git rm -f` of a file with edits, and `nv git merge --abort` over a file being settled,
+/// record what they take off the disk first, as `reset --hard` does: nv removes only what it can
+/// give back. Both left the edits in no state (forty-third round).
+#[test]
+fn a_forced_removal_and_an_aborted_merge_record_what_they_discard() {
+  let dir = workspace("rm-f-and-abort-record");
+  ok(&dir, "echo precious > a.txt && $NV git rm -q -f a.txt");
+  let state = ok(&dir, "$NV log . | tail -1 | awk '{print $3}'");
+  ok(&dir, &format!("$NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat a.txt"), "precious");
+  let dir = workspace("abort-record");
+  ok(
+    &dir,
+    "$NV git switch -q -c other && echo o > b.txt && $NV git commit -q -am other && $NV git switch -q main && echo m > b.txt && $NV git commit -q -am main",
+  );
+  let _ = sh_with(&dir, "$NV git merge other", "");
+  ok(&dir, "echo 'settling work' > b.txt && $NV git merge --abort");
+  assert_eq!(ok(&dir, "cat b.txt"), "m");
+  let state = ok(&dir, "$NV log . | tail -1 | awk '{print $3}'");
+  ok(&dir, &format!("$NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat b.txt"), "settling work");
 }

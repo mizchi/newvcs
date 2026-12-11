@@ -3373,6 +3373,48 @@ fn arrive_from(
   // The commits made here and not yet on the ref.
   let still_mine = mine_since - own_landed.map_or(0, |(_, _, count)| count);
   let chain = |_: &mut Store| -> Result<usize> { Ok(still_mine) };
+  // A file the ref has as one of these commits had it, and a later one of them changed again: the
+  // ref's version is this workspace's own work, whoever put it there, and the later change stands
+  // on it, as Git's rebase makes it there. Against where the two last agreed it was no change, or
+  // not the ref's (forty-third round: a fork pushed the first two of three commits made again as
+  // one, and the third's removal of a file the second added was dropped with all three, the ref's
+  // version taken for someone else's).
+  if still_mine > 1
+    && let Some(was) = ws.base
+  {
+    let mut versions: std::collections::HashMap<Vec<u8>, Vec<Entry>> = Default::default();
+    let mut at_id = Some(was);
+    for _ in 0..still_mine {
+      let Some(id) = at_id else { break };
+      let commit = Commit::load(store, &id)?;
+      for (path, entry) in &commit.changes {
+        if let Some(entry) = entry.filter(|e| !e.is_dir()) {
+          versions.entry(path.clone()).or_default().push(entry);
+        }
+      }
+      at_id = commit.parents.first().copied();
+    }
+    let mut own: Vec<Change> = Vec::new();
+    for (path, their) in &theirs {
+      let Some(their) = their.filter(|e| !e.is_dir()) else { continue };
+      if !versions.get(path).is_some_and(|had| had.contains(&their)) {
+        continue;
+      }
+      let now = match base_root {
+        Some(root) => crate::manifest::lookup(store, root, path)?,
+        None => None,
+      };
+      if now != Some(their) && now.is_none_or(|e| !e.is_dir()) {
+        own.push((path.clone(), now));
+      }
+    }
+    for (path, now) in own {
+      theirs.retain(|(other, _)| *other != path);
+      published.retain(|(other, _)| *other != path);
+      published.push((path, now));
+    }
+    published.sort_by(|a, b| a.0.cmp(&b.0));
+  }
   if published.is_empty() && ws.base != common && Some(tip) != ws.base {
     // Made again as they were pushed, they are the ref's already.
     if remade {

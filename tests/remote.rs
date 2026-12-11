@@ -9651,3 +9651,57 @@ fn a_commit_a_sync_brought_is_checked_out_by_its_git_id() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("more"), "{said}");
 }
+
+/// A file this workspace added and then removed, in commits not yet pushed, where the ref came to
+/// have it from those commits made again elsewhere (a fork's `nv rebuild` of the first two, pushed):
+/// the ref's version is this workspace's own work, and the removal stands on it. The sync dropped
+/// all three commits as ones whose change the ref had, and the removal with them (forty-third
+/// round).
+#[test]
+fn a_removal_committed_after_commits_the_ref_has_made_again_is_kept() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("removal-after-remade-commits");
+  let (code, said) = run(
+    "w1",
+    "echo Y > y.txt && $NV commit . 'add y' >/dev/null && echo X > x.txt && $NV commit . 'add x' >/dev/null && $NV fork . ../f >/dev/null && rm x.txt && $NV commit . 'remove x' >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo z > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("f", "$NV rebuild . 2 'y and x' >/dev/null && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "ls; $NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("x.txt"), "the removal stands in the files: {said}");
+  assert!(!said.contains("nothing to push"), "the removal is pushed: {said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && ls");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("y.txt") && said.contains("other.txt") && !said.contains("x.txt"), "the ref has the removal: {said}");
+}
+
+/// The same with an edit in place of the removal: the edit stands on the ref's version, its own,
+/// with no clash against the workspace's own earlier version (forty-third round).
+#[test]
+fn an_edit_committed_after_commits_the_ref_has_made_again_does_not_clash_with_itself() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("edit-after-remade-commits");
+  let (code, said) = run(
+    "w1",
+    "echo Y > y.txt && $NV commit . 'add y' >/dev/null && echo X > x.txt && $NV commit . 'add x' >/dev/null && $NV fork . ../f >/dev/null && echo X2 > x.txt && $NV commit . 'edit x' >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo z > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("f", "$NV rebuild . 2 'y and x' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync . && $NV push . >/dev/null && cat x.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("<<<<<<<") && said.ends_with("X2\n"), "{said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt");
+  assert_eq!((code, said.as_str()), (0, "X2\n"));
+}

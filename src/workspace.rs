@@ -3972,6 +3972,8 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
   let began = now_nanos();
   let (mut found, looked) = status(ws, look)?;
   found.extend(tracked_though_left_out(store, ws, &found)?);
+  found.extend(staged_though_left_out(store, ws, &found)?);
+  found.extend(read_again_under_new_attributes(store, ws, &found)?);
   // Only where the rules may have changed since what was recorded: a look at everything, rules
   // outside the tree that changed, or a `.gitignore` among what was found. A file the rules left
   // out when it was written was never recorded.
@@ -4088,13 +4090,104 @@ fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Differenc
   Ok(back)
 }
 
+/// Where the attributes changed (a `.gitattributes` among what was found, or the rules outside the
+/// tree), the files recorded since the last commit and not staged, read again: to Git they were
+/// never added, and what a commit stores of them is what the attributes say now (forty-third
+/// round: a file with CRLF recorded before `* text=auto` was published with CRLF). Only what
+/// changed since the commit is read.
+fn read_again_under_new_attributes(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
+  let attributes = |path: &[u8]| path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes".as_slice());
+  if ws.head == ws.base || !(found.iter().any(|(path, _, _)| attributes(path)) || rules_outside_changed(ws)) {
+    return Ok(Vec::new());
+  }
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (from, to) = (root(store, ws.base)?, root(store, ws.head)?);
+  let staged = staged_apart(store, ws)?;
+  let mut eols = Eols::of_workspace(&ws.root, &ws.store);
+  let mut again = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, from, to)? {
+    let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode & 0o170000 == 0o100000) else { continue };
+    if attributes(&path)
+      || staged.contains(&path)
+      || found.iter().any(|(found, _, _)| *found == path)
+      || link_on_the_way(&ws.root, &path).is_some()
+    {
+      continue;
+    }
+    let full = ws.root.join(to_path(&path));
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+    if !meta.is_file() {
+      continue;
+    }
+    let Ok((mode, bytes)) = read_content(&full, &meta) else { continue };
+    // As the attributes say it is stored now, against what Git's index has of it: what the last
+    // commit has, not what a snapshot recorded. Where that is what was recorded, nothing changed.
+    let committed = match from {
+      Some(root) => crate::manifest::lookup(store, root, &path)?.map(|e| e.id),
+      None => None,
+    };
+    let bytes = eols.to_store_at(&path, &bytes, committed).unwrap_or(bytes);
+    if mode != entry.mode || object_id(Kind::Blob, &bytes) != entry.id {
+      again.push((path, Some((mode, bytes)), Some(entry)));
+    }
+  }
+  Ok(again)
+}
+
+/// With no Git beside it, files `nv git add` staged that the rules leave out, and that the state
+/// does not have as they are: to Git they are tracked, as its index has them, and a commit takes
+/// them. A look leaves them out as ignored and unknown to the index; here they are taken in
+/// (forty-third round: `nv commit` dropped a staged file once `.gitignore` covered it, and a
+/// move staged to a name the rules leave out took the file off the branch). Only what is staged
+/// is looked at.
+fn staged_though_left_out(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
+  if crate::colocated::shared(&ws.root) {
+    return Ok(Vec::new());
+  }
+  let staged = staged_apart(store, ws)?;
+  if staged.is_empty() {
+    return Ok(Vec::new());
+  }
+  let head = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  let mut back = Vec::new();
+  for (path, entry) in staged_entries(&ws.root, &staged) {
+    if entry.is_none() || found.iter().any(|(found, _, _)| *found == path) || link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    if !in_view(&ws.prefixes, &path, false) || !crate::ignore::is_ignored(&ws.root, &path) {
+      continue;
+    }
+    let full = ws.root.join(to_path(&path));
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+    if meta.is_dir() {
+      continue;
+    }
+    let had = match head {
+      Some(root) => crate::manifest::lookup(store, root, &path)?,
+      None => None,
+    };
+    if let Ok(content) = read_content(&full, &meta)
+      && had.is_none_or(|had| had.mode != content.0 || had.id != crate::store::object_id(Kind::Blob, &content.1))
+    {
+      back.push((path, Some(content), had));
+    }
+  }
+  Ok(back)
+}
+
 /// Beside Git, the paths a snapshot added that were never committed, that the rules leave out
 /// now, and that Git's index does not have: files Git does not track, which no commit made there
 /// will take. They are not waiting to be published, and the state lets go of them, leaving the
 /// files where they are (twenty-eighth round: `nv status` said `nv commit` published one, and
 /// `nv commit` said there was nothing to commit). Each with what the state has for it.
+/// With no Git beside it, the same holds of what `nv git add` staged, which is its index
+/// (forty-third round: a `.env` a snapshot recorded, then put in `.gitignore`, was published by
+/// `nv commit`, though `nv git status` never listed it).
 pub fn left_out_untracked(store: &mut Store, ws: &Workspace) -> Result<Vec<(Vec<u8>, Entry)>> {
-  if ws.head == ws.base || !crate::colocated::shared(&ws.root) {
+  if ws.head == ws.base {
     return Ok(Vec::new());
   }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
@@ -4118,7 +4211,11 @@ pub fn left_out_untracked(store: &mut Store, ws: &Workspace) -> Result<Vec<(Vec<
     return Ok(doubted);
   }
   let paths: Vec<Vec<u8>> = doubted.iter().map(|(path, _)| path.clone()).collect();
-  let tracked = crate::colocated::in_gits_index(&ws.root, &paths)?;
+  let tracked = if crate::colocated::shared(&ws.root) {
+    crate::colocated::in_gits_index(&ws.root, &paths)?
+  } else {
+    staged_apart(store, ws)?.into_iter().collect()
+  };
   doubted.retain(|(path, _)| !tracked.contains(path));
   Ok(doubted)
 }
@@ -7068,6 +7165,11 @@ pub fn unfold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
     let (from, to) = (tree(store, ws.head)?, tree(store, Some(head))?);
     let mut index = ws.load_index();
     for (path, entry) in crate::manifest::diff(store, from, to)? {
+      // A path outside the view has no file here, and no entry in the index: entered, the next
+      // look took it for one removed (forty-third round: `nv.links`, changed by a link in a view).
+      if !crate::manifest::in_view(&ws.prefixes, &path, true) {
+        continue;
+      }
       match entry {
         // Known to be this entry in the snapshot; whether the file still is, is for the next look to say.
         Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),

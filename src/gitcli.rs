@@ -4696,6 +4696,13 @@ fn rm(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     return fatal(128, format!("fatal: git rm: '{}': Is a directory", String::from_utf8_lossy(first)));
   }
+  // What a forced removal takes from the disk that nothing recorded is recorded first, as by
+  // `reset --hard`: nv removes only what it can give back (forty-third round: `rm -f` of a file
+  // with edits left them in no state).
+  if !cached {
+    let kept: Vec<(Vec<u8>, workspace::Kept)> = discarded(&states).into_iter().filter(|(path, _)| doomed.contains(path)).collect();
+    workspace::keep_aside(&mut repo.store, &repo.ws, kept, crate::AUTHOR, "what was on disk before `git rm`")?;
+  }
   if repo.notes_unmerged() {
     let mut unmerged = repo.unmerged();
     unmerged.retain(|path| !doomed.contains(path));
@@ -9981,6 +9988,16 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
       ),
     );
   }
+  // What the abort writes over or removes is recorded first, settling work and all: nv removes
+  // only what it can give back (forty-third round: a file being settled was put back as the last
+  // commit has it, and the settling was in no state).
+  let kept: Vec<(Vec<u8>, workspace::Kept)> = paths
+    .iter()
+    .filter_map(|path| {
+      states.get(path).and_then(|state| state.disk.clone()).map(|(mode, bytes)| (path.clone(), workspace::Kept::Bytes(mode, bytes)))
+    })
+    .collect();
+  workspace::keep_aside(&mut repo.store, &repo.ws, kept, crate::AUTHOR, "what was on disk before `git merge --abort`")?;
   for path in &going {
     workspace::unplace(&repo.ws.root, path);
   }

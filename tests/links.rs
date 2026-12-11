@@ -294,6 +294,23 @@ fn a_link_made_in_a_view_keeps_the_links_it_cannot_see() {
   assert_eq!(ok(&dir, "git -C app rev-parse part:d/v"), ok(&dir, "git -C lib rev-parse main:src"));
 }
 
+/// A look in Git's terms between a link made in a view and its commit: the snapshot's change of
+/// `nv.links`, outside the view, was handed back as a write to look at, and the look found no
+/// file there: the commit removed the list of every link (forty-third round).
+#[test]
+fn a_look_in_gits_terms_in_a_view_does_not_make_the_commit_remove_the_links() {
+  let dir = two_repositories("view-look");
+  ok(&dir, "mkdir -p work/d work/e && echo d > work/d/f && $NV link work e/v /mizchi/lib src && $NV commit work 'link e/v' >/dev/null");
+  ok(&dir, "$NV checkout store $(sed -n 's/^head *//p' work/.nv/workspace) part d >/dev/null");
+  ok(&dir, "$NV link part d/v /mizchi/lib src");
+  ok(&dir, "cd part && $NV git log -1 --oneline >/dev/null && $NV git status >/dev/null");
+  let status = ok(&dir, "$NV status part 2>/dev/null");
+  assert!(status.contains("M nv.links") && !status.contains("D nv.links"), "{status}");
+  ok(&dir, "$NV commit part 'link d/v' >/dev/null && $NV export part app refs/heads/part >/dev/null");
+  let listed = ok(&dir, "git -C app show part:nv.links");
+  assert!(listed.contains("e/v\t") && listed.contains("d/v\t"), "{listed}");
+}
+
 /// A review of the pull request: a directory set whole by a link was looked in only where it
 /// stands, not inside. A library whose directory has both `Case` and `case` (Git on Linux takes
 /// both) was linked and committed, and every push of it was refused by the server's decoder.
