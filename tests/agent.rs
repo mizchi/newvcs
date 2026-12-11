@@ -2146,7 +2146,7 @@ fn what_an_eleventh_reviewer_found_in_recording_stays_fixed() {
     ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
     for look in ["", "--recorded"] {
       let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
-      assert_eq!(code, 2, "{look}: {said}");
+      assert_eq!(code, 1, "{look}: {said}");
       assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
     }
     assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
@@ -3739,8 +3739,9 @@ fn a_restore_that_goes_through_in_part_names_what_it_kept() {
   }
   let dir = workspace("restore-in-part-names-kept");
   ok(&dir, "$NV mark . one >/dev/null && echo two > a.txt && echo precious > b.txt && echo secret > u.txt && chmod 000 u.txt");
-  let (code, said) = code_of(&dir, "$NV restore . one 2>&1; chmod 644 u.txt");
-  assert_ne!(code, 0, "{said}");
+  let (code, said) = code_of(&dir, "$NV restore . one 2>&1; code=$?; chmod 644 u.txt; exit $code");
+  // Done, except: a code of its own, not a refusal's that did nothing.
+  assert_eq!(code, 1, "{said}");
   assert!(said.contains("may not be read") && said.contains("u.txt"), "{said}");
   let kept =
     said.split("kept as ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_else(|| panic!("no state named: {said}"));

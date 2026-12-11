@@ -2,9 +2,6 @@
 
 ## From the fiftieth round
 
-- [ ] A restore that goes through in part (a file in the way that may not be read, or could not
-  be removed) exits 2, the code of a refusal that did nothing. It names the state it kept now; a
-  code of its own for "done, except" would let an agent tell the two apart without reading.
 - [ ] Seen once and not again in 200 tries: a killed `nv checkout` left a whole directory without
   its `.nv/checked-out-as`, and a second checkout of the same commit there was refused as "there
   already" rather than finished.

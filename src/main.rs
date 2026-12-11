@@ -2855,6 +2855,12 @@ fn main() -> ExitCode {
   match done {
     Ok(()) => ExitCode::SUCCESS,
     // Git's push says it was refused with 1, as its other failures to do what was asked.
+    // A restore that went through but for some files did what it was asked, in part: 1, as a
+    // sync that left files to settle, not the 2 of a refusal that did nothing (fiftieth round).
+    Err(e) if args[0] == "restore" && e.starts_with("restored, except") => {
+      eprintln!("{e}");
+      ExitCode::from(1)
+    }
     Err(e) => {
       eprintln!("{e}");
       ExitCode::from(if exit_as_git { 1 } else { 2 })

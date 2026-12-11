@@ -70,7 +70,10 @@ nv's own directory are read once.
 
 What is in the tree and is neither a file nor a link (a pipe, a socket)
 is not looked at. A file that may not be read is named in a warning and
-left out; the others are recorded.
+left out; the others are recorded. A restore that meets one, or a file it
+could not remove, writes the rest, names those files and the state that
+keeps what was on disk, and exits 1: done but for those, where a refusal
+that did nothing exits 2.
 
 Every object read from the store is hashed and compared with its name
 before it is used. A bit that changed on disk is a refusal that names the
