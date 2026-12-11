@@ -7764,6 +7764,50 @@ fn a_joined_commit_holds_only_what_differs_from_its_parent() {
 }
 
 #[test]
+fn a_commit_joined_for_a_settled_file_is_joined_up_to_the_commit_the_settling_completes() {
+  // Fifty-first round: c1 changed g, c2 only f, c3 g again; the ref changed g. c1's own g did not
+  // merge clean, and it was joined with c2 alone, which held only f: c1's line of g went out under
+  // c3's message, and nv said it had joined them.
+  let Some((root, url)) = shared_file("settle-joins-through") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  ann.write("f.txt", "x\n");
+  ann.write("g.txt", "a\nb\nc\n");
+  ann.commit("base");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  bob.write("g.txt", "a\nB1\nc\n");
+  bob.commit("c1");
+  bob.write("f.txt", "X\n");
+  bob.commit("c2");
+  bob.write("g.txt", "a\nB1\nC3\n");
+  bob.commit("c3");
+  ann.write("g.txt", "a\nA\nc\n");
+  ann.commit("r1");
+  ann.push().unwrap();
+  assert_eq!(bob.sync().unwrap().conflicts, vec!["g.txt".to_string()]);
+  bob.write("g.txt", "a\nB1\nA\nC3\n");
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let out = common::bounded(Command::new(nv).args(["commit", bob.dir.to_str().unwrap()]));
+  let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert!(out.status.success(), "{said}");
+  bob.ws = Workspace::open(&bob.dir).unwrap();
+  // The first commit that has B1 in g is one under c1's message.
+  let mut first_with = None;
+  for (id, c) in workspace::pending(&mut bob.store, &bob.ws).unwrap() {
+    let subject = String::from_utf8_lossy(&c.rest).split_once("\n\n").unwrap().1.lines().next().unwrap().to_string();
+    let root = newvcs::commit::root_of(&mut bob.store, &id).unwrap().unwrap();
+    let entry = newvcs::manifest::lookup(&mut bob.store, root, b"g.txt").unwrap().unwrap();
+    let held = String::from_utf8_lossy(&bob.store.get(&entry.id).unwrap().unwrap()).into_owned();
+    if first_with.is_none() && held.contains("B1") {
+      first_with = Some(subject);
+    }
+  }
+  let first_with = first_with.unwrap_or_default();
+  assert!(first_with.split("; ").any(|s| s == "c1"), "B1 first under \"{first_with}\"\n{said}");
+  bob.push().unwrap();
+}
+
+#[test]
 fn a_commit_with_one_settled_file_clean_and_one_not_is_joined_all_the_same() {
   // Fiftieth round: C0 changed f.txt and h.txt, both settled. Its own f.txt merged clean and its
   // h.txt did not; the clean one cleared what the other had said, and C0 was published with the
@@ -10350,3 +10394,4 @@ fn a_mark_recorded_after_a_sync_that_clashed_has_what_the_sync_wrote() {
   b("printf 'other\\n' > g && $NV record . g && $NV restore . green >/dev/null");
   assert_eq!(b("cat f"), synced, "going back to the mark gives back what the sync wrote");
 }
+

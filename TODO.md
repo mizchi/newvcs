@@ -1,5 +1,17 @@
 # TODO
 
+## From the fifty-first round
+
+- [ ] `nv checkout` of a snapshot makes a workspace that stands on the snapshot as a commit, and
+  a push from it publishes the snapshot. A store does not say which of its commits are snapshots:
+  the checkout should stand on the commit the state was recorded on, with the state's files as
+  changes not committed.
+- [ ] Beside Git, a commit made and undone with Git (`git commit`, then `git reset HEAD~1`) with
+  no nv command in between is not seen: HEAD is where nv last saw it, and the file is a new file
+  to nv, published by the next `nv commit`. Git's reflog says it was there.
+- [ ] Beside Git, a file whose name has a newline cannot be noted as one Git stopped tracking
+  (`.nv/git-untracked` is a rules file), and a plain `nv commit` publishes it again.
+
 ## From the fiftieth round
 
 - [ ] Seen once and not again in 200 tries: a killed `nv checkout` left a whole directory without

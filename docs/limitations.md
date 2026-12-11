@@ -245,6 +245,13 @@
   Git switches branches: `nv remote` is run again for each move.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
+- A workspace made by `nv checkout` of a snapshot (a state, a mark, what
+  `restore pushed` set aside) stands on that snapshot as if it were a
+  commit: `nv push` from it, after `nv remote`, publishes the snapshot
+  under its message, "snapshot" (fifty-first round). Nothing is lost, but
+  a snapshot is meant never to reach a server. Take the files from such a
+  checkout into a workspace that stands on a commit and commit them there,
+  rather than pushing from it.
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
   removes and moves what the link leads to). `nv git switch -c` and
   `reset --soft` refuse in the middle of a merge, as Git does.
@@ -676,11 +683,11 @@
   it too, and when it is settled each is given its own version with what
   the settling brought in (three-way: from the last commit's version, to
   its own and to the settled one), and the same trailer, as a rebase
-  stopped at each would have them; where that does not merge clean, the
-  commit keeps the tip's version and nothing says so. A commit that
-  changed nothing but such files is on the tip with nothing in it until
-  then; where its version does not merge clean, it is one commit with the
-  one after it, under the lines of both. While such a commit waits, the
+  stopped at each would have them. A commit that changed nothing but such
+  files is on the tip with nothing in it until then. Where a commit's own
+  version of any of them does not merge clean, it is one commit with every
+  commit after it up to the one the settling completes, under the lines
+  of all of them, and the settling says so. While such a commit waits, the
   settling cannot be made a commit of its own (`nv commit <dir>
   <message>` is refused and says to give no message). A change that does
   not merge on the way, at a path the commits together leave as the ref

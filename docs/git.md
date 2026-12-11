@@ -818,7 +818,23 @@ There Git is Git:
   it again (`git add`), it is out of the note at the next move of Git's
   that nv follows, and tracked like any other file. A change to the note
   is a change to the rules of what is left out: the next `--recorded`
-  command looks at every file once.
+  command looks at every file once. A file is taken for one Git stopped
+  tracking when Git had it where the two last agreed, whatever it holds
+  now: written again before nv looked, or removed in nv and put back by
+  Git (fifty-first round: those were published again). What nv does not
+  see is a commit made and undone with Git between two nv commands: HEAD
+  is then where nv left it, and the file is a new file like any other.
+  Nor can a name with a newline be noted.
+- **A file Git's index has is tracked, whatever the rules say.** One that
+  `git add -f` put there, or a soft reset left there, and that a rule of
+  what is left out matches, is looked at as Git's `commit -a` would: a
+  reported write to it is recorded, and published as staged (fifty-first
+  round: such a write was in no state, and `git checkout` lost it). Git
+  is asked only where something is staged, and only about such paths.
+- **No publishing during a squash merge either.** `git merge --squash`
+  leaves no `MERGE_HEAD`, applied clean or not; `nv commit` waits until
+  Git's commit or a reset ends it, as `restore` does (fifty-first round:
+  it published the squash under the agent's message).
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.

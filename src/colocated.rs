@@ -1504,18 +1504,17 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // takes it for one too, and publishes it no more (forty-ninth round: the next `nv commit`
         // put it back in Git).
         // Only one Git had where the two last agreed: a file nv recorded and never published was
-        // never Git's to stop tracking.
+        // never Git's to stop tracking. And whatever the file holds now, or nv recorded of it
+        // since: written before nv looked, or removed in nv and put back by Git, it is still a file
+        // Git stopped tracking (fifty-first round: those were published again).
         let agreed = root_of(store, ws.base)?;
-        let mut gone = Vec::new();
-        for (path, entry) in &differ {
-          if entry.is_none() && agreed.map_or(Ok(None), |root| crate::manifest::lookup(store, root, path))?.is_some() {
-            gone.push(path.clone());
-          }
-        }
+        let gone: Vec<Vec<u8>> =
+          crate::manifest::diff(store, agreed, to)?.into_iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path).collect();
         let staged = in_gits_index(&root, &gone)?;
+        let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
         let gone_set: std::collections::HashSet<&Vec<u8>> = gone.iter().collect();
-        for (path, entry) in differ {
-          if entry.is_some() || staged.contains(&path) || !gone_set.contains(&path) {
+        for (path, _) in differ {
+          if !gone_set.contains(&path) {
             let _ = ws.record(&path);
           }
         }
@@ -1523,7 +1522,6 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // it before: left out as Git leaves it out, until Git's index has it again (fiftieth
         // round: a plain `nv commit`, or a `--recorded` one after an edit recorded before, put it
         // back in Git).
-        let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
         note_untracked_by_git(&root, &gone)?;
       } else {
         note_untracked_by_git(&root, &[])?;
@@ -1684,8 +1682,12 @@ fn index_seen(root: &Path) -> Option<IndexSeen> {
 
 fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<String>> {
   // A merge or a rebase that stopped is Git's to conclude: its index says what is settled and what is
-  // not, and a commit made around it would lose that.
-  if let Some(what) = busy(&ws.root) {
+  // not, and a commit made around it would lose that. So is a squash merge, stopped or not: it
+  // leaves no `MERGE_HEAD`, and a commit around it took it in under the agent's message (fifty-first
+  // round).
+  // A conflict the index holds unsettled is named, path by path, where what is staged is read.
+  let squash = || (shared(&ws.root) && ws.root.join(".git").join("SQUASH_MSG").exists()).then_some("a squash merge");
+  if let Some(what) = busy(&ws.root).or_else(squash) {
     return Err(format!(
       "Git is in the middle of {what}: conclude it or abort it with Git first. Nothing was touched, and what nv recorded is kept."
     ));
@@ -2468,6 +2470,20 @@ pub fn staged_in_gits_index(root: &Path) -> Result<Vec<Vec<u8>>> {
     return Err("Git could not say what is staged in its index. Nothing was touched".into());
   }
   Ok(listed.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Beside Git, the paths Git's index has and Git's commit does not: tracked to Git whatever the
+/// rules of what is left out say (`git add -f`, a soft reset of the commit that added them). Noted
+/// with the index's stamp where there are none, as all that is staged is, so that a look with
+/// nothing staged asks Git nothing.
+pub fn added_in_gits_index(root: &Path) -> Vec<Vec<u8>> {
+  if !shared(root) {
+    return Vec::new();
+  }
+  match staged_in_git(root) {
+    Ok((true, listed)) => listed.into_iter().filter(|(status, _)| status.as_slice() == b"A").map(|(_, path)| path).collect(),
+    _ => Vec::new(),
+  }
 }
 
 /// Which of these paths Git's index has, at any stage. Asked only of paths nv has reason to

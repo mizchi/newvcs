@@ -3786,6 +3786,27 @@ fn a_file_git_stopped_tracking_stays_out_of_every_look_and_every_commit() {
       "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
       "",
     ),
+    // Fifty-first round: written before nv looked at Git again, or removed in nv and put back by
+    // Git before Git let go of it, it was published again by every kind of commit.
+    (
+      "written-before-look-everywhere",
+      "",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && echo written > f2.txt && $NV record . f2.txt",
+      "",
+    ),
+    (
+      "written-before-look-recorded",
+      "",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && echo written > f2.txt && $NV record . f2.txt",
+      "--recorded",
+    ),
+    ("reset-written-tracked", "", "git reset -q HEAD~1 && echo written > f2.txt && $NV record . f2.txt", "--tracked"),
+    (
+      "removal-recorded",
+      "rm f2.txt && $NV snapshot . >/dev/null && git checkout -q -- f2.txt",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "",
+    ),
     (
       "advised",
       "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null && git rm -q --cached f2.txt && ! $NV commit . early --recorded 2>/dev/null",
@@ -3796,8 +3817,8 @@ fn a_file_git_stopped_tracking_stays_out_of_every_look_and_every_commit() {
     let dir = adopted(&format!("untracked-by-git-50-{case}"));
     ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
     ok(&dir, before);
-    let on_disk = ok(&dir, "cat f2.txt");
     ok(&dir, &format!("{untrack} && echo agent >> a.txt && $NV record . a.txt"));
+    let on_disk = ok(&dir, "cat f2.txt");
     ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
     assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
     assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd", "{case}");
@@ -3832,4 +3853,51 @@ fn a_file_git_stopped_tracking_is_not_published_again() {
     assert_eq!(ok(&dir, "git status --porcelain"), "?? f2.txt", "{case}");
     assert_eq!(ok(&dir, "cat f2.txt"), "local-only", "{case}");
   }
+}
+
+/// Fifty-first round: a file Git's index has and its commit does not (`git add -f`, or a soft reset
+/// of the commit that added it), which a rule of what is left out matches, is tracked to Git, and
+/// `git commit -a` takes its edits. nv took it for ignored: an agent's reported write to it was in
+/// no state, `nv commit` said nothing to commit, and `git checkout -- <file>` lost it.
+#[test]
+fn a_file_only_gits_index_has_is_tracked_whatever_the_rules_say() {
+  for (case, look) in [("recorded", "--recorded"), ("tracked", "--tracked"), ("everywhere", "")] {
+    let dir = adopted(&format!("staged-ignored-{case}"));
+    ok(&dir, "echo '*.log' > .gitignore && echo 'out/' >> .gitignore && git add .gitignore && git commit -qm rules");
+    for path in ["build.log", "out/o.txt"] {
+      ok(&dir, &format!("mkdir -p out && echo dev > {path} && git add -f {path} && echo agent > {path} && $NV record . {path}"));
+      assert!(ok(&dir, "$NV status .").contains(path), "{case} {path}");
+      // Recorded, so the developer dropping the edit in Git does not lose it.
+      let state = ok(&dir, &format!("$NV snapshot . {look} | grep -o '[0-9a-f]\\{{64\\}}' | head -1"));
+      ok(&dir, &format!("git checkout -q -- {path}"));
+      assert_eq!(
+        ok(&dir, &format!("$NV checkout .nv/store {state} ../sic-{case} >/dev/null && cat ../sic-{case}/{path}; rm -rf ../sic-{case}")),
+        "agent",
+        "{case} {path}"
+      );
+      // Staged in full, it is published.
+      ok(
+        &dir,
+        &format!("echo agent2 > {path} && git add -f {path} && $NV record . {path} && $NV commit . 'agent {path}' {look} >/dev/null"),
+      );
+      assert_eq!(ok(&dir, &format!("git show HEAD:{path}; git status --porcelain")), "agent2", "{case} {path}");
+    }
+  }
+}
+
+/// Fifty-first round: during a squash merge that applied clean, Git waits for `git commit` with no
+/// `MERGE_HEAD`, and `nv commit` went ahead: it published the squash under the agent's message,
+/// and the developer's commit found nothing. It waits, as a restore does.
+#[test]
+fn a_commit_waits_for_a_squash_merge_that_applied_clean() {
+  let dir = adopted("commit-in-clean-squash");
+  ok(&dir, "git checkout -qb feature && echo s > s.txt && git add s.txt && git commit -qm 'feature work' && git checkout -q main");
+  ok(&dir, "git merge -q --squash feature && echo agent >> a.txt && $NV record . a.txt");
+  let out = sh(&dir, "$NV commit . 'agent work'");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("a squash merge"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git log -1 --format=%s; test -f .git/SQUASH_MSG && echo kept"), "base\nkept");
+  // Concluded by the developer, the squash is theirs, and nv's commit holds the agent's edit only.
+  ok(&dir, "git commit -q --no-edit && $NV commit . 'agent work' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD; git log --format=%s -2 | tail -1"), "a.txt\nSquashed commit of the following:");
 }

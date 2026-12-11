@@ -2900,13 +2900,22 @@ pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
       reported.sort();
       reported.dedup();
       {
+        let mut left_out = Vec::new();
         for path in reported {
           let ignored = rules.ignored(&path);
           let (path, known) = names.known(path);
           // A reported write to a file the rules ignore is not a file to track, as with a walk.
           if in_view(&ws.prefixes, &path, false) && (known.is_some() || !ignored) {
             todo.push((path, known));
+          } else if in_view(&ws.prefixes, &path, false) {
+            left_out.push(path);
           }
+        }
+        // Unless Git's index has it: then it is tracked, to Git and so to nv (fifty-first round).
+        // Asked only of what was reported and left out.
+        if !left_out.is_empty() && crate::colocated::shared(&ws.root) {
+          let gits = crate::colocated::in_gits_index(&ws.root, &left_out)?;
+          todo.extend(left_out.into_iter().filter(|path| gits.contains(path)).map(|path| (path, None)));
         }
       }
       // Two spellings reported of one file are one path, as the index knows it: looked at once.
@@ -3024,9 +3033,21 @@ fn status_looking(ws: &Workspace, tracked: bool, under: &[Vec<u8>], save: bool) 
     // What the index has there and the walk did not come across is gone from the disk.
     todo.extend(index.unseen(&seen).into_iter().filter(|(known, _)| below(known)).map(|(path, known)| (Cow::Owned(path), Some(known))));
   }
+  // A file Git's index has and its commit does not is tracked, to Git and so to nv, where the
+  // rules would leave it out (fifty-first round: an agent's write to one was in no state, and
+  // `git checkout` lost it). Asked of Git only where something is staged.
+  let mut gits = false;
+  for path in crate::colocated::added_in_gits_index(&ws.root) {
+    let within = |dir: &Vec<u8>| dir.is_empty() || path == *dir || (path.starts_with(dir) && path.get(dir.len()) == Some(&b'/'));
+    if under.iter().any(within) && index.get(&path).is_none() && crate::ignore::is_ignored(&ws.root, &path) {
+      let (name, known) = names.known(path);
+      todo.push((Cow::Owned(name), known));
+      gits = true;
+    }
+  }
   // One place looked at gives each path once (what the walk came across and what it did not are
   // apart): only paths from several can be there twice. What is found is put in order after.
-  if usize::from(tracked) + under.len() > 1 {
+  if gits || usize::from(tracked) + under.len() > 1 {
     todo.sort_by(|a, b| a.0.cmp(&b.0));
     todo.dedup_by(|a, b| a.0 == b.0);
   }
@@ -4819,7 +4840,12 @@ fn commit_state_with(
       let (earlier, unmerged) = earlier_settled(store, ws, &chain[..at_short], short, &settled)?;
       // A commit whose own version of the files does not merge clean is not left without it: it is
       // one with the commit after it, under the lines of both, and what else it changed with it.
-      let empty: Vec<bool> = (0..at_short).map(|k| (chain[k].1.changes.is_empty() && earlier[k].is_empty()) || unmerged[k]).collect();
+      // And so is every commit after it, up to the one the settling completes: the file is had only
+      // there (fifty-first round: joined with the next alone, which did not change the file, its
+      // line went out under a later commit's message).
+      let from_unmerged = unmerged.iter().position(|&u| u).unwrap_or(at_short);
+      let empty: Vec<bool> =
+        (0..at_short).map(|k| (chain[k].1.changes.is_empty() && earlier[k].is_empty()) || k >= from_unmerged).collect();
       let first = (0..at_short).find(|&k| !earlier[k].is_empty() || empty[k]).unwrap_or(at_short);
       let lines = settling_lines(ws, &changes);
       let mut parents = chain[first].1.parents.clone();
