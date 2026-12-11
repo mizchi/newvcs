@@ -1090,7 +1090,9 @@ fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
   let bogus = "ab".repeat(32);
   ok(
     &dir,
-    &format!("cd o/.nv/store/trees && t=$(ls | grep -v meta | head -1) && cp -a $t {bogus} && cp -a $t.meta {bogus}.meta && touch {bogus}"),
+    &format!(
+      "cd o/.nv/store/trees && t=$(for e in *; do [ -d \"$e\" ] && [ -d \"$e.meta\" ] && echo \"$e\" && break; done) && cp -a $t {bogus} && cp -a $t.meta {bogus}.meta && touch {bogus}"
+    ),
   );
   let y = state(5);
   ok(&dir, &format!("$NV checkout o/.nv/store {y} cy >/dev/null && cat cy/d1/n5"));
