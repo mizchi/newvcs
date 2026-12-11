@@ -1322,3 +1322,15 @@
   and says to remove the directory, which holds nothing of anyone's.
   `nv unlink` writes `nv.links` back in order, so a list that was not in
   order shows as changed (forty-fourth round).
+- Beside Git, a file whose line endings alone changed (`core.autocrlf=input`)
+  is the same content to nv, and `nv commit` leaves it to Git: Git's
+  index keeps its old size, `git status` calls it modified while
+  `git diff` shows nothing, and a later `git reset --hard` writes it again
+  as stored, where `git commit -a` would have taken the new size in
+  (forty-fifth round). Git does the same after `git commit <other paths>`.
+- After a rule of `.gitattributes` is taken away, a file nv has not read
+  since is not read again under the new rules unless something it
+  recorded changed it; where Git's index was rebuilt by hand
+  (`git read-tree HEAD`), Git sees the file as changed and nv does not
+  (forty-fifth round).
+

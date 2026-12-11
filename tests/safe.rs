@@ -122,3 +122,19 @@ fn the_safe_range_is_set_once_for_the_user() {
   let out = sh(&dir, "$NV safe maybe");
   assert_eq!(out.status.code(), Some(2));
 }
+
+/// Going back where line endings are converted: rounds 44 and 45 found states that gave back
+/// other line endings than the disk had. Refused there, whether the rule is Git's configuration
+/// or an attribute; where nothing converts, a restore is in the range.
+#[test]
+fn a_restore_where_line_endings_are_converted_is_outside_the_safe_range() {
+  let dir = store("eol");
+  ok(&dir, "cd app && $NV adopt . >/dev/null && echo two >> src/main.rs && $NV mark . two >/dev/null");
+  ok(&dir, "cd app && NV_SAFE=1 $NV restore . base >/dev/null && NV_SAFE=1 $NV restore . two >/dev/null");
+  ok(&dir, "cd app && git config core.autocrlf input");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  ok(&dir, "cd app && git config --unset core.autocrlf && printf '*.txt text eol=crlf\\n' > .gitattributes");
+  refused(&dir, "cd app && NV_SAFE=1 $NV restore . base");
+  assert!(ok(&dir, "cat app/src/main.rs").ends_with("two"));
+  ok(&dir, "cd app && printf '*.png -text\\n' > .gitattributes && NV_SAFE=1 $NV restore . base >/dev/null");
+}

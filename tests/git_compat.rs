@@ -308,6 +308,57 @@ fn a_move_killed_half_way_is_finished_by_the_next_command() {
   assert_eq!(ok("$NV git status --porcelain"), "");
 }
 
+/// `commit -a` stages every tracked file as it is on disk before it makes the commit. Killed in
+/// between, it left them staged with no commit made, and the next commit, of something else,
+/// published them under its own message (forty-fifth round). Git stages them in an index of its
+/// own, which a kill leaves behind: the index is as it was. So is nv's, once the next command
+/// holds the workspace.
+#[test]
+fn a_commit_all_killed_before_its_commit_leaves_the_staging_as_it_was() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-all");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  ok("$NV git init -q -b main && echo 1 > f && echo 2 > y && echo 3 > s && $NV git add -A && $NV git commit -qm first");
+  // Something staged before, which stays staged.
+  ok("echo staged > s && $NV git add s && rm y && echo changed > f");
+  let (code, ..) = sh("NV_DIE_AT=commit-all-staged $NV git commit -qam second");
+  assert_eq!(code, Some(137), "the commit was killed");
+  assert_eq!(ok("$NV git log --format=%s"), "first\n", "no commit was made");
+  assert_eq!(ok("$NV git status --short"), " M f\nM  s\n D y\n", "what -a staged is not staged");
+  // The next commit is of what it was given and of nothing else.
+  ok("echo new > g && $NV git add g && $NV git commit -qm 'add g'");
+  assert_eq!(ok("$NV git show --name-status --format=%s HEAD"), "add g\n\nA\tg\nM\ts\n");
+  assert_eq!(ok("$NV git status --short"), " M f\n D y\n");
+
+  // Killed once the commit is made: what -a staged is in it, and nothing is put back.
+  let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qam third");
+  assert_eq!(code, Some(137), "the commit was killed");
+  assert_eq!(ok("$NV git log --format=%s"), "third\nadd g\nfirst\n");
+  assert_eq!(ok("$NV git status --short"), "");
+  assert!(!dir.join(".nv").join("git-commit-all").exists(), "the note of it is gone");
+}
+
 /// A move killed after it removed a file and before it removed the directory that file left
 /// empty: the command that finishes it finds the file gone, and the directory goes too
 /// (seventeenth round, C6: an empty `d2/` stayed, which the move it was meant to be leaves no

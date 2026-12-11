@@ -5016,6 +5016,7 @@ pub fn lock(root: &Path) -> Result<std::fs::File> {
   let path = root.join(META).join("lock");
   let file = std::fs::File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
   crate::limits::lock(&file, &format!("the workspace {}", root.display()))?;
+  crate::gitcli::put_back_a_killed_commit_all(root)?;
   Ok(file)
 }
 
@@ -5659,12 +5660,22 @@ fn restore_noted(
         continue;
       }
       let Some(stored) = store.get(&known.id)? else { continue };
+      let note = noted.get(&(path.clone(), known.id));
       if let Some(raw) = written_otherwise(store, ws, &mut eols, path, known, &stored)? {
         let raw_id = object_id(Kind::Blob, &raw);
-        if noted.get(&(path.clone(), known.id)) != Some(&raw_id) {
+        if note != Some(&raw_id) {
           store.put(Kind::Blob, &raw, Some(known.id))?;
           more.extend(known.id.iter().chain(raw_id.iter()).chain(path.iter()).chain([&0u8]));
         }
+      } else if let Some(note) = note
+        && let Some(raw) = read_regular(&ws.root.join(to_path(path)))
+        && object_id(Kind::Blob, &raw) != *note
+        && crate::eol::to_store(eols.how(path), &raw).as_deref().unwrap_or(&raw) == stored.as_slice()
+      {
+        // The same content, written as the rules write it (Git wrote it again, and nv followed
+        // without reading it): the note is of another moment, and is taken back (forty-fifth
+        // round: the state kept gave back the LF of the note over the CRLF on disk).
+        more.extend(known.id.iter().chain([0u8; 32].iter()).chain(path.iter()).chain([&0u8]));
       }
     }
     if !more.is_empty() {

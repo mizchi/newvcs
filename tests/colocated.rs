@@ -326,6 +326,33 @@ fn a_restore_keeps_line_endings_it_writes_over() {
   assert_eq!(bytes("f.txt"), "a\r\nb\r\nc\r\n", "what was on disk before the restore");
 }
 
+/// Found by the forty-fifth round: `nv commit` read a file with LF under `autocrlf=true`, and
+/// noted those bytes; Git's `reset --hard` then wrote it again with CRLF, the same content. A
+/// restore that wrote over it kept the state, and the state given back had the LF of the note, not
+/// the CRLF on disk. A note the file on disk has outlived is taken back before the file is written
+/// over. (Reduced by the reviewer from a random tester's seed.)
+#[test]
+fn a_restore_does_not_keep_line_endings_the_file_no_longer_has() {
+  let dir = adopted("eol-outlived");
+  let bytes = |file: &str| String::from_utf8_lossy(&std::fs::read(dir.join(file)).unwrap()).into_owned();
+  ok(
+    &dir,
+    "git config core.autocrlf true && printf '* text=auto\\n' > .gitattributes && printf 'a\\n' > f.txt && git add -A && git commit -qm f && $NV reconcile . >/dev/null",
+  );
+  ok(&dir, "$NV mark . m1 >/dev/null");
+  // nv reads f.txt as LF and publishes it; then it differs from the commit, and is recorded.
+  ok(&dir, "printf 'b\\n' > f.txt && $NV commit . two >/dev/null && printf 'c\\n' > f.txt && $NV snapshot . >/dev/null");
+  // Git writes the commit's f.txt as it writes it: CRLF.
+  ok(&dir, "git reset -q --hard");
+  assert_eq!(bytes("f.txt"), "b\r\n");
+  let said = ok(&dir, "$NV restore . m1");
+  assert_eq!(bytes("f.txt"), "a\r\n");
+  // What was on disk is kept, named after "kept as"; the restore goes on to say where it stands.
+  let kept = said.split("kept as ").nth(1).and_then(|rest| rest.split([';', ' ', '\n']).next()).unwrap().to_string();
+  ok(&dir, &format!("$NV restore . {kept} >/dev/null"));
+  assert_eq!(bytes("f.txt"), "b\r\n", "what was on disk before the restore");
+}
+
 /// A file whose stored content has CRLF, under `core.autocrlf`: Git leaves CRLF in it as it is,
 /// since what it has of the file has CRLF already, and so does nv (seventeenth round, A8: nv took
 /// the CRLF out of what it recorded, and called the file changed once Git had put it back).

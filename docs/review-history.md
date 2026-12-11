@@ -6043,3 +6043,37 @@ and 207 of Git).
   takes about twice Git's time and more under load, one `fdatasync` a file; a restore round
   trip can leave an ignored file behind; a view's clone killed in its first milliseconds is
   not finished by the next; four wordings.
+
+## The forty-fifth round
+
+The first round kept to the safe range (`NV_SAFE=1`, [trying nv](trial.md)), on 4bb5164.
+Beside Git, against a twin driven by plain Git: 396 seeds, 26,815 steps, 1,127 kills of nv and
+163 of Git, with line-ending rules, filters, hooks and a watcher varied per seed.
+
+- **A restore's kept state gave back LF where Git had written CRLF** (`core.autocrlf=true`,
+  `* text=auto`). nv had noted that it recorded the file with LF; Git wrote it again with CRLF,
+  the same content; the restore wrote over it, and the state it said it kept took the note's
+  LF. A note the file on disk no longer matches is now taken back before the file is written
+  over. The reviewer reduced the seed to six commands: the note has to come from `nv commit`,
+  Git has to write the same content again (`reset --hard`), and the disk has to differ from the
+  last recorded state so that the restore keeps something. The test
+  (`a_restore_does_not_keep_line_endings_the_file_no_longer_has`) is those commands, and gives
+  LF without the fix.
+- Going back where line endings are converted is now outside the safe range: two rounds in a
+  row found losses there.
+- Many writers, against a model of every world the runs allow: 1,478 seeds, about 317,000
+  commands, 6,567 kills, 33,775 pushes (4,977 accepted), 2,897 rounds of concurrent pushes, and
+  a fresh clone checked against the model after every push. No accepted push lost or changed
+  work, and `nv verify` was clean throughout.
+- **A `nv git commit -a` killed before its commit left what `-a` staged staged**, and the next
+  commit, of one new file, published them under its own message. Git stages `-a`'s files in an
+  index of its own, which a kill leaves behind. nv now notes the staging as it was, with the
+  commit it was on, before `-a` stages anything; the next command to hold the workspace puts it
+  back unless the commit was made (`a_commit_all_killed_before_its_commit_leaves_the_staging_as_it_was`).
+- A push with nothing to send that caught up still leaves a `before-sync`; nothing is lost, and
+  it stays in the TODO with the wording items.
+- What stands, in [limitations](limitations.md): after `nv commit` beside Git, Git's index keeps
+  the old size of a file whose line endings alone changed; a file not read since a rule of
+  `.gitattributes` was taken away is not read again. `nv status` was level with `git status`
+  on 21,000 files under a load of 6 on 4 cores (35.8 ms against 34.4 with hyperfine), where it
+  has to stay ahead: within the noise, and to be measured again on a quiet machine.

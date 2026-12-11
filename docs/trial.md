@@ -36,20 +36,25 @@ A command refused is refused with exit 2, "is outside the safe range", and nothi
 | --- | --- |
 | A clone or checkout of some directories of the tree (a view), and `commit`, `sync`, `push`, `publish`, `rebuild`, `restore` in a view made before | the forty-third and forty-fourth rounds lost work there: a line of `nv.links` dropped at a sync |
 | `nv link`, `nv unlink`, `nv links --update` | the same rounds: a directory left on the ref with its line gone, a link's commit forgotten |
+| `nv restore` (`before-sync` and `pushed` included) where line endings are converted: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol` or `crlf` rule in the `.gitattributes` at the top or in `.git/info/attributes` | the forty-fourth and forty-fifth rounds found states that gave back other line endings than the disk had (CRLF made LF). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`) |
 | `nv fork` of a workspace with commits not pushed | the fork and its parent then share commits that either can make again (`rebuild`); a removal the other made on top of them was lost (forty-fourth round). Push first, then fork |
 
 What those rounds found is fixed, each with a test. The range stays where it is until the
 reviews have gone over it again with nothing found.
 
 What is not refused, and is outside the range all the same: `nv git` in a view made before
-the range was turned on.
+the range was turned on, and a restore where only a `.gitattributes` below the top converts
+line endings.
 
 ## How far it has been tried
 
 Rounds 39 to 42 found no lost work. The forty-third found a sync that dropped work on
 commits made again; the forty-fourth found views and links losing lines of `nv.links`, a fork
 losing a removal, and a restore that kept a file's line endings in name only. All of it is
-fixed. The count of rounds in a row with nothing lost starts again from the forty-fifth.
+fixed. The forty-fifth, the first kept to the range, found one more state that gave back LF
+for CRLF, beside Git with `core.autocrlf=true`; it is fixed, and going back where line endings
+are converted is now outside the range. The count of rounds in a row with nothing lost starts
+again from the forty-sixth.
 
 Inside the range, the last random testers ran, among others:
 

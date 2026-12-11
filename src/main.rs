@@ -433,6 +433,13 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
       if newvcs::safe::on()? && Workspace::open(Path::new(dir)).is_ok_and(|ws| !ws.prefixes.is_empty()) {
         return newvcs::safe::refuse(&format!("`nv {command}` in a workspace of some directories of the tree (a view)"));
       }
+      // Going back where line endings are converted: the forty-fourth and forty-fifth rounds
+      // found states that gave back other line endings than the disk had.
+      if command == "restore" && newvcs::safe::on()? && newvcs::eol::converted_somewhere(Path::new(dir)) {
+        return newvcs::safe::refuse(
+          "`nv restore` where line endings are converted (`core.autocrlf`, or a `text`, `eol` or `crlf` rule in `.gitattributes`)",
+        );
+      }
       Ok(())
     }
     // Commits not pushed would be the fork's and the parent's both, and either could make them

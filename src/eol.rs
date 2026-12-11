@@ -318,6 +318,28 @@ fn configured(root: &Path) -> (How, bool) {
   })
 }
 
+/// Whether line endings may be converted in the workspace at `root`: `core.autocrlf` or
+/// `core.eol=crlf` set, or a rule of `text`, `eol` or `crlf` in the `.gitattributes` at its top
+/// or in `.git/info/attributes`. For the safe range (`crate::safe`), which takes the files'
+/// rules as they are said at the top, not in every directory.
+pub fn converted_somewhere(root: &Path) -> bool {
+  let (otherwise, text_crlf) = configured(root);
+  if !matches!(otherwise, How::AsIs) || text_crlf {
+    return true;
+  }
+  let converts = |text: String| {
+    text.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
+      line.split_whitespace().skip(1).any(|attr| {
+        let name = attr.split('=').next().unwrap_or(attr);
+        !attr.starts_with('-') && !attr.starts_with('!') && matches!(name, "text" | "eol" | "crlf")
+      })
+    })
+  };
+  [root.join(".gitattributes"), root.join(".git").join("info").join("attributes")]
+    .into_iter()
+    .any(|file| std::fs::read_to_string(file).is_ok_and(converts))
+}
+
 impl Eols {
   /// The rules in the files of a workspace, read as they are needed.
   pub fn of_worktree(root: &Path) -> Self {

@@ -5403,6 +5403,88 @@ fn report_unstaged(repo: &Repo, quiet: bool) -> Res<()> {
   Ok(())
 }
 
+/// The note a `commit -a` leaves while what it staged is where the index is and no commit has
+/// been made of it: the commit the workspace was on, and the notes of the staging as they were.
+/// Taken away when the command ends, whatever came of it; found by the next command to hold the
+/// workspace, it says the commit was killed, and the staging is put back unless the commit was made.
+struct CommitAll(PathBuf);
+
+const COMMIT_ALL: &str = "git-commit-all";
+
+impl CommitAll {
+  fn note(repo: &Repo, notes: &[(PathBuf, Option<Vec<u8>>)]) -> Res<CommitAll> {
+    let mut text = format!("head {}\n", repo.ws.head.map(|head| hex(&head)).unwrap_or_else(|| "-".into())).into_bytes();
+    for (path, was) in notes {
+      let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+      match was {
+        Some(bytes) => {
+          text.extend(format!("{name} {}\n", bytes.len()).as_bytes());
+          text.extend(bytes);
+        }
+        None => text.extend(format!("{name} -\n").as_bytes()),
+      }
+    }
+    let path = repo.meta(COMMIT_ALL);
+    crate::write_whole(&path, &text)?;
+    Ok(CommitAll(path))
+  }
+}
+
+impl Drop for CommitAll {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.0);
+  }
+}
+
+/// A `commit -a` killed before its commit was made: the staging put back as it was before it.
+/// Run by every command that takes the workspace, once it holds it.
+pub(crate) fn put_back_a_killed_commit_all(root: &Path) -> Result<(), String> {
+  let meta = root.join(".nv");
+  let path = meta.join(COMMIT_ALL);
+  let Ok(text) = std::fs::read(&path) else { return Ok(()) };
+  let line = |at: usize| -> Option<(String, usize)> {
+    let end = text[at..].iter().position(|b| *b == b'\n')? + at;
+    Some((String::from_utf8_lossy(&text[at..end]).into_owned(), end + 1))
+  };
+  let mut notes = Vec::new();
+  let mut whole = false;
+  let head = line(0).and_then(|(head, mut at)| {
+    let head = head.strip_prefix("head ")?.to_string();
+    while at < text.len() {
+      let (said, after) = line(at)?;
+      let (name, len) = said.split_once(' ')?;
+      if !["git-staged", "git-unmerged", "git-settled", "git-read-as"].contains(&name) {
+        return None;
+      }
+      if len == "-" {
+        notes.push((name.to_string(), None));
+        at = after;
+      } else {
+        let len: usize = len.parse().ok()?;
+        notes.push((name.to_string(), Some(text.get(after..after + len)?.to_vec())));
+        at = after + len;
+      }
+    }
+    whole = true;
+    Some(head)
+  });
+  // A note cut short by a machine that went down says nothing to go by: what is staged stays.
+  if let (Some(head), true) = (head, whole) {
+    let now = Workspace::open(root)?.head.map(|head| hex(&head)).unwrap_or_else(|| "-".into());
+    if now == head {
+      for (name, was) in &notes {
+        match was {
+          Some(bytes) => crate::write_whole(&meta.join(name), bytes)?,
+          None => {
+            let _ = std::fs::remove_file(meta.join(name));
+          }
+        }
+      }
+    }
+  }
+  std::fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+}
+
 fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // The options as Git parses them, each value taken by the option before it: a message is a
   // message whatever it looks like (thirtieth round: one of three letters or more ending in "m",
@@ -5529,6 +5611,11 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     Ok(())
   };
+  // Git stages -a's files in an index of its own, which a kill leaves behind; here they are staged
+  // where the index is, so what it was is noted first, with the commit it was on, for the next
+  // command to put back should the commit not have been made (forty-fifth round: killed in
+  // between, they stayed staged, and the next commit of something else published them).
+  let _noted = if all { Some(CommitAll::note(&repo, &notes_before)?) } else { None };
   // So are files a merge left unmerged when it was left behind by `checkout -b` (fortieth round:
   // refused as unmerged, where Git stages them and commits).
   if all && (merging.is_some() || workspace::stopped_at(&repo.ws.root).is_some() || !repo.unmerged().is_empty()) {
@@ -5653,6 +5740,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   if all {
     let states = repo.states_of_tracked()?;
     stage(&mut repo, &states, &|_, state| state.index.is_some())?;
+    crate::limits::die_at("commit-all-staged");
   }
   // What the index has that the last commit does not say: read off the index, with no look at the files.
   let known = repo.ws.load_index();
@@ -5758,6 +5846,7 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   utf8_warning(message_fixed);
   repo.end_merge();
+  crate::limits::die_at("commit-all-made");
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
   repo.index_written(false)?;
