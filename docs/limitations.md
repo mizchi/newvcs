@@ -600,7 +600,9 @@
 - A push that had to catch up first (its commits put on a newer tip by
   the server, or a sync before it) leaves no sync to undo: `before-sync`
   undoes `nv sync` and `git pull`, and says there is nothing after a
-  push. Undoing a sync moves what the workspace believes of the ref back
+  push. A push that had nothing to send and only caught up was a sync,
+  and `before-sync` undoes it as one: nothing of the workspace's went to
+  the ref, so going back undoes no one's published work. Undoing a sync moves what the workspace believes of the ref back
   with it (`origin/<ref>` included); it is the one way a ref goes back as
   a workspace sees it, and only to where that workspace saw it before.
 - A state set aside by `nv restore <dir> pushed` holds the commits that

@@ -9896,3 +9896,42 @@ fn a_fork_that_took_back_a_link_its_parent_remade_removes_it_from_the_ref() {
   assert_eq!(code, 0, "{said}");
   assert_eq!(said, "a.txt\nb.txt\nx\ntwo\n");
 }
+
+/// A push with nothing to send that caught up with the ref was a sync, and `before-sync` undoes
+/// it as one (forty-fifth round: the documentation said a push leaves no sync to undo). Nothing
+/// of the workspace's went to the ref, so going back undoes nobody's published work.
+#[test]
+fn a_push_with_nothing_to_send_that_caught_up_is_undone_as_a_sync() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-push-caught-up");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/caught-up-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  sh(
+    &root,
+    &format!(
+      r##"
+      git init -q -b main src && cd src && printf 'one\n' > f.txt && git add -A && git commit -q -m seed && cd ..
+      {nv} import src store >/dev/null && {nv} checkout store HEAD ann >/dev/null && {nv} remote ann {url} main
+      (cd ann && {nv} push . >/dev/null) && {nv} fork ann bob >/dev/null
+      (cd ann && printf 'two\n' > f.txt && {nv} commit . 'Ann edits f' >/dev/null && {nv} push . >/dev/null)
+      "##
+    ),
+  );
+  let bob = |script: &str| sh(&root.join("bob"), &script.replace("$NV", nv));
+  let said = bob("$NV push . 2>&1");
+  assert!(said.contains("nothing to push"), "{said}");
+  assert_eq!(bob("cat f.txt"), "two\n", "it caught up: {said}");
+  bob("printf 'mine\\n' > g.txt");
+  bob("$NV restore . before-sync >/dev/null");
+  assert_eq!(bob("cat f.txt"), "one\n", "the catching-up is undone");
+  assert_eq!(bob("cat g.txt 2>/dev/null || echo gone"), "gone\n", "the edit after it is set aside, not lost");
+  // Taken up again as any state on what an undone sync brought: once the ref's commits are in.
+  bob("$NV sync . >/dev/null 2>&1 && $NV restore . before-undo >/dev/null");
+  assert_eq!(bob("cat f.txt g.txt"), "two\nmine\n", "and comes back");
+}
