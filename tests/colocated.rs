@@ -3646,7 +3646,7 @@ fn what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index() {
   let dir = adopted("hook-restaged-some");
   ok(
     &dir,
-    "printf '#!/bin/sh\\nfor f in $(git diff --cached --name-only --diff-filter=AM); do sed -i \"s/[ \\t]*$//\" \"$f\"; git add \"$f\"; done\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+    "printf '#!/bin/sh\\nfor f in $(git diff --cached --name-only --diff-filter=AM); do sed \"s/[[:space:]]*$//\" \"$f\" > \"$f.t\" && mv \"$f.t\" \"$f\"; git add \"$f\"; done\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
   );
   ok(&dir, "printf 'x = 2   \\n' > x.py && git add x.py && printf 'y = 2   \\n' > y.py && $NV commit . agent >/dev/null");
   assert_eq!(ok(&dir, "git show HEAD:x.py HEAD:y.py"), "x = 2\ny = 2", "the hook formatted what was committed");
