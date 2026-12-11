@@ -2132,6 +2132,10 @@ fn log_landed(ws: &Workspace, landed: &[Id]) {
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
   let mut finished = None;
   let synced = sync_on(store, ws, author, &mut finished)?;
+  // A clone this finished is not one cut short any more.
+  if ws.base.is_some() {
+    let _ = std::fs::remove_file(workspace::cloning(&ws.root));
+  }
   // Caught up: what a push landed apart from the workspace is in it now.
   if synced.conflicts.is_empty()
     && let Some(landed) = workspace::landed_apart_commit(ws)
@@ -3243,7 +3247,7 @@ fn arrive_from(
   let Tip { id: tip, seq } = tip;
   // What is on disk first, so that nothing unrecorded is written over.
   if !resuming {
-    workspace::snapshot(store, ws, author, Look::Everywhere)?;
+    workspace::snapshot_arriving(store, ws, author, Look::Everywhere)?;
   }
   // Where the workspace stands now, all of it: what `before-sync` goes back to.
   let before = ws.head;

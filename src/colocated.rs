@@ -185,6 +185,12 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   Ok(false)
 }
 
+/// Beside Git, what Git is in the middle of and has to finish itself, if anything: a merge, a
+/// rebase, a cherry-pick that stopped.
+pub fn stopped_in(root: &Path) -> Option<&'static str> {
+  if shared(root) { busy(root) } else { None }
+}
+
 /// Whether Git is in the middle of something it has to finish itself.
 fn busy(root: &Path) -> Option<&'static str> {
   let dir = root.join(".git");

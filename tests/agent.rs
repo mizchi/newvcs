@@ -1105,6 +1105,26 @@ fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
   assert!(!dir.join("o/.nv/store/trees").join(&bogus).exists());
 }
 
+/// Forty-eighth round: `nv verify` run while another workspace appended to the store found the
+/// record being written cut short, and said the store was damaged. A record being appended is
+/// whole once the segment is let go of, and is waited for.
+#[test]
+fn verify_waits_for_a_record_being_appended() {
+  let dir = fresh("verify-appending");
+  ok(
+    &dir,
+    "$NV git init -q -b main a && echo x > a/x && $NV snapshot a >/dev/null && cp -a a b && head -c 300000 /dev/urandom > b/r && $NV snapshot b >/dev/null",
+  );
+  let said = sh_with(
+    &dir,
+    "seg=a/.nv/store/objects.seg; tail -c +$(( $(stat -c %s $seg) + 1 )) b/.nv/store/objects.seg > rec \
+     && ( flock 9; head -c 20 rec >> $seg; sleep 1; tail -c +21 rec >> $seg ) 9>>$seg & sleep 0.3; $NV verify a/.nv/store; echo \"exit $?\"; wait",
+    "",
+  );
+  assert!(text(&said).contains("exit 0"), "{}", text(&said));
+  ok(&dir, "$NV verify a/.nv/store >/dev/null");
+}
+
 #[test]
 fn going_back_gives_files_the_line_endings_they_had() {
   // mizchi/newvcs#25: under `eol=crlf`, a file of LF lines, or of mixed ones, is recorded as Git

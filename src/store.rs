@@ -1414,6 +1414,16 @@ impl Store {
   /// object is wrong if it cannot be read or is not what its name says.
   pub fn check(&mut self) -> Result<(usize, Vec<String>)> {
     const HELD_BY_A_CHECK: usize = 32 << 20;
+    // Bytes after the last whole record may be a record another process is appending: whole once
+    // it lets go of the segment, which is waited for before they are called damage (forty-eighth
+    // round: `nv verify` said a store was damaged while another workspace wrote to it).
+    if self.unread > 0 {
+      use std::os::fd::AsRawFd;
+      crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
+      let caught = self.catch_up();
+      unsafe { libc::flock(self.segment.as_raw_fd(), libc::LOCK_UN) };
+      caught?;
+    }
     let ids = self.ids();
     let mut wrong = Vec::new();
     if self.unread > 0 {

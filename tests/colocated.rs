@@ -3701,3 +3701,28 @@ fn what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index() {
   // So a commit with no hook after it has nothing of the formatting to take back.
   assert!(!sh(&dir, "git commit -q --no-verify -m later").status.success(), "nothing to commit");
 }
+
+/// Forty-eighth round: an agent's restore, while a merge the developer ran had stopped on a
+/// conflict, wrote the files the merge had brought back to what they were before it. Once the
+/// developer concluded the merge, nv's next commit undid the other branch's work, and nothing said
+/// so. While Git is in the middle of something, nothing is restored.
+#[test]
+fn a_restore_waits_for_a_merge_git_stopped_in() {
+  let dir = adopted("restore-in-merge");
+  ok(
+    &dir,
+    "git checkout -qb other && printf 'one\\nOTHER\\nthree\\n' > a.txt && echo added > new.txt && git add -A && git commit -qm other \
+     && git checkout -q main && printf 'one\\nMAIN\\nthree\\n' > a.txt && git commit -qam main \
+     && echo agent > ag.txt && $NV mark . before >/dev/null && (git merge other >/dev/null 2>&1; true)",
+  );
+  let out = sh(&dir, "$NV restore . before");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("a merge"), "{}", text(&out));
+  assert_eq!(ok(&dir, "cat new.txt"), "added");
+  // Concluded with Git, the merge is the developer's, and nv's commit holds the agent's file only.
+  ok(
+    &dir,
+    "printf 'one\\nRESOLVED\\nthree\\n' > a.txt && git add a.txt && git commit -q --no-edit && $NV commit . 'agent work' >/dev/null",
+  );
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "ag.txt");
+}

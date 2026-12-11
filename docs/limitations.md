@@ -828,6 +828,11 @@
   staging and stays staged when nv publishes beside it: nv has no record
   of it. `git commit` would commit it.
 
+- A sync that has to merge makes the commits not pushed one commit on top of the ref's, under
+  the lines of all their messages, and says so; `git pull --rebase` would keep them apart. The
+  states they passed through reach no ref. `nv restore <dir> before-sync` gives the commits back
+  until the next sync, and the store keeps them (forty-eighth round).
+
 - Beside Git, `nv commit --recorded` publishes what was reported and
   nothing the user staged, as `git commit --only <paths>` would: Git's
   index is the user's. After `git mv a.txt c.txt` with only `a.txt`

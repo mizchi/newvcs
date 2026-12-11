@@ -7929,6 +7929,41 @@ fn a_clone_killed_early_is_finished_by_the_next_clone() {
   assert!(said.contains(&format!("nv remote e {url} main")), "{said}");
 }
 
+/// Forty-eighth round: a clone killed after it was told the ref and before it had the ref's
+/// commit left a workspace that nothing said was unfinished. `status` and `pending` said all was
+/// well, a commit there started a history of its own, and from then on every sync and push was
+/// refused. Until a clone or a sync finishes it, nothing is recorded there, and `status` says so.
+#[test]
+fn a_clone_killed_before_it_had_the_ref_records_nothing_until_finished() {
+  let Some((root, url)) = shared_file("clone-killed-unsaid") else { return };
+  let run = |line: &str| {
+    let (code, said) = script(&root, line);
+    assert_eq!(code, 0, "{line}\n{said}");
+    said
+  };
+  run(&format!(
+    "$NV git init -q -b main a && echo one > a/a.txt && $NV commit a first >/dev/null && $NV remote a {url} main >/dev/null && $NV push a >/dev/null"
+  ));
+  let (code, _) = script(&root, &format!("NV_DIE_AT=remote-set $NV clone {url} main b"));
+  assert_ne!(code, 0);
+  let said = run("$NV status b");
+  assert!(said.contains("cut short"), "{said}");
+  let (code, said) = script(&root, "echo mine > b/notes.txt && $NV commit b notes");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(&format!("nv clone {url} main")), "{said}");
+  // The clone again finishes it; the file written meanwhile is left as it was, and is then the
+  // workspace's own to commit and push.
+  let said = run(&format!("$NV clone {url} main b && cat b/a.txt b/notes.txt && $NV commit b notes >/dev/null && $NV push b"));
+  assert!(said.contains("one\nmine\n") && said.contains("pushed 1 commit"), "{said}");
+  assert!(!root.join("b/.nv/cloning").exists());
+  // And a sync finishes it as well.
+  let (code, _) = script(&root, &format!("NV_DIE_AT=remote-set $NV clone {url} main c"));
+  assert_ne!(code, 0);
+  let said = run("$NV sync c >/dev/null && cat c/a.txt c/notes.txt && $NV status c");
+  assert!(said.contains("one\nmine\n") && !said.contains("cut short"), "{said}");
+  assert!(!root.join("c/.nv/cloning").exists());
+}
+
 /// Thirtieth round: two writers who sign alike each appended a line to a `merge=union` changelog
 /// and committed under one message in the same second, on different parents. The first pushed,
 /// and the server merged its line in; the second's sync took that commit for its own as the

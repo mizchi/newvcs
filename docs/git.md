@@ -794,7 +794,9 @@ There Git is Git:
   it with Git. A
   commit made around a stopped merge would lose what the index says is
   settled; a reviewer showed the merge then concluding without the other
-  side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
+  side's files. Recording (`snapshot`, `mark`) goes on working; `restore`
+  refuses too, since the files it would write back are what Git brought in,
+  and the commit that concludes it would undo them (forty-eighth round).
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.

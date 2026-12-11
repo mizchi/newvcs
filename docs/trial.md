@@ -67,7 +67,12 @@ killed restore that could not be finished; all of it is fixed. The forty-seventh
 lost among many writers; beside Git, states recorded under a conversion by the hook, the
 watcher, `checkpoint` and `adopt` that a restore gave back with other line endings; and a ready
 tree of the store named before its tree was written, which stopped checkouts and `nv verify`
-until something wrote it. Both are fixed, and the count starts again from the forty-eighth.
+until something wrote it. Both are fixed. The forty-eighth found, seen once, a file of 17 MB
+recorded as its first 6 MB because it was read while one long write to it went on, and taken as
+unchanged after; beside Git, a restore during a merge Git had stopped in, which the next commit
+turned into a revert of the other branch. Both are fixed, with a killed clone that nothing said
+was unfinished and a `verify` that took an append for damage, and the count starts again from
+the forty-ninth.
 
 Inside the range, the last random testers ran, among others:
 

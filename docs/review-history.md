@@ -6170,3 +6170,51 @@ Kept to the safe range, on 6bd5c62, with the same three random testers as the fo
   - A snapshot killed after it logged its state and before the workspace stood on it leaves the
     log a state ahead; the next snapshot records the same state, and nothing is lost. The log is
     written first on purpose ("a state is logged before anything names it").
+
+## The forty-eighth round
+
+Kept to the safe range, on 796b7f3, with the same three random testers as the forty-seventh.
+
+- **Many writers**, against a model of tokens: 925 seeds in five testers, about 611,000
+  commands, 15,100 kills and 31,000 pushes (20,019 accepted in the main tester), with watchers
+  killed, two to four commands at once on one workspace, and `before-sync` and undo of killed
+  syncs. Nothing was lost.
+  - **A clone killed after it was told the ref and before it had the ref's commit** left a
+    workspace that nothing said was unfinished: `status` and `pending` said all was well, a
+    commit there began a history of its own, and every sync and push after it was refused.
+    A clone now notes the ref it is taking before it is told it, and takes the note away once
+    it has the ref's commit; while the note is there nothing is recorded, `status` says so,
+    and the same clone or a sync finishes it
+    (`a_clone_killed_before_it_had_the_ref_records_nothing_until_finished`).
+  - A sync that merges makes the commits not pushed one commit on top of the ref's, and says
+    so. That is written down beside `nv sync` now, not only beside `nv rebuild`.
+- **Beside Git**, against Git and a model of states: 1,294 seeds, 349,098 commands, 19,986
+  kills of nv and 2,872 of Git, and a twin directory run by Git alone (101 seeds, no
+  difference). Nothing was lost.
+  - **A restore while a merge Git stopped in was under way** wrote the files the merge had
+    brought in back to the state's; once the merge was concluded with Git, nv's next commit
+    undid the other branch, and nothing said so. While Git is in the middle of a merge, a
+    rebase, a cherry-pick, a revert, an `am` or a bisect, nothing is restored
+    (`a_restore_waits_for_a_merge_git_stopped_in`).
+  - A file a removed `eol` rule leaves with CRLF is changed to Git and not to nv, which says
+    nothing differs. Nothing is lost; in the TODO.
+- **Snapshots, restores, checkouts and forks**, against a model of states: about 255 seeds,
+  226,000 commands, 5,566 kills of commands and 284 of watchers, 10,000 restores, 3,750
+  checkouts and 1,700 forks.
+  - **A file read while one long write to it went on was recorded part way**, seen once (seed
+    532): a link replaced by a file of 17 MB written in one call, in a watched workspace, was
+    recorded as its first 6 MB, and every look after took it as unchanged, until a restore
+    wrote over it. Linux sets a file's times as such a write begins, and its size grows as the
+    write goes on: the file was noted with the bytes read and the size and times of the
+    finished file. A file whose size or times move while it is read, or that holds other than
+    what was read, is now noted in doubt, and the next look reads it again
+    (`a_file_that_moved_while_it_was_read_is_in_doubt`). On this machine's ext4 a read waits
+    for such a write, and 80 rounds of a 128 and 256 MB write under a snapshot lost nothing
+    before the change: the guard is checked by the unit test, not by the race.
+  - **`nv verify` said a store was damaged while another workspace appended to it**: the
+    record being written was taken for a torn end. A torn end is now looked at again holding
+    the segment, once the append is done (`verify_waits_for_a_record_being_appended`).
+  - A killed restore that wrote a name that is not UTF-8 cannot be finished; a restore refuses
+    where a recorded link stands where the state has a directory, naming a path beyond the link;
+    two `nv watch --start` at once leave one failed, and one said a process with no id. Nothing
+    is lost in any; in the TODO.

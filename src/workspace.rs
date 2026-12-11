@@ -137,6 +137,11 @@ fn indexed_after(path: &Path, entry: Entry, began: u128) -> Indexed {
   known
 }
 
+/// `known`, in doubt where the file changed while it was read (`Looked::in_flux`).
+fn noted_unless_in_flux(known: Indexed, in_flux: &std::collections::HashSet<&[u8]>, path: &[u8]) -> Indexed {
+  if in_flux.contains(path) { Indexed { mtime: 0, ..known } } else { known }
+}
+
 /// A name with its characters composed (NFC): how Git spells a name on a
 /// file system that hands names back decomposed.
 pub(crate) fn composed(name: &str) -> String {
@@ -2344,6 +2349,9 @@ pub struct Looked {
   pub left_to_git: Vec<Vec<u8>>,
   /// Beside Git, the other files found of such a name: what a snapshot refuses, for a look to say.
   pub unnameable: Vec<Vec<u8>>,
+  /// Files that changed while they were read: what was read may be part of a write, and the
+  /// index notes them in doubt, so that the next look reads them again.
+  pub in_flux: Vec<Vec<u8>>,
 }
 
 /// Why what is at a path is not known.
@@ -2392,6 +2400,14 @@ fn read_content(path: &Path, meta: &std::fs::Metadata) -> Result<Content> {
   }
   let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
   Ok((mode, std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?))
+}
+
+/// Whether a file was the same, by its size and times, before and after `read` bytes were read of
+/// it, and those bytes all there was.
+fn settled_while_read(before: &std::fs::Metadata, read: usize, path: &Path) -> bool {
+  read as u64 == before.len()
+    && std::fs::symlink_metadata(path)
+      .is_ok_and(|after| after.len() == before.len() && mtime_of(&after) == mtime_of(before) && ctime_of(&after) == ctime_of(before))
 }
 
 /// Does the file's size, time and kind still match what the index recorded?
@@ -2612,6 +2628,13 @@ fn compare_at(
     }
     _ => read_content(full, &meta)?,
   };
+  // A write of one call sets the file's times as it begins, and its size grows as it goes on: read
+  // part way through, the file is noted by its times from before the look and its size once the
+  // write is done, and taken as unchanged from then on (forty-eighth round: a file of 17 MB was
+  // recorded as its first 6 MB, and a restore later wrote over the rest).
+  if meta.is_file() && !settled_while_read(&meta, bytes.len(), full) {
+    found.looked.in_flux.push(path.to_vec());
+  }
   let mode = as_git_mode(mode, known.map(|k| k.entry.mode), found.modes);
   // As it is first: most files are stored as they are on disk. Then as its rules say it is stored,
   // even where the bytes are the very ones stored: rules that came since may store them otherwise,
@@ -3595,6 +3618,7 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, 
     looked.reads += l.reads;
     looked.unreadable.extend(l.unreadable);
     looked.linked.extend(l.linked);
+    looked.in_flux.extend(l.in_flux);
     looked.line_endings.extend(l.line_endings);
     out.extend(o);
     refreshed.extend(r);
@@ -3731,6 +3755,24 @@ fn rest_of(author: &str, message: &str) -> Vec<u8> {
 /// The note a sync leaves while it writes the ref's files into the workspace.
 pub fn arriving(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("arriving")
+}
+
+/// The note a clone leaves from before it is told the ref until it has the ref's commit: the ref's
+/// address and name. Without it, a clone killed in between left a workspace with no commit that
+/// nothing said was unfinished, and a commit there started a history no sync or push would take
+/// (forty-eighth round).
+pub fn cloning(ws_root: &Path) -> PathBuf {
+  ws_root.join(META).join("cloning")
+}
+
+/// The ref a clone cut short was taking, where one was: its address and name.
+pub fn clone_cut_short(ws: &Workspace) -> Option<(String, String)> {
+  if ws.base.is_some() || ws.head.is_some() {
+    return None;
+  }
+  let text = std::fs::read_to_string(cloning(&ws.root)).ok()?;
+  let (url, name) = text.trim_end().split_once('\n')?;
+  Some((url.to_string(), name.to_string()))
 }
 
 /// The note a push leaves from before it is sent until its answer is heard: how many commits it
@@ -3902,6 +3944,24 @@ pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
 /// A sync that was killed while writing left files that are half the ref's and half the
 /// workspace's. Recorded as they are, they would be taken for the workspace's own changes.
 pub fn interrupted(ws: &Workspace) -> Result<()> {
+  clone_finished(ws)?;
+  interrupted_writing(ws)
+}
+
+/// A clone cut short before it had the ref's commit: nothing is recorded until a clone or a sync
+/// finishes it, and a sync is what does.
+fn clone_finished(ws: &Workspace) -> Result<()> {
+  if let Some((url, name)) = clone_cut_short(ws) {
+    let dir = ws.root.display();
+    return Err(format!(
+      "a `nv clone {url} {name}` was cut short here before it had the ref's commit: `nv clone {url} {name} {dir}` again, or `nv sync {dir}`, finishes it, and nothing is recorded until then"
+    ));
+  }
+  Ok(())
+}
+
+/// A command cut short while it wrote files here.
+fn interrupted_writing(ws: &Workspace) -> Result<()> {
   if arriving(ws).exists() {
     return Err(
       "a sync was cut short while it was writing files here: `nv sync <dir>` finishes it, and nothing is recorded until then".to_string(),
@@ -4068,12 +4128,25 @@ pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look)
   snapshot_looking(store, ws, author, look).map(|(id, _)| id)
 }
 
+/// `snapshot`, made by the arrival of a sync: what is on disk before the ref's files are written.
+/// That is how a clone cut short is finished, and so is not refused for one.
+pub(crate) fn snapshot_arriving(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Option<Id>> {
+  snapshot_on(store, ws, author, look, true).map(|(id, _)| id)
+}
+
 /// `snapshot`, saying also what its look found: which files may not be read, among others.
 fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<(Option<Id>, Looked)> {
+  snapshot_on(store, ws, author, look, false)
+}
+
+fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, arriving: bool) -> Result<(Option<Id>, Looked)> {
   forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
   given_up_once_git_moved(store, ws)?;
-  interrupted(ws)?;
+  if !arriving {
+    clone_finished(ws)?;
+  }
+  interrupted_writing(ws)?;
   // A checkout killed after it had made this a workspace and before it took its note away left
   // the note: it is of something done, and goes with the first thing recorded here.
   let _ = std::fs::remove_file(ws.root.join(META).join(CHECKING_OUT));
@@ -4119,6 +4192,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
       unnameable.join("\n")
     ));
   }
+  let in_flux: std::collections::HashSet<&[u8]> = looked.in_flux.iter().map(Vec::as_slice).collect();
   let mut index = ws.load_index();
   let mut changes: Vec<Change> = Vec::with_capacity(found.len());
   let mut eols = Eols::of_workspace(&ws.root, &ws.store);
@@ -4137,7 +4211,7 @@ fn snapshot_looking(store: &mut Store, ws: &mut Workspace, author: &str, look: L
       None => None,
     };
     match entry {
-      Some(e) => index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), e, began)),
+      Some(e) => index.insert(path.clone(), noted_unless_in_flux(indexed_after(&ws.root.join(to_path(&path)), e, began), &in_flux, &path)),
       None => index.remove(&path),
     }
     changes.push((path, entry));
@@ -5246,6 +5320,14 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     if cut.began_on.is_some_and(|began| began != ws.base) {
       return Err(given_up_after_git(store, ws, cut)?);
     }
+  }
+  // While Git is in the middle of a merge or a rebase, its files are half of what Git brought in,
+  // which Git's index holds and nv's states do not: written back to a state, they are what the
+  // commit that ends it would undo, unsaid (forty-eighth round).
+  if let Some(what) = crate::colocated::stopped_in(&ws.root) {
+    return Err(format!(
+      "Git is in the middle of {what}: going back to a state now would undo, in the next commit, what it brought in. Finish or abort it with Git, then restore"
+    ));
   }
   // A state is somewhere to go back to when it stands on where the workspace is, or on a commit
   // this workspace made itself and has since built on. A state that stands on anything else (what
@@ -7401,7 +7483,8 @@ pub fn commit_selected(
   allow_empty: bool,
 ) -> Result<Option<Id>> {
   let began = now_nanos();
-  let (found, _) = status(ws, Look::Everywhere)?;
+  let (found, looked) = status(ws, Look::Everywhere)?;
+  let in_flux: std::collections::HashSet<&[u8]> = looked.in_flux.iter().map(Vec::as_slice).collect();
   let chosen: Vec<Difference> = found.into_iter().filter(|d| select(d)).collect();
   if chosen.is_empty() && !allow_empty {
     return Ok(None);
@@ -7412,7 +7495,7 @@ pub fn commit_selected(
     match new {
       Some((mode, bytes)) => {
         let entry = Entry { mode, id: store.put(Kind::Blob, &bytes, old.map(|o| o.id))? };
-        index.insert(path.clone(), indexed_after(&ws.root.join(to_path(&path)), entry, began));
+        index.insert(path.clone(), noted_unless_in_flux(indexed_after(&ws.root.join(to_path(&path)), entry, began), &in_flux, &path));
         changes.push((path, Some(entry)));
       }
       None => {
@@ -8721,6 +8804,25 @@ mod tests {
     let planned = Move::read(&text).expect("a whole note");
     let modes: Vec<Becomes> = planned.files.iter().map(|(_, _, becomes)| *becomes).collect();
     assert_eq!(modes, [Becomes::Bytes(Entry { mode: 0o100755, id: [7; 32] }), Becomes::Bytes(Entry { mode: 0o100644, id: [7; 32] })]);
+  }
+
+  /// Forty-eighth round: a file read while one long write to it went on was noted by its size once
+  /// the write was done, and its times from before the look, with the bytes read part way: taken as
+  /// unchanged from then on. A file whose size or times moved while it was read, or that held more
+  /// than was read, is in doubt.
+  #[test]
+  fn a_file_that_moved_while_it_was_read_is_in_doubt() {
+    let dir = std::env::temp_dir().join(format!("nv-in-flux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a");
+    std::fs::write(&file, b"0123456789").unwrap();
+    let before = std::fs::symlink_metadata(&file).unwrap();
+    assert!(settled_while_read(&before, 10, &file), "read whole, and the same after");
+    assert!(!settled_while_read(&before, 4, &file), "less read than the file held");
+    std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&file).unwrap(), b"more").unwrap();
+    assert!(!settled_while_read(&before, 10, &file), "grown while it was read");
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// A reviewer of the pull request: a file `git add` read, then changed before it was staged, was

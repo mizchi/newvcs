@@ -1663,7 +1663,11 @@ fn run(args: &[String]) -> Result<()> {
           let follows = ws.remote.as_deref().map(|u| u.trim_end_matches('/')) == Some(url.trim_end_matches('/'))
             && ws.remote_ref.as_deref() == Some(name);
           let arriving = workspace::arriving(&ws).exists();
-          ws.base.is_none() && ws.head.is_none() && follows && (arriving || names.len() == 1)
+          // A clone of this ref noted as cut short is finished whatever was written there since: no
+          // command would record it, and the arrival refuses what is in its way.
+          let noted =
+            workspace::clone_cut_short(&ws).is_some_and(|(u, n)| u.trim_end_matches('/') == url.trim_end_matches('/') && n == name);
+          ws.base.is_none() && ws.head.is_none() && (follows || noted && ws.remote.is_none()) && (arriving || names.len() == 1 || noted)
         });
       if dir.exists() && !stopped && std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_some()) {
         if names.len() == 1 && names[0] == ".nv" && !dir.join(".nv").join("workspace").is_file() {
@@ -1692,7 +1696,10 @@ fn run(args: &[String]) -> Result<()> {
         }
         newvcs::write_whole(&dir.join(".nv").join("git-head"), format!("ref: {name}\n"))?;
         let mut ws = Workspace::open(&dir)?;
-        if !stopped {
+        if !stopped || ws.remote.is_none() {
+          // Noted before it is told the ref, so that a kill from here on is said to be a clone
+          // cut short until it has the ref's commit (forty-eighth round).
+          newvcs::write_whole(&workspace::cloning(&dir), format!("{url}\n{name}\n"))?;
           if !view.is_empty() {
             ws.set_view(view.clone())?;
           }
