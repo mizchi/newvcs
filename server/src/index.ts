@@ -1116,6 +1116,10 @@ function adminHash(admin: string): Promise<string> {
 /// case, made before names were held to this, is still reached by it: only a new one is refused.
 const NAME_PART = /^[a-z0-9_](?:[a-z0-9_.-]{0,98}[a-z0-9_-])?$/;
 const OLD_NAME_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+/// The object that knows what each key is in every repository: under a name no repository may
+/// have (one has `/`), so that no request reaches it but the grants and revocations above.
+const KEY_INDEX = "keys:index";
+
 const NAME_RULE =
   "a repository is named /<owner>/<repo>, each 1 to 100 lowercase letters, digits, `.`, `_` and `-`, starting with a letter, a digit or `_`, not ending with `.`, with no `..`";
 function naming(owner: string, repository: string): "new" | "old" | null {
@@ -1266,23 +1270,43 @@ export default {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
         if (arg === "all" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "a key's label is 1 to 64 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is not `all`" }, 400);
-        if (request.method === "DELETE") return (await repo.revoke(arg)) ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+        // What each key is in every repository: asked before a grant, told after one.
+        const index = repos.get(repos.idFromName(KEY_INDEX));
+        const settle = async (hash: string | null) => {
+          if (hash !== null) await index.settle(hash, name, await repo.may(hash));
+        };
+        const was = await repo.hashOf(arg);
+        if (request.method === "DELETE") {
+          const taken = await repo.revoke(arg);
+          await settle(was);
+          return taken ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+        }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
         const may = url.searchParams.get("may") as May | null;
         if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker` or a `supervisor`: ?may=" }, 400);
         // A key someone has already, known here by its hash, for a second repository; or a new
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
-        if (known !== null) {
-          if (!/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
-          const other = await repo.grant(arg, known, may);
-          if (other !== null) return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
-          return json({ label: arg, may, hash: known });
+        if (known !== null && !/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
+        const key = known === null ? `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}` : null;
+        const hash = known ?? (await keyHash(key!));
+        const conflicts = await index.claim(hash, name, may);
+        if (conflicts.length > 0) {
+          return json(
+            {
+              error: `that key is granted in ${conflicts.join(", ")}: a checker's key runs candidates' code, so it is granted nothing but \`checker\` anywhere, and no other key is made a checker's. Nothing was granted.`,
+            },
+            409,
+          );
         }
-        const key = `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}`;
-        const hash = await keyHash(key);
-        if ((await repo.grant(arg, hash, may)) !== null) throw new Error("a key just made is under another label already");
-        return json({ label: arg, may, hash, key });
+        const other = await repo.grant(arg, hash, may);
+        await settle(hash);
+        if (was !== hash) await settle(was);
+        if (other !== null) {
+          if (key !== null) throw new Error("a key just made is under another label already");
+          return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
+        }
+        return key === null ? json({ label: arg, may, hash }) : json({ label: arg, may, hash, key });
       }
       // A ref's rule and the policies checks run under are the server's key's to set, as keys are.
       if (what === "rule" || what === "policy") {

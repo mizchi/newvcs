@@ -462,7 +462,13 @@ in `nv team` (after the list).
   (it reads and writes as `write` does), a `checker` (it reads, and
   records checks), or a `supervisor` (it reads, pins, promotes, and says
   what is to be repaired). `write` and `worker` keys do not check, pin or
-  promote; checkers and supervisors do not push.
+  promote; checkers and supervisors do not push. A checker's key runs
+  candidates' code, so it is a checker's in every repository it is
+  granted in: granting it anything else anywhere, or making another key a
+  checker's, is refused (409) and names the repositories. The server keeps
+  what each key is in every repository in one object of its own, asked
+  in the same step as it is told, before the repository grants; a grant
+  cut short leaves it refusing more, never less.
 - **A ref only promotion moves**: `POST /<o>/<r>/rule/<ref>?rule=promoted`
   with the server's own key (`DELETE` takes the rule away). A push to it
   is refused (403) before its body is read, and again in the step that

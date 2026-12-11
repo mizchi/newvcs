@@ -226,3 +226,35 @@ test("a worker reads promotion and repair events in order from its cursor", asyn
   // A worker may not say anything to others.
   assert.equal((await t.ask("/o/r/say/w1", { method: "POST", body: "hi", key: t.worker })).status, 403);
 });
+
+test("a checker's key is granted nothing else, in any repository", async () => {
+  const { ask } = server();
+  const grant = (repo: string, label: string, may: string, hash?: string) =>
+    ask(`/o/${repo}/keys/${label}?may=${may}${hash ? `&hash=${hash}` : ""}`, { method: "POST" });
+  const revoke = (repo: string, label: string) => ask(`/o/${repo}/keys/${label}`, { method: "DELETE" });
+  const made = await grant("r", "c", "checker");
+  assert.equal(made.status, 200, await made.clone().text());
+  const checker = (await body(made)).hash as string;
+  // Promoting elsewhere with a key that runs candidates' code here: refused, and says where.
+  const elsewhere = await grant("r2", "s", "supervisor", checker);
+  assert.equal(elsewhere.status, 409, await elsewhere.clone().text());
+  assert.match((await body(elsewhere)).error as string, /o\/r\b/);
+  for (const may of ["read", "write", "worker"]) assert.equal((await grant("r2", "s", may, checker)).status, 409, may);
+  // A checker in both is a checker.
+  assert.equal((await grant("r2", "c", "checker", checker)).status, 200);
+  // And the other way: a supervisor's key is not made a checker's anywhere.
+  const sup = (await body(await grant("r3", "s", "supervisor"))).hash as string;
+  assert.equal((await grant("r", "c2", "checker", sup)).status, 409);
+  // A grant refused in the repository itself (the key has another label there) leaves the key what it is.
+  assert.equal((await grant("r", "other", "supervisor", checker)).status, 409);
+  assert.equal((await grant("r4", "s", "supervisor", checker)).status, 409);
+  // Taken back everywhere, the key is free to be something else.
+  assert.equal((await revoke("r", "c")).status, 204);
+  assert.equal((await grant("r4", "s", "supervisor", checker)).status, 409, "still a checker in o/r2");
+  assert.equal((await revoke("r2", "c")).status, 204);
+  assert.equal((await grant("r4", "s", "supervisor", checker)).status, 200);
+  // A label given a new key lets go of the old one.
+  const fresh = (await body(await grant("r5", "x", "checker"))).hash as string;
+  assert.equal((await grant("r5", "x", "checker")).status, 200);
+  assert.equal((await grant("r6", "s", "supervisor", fresh)).status, 200);
+});

@@ -247,6 +247,42 @@ export class Repo extends DurableObject<Env> {
     return null;
   }
 
+  /// The hash of the key a label has here, if it has one.
+  hashOf(label: string): string | null {
+    if (!this.made) return null;
+    const [row] = this.ctx.storage.sql.exec<{ hash: string }>("SELECT hash FROM keys WHERE label = ?", label).toArray();
+    return row?.hash ?? null;
+  }
+
+  /// On the one object that holds every repository's grants (`KEY_INDEX`): a key's grants are all a
+  /// checker's or none of them is. A check runs a candidate's code with a checker's key, so that
+  /// key may do nothing anywhere that the code should not (fifty-second round: a key that was a
+  /// checker in one repository was a supervisor in another, and nothing asked). What is claimed
+  /// is claimed before the repository grants it, in one step with the look at what conflicts, and
+  /// let go of after: a grant cut short or refused leaves a claim that refuses more, never less.
+  /// The repositories whose grants of the key conflict, or none.
+  claim(hash: string, repo: string, may: May): string[] {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    const checker = may === "checker";
+    const conflicts = sql
+      .exec<{ repo: string; may: string }>("SELECT DISTINCT repo, may FROM claims WHERE hash = ? AND repo != ?", hash, repo)
+      .toArray()
+      .filter((row) => (row.may === "checker") !== checker)
+      .map((row) => `${row.repo} (\`${row.may}\`)`);
+    if (conflicts.length > 0) return [...new Set(conflicts)].sort();
+    sql.exec("INSERT OR IGNORE INTO claims (hash, repo, may) VALUES (?, ?, ?)", hash, repo, may);
+    return [];
+  }
+
+  /// What a key is in a repository now that the repository has said (`null`: nothing): every
+  /// other claim of it there goes.
+  settle(hash: string, repo: string, may: May | null): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    sql.exec("DELETE FROM claims WHERE hash = ? AND repo = ? AND may != ?", hash, repo, may ?? "");
+  }
+
   /// Refuse, as a key taken back, a request whose key no longer may do what it asks. Asked in the
   /// same synchronous step as the write it guards, so that a key taken back before the write is
   /// refused by it, however long the request took to get here (twenty-second round: a push whose

@@ -1407,11 +1407,12 @@
   the commands as user 65534 when the check is run by root. A checker
   whose key matters runs as a user of its own, or in a sandbox, with its
   keys out of the candidate's reach. A key that may do more than record a
-  check in the candidate's repository runs nothing; what it may do in
-  other repositories is not asked, as grants are kept per repository
-  (fifty-second round: a checker's key granted as a supervisor's in
-  another repository ran the candidate's code). A checker's key is one
-  granted nothing else, anywhere.
+  check in the candidate's repository runs nothing. Across repositories
+  the server holds it: a key granted `checker` anywhere is granted
+  nothing else anywhere, and no other key is made a checker's (fifty-second
+  round: a checker's key granted as a supervisor's in another repository
+  ran the candidate's code). Grants made before the server kept this are
+  not known to it until they are made again.
 - `nv team follow` can give an event twice after a kill (never none); the
   event's number tells the two apart.
 - Scope declarations of what a worker is changing, and their expiry, are

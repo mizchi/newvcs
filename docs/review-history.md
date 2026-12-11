@@ -6421,8 +6421,10 @@ promotion of candidates (#98), on a local server.
   - **A check run by root let the candidate's code read the checker's key**, from the
     environment of the processes above it. Run by root, the candidate's commands run as
     `nobody` (`docs/server.md`).
-  - A checker key granted more in another repository is not asked about: the server has no
-    index across repositories yet (`docs/limitations.md`).
+  - A checker's key could be a supervisor's in another repository, and nothing asked. The
+    server keeps what each key is in every repository, and a key is a checker's everywhere it
+    is granted or nowhere (`a checker's key is granted nothing else, in any repository`,
+    `server/test/promote.test.ts`).
 - **Snapshots, restores, checkouts and forks**, against a model of states: 132 seeds, 73,250
   commands, 2,411 kills, 2,534 groups of commands at once, 8,768 checkouts, 3,999 restores, 684
   forks; and large restores, a writer that never stops, torn writes of up to 12 MB and a full
