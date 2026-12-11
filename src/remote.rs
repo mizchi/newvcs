@@ -2349,7 +2349,7 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
     // File by file: with no directory kept whole, a directory set whole comes as its files.
     for (path, entry) in diff_keeping(store, from, to, &Default::default())? {
       let Some(entry) = entry.filter(|e| e.mode != MODE_GITLINK && !e.is_dir()) else { continue };
-      if in_view(&ws.prefixes, &path, false) && !store.contains(&entry.id) && !wanted.iter().any(|(id, _)| *id == entry.id) {
+      if fetched_in_view(&ws.prefixes, &path) && !store.contains(&entry.id) && !wanted.iter().any(|(id, _)| *id == entry.id) {
         let before = match from {
           Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()).map(|e| e.id),
           None => None,
@@ -2363,6 +2363,14 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
   // Named only once what it names is stored.
   workspace::set_fetched(ws, tip.id, tip.seq)?;
   Ok(done)
+}
+
+/// Whether the content of a file the ref has is fetched into a workspace of these directories:
+/// those in view, and the list of the tree's links, which says what the tree is wherever the
+/// view stands and is not written to the view's files (forty-third round: `nv links` in a view
+/// found `nv.links` missing from the store).
+fn fetched_in_view(prefixes: &[Vec<u8>], path: &[u8]) -> bool {
+  in_view(prefixes, path, false) || path == crate::links::FILE.as_bytes()
 }
 
 /// Contents a server handed over: the id it gave each, and the bytes.
@@ -3650,7 +3658,10 @@ fn arrive_from(
   for (path, entry) in &theirs_files {
     if !in_view(&ws.prefixes, path, false) {
       done.outside_view += 1;
-    } else if let Some(entry) = entry.filter(|e| e.mode != MODE_GITLINK && !store.contains(&e.id)) {
+    }
+    if fetched_in_view(&ws.prefixes, path)
+      && let Some(entry) = entry.filter(|e| e.mode != MODE_GITLINK && !store.contains(&e.id))
+    {
       wanted.push((entry.id, index.get(path).map(|known| known.entry.id)));
     }
   }
@@ -4408,10 +4419,18 @@ fn arrive_from(
           }
           own.reverse();
           let commits: Vec<Commit> = own.iter().map(|id| Commit::load(store, id)).collect::<Result<_>>()?;
-          if commits.iter().any(|c| c.changes.iter().any(|(_, e)| e.is_some_and(|e| e.is_dir()))) {
+          let clashed: Vec<Vec<u8>> = done.conflicts.iter().map(|p| p.as_bytes().to_vec()).collect();
+          // A directory set whole (a link) is made again as it was set, where the tip has what
+          // was below it then or the same directory; one the ref changed too, or with a file left
+          // with both versions in it, is not merged here, and they are one commit (forty-third
+          // round: a link and an edit after it were always one, and a fork that held them could
+          // not take its parent's pushed commits for its own).
+          if commits
+            .iter()
+            .any(|c| c.changes.iter().any(|(dir, e)| e.is_some_and(|e| e.is_dir()) && clashed.iter().any(|p| paths_conflict(p, dir))))
+          {
             return Ok(None);
           }
-          let clashed: Vec<Vec<u8>> = done.conflicts.iter().map(|p| p.as_bytes().to_vec()).collect();
           // The last of them that changed a file left with both versions: every commit is made
           // without its changes to those files, and their settling goes into that one, which
           // comes to them as they were meant; one before it leaves them as the tip has them.
@@ -4445,6 +4464,8 @@ fn arrive_from(
                 *entry
               } else if now == *entry {
                 continue;
+              } else if [now, *entry, was_there].iter().any(|e| e.is_some_and(|e| e.is_dir())) {
+                return Ok(None);
               } else {
                 match (now, *entry) {
                   (Some(theirs), Some(ours)) => match three_way(store, path, was_there, ours, theirs)? {

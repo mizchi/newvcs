@@ -333,3 +333,56 @@ fn a_link_to_a_directory_with_names_that_fold_together_is_refused() {
   assert!(said.contains("Case") && said.contains("case"), "{said}");
   assert_eq!(ok(&dir, "cd work && $NV git rev-parse HEAD"), before, "nothing was committed");
 }
+
+/// Found by the forty-third round: a linked directory made a file and committed, and `nv links`
+/// (a look) failed with "`x/one` is a file here", saying nothing of the other links; `--update`
+/// likewise. The link is one that was changed here, as a directory edited is.
+#[test]
+fn a_link_that_became_a_file_is_listed_as_changed_here() {
+  let dir = two_repositories("became-file");
+  ok(
+    &dir,
+    "$NV link work x/one /mizchi/lib src >/dev/null && $NV link work x/two /mizchi/lib docs >/dev/null && $NV commit work two >/dev/null",
+  );
+  ok(&dir, "rm -r work/x/one && echo now a file > work/x/one && $NV commit work file >/dev/null");
+  let listed = ok(&dir, "$NV links work");
+  assert!(listed.contains("x/one\t") && listed.contains("changed here"), "{listed}");
+  assert!(listed.contains("x/two\t") && listed.contains("as linked, up to date"), "{listed}");
+  // Its repository moves on: following it would write over the file, and that is said.
+  ok(
+    &dir,
+    "cd lib && echo more >> src/a.rs && git commit -q -am more && cd .. && $NV import lib store >/dev/null && $NV name store /mizchi/lib $(git -C lib rev-parse HEAD)",
+  );
+  let out = sh(&dir, "$NV links work --update");
+  let said = String::from_utf8_lossy(&out.stderr).into_owned();
+  assert!(!out.status.success() && said.contains("`x/one` was changed here"), "{said}");
+  assert_eq!(ok(&dir, "cat work/x/one"), "now a file");
+}
+
+/// Found by the forty-third round: `nv links`, which says how each link stands, wrote the trees
+/// of the workspace's latest state into the store. Looking leaves the store as it was.
+#[test]
+fn listing_the_links_writes_nothing_to_the_store() {
+  let dir = two_repositories("links-look");
+  ok(&dir, "$NV link work x/lib /mizchi/lib src >/dev/null");
+  let sizes = "for f in store/*; do test -f \"$f\" && wc -c < \"$f\"; done | tr '\\n' ' '";
+  let before = ok(&dir, sizes);
+  assert!(ok(&dir, "$NV links work").starts_with("x/lib\t"));
+  assert_eq!(ok(&dir, sizes), before);
+}
+
+/// Found by the forty-third round: `nv checkout` took any directory for a view (`./a`, `a//s`,
+/// `../x`, `.nv`), and made an empty workspace of it, exit 0, where `nv clone` refused them. A
+/// view's directories are paths a tree may have, and a command given wrongly makes nothing.
+#[test]
+fn a_view_of_a_path_no_tree_may_have_is_refused() {
+  let dir = two_repositories("view-paths");
+  for wrong in ["./src", "src//x", "../x", ".nv", ".git/x"] {
+    let out = sh(&dir, &format!("$NV checkout store $(git -C app rev-parse HEAD) part '{wrong}'"));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{wrong}: {said}");
+    assert!(said.contains("not a path a tree may have"), "{wrong}: {said}");
+    assert!(!dir.join("part").exists(), "{wrong}: a workspace was made");
+  }
+  ok(&dir, "$NV checkout store $(git -C app rev-parse HEAD) part /src/ >/dev/null && test -f part/src/main.rs");
+}

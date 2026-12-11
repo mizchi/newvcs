@@ -291,6 +291,22 @@ fn claude_hook() -> Option<()> {
 
 /// A workspace and its store, for a command that builds on where the workspace
 /// stands: if Git shares the directory and has moved, that is taken in first.
+/// The directories of a view, as given to `checkout` or `clone`: each a path a tree may have,
+/// with a slash at either end taken away.
+fn view_of(given: &[String]) -> Result<Vec<Vec<u8>>> {
+  given
+    .iter()
+    .map(|path| {
+      let trimmed = path.trim_matches('/');
+      if newvcs::manifest::path_ok(trimmed.as_bytes()) {
+        Ok(trimmed.as_bytes().to_vec())
+      } else {
+        Err(format!("`{path}` is not a path a tree may have: nothing was written"))
+      }
+    })
+    .collect()
+}
+
 fn opened(dir: &str) -> Result<(Workspace, Store)> {
   let mut ws = Workspace::open(Path::new(dir))?;
   let mut store = Store::open(&ws.store)?;
@@ -516,6 +532,9 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "checkout" => {
+      // The directories of a view are held to what a tree may have before anything is made, as
+      // a clone's are (forty-third round: `./a`, `../x`, `.nv` made an empty workspace).
+      let prefixes = view_of(&args[4.min(args.len())..])?;
       let mut store = Store::open(Path::new(arg(1)?))?;
       // A name that is not a ref is a tag's, then a branch's, as Git looks (the thirty-second
       // round's practicality evaluation: `main` of a workspace's store, whose ref is `heads/main`,
@@ -535,7 +554,6 @@ fn run(args: &[String]) -> Result<()> {
         })
         .ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let commit = newvcs::git::peel(&mut store, found)?;
-      let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();
       let done = workspace::checkout(&mut store, commit, Path::new(arg(3)?), prefixes)?;
       // Checked out by a branch's name, not by `HEAD` or an id: `nv remote` puts it on that branch
       // where the store has none of the ref's yet (DA3), and leaves one checked out otherwise as it is.
@@ -1575,17 +1593,7 @@ fn run(args: &[String]) -> Result<()> {
       // The directories of a view: each a path a tree may have, as the workspace has it (thirty-
       // second round's practicality evaluation, mizchi/newvcs#95: a writer of one directory had to
       // take every content of the ref first).
-      let view: Vec<Vec<u8>> = args[4.min(args.len())..]
-        .iter()
-        .map(|path| {
-          let trimmed = path.trim_matches('/');
-          if newvcs::manifest::path_ok(trimmed.as_bytes()) {
-            Ok(trimmed.as_bytes().to_vec())
-          } else {
-            Err(format!("`{path}` is not a path a tree may have: nothing was written"))
-          }
-        })
-        .collect::<Result<_>>()?;
+      let view = view_of(&args[4.min(args.len())..])?;
       // Into a directory named after the repository, unless one is given.
       let dir = match args.get(3) {
         Some(dir) => PathBuf::from(dir),
@@ -2645,7 +2653,10 @@ fn main() -> ExitCode {
   // A command that only looks, and may say a great deal, holds the workspace while it reads and
   // not while somebody reads what it says (a pager left open held it against every other
   // command): what it says is kept, and written when the workspace is let go of.
-  if matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
+  // `links` without `--update` says how each link stands, and only looks (forty-third round: it
+  // wrote the trees of the latest state into the store).
+  let lists_links = args.first().is_some_and(|a| a == "links") && !args.iter().any(|a| a == "--update");
+  if lists_links || matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
     newvcs::output::keep();
     newvcs::store::only_looking();
   }

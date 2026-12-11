@@ -1520,8 +1520,14 @@ pub fn quoted(path: &[u8], and_spaces: bool) -> Vec<u8> {
   for &b in path {
     match b {
       b'"' | b'\\' => out.extend_from_slice(&[b'\\', b]),
-      b'\n' => out.extend_from_slice(b"\\n"),
+      // The ones Git's `quote.c` writes by name.
+      0x07 => out.extend_from_slice(b"\\a"),
+      0x08 => out.extend_from_slice(b"\\b"),
       b'\t' => out.extend_from_slice(b"\\t"),
+      b'\n' => out.extend_from_slice(b"\\n"),
+      0x0b => out.extend_from_slice(b"\\v"),
+      0x0c => out.extend_from_slice(b"\\f"),
+      b'\r' => out.extend_from_slice(b"\\r"),
       b if plain(b) => out.push(b),
       b => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
     }
@@ -2974,7 +2980,9 @@ fn answered(args: &[String]) -> i32 {
     }
     // `add` reads such a path as Git does, a directory's only (twenty-fifth round), and so do
     // `log`, `show` and `diff` (twenty-eighth round).
-    if !matches!(command.as_str(), "add" | "log" | "show" | "diff") {
+    // `ls-tree` matches what the tree has, not the disk (forty-third round: `ls-tree -r HEAD d/`
+    // was refused where `d` was a file on disk and a directory in the commit).
+    if !matches!(command.as_str(), "add" | "log" | "show" | "diff" | "ls-tree") {
       slash_on_a_file(&repo, command, &rest)?;
     }
     Ok(repo)
@@ -3071,9 +3079,11 @@ fn abbrev() -> usize {
   ABBREV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Git's rule: half the number of bits it takes to count the objects, rounded up, and never under seven.
+/// Git's rule: half the number of bits it takes to count the objects, rounded up, and never under
+/// seven (`msb(count) + 1` bits: forty-third round, nv took one bit fewer, and printed seven
+/// characters where Git prints eight from 16,384 objects on).
 fn abbrev_for(objects: usize) -> usize {
-  let bits = usize::BITS - objects.max(1).leading_zeros() - 1;
+  let bits = usize::BITS - objects.max(1).leading_zeros();
   (bits as usize).div_ceil(2).clamp(7, 40)
 }
 
@@ -4377,7 +4387,7 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // and never the file of that name (twenty-fifth round: `add d/`, with `d` a tracked file made
   // an empty directory, staged the file's removal, and Git stages nothing). Said of each name as
   // given: `d` beside `d/` still names the file (twenty-eighth round: `add d d/` staged nothing).
-  let below_only: Vec<bool> = paths.iter().zip(&given).map(|(path, arg)| !path.is_empty() && arg.ends_with('/')).collect();
+  let below_only: Vec<bool> = paths.iter().zip(&given).map(|(path, arg)| !path.is_empty() && names_a_directory(arg)).collect();
   let below = |at: usize| below_only.get(at).copied().unwrap_or(false);
 
   for (at, (path, arg)) in paths.iter().zip(&given).enumerate() {
@@ -5159,7 +5169,9 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // Before the first commit `HEAD` names nothing, and Git's reset takes it for a commit with no
   // files: paths are taken out of the index (twelfth round: refused as an unknown revision).
   // With no paths after it, `HEAD` is a revision Git cannot find (eighteenth round: taken as one).
-  if repo.ws.head.is_none() && before_dashes > 0 && given.len() > 1 && given.first() == Some(&"HEAD") {
+  // Only where `--` follows it: `reset HEAD a` asks whether `HEAD` is a tree, and with none it is
+  // a name Git cannot find, exit 128, with the index as it was (forty-third round).
+  if repo.ws.head.is_none() && explicit.is_some() && before_dashes == 1 && given.len() > 1 && given.first() == Some(&"HEAD") {
     given.remove(0);
     before_dashes -= 1;
   }
@@ -7873,7 +7885,14 @@ fn is_within(path: &[u8], within: &[Vec<u8>]) -> bool {
 /// names a directory and nothing else, as Git reads `d/` (twenty-eighth round: `log -- d/` listed
 /// the commits of a file named `d`).
 fn written_as(path: Vec<u8>, arg: &str) -> Vec<u8> {
-  if path.is_empty() || !arg.ends_with('/') { path } else { [path, b"/".to_vec()].concat() }
+  if path.is_empty() || !names_a_directory(arg) { path } else { [path, b"/".to_vec()].concat() }
+}
+
+/// Whether a path as given names a directory and nothing else: written with a slash at its end,
+/// or ending in `.` or `..`, which Git makes a directory's (forty-third round: `diff HEAD -- .` in
+/// a directory that replaced a file `f` showed the file's removal, where Git's `f/` matches none).
+fn names_a_directory(arg: &str) -> bool {
+  arg.ends_with('/') || matches!(arg.rsplit('/').next(), Some("." | ".."))
 }
 
 /// The names of paths, for a look at the files: `d/` is the directory `d`.
@@ -9290,6 +9309,11 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
       _ => {}
     }
   }
+  // Of `--ff`, `--no-ff` and `--ff-only`, the last given is the one that holds, as Git parses them
+  // (forty-third round: `--no-ff --ff-only` made a merge commit where Git fast-forwards).
+  if let Some(last) = with_configured.iter().rev().find(|a| matches!(**a, "--ff" | "--no-ff" | "--ff-only")).copied() {
+    with_configured.retain(|a| !matches!(*a, "--ff" | "--no-ff" | "--ff-only") || *a == last);
+  }
   let args = &with_configured[..];
   let [name] = positional("merge", args)[..] else { return unsupported("merge` of anything but one branch") };
   // Into a branch with no commit there is nothing to merge with, as Git says before it looks for
@@ -10148,9 +10172,9 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
   match positional("config", args)[..] {
     // What is set here, or where Git would look next: the environment above it, the user's below.
     // A key given without a value is an empty line, as Git prints it.
-    [key] => match crate::git::config_key(key)
-      .and_then(|(section, name)| crate::git::configured_as_given(&repo.ws.root, &section, name, || repo.config(key)))
-    {
+    [key] => match crate::git::config_key(key).and_then(|(section, name)| {
+      crate::git::configured_as_given(&repo.ws.root, &section, name, || repo.config(key).or_else(|| written_by_init(key)))
+    }) {
       Some(value) => println!("{}", value.unwrap_or_default()),
       None => return Ok(1),
     },
@@ -10171,6 +10195,18 @@ fn config(repo: Repo, args: &[&str]) -> Res<i32> {
     _ => return unsupported(format_args!("config {}", args.join(" "))),
   }
   Ok(0)
+}
+
+/// What `git init` writes into a repository's configuration, which a workspace with no Git beside
+/// it has as if written (forty-third round: nv answered nothing for each, exit 1).
+fn written_by_init(key: &str) -> Option<String> {
+  let value = match key.to_ascii_lowercase().as_str() {
+    "core.repositoryformatversion" => "0",
+    "core.filemode" | "core.logallrefupdates" => "true",
+    "core.bare" => "false",
+    _ => return None,
+  };
+  Some(value.to_string())
 }
 
 /// Read every object and check it is what its name says; then walk from
@@ -10346,6 +10382,14 @@ mod tests {
     assert_eq!(quoted(b"a b", true), b"\"a b\"");
     assert_eq!(quoted("名".as_bytes(), false), b"\"\\345\\220\\215\"");
     assert_eq!(quoted(b"q\"t\tn\n", false), b"\"q\\\"t\\tn\\n\"");
+    assert_eq!(quoted(b"\x07\x08\x0b\x0c\r\x01", false), b"\"\\a\\b\\v\\f\\r\\001\"");
+  }
+  /// As Git's `repo_find_unique_abbrev_r` reckons it: `msb(count) + 1` bits, halved and rounded up.
+  #[test]
+  fn ids_are_as_short_as_git_makes_them() {
+    for (objects, len) in [(0, 7), (1, 7), (8_191, 7), (16_383, 7), (16_384, 8), (65_535, 8), (65_536, 9), (1 << 20, 11)] {
+      assert_eq!(abbrev_for(objects), len, "{objects} objects");
+    }
   }
 
   #[test]

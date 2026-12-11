@@ -17,7 +17,7 @@ use crate::store::{Kind, Store};
 use crate::workspace::{self, Look, Workspace};
 use crate::{Id, Result, hex, unhex};
 
-const FILE: &str = "nv.links";
+pub(crate) const FILE: &str = "nv.links";
 
 fn valid(name: &str) -> bool {
   let part = |p: &str| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
@@ -147,6 +147,17 @@ fn standing(store: &mut Store, ws: &Workspace, path: &str) -> Result<Option<Id>>
   }
 }
 
+/// What the workspace's latest state has at `path`.
+fn lookup_head(store: &mut Store, ws: &Workspace, path: &str) -> Result<Option<Entry>> {
+  match ws.head {
+    Some(head) => match root_of(store, &head)? {
+      Some(root) => lookup(store, root, path.as_bytes()),
+      None => Ok(None),
+    },
+    None => Ok(None),
+  }
+}
+
 /// The paths that differ on disk from what is recorded: one walk, for however many links are asked about.
 fn differing(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
   Ok(workspace::status(ws, Look::Everywhere)?.0.into_iter().map(|(path, _, _)| path).collect())
@@ -216,7 +227,14 @@ pub fn links(store: &mut Store, ws: &Workspace) -> Result<Vec<Standing>> {
   for link in recorded(store, ws)? {
     let known = store.get(&link.commit)?.is_some();
     let wanted = if known { dir_of(store, &link.commit, &link.sub).ok() } else { None };
-    let as_linked = wanted.is_some() && standing(store, ws, &link.path)? == wanted && !changed_here(&differing, &link.path);
+    // A file where the directory was is a change made here, as an edit below it is (forty-third
+    // round: the look failed at it, and said nothing of the other links).
+    let here = match standing(store, ws, &link.path) {
+      Ok(here) => here,
+      Err(_) if lookup_head(store, ws, &link.path)?.is_some_and(|entry| !entry.is_dir()) => None,
+      Err(why) => return Err(why),
+    };
+    let as_linked = wanted.is_some() && here == wanted && !changed_here(&differing, &link.path);
     let up_to_date = store.read_ref(&format!("repos{}", link.name)) == Some(link.commit);
     out.push(Standing { link, known, as_linked, up_to_date });
   }

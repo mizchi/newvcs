@@ -9705,3 +9705,54 @@ fn an_edit_committed_after_commits_the_ref_has_made_again_does_not_clash_with_it
   let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt");
   assert_eq!((code, said.as_str()), (0, "X2\n"));
 }
+
+/// Found by the forty-third round (a random tester of views, links and forks): a workspace of one
+/// directory did not have `nv.links`, which is outside it, in its store, and `nv links` there
+/// said "nv.links is not in the store" (exit 2) where the whole workspace listed the link. What
+/// the tree links is fetched with the view, as a content, and not written to its files.
+#[test]
+fn a_view_lists_the_links_of_its_tree() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("view-links");
+  let made = "ST=\"$(sed -n 's/^store //p' .nv/workspace)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) && mkdir -p v && echo v > v/f \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . linked >/dev/null && $NV push . >/dev/null \
+    && U=\"$(sed -n 's/^remote //p' .nv/workspace)\" && cd .. && $NV clone \"$U\" main view v >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV links .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("v/lib\t/o/self@") && said.contains("as linked"), "{said}");
+  let (code, said) = run("view", "test ! -e nv.links && $NV status . | tail -1");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Found by the forty-third round: two commits not pushed, the first of them a link, and a ref
+/// that took an unrelated commit: the sync made them one commit, though nothing clashed, and a
+/// fork that held them could then not take its parent's pushed commits for its own (the push was
+/// refused, and the sync left the edit with both versions). They are made again one by one.
+#[test]
+fn commits_with_a_link_are_made_again_one_by_one() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("link-replayed");
+  let made = "ST=\"$(sed -n 's/^store //p' .nv/workspace)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . 'c1 link' >/dev/null && echo y >> v/lib/b.txt \
+    && $NV commit . 'c2 edit' >/dev/null && $NV fork . ../f >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "echo z > other && $NV commit . unrelated >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("f", "$NV sync . >/dev/null && $NV git log --format=%s");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "c2 edit\nc1 link\nunrelated\ninit\n");
+  let (code, said) = run("w1", "echo z >> v/lib/b.txt && $NV commit . 'c3 edit' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("f", "$NV push . && $NV sync . >/dev/null && cat v/lib/b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("x\ny\nz\n"), "{said}");
+}

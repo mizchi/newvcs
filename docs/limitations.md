@@ -1288,3 +1288,21 @@
     parent, as before; Git's rebase would drop it. The client knows its
     commits on the ref by their header and message, the signature left
     out. A commit's other parents are kept as they are.
+
+- `nv git push` to a repository on this machine with files checked out
+  refuses to move the branch checked out there, as Git does by default,
+  whatever that repository's `receive.denyCurrentBranch` says: `ignore`
+  and `updateInstead`, with which Git pushes (and, with the second, writes
+  that repository's files), are not read (forty-third round).
+
+- `nv commit <dir> <message>` keeps the message as it is given; `git
+  commit -m` (and `nv git commit -m`) take out runs of blank lines and the
+  spaces at the ends of lines. The same files and dates under a message
+  with such runs are another commit, with another id, made by each.
+
+- `nv git log -p`, `log --stat` and `diff <old> <new>` of a large tree take
+  about twice Git's time (forty-third round, a tree of 20,000 files in
+  200 directories with 300 commits of one file each, on a 4-core VM:
+  `log --stat -n 50` 30 ms where Git takes 12, `log -p` 215 ms to 128,
+  `diff HEAD~300 --name-only` 52 ms to 23; `ls-tree -r` 17 ms to 12, and
+  `status` the same). Where the time goes was not looked into yet.

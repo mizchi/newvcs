@@ -173,3 +173,16 @@
 172-a-reset-from-inside-a-gitlinks-directory.sh
 173-restore-of-everything-with-the-attributes.sh
 174-a-directory-left-empty-before-a-reset.sh
+175-a-removed-gitattributes-staged-with-the-files-beside-it.sh
+176-a-binary-conflict-leaves-the-file-alone.sh
+177-checkout-leaves-a-settled-merge-behind.sh
+178-a-file-gone-from-disk-that-the-index-has.sh
+179-a-reset-writes-a-file-the-index-let-go-of.sh
+180-a-merge-that-stops-on-the-attributes.sh
+181-rm-of-an-unmerged-file-names-each-entry.sh
+182-a-path-with-control-characters.sh
+183-a-reset-of-paths-on-an-unborn-branch.sh
+184-the-configuration-init-writes.sh
+185-fast-forward-options-given-twice.sh
+186-a-directory-named-by-a-dot.sh
+187-renames-of-files-with-no-line-feed-at-the-end.sh

@@ -5946,3 +5946,67 @@ line of every push that was taken was on the ref at the end. It found two things
 - **A conflict settled to the ref's version was advised `git commit`**, which has nothing to
   commit there. It is now advised what completes the settling and drops the commit left empty:
   `nv commit <dir>`, or `git rebase --continue`.
+
+## The forty-third round
+
+This round broke the run of rounds that lost nothing a writer committed.
+
+One reviewer wrote a random tester of views, links and forks, with a model of each workspace's
+files as its oracle: 2,074 seeds, about 141,000 commands, 5,848 of them killed and then
+finished. Each finding was fixed with a test that failed first:
+
+- **A sync dropped a removal committed after commits the ref had made again.** A fork (or a
+  rebuild) pushed a workspace's earlier commits; the workspace's own sync then took the ref's
+  copies for someone else's, and its later commit that removed a file came out of the fold
+  with the file back. An edit in the same place clashed with itself. A path the ref has as one
+  of the workspace's own commits set it is now the workspace's, and its later change stands.
+- **In a view, a look in Git's terms made the next commit remove `nv.links`** (and `unlink`
+  remove every link): paths outside the view were put in the index the look built, and the
+  commit found no file there. They are left out of it.
+- **Two commits, one a link, were made one by a sync**, though nothing clashed, and a fork that
+  held them could then not take its parent's pushed commits for its own: its push was refused
+  and its sync left the edit with both versions. A directory set whole is now made again as it
+  was set, where the tip has what was below it; one the ref changed too still makes them one.
+- **`nv links` failed in a view** ("nv.links is not in the store"): the view's clone fetched no
+  content outside it. The list of links is fetched with every view, and not written to its
+  files. It also **failed where a link had become a file**, saying nothing of the others: such
+  a link is listed as changed here, and `--update` says so. And it **wrote the latest state's
+  trees into the store**: it now only looks.
+- **`nv checkout` took any directory for a view** (`./a`, `a//s`, `../x`, `.nv`) and made an
+  empty workspace, exit 0. A view's directories are held to what a tree may have, as `nv
+  clone`'s were, before anything is made.
+
+Another wrote a random tester of `nv git` against real Git in a twin directory: about 2,730
+seeds and 130,000 operations. Each finding was fixed with a test or a case that failed first,
+or is written down:
+
+- **A file recorded by a snapshot, then ignored before anything added it, was published** (a
+  `.env` among them). To Git it is an ignored file nobody added; `nv commit` now leaves it out.
+  The eighth round's test of the same steps had it published both with a look and without; it
+  is now left out both ways. **A file staged and then ignored was dropped**, and a move staged
+  to an ignored name took the file off the branch: what is staged is committed, as Git commits
+  it.
+- **A file recorded before `.gitattributes` changed was committed as recorded**, CRLF and all;
+  it is read again under the attributes as they are.
+- **`nv commit` during a stopped `nv git merge` made a commit of one parent** and left the merge
+  open. It is refused, with the ways on.
+- **`nv commit` with nothing to commit left the staging behind**, and the next `git commit`
+  emptied the tree by it. The staging is spent, as after a commit.
+- **`git rm -f` and `git merge --abort` threw away edits nothing had recorded.** What they
+  discard is recorded first, as `restore` records what it writes over.
+- Differences from Git: control characters in names were quoted in octal where Git writes `\a
+  \b \v \f \r` (case 182); `reset HEAD <path>` before the first commit unstaged, where Git exits
+  128 (183); `config` of the keys `git init` writes answered nothing (184); of `--ff`, `--no-ff`
+  and `--ff-only` the first given held, where Git takes the last (185); `diff HEAD -- .` in a
+  directory that had replaced a file listed the file, and `ls-tree -r <rev> d/` was refused by
+  what is on disk (186); short ids had seven characters where Git prints eight from 16,384
+  objects on.
+- What stands: renames paired where the tester's Git 2.43 does not pair them, and blame's
+  eighth character, are Git 2.56's (case 187 is checked against 2.56 on macOS); the hint lines
+  of an invalid branch name are 2.56's too. A push to a checked-out branch ignores
+  `receive.denyCurrentBranch`, `nv commit` keeps a message's blank lines, and `log -p`,
+  `log --stat` and `diff` of distant commits take about twice Git's time on 20,000 files:
+  [limitations](limitations.md).
+
+Cases 175 to 181 had been written and never added to the list the check runs; they are now, and
+pass.

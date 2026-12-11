@@ -127,7 +127,6 @@ checkout -- a.txt/
 restore a.txt/
 reset -- a.txt/
 blame a.txt/
-ls-tree HEAD a.txt/
 # Paths read as patterns or with magic, where a command takes paths as written (twenty-second
 # round: reset did nothing and said it was done; checkout said nothing matched).
 reset -q -- '*.txt'
