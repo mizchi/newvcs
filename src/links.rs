@@ -171,10 +171,11 @@ fn changed_here(differing: &[Vec<u8>], path: &str) -> bool {
 /// Put a directory of the repository `name` at `path`, as it is at the
 /// repository's latest commit, and write the link down. Linking again
 /// follows the repository. Only the files that differ are written; nothing
-/// of the directory is stored again. Returns how many paths changed.
-pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: &str, author: &str) -> Result<usize> {
+/// of the directory is stored again. Returns how many paths changed, and whether a change cut
+/// short was finished first.
+pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: &str, author: &str) -> Result<(usize, bool)> {
   // One cut short is finished first: what it wrote is what this one goes on from.
-  workspace::finish_taking(store, ws)?;
+  let finished = workspace::finish_taking(store, ws)?;
   // A place inside the workspace, named from its top: not above it, not from the root of
   // the file system, and not in the directory the workspace keeps its own state in.
   if path.starts_with('/') {
@@ -207,7 +208,7 @@ pub fn link(store: &mut Store, ws: &mut Workspace, path: &str, name: &str, sub: 
   workspace::take_changes(store, ws, changes, author, &format!("link <dir> {path} {name} {sub}"))?;
   // The proof that nothing was copied: the directory here is the directory there.
   debug_assert_eq!(standing(store, ws, path)?, Some(theirs));
-  Ok(paths)
+  Ok((paths, finished))
 }
 
 /// How a link stands.
@@ -275,7 +276,7 @@ pub fn update(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Vec
   let mut done = Vec::new();
   for standing in behind {
     let Link { path, name, sub, .. } = standing.link;
-    let paths = link(store, ws, &path, &name, &sub, author)?;
+    let (paths, _) = link(store, ws, &path, &name, &sub, author)?;
     done.push((path, paths));
   }
   Ok(done)

@@ -1999,8 +1999,14 @@ fn run(args: &[String]) -> Result<()> {
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv link`")?;
       let sub = args.get(4).map_or("", String::as_str);
-      let paths = newvcs::links::link(&mut store, &mut ws, arg(2)?, arg(3)?, sub, AUTHOR)?;
-      println!("linked {} to {}: {paths} paths, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      let (paths, finished) = newvcs::links::link(&mut store, &mut ws, arg(2)?, arg(3)?, sub, AUTHOR)?;
+      // One cut short and finished now wrote what it wrote before this one looked (forty-third
+      // round: "0 paths", as if nothing had been done).
+      if finished && paths == 0 {
+        println!("finished the change that was cut short: {} is linked to {}, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      } else {
+        println!("linked {} to {}: {paths} paths, in {:.1} ms", arg(2)?, arg(3)?, ms(started));
+      }
     }
     "unlink" => {
       let (mut ws, mut store) = opened(arg(1)?)?;

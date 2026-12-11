@@ -488,7 +488,7 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   workspace::checkout(&mut one.store, head, &root.join("ws-app"), vec![]).unwrap();
   let mut app = Workspace::open(&root.join("ws-app")).unwrap();
   app.set_remote(&app_url, "main").unwrap();
-  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib/src", AUTHOR).unwrap(), 31);
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib/src", AUTHOR).unwrap().0, 31);
   workspace::commit(&mut one.store, &mut app, AUTHOR, "link the library", Look::Everywhere).unwrap().unwrap();
   let pushed = remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
   // Only the file that lists the links was sent, and the README of the commit imported from Git that
@@ -512,7 +512,7 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   // The whole of it: the file that came with the import went to both repositories as the history
   // their refs begin on (thirty-second round: before, the library's repository never had it and the
   // writer sent it here), and the application's has every other file already. Only the list goes.
-  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "third/all", &lib_name, "", AUTHOR).unwrap(), 32);
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "third/all", &lib_name, "", AUTHOR).unwrap().0, 32);
   workspace::commit(&mut one.store, &mut app, AUTHOR, "link all of it", Look::Everywhere).unwrap().unwrap();
   let pushed = remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
   assert_eq!((pushed.contents_sent, pushed.adopted), (1, 0), "{pushed:?}");
@@ -524,7 +524,7 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   // sync puts it back on top of what arrives. It was written as one file, the directory's own
   // files were in the way of it, and the workspace was stuck: every command named the sync that
   // was cut short, and the sync refused again.
-  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "fourth/lib", &lib_name, "lib/src", AUTHOR).unwrap(), 31);
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "fourth/lib", &lib_name, "lib/src", AUTHOR).unwrap().0, 31);
   two.write("two.txt", "two\n");
   two.commit("two: unrelated");
   two.push().unwrap();
@@ -567,7 +567,7 @@ fn a_linked_directory_of_more_directories_than_one_answer_holds_comes_whole() {
   workspace::checkout(&mut one.store, head, &root.join("ws-app"), vec![]).unwrap();
   let mut app = Workspace::open(&root.join("ws-app")).unwrap();
   app.set_remote(&app_url, "main").unwrap();
-  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib", AUTHOR).unwrap(), 5_000);
+  assert_eq!(newvcs::links::link(&mut one.store, &mut app, "vendor/lib", &lib_name, "lib", AUTHOR).unwrap().0, 5_000);
   workspace::commit(&mut one.store, &mut app, AUTHOR, "link the library", Look::Everywhere).unwrap().unwrap();
   remote::push(&mut one.store, &mut app, AUTHOR).unwrap();
 

@@ -222,8 +222,10 @@ fn a_link_killed_while_it_writes_is_not_committed_half_written() {
   let said = String::from_utf8_lossy(&commit.stderr).into_owned();
   assert!(said.contains("cut short") && said.contains("nv link"), "{said}");
   assert!(String::from_utf8_lossy(&sh(&dir, "$NV status work").stderr).contains("cut short"));
-  // The next link finishes it, and what is committed is the link.
-  ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  // The next link finishes it, says so, and what is committed is the link (forty-third round: it
+  // said "0 paths", as if it had done nothing).
+  let said = ok(&dir, "$NV link work vendor/lib /mizchi/lib src");
+  assert!(said.contains("cut short") && !said.contains(" 0 paths"), "{said}");
   assert!(ok(&dir, "$NV links work").contains("as linked, up to date"), "{}", ok(&dir, "$NV links work"));
   ok(&dir, "$NV commit work 'link the library' >/dev/null && $NV export work app refs/heads/main >/dev/null");
   assert_eq!(ok(&dir, "git -C app rev-parse main:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
