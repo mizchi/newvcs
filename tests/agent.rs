@@ -1751,7 +1751,7 @@ fn what_a_fifth_reviewer_broke_in_recording_and_the_store_stays_fixed() {
   // with size and time put back, is an edit in the fork too.
   ok(
     &dir,
-    "$NV commit . settled >/dev/null; sleep 1.2; $NV status . --unrecorded >/dev/null 2>&1; printf 'other, longer\\n' > a.txt && $NV mark . m1 >/dev/null && $NV restore . A0 >/dev/null && sleep 1.2",
+    "$NV commit . settled >/dev/null; sleep 1.2; $NV status . --unrecorded >/dev/null 2>&1; printf 'other, longer\\n' > a.txt && $NV mark . m1 >/dev/null && $NV restore . base >/dev/null && sleep 1.2",
   );
   ok(
     &dir,
@@ -2066,7 +2066,7 @@ fn what_a_tenth_reviewer_found_in_recording_stays_fixed() {
   if folds {
     ok(&dir, "echo 1 > a.txt && $NV record . a.txt A.TXT && $NV snapshot . --recorded >/dev/null");
     assert_eq!(ok(&dir, "$NV since . base"), "M a.txt");
-    ok(&dir, "$NV commit . 'one path' >/dev/null && $NV restore . A0 >/dev/null && $NV status . --unrecorded 2>/dev/null");
+    ok(&dir, "$NV commit . 'one path' >/dev/null && $NV restore . base >/dev/null && $NV status . --unrecorded 2>/dev/null");
   }
   // A link to a pipe is a link: nothing waits on what it leads to.
   let started = std::time::Instant::now();
@@ -2748,7 +2748,7 @@ fn a_restore_finished_after_a_crash_names_what_it_kept() {
   assert_eq!(out.status.code(), Some(0), "{}", text(&out));
   // What the kill left of the log, less the line the snapshot of the edits added.
   ok(&dir, "truncate -s $(cat ../oplog-size) .nv/oplog");
-  ok(&dir, "$NV restore . A0 >/dev/null");
+  ok(&dir, "$NV restore . base >/dev/null");
   let named = ok(&dir, "$NV log . | awk '{print $3}'");
   let mut found = false;
   for id in named.lines() {
