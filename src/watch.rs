@@ -155,13 +155,18 @@ pub fn stop(root: &Path, author: &str) -> Result<String> {
 /// workspace that is going away.
 pub fn forget(root: &Path) -> Result<String> {
   let meta = root.join(".nv");
-  let _ = std::fs::remove_file(meta.join("watch.expected"));
   let pid = std::fs::read_to_string(meta.join("watch.pid")).unwrap_or_default();
   let was = alive(root);
   halt(root);
   if alive(root) {
     return Err(format!("the watcher (process {}) did not stop: {}", pid.trim(), status(root)));
   }
+  crate::limits::die_at("watch-halted");
+  // Nobody expects a watcher once it is gone, not before: killed between the two, the next command
+  // given `--recorded` starts it again, and it looks at every file (fifty-first round: removed
+  // first, a stop killed after the signal left no watcher and none expected, and a write made then
+  // was missing from a mark given `--recorded`).
+  let _ = std::fs::remove_file(meta.join("watch.expected"));
   Ok(if was {
     format!("stopped the watcher (process {}); not watched", pid.trim())
   } else {

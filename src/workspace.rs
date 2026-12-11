@@ -4659,6 +4659,7 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
   let id = Commit { parents: ws.base.into_iter().collect(), rest, changes }.store(store)?;
   root_of(store, &id)?;
   ws.log_commits(store, &[id])?;
+  crate::limits::die_at("commit-logged");
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   if let Some(left) = settling_left {
@@ -7477,6 +7478,49 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   move_head(store, ws, base)
 }
 
+/// The last operation the workspace's log has whole, read from its end.
+fn last_operation(root: &Path) -> Option<(String, String)> {
+  use std::io::{Read, Seek, SeekFrom};
+  let mut file = std::fs::File::open(root.join(META).join("oplog")).ok()?;
+  let len = file.metadata().ok()?.len();
+  file.seek(SeekFrom::Start(len.saturating_sub(512))).ok()?;
+  let mut tail = String::new();
+  file.read_to_string(&mut tail).ok()?;
+  // A line torn by a kill names nothing; the whole one before it is the last.
+  let whole = tail.strip_suffix('\n')?;
+  let line = whole.rsplit('\n').next()?;
+  let mut fields = line.split(' ');
+  let (_, what, id) = (fields.next()?.parse::<u128>().ok()?, fields.next()?, fields.next()?);
+  (fields.next().is_none() && id.len() == 64).then(|| (what.to_string(), id.to_string()))
+}
+
+/// A commit killed after its log said it was made, and before the workspace was moved onto it,
+/// is finished: the log names it as this workspace's commit, and the next commit or restore took
+/// it for nothing (fifty-first round: a later commit published on the old base, and the commit
+/// the log named never reached history; a restore to it published it as a side effect). Only the
+/// commit that was being made: one whose parent is where the workspace stands and whose files are
+/// its head's, the snapshot the commit was made of. Beside Git, Git's commit says.
+fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  let Some((what, made)) = last_operation(&ws.root) else { return Ok(()) };
+  let Some(made) = unhex(&made).and_then(|bytes| Id::try_from(bytes).ok()).filter(|_| what == "commit") else { return Ok(()) };
+  if Some(made) == ws.base || !store.contains(&made) || crate::colocated::shared(&ws.root) {
+    return Ok(());
+  }
+  let commit = Commit::load(store, &made)?;
+  if commit.parents != ws.base.into_iter().collect::<Vec<_>>() {
+    return Ok(());
+  }
+  let head = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  if root_of(store, &made)? != head {
+    return Ok(());
+  }
+  (ws.base, ws.head) = (Some(made), Some(made));
+  ws.save()
+}
+
 /// A machine that went down may have kept the workspace's file and lost the store's records it
 /// names: snapshots are not synced, so that recording stays cheap (`formal/crash`). Such a
 /// workspace goes back to the last commit, which a commit makes durable before it is named, with
@@ -7484,6 +7528,7 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
 /// file. So does one whose file was left empty and taken from the copy kept at its last commit.
 /// The index goes first, since it may say a file is a content the store lost.
 pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  commit_killed_finished(store, ws)?;
   let missing = |store: &Store, id: Option<Id>| id.is_some_and(|id| !store.contains(&id));
   let gone = missing(store, ws.head) || missing(store, ws.base);
   // A file system that keeps writes in no order (APFS) may have kept the index's log and lost the

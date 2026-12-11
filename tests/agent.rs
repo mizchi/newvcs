@@ -384,6 +384,23 @@ fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
   assert!(!said.contains("watcher"), "{said}");
 }
 
+/// Fifty-first round: `nv watch --stop` killed after it signalled the watcher, and before the
+/// watcher was gone, left no watcher and none expected: a write made then was missing from a mark
+/// given `--recorded`.
+#[test]
+fn a_stop_killed_once_the_watcher_is_gone_leaves_it_expected() {
+  let dir = fresh("watch-stop-killed");
+  ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo a > a.txt && $NV git add -A && $NV git commit -q -m base");
+  let w = dir.join("w");
+  ok(&w, "$NV watch . --start >/dev/null");
+  let killed = sh_with(&w, "NV_DIE_AT=watch-halted $NV watch . --stop", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  ok(&w, "echo after > b.txt");
+  let mark = id_of(&ok(&w, "$NV mark . m --recorded 2>&1"));
+  assert_eq!(ok(&dir, &format!("$NV checkout w/.nv/store {mark} seen >/dev/null && cat seen/b.txt")), "after");
+  ok(&w, "$NV watch . --stop >/dev/null");
+}
+
 /// Thirty-first round: a fork made right after a write in a watched workspace, before the
 /// watcher reported it, was a copy whose reported writes lacked it. In the fork, `commit
 /// --recorded` said there was nothing to commit and `restore --recorded` wrote nothing and left
@@ -4086,4 +4103,22 @@ fn checkouts_at_once_from_one_store_each_get_their_tree() {
     .collect();
   let failed: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
   assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn a_commit_killed_after_its_log_line_is_finished_by_the_next_command() {
+  // Fifty-first round: a commit killed between the line in the log that names it and the move of
+  // the workspace onto it left the log saying it was made; the next commit published on the old
+  // base, and the commit the log named never reached history.
+  let dir = fresh("commit-killed-logged");
+  ok(
+    &dir,
+    "git init -q -b main g && echo a > g/a && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm first && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let w = dir.join("w");
+  let killed = sh_with(&w, "echo b > b && NV_DIE_AT=commit-logged $NV commit . killed", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  ok(&w, "echo c > c && $NV commit . next >/dev/null");
+  assert_eq!(ok(&w, "$NV git log --format=%s"), "next\nkilled\nfirst");
+  assert_eq!(ok(&w, "$NV git show --name-only --format= HEAD~1"), "b");
 }
