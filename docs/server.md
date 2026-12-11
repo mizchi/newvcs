@@ -538,6 +538,10 @@ nv team follow ./w w                     # a worker: the events since its cursor
   that a process of the same user cannot read its `/proc/<pid>/environ`
   or its memory; what started it (a shell, `timeout`) is not covered, and
   a key given in `NV_TOKEN` is in their environment too (`docs/limitations.md`).
+  Root reads any process, dumpable or not: a check run by root runs the
+  candidate's commands as user and group 65534, in a tree and a home given
+  to them (fifty-second round: as root, a test read the key from the
+  check's own environment and recorded a pass).
   A check that was killed leaves its directory; the next check removes
   those whose process is gone.
 - A ref started on a commit another ref has (`nv remote <dir> <url> dev`

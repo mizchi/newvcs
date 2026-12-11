@@ -1403,10 +1403,15 @@
   it, as the same user, and so can it read the environment of the
   processes that started the check (a key given in `NV_TOKEN` is there,
   in the shell's and in `timeout`'s); only the check's own process is kept
-  from it, on Linux, by being made not dumpable. A checker whose key
-  matters runs as a user of its own, or in a sandbox, with its keys out
-  of the candidate's reach. A key that may do more than record a check
-  runs nothing.
+  from it, on Linux, by being made not dumpable, and from root by running
+  the commands as user 65534 when the check is run by root. A checker
+  whose key matters runs as a user of its own, or in a sandbox, with its
+  keys out of the candidate's reach. A key that may do more than record a
+  check in the candidate's repository runs nothing; what it may do in
+  other repositories is not asked, as grants are kept per repository
+  (fifty-second round: a checker's key granted as a supervisor's in
+  another repository ran the candidate's code). A checker's key is one
+  granted nothing else, anywhere.
 - `nv team follow` can give an event twice after a kill (never none); the
   event's number tells the two apart.
 - Scope declarations of what a worker is changing, and their expiry, are

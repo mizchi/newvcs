@@ -5446,13 +5446,31 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
   ok("admin", &format!("$NV team rule {url} main promoted"));
   let policy = ok("admin", "$NV team policy m/nv.toml").trim().to_string();
   ok("admin", &format!("$NV team approve {url} {policy}"));
-  let seen = root.join("seen");
+  // Where the candidate's code can write, whoever it runs as.
+  let out = root.join("out");
+  std::fs::create_dir_all(&out).unwrap();
+  std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).unwrap();
+  let seen = out.join("seen");
+  // It writes down what it was given, and what the processes that started it hold (fifty-second
+  // round: as root, the test read the checker's key from `nv team check`'s own environment, which
+  // not being dumpable does not keep from root).
+  std::fs::write(
+    root.join("leak.sh"),
+    format!(
+      "printf '%s|%s|%s|' \"$NV_TOKEN\" \"$NV_KEYS\" \"$XDG_CONFIG_HOME\" > {seen}\n\
+       cat \"${{XDG_CONFIG_HOME:-$HOME/.config}}/nv/keys\" \"$NV_KEYS\" >> {seen} 2>/dev/null\n\
+       p=$PPID\n\
+       while [ \"$p\" -gt 1 ] 2>/dev/null; do tr '\\0' '\\n' < /proc/$p/environ >> {seen} 2>/dev/null; p=$(awk '/^PPid/{{print $2}}' /proc/$p/status 2>/dev/null); done\n\
+       id -u >> {seen}\n\
+       true\n",
+      seen = seen.display()
+    ),
+  )
+  .unwrap();
   ok(
     "w",
     &format!(
-      "$NV clone {url} main w >/dev/null 2>&1 && $NV trust w >/dev/null && $NV remote w {url} dev >/dev/null && printf 'printf \"%%s|%%s|%%s|\" \"$NV_TOKEN\" \"$NV_KEYS\" \"$XDG_CONFIG_HOME\" > {}; cat \"${{XDG_CONFIG_HOME:-$HOME/.config}}/nv/keys\" \"$NV_KEYS\" >> {} 2>/dev/null; true\\n' > w/test.sh && $NV commit w leak --no-checks >/dev/null && $NV push w >/dev/null 2>&1",
-      seen.display(),
-      seen.display()
+      "$NV clone {url} main w >/dev/null 2>&1 && $NV trust w >/dev/null && $NV remote w {url} dev >/dev/null && cp leak.sh w/test.sh && $NV commit w leak --no-checks >/dev/null && $NV push w >/dev/null 2>&1"
     ),
   );
   // A check that was killed left its clone: a dead process's.
@@ -5474,6 +5492,10 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
   ok("c", &format!("NV_TOKEN='{checker}' $NV team check {url} {n} >/dev/null"));
   let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("the check ran nothing: {e}"));
   assert!(!seen.contains(&checker), "the policy's commands had the checker's key: {seen}");
+  // As root, what runs is not root: root reads any process's memory, dumpable or not.
+  if unsafe { libc::geteuid() } == 0 {
+    assert_ne!(seen.trim_end().lines().last(), Some("0"), "the candidate's code ran as root: {seen}");
+  }
   assert!(seen.starts_with('|'), "NV_TOKEN given to the policy: {seen}");
   assert!(!root.join(format!("tmp/nv-check-1-{dead}-1")).exists(), "a dead check's clone is left");
   let left: Vec<_> = std::fs::read_dir(root.join("tmp")).unwrap().flatten().map(|e| e.file_name()).collect();

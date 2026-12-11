@@ -346,6 +346,15 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
   std::fs::create_dir_all(logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
   let home = logs.with_file_name("home");
   std::fs::create_dir_all(home.join(".config")).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+  // Run by root, what runs is not root: root reads the memory and environment of any process,
+  // not dumpable or not, and the key is in this one (fifty-second round: a test walked up to
+  // `nv team check`, read `NV_TOKEN` from its `/proc/<pid>/environ`, and recorded a pass). It runs
+  // as nobody, in a tree and a home that are nobody's.
+  let nobody = (unsafe { libc::geteuid() } == 0).then_some(NOBODY);
+  if let Some(id) = nobody {
+    given_to(dir, id)?;
+    given_to(&home, id)?;
+  }
   let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
   for check in &config.checks {
     let waited_on = check.after.iter().all(|name| results.iter().any(|(n, o, _)| n == name && *o == Outcome::Passed));
@@ -365,9 +374,15 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
       .env_remove("NV_KEYS")
       .env("HOME", &home)
       .env("XDG_CONFIG_HOME", home.join(".config"))
+      .env("USER", if nobody.is_some() { "nobody" } else { "" })
       .stdin(std::process::Stdio::null())
       .stdout(log.try_clone().map_err(|e| e.to_string())?)
       .stderr(log);
+    if let Some(id) = nobody {
+      use std::os::unix::process::CommandExt;
+      // Supplementary groups are dropped with the user (the standard library does so for root).
+      command.uid(id).gid(id);
+    }
     let started = Instant::now();
     let outcome = match crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name)) {
       Ok(status) if status.success() => Outcome::Passed,
@@ -378,6 +393,22 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
     results.push((check.name.clone(), outcome, started.elapsed()));
   }
   Ok(results)
+}
+
+/// The user and group a check run by root runs the candidate's code as.
+const NOBODY: u32 = 65534;
+
+/// Make everything under `dir` belong to `id`, links themselves and not what they lead to.
+fn given_to(dir: &Path, id: u32) -> Result<()> {
+  let mut todo = vec![dir.to_path_buf()];
+  while let Some(at) = todo.pop() {
+    std::os::unix::fs::lchown(&at, Some(id), Some(id))
+      .map_err(|e| format!("cannot give {} to the user the check runs as: {e}", at.display()))?;
+    if std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir()) {
+      todo.extend(std::fs::read_dir(&at).map_err(|e| format!("cannot list {}: {e}", at.display()))?.flatten().map(|e| e.path()));
+    }
+  }
+  Ok(())
 }
 
 /// Record what is on disk, run the conditions against it, and make checkpoints of what passed.
