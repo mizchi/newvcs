@@ -203,6 +203,14 @@ pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<
   sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// A name for a ref, as the server holds it (`refOk` in `server/src/commit.ts`): a name Git can
+/// hold as a branch's.
+pub fn ref_name_ok(name: &str) -> bool {
+  let parts_ok = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+  let whole_ok = name != "HEAD" && !name.starts_with('-') && !name.ends_with('.') && !name.contains("..") && name.len() <= 255;
+  parts_ok && whole_ok && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
 /// Replace a file's contents so that whoever reads it, at any moment and
 /// after a process is killed at any moment, finds the old contents or the
 /// new, never a part of either. Every file that says where a workspace or

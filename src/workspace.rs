@@ -1649,6 +1649,10 @@ pub fn check_copies(store: &mut Store) -> Result<Vec<String>> {
       object_id(Kind::Blob, &bytes) != file.id
         && crate::eol::to_store(eols.how(path), &bytes).is_none_or(|stored| object_id(Kind::Blob, &stored) != file.id)
     });
+    // The index lists paths in their order as bytes; a tree walk gives `foo/bar.rs` before
+    // `foo.rs` (fifty-first round: every copy of a tree with a file beside a directory of the same
+    // stem was taken for damaged, and removed).
+    expected.sort_by(|(a, _), (b, _)| a.cmp(b));
     let listed = Index::open(&meta_dir).entries();
     let index_differs = listed.len() != expected.len()
       || listed.iter().zip(&expected).any(|((path, known), (wanted, file))| path != wanted || known.entry != *file);
@@ -1678,6 +1682,13 @@ const TREES_KEPT: usize = 2;
 fn retire_tree(trees: &Path, name: &str) {
   let me = std::process::id();
   let (tree, meta) = (trees.join(name), trees.join(format!("{name}.meta")));
+  // One a checkout is cloning is passed over, and the store keeps a tree more for a while
+  // (fifty-first round: checkouts at once took each other's tree away, three times over, and
+  // failed). Held, it is held until it is gone, so that no clone begins on it meanwhile.
+  let _held = match std::fs::File::open(&tree) {
+    Ok(dir) if !flocked(&dir, libc::LOCK_EX) => return,
+    opened => opened.ok(),
+  };
   let (tree_aside, meta_aside) = (trees.join(format!("{name}.gone.tmp{me}")), trees.join(format!("{name}.meta.gone.tmp{me}")));
   let _ = (std::fs::remove_dir_all(&tree_aside), std::fs::remove_dir_all(&meta_aside));
   if std::fs::rename(&meta, &meta_aside).is_err() && std::fs::symlink_metadata(&meta).is_ok() {
@@ -1688,6 +1699,19 @@ fn retire_tree(trees: &Path, name: &str) {
     let _ = std::fs::remove_dir_all(&tree_aside);
   }
   let _ = std::fs::remove_dir_all(&meta_aside);
+}
+
+/// A lock on an open file or directory, if it can be had now.
+fn flocked(file: &std::fs::File, how: i32) -> bool {
+  use std::os::fd::AsRawFd;
+  // SAFETY: a lock on a descriptor this function borrows, with no pointer passed.
+  unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) == 0 }
+}
+
+/// Hold the ready tree at `tree` while it is cloned, so that `retire_tree` passes over it: `None`
+/// where it is gone, or being taken away.
+fn hold_tree(tree: &Path) -> Option<std::fs::File> {
+  std::fs::File::open(tree).ok().filter(|dir| flocked(dir, libc::LOCK_SH))
 }
 
 /// Which directory is at `path`, to tell, after it was cloned, that it was there all along.
@@ -1757,9 +1781,11 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
     // line-ending rules changes files that did not change: then too, afresh.
     if changes.len() <= entries.len() / 2 + 64 && !changes.iter().any(|(path, _)| is_attributes(path)) {
       let (from_tree, from_meta) = (trees.join(hex(&from)), trees.join(format!("{}.meta", hex(&from))));
-      let was = which_dir(&from_tree);
+      let hold = hold_tree(&from_tree);
+      let was = which_dir(&from_tree).filter(|_| hold.is_some());
       // Taken away while it was cloned, it is not built on: the tree is written afresh.
-      built = clone_tree(&from_tree, &tree_tmp).is_ok() && still_ready(&from_tree, &from_meta, was);
+      built = was.is_some() && clone_tree(&from_tree, &tree_tmp).is_ok() && still_ready(&from_tree, &from_meta, was);
+      drop(hold);
     }
     if !built {
       let _ = std::fs::remove_dir_all(&tree_tmp);
@@ -2020,9 +2046,11 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     // away while it was cloned may have given some of its files, and is chosen again.
     let mut listed = Err("the store's copy of the tree was taken away each time it was cloned".to_string());
     for _ in 0..3 {
-      let was = which_dir(&tree);
+      let hold = hold_tree(&tree);
+      let was = which_dir(&tree).filter(|_| hold.is_some());
       crate::limits::pause_at("tree-chosen");
-      let cloned = clone_tree(&tree, &making);
+      let cloned = if was.is_some() { clone_tree(&tree, &making) } else { Ok(()) };
+      drop(hold);
       let entries = Index::open(&meta).entries();
       if still_ready(&tree, &meta, was) {
         listed = cloned.map(|()| entries).map_err(|e| fail("clone into", &making, e));
@@ -2751,6 +2779,9 @@ impl Walk<'_> {
         eprintln!("nv: {} may not be listed ({e}): what is in it is left out of this look, and of what is recorded", dir.display());
         return Ok(());
       }
+      // Gone while the walk went on, as a build or a formatter takes a directory away: what was in
+      // it is gone, as Git's own walk takes it (fifty-first round: the snapshot failed).
+      Err(e) if vanished(&e) && !rel.is_empty() => return Ok(()),
       listed => listed.map_err(|e| format!("cannot list {}: {e}", dir.display()))?,
     };
     // The listing says whether the directory has rules of its own: no file is opened to find out.
@@ -3202,6 +3233,11 @@ fn own_repository(dir: &Path) -> bool {
   }
 }
 
+/// Whether a directory listed a moment ago is no longer one: taken away, or made a file.
+fn vanished(e: &std::io::Error) -> bool {
+  e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
+}
+
 /// Whether a name is one Git passes over wherever it finds it: on a file system that folds case,
 /// any spelling of `.git` other than `.git` itself (which says a repository of its own), as Git
 /// with `core.ignorecase` compares names to `.git` (thirteenth round: nv listed `sub/.GIT` there
@@ -3218,6 +3254,7 @@ fn listed_names(dir: &Path, rel: &[u8], folds: bool) -> Result<Option<Listed>> {
       eprintln!("nv: {} may not be listed ({e}): what is in it is left out of this look", dir.display());
       return Ok(Some((Listing::default(), false)));
     }
+    Err(e) if vanished(&e) && !rel.is_empty() => return Ok(Some((Listing::default(), false))),
     listed => listed.map_err(|e| format!("cannot list {}: {e}", dir.display()))?,
   };
   let mut has_rules = false;

@@ -1943,7 +1943,7 @@ export default {
         });
       }
       if (what === "refs") {
-        const head = await repo.head(arg);
+        const head = await repo.headAndOrigin(arg);
         return head ? json(head) : json({ error: "no such ref" }, 404);
       }
       if (what === "log") {

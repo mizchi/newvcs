@@ -1286,6 +1286,16 @@ export class Repo extends DurableObject<Env> {
     return at ? { tip: hex(new Uint8Array(at.tip)), seq: at.seq } : null;
   }
 
+  /// Where the ref is, and, for one started on a commit another ref holds, which ref and at what
+  /// position: the history a workspace with no commit takes first, as that ref's (fifty-first
+  /// round: a ref begun on `main`'s tip could not be cloned).
+  headAndOrigin(ref: string): { tip: string; seq: number; origin?: { ref: string; seq: number } } | null {
+    const head = this.head(ref);
+    if (!head) return null;
+    const [started] = this.ctx.storage.sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray();
+    return started ? { ...head, origin: { ref: started.origin, seq: started.seq } } : head;
+  }
+
   /// The ref's tip and the commits it went through after position `after`.
   since(ref: string, after: number, budget = RPC_MAX): { tip: string; seq: number; since: Step[] } | null {
     this.schema();

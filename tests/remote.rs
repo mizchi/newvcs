@@ -5459,6 +5459,17 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
   let dead = ok("c", "sh -c 'echo $$'").trim().to_string();
   std::fs::create_dir_all(root.join(format!("tmp/nv-check-1-{dead}-1/source"))).unwrap();
   let n = ok("s", &format!("$NV team pin {url} main dev {policy} 2>/dev/null")).trim().to_string();
+  // A key that may do more than record a check runs nothing of the candidate's (fifty-first
+  // round: a supervisor's key was there for the candidate's code to find, and only after it ran
+  // did the server say the key could not record a check).
+  for who in ["s", "admin"] {
+    let (code, said) = run(who, &format!("$NV team check {url} {n} 2>&1"));
+    assert_ne!(code, 0, "{who}: {said}");
+    assert!(said.to_lowercase().contains("nothing was run"), "{who}: {said}");
+    assert!(!seen.exists(), "{who}: the candidate's code ran: {said}");
+  }
+  let (code, said) = run("w", &format!("$NV team check {url} {n} 2>&1"));
+  assert!(code != 0 && said.contains("nothing was run") && !seen.exists(), "a worker's key: {said}");
   // With the key in its environment too, as a checker may run.
   ok("c", &format!("NV_TOKEN='{checker}' $NV team check {url} {n} >/dev/null"));
   let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("the check ran nothing: {e}"));
@@ -5475,6 +5486,12 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
   ok("w", &format!("$NV remote w {other} dev >/dev/null 2>&1; $NV team follow w w >/dev/null"));
   let told = ok("w", "$NV inbox w");
   assert!(told.contains("from the other repository"), "{told}");
+  // And it is this label's: a follow as another label takes what was said to that one, though a
+  // follow as this one passed over it (fifty-first round).
+  ok("admin", &format!("$NV team say {other} v 'to the other label'"));
+  ok("w", "$NV team follow w w >/dev/null && $NV team follow w v >/dev/null");
+  let told = ok("w", "$NV inbox w");
+  assert!(told.contains("to the other label"), "{told}");
 }
 
 #[test]
@@ -10395,3 +10412,24 @@ fn a_mark_recorded_after_a_sync_that_clashed_has_what_the_sync_wrote() {
   assert_eq!(b("cat f"), synced, "going back to the mark gives back what the sync wrote");
 }
 
+#[test]
+fn a_ref_started_on_another_refs_commit_can_be_cloned() {
+  // Fifty-first round: a ref begun on `main`'s tip, whose parent is not `main`'s first commit,
+  // could not be cloned ("started on top of commit X, which the server was never given"), and a
+  // candidate of it could not be checked.
+  let Some((root, url)) = shared_file("started-on-main") else { return };
+  let ok = |text: &str| {
+    let (code, said) = script(&root, text);
+    assert_eq!(code, 0, "{text}: {said}");
+    said
+  };
+  ok(&format!(
+    "$NV git init -q -b main m && echo one > m/a && $NV commit m one >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1 && echo two > m/b && $NV commit m two >/dev/null && $NV push m >/dev/null 2>&1 && echo three >> m/a && $NV commit m three >/dev/null && $NV push m >/dev/null 2>&1"
+  ));
+  ok(&format!(
+    "$NV clone {url} main d >/dev/null 2>&1 && $NV remote d {url} dev >/dev/null && $NV push d >/dev/null 2>&1 && echo dev > d/c && $NV commit d dev >/dev/null && $NV push d >/dev/null 2>&1"
+  ));
+  ok(&format!("$NV clone {url} dev c >/dev/null 2>&1 || $NV clone {url} dev c"));
+  assert_eq!(ok("cat c/a c/b c/c"), "one\nthree\ntwo\ndev\n");
+  assert_eq!(ok("$NV git -C c log --format=%s"), "dev\nthree\ntwo\none\n");
+}

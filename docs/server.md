@@ -527,11 +527,29 @@ nv team follow ./w w                     # a worker: the events since its cursor
   so they are given none of the checker's keys: no `NV_TOKEN`, no
   `NV_KEYS`, and a `HOME` and `XDG_CONFIG_HOME` of their own, empty
   (fiftieth round: a worker's test copied `NV_TOKEN` and recorded a pass
-  with it on a candidate that had failed). A check that was killed leaves
-  its directory; the next check removes those whose process is gone.
+  with it on a candidate that had failed). Before it runs anything it asks
+  the server what its key may do, with requests refused before they do
+  anything (a check and a promotion of candidate 0): a key that may not
+  record a check, or that may pin and promote too (a supervisor's, the
+  server's own), runs nothing (fifty-first round: a supervisor's and the
+  server's own key were there for the candidate's code to find, and the
+  server said the key could not record a check only after the code ran).
+  On Linux the check makes itself not dumpable before the code runs, so
+  that a process of the same user cannot read its `/proc/<pid>/environ`
+  or its memory; what started it (a shell, `timeout`) is not covered, and
+  a key given in `NV_TOKEN` is in their environment too (`docs/limitations.md`).
+  A check that was killed leaves its directory; the next check removes
+  those whose process is gone.
+- A ref started on a commit another ref has (`nv remote <dir> <url> dev`
+  in a clone of `main`, then a push) is cloned with that ref's history up
+  to there: the answer to `GET /refs/<ref>` names the ref and the position
+  (`origin`), and a workspace with no commit takes that history first
+  (fifty-first round: such a ref could not be cloned, nor a candidate of
+  it checked).
 - `nv team follow` takes the events after the workspace's cursor
-  (`.nv/team-events`, a number in the events of the repository it names:
-  in another repository the workspace starts at the first event) into its
+  (`.nv/team-events`, a number in the events of the repository it names,
+  for the label it follows as: in another repository, or as another label,
+  the workspace starts at the first event) into its
   inbox, in order; what is said to another
   label is passed over. The inbox is written before the cursor moves: a
   kill between the two gives an event again, with its number, and never

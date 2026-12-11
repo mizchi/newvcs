@@ -2479,10 +2479,7 @@ fn server_ref<'a>(url: &'a str, name: &'a str) -> Result<(&'a str, &'a str)> {
   if named != Some(3) {
     return Err(format!("`{url}` is not a repository on a server: http://host/<owner>/<repo>"));
   }
-  // As the server holds it (`refOk` in `server/src/commit.ts`): a name Git can hold as a branch's.
-  let parts_ok = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
-  let whole_ok = name != "HEAD" && !name.starts_with('-') && !name.ends_with('.') && !name.contains("..") && name.len() <= 255;
-  if !parts_ok || !whole_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+  if !newvcs::ref_name_ok(name) {
     return Err(format!(
       "`{name}` is not a name for a ref: letters, digits, `-`, `_`, `.` and `/`, as Git takes a branch's name (no part that begins with `.` or ends in `.lock`, no `..`, not `HEAD`)"
     ));

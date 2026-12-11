@@ -1384,8 +1384,13 @@
   candidate. They are not given the checker's keys (no `NV_TOKEN`, no
   `NV_KEYS`, a home and configuration directory of their own), but a
   test that knows where the checker keeps its keys file can still read
-  it, as the same user: a checker whose key matters runs as a user of its
-  own, or in a sandbox, with its keys out of the candidate's reach.
+  it, as the same user, and so can it read the environment of the
+  processes that started the check (a key given in `NV_TOKEN` is there,
+  in the shell's and in `timeout`'s); only the check's own process is kept
+  from it, on Linux, by being made not dumpable. A checker whose key
+  matters runs as a user of its own, or in a sandbox, with its keys out
+  of the candidate's reach. A key that may do more than record a check
+  runs nothing.
 - `nv team follow` can give an event twice after a kill (never none); the
   event's number tells the two apart.
 - Scope declarations of what a worker is changing, and their expiry, are

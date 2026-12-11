@@ -2296,10 +2296,33 @@ fn ref_ahead(ws: &Workspace, url: &str, name: &str) -> Result<usize> {
 /// the store, and the first of them has to stand on nothing, or on a commit the store has. A ref
 /// started on top of history imported from Git stands on a commit the server was never given.
 fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::Value) -> Result<()> {
+  whole_history_at(store, url, name, answer, 0)
+}
+
+/// The commit a page of a ref's history begins on, where the store does not have it.
+fn missing_start(store: &Store, answer: &serde_json::Value) -> Option<Id> {
   let first = answer["since"].as_array().and_then(|steps| steps.first());
   let parent =
     first.and_then(|step| step["bytes"].as_str()).and_then(unhex).and_then(|bytes| Commit::decode(&bytes).ok()?.parents.first().copied());
-  if let Some(parent) = parent.filter(|parent| !store.contains(parent)) {
+  parent.filter(|parent| !store.contains(parent))
+}
+
+/// `whole_history`, `depth` refs down from the one asked for. A ref started on a commit another
+/// ref of the repository has stands on that ref's history up to there, and the server says which
+/// ref and where: that history comes first, as a clone of that ref would take it (fifty-first
+/// round: a ref begun on `main`'s tip could not be cloned, nor a candidate of it checked).
+fn whole_history_at(store: &mut Store, url: &str, name: &str, answer: &serde_json::Value, depth: usize) -> Result<()> {
+  if missing_start(store, answer).is_some() && depth < 64 {
+    let (status, head) = send(("GET", &format!("{url}/refs/{name}")), None)?;
+    let head = if status == 200 { json(&head)? } else { serde_json::Value::Null };
+    if let (Some(origin), Some(upto)) = (head["origin"]["ref"].as_str(), head["origin"]["seq"].as_u64())
+      && origin != name
+      && crate::ref_name_ok(origin)
+    {
+      origin_history(store, url, origin, upto, depth + 1)?;
+    }
+  }
+  if let Some(parent) = missing_start(store, answer) {
     return Err(format!(
       "`{name}` was started on top of commit {}, which the server was never given: history from elsewhere, imported from a Git repository or taken from another repository. A workspace with no commit cannot take the ref from the server alone, and nothing was touched.\nSync a workspace of a store that has that history and that commit's files: nv checkout <store> {} <dir>; nv remote <dir> {url} {name}; nv sync <dir>. History from Git is in a store made with nv import <git-repo> <store>; history taken from another repository is in the store of a workspace that stood on that commit, such as the one that began `{name}` here. A new clone of the other repository holds the files of its ref as they are now, and may lack that commit's.",
       &hex(&parent)[..12],
@@ -2307,6 +2330,26 @@ fn whole_history(store: &mut Store, url: &str, name: &str, answer: &serde_json::
     ));
   }
   Ok(())
+}
+
+/// The commits of `origin` up to position `upto`, into the store, checked as any arrival's are.
+fn origin_history(store: &mut Store, url: &str, origin: &str, upto: u64, depth: usize) -> Result<()> {
+  let mut after = "-1".to_string();
+  loop {
+    let (status, answer, _) = since(url, origin, &after, &[])?;
+    if status != 200 {
+      return Err(format!("the server would not give the history of `{origin}`, which the ref was started on ({status})"));
+    }
+    if after == "-1" {
+      whole_history_at(store, url, origin, &answer, depth)?;
+    }
+    take_commits(store, url, &answer)?;
+    let last = answer["since"].as_array().and_then(|steps| steps.last()).and_then(|step| step["seq"].as_u64());
+    match last {
+      Some(last) if last < upto && last < answer["seq"].as_u64().unwrap_or(0) => after = last.to_string(),
+      _ => return Ok(()),
+    }
+  }
 }
 
 /// What a fetch found: the ref's tip as the workspace had seen it, the tip now, and how many of

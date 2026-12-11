@@ -173,6 +173,8 @@ pub struct Checked {
 pub fn check(url: &str, n: &str) -> Result<Checked> {
   let (c, _) = candidate(url, n)?;
   let at = repository(url)?;
+  checker_and_no_more(&at)?;
+  hidden_from_what_runs();
   let exe = std::env::current_exe().map_err(|e| e.to_string())?;
   let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
   let attempt = format!("{}-{}-{}", n, std::process::id(), started.as_millis());
@@ -180,6 +182,45 @@ pub fn check(url: &str, n: &str) -> Result<Checked> {
   let scratch = Scratch(std::env::temp_dir().join(format!("nv-check-{attempt}")));
   std::fs::create_dir_all(&scratch.0).map_err(|e| format!("cannot create {}: {e}", scratch.0.display()))?;
   check_in(&scratch.0, &exe, &at, &c, &attempt, n)
+}
+
+/// What runs in a check is the candidate's code, as this user: a key that may do more than record
+/// a check is not held while it runs (fifty-first round: an admin's or a supervisor's key, given
+/// to `nv team check`, was there for the candidate to find before anything asked what it was).
+/// Asked of the server with requests that are refused before they do anything: a check of no
+/// candidate, which only a key that may record checks gets past the key, and a promotion of none.
+fn checker_and_no_more(at: &str) -> Result<()> {
+  // A key refused is said by `send` as an error of its own.
+  let refused = |asked: Result<(u16, Vec<u8>)>| -> Result<Option<String>> {
+    match asked {
+      Ok((401 | 403, answer)) => Ok(Some(String::from_utf8_lossy(&answer).into_owned())),
+      Ok(_) => Ok(None),
+      Err(why) if why.starts_with("the server refused the key") || why.contains("takes requests only with a key") => Ok(Some(why)),
+      Err(why) => Err(why),
+    }
+  };
+  if let Some(why) = refused(remote::send(("POST", &format!("{at}/check/0")), Some(b"")))? {
+    return Err(format!("{why}\nThis key may not record a check here, and nothing was run."));
+  }
+  if refused(remote::send(("POST", &format!("{at}/promote/0")), Some(b"")))?.is_none() {
+    return Err(format!(
+      "this key may pin and promote in {at} too (a supervisor's, or the server's own): a check runs the candidate's code, which can find a key this process holds, so it is made with a checker's key, which may record checks and nothing more. Nothing was run."
+    ));
+  }
+  Ok(())
+}
+
+/// Keep this process's memory and environment from the candidate's code, which runs as the same
+/// user: on Linux a process that is not dumpable has its `/proc` files owned by root, and is not
+/// traced by its own user (fifty-first round: a test read `NV_TOKEN` from the check's
+/// `/proc/<pid>/environ`). What runs is a new program, and dumpable again; the processes that
+/// started this one are not covered (`docs/server.md`).
+fn hidden_from_what_runs() {
+  // SAFETY: a flag on this process, with no pointer passed.
+  #[cfg(target_os = "linux")]
+  unsafe {
+    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+  }
 }
 
 fn check_in(dir: &Path, exe: &Path, at: &str, c: &Candidate, attempt: &str, n: &str) -> Result<Checked> {
@@ -300,17 +341,42 @@ fn cursor_file(root: &Path) -> PathBuf {
   root.join(crate::workspace::META).join("team-events")
 }
 
-/// The cursor is a number in one repository's events: noted with the repository, and taken for
-/// nothing in another (fiftieth round: a workspace pointed at another repository skipped that
-/// one's events up to the number). One noted before it named the repository is taken as this one's.
-fn cursor(root: &Path, at: &str) -> u64 {
+/// The cursor is a number in one repository's events, for one label: noted with the repository
+/// and the label, and taken for nothing in another (fiftieth round: a workspace pointed at another
+/// repository skipped that one's events up to the number; fifty-first: a follow as one label passed
+/// over what was said to another, and a follow as that one never had it). A line noted before it
+/// named the repository, or the label, is a follow's of every label, in this repository.
+fn cursor(root: &Path, at: &str, label: Option<&str>) -> u64 {
   let noted = std::fs::read_to_string(cursor_file(root)).unwrap_or_default();
-  let mut words = noted.split_whitespace();
-  let Some(seq) = words.next().and_then(|n| n.parse().ok()) else { return 0 };
-  match words.next() {
-    Some(repository) if repository != at => 0,
-    _ => seq,
-  }
+  noted
+    .lines()
+    .filter_map(|line| {
+      let mut words = line.split_whitespace();
+      let seq: u64 = words.next()?.parse().ok()?;
+      match (words.next(), words.next()) {
+        (Some(repository), _) if repository != at => None,
+        (_, Some(of)) => (Some(of) == Some(label.unwrap_or("-"))).then_some(seq),
+        _ => label.is_none().then_some(seq),
+      }
+    })
+    .next_back()
+    .unwrap_or(0)
+}
+
+/// The cursors noted, with this repository's for this label at `seq`.
+fn cursor_moved(root: &Path, at: &str, label: Option<&str>, seq: u64) -> Result<()> {
+  let noted = std::fs::read_to_string(cursor_file(root)).unwrap_or_default();
+  let of = label.unwrap_or("-");
+  let mut lines: Vec<String> = noted
+    .lines()
+    .filter(|line| {
+      let words: Vec<&str> = line.split_whitespace().collect();
+      words.len() == 3 && !(words[1] == at && words[2] == of)
+    })
+    .map(str::to_string)
+    .collect();
+  lines.push(format!("{seq} {at} {of}"));
+  crate::write_whole(&cursor_file(root), lines.join("\n") + "\n")
 }
 
 /// Take the events past this workspace's cursor into its inbox, in order: what is said to another
@@ -318,7 +384,7 @@ fn cursor(root: &Path, at: &str) -> u64 {
 /// the two gives an event again, with its number, never loses one. Run with the workspace held.
 pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<(usize, u64)> {
   let at = repository(url)?;
-  let mut after = cursor(root, &at);
+  let mut after = cursor(root, &at, label);
   let mut told = 0;
   loop {
     let (events, more) = events(url, after)?;
@@ -331,7 +397,7 @@ pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<(usize, u6
       checks::tell(root, &line(event))?;
       told += 1;
     }
-    crate::write_whole(&cursor_file(root), format!("{last} {at}\n"))?;
+    cursor_moved(root, &at, label, last)?;
     after = last;
     if !more {
       break;

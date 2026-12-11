@@ -1109,6 +1109,20 @@ fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
 /// was retiring, found its files gone, called it damaged, and exited 2 on a whole store. A copy
 /// taken away while it was read is not damage.
 #[test]
+fn verify_takes_a_tree_with_a_file_beside_a_directory_of_its_stem_for_whole() {
+  // Fifty-first round: a tree with `foo.rs` beside `foo/` had its ready copy taken for damaged,
+  // removed, and `verify` exited 2 on a store nobody had touched.
+  let dir = fresh("verify-file-beside-dir");
+  ok(
+    &dir,
+    "git init -q -b main g && mkdir -p g/src/foo && echo lib > g/src/foo.rs && echo bar > g/src/foo/bar.rs && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm i && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let (code, said) = code_of(&dir, "$NV verify store 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("was removed"), "{said}");
+}
+
+#[test]
 fn verify_beside_checkouts_takes_no_retired_tree_for_damage() {
   let dir = fresh("verify-beside-checkouts");
   ok(
@@ -3993,4 +4007,83 @@ fn a_restore_that_made_a_link_of_a_directory_is_finished_and_looks_at_links_not_
   ok(&dir, "rm -r d && ln -s ../outside d && $NV restore . before >/dev/null");
   assert_eq!(ok(&dir, "cat d/x/f"), "tracked");
   assert_eq!(ok(&root, "cat outside/x"), "not the workspace", "nothing beyond the link is touched");
+}
+
+#[test]
+fn a_walk_takes_a_directory_that_went_while_it_walked_as_gone() {
+  // Fifty-first round: a directory a build took away, or made a file, while a snapshot walked
+  // failed the snapshot ("cannot list ./b: No such file or directory"), and nothing was recorded.
+  let dir = workspace("walk-vanishing-directory");
+  for i in 0..20 {
+    std::fs::create_dir_all(dir.join(format!("b{i}/c"))).unwrap();
+    std::fs::write(dir.join(format!("b{i}/c/f")), "x").unwrap();
+  }
+  let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let churn = {
+    let (dir, stop) = (dir.clone(), stop.clone());
+    std::thread::spawn(move || {
+      while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        for i in 0..20 {
+          let b = dir.join(format!("b{i}"));
+          if b.is_dir() {
+            let _ = std::fs::remove_dir_all(&b);
+            let _ = std::fs::write(&b, "f");
+          } else {
+            let _ = std::fs::remove_file(&b);
+            let _ = std::fs::create_dir_all(b.join("c"));
+            let _ = std::fs::write(b.join("c/f"), "x");
+          }
+        }
+      }
+    })
+  };
+  let mut failed = None;
+  for _ in 0..150 {
+    let (code, said) = code_of(&dir, "$NV snapshot . 2>&1 >/dev/null && $NV status . 2>&1 >/dev/null");
+    if code != 0 {
+      failed = Some(said);
+      break;
+    }
+  }
+  stop.store(true, std::sync::atomic::Ordering::Relaxed);
+  churn.join().unwrap();
+  assert!(failed.is_none(), "{failed:?}");
+  // Once the files stand still, a walk records them as they are.
+  ok(&dir, "$NV snapshot . >/dev/null");
+  let again = ok(&dir, "$NV snapshot . 2>&1");
+  assert!(again.contains("nothing changed"), "{again}");
+}
+
+#[test]
+fn checkouts_at_once_from_one_store_each_get_their_tree() {
+  // Fifty-first round: whole checkouts at once of a few commits took each other's ready tree
+  // away while it was cloned, three times over, and failed ("taken away each time it was
+  // cloned"), leaving an empty directory.
+  let dir = fresh("checkouts-at-once");
+  ok(
+    &dir,
+    "git init -q -b main g && for c in 1 2 3 4 5 6; do for i in $(seq 1 150); do mkdir -p g/d$((i % 10)); echo \"$c $i\" > g/d$((i % 10))/f$i; done; git -C g add -A; git -C g -c user.name=t -c user.email=t@x commit -qm c$c; done && $NV import g store >/dev/null",
+  );
+  let revs: Vec<String> = ok(&dir, "git -C g rev-list HEAD").lines().map(str::to_string).collect();
+  let workers: Vec<_> = (0..4)
+    .map(|k| {
+      let (dir, revs) = (dir.clone(), revs.clone());
+      std::thread::spawn(move || {
+        let mut failed = Vec::new();
+        for i in 0..12 {
+          let rev = &revs[(k * 7 + i * 5) % revs.len()];
+          let (code, said) = code_of(
+            &dir,
+            &format!("out=$($NV checkout store {rev} co_{k}_{i} 2>&1); s=$?; echo \"$out\" | tail -2; rm -rf co_{k}_{i}; exit $s"),
+          );
+          if code != 0 || said.contains("taken away") {
+            failed.push(said);
+          }
+        }
+        failed
+      })
+    })
+    .collect();
+  let failed: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+  assert!(failed.is_empty(), "{failed:?}");
 }
