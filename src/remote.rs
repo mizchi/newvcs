@@ -311,6 +311,11 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
     let how = if crate::colocated::shared(&ws.root) {
       let amend = ws.base.is_some() && ws.base == workspace::settles_into(&ws.root);
       format!("`git add` them and `{}` complete that commit", workspace::git_settling_commit(ws, amend))
+    } else if workspace::settled_to_nothing(store, ws)?.is_some() {
+      // Settled to what the ref has, the commit is left with nothing in it: `git commit` has
+      // nothing to commit, and advising it again was a dead end (forty-second round).
+      "they are what the ref has, which leaves that commit with nothing in it: `nv commit <dir>` completes the settling and drops it, as a rebase drops a commit left empty (with `nv git`: `git rebase --continue`)"
+        .to_string()
     } else {
       "`nv commit <dir>` completes that commit (with `nv git`: `git add` them and `git rebase --continue`, or `git commit -m <message>`)"
         .to_string()

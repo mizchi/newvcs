@@ -529,6 +529,10 @@ fn run(args: &[String]) -> Result<()> {
         .or_else(|| store.read_ref(short))
         .or_else(|| store.read_ref(&format!("tags/{short}")))
         .or_else(|| store.read_ref(&format!("heads/{short}")))
+        .or_else(|| {
+          let oid = newvcs::unhex(named).and_then(|b| <[u8; 20]>::try_from(b).ok())?;
+          newvcs::git::by_git_id(&mut store, &oid)
+        })
         .ok_or_else(|| unknown_revision(&store, &args[2]))?;
       let commit = newvcs::git::peel(&mut store, found)?;
       let prefixes = args[4.min(args.len())..].iter().map(|p| p.trim_matches('/').as_bytes().to_vec()).collect();

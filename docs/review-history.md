@@ -5933,3 +5933,16 @@ work out of proportion to what was sent. What it found, and why it stands:
   `PUT objects/<id>` takes a body of any length, hashed as it streams (memory stayed under
   256 MB at 600 MB sent, and a body that is not its id is refused at its end): its cost is what
   is sent.
+
+Another wrote a random tester of many writers against the dev server, with a model of what each
+writer committed as its oracle, and ran 1,401 seeds, and 68 runs of writers pushing to one ref at
+once with commands killed at random and then finished. No writer's committed work was lost: every
+line of every push that was taken was on the ref at the end. It found two things, each fixed with a test that failed first:
+
+- **A commit a sync brought could not be checked out by its Git id.** `nv checkout <store> <40
+  digits>` said "unknown revision" until an `nv git` command had derived the Git ids of what the
+  sync brought. It now derives the ids of what the store's refs reach and has none yet, which
+  costs the commits with none.
+- **A conflict settled to the ref's version was advised `git commit`**, which has nothing to
+  commit there. It is now advised what completes the settling and drops the commit left empty:
+  `nv commit <dir>`, or `git rebase --continue`.

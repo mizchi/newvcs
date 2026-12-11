@@ -9607,3 +9607,47 @@ fn a_restore_does_not_take_the_workspace_off_a_commit_it_pushed() {
   assert!(said.contains("\nC\n") || said.contains("C\n"), "C stays in the ref's history: {said}");
   assert!(!root.join("w2").join("c").exists(), "the commit after it removed c, as asked: {said}");
 }
+
+/// Forty-second round: a conflict settled to what the ref has, in a workspace with no Git beside
+/// it. The commit the sync held the file out of is left with nothing in it, `git commit -m` has
+/// nothing to commit, and a push advised exactly that, again and again. The advice names what
+/// completes it: `nv commit <dir>`, or `git rebase --continue`, which drop the commit left empty.
+#[test]
+fn a_conflict_settled_to_the_refs_version_is_not_advised_a_commit_with_nothing_in_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("settled-to-theirs-advice");
+  assert_eq!(run("w1", "printf '1\\nA\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . A >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "printf '1\\nB\\n3\\n4\\n5\\n6\\n' > a.txt && $NV commit . B >/dev/null").0, 0);
+  let (code, said) = run("w2", "$NV sync .");
+  assert_ne!(code, 0, "the sync stops on the clash: {said}");
+  let (code, said) = run("w2", "printf '1\\nA\\n3\\n4\\n5\\n6\\n' > a.txt && $NV git add a.txt && $NV git commit -q -m settled");
+  assert_ne!(code, 0, "nothing to commit: {said}");
+  let (code, said) = run("w2", "$NV push .");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("git commit -m"), "a commit with nothing in it is not advised: {said}");
+  assert!(said.contains("git rebase --continue") && said.contains("nv commit"), "{said}");
+  // What it advises goes on.
+  let (code, said) = run("w2", "$NV git rebase --continue && $NV push .");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// A commit a sync brought is named by Git's id at once: `nv checkout <store> <40 digits>` did not
+/// find it until an `nv git` command had derived the ids (forty-second round).
+#[test]
+fn a_commit_a_sync_brought_is_checked_out_by_its_git_id() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("checkout-by-git-id-after-sync");
+  let (code, id) = run("w1", "echo more >> b.txt && $NV commit . more >/dev/null && $NV push . >/dev/null && $NV git rev-parse HEAD");
+  assert_eq!(code, 0, "{id}");
+  let id = id.trim();
+  assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+  let (code, said) = run("w2", &format!("$NV checkout .nv/store {id} ../co && cat ../co/b.txt"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("more"), "{said}");
+}
