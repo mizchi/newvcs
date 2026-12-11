@@ -1143,8 +1143,9 @@ fn verify_waits_for_a_record_being_appended() {
   );
   let said = sh_with(
     &dir,
-    "seg=a/.nv/store/objects.seg; tail -c +$(( $(stat -c %s $seg) + 1 )) b/.nv/store/objects.seg > rec \
-     && ( flock 9; head -c 20 rec >> $seg; sleep 1; tail -c +21 rec >> $seg ) 9>>$seg & sleep 0.3; $NV verify a/.nv/store; echo \"exit $?\"; wait",
+    // Perl for the lock and the size: macOS has neither `flock(1)` nor GNU `stat -c` (CI failed there).
+    "seg=a/.nv/store/objects.seg; tail -c +$(( $(wc -c < $seg) + 1 )) b/.nv/store/objects.seg > rec \
+     && perl -e 'use Fcntl qw(:flock); open(my $s, \">>\", $ARGV[0]) or die; flock($s, LOCK_EX) or die; open(my $r, \"<\", $ARGV[1]) or die; binmode $r; local $/; my $b = <$r>; syswrite($s, substr($b, 0, 20)); select(undef, undef, undef, 1); syswrite($s, substr($b, 20));' $seg rec & sleep 0.3; $NV verify a/.nv/store; echo \"exit $?\"; wait",
     "",
   );
   assert!(text(&said).contains("exit 0"), "{}", text(&said));
