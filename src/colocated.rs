@@ -2932,7 +2932,7 @@ pub fn publish_step(args: &[String]) -> i32 {
     let written = how != "these" && own_written(own);
     crate::limits::trace_step(&format!("written {written}, own there {}", own.exists()));
     if written && how == "some" {
-      staged_by_hooks_only_in_the_commit(dir, own, before, &made);
+      staged_by_hooks_only_in_the_commit(dir, own, before, &made, after.as_deref() == Some(made.as_str()));
     }
     if written && only_what_git_has(dir, own, &made) && std::fs::rename(own, dir.join(".git").join("index")).is_ok() {
       crate::limits::die_at("publish-step-index-written");
@@ -3045,8 +3045,9 @@ fn only_what_git_has(dir: &Path, own: &Path, made: &str) -> bool {
 /// the index Git made for the commit alone, and not into the one that is the index after it: as
 /// Git alone leaves it, the user's next commit would take what the hook added back out (tenth
 /// round). The paths the commit changed besides those nv gave it, where the index after it still
-/// has what the commit Git was on had, are brought up to the commit, in `own`.
-fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made: &str) {
+/// has what the commit Git was on had, are brought up to the commit, in `own`; and so are nv's own
+/// paths where a hook changed what was committed of them, while the commit is still HEAD.
+fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made: &str, still_head: bool) {
   let Ok(bytes) = std::fs::read(meta(dir, "git-publishing")) else { return };
   let noted: Vec<&[u8]> =
     bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default().split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
@@ -3055,18 +3056,32 @@ fn staged_by_hooks_only_in_the_commit(dir: &Path, own: &Path, before: &str, made
   else {
     return;
   };
-  let others: Vec<std::ffi::OsString> = changed
-    .stdout
-    .split(|&b| b == 0)
-    .filter(|path| !path.is_empty() && !noted.contains(path))
-    .map(|path| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.to_vec()))
-    .collect();
-  if others.is_empty() {
-    return;
+  let os = |path: &[u8]| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.to_vec());
+  let others: Vec<std::ffi::OsString> =
+    changed.stdout.split(|&b| b == 0).filter(|path| !path.is_empty() && !noted.contains(path)).map(os).collect();
+  // nv's own paths: Git's commit of some paths puts them in the index as the files are before the
+  // hooks run, and commits what the hooks staged of them in an index of its own. One that differs
+  // from the commit is one a hook changed and added again: the index takes the commit's, as after
+  // a `git commit` the person ran (forty-first round: it kept them as they were before the hook,
+  // and the next commit made with no hook took the hook's changes back out).
+  // Only while the commit is still where HEAD is: a post-commit hook that amended it made the
+  // commit from the index as Git left it, and that index is the one Git leaves (twenty-ninth round).
+  let mut up = Vec::new();
+  let noted: Vec<std::ffi::OsString> = if still_head { noted.iter().map(|path| os(path)).collect() } else { Vec::new() };
+  for some in noted.chunks(256) {
+    let Ok(differ) = looking(git(dir))
+      .env("GIT_INDEX_FILE", own)
+      .env("GIT_LITERAL_PATHSPECS", "1")
+      .args(["diff-index", "--cached", "--name-only", "-z", made, "--"])
+      .args(some)
+      .output()
+    else {
+      return;
+    };
+    up.extend(differ.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(os));
   }
   // The empty tree, where there was no commit.
   let was = if before == "-" { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { before };
-  let mut up = Vec::new();
   for some in others.chunks(256) {
     let Ok(differ) = looking(git(dir))
       .env("GIT_INDEX_FILE", own)
@@ -3547,7 +3562,7 @@ fn repair_under_left_lock(root: &Path) -> Result<()> {
     && own_written(&own)
     && {
       if how == "some" {
-        staged_by_hooks_only_in_the_commit(root, &own, before, &made);
+        staged_by_hooks_only_in_the_commit(root, &own, before, &made, git_head(root).1.as_deref() == Some(made.as_str()));
       }
       only_what_git_has(root, &own, &made) && std::fs::rename(&own, root.join(".git").join("index")).is_ok()
     }

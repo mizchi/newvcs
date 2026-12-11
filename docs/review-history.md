@@ -5885,3 +5885,27 @@ neither old nor new, and the watcher missed no write. Two findings:
   after the kill, where the restore had nothing to write, stayed as it was (recorded, in the
   state the restore keeps) and the restore said only that it was done. It now names each, and
   the state that has them (`a_restore_cut_short_names_what_it_leaves_as_it_is`).
+
+Another reviewer wrote a random tester beside Git with a twin of plain Git as its oracle: a
+person's Git (commits, amends, resets, switches, merges, rebases, cherry-picks and reverts left
+stopped and continued, stashes, moves and removals) and an agent's nv interleaved, nv's commands
+killed at 2 to 120 ms, with `core.fileMode=false`, `core.autocrlf=input` and hooks in some
+seeds. About 1,700 seeds and 120,000 steps: Git's commit ids, refs, index and files matched the
+twin's, `git fsck` was clean, no commit was lost, and every state nv named gave back its files.
+Findings:
+
+- **With something staged by the person, a pre-commit hook's changes were not in Git's index
+  after `nv commit`.** The commit is then one of some paths (`git commit --only`), and Git puts
+  those paths in the index as the files were before the hook, committing what the hook added
+  again from an index of its own. The commit and the files had the hook's formatting and the
+  index did not, so the next commit made without the hook took it back out. nv's own paths that
+  differ from the commit in the index Git leaves are now brought up to the commit, as after a
+  `git commit` the person ran
+  (`what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index`).
+- **The `nv checkout` that a refused restore offers writes a file's line endings as stored**,
+  where `restore` writes those it was recorded with under `core.autocrlf=input`. Which bytes a
+  file was recorded from is the workspace's note, and a checkout is of a store: written down
+  (`docs/limitations.md`).
+- Two differences under `core.autocrlf` (a commit refusing a file as staged in part, and `since`
+  listing a file a restore then wrote with the same bytes) were seen once each, after a kill,
+  and did not come again on rerunning the seed.

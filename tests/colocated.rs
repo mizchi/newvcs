@@ -3635,3 +3635,22 @@ fn a_removal_from_gits_index_is_not_a_write_the_watcher_missed() {
   assert_eq!(unrecorded, "", "nothing was written that no snapshot has");
   assert_eq!(status, "A .gitignore\nD b.txt");
 }
+
+/// Forty-first round: with something staged by the person, nv's commit is a partial one, and a
+/// pre-commit hook that formats what is staged and adds it again changed the commit and the files
+/// but not Git's index, which kept every committed file as it was before the hook: the next
+/// `git commit` that ran no hook took the formatting back out. The index ends up as the commit,
+/// as after a `git commit` the person ran.
+#[test]
+fn what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index() {
+  let dir = adopted("hook-restaged-some");
+  ok(
+    &dir,
+    "printf '#!/bin/sh\\nfor f in $(git diff --cached --name-only --diff-filter=AM); do sed -i \"s/[ \\t]*$//\" \"$f\"; git add \"$f\"; done\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+  );
+  ok(&dir, "printf 'x = 2   \\n' > x.py && git add x.py && printf 'y = 2   \\n' > y.py && $NV commit . agent >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:x.py HEAD:y.py"), "x = 2\ny = 2", "the hook formatted what was committed");
+  assert_eq!(ok(&dir, "git status --porcelain"), "", "the index is the commit, and so are the files");
+  // So a commit with no hook after it has nothing of the formatting to take back.
+  assert!(!sh(&dir, "git commit -q --no-verify -m later").status.success(), "nothing to commit");
+}

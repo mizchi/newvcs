@@ -187,6 +187,15 @@
   the rules changed (`core.autocrlf` set after it was written, with the
   file untouched) comes back as the rules are now, as Git's checkout
   writes it.
+- `nv checkout <store> <state> <dir>` writes each file as stored, as Git's
+  checkout would: a file recorded with line endings Git converts
+  (`core.autocrlf=input`, an `eol` or `text` rule) comes out with the
+  stored ones, where `restore` in the workspace writes the bytes it was
+  recorded from. Those bytes are in the store; which file they were is
+  the workspace's note (`.nv/as-written`), not the store's, and a checkout
+  is of a store. A restore refused because Git moved offers this checkout
+  as the way to a state's files; for such a file, its line endings are
+  the stored ones (forty-first round). Not done.
 - Beside Git: on a file system that folds case, a rename that changes only
   the case of a name (`git mv a.txt A.txt`) is not published (where case is
   not folded, as on Linux ext4, it is: checked again on this build).
