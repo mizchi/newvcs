@@ -457,6 +457,11 @@
   `git checkout` took 1.4 (on a Mac); on a Linux VM it now takes 580 to 610
   ms where Git takes 325 to 345 (mizchi/newvcs#34). With 100,000 small
   files the store's ready copies take 517 MB where `.git` is 16 MB.
+  Beside Git, on a 4-core Linux VM under load (forty-fourth round),
+  `restore . base` over 10,000 edited files of 20,000 took 1,675 ms, and
+  once 4,003, where `git checkout -- .` took 786 and 465; over 1,000, 420
+  ms against 86. Most of it is one `fdatasync` for each file written
+  ([safety](safety.md)), which Git does not make.
 - A checkout killed half-way leaves a directory that is not a workspace.
   The next checkout of the same commit into it finishes it; one of
   another commit, or one that finds a file there that is not the
@@ -1306,3 +1311,14 @@
   `log --stat -n 50` 30 ms where Git takes 12, `log -p` 215 ms to 128,
   `diff HEAD~300 --name-only` 52 ms to 23; `ls-tree -r` 17 ms to 12, and
   `status` the same). Where the time goes was not looked into yet.
+- Restoring a state that a restore kept does not always come back to
+  where it started: a tracked file a restore wrote back, under a
+  directory a `.gitignore` written since leaves out, is not removed by a
+  restore of the state kept before it, and stays, ignored and unseen by
+  `git status` (forty-fourth round). Nothing is lost; the file is left
+  over.
+- A clone of some directories killed in its first milliseconds, before it
+  made a workspace, is not finished by the next clone: that one refuses
+  and says to remove the directory, which holds nothing of anyone's.
+  `nv unlink` writes `nv.links` back in order, so a list that was not in
+  order shows as changed (forty-fourth round).

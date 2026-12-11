@@ -9756,3 +9756,143 @@ fn commits_with_a_link_are_made_again_one_by_one() {
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("x\ny\nz\n"), "{said}");
 }
+
+/// Found by the forty-fourth round: a view without `nv.links` on its disk linked a directory and
+/// committed, another writer linked one beside it and pushed, and the view's sync took the ref's
+/// `nv.links` for its own: its line was gone, and the directory it linked stayed on the ref with
+/// nothing to say where it came from. The two lists are merged line by line, by path.
+#[test]
+fn a_view_that_linked_keeps_its_line_when_another_writer_linked_too() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("view-link-merge");
+  let made = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) && mkdir -p v && echo v > v/f \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . linked >/dev/null && $NV push . >/dev/null \
+    && U=\"$(sed -n 's/^remote //p' .nv/workspace)\" && H=$(awk '/^head /{print $2}' .nv/workspace) && cd .. && $NV checkout \"$ST\" $H view v >/dev/null && $NV remote view \"$U\" main >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV link . v/mine /o/self >/dev/null && $NV commit . 'view: link mine' >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("w1", "$NV link . v/other /o/self >/dev/null && $NV commit . 'w1: link other' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV sync . >/dev/null && $NV push . >/dev/null && $NV links . | cut -f1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "v/lib\nv/mine\nv/other\n");
+  let (code, said) = run("w1", "$NV sync . >/dev/null && grep -v '^#' nv.links | cut -f1 && ls v");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "v/lib\nv/mine\nv/other\nf\nlib\nmine\nother\n");
+}
+
+/// Found by the forty-fourth round: the same with `nv links --update` in the view. Its files
+/// moved to the library's new commit, and the ref's `nv.links` still named the old one.
+#[test]
+fn a_view_that_followed_a_link_keeps_the_commit_it_followed_to() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("view-update-merge");
+  let made = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) && mkdir -p v && echo v > v/f \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . linked >/dev/null && $NV push . >/dev/null \
+    && U=\"$(sed -n 's/^remote //p' .nv/workspace)\" && H=$(awk '/^head /{print $2}' .nv/workspace) && cd .. && $NV checkout \"$ST\" $H view v >/dev/null && $NV remote view \"$U\" main >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  // The library moves on: its name goes to a commit whose a.txt has another line.
+  let moved = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && echo 7 >> a.txt && $NV commit . 'lib 2' >/dev/null \
+    && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) && $NV git rev-parse HEAD";
+  let (code, said) = run("w1", moved);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV links . --update >/dev/null && $NV commit . 'view: follow' >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("w1", "$NV link . v/other /o/self >/dev/null && $NV commit . 'w1: link other' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV sync . >/dev/null && $NV push . >/dev/null && $NV links .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.lines().all(|line| line.ends_with("as linked, up to date")), "{said}");
+  assert_eq!(said.lines().count(), 2, "{said}");
+}
+
+/// And where the two linked the same path differently, the view's sync is refused, with its line
+/// kept: `nv.links` is not on its disk to be settled.
+#[test]
+fn a_view_whose_link_clashes_is_refused_and_keeps_its_line() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("view-link-clash");
+  let made = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) && $NV name \"$ST\" /o/two $($NV git rev-parse HEAD) && mkdir -p v && echo v > v/f \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . linked >/dev/null && $NV push . >/dev/null \
+    && U=\"$(sed -n 's/^remote //p' .nv/workspace)\" && H=$(awk '/^head /{print $2}' .nv/workspace) && cd .. && $NV checkout \"$ST\" $H view v >/dev/null && $NV remote view \"$U\" main >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV link . v/mine /o/two >/dev/null && $NV commit . 'view: link mine' >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV link . v/mine /o/self >/dev/null && $NV commit . 'w1: link mine' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("view", "$NV sync .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv.links"), "{said}");
+  let (code, said) = run("view", "$NV links . | cut -f1,2");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("v/mine\t/o/two@"), "{said}");
+}
+
+/// Found by the forty-fourth round: a fork made its parent's two commits again as one, the
+/// first of them a link, then took the link back and removed the directory. The parent pushed
+/// its originals, and the fork's sync and push left the directory on the ref, its line gone from
+/// `nv.links`: the directory was the fork's own work on the ref, and its removal stands on it.
+#[test]
+fn a_fork_that_remade_a_link_and_removed_it_removes_it_from_the_ref() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("fork-remade-link");
+  let made = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . 'w1: link' >/dev/null && echo two >> b.txt \
+    && $NV commit . 'w1: two' >/dev/null && $NV fork . ../f >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("f", "$NV rebuild . 2 'f: both' >/dev/null && $NV unlink . v/lib >/dev/null && rm -r v && $NV commit . 'f: no lib' >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) =
+    run("w1", "$NV push . >/dev/null && echo three >> a.txt && $NV commit . 'w1: three' >/dev/null && $NV push . >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("f", "$NV sync . >/dev/null && $NV push . >/dev/null && ls");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "a.txt\nb.txt\n");
+  let (code, said) = run("w1", "$NV sync . >/dev/null && ls");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "a.txt\nb.txt\n");
+}
+
+/// The other way round: the parent made the two commits again as one and pushed it, and the
+/// fork, which holds the originals, took the link back.
+#[test]
+fn a_fork_that_took_back_a_link_its_parent_remade_removes_it_from_the_ref() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("parent-remade-link");
+  let made = "ST=\"$(cd \"$(sed -n 's/^store //p' .nv/workspace)\" && pwd)\" && $NV name \"$ST\" /o/self $($NV git rev-parse HEAD) \
+    && $NV link . v/lib /o/self >/dev/null && $NV commit . 'w1: link' >/dev/null && echo two >> b.txt \
+    && $NV commit . 'w1: two' >/dev/null && $NV fork . ../f >/dev/null && $NV rebuild . 2 'w1: both' >/dev/null && $NV push . >/dev/null";
+  let (code, said) = run("w1", made);
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run(
+    "f",
+    "$NV unlink . v/lib >/dev/null && rm -r v && $NV commit . 'f: no lib' >/dev/null && $NV sync . >/dev/null && $NV push . >/dev/null && ls",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "a.txt\nb.txt\n");
+  let (code, said) = run("w1", "$NV sync . >/dev/null && ls && cat b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "a.txt\nb.txt\nx\ntwo\n");
+}

@@ -306,6 +306,26 @@ fn a_restore_gives_back_the_line_endings_of_the_state_not_of_another_moment() {
   assert_eq!(bytes("w.txt"), "x\ny\n");
 }
 
+/// Found by the forty-fourth round: a file whose line endings alone changed since it was
+/// recorded is the same content to Git and to nv, and a restore that wrote over it said it kept
+/// what was on disk; given back, that state had the line endings of the recording before, and
+/// the CRLF the writer made were gone. The bytes are noted before the file is written over.
+#[test]
+fn a_restore_keeps_line_endings_it_writes_over() {
+  let dir = adopted("eol-kept");
+  let bytes = |file: &str| String::from_utf8_lossy(&std::fs::read(dir.join(file)).unwrap()).into_owned();
+  ok(
+    &dir,
+    "git config core.autocrlf input && printf 'a\\nb\\n' > f.txt && git add f.txt && git commit -qm f && $NV reconcile . >/dev/null",
+  );
+  ok(&dir, "printf 'a\\nb\\nc\\n' > f.txt && $NV snapshot . >/dev/null && printf 'a\\r\\nb\\r\\nc\\r\\n' > f.txt");
+  let said = ok(&dir, "$NV restore . base");
+  assert_eq!(bytes("f.txt"), "a\nb\n");
+  let kept = said.rsplit(' ').next().unwrap().to_string();
+  ok(&dir, &format!("$NV restore . {kept} >/dev/null"));
+  assert_eq!(bytes("f.txt"), "a\r\nb\r\nc\r\n", "what was on disk before the restore");
+}
+
 /// A file whose stored content has CRLF, under `core.autocrlf`: Git leaves CRLF in it as it is,
 /// since what it has of the file has CRLF already, and so does nv (seventeenth round, A8: nv took
 /// the CRLF out of what it recorded, and called the file changed once Git had put it back).

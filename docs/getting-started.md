@@ -554,6 +554,7 @@ Use a mark or a printed id when it matters which state you get.
 
 ## Where to go next
 
+- [Trying nv: the safe range](trial.md): what to keep a trial to, and `nv safe on`.
 - [Git](git.md): what `nv git` speaks, and `nv adopt` in full.
 - [Writers that change files all day](agents.md): the hook, the watcher,
   checkpoints, `nv publish`.

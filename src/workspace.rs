@@ -5646,6 +5646,38 @@ fn restore_noted(
     .filter(|path| path.rsplit(|&b| b == b'/').next().is_some_and(|name| name == b".gitignore"))
     .collect();
   ws.note(&rules)?;
+  // A file whose line endings alone changed since it was recorded is the same content, and no
+  // look records it; written over, the state kept would give back the endings of the recording
+  // before (forty-fourth round: CRLF a writer made came back LF). Its bytes are noted for the
+  // content it has, before anything is written. Only a file under a rule of line endings is read.
+  if !eols.none() {
+    let noted = as_written(ws);
+    let mut more: Vec<u8> = Vec::new();
+    for (path, _) in &changes {
+      let Some(known) = index.get(path).map(|known| known.entry) else { continue };
+      if link_on_the_way(&ws.root, path).is_some() {
+        continue;
+      }
+      let Some(stored) = store.get(&known.id)? else { continue };
+      if let Some(raw) = written_otherwise(store, ws, &mut eols, path, known, &stored)? {
+        let raw_id = object_id(Kind::Blob, &raw);
+        if noted.get(&(path.clone(), known.id)) != Some(&raw_id) {
+          store.put(Kind::Blob, &raw, Some(known.id))?;
+          more.extend(known.id.iter().chain(raw_id.iter()).chain(path.iter()).chain([&0u8]));
+        }
+      }
+    }
+    if !more.is_empty() {
+      // Named only once the bytes it names are in the store.
+      store.durable()?;
+      std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(as_written_note(ws))
+        .and_then(|mut file| crate::append_whole(&mut file, &more))
+        .map_err(|e| e.to_string())?;
+    }
+  }
   let as_written = as_written(ws);
   // What goes, goes first: after that no directory is taken away under the files written.
   let mut ways = Ways::default();

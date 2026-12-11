@@ -3395,8 +3395,10 @@ fn arrive_from(
     for _ in 0..still_mine {
       let Some(id) = at_id else { break };
       let commit = Commit::load(store, &id)?;
+      // A directory set whole too (forty-fourth round: a link one of them made, and a later one
+      // took back, stayed on the ref with its line gone from `nv.links`).
       for (path, entry) in &commit.changes {
-        if let Some(entry) = entry.filter(|e| !e.is_dir()) {
+        if let Some(entry) = *entry {
           versions.entry(path.clone()).or_default().push(entry);
         }
       }
@@ -3404,7 +3406,7 @@ fn arrive_from(
     }
     let mut own: Vec<Change> = Vec::new();
     for (path, their) in &theirs {
-      let Some(their) = their.filter(|e| !e.is_dir()) else { continue };
+      let Some(their) = *their else { continue };
       if !versions.get(path).is_some_and(|had| had.contains(&their)) {
         continue;
       }
@@ -3734,6 +3736,12 @@ fn arrive_from(
       if ((ours.contains(&0) || theirs.contains(&0)) && !driven) || how == crate::union::Merge::Binary {
         return Ok(None);
       }
+      // The list of links, line by line by path, where it is as nv writes it.
+      if path == crate::links::FILE.as_bytes()
+        && let Some(text) = crate::links::merged(&was, &ours, &theirs)
+      {
+        return Ok(Some((text, true, mode)));
+      }
       let (text, clean) = crate::drivers::merge_file_marked(&ws_root, path, &was, &ours, &theirs)?;
       Ok(Some((text, clean, mode)))
     };
@@ -3781,6 +3789,9 @@ fn arrive_from(
             Some((text, true, mode)) => {
               merged_published.insert(path.clone(), Entry { mode, id: store.put(Kind::Blob, &text, Some(ours.id))? });
             }
+            // Left with both versions, a file is settled on disk: one outside the view is not
+            // there to settle, and leaving it would drop this workspace's side of it.
+            Some(_) if !in_view(&ws.prefixes, path, false) => clash.push(name(path)),
             Some(_) => {
               given.insert(path.clone(), length_now(path));
               unsettled.insert(path.clone());

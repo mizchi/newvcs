@@ -5,6 +5,7 @@ The [README](../README.md) says what nv is, and [CONTRIBUTING](../CONTRIBUTING.m
 | Document | What is in it |
 | --- | --- |
 | [Getting started](getting-started.md) | a walk through for a newcomer: build, import or adopt, edit and commit, push and sync from two workspaces, a clash, going back |
+| [Trying nv: the safe range](trial.md) | what has gone round after round of review with nothing lost, how to keep a trial to it (`nv safe on`), and what is outside it |
 | [Git](git.md) | what `nv git` speaks, and sharing a directory with a Git repository (`nv adopt`) |
 | [Writers that change files all day](agents.md) | recording as an agent writes: the hook, the watcher, checkpoints |
 | [Architecture](architecture.md) | diagrams of the parts and the code; the model (commits as changes, trees per directory, the store, workspaces); recording, pushing and catching up; one namespace and linked directories; why these choices |

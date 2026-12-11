@@ -6010,3 +6010,36 @@ or is written down:
 
 Cases 175 to 181 had been written and never added to the list the check runs; they are now, and
 pass.
+
+## The forty-fourth round
+
+Two random testers with oracles of their own, on c1af1ca. One drove writers on a server with
+views, links, forks, `rebuild`, kills and five writers at once, and checked a fresh clone of
+the ref after every push (582 seeds, 142,833 commands, 6,436 kills). The other kept an adopted
+repository beside a twin driven by plain Git, with line-ending rules, filters, hooks and a
+watcher, and compared everything after each step (800 seeds, 71,401 steps, 1,582 kills of nv
+and 207 of Git).
+
+- **A view's sync dropped its own lines of `nv.links`.** A view without `nv.links` on its disk
+  linked a directory (or followed one with `links --update`) and committed; another writer
+  linked one beside it. The two lists were merged as text, the neighbouring lines clashed, and
+  a file left with both versions outside the view was simply dropped from the view's commit:
+  the directory stayed on the ref with no line, or the line named the old commit. `nv.links` is
+  now merged line by line, by path; and a file outside the view that cannot be merged refuses
+  the sync, its side kept.
+- **A fork lost a removal of a linked directory.** A fork made its parent's commits again as
+  one (or the parent did, and pushed), then took the link back; the sync took the directory on
+  the ref for someone else's and kept it. A directory set whole that one of the workspace's own
+  commits had, as the ref has it, is the workspace's own work now, as a file was since the
+  forty-third round.
+- **A restore kept a file's line endings in name only.** Under `core.autocrlf=input`, a file
+  whose line endings alone changed is the same content, and no look records it; the restore
+  wrote over it, said it kept what was on disk, and the state given back had LF. The bytes are
+  now noted before the file is written over.
+- **The safe range** ([trying nv](trial.md)): `nv safe on`, or `NV_SAFE=1`, refuses views,
+  links and a fork of commits not pushed, where these rounds still find losses, before
+  anything is written.
+- What stands, in [limitations](limitations.md) and `TODO.md`: a restore over 10,000 files
+  takes about twice Git's time and more under load, one `fdatasync` a file; a restore round
+  trip can leave an ignored file behind; a view's clone killed in its first milliseconds is
+  not finished by the next; four wordings.

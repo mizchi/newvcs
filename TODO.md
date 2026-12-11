@@ -1,5 +1,16 @@
 # TODO
 
+## From the forty-fourth round
+
+- [ ] Wording: an `nv commit` beside Git that loses to a slow `git commit` of a person's ends
+  "Git's index is as it was:" with nothing after the colon.
+- [ ] Wording: a settling `nv commit <dir>` killed after it committed, run again, says "a
+  commit needs a message" where nothing is left to commit; a clone killed after it printed
+  its result, run again, says the directory "is not an empty directory", though it is a
+  whole workspace.
+- [ ] `before-sync` undoes the catching-up of a push that had nothing to push, where the
+  documentation says a push leaves no sync to undo.
+
 ## From the seventeenth round
 
 - [ ] Directories left empty: nv removed them where Git leaves them, in two runs of a random

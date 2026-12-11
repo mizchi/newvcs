@@ -189,6 +189,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
         Take in where Git went, now (any command that needs to does it anyway)
   nv shell-init
         A shell function that sends `git` to `nv git` inside a workspace
+  nv safe [on|off]
+        Keep to the safe range, for this user: views, links, and a fork of
+        commits not pushed are refused. NV_SAFE=1 or 0 says it for one command
   nv name <store> /<owner>/<repo> <rev>
         Give a commit a repository's name in the store, or move the name
   nv names <store>
@@ -414,6 +417,46 @@ fn warn_outside(ws: &Workspace) {
   }
 }
 
+/// Where the safe range is on, the commands outside it are refused here, before anything is
+/// opened for writing (`newvcs::safe`).
+fn outside_the_safe_range(args: &[String]) -> Result<()> {
+  let given = |i: usize| args.get(i).map(String::as_str);
+  let view = |from: usize| args.iter().skip(from).any(|a| !a.starts_with("--"));
+  match given(0) {
+    Some("link") => newvcs::safe::refuse("`nv link`"),
+    Some("unlink") => newvcs::safe::refuse("`nv unlink`"),
+    Some("links") if args.iter().any(|a| a == "--update") => newvcs::safe::refuse("`nv links --update`"),
+    Some("clone") if view(4) => newvcs::safe::refuse("a clone of some directories of the tree (a view)"),
+    Some("checkout") if view(4) => newvcs::safe::refuse("a checkout of some directories of the tree (a view)"),
+    Some(command @ ("commit" | "sync" | "push" | "publish" | "rebuild" | "restore")) => {
+      let Some(dir) = given(1) else { return Ok(()) };
+      if newvcs::safe::on()? && Workspace::open(Path::new(dir)).is_ok_and(|ws| !ws.prefixes.is_empty()) {
+        return newvcs::safe::refuse(&format!("`nv {command}` in a workspace of some directories of the tree (a view)"));
+      }
+      Ok(())
+    }
+    // Commits not pushed would be the fork's and the parent's both, and either could make them
+    // again: the forty-fourth round lost a removal that way.
+    Some("fork") => {
+      let Some(dir) = given(1) else { return Ok(()) };
+      if !newvcs::safe::on()? {
+        return Ok(());
+      }
+      let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
+      let mut store = Store::open(&ws.store)?;
+      let pending = workspace::pending(&mut store, &ws)?.len();
+      if pending > 0 {
+        return newvcs::safe::refuse(&format!(
+          "a fork of a workspace with {} not pushed (push them first, then fork)",
+          counted(pending, "commit")
+        ));
+      }
+      Ok(())
+    }
+    _ => Ok(()),
+  }
+}
+
 fn run(args: &[String]) -> Result<()> {
   let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(|| USAGE.to_string());
   let started = *STARTED.get_or_init(Instant::now);
@@ -430,6 +473,7 @@ fn run(args: &[String]) -> Result<()> {
       Look::Everywhere
     }
   };
+  outside_the_safe_range(args)?;
   match arg(0)? {
     "import" => {
       let mut store = Store::create(Path::new(arg(2)?))?;
@@ -1982,6 +2026,15 @@ fn run(args: &[String]) -> Result<()> {
     "adopt" if args.get(2).is_some_and(|a| a == "--undo") => println!("{}", newvcs::colocated::unadopt(Path::new(arg(1)?))?),
     "adopt" => println!("{}", newvcs::colocated::adopt(Path::new(arg(1)?))?),
     "shell-init" => print!("{}", newvcs::colocated::SHELL_INIT),
+    "safe" => {
+      let to = match args.get(1).map(String::as_str) {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("`nv safe` takes on or off, not `{other}`: nothing was changed")),
+      };
+      println!("{}", if newvcs::safe::set(to)? { "on" } else { "off" });
+    }
     "name" => {
       let mut store = Store::open(Path::new(arg(1)?))?;
       let commit = store.resolve(arg(3)?).ok_or_else(|| format!("unknown revision `{}`", args[3]))?;
@@ -2356,6 +2409,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("check", 1, 1, &[]),
   ("reconcile", 1, 1, &[]),
   ("shell-init", 0, 0, &[]),
+  ("safe", 0, 1, &[]),
   ("name", 3, 3, &[]),
   ("names", 1, 1, &[]),
   ("link", 3, 4, &[]),

@@ -110,6 +110,37 @@ fn written(links: &[Link]) -> Vec<u8> {
   text.into_bytes()
 }
 
+/// Three lists of links merged line by line, by the path each line is for: a line both sides
+/// changed differently is the one clash. `None` where any of the three is not as nv writes the
+/// list (a hand-edited file is merged as text) or where a line clashes. Two writers that linked
+/// directories beside each other changed neighbouring lines, which a merge of text takes for
+/// one change (forty-fourth round: in a view, where the file is not on disk to be settled, the
+/// workspace's line was dropped).
+pub(crate) fn merged(was: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+  let list = |bytes: &[u8]| -> Option<std::collections::BTreeMap<String, Link>> {
+    if bytes.is_empty() {
+      return Some(Default::default());
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let links = parsed(text);
+    (written(&links) == bytes).then(|| links.into_iter().map(|link| (link.path.clone(), link)).collect())
+  };
+  let (was, ours, theirs) = (list(was)?, list(ours)?, list(theirs)?);
+  let paths: std::collections::BTreeSet<&String> = was.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+  let mut out = Vec::new();
+  for path in paths {
+    let (w, o, t) = (was.get(path), ours.get(path), theirs.get(path));
+    let kept = match () {
+      _ if o == t => o,
+      _ if o == w => t,
+      _ if t == w => o,
+      _ => return None,
+    };
+    out.extend(kept.cloned());
+  }
+  Some(written(&out))
+}
+
 /// The repository the directory at `path` was linked from, by the links file of the tree `root`.
 pub fn source_at(store: &mut Store, root: Id, path: &[u8]) -> Result<Option<String>> {
   let Some(file) = lookup(store, root, FILE.as_bytes())?.filter(|e| !e.is_dir()) else {
