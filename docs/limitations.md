@@ -866,7 +866,9 @@
   window of microseconds, is still written through.
 - What comes out of such an exchange waits under `.nv/writing` until it
   is kept. A command killed in between leaves it there, and the next
-  command moves it to `.nv/aside` and says so; nothing removes it
+  command moves it to `.nv/aside` and says so, unless the store already
+  has its content (the killed command's own file, or what it recorded
+  before writing over it); nothing removes it
   (sixty-first round: the next command swept it away with the rest of
   the killed command's files). There it has a name made of the command
   and the file's name, not the path it was at. What comes out and is not

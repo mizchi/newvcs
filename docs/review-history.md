@@ -6961,9 +6961,9 @@ server, on a local server.
   - **Work lost inside the range.** A fork went back to a state its parent recorded before the
     fork (by a mark, by `~N` or by its id), below what the parent had pushed since, and the
     fork's next commit took the parent's pushed line off the ref. The fork's copied log counted
-    the parent's states and commits as the fork's own. A restore now takes only what the fork
-    recorded after the fork as its own
-    (`a_fork_does_not_go_back_below_what_its_parent_pushed`).
+    the parent's commits as the fork's own, and went below them as the parent may. What the
+    parent pushed is now the floor a fork's restore stays above; what the parent made and did not
+    push is still the fork's history (`a_fork_does_not_go_back_below_what_its_parent_pushed`).
   - A sync refusing a merge Git made of the ref's commits advised `git reset --keep`, which
     `nv git` refuses with no Git beside it. It names `nv git reset --hard` there.
   - A merge of the ref's commits after a reset below them, a `--flatten` the server refuses, and
@@ -6987,7 +6987,7 @@ server, on a local server.
   565,500 commands, about 20,000 kills, 53,200 restores and 42,700 checkouts.
   - **Work lost inside the range.** What a restore exchanged out of a path waited under
     `.nv/writing`, and when the restore was killed there the next command swept it away. It is
-    moved to `.nv/aside` and named
+    moved to `.nv/aside` and named, where the store does not have its content
     (`a_save_swapped_out_by_a_restore_that_stopped_is_not_removed`).
   - **Work lost inside the range.** A save made while a sync or `nv git merge` wrote both
     versions of a file was put over (`a_save_made_while_a_merge_writes_both_versions_is_kept`).

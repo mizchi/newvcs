@@ -1112,7 +1112,8 @@ thread_local! {
 /// While it is held, what is set aside and looked at is removed only when it is let go of, after
 /// the files are written: removed one by one between the writes, each removal went into what the
 /// next file's sync waited for, and a restore of 2,000 files took 11% longer. Left behind by a
-/// kill, they are under `.nv/writing`, which the next command clears.
+/// kill, they are under `.nv/writing`, which the next command clears of what the store has
+/// (`rescue_aside`).
 pub(crate) struct SetAside(());
 
 impl SetAside {
@@ -1302,7 +1303,18 @@ pub(crate) fn set_aside_kept(
       if looked.is_some_and(|looked| looked.mode == mode && looked.id == id) {
         None
       } else {
-        Some(Entry { mode, id: store.put(Kind::Blob, &bytes, looked.map(|looked| looked.id))? })
+        // Stored now, and in a state only when the command records one: until then it goes by a
+        // name the next command keeps whatever the store has, should this one be killed first.
+        // Only what a writer put at the path in the window is renamed: one file in a race.
+        let kept = Some(Entry { mode, id: store.put(Kind::Blob, &bytes, looked.map(|looked| looked.id))? });
+        if let Some(name) = aside.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix(ASIDE_PREFIX)) {
+          let pending = aside.with_file_name(format!("{KEPT_PREFIX}{name}"));
+          if std::fs::rename(aside, &pending).is_ok() {
+            LEFT_ASIDE.with(|left| left.borrow_mut().push(pending));
+            return Ok(kept);
+          }
+        }
+        kept
       }
     }
     None => None,
@@ -1342,6 +1354,10 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
 /// What names a file under `.nv/writing` that is, or once swapped in is, what stood at a path of
 /// the tree: a writer's, and never removed unread (`rescue_aside`).
 const ASIDE_PREFIX: &str = "s";
+
+/// What names a file under `.nv/writing` that was set aside, differed from what the command looked
+/// at, and is stored but not yet in a state: kept by the next command whatever the store has.
+const KEPT_PREFIX: &str = "k";
 
 /// `writing_name`, the name starting with `prefix`.
 fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
@@ -1440,10 +1456,30 @@ fn rescue_aside(dir: &Path) {
   let Some(to) = aside_dir(dir) else { return };
   let tag = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
   let mut moved = Vec::new();
+  // The store is opened only where something was left.
+  let mut store: Option<Option<Store>> = None;
   for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
     let name = entry.file_name();
-    if !name.to_string_lossy().starts_with(ASIDE_PREFIX) {
+    let name_said = name.to_string_lossy();
+    if !name_said.starts_with(ASIDE_PREFIX) && !name_said.starts_with(KEPT_PREFIX) {
       continue;
+    }
+    // Set aside and not differing from anything the store has: the stopped command's own file,
+    // not yet swapped in, or what stood at the path and was recorded before it was written over
+    // (a writer's save the command took out and did not look at is in no state, and is kept).
+    if name_said.starts_with(ASIDE_PREFIX) {
+      let store = store.get_or_insert_with(|| {
+        let root = dir.parent()?.parent()?.parent()?;
+        Store::open(&Workspace::open(root).ok()?.store).ok()
+      });
+      let known = std::fs::symlink_metadata(entry.path())
+        .ok()
+        .filter(|meta| meta.is_file() || meta.file_type().is_symlink())
+        .and_then(|meta| read_content(&entry.path(), &meta).ok())
+        .is_some_and(|(_, bytes)| store.as_ref().is_some_and(|store| store.contains(&object_id(Kind::Blob, &bytes))));
+      if known {
+        continue;
+      }
     }
     let _ = std::fs::create_dir_all(&to);
     let at = to.join(format!("{tag}-{}", name.to_string_lossy()));
@@ -5990,15 +6026,17 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
   // from) does not have what came in between, and its files here would be those changes undone:
   // the next commit would publish the undoing of somebody else's work.
   if let Some(base) = ws.base {
-    // A fork's log is its parent's up to the fork: what the parent committed and recorded there
-    // is the parent's, not the fork's to go back below (sixty-first round: a fork went back to a
-    // mark its parent made before a commit it pushed, and the fork's next push took the commit's
-    // work off the ref). Where the fork was made is its own.
-    let mut logged = ws.operations();
-    let since = logged.iter().rposition(|(_, what, _)| what == "fork").unwrap_or(0);
-    logged.drain(..since);
+    let logged = ws.operations();
     let made: std::collections::HashSet<&str> =
       logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
+    // A fork's log is its parent's up to the fork. What the parent made there and pushed is on the
+    // ref as the parent's work, not the fork's to go back below: the floor is found through the
+    // commits the fork made itself (sixty-first round: a fork went back to a mark its parent made
+    // before a commit it pushed, and the fork's next push took the commit's work off the ref).
+    // What the parent made and did not push is the fork's history as much as the parent's.
+    let forked_at = logged.iter().rposition(|(_, what, _)| what == "fork").unwrap_or(0);
+    let made_here: std::collections::HashSet<&str> =
+      logged[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
     // Where the workspace is, and back from there through the commits it made itself.
     let mut stands_on = std::collections::HashSet::from([base]);
     let mut at = base;
@@ -6012,7 +6050,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     // there would take that push back (fifty-fourth round).
     let mut floor = ws.pushed;
     for _ in 0..65536 {
-      let Some(id) = floor.filter(|id| made.contains(hex(id).as_str())) else { break };
+      let Some(id) = floor.filter(|id| made_here.contains(hex(id).as_str())) else { break };
       floor = Commit::parents_of(store, &id)?.first().copied();
     }
     while made.contains(hex(&at).as_str()) && Some(at) != floor {
