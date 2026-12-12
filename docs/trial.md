@@ -151,6 +151,13 @@ Git beside it took away what a writer put at a path between their look and their
 saved as editors save, a file made, a link, a change of mode. Beside Git, a sync merged an edit
 Git was told to leave alone and took the flag off, so the next commit published it. All are
 fixed, files are now exchanged with what is at the path, and the sixtieth is not counted as clean.
+The sixty-first lost work in new windows of the same kind. A fork went back to a state its
+parent recorded before the fork, below what the parent had pushed since, and its next commit took
+the parent's line off the ref. Beside Git, a sync that wrote both versions of a file renamed over
+an editor's save, and one during which Git switched branches moved the new branch to the ref. And
+what a restore exchanged out of a path was swept away when the restore was killed. All are
+fixed, what is exchanged out and not kept is moved to `.nv/aside`, and the sixty-first is not
+counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

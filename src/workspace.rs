@@ -1257,7 +1257,7 @@ pub(crate) fn unplace_setting_aside(root: &Path, path: &[u8]) -> (bool, Option<P
     Ok(meta) if !meta.is_dir() => {}
     _ => return (unplace(root, path), None),
   }
-  let aside = writing_name(root, &dest);
+  let aside = writing_name_as(root, &dest, ASIDE_PREFIX);
   if std::fs::rename(&dest, &aside).is_err() {
     return (unplace(root, path), None);
   }
@@ -1281,8 +1281,19 @@ pub(crate) fn set_aside_kept(
     (Some(meta), Some((_, Some(mark)))) => same_but_renamed(moment_in(meta), mark),
     _ => false,
   };
+  // What is no file and no link (a pipe, say) is not opened, and what may not be read is not
+  // taken for nothing: neither is removed, both are kept as they are (sixty-first round: a pipe
+  // put at the path in the window had the restore wait on it for ever; a file it could not read
+  // was removed, and the restore said nothing).
   let found = match meta {
-    Some(meta) if !meta.is_dir() && !unchanged => read_content(aside, &meta).ok(),
+    Some(meta) if !meta.is_dir() && !unchanged => {
+      let readable = (meta.is_file() || meta.file_type().is_symlink()).then(|| read_content(aside, &meta).ok()).flatten();
+      if readable.is_none() {
+        keep_unread(aside);
+        return Ok(None);
+      }
+      readable
+    }
     _ => None,
   };
   let kept = match found {
@@ -1300,6 +1311,22 @@ pub(crate) fn set_aside_kept(
   Ok(kept)
 }
 
+/// Move what was taken out of a path and cannot be read to `.nv/aside`, and say where.
+fn keep_unread(aside: &Path) {
+  let Some(to) = aside.parent().and_then(aside_dir) else { return };
+  let _ = std::fs::create_dir_all(&to);
+  let tag = aside.parent().and_then(|dir| dir.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+  let name = format!("{tag}-{}", aside.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+  let at = to.join(name);
+  match std::fs::rename(aside, &at) {
+    Ok(()) => eprintln!(
+      "nv: what was put at a path while nv wrote there is no file it can read (a pipe, or one it may not read): it is kept as it was, at {}. Nothing removes it",
+      at.display()
+    ),
+    Err(e) => eprintln!("nv: what was put at a path while nv wrote there cannot be read, and is left at {}: {e}", aside.display()),
+  }
+}
+
 /// A name for a file of the tree while it is made, on the file system the tree is on, so that it
 /// is put in place by a rename. In a workspace it is under `.nv/writing`, in a directory of each
 /// thread's own (one directory for all made a checkout's threads queue for it): never in the
@@ -1308,6 +1335,16 @@ pub(crate) fn set_aside_kept(
 /// bytes, was left in the tree by a kill, and wrote over an untracked file of that name). Outside
 /// a workspace, a short name beside the file, made only where nothing is.
 fn writing_name(root: &Path, dest: &Path) -> PathBuf {
+  let prefix = if SWAPPING.with(std::cell::Cell::get) { ASIDE_PREFIX } else { "" };
+  writing_name_as(root, dest, prefix)
+}
+
+/// What names a file under `.nv/writing` that is, or once swapped in is, what stood at a path of
+/// the tree: a writer's, and never removed unread (`rescue_aside`).
+const ASIDE_PREFIX: &str = "s";
+
+/// `writing_name`, the name starting with `prefix`.
+fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
   static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
   static THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
   thread_local! {
@@ -1339,6 +1376,7 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
           let name = entry.file_name().to_string_lossy().into_owned();
           let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
           if owner.is_some_and(process_gone) {
+            rescue_aside(&entry.path());
             let _ = std::fs::remove_dir_all(entry.path());
           }
         }
@@ -1347,6 +1385,7 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
       // what this thread wrote and put in place. Then nothing is there but what this thread
       // makes, and a name is not asked after before each file (a look for each of 2,000 files).
       let dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      rescue_aside(&dir);
       let _ = std::fs::remove_dir_all(&dir);
       let _ = std::fs::create_dir_all(&dir);
       Some(dir)
@@ -1359,7 +1398,7 @@ fn writing_name(root: &Path, dest: &Path) -> PathBuf {
   loop {
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = match &dir {
-      Some(dir) => return dir.join(n.to_string()),
+      Some(dir) => return dir.join(format!("{prefix}{n}")),
       None => dest.with_file_name(format!(".nv-{pid}-{n}")),
     };
     if std::fs::symlink_metadata(&name).is_err() {
@@ -1383,6 +1422,43 @@ pub(crate) fn clear_meta_once(meta: &Path) {
       }
     }
   });
+}
+
+/// Where what a swap took out of a path is kept when nothing could read it, or a command stopped
+/// before it was kept in a state: `.nv/aside`, which nothing removes.
+fn aside_dir(writing_dir: &Path) -> Option<PathBuf> {
+  // `<workspace>/.nv/writing/<pid>-<thread>`
+  Some(writing_dir.parent()?.parent()?.join("aside"))
+}
+
+/// Move what a swap took out of the workspace's paths, left in a directory of `.nv/writing` by a
+/// command that stopped before it kept it (killed, out of space, out of time), to `.nv/aside`,
+/// and say so: it may be a writer's save and is in no state (sixty-first round: the next command
+/// removed it with the rest of what the stopped one left). A file of this kind not yet swapped
+/// in is the stopped command's own, and moved too: which of the two it is, nothing says.
+fn rescue_aside(dir: &Path) {
+  let Some(to) = aside_dir(dir) else { return };
+  let tag = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+  let mut moved = Vec::new();
+  for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    let name = entry.file_name();
+    if !name.to_string_lossy().starts_with(ASIDE_PREFIX) {
+      continue;
+    }
+    let _ = std::fs::create_dir_all(&to);
+    let at = to.join(format!("{tag}-{}", name.to_string_lossy()));
+    if std::fs::rename(entry.path(), &at).is_ok() {
+      moved.push(at);
+    }
+  }
+  if !moved.is_empty() {
+    eprintln!(
+      "nv: a command that stopped while it wrote files here had taken {} out of their paths and not yet kept them: they may be what a writer put there, and are kept, unread, in {} ({}). Nothing removes them",
+      if moved.len() == 1 { "one".to_string() } else { format!("{}", moved.len()) },
+      to.display(),
+      moved.iter().filter_map(|at| at.file_name()).map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ")
+    );
+  }
 }
 
 /// Whether the process of that number is another than this one and is not there any more: what
@@ -2833,6 +2909,13 @@ pub(crate) fn forget_modes(root: &Path) {
 /// `mode` itself, unless the executable bit is not to be trusted (`modes`), when a file keeps
 /// the mode it is known with, and one that is not known as a file is not executable.
 fn as_git_mode(mode: u32, known: Option<u32>, modes: bool) -> u32 {
+  // A file Git once wrote as 100664 is 100644 to Git now, and its file, not executable, is no
+  // change of mode (sixty-first round: every clone of such a tree said the file had changed, and
+  // the next commit published a mode nobody changed). The tree keeps the mode it has: its Git id
+  // is the one Git gave it.
+  if mode == 0o100644 && known == Some(0o100664) {
+    return 0o100664;
+  }
   if modes || mode == MODE_LINK {
     return mode;
   }
@@ -4804,7 +4887,7 @@ fn read_again_under_new_attributes(store: &mut Store, ws: &Workspace, found: &[D
       None => None,
     };
     let bytes = eols.to_store_at(&path, &bytes, committed).unwrap_or(bytes);
-    if mode != entry.mode || object_id(Kind::Blob, &bytes) != entry.id {
+    if !crate::manifest::same_mode(mode, entry.mode) || object_id(Kind::Blob, &bytes) != entry.id {
       again.push((path, Some((mode, bytes)), Some(entry)));
     }
   }
@@ -5907,7 +5990,13 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
   // from) does not have what came in between, and its files here would be those changes undone:
   // the next commit would publish the undoing of somebody else's work.
   if let Some(base) = ws.base {
-    let logged = ws.operations();
+    // A fork's log is its parent's up to the fork: what the parent committed and recorded there
+    // is the parent's, not the fork's to go back below (sixty-first round: a fork went back to a
+    // mark its parent made before a commit it pushed, and the fork's next push took the commit's
+    // work off the ref). Where the fork was made is its own.
+    let mut logged = ws.operations();
+    let since = logged.iter().rposition(|(_, what, _)| what == "fork").unwrap_or(0);
+    logged.drain(..since);
     let made: std::collections::HashSet<&str> =
       logged.iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.as_str()).collect();
     // Where the workspace is, and back from there through the commits it made itself.
@@ -6263,7 +6352,8 @@ fn restore_noted_as(
       };
       let is = |entry: Entry| {
         std::fs::symlink_metadata(&link).is_ok_and(|meta| {
-          read_content(&link, &meta).is_ok_and(|(mode, bytes)| mode == entry.mode && object_id(Kind::Blob, &bytes) == entry.id)
+          read_content(&link, &meta)
+            .is_ok_and(|(mode, bytes)| crate::manifest::same_mode(mode, entry.mode) && object_id(Kind::Blob, &bytes) == entry.id)
         })
       };
       // Finishing one cut short, the link the state gone to has there is one the restore wrote
@@ -6348,7 +6438,8 @@ fn restore_noted_as(
     // An untracked file that is, byte for byte, what would be written is not lost by writing it.
     let same = !unreadable
       && entry.is_some_and(|entry| {
-        read_content(&full, &meta).is_ok_and(|(mode, bytes)| mode == entry.mode && object_id(Kind::Blob, &bytes) == entry.id)
+        read_content(&full, &meta)
+          .is_ok_and(|(mode, bytes)| crate::manifest::same_mode(mode, entry.mode) && object_id(Kind::Blob, &bytes) == entry.id)
       });
     // Finishing one cut short, a file the state gone from has nothing of was not there when the
     // restore began (it was refused then, before its note): it is one the restore wrote, edited
@@ -6751,6 +6842,7 @@ fn restore_noted_as(
           swapping(|| place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways))
         };
         displaced = aside;
+        crate::limits::die_at("restore-swapped");
         match result {
           Ok(indexed) => {
             placed.add(path.clone(), indexed);
@@ -6830,7 +6922,11 @@ fn restore_noted_as(
     {
       let id = object_id(Kind::Blob, &bytes);
       let before = last_kept.or_else(|| index.get(&path).map(|known| known.entry.id));
-      if before != Some(id) {
+      // The file held is the one looked at, and as it was then, though another was renamed over
+      // its name since: nothing reached it, and a state of it on top of the one that keeps what
+      // was renamed in would name the older bytes (sixty-first round: the restore named that
+      // state as what was on disk, and going there gave back the version before the save).
+      if before != Some(id) && looked.map(|looked| looked.id) != Some(id) {
         let mode = file.metadata().map_or(0o100644, |meta| if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 });
         let id = store.put(Kind::Blob, &bytes, before)?;
         let on = done.kept.or(went_from).or(ws.head);
@@ -9102,7 +9198,7 @@ fn on_disk_is(store: &mut Store, ws: &Workspace, eols: &mut Eols, path: &[u8], e
   let Ok(disk) = content_at(&ws.root, path) else { return Ok(false) };
   Ok(match (disk, entry) {
     (None, None) => true,
-    (Some((mode, bytes)), Some((want, id))) if mode == want => {
+    (Some((mode, bytes)), Some((want, id))) if crate::manifest::same_mode(mode, want) => {
       object_id(Kind::Blob, &bytes) == id
         || converted(store, eols, path, Entry { mode: want, id })?.is_some_and(|written| *written == bytes)
     }
@@ -9228,10 +9324,6 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         if let Some(parent) = file.parent() {
           std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        // A link there makes way: the bytes go into a file of this name, never where it leads.
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
-          let _ = std::fs::remove_file(&file);
-        }
         // With the line endings a checkout of the file has, as Git writes the file it leaves with
         // both versions (twenty-ninth round: under `eol=crlf` it was written with LF).
         let bytes = match converted(store, &mut eols, path, *entry)? {
@@ -9239,7 +9331,20 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
           None => blob(store, &entry.id)?,
         };
         let mode = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        write_text(&ws.root, &file, bytes.as_slice(), Some(mode))?;
+        if resuming {
+          // A link there makes way: the bytes go into a file of this name, never where it leads.
+          if std::fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file()) {
+            let _ = std::fs::remove_file(&file);
+          }
+          write_text(&ws.root, &file, bytes.as_slice(), Some(mode))?;
+        } else {
+          // Swapped in, as a file the move writes whole is: what was put at the path since the
+          // look, a link among it, comes out and is kept (sixty-first round: a save made while a
+          // merge wrote a file with both versions was in no file and no state).
+          let (written, aside) = swapping(|| write_text(&ws.root, &file, bytes.as_slice(), Some(mode)));
+          displaced.extend(aside);
+          written?;
+        }
       }
       Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
@@ -9354,7 +9459,9 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   // A file gone from the disk that the commit gone to does not have either is not in the way, nor
   // one staged as the commit has it that is that on disk too.
   let already = |path: &Vec<u8>, new: &Option<Content>, entry: &Option<Entry>| match (new, entry) {
-    (Some((mode, bytes)), Some(entry)) => staged.contains(path) && *mode == entry.mode && object_id(Kind::Blob, bytes) == entry.id,
+    (Some((mode, bytes)), Some(entry)) => {
+      staged.contains(path) && crate::manifest::same_mode(*mode, entry.mode) && object_id(Kind::Blob, bytes) == entry.id
+    }
     _ => false,
   };
   // A file whose directory is a file now is not gone, to Git: its look fails with ENOTDIR, not

@@ -200,7 +200,10 @@ The watcher uses the `notify` crate: 26.8 s to build from clean where it
 was 21.9 s, 218 KB more in the stripped binary.
 
 Not done: nothing searches the snapshots for the one that broke a test,
-`~N` counts states in the workspace's own log (not across forks), a
+`~N` counts back from where the workspace stands, and in a fork that
+goes on into the states its parent recorded before the fork (they are the
+fork's history too; a restore to one is still refused below what the
+parent pushed), a
 watcher does not come back after a restart of the machine until something
 asks for it, and it has been run at length on macOS only.
 

@@ -1159,6 +1159,29 @@ fn verify_takes_a_tree_with_a_file_beside_a_directory_of_its_stem_for_whole() {
   assert!(!said.contains("was removed"), "{said}");
 }
 
+/// A file of mode 100664, which Git once wrote and still reads as 100644, is not a change where
+/// its file is not executable: `git status` of the same tree is clean, and a commit of another
+/// file leaves it as it was (sixty-first round: every clone said `M f`, and the next commit
+/// published a mode change nobody made). Made executable, it is one.
+#[test]
+fn a_file_of_mode_100664_is_unchanged_until_it_is_made_executable() {
+  let dir = fresh("mode-100664");
+  ok(
+    &dir,
+    "git init -q -b main g && cd g && A=$(echo a | git hash-object -w --stdin) && F=$(echo tgt | git hash-object -w --stdin) && T=$(perl -e 'print \"100644 a.txt\\0\", pack(\"H*\", $ARGV[0]), \"100664 f\\0\", pack(\"H*\", $ARGV[1])' $A $F | git hash-object -w -t tree --literally --stdin) && git update-ref refs/heads/main $(git -c user.name=t -c user.email=t@x commit-tree $T -m i) && cd .. && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let said = ok(&dir.join("w"), "$NV status . 2>&1; $NV git diff");
+  assert!(!said.lines().any(|l| l.ends_with(" f") || l.contains("mode")), "{said}");
+  let said = ok(
+    &dir.join("w"),
+    "echo edited > a.txt && $NV commit . 'edit a' >/dev/null && $NV git show --format= --name-only HEAD && $NV git ls-tree HEAD f",
+  );
+  assert_eq!(said.lines().next(), Some("a.txt"), "{said}");
+  assert!(said.lines().last().is_some_and(|l| l.starts_with("100664 ")), "{said}");
+  let said = ok(&dir.join("w"), "chmod +x f && $NV status . 2>&1");
+  assert!(said.lines().any(|l| l.ends_with(" f")), "{said}");
+}
+
 #[test]
 fn verify_beside_checkouts_takes_no_retired_tree_for_damage() {
   let dir = fresh("verify-beside-checkouts");
@@ -4566,6 +4589,83 @@ fn a_change_to_the_users_patterns_is_a_reason_to_look_with_no_git_beside() {
   }
   let _ = std::fs::remove_file(&patterns);
   let _ = std::fs::remove_file(&config);
+}
+
+/// Sixty-first round: a save renamed over the path while a restore wrote there was swapped out,
+/// under `.nv/writing`, and the restore stopped before it kept it (killed; out of space, or of
+/// time, is the same). The next command cleared what the stopped one left, the save with it, and
+/// finishing the restore as it said to lost it for good. It is moved aside and named, and never
+/// removed.
+#[test]
+fn a_save_swapped_out_by_a_restore_that_stopped_is_not_removed() {
+  let dir = workspace("restore-swapped-killed");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let (_, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_DIE_AT=restore-swapped $NV restore . base >/dev/null 2>&1) & sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && wait; NV_NO_WATCH=1 $NV snapshot . 2>&1; NV_NO_WATCH=1 $NV restore . base 2>&1; grep -rl SAVED .nv/aside",
+  );
+  assert!(said.contains(".nv/aside"), "the save was removed: {said}");
+  assert!(said.lines().last().is_some_and(|l| l.contains(".nv/aside/")), "the save is not under .nv/aside: {said}");
+}
+
+/// Sixty-first round: a pipe put at the path while a restore wrote there was swapped out, and the
+/// restore opened it to read it, and waited for ever holding the workspace. It is not opened: it is
+/// moved aside, as it was, and the restore goes on.
+#[test]
+fn a_pipe_put_at_the_path_while_a_restore_writes_does_not_stop_it() {
+  let dir = workspace("restore-pipe-window");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let (code, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing timeout 20 $NV restore . base > ../pipe.out 2>&1; echo restore=$? >> ../pipe.out) & sleep 1 && rm a.txt && mkfifo a.txt && wait; cat ../pipe.out; cat a.txt; find .nv/aside -type p | wc -l",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("restore=0"), "{said}");
+  let lines: Vec<&str> = said.lines().collect();
+  assert_eq!(lines[lines.len() - 2..], ["a1", "1"], "{said}");
+}
+
+/// Sixty-first round: a restore kept a save renamed over the path in its window, in one state, and
+/// then the file it had held open, as it was looked at, in another on top: it named that one as
+/// what was on disk, and going there gave back the version from before the save.
+#[test]
+fn a_restore_names_the_state_that_has_what_was_saved_in_its_window() {
+  let dir = workspace("restore-names-save");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let said = ok(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base > ../named.out 2>&1) & sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && wait; cat ../named.out",
+  );
+  let kept = said.split("kept as ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_default();
+  assert_eq!(kept.len(), 64, "{said}");
+  assert_eq!(ok(&dir, &format!("NV_NO_WATCH=1 $NV restore . {kept} >/dev/null 2>&1; cat a.txt")), "SAVED", "{said}");
+}
+
+/// Sixty-first round: with no Git beside it, `nv git merge` wrote the file it left with both
+/// versions over a save made after it looked, renamed in or written in place, and the save was in
+/// no file and no state. It is swapped in, and what comes out is kept.
+#[test]
+fn a_save_made_while_a_merge_writes_both_versions_is_kept() {
+  for how in ["rename", "inplace"] {
+    let dir = fresh(&format!("merge-window-{how}"));
+    ok(
+      &dir,
+      "$NV git init -q -b main . && printf 'one\nmid\n' > f && echo k > k && $NV git add -A && $NV git commit -q -m first && $NV git checkout -q -b other && printf 'two-other\nmid\n' > f && $NV git commit -q -am other && $NV git checkout -q main && printf 'two-main\nmid\n' > f && $NV git commit -q -am main",
+    );
+    let save = if how == "rename" { "printf 'SAVED\\nmid\\n' > .f.tmp && mv -f .f.tmp f" } else { "printf 'SAVED\\nmid\\n' > f" };
+    let (_, said) = code_of(
+      &dir,
+      &format!(
+        "(NV_NO_WATCH=1 NV_PAUSE_AT=git-move-placing $NV git merge other > ../m.out 2>&1) & sleep 1 && {save} && wait; cat ../m.out"
+      ),
+    );
+    let log = ok(&dir, "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{64\\}' | sort -u");
+    let found = log.lines().any(|id| {
+      let (_, said) = code_of(&dir, &format!("$NV checkout .nv/store {id} ../s-{id} >/dev/null 2>&1 && cat ../s-{id}/f; rm -rf ../s-{id}"));
+      said.contains("SAVED")
+    });
+    assert!(found, "{how}: the save is in no state: {said}");
+  }
 }
 
 /// Fifty-ninth round: a write that reached a file after the restore last looked at it, and before

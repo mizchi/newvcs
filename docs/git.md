@@ -724,7 +724,11 @@ There Git is Git:
   the other one was left unread. nv's own look at the files reads the same exclude files,
   `core.autocrlf` and `core.fileMode` (where it is false, a file's
   executable bit is not a change, and a new file is not executable, as
-  Git has it). What nv records of a file is the file: one Git stores
+  Git has it). A tree from Git may hold a file of mode `100664`, which
+  older Git wrote and Git still reads as `100644`: nv reads it the same
+  way, so such a file is not a change until it is made executable, and
+  its mode is kept as it was in what nv writes back (sixty-first round:
+  every such file was listed as changed). What nv records of a file is the file: one Git stores
   through a clean filter (a token replaced, outputs stripped) is recorded
   with the bytes on disk, and going back to a state gives them back. Where
   a filter may be configured (a `[filter` section in the repository's, the

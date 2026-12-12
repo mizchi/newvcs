@@ -765,7 +765,7 @@ impl Repo {
   /// again for its first CRLF).
   fn reads_as(&self, path: &[u8], entry: Entry, eols: &mut Option<crate::eol::Eols>) -> bool {
     match on_disk_as_is(&self.ws.root, path) {
-      Some((mode, bytes)) if mode == entry.mode => {
+      Some((mode, bytes)) if crate::manifest::same_mode(mode, entry.mode) => {
         let stored = match mode {
           MODE_LINK => None,
           _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir)).to_store_at(
@@ -1405,7 +1405,7 @@ impl Repo {
       let same = match (&new, in_index) {
         (Some((mode, bytes)), Some(entry)) => {
           let staged_here = staged.get(&path) == Some(&Some(entry));
-          if *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id {
+          if crate::manifest::same_mode(*mode, entry.mode) && crate::store::object_id(Kind::Blob, bytes) == entry.id {
             // As staged, by its content under the rules as they are: Git's index takes the file's
             // stat data anew, and a rule changed later does not make it modified (thirtieth
             // round: nv read it again under the changed rule, and `commit -a` stored other bytes).
@@ -4980,7 +4980,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
         read_as.insert(moved.clone(), known);
         repo.noted_now.borrow_mut().insert(moved.clone());
       } else if let Some((mode, bytes)) = on_disk_as_is(&repo.ws.root, &moved)
-        && mode == entry.mode
+        && crate::manifest::same_mode(mode, entry.mode)
       {
         let stored = match mode {
           MODE_LINK => None,

@@ -3515,9 +3515,16 @@ fn arrive_from(
         }
         if theirs_seen.contains(&id) {
           let subject = workspace::subject_of(&Commit::load(store, own)?.rest);
+          let before = crate::git::git_id_of(store, &parents[0]).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(&parents[0]));
+          // With no Git beside it, `nv git` answers, and it does not speak `--keep` (sixty-first
+          // round: the way out it named was refused); its `--hard` keeps what was on disk as a state.
+          let undo = if crate::colocated::shared(&ws.root) {
+            format!("`git reset --keep {before}`")
+          } else {
+            format!("`nv git reset --hard {before}`, which keeps what is on disk as a state first")
+          };
           return Err(format!(
-            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge (`git reset --keep {}`), then `nv sync`.",
-            crate::git::git_id_of(store, &parents[0]).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(&parents[0]))
+            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge ({undo}), then `nv sync`."
           ));
         }
         todo.extend(Commit::parents_of(store, &id)?);

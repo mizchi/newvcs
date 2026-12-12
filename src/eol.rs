@@ -269,7 +269,8 @@ impl FromIndex {
       Some(entry) => (*entry)?,
       None => index.get(&path)?.entry,
     };
-    if entry.mode != 0o100644 && entry.mode != 0o100755 {
+    // 100664, a mode Git once wrote, is a file to Git as well.
+    if !matches!(entry.mode, 0o100644 | 0o100755 | 0o100664) {
       return None;
     }
     self.blob(&entry.id)

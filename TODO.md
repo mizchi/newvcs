@@ -1,5 +1,22 @@
 # TODO
 
+## From the sixty-first round
+
+- [ ] Server: a push's cost follows how many distinct directories its paths are in. 50,000 paths
+  spread over 800,000 directories held another repository's requests 8 to 16 s. And 32 read-only
+  `since` calls at once held others 12 to 20 s. Neither should hold a repository nobody wrote.
+- [ ] Server: a check's "again" from another checker was taken after the recorder's key was taken
+  back. It should be refused as the recorder's own would be.
+- [ ] Between writers: after `nv git reset --soft` or `--hard` below synced commits, a later
+  `nv git merge` of the ref's commits is taken as this workspace's own work and its push can put
+  back what the ref removed (the safe range refuses the reset's restore, not the merge). The
+  push's advice names `--flatten`, which the server refuses for such a ref.
+- [ ] `nv team scope` given `refs/heads/main` makes a ref of that name, and `./main` is taken as
+  a name; a path named twice is counted twice.
+- [ ] What a killed command left in `.nv/aside` has the file's name but not its path, and no
+  command lists it.
+- [ ] Not reproduced: a save in the window of `nv git rm` or `nv git mv` with no Git beside them.
+
 ## From the sixtieth round
 
 - [ ] Server: a union push of 1,000 paths 500 directories deep holds the server 11 to 13 s

@@ -19,6 +19,12 @@ pub const MODE_LINK: u32 = 0o120000;
 /// only others may run is not executable to Git (fifty-third round: one of mode 0655 was recorded
 /// as 100755, and the commit's Git id was not the one Git gives the same files).
 pub const OWNER_RUNS: u32 = 0o100;
+/// Whether a file found on disk with `disk` as its mode is one recorded as `recorded`: the same,
+/// or 100664, a mode Git once wrote and reads as 100644, for a file not executable (sixty-first
+/// round: such a file was taken for changed by every clone).
+pub fn same_mode(disk: u32, recorded: u32) -> bool {
+  disk == recorded || (disk == 0o100644 && recorded == 0o100664)
+}
 /// A commit of another repository: a submodule. Its id is Git's, zero-padded.
 pub const MODE_GITLINK: u32 = 0o160000;
 

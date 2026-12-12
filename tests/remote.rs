@@ -6703,6 +6703,28 @@ fn beside_git_a_branch_switched_to_during_a_sync_is_not_moved() {
   assert!(said.trim_end().ends_with("theirs\ntheirs"), "main was not brought along after: {said}");
 }
 
+/// A fork goes back to no state its parent recorded below what the parent pushed: that work is
+/// on the ref, the parent's, and the fork's next commit would take it off unsaid (sixty-first
+/// round: a mark, `~2`, the parent's id of a state, each gone back to in the fork, and the next
+/// push took the parent's pushed line off the ref). The fork's own states it goes back to.
+#[test]
+fn a_fork_does_not_go_back_below_what_its_parent_pushed() {
+  for to in ["m0", "~2"] {
+    let Some((root, url)) = shared_file("fork-go-back") else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && echo p0 > p.txt && $NV snapshot . >/dev/null && $NV mark . m0 >/dev/null && echo LP >> a.txt && $NV commit . 'P adds LP' >/dev/null && $NV push . >/dev/null 2>&1 && cd .. && $NV fork p f >/dev/null && cd f && $NV restore . '{to}' 2>&1; echo restore=$?; grep -c LP a.txt; echo f1 > f.txt && $NV snapshot . >/dev/null && $NV mark . own >/dev/null && echo f2 > f.txt && $NV restore . own >/dev/null 2>&1; echo own=$?; cat f.txt"
+      ),
+    );
+    assert_eq!(code, 0, "{to}: {said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(said.contains("restore=") && !said.contains("restore=0"), "{to}: the parent's pushed work was gone back below: {said}");
+    assert_eq!(lines.get(lines.len().wrapping_sub(3)).copied(), Some("1"), "{to}: {said}");
+    assert!(said.trim_end().ends_with("own=0\nf1"), "{to}: the fork's own state was not gone back to: {said}");
+  }
+}
+
 /// Beside Git, an edit of a file Git is told to leave as it is (`assume-unchanged`,
 /// `skip-worktree`) is one Git does not see and nv does not commit. A sync over it where the ref
 /// changed the file is refused, as `git pull` refuses it; a push that lands and catches up keeps

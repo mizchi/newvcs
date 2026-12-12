@@ -6948,3 +6948,64 @@ server, on a local server.
 Counted towards three clean rounds: not this one. Work was lost by a branch made at the ref's
 commits, by a restore after a reset below another's push, and by restores, syncs and `nv git`
 commands under a writer that saved by renaming.
+
+## The sixty-first round
+
+Kept to the safe range, on 93e08af, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Many writers on a local server**, against a model of the lines each writer added: 251 seeds
+  and 1,243 writers, about 94,600 commands, 1,887 kills (and 230 just after the server
+  answered, 369 dropped connections), 8,607 pushes and 5,085 syncs; and 14 runs of writers at
+  once (about 39,000 commands, 1,419 kills).
+  - **Work lost inside the range.** A fork went back to a state its parent recorded before the
+    fork (by a mark, by `~N` or by its id), below what the parent had pushed since, and the
+    fork's next commit took the parent's pushed line off the ref. The fork's copied log counted
+    the parent's states and commits as the fork's own. A restore now takes only what the fork
+    recorded after the fork as its own
+    (`a_fork_does_not_go_back_below_what_its_parent_pushed`).
+  - A sync refusing a merge Git made of the ref's commits advised `git reset --keep`, which
+    `nv git` refuses with no Git beside it. It names `nv git reset --hard` there.
+  - A merge of the ref's commits after a reset below them, a `--flatten` the server refuses, and
+    the spelling of `nv team scope`: written down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory: 50 seeds and 2,756 steps, 1,071 nv and 726
+  Git commands, 110 saves and Git commands in the windows of paused commands, about 34 kills.
+  - **Work lost inside the range.** A sync that wrote both versions of a file, or merged it
+    cleanly, renamed its file over an editor's save made meanwhile
+    (`a_file_renamed_over_the_path_while_a_sync_writes_both_versions_is_kept`).
+  - **A wrong commit published.** A `git commit` made while a sync wrote left the ref's paths as
+    edits of the workspace's, and the next `nv commit` took them back
+    (`beside_git_a_git_commit_during_a_sync_does_not_make_the_refs_change_the_workspaces`).
+  - **Work lost inside the range.** A `git switch` to another branch while a sync wrote had that
+    branch moved to the ref. A sync that finds Git on another branch than the one the workspace
+    publishes from does not bring Git along
+    (`beside_git_a_branch_switched_to_during_a_sync_is_not_moved`).
+  - A restore wrote through a directory made a link between two of its files
+    (`a_directory_made_a_link_while_a_restore_writes_its_files_is_not_written_through`); a link
+    made in the microseconds between its look and its write still is (`limitations.md`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: 667 seeds, about
+  565,500 commands, about 20,000 kills, 53,200 restores and 42,700 checkouts.
+  - **Work lost inside the range.** What a restore exchanged out of a path waited under
+    `.nv/writing`, and when the restore was killed there the next command swept it away. It is
+    moved to `.nv/aside` and named
+    (`a_save_swapped_out_by_a_restore_that_stopped_is_not_removed`).
+  - **Work lost inside the range.** A save made while a sync or `nv git merge` wrote both
+    versions of a file was put over (`a_save_made_while_a_merge_writes_both_versions_is_kept`).
+  - A file nv could not read when it came out of an exchange was removed; a pipe there was
+    opened, and the restore waited for ever
+    (`a_pipe_put_at_the_path_while_a_restore_writes_does_not_stop_it`). Both are moved aside as
+    they are.
+  - A restore named the state of a file it held unchanged rather than the one with what was
+    saved in its window (`a_restore_names_the_state_that_has_what_was_saved_in_its_window`).
+- **The server, given its address and nothing else**: about 21,000 requests to about 300
+  repositories. Nothing lost and no repository reaching another's.
+  - A file of mode `100664` in a tree from Git, which Git reads as `100644`, was a change in
+    every workspace that had it
+    (`a_file_of_mode_100664_is_unchanged_until_it_is_made_executable`).
+  - A push over 800,000 distinct directories, and 32 read-only `since` calls at once, held other
+    repositories for seconds; a check's "again" was taken from another checker after the
+    recorder's key was taken back: written down in `TODO.md`.
+
+Counted towards three clean rounds: not this one. Work was lost by a fork going back below its
+parent's push, by a sync renaming over a save and moving a branch Git had switched to, and by
+saves a killed restore had set aside.

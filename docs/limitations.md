@@ -864,6 +864,16 @@
   place (sixty-first round: a directory made a link between two files was
   written through); a link made between that look and the exchange, a
   window of microseconds, is still written through.
+- What comes out of such an exchange waits under `.nv/writing` until it
+  is kept. A command killed in between leaves it there, and the next
+  command moves it to `.nv/aside` and says so; nothing removes it
+  (sixty-first round: the next command swept it away with the rest of
+  the killed command's files). There it has a name made of the command
+  and the file's name, not the path it was at. What comes out and is not
+  a file or a link (a pipe, a socket), or is a file nv may not read, is
+  moved to `.nv/aside` as it is, unread and in no state, and the command
+  says where (sixty-first round: a pipe there was opened and the restore
+  waited for ever; an unreadable file was removed).
 - A look at the files is not one moment. A file removed, or made a
   directory, while a snapshot looks is taken as gone; one the look found
   both as a file and as a directory with files in it is looked at again,
