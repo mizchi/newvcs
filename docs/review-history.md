@@ -6436,3 +6436,55 @@ promotion of candidates (#98), on a local server.
     (`a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished`).
 
 Counted towards three clean rounds: not this one. Work was lost beside Git inside the range.
+
+## The fifty-third round
+
+Kept to the safe range, on d600bfc, with the same three random testers and the adversary of the
+promotion of candidates (#98), on a local server.
+
+- **Beside Git**, against Git in a twin directory: 128 seeds, about 16,300 nv commands and
+  16,900 Git commands, 1,381 kills of nv and 212 of Git, 13,101 comparisons of the twins. The
+  watcher was not run.
+  - **Work lost inside the range.** A file Git stopped tracking was kept once, when nv
+    followed Git; a second write to it, reported by the hook, was recorded nowhere, and a
+    `git switch -f` took it. The fifty-second round had written this down as a limit. Every
+    reported write to such a file is now kept as a state of its own, never published, and the
+    hook tells the session where (`every_reported_write_to_a_file_git_took_away_is_kept`,
+    `docs/git.md`).
+  - What was kept was said to come back with `nv restore`, which refuses it. The message names
+    `nv checkout`, which writes it out.
+- **Many writers on a local server**, against a model of what each writer committed: about 316
+  seeds of 3 to 7 writers, at least 57,724 commands, 4,139 kills, 6,096 pushes, 6,320 syncs,
+  5,637 restores, 332 forks and 445 checkouts of a shared store, and 1,688 answers to pushes
+  dropped after they landed. No committed line was lost.
+  - A mark made while a clash with uncommitted work was on disk, restored after the settling,
+    put the sync's markers back as uncommitted changes, and the next sync merged them as text,
+    markers within markers. Files a restore puts back with a sync's markers are unsettled
+    again whichever commit the restore stands on
+    (`a_restore_that_puts_both_versions_back_on_the_same_commit_holds_the_sync`).
+  - A commit a workspace had not pushed was published by a checkout of the same store;
+    `restore pushed` set it aside as what the ref did not have, and the next sync brought it
+    back as somebody else's change. `restore pushed` asks the server which of the workspace's
+    own commits the ref has first
+    (`restore_pushed_keeps_what_another_workspace_on_the_store_published`, `docs/safety.md`).
+- **The promotion of candidates**, against its model: 32 seeds, about 12,470 requests, 4,299 nv
+  commands, 441 kills, 237 candidates pinned, 296 checks and 55 promotions; and 10 seeds of
+  grants and revocations across repositories, 4,936 requests. Main never moved but as the
+  model said. Outside the safe range, since promotion is not part of it:
+  - The candidate's commands were given the checker's whole environment, a key kept under
+    another name included. They are given `PATH`, the language, the time zone and `TERM`, and
+    a home of their own.
+  - Two checks at once, run by root, both ran the candidates' code as `nobody`, and one could
+    write over the other's tree and pass it. Each runs as a user of its own, in a tree and a
+    home no other user may enter (`docs/server.md`).
+  - A candidate promoted before its policy was retired took new checks once the policy was
+    approved again. A promoted candidate takes none
+    (`a promoted candidate takes no check after, retired policy or not`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: about 70 seeds and
+  16 of killed restores, about 35,900 commands and 1,860 kills; 14 seeds of watcher kills
+  (about 280); 37 seeds on a full disk; 280 kills of checkouts and forks. Nothing was lost.
+  - A file only others may execute (0655) was recorded as 100755; Git looks at the owner's bit
+    alone, and the commit's Git id was not Git's. nv reads the owner's bit
+    (`a_file_only_others_may_execute_is_not_executable_as_git_sees_it`, case 06).
+
+Counted towards three clean rounds: not this one. Work was lost beside Git inside the range.

@@ -89,17 +89,24 @@ work beside Git: a file Git took away and a writer wrote again before nv followe
 state, and a reset took it. It found a checkout that amended a ref's first commit and could not
 push again, a restore cut short that could not be finished over a name that is not UTF-8, and a
 check run by root whose candidate could read the checker's key. All are fixed, and the
-fifty-second is not counted as clean.
+fifty-second is not counted as clean. The fifty-third lost work beside Git again: a second
+reported write to a file Git had stopped tracking was in no state, and a switch took it. It
+found a restore that put a sync's markers back without holding the next sync, `restore pushed`
+setting aside a commit another workspace on the store had published, a file only others may
+run recorded as executable, and checks whose candidates were given the checker's environment
+or could write over each other's tree. All are fixed, and the fifty-third is not counted as
+clean.
 
 Inside the range, the last random testers ran, among others:
 
-- beside Git, against plain Git in a twin directory: about 141 seed runs, 16,130 nv commands,
-  314,294 Git invocations, 1,564 kills of nv and 299 of Git (the fifty-second round);
-- snapshots, restores, checkouts and forks: 132 seeds, 73,250 commands, 2,411 kills and 2,534
-  groups of commands at once;
-- many writers on one server: about 204 seeds, 77,900 commands, 6,045 kills and 4,727 pushes;
-- the promotion of candidates: 39 runs and about 26,135 requests against a model, 1,071 kills,
-  1,174 candidates and 419 promotions.
+- beside Git, against plain Git in a twin directory: 128 seeds, about 16,300 nv commands and
+  16,900 Git commands, 1,381 kills of nv and 212 of Git (the fifty-third round);
+- snapshots, restores, checkouts and forks: about 86 seeds, 35,900 commands and 1,860 kills,
+  with 280 kills of the watcher and a full disk;
+- many writers on one server: about 316 seeds, at least 57,724 commands, 4,139 kills and 6,096
+  pushes;
+- the promotion of candidates: 32 seeds and about 12,470 requests against a model, 441 kills,
+  237 candidates and 55 promotions.
 
 ## Keep Git as where the work lives
 
