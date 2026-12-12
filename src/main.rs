@@ -299,6 +299,9 @@ fn claude_hook() -> Option<()> {
   if let Some(why) = refused {
     told.push(format!("nv did not record this write in {}: {why}", root.display()));
   }
+  // A write to a file Git does not track any more is kept aside, not published: the session is
+  // told where (fifty-third round: said on stderr only, which a hook that succeeds shows nobody).
+  told.extend(newvcs::colocated::kept_said());
   if !told.is_empty() {
     let context = told.join("\n");
     println!("{}", serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }));

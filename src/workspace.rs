@@ -4293,6 +4293,11 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
   let rules = (look == Look::Everywhere || unnoted || rules_outside_changed(ws)).then(|| rules_outside(ws));
   // What was reported up to here is what this look takes in; what is reported after it stays.
   let seen = reported_so_far(ws)?;
+  // A write reported to a file Git does not track any more is left out of the look, as Git
+  // leaves it out: it is kept aside first, or it would be in no state (fifty-third round).
+  if !arriving {
+    crate::colocated::keep_reported_untracked(store, ws, &ws.recorded())?;
+  }
   // A look is not one moment: a directory made a file and back while it walked can be found as
   // both, a file and files below it, which no tree holds. Looked at again, a few times; then
   // refused, recording nothing (fifty-first round: a build's churn failed the snapshot with "a

@@ -827,9 +827,13 @@ There Git is Git:
   a writer wrote it again before nv followed, and the next `git reset
   --hard` or `git switch -f` writes over it. nv keeps it, as a state of
   its own on the one the workspace stands on, never published, and says
-  so with the state's id (fifty-second round: it was in no state, and a
-  reset took it). Later writes to the file are not recorded, as for any
-  file Git does not track. What nv does not
+  so with the state's id and the `nv checkout` that writes it out
+  (fifty-second round: it was in no state, and a reset took it). So is
+  every later write a writer reports to it (the hook, the watcher,
+  `nv record`), where it is not what was last kept, and the hook tells
+  the session so (fifty-third round: the second write was in no state,
+  and `git switch -f` took it). A write to it that nobody reports is not
+  looked at, as for any file Git does not track. What nv does not
   see is a commit made and undone with Git between two nv commands: HEAD
   is then where nv left it, and the file is a new file like any other.
   Nor can a name with a newline be noted.

@@ -2695,7 +2695,7 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
 /// and a Git command that writes over untracked files would take it (fifty-second round). It is
 /// kept as a state of its own, on the one the workspace stands on, and said; never published.
 fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<Id>, gone: &[Vec<u8>]) -> Result<()> {
-  let mut changes = Vec::new();
+  let mut found = Vec::new();
   for path in gone {
     let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
     let had = match agreed {
@@ -2706,27 +2706,114 @@ fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<
     if had.is_some_and(|had| had.id == id && had.mode == mode) {
       continue;
     }
-    store.put(crate::store::Kind::Blob, &bytes, had.map(|had| had.id))?;
-    changes.push((path.clone(), Some(Entry { mode, id })));
+    found.push((path.clone(), mode, bytes, had.map(|had| had.id)));
   }
-  if changes.is_empty() {
+  keep_aside(
+    store,
+    ws,
+    found,
+    "Git does not track {} any more, and what is on disk is not what Git had: it is left out as Git leaves it out",
+  )
+}
+
+/// Every write reported to a file Git does not track any more (noted in `UNTRACKED_BY_GIT`), as
+/// it is now, where it is not what was last kept of it: left out of every look as Git leaves it
+/// out, what it holds would be in no commit and no state, and a Git command that writes over
+/// untracked files would take it (fifty-third round: the write after the one kept when nv
+/// followed Git was recorded nowhere, and `git switch -f` took it). Kept as a state of its own and
+/// said, as `keep_what_git_did_not_have` keeps the first.
+pub(crate) fn keep_reported_untracked(store: &mut Store, ws: &Workspace, reported: &[Vec<u8>]) -> Result<()> {
+  if reported.is_empty() || !shared(&ws.root) {
     return Ok(());
+  }
+  let noted: std::collections::HashSet<Vec<u8>> = untracked_by_git(&ws.root).into_iter().collect();
+  if noted.is_empty() {
+    return Ok(());
+  }
+  let last = kept_last(&ws.root);
+  let mut found = Vec::new();
+  for path in reported.iter().filter(|path| noted.contains(*path)) {
+    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
+    let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
+    let before = last.get(path).copied();
+    if before.is_some_and(|(was_mode, was)| was == id && was_mode == mode) {
+      continue;
+    }
+    found.push((path.clone(), mode, bytes, before.map(|(_, id)| id)));
+  }
+  keep_aside(store, ws, found, "{} is a file Git does not track any more: this write is left out as Git leaves it out")
+}
+
+/// What was last kept of each file Git does not track any more, by `keep_aside`: path, id, mode.
+const KEPT_LAST: &str = "git-untracked-kept";
+
+fn kept_last(root: &Path) -> std::collections::HashMap<Vec<u8>, (u32, Id)> {
+  let bytes = std::fs::read(meta(root, KEPT_LAST)).unwrap_or_default();
+  let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+  fields
+    .chunks_exact(3)
+    .filter_map(|record| {
+      let id = unhex(std::str::from_utf8(record[1]).ok()?).and_then(|b| Id::try_from(b).ok())?;
+      let mode = std::str::from_utf8(record[2]).ok()?.parse().ok()?;
+      Some((record[0].to_vec(), (mode, id)))
+    })
+    .collect()
+}
+
+/// What is said of states kept here, for the session a hook answers: drained by `kept_said`.
+static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What this process said of states it kept aside, once.
+pub fn kept_said() -> Vec<String> {
+  SAID.lock().map(|mut said| std::mem::take(&mut *said)).unwrap_or_default()
+}
+
+/// A file found to keep: its path, mode, bytes on disk, and what Git had there, if anything.
+type Found = (Vec<u8>, u32, Vec<u8>, Option<Id>);
+
+/// Keep these files, as they are on disk, as one state on the one the workspace stands on: logged,
+/// never published, and said with how to get it back.
+fn keep_aside(store: &mut Store, ws: &Workspace, found: Vec<Found>, why: &str) -> Result<()> {
+  if found.is_empty() {
+    return Ok(());
+  }
+  let mut changes = Vec::new();
+  for (path, mode, bytes, base) in &found {
+    let id = store.put(crate::store::Kind::Blob, bytes, *base)?;
+    changes.push((path.clone(), Some(Entry { mode: *mode, id })));
   }
   let named: Vec<String> = changes.iter().map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
   let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
   let author = crate::AUTHOR;
-  let rest = format!(
-    "author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat files Git no longer tracks held when nv followed Git: kept, not published\n"
-  );
+  let rest =
+    format!("author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat files Git does not track held: kept, not published\n");
+  let kept: Vec<(Vec<u8>, Entry)> = changes.iter().filter_map(|(path, entry)| entry.map(|entry| (path.clone(), entry))).collect();
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest.into_bytes(), changes }.store(store)?;
   root_of(store, &id)?;
   store.durable()?;
   ws.log("snapshot", &id)?;
-  eprintln!(
-    "nv: Git does not track {} any more, and what is on disk is not what Git had: left out as Git leaves it out, and kept as {} (`nv restore <dir> <id>` gives it back)",
-    named.join(", "),
+  let mut last = kept_last(&ws.root);
+  for (path, entry) in kept {
+    last.insert(path, (entry.mode, entry.id));
+  }
+  let mut note = Vec::new();
+  for (path, (mode, id)) in &last {
+    note.extend(path.iter().chain([&0u8]));
+    note.extend(hex(id).bytes().chain([0u8]));
+    note.extend(mode.to_string().bytes().chain([0u8]));
+  }
+  crate::write_whole(&meta(&ws.root, KEPT_LAST), note).map_err(|e| e.to_string())?;
+  let said = format!(
+    "{}, and kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
+    why.replace("{}", &named.join(", ")),
+    hex(&id),
+    ws.store.display(),
     hex(&id)
   );
+  eprintln!("nv: {said}");
+  if let Ok(mut all) = SAID.lock() {
+    all.push(said);
+  }
   Ok(())
 }
 

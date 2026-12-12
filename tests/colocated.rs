@@ -3953,3 +3953,38 @@ fn a_file_git_removed_and_written_again_before_nv_looked_is_kept() {
     assert!(said.contains("f5"), "{case}: nothing said of f5: {said}");
   }
 }
+
+/// Fifty-third round: a file Git took away and a writer wrote again was kept once, when nv
+/// followed Git, and every write reported after that was recorded nowhere: the path stays one Git
+/// does not track, and `git switch -f` took the second write. Each write reported to such a path
+/// is kept as a state of its own, never published, and the hook tells the session so.
+#[test]
+fn every_reported_write_to_a_file_git_took_away_is_kept() {
+  let dir = adopted("rewritten-twice-after-git-rm");
+  ok(
+    &dir,
+    "echo old > f && git add f && git commit -qm 'add f' && git switch -qc other && git switch -q main && git rm -q f && git commit -qm 'main drops f' && git switch -q other && $NV reconcile . >/dev/null",
+  );
+  ok(&dir, "git switch -q main && echo agent-one > f && $NV record . f && $NV snapshot . --recorded 2>&1");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  std::fs::write(dir.join("f"), "agent-two\n").unwrap();
+  let event =
+    format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/f"}}}}"#, full.display());
+  std::fs::write(dir.join("../twice-event.json"), event).unwrap();
+  let out = sh(&dir, "$NV hook claude < ../twice-event.json");
+  assert!(out.status.success(), "{}", text(&out));
+  let said = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(said.contains("additionalContext") && said.contains("kept as"), "the session is told: {said}");
+  ok(&dir, "git switch -q -f other");
+  assert_eq!(ok(&dir, "cat f"), "old");
+  let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+  let kept = ids.lines().any(|id| {
+    let out = dir.join(format!("../kept-twice-{}", &id[..12]));
+    let _ = std::fs::remove_dir_all(&out);
+    sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+      && std::fs::read_to_string(out.join("f")).is_ok_and(|f| f == "agent-two\n")
+  });
+  assert!(kept, "agent-two is in some state");
+  // Never published.
+  assert!(!text(&sh(&dir, "for c in $(git log --all --format=%H); do git show $c:f 2>/dev/null; done")).contains("agent"));
+}
