@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, refBeside, unsigned } from "./commit.ts";
+import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, pathsConflict, refBeside, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
@@ -102,11 +102,35 @@ export function placedOf(spots: Spots, from = 0, to = spots.ids.length / 32): Pl
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
 /// `again`: the commits were on the ref before this push, which the ref may have gone on past; the
 /// Worker does not hand it on.
-export type Landed = { status: "updated" | "rebased"; commit: string; commits: string[]; seq: number; behind: number; since: Step[]; merged?: string[]; again?: true };
+export type Landed = {
+  status: "updated" | "rebased";
+  commit: string;
+  commits: string[];
+  seq: number;
+  behind: number;
+  since: Step[];
+  merged?: string[];
+  again?: true;
+  /// Paths the push changed that another key's live declaration holds (`scope`): said, not refused.
+  scoped?: Scoped[];
+};
+/// A path a push changed, the key whose declaration holds it, and the path declared.
+export type Scoped = { path: string; by: string; held: string };
 export type PushResult =
   | Landed
   | { status: "conflict"; commit: string; tip: string; paths: string[]; behind: number }
   | { status: "unknown-base"; tip: string | null };
+
+/// Who sent a push, and each of its commits as it was sent: what `accept` keeps beside a commit
+/// that lands as another, and asks declarations about.
+type Sender = { submitted: (i: number) => Uint8Array; asker: string | null };
+
+/// How long a declaration of paths holds when its holder neither pushes nor declares again, in
+/// seconds, unless it says; and the longest it may say.
+export const SCOPE_TTL = 1800;
+export const SCOPE_TTL_MAX = 86400;
+/// The most paths one declaration names.
+export const SCOPE_PATHS = 256;
 
 /// A path's entry, as a pusher states it and as the server knows it.
 export type Stated = { mode: number; id: string };
@@ -222,6 +246,9 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS promotions (candidate INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stale (candidate INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS provenance (landed BLOB PRIMARY KEY, submitted BLOB NOT NULL, ref TEXT NOT NULL, seq INTEGER NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, signed BLOB) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS provenance_submitted ON provenance (submitted);
+      CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -557,6 +584,7 @@ export class Repo extends DurableObject<Env> {
           behind,
           sent,
           since,
+          { submitted: (i) => chain[i]!, asker },
         );
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
@@ -618,6 +646,7 @@ export class Repo extends DurableObject<Env> {
     behind: number,
     sent: Uint8Array,
     since: () => Step[],
+    from: Sender | null = null,
   ): PushResult {
     const sql = this.ctx.storage.sql;
     let seq = at?.seq ?? 0;
@@ -634,9 +663,10 @@ export class Repo extends DurableObject<Env> {
     // not asked again for each path (a push of one file ran 27 statements, where one before these
     // tables ran 15, each while every other writer of the repository waits).
     const [has] = sql
-      .exec<{ spelled: number; indexed: number; unspelled: number; dirs: number }>(
+      .exec<{ spelled: number; indexed: number; unspelled: number; dirs: number; scoped: number }>(
         `SELECT EXISTS (SELECT 1 FROM spelled_from_start WHERE ref = ?1) AS spelled, EXISTS (SELECT 1 FROM indexed WHERE ref = ?1) AS indexed,
-           EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs`,
+           EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs,
+           EXISTS (SELECT 1 FROM scopes WHERE ref = ?1) AS scoped`,
         ref,
       )
       .toArray();
@@ -647,6 +677,12 @@ export class Repo extends DurableObject<Env> {
     const linked = { unspelled: has?.unspelled === 1 };
     let dirsHeld = has?.dirs === 1;
     let setDir = false;
+    // Who sent it, by label, asked only where it is needed: a commit that did not land as it was
+    // sent, or a ref with paths declared.
+    let by: string | null = null;
+    const sender = () => (by ??= this.labelOf(from!.asker));
+    const scoped = from !== null && has?.scoped === 1;
+    const touched: string[] = [];
     const ids: Uint8Array[] = [];
     let previous = onto;
     for (let i = 0; i < count; i++) {
@@ -657,6 +693,27 @@ export class Repo extends DurableObject<Env> {
       seq += 1;
       this.putCommit(id, encoded);
       sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, ?, ?)", ref, seq, id);
+      // Made again on a newer tip, a commit is not the one its writer sent, nor what a signature
+      // was made over: both ids are kept, and the commit as it was sent where a signature was
+      // dropped from it (mizchi/newvcs#98). Only the parent and the signature differ, so a
+      // commit that lost nothing but its parent is as long as it was.
+      // A commit that lands as it was sent is the very bytes it came as, and is not hashed again.
+      const submitted = from?.submitted(i);
+      if (submitted !== undefined && submitted !== encoded) {
+        const sentId = idOf(submitted);
+        if (hex(sentId) !== hex(id)) {
+          sql.exec(
+            "INSERT OR IGNORE INTO provenance (landed, submitted, ref, seq, by, at, signed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            id,
+            sentId,
+            ref,
+            seq,
+            sender(),
+            Date.now(),
+            submitted.length !== encoded.length ? submitted : null,
+          );
+        }
+      }
       // Spelled first, what is refused refused before anything is written of it (twenty-fifth round:
       // 200,000 removals of paths that never were were each indexed before the first was refused).
       // What the commit removes goes before what it sets, as it is one change of the files: in the
@@ -669,6 +726,7 @@ export class Repo extends DurableObject<Env> {
       spellSets(sql as unknown as Sql, ref, sets, (tree) => this.entriesOf(tree), linked);
       // Where each changed, and to what, as many rows to a statement as it binds.
       const paths = landed.changes.map((c) => decoder.decode(c.path));
+      if (scoped) touched.push(...paths);
       for (let from = 0; from < paths.length; from += PARAMS_MAX - 2) {
         const part = paths.slice(from, from + PARAMS_MAX - 2);
         sql.exec(
@@ -710,7 +768,8 @@ export class Repo extends DurableObject<Env> {
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
-    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since() };
+    const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
+    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
   }
 
   /// Where a commit is that a new ref starts on: a ref that holds it after its start, and at which
@@ -970,8 +1029,20 @@ export class Repo extends DurableObject<Env> {
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");
       const base = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, commits[0]!.parents[0]!).toArray()[0]!.seq;
-      const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, null, remade.length, (i) => merged[i]!, (i) => remade[i]!.changes, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () =>
-        after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
+      const result = this.accept(
+        ref,
+        at,
+        commits[0]!.parents[0] ?? null,
+        null,
+        remade.length,
+        (i) => merged[i]!,
+        (i) => remade[i]!.changes,
+        new Uint8Array(at.tip),
+        "rebased",
+        at.seq - base,
+        sent,
+        () => (after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX))),
+        { submitted: (i) => chain[i]!, asker },
       );
       if (result.status === "rebased" || result.status === "updated") {
         // Landed, it is no longer a push kept aside.
@@ -1563,6 +1634,119 @@ export class Repo extends DurableObject<Env> {
       .exec<{ seq: number; kind: string; at: number; body: string }>("SELECT seq, kind, at, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit)
       .toArray()
       .map(({ body, ...row }) => ({ ...(JSON.parse(body) as Record<string, unknown>), ...row }));
+  }
+
+  /// Where a commit came from: the id it was sent with and the id it landed as, whichever is
+  /// asked, and the commit as it was sent where a signature was dropped from it. `null` for a
+  /// commit that landed as it was sent, or that this repository was never sent.
+  provenance(id: Uint8Array): Record<string, unknown> | null {
+    this.schema();
+    const [row] = this.ctx.storage.sql
+      .exec<{ landed: ArrayBuffer; submitted: ArrayBuffer; ref: string; seq: number; by: string; at: number; signed: ArrayBuffer | null }>(
+        "SELECT landed, submitted, ref, seq, by, at, signed FROM provenance WHERE landed = ?1 UNION ALL SELECT landed, submitted, ref, seq, by, at, signed FROM provenance WHERE submitted = ?1 LIMIT 1",
+        id,
+      )
+      .toArray();
+    if (!row) return null;
+    return {
+      submitted: hex(new Uint8Array(row.submitted)),
+      landed: hex(new Uint8Array(row.landed)),
+      ref: row.ref,
+      seq: row.seq,
+      by: row.by,
+      at: row.at,
+      signed: row.signed !== null,
+      ...(row.signed !== null ? { commit: hex(new Uint8Array(row.signed)) } : {}),
+    };
+  }
+
+  /// Declarations on a ref whose holders have been idle past their time are let go, each with an
+  /// event: what lapses is said where a worker reads, as a release is.
+  private lapse(ref: string, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const gone = sql.exec<{ by: string; path: string }>("SELECT by, path FROM scopes WHERE ref = ? AND active + ttl * 1000 < ? ORDER BY by, path", ref, now).toArray();
+    if (gone.length === 0) return;
+    sql.exec("DELETE FROM scopes WHERE ref = ? AND active + ttl * 1000 < ?", ref, now);
+    const byLabel = new Map<string, string[]>();
+    for (const { by, path } of gone) byLabel.set(by, [...(byLabel.get(by) ?? []), path]);
+    for (const [by, paths] of byLabel) this.event("lapsed", { ref, by, paths });
+  }
+
+  /// The live declarations of other labels than `by` that hold any of `paths`, folded as a file
+  /// system that does not tell case apart takes them.
+  private heldAgainst(ref: string, by: string, paths: string[], now: number): { path: string; by: string; held: string; until: number }[] {
+    const rows = this.ctx.storage.sql
+      .exec<{ by: string; path: string; ttl: number; active: number }>("SELECT by, path, ttl, active FROM scopes WHERE ref = ? AND by != ? AND active + ttl * 1000 >= ? ORDER BY by, path", ref, by, now)
+      .toArray();
+    if (rows.length === 0) return [];
+    const held = rows.map((r) => ({ ...r, fold: folded(r.path) }));
+    const out: { path: string; by: string; held: string; until: number }[] = [];
+    for (const path of paths) {
+      const fold = folded(path);
+      for (const h of held) if (pathsConflict(fold, h.fold)) out.push({ path, by: h.by, held: h.path, until: h.active + h.ttl * 1000 });
+    }
+    return out;
+  }
+
+  /// After a push by `by`: what it changed that another's declaration holds, and its own
+  /// declaration on the ref kept, as its holder is at work.
+  private scopedBy(ref: string, by: string, paths: string[]): Scoped[] {
+    const now = Date.now();
+    this.lapse(ref, now);
+    this.ctx.storage.sql.exec("UPDATE scopes SET active = ? WHERE ref = ? AND by = ?", now, ref, by);
+    return this.heldAgainst(ref, by, [...new Set(paths)], now).map(({ path, by, held }) => ({ path, by, held }));
+  }
+
+  /// Declare the paths the bearer of a key works on in a ref, in place of what it declared there
+  /// before: refused while another key's declaration holds one of them, or a directory above or
+  /// below one. It holds for `ttl` seconds after its holder last declared or pushed to the ref.
+  scope(asker: string | null, ref: string, paths: string[], ttl: number): Answer {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      const by = this.labelOf(asker);
+      const now = Date.now();
+      this.lapse(ref, now);
+      const held = this.heldAgainst(ref, by, paths, now);
+      if (held.length > 0) {
+        const first = held[0]!;
+        return {
+          status: 409,
+          body: { error: `\`${first.held}\` is declared by ${first.by} until ${new Date(first.until).toISOString()}: nothing was declared`, held },
+        };
+      }
+      sql.exec("DELETE FROM scopes WHERE ref = ? AND by = ?", ref, by);
+      for (const path of paths) sql.exec("INSERT INTO scopes (ref, by, path, ttl, active) VALUES (?, ?, ?, ?, ?)", ref, by, path, ttl, now);
+      const declared = { ref, by, paths, ttl, until: now + ttl * 1000 };
+      return { status: 200, body: { ...declared, event: this.event("scoped", declared) } };
+    });
+  }
+
+  /// Let go of what the bearer of a key declared in a ref.
+  release(asker: string | null, ref: string): void {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      const by = this.labelOf(asker);
+      const now = Date.now();
+      this.lapse(ref, now);
+      const paths = sql.exec<{ path: string }>("SELECT path FROM scopes WHERE ref = ? AND by = ? ORDER BY path", ref, by).toArray().map((r) => r.path);
+      if (paths.length === 0) return;
+      sql.exec("DELETE FROM scopes WHERE ref = ? AND by = ?", ref, by);
+      this.event("released", { ref, by, paths });
+    });
+  }
+
+  /// The declarations that hold on a ref now. Read, not written: one that lapsed and was not yet
+  /// let go is left out, and let go by the next write.
+  scopes(ref: string): { by: string; path: string; until: number }[] {
+    this.schema();
+    return this.ctx.storage.sql
+      .exec<{ by: string; path: string; ttl: number; active: number }>("SELECT by, path, ttl, active FROM scopes WHERE ref = ? AND active + ttl * 1000 >= ? ORDER BY by, path", ref, Date.now())
+      .toArray()
+      .map((r) => ({ by: r.by, path: r.path, until: r.active + r.ttl * 1000 }));
   }
 
   divergent(ref: string): { id: string; onto: string; paths: string[]; clashes: number }[] {

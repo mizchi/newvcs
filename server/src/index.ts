@@ -86,13 +86,13 @@
 // of them. What a repository may read is what its table says it was given:
 // knowing an id is not having the content.
 
-import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex, unsigned } from "./commit.ts";
+import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, pathOk, refOk, unhex, unsigned } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, promotedOnly, SAY_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, promotedOnly, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
@@ -182,6 +182,10 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "POST promote": [],
   "POST say": ["candidate"],
   "GET events": ["after"],
+  "POST scope": ["ttl"],
+  "GET scope": [],
+  "DELETE scope": [],
+  "GET provenance": [],
 };
 
 /// How long an adoption lets what else the server was asked go first, before each step that
@@ -1325,7 +1329,10 @@ export default {
         await repo.approve(arg);
         return json({ policy: arg });
       }
-      const writes = (request.method === "POST" && (what === "push" || what === "adopt")) || (request.method === "PUT" && what === "objects");
+      const writes =
+        (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope")) ||
+        (request.method === "PUT" && what === "objects") ||
+        (request.method === "DELETE" && what === "scope");
       const needs: Need = writes
         ? "write"
         : request.method === "POST" && (what === "pin" || what === "promote" || what === "say")
@@ -1379,6 +1386,35 @@ export default {
         const said = await readBody(request, { ...BODY, max: SAY_MAX }, still);
         const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(said);
         return answered(await repo.say(who.admin ? null : who.hash, arg, about === null ? null : Number(about), text));
+      }
+      if (what === "provenance" && request.method === "GET") {
+        const id = hex64(arg);
+        if (!id) return json({ error: "a commit is named by its id: 64 lowercase hex digits" }, 400);
+        const found = await repo.provenance(unhex(id));
+        return found ? json(found) : json({ error: "no commit was sent here as that id and landed as another, nor landed as that id from another" }, 404);
+      }
+      if (what === "scope") {
+        if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+        if (request.method === "GET") return json({ ref: arg, held: await repo.scopes(arg) });
+        if (request.method === "DELETE") return (await repo.release(who.admin ? null : who.hash, arg), new Response(null, { status: 204 }));
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        const ttlSaid = url.searchParams.get("ttl");
+        if (ttlSaid !== null && !/^[1-9][0-9]{0,5}$/.test(ttlSaid)) return json({ error: `\`ttl\` is a number of seconds from 1 to ${SCOPE_TTL_MAX}` }, 400);
+        const ttl = ttlSaid === null ? SCOPE_TTL : Number(ttlSaid);
+        if (ttl > SCOPE_TTL_MAX) return json({ error: `\`ttl\` is a number of seconds from 1 to ${SCOPE_TTL_MAX}` }, 400);
+        const said = await readBody(request, { ...BODY, max: SCOPE_PATHS * (MAX_PATH + 1) }, still);
+        let lines: string[];
+        try {
+          lines = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(said).split("\n");
+        } catch {
+          return json({ error: "paths are declared as UTF-8 text, one to a line" }, 400);
+        }
+        if (lines[lines.length - 1] === "") lines.pop();
+        const paths = [...new Set(lines)].sort();
+        if (paths.length === 0 || paths.length > SCOPE_PATHS) return json({ error: `a declaration names 1 to ${SCOPE_PATHS} paths, one to a line` }, 400);
+        const wrong = paths.find((p) => !pathOk(new TextEncoder().encode(p)));
+        if (wrong !== undefined) return json({ error: `\`${wrong}\` is not a path a tree may have` }, 400);
+        return answered(await repo.scope(who.admin ? null : who.hash, arg, paths, ttl));
       }
       if (what === "events" && request.method === "GET") {
         if (arg !== "all") return json({ error: "events are read as /events/all?after=<seq>" }, 404);

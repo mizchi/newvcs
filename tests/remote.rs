@@ -5400,6 +5400,88 @@ fn a_team_promotes_the_checked_candidate_and_nothing_else() {
   assert!(again.contains("once more") && !again.contains("pinned") && !again.contains("make it good"), "from the cursor on: {again}");
 }
 
+/// mizchi/newvcs#98, what followed promotion: a worker declares the paths it works on in `dev`,
+/// another's declaration of a path inside them is refused and names the holder, a push into them
+/// lands and says whose they are, and a release frees them. A commit the server put on a newer tip
+/// is found by the id it was sent with and by the one it landed as.
+#[test]
+fn a_team_declares_what_it_works_on_and_finds_a_commit_by_the_id_it_was_sent_with() {
+  let Some((root, url)) = shared_file("team-scope") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  for label in ["w1", "w2"] {
+    let key = ok("admin", &format!("$NV grant {url} {label} worker 2>/dev/null"));
+    ok(label, &format!("printf '%s' '{}' | $NV key {url} >/dev/null", key.trim()));
+  }
+  ok(
+    "w1",
+    &format!(
+      "$NV git init -q -b dev a && echo 1 > a/f && $NV commit a one --no-checks >/dev/null && $NV remote a {url} dev >/dev/null && $NV push a >/dev/null 2>&1"
+    ),
+  );
+  ok("w2", &format!("$NV clone {url} dev b >/dev/null 2>&1"));
+
+  ok("w1", &format!("$NV team scope {url} dev 30 src docs/a.md 2>&1"));
+  let (code, said) = run("w2", &format!("$NV team scope {url} dev 30 src/x 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("w1") && said.contains("nothing was declared"), "{said}");
+  ok("w2", &format!("$NV team scope {url} dev 30 srcs 2>&1"));
+  let held = ok("w2", &format!("$NV team scopes {url} dev"));
+  assert_eq!(
+    held.lines().map(|l| l.split('\t').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(),
+    ["w1 docs/a.md", "w1 src", "w2 srcs"],
+    "{held}"
+  );
+
+  // w1 goes on, and w2's push, made on the commit before, is put on the newer tip: it lands, into
+  // what w1 declared, and says so.
+  ok("w1", "echo 2 > a/g && $NV commit a two --no-checks >/dev/null && $NV push a >/dev/null 2>&1");
+  let said = ok("w2", "mkdir -p b/src && echo 3 > b/src/h && $NV commit b three --no-checks >/dev/null && $NV push b 2>&1");
+  assert!(said.contains("put on a newer tip") && said.contains("`src/h` is in `src`, which w1 declared"), "{said}");
+  let last = |kind: &str| {
+    let log = ok("w2", "$NV log b");
+    log
+      .lines()
+      .rfind(|l| l.split_whitespace().nth(1) == Some(kind))
+      .and_then(|l| l.split_whitespace().nth(2))
+      .map(str::to_string)
+      .unwrap_or_else(|| panic!("no {kind} in {log}"))
+  };
+  let (sent, landed) = (last("pushed"), last("landed"));
+  assert_ne!(sent, landed);
+  for asked in [&sent, &landed] {
+    let found = ok("w1", &format!("$NV team provenance {url} {asked}"));
+    assert!(
+      found.contains(&format!("submitted {sent}")) && found.contains(&format!("landed    {landed}")) && found.contains("pushed by w2"),
+      "{found}"
+    );
+  }
+  let (code, said) = run("w1", &format!("$NV team provenance {url} {} 2>&1", "0".repeat(64)));
+  assert_ne!(code, 0, "{said}");
+
+  // Released, the paths are free; the events say who declared, who let go.
+  ok("w1", &format!("$NV team release {url} dev"));
+  ok("w2", &format!("$NV team scope {url} dev 30 src/x 2>&1"));
+  let events = ok("w2", &format!("$NV team events {url}"));
+  assert!(events.contains("w1 declared in `dev`: docs/a.md, src") && events.contains("w1 let go in `dev`: docs/a.md, src"), "{events}");
+  // A number of minutes is a number, and no more than a day.
+  for minutes in ["0", "1441", "x"] {
+    let (code, said) = run("w2", &format!("$NV team scope {url} dev {minutes} q 2>&1"));
+    assert_eq!(code, 2, "{minutes}: {said}");
+  }
+}
+
 #[test]
 fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository() {
   // Fiftieth round: the policy's commands, which run the candidate's own tests, were given the

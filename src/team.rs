@@ -316,6 +316,90 @@ pub fn say(url: &str, to: &str, about: Option<&str>, text: &str) -> Result<u64> 
   said["event"].as_u64().ok_or_else(|| "the server's answer has no event in it".to_string())
 }
 
+/// The longest a declaration may hold while its holder is idle, in minutes (the server's 86,400 s).
+pub const SCOPE_MINUTES_MAX: u64 = 1440;
+
+/// When an instant the server gave, in milliseconds since 1970, falls, in UTC.
+fn when(ms: u64) -> String {
+  let secs = ms / 1000;
+  let (days, rest) = (secs / 86_400, secs % 86_400);
+  // Days to a civil date (Howard Hinnant's algorithm).
+  let z = days as i64 + 719_468;
+  let era = z.div_euclid(146_097);
+  let doe = z - era * 146_097;
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = if mp < 10 { mp + 3 } else { mp - 9 };
+  let y = yoe + era * 400 + i64::from(m <= 2);
+  format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// Declare the paths this key works on in a ref, in place of what it declared there before: the
+/// server refuses while another key holds one of them, and lets it go after `minutes` in which
+/// this key neither pushed to the ref nor declared again. When it holds until, as things stand.
+pub fn scope(url: &str, name: &str, minutes: u64, paths: &[&str]) -> Result<String> {
+  let at = repository(url)?;
+  if let Some(odd) = paths.iter().find(|p| p.is_empty() || p.contains('\n')) {
+    return Err(format!("`{odd}` is not a path that can be declared"));
+  }
+  let body: String = paths.iter().map(|p| format!("{p}\n")).collect();
+  let (status, answer) = remote::send(("POST", &format!("{at}/scope/{name}?ttl={}", minutes * 60)), Some(body.as_bytes()))?;
+  let said = answered("nothing was declared", status, &answer)?;
+  Ok(when(said["until"].as_u64().unwrap_or_default()))
+}
+
+/// Let go of what this key declared in a ref.
+pub fn release(url: &str, name: &str) -> Result<()> {
+  let at = repository(url)?;
+  let (status, answer) = remote::send(("DELETE", &format!("{at}/scope/{name}")), None)?;
+  if status == 204 {
+    return Ok(());
+  }
+  answered("nothing was let go", status, &answer).map(|_| ())
+}
+
+/// The declarations that hold on a ref: who, which path, and until when as things stand.
+pub fn scopes(url: &str, name: &str) -> Result<Vec<(String, String, String)>> {
+  let at = repository(url)?;
+  let (status, answer) = remote::send(("GET", &format!("{at}/scope/{name}")), None)?;
+  let said = answered("the server gave no declarations", status, &answer)?;
+  Ok(
+    said["held"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .map(|h| {
+        let s = |name: &str| h[name].as_str().unwrap_or_default().to_string();
+        (s("by"), s("path"), when(h["until"].as_u64().unwrap_or_default()))
+      })
+      .collect(),
+  )
+}
+
+/// Where a commit the server put on a newer tip came from: the id it was sent with and the id it
+/// landed as, whichever is given.
+pub fn provenance(url: &str, commit: &str) -> Result<serde_json::Value> {
+  let at = repository(url)?;
+  id64(commit, "a commit")?;
+  let (status, answer) = remote::send(("GET", &format!("{at}/provenance/{commit}")), None)?;
+  let found = answered(&format!("nothing is known of where {} came from", &commit[..12]), status, &answer)?;
+  // The server is not taken at its word: the commit it says was sent is the one asked of, or
+  // the one it landed as, and what it kept as signed is that commit.
+  let s = |name: &str| found[name].as_str().unwrap_or_default().to_string();
+  if s("submitted") != commit && s("landed") != commit {
+    return Err(format!("the server answered of another commit than {}", &commit[..12]));
+  }
+  if found["signed"].as_bool() == Some(true) {
+    let bytes = crate::unhex(&s("commit")).ok_or("the server's commit as submitted is not hex")?;
+    if hex(&crate::store::object_id(Kind::Commit, &bytes)) != s("submitted") {
+      return Err("the commit the server kept as submitted is not the one it names".into());
+    }
+  }
+  Ok(found)
+}
+
 /// The events after a cursor, in order, and whether there are more.
 pub fn events(url: &str, after: u64) -> Result<(Vec<serde_json::Value>, bool)> {
   let at = repository(url)?;
@@ -343,6 +427,9 @@ pub fn line(event: &serde_json::Value) -> String {
     "pinned" => format!("candidate {n} pinned for `{}`: {} of `{}`, expecting {}", s("ref"), short("commit"), s("source"), short("expect")),
     "checked" => format!("candidate {n} checked by {}: {}", s("checker"), s("outcome")),
     "promoted" => format!("candidate {n} promoted: `{}` is at {} (it was at {})", s("ref"), short("to"), short("from")),
+    "scoped" => format!("{} declared in `{}`: {}", s("by"), s("ref"), joined(&event["paths"])),
+    "released" => format!("{} let go in `{}`: {}", s("by"), s("ref"), joined(&event["paths"])),
+    "lapsed" => format!("{}'s declaration in `{}` lapsed: {}", s("by"), s("ref"), joined(&event["paths"])),
     "said" => {
       let text: String = s("text").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
       if n.is_empty() { format!("to {}: {text}", s("to")) } else { format!("to {} of candidate {n}: {text}", s("to")) }
@@ -350,6 +437,17 @@ pub fn line(event: &serde_json::Value) -> String {
     other => other.to_string(),
   };
   format!("#{seq} {said}")
+}
+
+/// The paths of an event, one after another.
+fn joined(paths: &serde_json::Value) -> String {
+  let paths: Vec<String> = paths
+    .as_array()
+    .into_iter()
+    .flatten()
+    .map(|p| p.as_str().unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
+    .collect();
+  paths.join(", ")
 }
 
 /// Where a workspace has read the events up to.

@@ -599,13 +599,55 @@ nv team follow ./w w                     # a worker: the events since its cursor
   kill between the two gives an event again, with its number, and never
   loses one.
 
+### Who works where, and where a commit came from
+
+- `nv team scope <url> <ref> <minutes> <path>...` declares the paths the
+  key works on in a ref (`POST /<o>/<r>/scope/<ref>?ttl=<seconds>`, a
+  path to a line, from a key that may write): in place of what the same
+  label declared there before. Refused, naming the holder and until when,
+  while another label's declaration holds one of them, or a directory above
+  or below one, the names folded as for spellings (`SRC/A` is `src/a`); a
+  path no tree may have is refused as a push's would be. At most 256 paths,
+  and from one minute to a day.
+- A declaration holds for its time after its holder last declared or pushed
+  to the ref: a push by its label keeps it. Past that it lapses, with a
+  `lapsed` event, at the next write to the ref's declarations or the next
+  push to the ref; `GET /<o>/<r>/scope/<ref>` (`nv team scopes`) leaves out
+  what has lapsed and writes nothing. `nv team release` (`DELETE`) lets go,
+  with a `released` event. Declaring is `scoped`. `nv team events` and
+  `nv team follow` give all three.
+- A declaration refuses nothing but another declaration. A push into what
+  another label declared lands, as any push of different paths does (writers
+  do not queue behind each other), and its answer names each such path, who
+  declared it and the path declared; `nv push` says so on stderr. A ref with
+  no declaration asks nothing more of a push than whether it has one.
+- A commit the server puts on a newer tip is another commit than the one its
+  writer sent: its parent is the tip, and a signature made over the old
+  parent is dropped (round 32). Both ids are kept, with the ref, the
+  position, the label of the key that pushed and when; and where a signature
+  was dropped, the commit as it was sent, so that the signature can be
+  checked against what it was made over. `GET /<o>/<r>/provenance/<id>`
+  (`nv team provenance <url> <id>`) answers for either id; a commit that
+  landed as it was sent has nothing to answer (404). The client holds the
+  answer to the id it asked of, and the kept commit to the id it is said to
+  have. Only a commit that landed as another is written down, and only one
+  that lost a signature keeps its bytes twice; a commit that lands as sent
+  is not hashed again for it. Measured on the 4-core Linux VM under
+  `cf dev`, the code before and after alternately, twice each: a push put
+  on a newer tip 22.6 and 22.9 ms before, 23.4 and 23.4 after (median of
+  41); a push of 1,000 paths 143.0 and 143.9 ms before, 143.7 and 145.5
+  after; 64 writers on one repository 131 and 132 pushes a second before,
+  128 and 125 after.
+
 Tested in `server/test/promote.test.ts`, through the Worker, and end to
-end in `a_team_promotes_the_checked_candidate_and_nothing_else` and
+end in `a_team_promotes_the_checked_candidate_and_nothing_else`,
 `a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository`
-(`tests/remote.rs`). Not done: file scope declarations and their expiry,
-a checker that reuses a checkout instead of cloning the source each time,
-and a check run in a sandbox (the policy's commands run as the checker's
-user, in the clean checkout).
+and `a_team_declares_what_it_works_on_and_finds_a_commit_by_the_id_it_was_sent_with`
+(`tests/remote.rs`). Not done: a checker that reuses a checkout instead
+of cloning the source each time, a check run in a sandbox (the policy's
+commands run as the checker's user, in the clean checkout), and a
+declaration that a workspace keeps alive by itself while its writer works
+without pushing (it lapses unless declared again).
 
 ## Where the server keeps contents
 

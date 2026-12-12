@@ -166,6 +166,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv team check|promote <url-of-repository> <candidate>
   nv team say <url-of-repository> <label> <text> [<candidate>]
   nv team events <url-of-repository> [<after>]
+  nv team scope <url-of-repository> <ref> <minutes> <path>...
+  nv team release|scopes <url-of-repository> <ref>
+  nv team provenance <url-of-repository> <commit>
   nv team follow <dir> [<label>]
         A team on one server (mizchi/newvcs#98): a ref only promotion moves
         (`rule`, with the server's own key), check policies approved by their
@@ -413,6 +416,42 @@ fn team(args: &[String]) -> Result<()> {
           Some(last) if more => after = last,
           _ => break,
         }
+      }
+    }
+    ["scope", url, name, minutes, paths @ ..] if !paths.is_empty() => {
+      let minutes: u64 = minutes
+        .parse()
+        .ok()
+        .filter(|m| (1..=team::SCOPE_MINUTES_MAX).contains(m))
+        .ok_or_else(|| format!("`{minutes}` is not a number of minutes from 1 to {}", team::SCOPE_MINUTES_MAX))?;
+      let until = team::scope(url, name, minutes, paths)?;
+      eprintln!(
+        "{} declared in `{name}` for {minutes} minutes after your last push or declaration (until {until} now)",
+        counted(paths.len(), "path")
+      );
+    }
+    ["release", url, name] => {
+      team::release(url, name)?;
+      eprintln!("what you declared in `{name}` is let go");
+    }
+    ["scopes", url, name] => {
+      for (by, path, until) in team::scopes(url, name)? {
+        println!("{by}\t{path}\tuntil {until}");
+      }
+    }
+    ["provenance", url, commit] => {
+      let found = team::provenance(url, commit)?;
+      let s = |name: &str| found[name].as_str().unwrap_or_default().to_string();
+      println!(
+        "submitted {}\nlanded    {}\non `{}` at position {}, pushed by {}",
+        s("submitted"),
+        s("landed"),
+        s("ref"),
+        found["seq"],
+        s("by")
+      );
+      if found["signed"].as_bool() == Some(true) {
+        println!("its signature was made over the commit as it was submitted:\n{}", s("commit"));
       }
     }
     ["follow", dir, label @ ..] if label.len() <= 1 => {
@@ -1975,6 +2014,10 @@ fn run(args: &[String]) -> Result<()> {
       if !done.merged_on_server.is_empty() && !quiet {
         println!("{}", merged_on_server(&done));
       }
+      // Landed into what another declared it works on: said, as the server said it, never refused.
+      for (path, by, held) in &done.scoped {
+        eprintln!("note: `{path}` is in `{held}`, which {by} declared it works on (`nv team scopes`)");
+      }
       // Said as what came of them: merged with, or sent in case and not needed.
       let for_merge = match (done.sent_for_merge, done.merged_on_server.is_empty()) {
         (0, _) => String::new(),
@@ -2521,7 +2564,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("key", 1, 1, &["--forget"]),
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),
-  ("team", 2, 6, &[]),
+  ("team", 2, 5 + 256, &[]),
   ("revoke", 2, 2, &[]),
   ("push", 1, 1, &["--no-sync", "--quiet", "--flatten"]),
   ("sync", 1, 1, &["--quiet"]),

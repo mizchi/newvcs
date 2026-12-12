@@ -288,3 +288,125 @@ test("a checker's key is granted nothing else, in any repository", async () => {
   assert.equal((await grant("r5", "x", "checker")).status, 200);
   assert.equal((await grant("r6", "s", "supervisor", fresh)).status, 200);
 });
+
+const signed = (parent: Uint8Array, files: [string, Uint8Array][], message: string) =>
+  encode({
+    parents: [parent],
+    rest: text(
+      `author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n abc\n -----END PGP SIGNATURE-----\n\n${message}\n`,
+    ),
+    changes: files.map(([path, bytes]) => ({ path: text(path), entry: { mode: 0o100644, id: blobIdOf(bytes) } })),
+  } satisfies Commit);
+
+test("a push put on a newer tip keeps the id it was sent with beside the id it landed as, and what was signed", async () => {
+  const t = await team();
+  const keyOf = async (label: string) => (await body(await t.ask(`/o/r/keys/${label}?may=worker`, { method: "POST" }))).key as string;
+  const w2 = await keyOf("w2");
+  // Started on main's commit, two behind dev: put on dev's tip.
+  const x = text("x\n");
+  const sent = signed(idOf(t.base), [["x", x]], "x");
+  const y = text("y\n");
+  const next = commit(idOf(sent), [["y", y]], "y");
+  const pushed = await t.ask("/o/r/push/dev?after=2&commits=2", { method: "POST", body: frame(sent, next, x, y), key: w2 });
+  assert.equal(pushed.status, 200, await pushed.clone().text());
+  const answer = await body(pushed);
+  assert.equal(answer.status, "rebased");
+  const [landedX, landedY] = answer.commits as string[];
+  assert.notEqual(landedX, hex(idOf(sent)));
+  for (const asked of [hex(idOf(sent)), landedX!]) {
+    const got = await t.ask(`/o/r/provenance/${asked}`, { key: t.worker });
+    assert.equal(got.status, 200, await got.clone().text());
+    const p = await body(got);
+    assert.equal(p.submitted, hex(idOf(sent)));
+    assert.equal(p.landed, landedX);
+    assert.equal(p.ref, "dev");
+    assert.equal(p.by, "w2");
+    // What was signed is kept, so that the signature can be checked against what it was made over.
+    assert.equal(p.signed, true);
+    assert.equal(hex(idOf(Uint8Array.from((p.commit as string).match(/../g)!, (h) => parseInt(h, 16)))), hex(idOf(sent)));
+  }
+  const second = await body(await t.ask(`/o/r/provenance/${hex(idOf(next))}`, { key: t.worker }));
+  assert.equal(second.landed, landedY);
+  assert.equal(second.signed, false);
+  assert.equal(second.commit, undefined);
+  // A commit that landed as it was sent has no other id: nothing to say.
+  assert.equal((await t.ask(`/o/r/provenance/${hex(idOf(t.dev[0]!))}`, { key: t.worker })).status, 404);
+  assert.equal((await t.ask(`/o/r/provenance/zz`, { key: t.worker })).status, 400);
+  // Sent again, it is the same push: still one answer for it.
+  const again = await body(await t.ask("/o/r/push/dev?after=2&commits=2", { method: "POST", body: frame(sent, next, x, y), key: w2 }));
+  assert.deepEqual(again.commits, answer.commits);
+});
+
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+test("a worker declares the paths it works on; another's overlapping declaration is refused until it is released or lapses", async () => {
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  const declare = (key: string, paths: string, ttl = 60) => t.ask(`/o/r/scope/dev?ttl=${ttl}`, { method: "POST", body: paths, key });
+  const first = await declare(t.worker, "src/a\ndocs/x.md\n");
+  assert.equal(first.status, 200, await first.clone().text());
+  const held = await body(first);
+  assert.deepEqual(held.paths, ["docs/x.md", "src/a"]);
+  assert.equal(held.by, "w1");
+  // Inside it, above it, or the same in another case: refused, naming who holds it and until when.
+  for (const paths of ["src/a/x.rs", "src", "SRC/A", "docs/x.md\nelse"]) {
+    const refused = await declare(w2, paths);
+    assert.equal(refused.status, 409, paths);
+    const why = await body(refused);
+    assert.match(why.error as string, /w1/);
+    assert.equal((why.held as Json[])[0]!.by, "w1");
+  }
+  // Beside it is not in it.
+  assert.equal((await declare(w2, "src/ab\nsrc/b")).status, 200);
+  // Paths no tree may have, or none at all, are not declared.
+  for (const paths of ["../x", "", "a//b", ".git/x"]) assert.equal((await declare(w2, paths)).status, 400, paths);
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=0`, { method: "POST", body: "z", key: w2 })).status, 400);
+  // A reader may look and may not declare.
+  const reader = (await body(await t.ask(`/o/r/keys/rd?may=read`, { method: "POST" }))).key as string;
+  assert.equal((await declare(reader, "q")).status, 403);
+  const listed = (await body(await t.ask(`/o/r/scope/dev`, { key: reader }))).held as Json[];
+  assert.deepEqual(
+    listed.map((h) => [h.by, h.path]),
+    [
+      ["w1", "docs/x.md"],
+      ["w1", "src/a"],
+      ["w2", "src/ab"],
+      ["w2", "src/b"],
+    ],
+  );
+  // A push into what another declared lands, and says whose it is.
+  const inside = commit(idOf(t.dev[1]!), [["src/a/f", text("f\n")]], "into w1's");
+  const pushed = await body(await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(inside, text("f\n")), key: w2 }));
+  assert.equal(pushed.status, "updated");
+  assert.deepEqual(pushed.scoped, [{ path: "src/a/f", by: "w1", held: "src/a" }]);
+  // Released, it is free.
+  assert.equal((await t.ask(`/o/r/scope/dev`, { method: "DELETE", key: t.worker })).status, 204);
+  assert.equal((await declare(w2, "src/a")).status, 200);
+  // Declared again, a label's declaration is what it says now: w2 holds `src/a` alone.
+  assert.deepEqual(((await body(await t.ask(`/o/r/scope/dev`))).held as Json[]).map((h) => h.path), ["src/a"]);
+  const kinds = ((await body(await t.ask("/o/r/events/all?after=0", { key: t.worker }))).events as Json[]).map((e) => e.kind);
+  assert.deepEqual(kinds, ["scoped", "scoped", "released", "scoped"]);
+});
+
+test("a declaration nobody acts on lapses; a push by its holder keeps it", async () => {
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  const declare = (key: string, paths: string, ttl: number) => t.ask(`/o/r/scope/dev?ttl=${ttl}`, { method: "POST", body: paths, key });
+  assert.equal((await declare(t.worker, "src", 2)).status, 200);
+  await wait(1200);
+  // Its holder pushes: active again.
+  const c = commit(idOf(t.dev[1]!), [["src/f", text("f\n")]], "w1 at work");
+  assert.equal((await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(c, text("f\n")), key: t.worker })).status, 200);
+  await wait(1200);
+  assert.equal((await declare(w2, "src/g", 60)).status, 409, "held: its holder pushed 1.2 s ago");
+  await wait(1600);
+  const taken = await declare(w2, "src/g", 60);
+  assert.equal(taken.status, 200, await taken.clone().text());
+  const events = (await body(await t.ask("/o/r/events/all?after=0", { key: t.worker }))).events as Json[];
+  assert.deepEqual(
+    events.map((e) => e.kind),
+    ["scoped", "lapsed", "scoped"],
+  );
+  assert.equal(events[1]!.by, "w1");
+  assert.deepEqual(events[1]!.paths, ["src"]);
+});

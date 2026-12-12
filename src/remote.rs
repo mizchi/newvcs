@@ -984,6 +984,9 @@ pub struct Pushed {
   /// A ref this push started at the commit the workspace stands on, which the repository had on
   /// another ref: the workspace made nothing itself, and nothing was given but that commit.
   pub begun: bool,
+  /// Paths the push changed that another key declared it works on (`nv team scope`), each with
+  /// the key's label and the path it declared: the push landed, and the server said so.
+  pub scoped: Vec<(String, String, String)>,
   pub synced: Synced,
 }
 
@@ -1539,6 +1542,7 @@ fn push_on(
   // came from had pushed was told "pushed", and "now at" the commit that push landed).
   let furthest = furthest_step(&answer);
   let found_again = given_again(&answer);
+  scoped_of(&mut done, &answer);
   match answer["status"].as_str() {
     _ if found_again => done.found += own_commits,
     Some("updated") => {
@@ -1778,9 +1782,18 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
   Ok(())
 }
 
+/// What the server said the push changed of the paths another key declared it works on.
+fn scoped_of(done: &mut Pushed, answer: &serde_json::Value) {
+  for held in answer["scoped"].as_array().into_iter().flatten() {
+    let s = |name: &str| held[name].as_str().unwrap_or_default().to_string();
+    done.scoped.push((s("path"), s("by"), s("held")));
+  }
+}
+
 /// A push sent again that landed now, or was found landed: counted as what it is, with what it sent.
 fn said_landed(done: &mut Pushed, answer: &[u8], how: &str, count: usize, sending: &Pushed) {
   if let Ok(answer) = json(answer) {
+    scoped_of(done, &answer);
     if given_again(&answer) {
       done.found += count;
     } else if how == "updated" {
