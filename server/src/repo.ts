@@ -1478,6 +1478,10 @@ export class Repo extends DurableObject<Env> {
         if (was.outcome !== outcome) return refusal(409, `the attempt ${attempt} is recorded already, as ${was.outcome}`);
         return { status: 200, body: { candidate: id, attempt, policy, outcome, again: true } };
       }
+      // A promoted candidate's commit is on the ref: a check of it now would be recorded on a
+      // promotion that cannot be taken back (fifty-third round: one promoted before its policy was
+      // retired took new checks once the policy was approved again).
+      if (sql.exec("SELECT 1 FROM promotions WHERE candidate = ?", id).toArray().length > 0) return refusal(409, `candidate ${id} was promoted: no check is recorded on it after that`);
       const checker = this.labelOf(asker);
       sql.exec("INSERT INTO checks (candidate, attempt, policy, outcome, checker, key, at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, attempt, policy, outcome, checker, asker, Date.now());
       const recorded = { candidate: id, attempt, policy, outcome, checker };

@@ -152,6 +152,28 @@ test("a candidate a retired policy made stale stays stale when the policy is app
   assert.equal(await t.tip("main"), hex(idOf(t.dev[1]!)));
 });
 
+test("a promoted candidate takes no check after, retired policy or not", async () => {
+  // Fifty-third round: a candidate promoted before its policy was retired was left out of what the
+  // retirement made stale, and once the policy was approved again it took new checks, a fail
+  // recorded on a commit that was already on main among them.
+  const t = await team();
+  const n = (await body(await t.pin(t.dev[1]!))).candidate;
+  assert.equal((await t.check(n, "pass")).status, 200);
+  const receipt = await body(await t.promote(n));
+  assert.equal((await t.check(n, "fail", { attempt: "after" })).status, 409);
+  // What was recorded before is answered as it was: a retry of a lost answer.
+  assert.equal((await t.check(n, "pass")).status, 200);
+  assert.equal((await t.ask(`/o/r/policy/${POLICY}`, { method: "DELETE" })).status, 204);
+  assert.equal((await t.ask(`/o/r/policy/${POLICY}`, { method: "POST" })).status, 200);
+  const late = await t.check(n, "fail", { attempt: "late" });
+  assert.equal(late.status, 409);
+  assert.match(String((await body(late)).error ?? ""), /promoted/);
+  // And its promotion is still the receipt it had.
+  assert.deepEqual(await body(await t.promote(n)), receipt);
+  const events = (await body(await t.ask("/o/r/events/all?after=0", { key: t.worker }))).events as Json[];
+  assert.equal(events.filter((e) => e.kind === "checked").length, 1);
+});
+
 test("two promotions from the same tip advance main once; a retry gets the same receipt", async () => {
   const t = await team();
   const one = (await body(await t.pin(t.dev[0]!))).candidate;

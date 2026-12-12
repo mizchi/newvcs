@@ -5461,6 +5461,8 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
        cat \"${{XDG_CONFIG_HOME:-$HOME/.config}}/nv/keys\" \"$NV_KEYS\" >> {seen} 2>/dev/null\n\
        p=$PPID\n\
        while [ \"$p\" -gt 1 ] 2>/dev/null; do tr '\\0' '\\n' < /proc/$p/environ >> {seen} 2>/dev/null; p=$(awk '/^PPid/{{print $2}}' /proc/$p/status 2>/dev/null); done\n\
+       echo \"tree $(stat -c %u:%a .)\" >> {seen}\n\
+       env >> {seen}\n\
        id -u >> {seen}\n\
        true\n",
       seen = seen.display()
@@ -5489,12 +5491,21 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
   let (code, said) = run("w", &format!("$NV team check {url} {n} 2>&1"));
   assert!(code != 0 && said.contains("nothing was run") && !seen.exists(), "a worker's key: {said}");
   // With the key in its environment too, as a checker may run.
-  ok("c", &format!("NV_TOKEN='{checker}' $NV team check {url} {n} >/dev/null"));
+  // And whatever else is in the checker's environment is the checker's (fifty-third round: the
+  // candidate's code was handed all of it, a server's key under another name included).
+  ok("c", &format!("NV_TOKEN='{checker}' NV_ADMIN=checkers-own-secret $NV team check {url} {n} >/dev/null"));
   let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("the check ran nothing: {e}"));
   assert!(!seen.contains(&checker), "the policy's commands had the checker's key: {seen}");
-  // As root, what runs is not root: root reads any process's memory, dumpable or not.
+  assert!(!seen.contains("checkers-own-secret"), "the policy's commands had the checker's environment: {seen}");
+  assert!(seen.contains("PATH="), "the policy's commands were given no PATH: {seen}");
+  // As root, what runs is not root: root reads any process's memory, dumpable or not. Nor is it a
+  // user another check runs as (fifty-third round: two checks at once both ran as nobody, and one
+  // candidate wrote over the other's tree): the tree is its own and nobody else's.
   if unsafe { libc::geteuid() } == 0 {
-    assert_ne!(seen.trim_end().lines().last(), Some("0"), "the candidate's code ran as root: {seen}");
+    let uid = seen.trim_end().lines().last().unwrap().to_string();
+    assert_ne!(uid, "0", "the candidate's code ran as root: {seen}");
+    assert_ne!(uid, "65534", "the candidate's code ran as nobody, whom other checks run as too: {seen}");
+    assert!(seen.contains(&format!("tree {uid}:700")), "the tree is not the check's own alone: {seen}");
   }
   assert!(seen.starts_with('|'), "NV_TOKEN given to the policy: {seen}");
   assert!(!root.join(format!("tmp/nv-check-1-{dead}-1")).exists(), "a dead check's clone is left");

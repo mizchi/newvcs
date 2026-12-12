@@ -487,9 +487,13 @@ in `nv team` (after the list).
   candidate's number. A later push to `dev` is not this candidate.
 - **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
   by a checker. Under the candidate's own policy, approved, on a
-  candidate that is not stale, or refused (409); an
+  candidate that is not stale and was not promoted, or refused (409); an
   attempt is recorded once, with who recorded it, and recorded again only
-  as it was. A check that never finished records nothing.
+  as it was (also once the candidate was promoted, so that a check whose
+  answer was lost can be asked again). A check that never finished
+  records nothing. A promoted candidate takes no new check, whatever
+  became of its policy (fifty-third round: one promoted before its policy
+  was retired took checks again once the policy was approved again).
 - **Promote**: `POST /<o>/<r>/promote/<n>`, by a supervisor. In one
   transaction of the repository: the last check recorded on the candidate
   passed, under its policy, by a key that may still check; the policy is
@@ -545,9 +549,16 @@ nv team follow ./w w                     # a worker: the events since its cursor
   or its memory; what started it (a shell, `timeout`) is not covered, and
   a key given in `NV_TOKEN` is in their environment too (`docs/limitations.md`).
   Root reads any process, dumpable or not: a check run by root runs the
-  candidate's commands as user and group 65534, in a tree and a home given
-  to them (fifty-second round: as root, a test read the key from the
-  check's own environment and recorded a pass).
+  candidate's commands as a user and group of their own, numbered from the
+  check's process id (`0x7F000000` and up, which no account is expected to
+  have), in a tree and a home given to them that no other user may enter
+  (fifty-second round: as root, a test read the key from the check's own
+  environment and recorded a pass; fifty-third round: two checks at once
+  both ran as user 65534, and one candidate's code wrote over the other's
+  tree, which then passed). The commands are given none of the checker's
+  environment but `PATH`, `LANG`, `LC_*`, `TZ` and `TERM`, and a `HOME`,
+  `XDG_CONFIG_HOME`, `USER` and `NV_STATE` of their own (fifty-third round:
+  a key the checker kept in another variable reached them).
   A check that was killed leaves its directory; the next check removes
   those whose process is gone.
 - A ref started on a commit another ref has (`nv remote <dir> <url> dev`

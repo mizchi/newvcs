@@ -350,10 +350,16 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
   // not dumpable or not, and the key is in this one (fifty-second round: a test walked up to
   // `nv team check`, read `NV_TOKEN` from its `/proc/<pid>/environ`, and recorded a pass). It runs
   // as nobody, in a tree and a home that are nobody's.
-  let nobody = (unsafe { libc::geteuid() } == 0).then_some(NOBODY);
+  // And not a user another check runs as (fifty-third round: two checks at once both ran as
+  // nobody, and one candidate's code wrote over the other's tree and passed it): a user of its
+  // own, whose tree and home nobody else may enter.
+  let nobody = (unsafe { libc::geteuid() } == 0).then(own_user);
   if let Some(id) = nobody {
-    given_to(dir, id)?;
-    given_to(&home, id)?;
+    for at in [dir, home.as_path()] {
+      given_to(at, id)?;
+      std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| format!("cannot keep {} to the check: {e}", at.display()))?;
+    }
   }
   let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
   for check in &config.checks {
@@ -369,9 +375,14 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
       .arg(std::process::id().to_string())
       .arg(&check.run)
       .current_dir(dir)
+      // The checker's environment is the checker's: its keys under whatever name (fifty-third
+      // round: `NV_ADMIN` reached the candidate's code), its configuration, its temporary files.
+      // What runs is given where to find programs, the language, and its own home.
+      .env_clear()
+      .envs(std::env::vars_os().filter(|(name, _)| {
+        name.to_str().is_some_and(|name| matches!(name, "PATH" | "LANG" | "TZ" | "TERM") || name.starts_with("LC_"))
+      }))
       .env("NV_STATE", state)
-      .env_remove("NV_TOKEN")
-      .env_remove("NV_KEYS")
       .env("HOME", &home)
       .env("XDG_CONFIG_HOME", home.join(".config"))
       .env("USER", if nobody.is_some() { "nobody" } else { "" })
@@ -395,8 +406,11 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
   Ok(results)
 }
 
-/// The user and group a check run by root runs the candidate's code as.
-const NOBODY: u32 = 65534;
+/// The user and group a check run by root runs the candidate's code as: one no account has and
+/// no other check running at once has, for a process id is not shared by two living processes.
+fn own_user() -> u32 {
+  0x7F00_0000 | (std::process::id() & 0x00FF_FFFF)
+}
 
 /// Make everything under `dir` belong to `id`, links themselves and not what they lead to.
 fn given_to(dir: &Path, id: u32) -> Result<()> {
