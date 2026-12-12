@@ -7333,6 +7333,66 @@ fn a_restore_that_puts_both_versions_back_holds_the_push() {
   assert_eq!(said, "1\nA and B\n3\n4\n5\n6\nnew\n");
 }
 
+/// Fifty-third round: the same, where the clash was with uncommitted work, so that the mark stands
+/// on the commit the workspace stands on after the settling. The restore put the markers back as
+/// uncommitted changes, and the next sync went ahead, merging the marker lines as text and leaving
+/// markers within markers.
+#[test]
+fn a_restore_that_puts_both_versions_back_on_the_same_commit_holds_the_sync() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-mark-unsettled-uncommitted");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/mark-unsettled-u-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main a && printf 'h\\n' > a/f && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
+     && $NV clone $URL main b >/dev/null && printf 'h\\nb1\\n' > b/f && $NV commit b b1 >/dev/null && $NV push b >/dev/null \
+     && printf 'h\\na1\\n' > a/f",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV sync a");
+  assert_eq!(code, 1, "{said}");
+  let (code, said) = run(
+    "$NV mark a m >/dev/null && printf 'h\\na1\\nb1\\n' > a/f && $NV commit a settle >/dev/null && $NV push a >/dev/null && $NV restore a m",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(run("cat a/f").1.contains("<<<<<<<"), "the mark had the markers");
+  let (code, said) =
+    run("printf 'h\\na1\\nb1\\nb2\\n' > b/f && $NV sync b >/dev/null && $NV commit b b2 >/dev/null && $NV push b >/dev/null");
+  assert_eq!(code, 0, "{said}");
+  let before = run("cat a/f").1;
+  for verb in ["sync", "push"] {
+    let (code, said) = run(&format!("$NV {verb} a"));
+    assert_ne!(code, 0, "a {verb} went ahead with both versions on disk: {said}");
+    assert!(said.contains("both versions"), "{verb}: {said}");
+    assert_eq!(run("cat a/f").1, before, "{verb} changed the file");
+  }
+  // Settled, it goes.
+  let (code, said) = run("printf 'h\\na1\\nb1\\n' > a/f && $NV sync a >/dev/null && cat a/f");
+  assert_eq!((code, said.as_str()), (0, "h\na1\nb1\nb2\n"), "{said}");
+}
+
 /// A review of the pull request: the restore of a state with both versions in a file noted them
 /// as unsettled only once it had returned, after its own note was gone. Killed between, nothing
 /// said they were to be settled, and the push went out without the file. They are noted inside

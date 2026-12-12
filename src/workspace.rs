@@ -6191,10 +6191,13 @@ fn restore_noted(
   // the state it stood on (`formal/crash`, the weak file system).
   ws.save_durable()?;
   index.save()?;
-  // A state that stands on another commit may have files with both versions in them, as when it
-  // was recorded: noted as to be settled before the note goes, so that a kill between leaves them
-  // held (a review of the pull request: noted only after, a push could go out without them).
-  if undo.is_none() && stand_on.is_some() {
+  // A state may have files with both versions in them, as when it was recorded: noted as to be
+  // settled before the note goes, so that a kill between leaves them held (a review of the pull
+  // request: noted only after, a push could go out without them). Whether or not it stands on
+  // another commit (fifty-third round: a mark made while a clash with uncommitted work was on
+  // disk stood, after the settling, on the commit the workspace stood on, and the next sync merged
+  // the markers as text).
+  if undo.is_none() {
     unsettled_again(store, ws)?;
   }
   // Where the workspace is, said: an undo of a catching-up takes its note away once the rest of
