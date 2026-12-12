@@ -863,8 +863,13 @@
   command's own). A file removed by a restore is set aside, and a save
   renamed over the path just after stays where it is (sixty-second round:
   it was removed too). A restore or a sync that finishes one cut short
-  does not exchange, and a save renamed over a path it writes in that
-  window is lost. Writing through a link:
+  exchanges as one begun does (sixty-third round: it did not, and a save
+  renamed over a path it wrote in that window was lost). A writer that
+  opened a file before it was exchanged out and writes into it after it
+  was read writes into what comes out: one written to after it was read
+  is moved to `.nv/aside`, not removed (sixty-third round); what is
+  written after that last look goes to a file no name reaches any more,
+  as it does when any program removes a file another has open. Writing through a link:
   where one of a file's directories is made a link in that window, the
   restore and the sync look at every directory of every file they put in
   place (sixty-first round: a directory made a link between two files was
@@ -874,7 +879,10 @@
   is kept. A command killed in between leaves it there, and the next
   command moves it to `.nv/aside` and says so, unless the store already
   has its content (the killed command's own file, or what it recorded
-  before writing over it); nothing removes it
+  before writing over it). A writer's save that holds bytes the store
+  already has (a copy of another file) is taken for one of those and
+  removed: its bytes are in the store, and which path held them is not
+  (sixty-third round). Nothing removes the rest
   (sixty-first round: the next command swept it away with the rest of
   the killed command's files). There it has a name made of the command
   and the file's name, not the path it was at, and a number after it

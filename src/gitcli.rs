@@ -9575,8 +9575,13 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
       Some(id) => ancestors(&mut repo.store, id)?,
       None => Default::default(),
     };
+    // In a fork, what the parent committed before the fork is the parent's, as for `made_elsewhere`
+    // (sixty-third round: a fork's `merge` of the parent's branch took the parent's commit for the
+    // fork's own, and the fork's amend put back what the parent had taken off the ref).
+    let operations = repo.ws.operations();
+    let forked_at = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
     let made: std::collections::HashSet<String> =
-      repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+      operations[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.clone()).collect();
     let mut others: Vec<String> = ahead
       .iter()
       .filter(|id| !behind.contains(*id) && !taken.contains(*id) && !made.contains(&hex(id.as_slice())))

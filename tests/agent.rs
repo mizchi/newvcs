@@ -4668,6 +4668,47 @@ fn a_restore_names_the_state_that_has_what_was_saved_in_its_window() {
   assert_eq!(ok(&dir, &format!("NV_NO_WATCH=1 $NV restore . {kept} >/dev/null 2>&1; cat a.txt")), "SAVED", "{said}");
 }
 
+/// A restore that finishes one cut short writes over a file saved in its window, renamed in, as
+/// one that is not finishing does not: what it swaps out is kept (sixty-third round: the save was
+/// in no state, nowhere in `.nv`, and not on disk).
+#[test]
+fn a_save_made_while_a_restore_cut_short_is_finished_is_kept() {
+  let dir = workspace("finish-restore-save");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  ok(&dir, "NV_NO_WATCH=1 NV_DIE_AT=restore-noted $NV restore . base >/dev/null 2>&1; true");
+  let check = ok(&dir, "NV_NO_WATCH=1 $NV snapshot . 2>&1; true");
+  let id = check
+    .split("nv restore <dir> ")
+    .nth(1)
+    .map(|rest| rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>())
+    .unwrap_or_default();
+  assert!(!id.is_empty(), "{check}");
+  let said = ok(
+    &dir,
+    &format!(
+      "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . {id} > ../finish.out 2>&1) & sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && wait; cat ../finish.out"
+    ),
+  );
+  let kept = said.split("kept as ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_default();
+  assert_eq!(kept.len(), 64, "{said}");
+  assert_eq!(ok(&dir, &format!("NV_NO_WATCH=1 $NV restore . {kept} >/dev/null 2>&1; cat a.txt")), "SAVED", "the save was lost: {said}");
+}
+
+/// A writer that writes a file in place (`echo > file`: opened and truncated first, written
+/// after), whose open comes before a restore swaps its file in and whose write comes after the
+/// restore read what it swapped out: what it wrote is kept, not removed with the file it went into
+/// (sixty-third round: the restore kept what it read, the emptied file, and removed the rest).
+#[test]
+fn a_write_into_a_file_a_restore_swapped_out_after_it_was_read_is_kept() {
+  let dir = workspace("inplace-straddle");
+  ok(&dir, "echo a2 > a.txt && echo b2 > b.txt && $NV git commit -qam second");
+  let said = ok(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base > ../straddle.out 2>&1) & sleep 0.7; exec 3>a.txt; sleep 2; echo THE-WRITERS-SAVE >&3; exec 3>&-; wait; cat ../straddle.out; grep -rl THE-WRITERS-SAVE a.txt .nv/aside 2>/dev/null; true",
+  );
+  assert!(said.lines().any(|line| line == "a.txt" || line.starts_with(".nv/aside/")), "the save is nowhere: {said}");
+}
+
 /// Sixty-first round: with no Git beside it, `nv git merge` wrote the file it left with both
 /// versions over a save made after it looked, renamed in or written in place, and the save was in
 /// no file and no state. It is swapped in, and what comes out is kept.

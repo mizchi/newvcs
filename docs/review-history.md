@@ -7077,3 +7077,71 @@ server, on a local server.
 Counted towards three clean rounds: not this one. Work was lost by a Git commit made while a
 sync wrote, by saves a restore took out and could not keep, and two refusals of the safe range
 were got past by forks.
+
+## The sixty-third round
+
+Kept to the safe range, on f6c4500, with the same three random testers, a fourth of forks and
+many writers, and an adversary of the server, on a local server.
+
+- **Beside Git**, against Git in a twin directory, with commands paused while they placed files:
+  - **Work lost inside the range.** A Git commit made while `nv restore` went back over commits
+    (`before-sync` over what a sync brought, `pushed` over the workspace's own) left the files the
+    restore wrote as a revert of what Git's commit stood on, and the next `nv commit` and `nv push`
+    took the other writer's work off the ref. They are put back as Git's commit has them
+    (`beside_git_a_git_commit_during_a_restore_does_not_revert_what_it_stands_on`).
+  - **Work lost inside the range.** A save renamed in while a sync or a restore that had been cut
+    short was finished was written over: finishing, nv wrote without swapping. Finishing swaps as
+    a first run does, and keeps what comes out (`a_save_made_while_a_sync_cut_short_is_finished_is_kept`,
+    `a_save_made_while_a_restore_cut_short_is_finished_is_kept`). The sync's message named a
+    restore that the restore refuses (the state is from before the sync); it names a checkout.
+  - A file saved whole while a sync was to leave both versions in it was said to be the sync's
+    merge, with "0 files written", and settling it as one published the save over the other
+    writer's line. It is said to be a save made while the sync wrote
+    (`a_file_saved_while_a_sync_writes_is_not_said_to_be_merged`).
+  - A directory Git is told to leave out, where the ref brings a file, stopped a sync half-way
+    on "Is a directory", and every command after was refused until the directory was moved. It
+    is found before anything is written, and what is in it named
+    (`beside_git_a_sync_does_not_stop_half_way_on_a_directory_git_leaves_out`).
+  - A pipe's wording, an empty report from the hook during a sync, and a note left by a Git move
+    while files were placed: written down in `TODO.md`.
+- **Forks and many writers on a local server**, against a model of the lines each writer added:
+  - **A safe-range refusal got past**, four ways. A fork took the parent's commit not pushed for
+    its own by `nv git merge` of the parent's branch (only `switch` and `checkout` were held to
+    the fork's own commits), by `nv restore` to the parent's mark of it or the id it was kept
+    under, by sending again a push of the parent's not heard back from, and by settling a merge
+    the parent had stopped. Each is refused now
+    (`a_fork_does_not_take_the_parents_commits_not_pushed_for_its_own`,
+    `a_fork_in_the_safe_range_waits_for_the_parents_push_to_be_heard`,
+    `a_fork_in_the_safe_range_waits_for_a_stopped_merge`).
+  - A sync after `git switch` and `nv remote` that took the older branch for a commit to make
+    again, a raw Git commit during a fork's copy, and one seed not reduced: written down in
+    `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states:
+  - **Work lost inside the range.** A writer that opened a file to write it in place before a
+    restore swapped it out, and wrote after the restore had read it, wrote into the file the
+    restore then removed. A file written to after it was read is moved to `.nv/aside` instead
+    (`a_write_into_a_file_a_restore_swapped_out_after_it_was_read_is_kept`).
+  - A save that is a copy of another file, taken out by a restore killed just after its
+    exchange, was dropped by the next command as content the store had: its bytes are in the
+    store, and which path held them is not. Written down in `limitations.md`.
+- **The server, given its address and nothing else**: about 20,000 requests to about 230
+  repositories. Nothing lost and no repository reaching another's.
+  - A commit whose message held a NUL was taken: Git's commit makes none, and its
+    `fsck --strict` calls it `nulInCommit`. Both sides now refuse a NUL anywhere in a commit one
+    hands the other (`a NUL in a commit's message is refused, as Git's fsck refuses it`, and
+    `commit::tests::a_header_is_held_to_what_git_takes_where_a_server_hands_it_over`).
+  - A key could declare 256 paths on each of 6,000 refs nobody pushed to; none of it lapsed, and
+    taking the key back let go of 1.5 million declarations in one step, holding the repository
+    4.3 s. A label now holds declarations on at most 64 refs at once, and its own lapsed ones are
+    let go of when it declares again
+    (`a label holds declarations on a bounded number of refs, so taking its key back costs a bounded step`).
+  - Links at `.gitattributes`, `.gitignore` and `.mailmap` (and their NTFS short names) are
+    taken, which `git hash-object` refuses. Not changed: Git's own `git add` and `git commit`
+    make them, `git fsck --strict` passes them with a warning, and a receiving Git with
+    `receive.fsckObjects` takes them with one; Git and nv both read those files without following
+    a link (`read_regular`), so nothing is read beyond one. Only a link at `.gitmodules` is
+    refused, as Git refuses it.
+
+Counted towards three clean rounds: not this one. Work was lost by a Git commit made while a
+restore wrote, by saves made while a cut-short sync or restore was finished, and by a write in
+place that straddled an exchange; and four refusals of the safe range were got past by forks.

@@ -1,5 +1,16 @@
 # TODO
 
+## From the sixty-third round
+
+- [ ] Beside Git: a pipe put where a sync writes is named in words meant for an unreadable file;
+  `nv hook claude` during a sync reports nothing; a Git move while files are placed leaves its
+  note to the next command.
+- [ ] Many writers: a sync after `git switch` to a branch and `nv remote` takes the older branch
+  for a commit to make again; a raw `git commit` made while `nv fork` copies goes with the fork
+  uncounted; seed 7655 of the writers' tester, not reduced.
+- [ ] A save that is a copy of another file, taken out by a restore killed just after its
+  exchange, is dropped by the next command as content the store has (`limitations.md`).
+
 ## From the sixty-second round
 
 - [ ] Beside Git, a `git commit` made while a sync wrote puts back as Git's commit has them the

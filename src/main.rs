@@ -619,6 +619,22 @@ fn fork_outside_the_safe_range(ws: &Workspace) -> Result<()> {
           "a fork of a workspace whose Git has moved since nv last looked: what it moved to may be commits not pushed (`nv reconcile <dir>` takes the move in, and the fork is then counted as any other)",
         );
       }
+      // A push not heard back from may have landed: forked, its commits are the work of both, and
+      // the fork sends them again as its own (sixty-third round: the fork's push said it had pushed
+      // the parent's commit, and the fork's later reset below it took the parent's line off the ref).
+      // A merge stopped for a person, `nv git`'s or Git's, is bringing in commits that may be
+      // ones not pushed: settled in the fork, they are the fork's to push (sixty-third round: the
+      // fork settled the parent's stopped merge of its branch and pushed the parent's commit).
+      if ws.root.join(".nv").join("git-merge").exists() || newvcs::colocated::bringing_in(&ws.root).is_some() {
+        return newvcs::safe::refuse(
+          "a fork of a workspace in the middle of a merge: what it brings in may be commits not pushed (finish or abort it, push, then fork)",
+        );
+      }
+      if workspace::unheard_push(ws).is_some() {
+        return newvcs::safe::refuse(
+          "a fork of a workspace whose last push was not heard back from: it may have landed, and the fork would send it again as its own (`nv push <dir>` sends it again and hears back; then fork)",
+        );
+      }
       let mut store = Store::open(&ws.store)?;
       let pending = workspace::pending(&mut store, ws)?.len();
       if pending > 0 {
@@ -2508,10 +2524,10 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if let Some(kept) = s.written_late_kept {
     text.push_str(&format!(
-      "\nwritten to while the sync wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+      "\nwritten to while the sync wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {}, which stands where the workspace stood before this sync (`nv checkout <store> {} <new-dir>` writes its files out in a directory of their own)",
       s.written_late.join(", "),
       &hex(&kept)[..12],
-      &hex(&kept)[..12]
+      hex(&kept)
     ));
   }
   if !s.stood_over_removed.is_empty() {

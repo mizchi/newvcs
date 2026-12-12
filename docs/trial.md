@@ -164,6 +164,11 @@ restore took out were lost with the disk full, under a process number that came 
 `.nv/aside` could not be made, and in two races between writers. And the refusal of a fork of
 commits not pushed was got past by a commit kept on another branch and by one made while the fork
 started. All are fixed, and the sixty-second is not counted as clean.
+The sixty-third found the windows of commands that finish what a kill cut short, and of Git
+committing while a restore wrote: saves written over, and files left as a revert of what Git's
+commit stood on. A fork took its parent's commit not pushed by a merge, a restore, a push sent
+again and a stopped merge settled. All are fixed or refused, and the sixty-third is not counted
+as clean.
 
 Inside the range, the last random testers ran, among others:
 

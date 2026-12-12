@@ -1532,6 +1532,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         kept = Some(name);
       }
       let mut put_back: Vec<String> = Vec::new();
+      let mut gone_back: Vec<String> = Vec::new();
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
@@ -1561,7 +1562,23 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           && holds(store, theirs, was)?
         {
           let (agreed, base) = (root_of(store, Some(was))?, root_of(store, ws.base)?);
-          put_back_as_git_has(store, ws, agreed, base, from, &differ, &mut put_back)?;
+          let from_server = crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
+          put_back_as_git_has(store, ws, Some(&from_server), base, from, &differ, &mut put_back)?;
+        }
+        // A commit Git made on the point the two last agreed, while nv went back from there
+        // (`nv restore <dir> before-sync` over what a sync brought, `pushed` over the workspace's
+        // own commits): Git's commit stands on what nv went back over, and is the later word.
+        // The files nv wrote, still as it wrote them, are put back as Git's commit has them.
+        // Left, they were a revert of what it stands on, as changes of the workspace's own, and
+        // the next commit published it (sixty-third round: A's work was taken off the ref).
+        if kept.is_none()
+          && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
+          && mine != was
+          && holds(store, was, mine)?
+          && holds(store, theirs, was)?
+        {
+          let base = root_of(store, ws.base)?;
+          put_back_as_git_has(store, ws, None, base, from, &differ, &mut gone_back)?;
         }
         // One Git's commit does not have and its index does not either (`git rm --cached` and a
         // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
@@ -1619,41 +1636,46 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         Some(_) => return Ok(Some(format!("followed Git to {at}, without its history, which nv cannot take in (`nv check .` says why)"))),
         None => {}
       }
-      let back = if put_back.is_empty() {
+      let mut back = if put_back.is_empty() {
         String::new()
       } else {
         format!(". What it had written of the server's is back as Git's commit has it, and the next `nv sync` brings it again: {}", put_back.join(", "))
       };
+      if !gone_back.is_empty() {
+        back.push_str(&format!(
+          ". Git committed on what nv went back over, while nv wrote: what nv had written is back as Git's commit has it, which stands on what was gone back over: {}",
+          gone_back.join(", ")
+        ));
+      }
       Ok(Some(match kept {
         Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git{back}"),
         None if own => format!("took in the commit an earlier `nv commit` made and did not live to take in: nv is at {at}"),
-        None => format!("took in Git's commits: nv is at {at}"),
+        None => format!("took in Git's commits: nv is at {at}{back}"),
       }))
     }
   }
 }
 
 /// Put back as Git's commit has them (`differ`, against nv's) the files that came from a server
-/// (changed between where the two last agreed, `agreed`, and nv's commit, `base`) and that the
-/// workspace has not changed since (the same in `from`, where it stands, as in `base`), each
-/// swapped out and kept where it is no longer what nv wrote. Named in `said`. A file the
+/// (`from_server`: changed between where the two last agreed and nv's commit, `base`; every one
+/// of `differ` where it is none) and that the workspace has not changed since (the same in
+/// `from`, where it stands, as in `base`), each swapped out and kept where it is no longer what
+/// nv wrote. Named in `said`. A file the
 /// workspace changed is its own work, and stays as it is (sixty-second round: a file the ref
 /// never touched, edited and not committed, was put back as Git's commit had it, the edit in
 /// no state anything named).
 fn put_back_as_git_has(
   store: &mut Store,
   ws: &Workspace,
-  agreed: Option<Id>,
+  from_server: Option<&std::collections::HashSet<Vec<u8>>>,
   base: Option<Id>,
   from: Option<Id>,
   differ: &[crate::manifest::Change],
   said: &mut Vec<String>,
 ) -> Result<()> {
-  let from_server: std::collections::HashSet<Vec<u8>> =
-    crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
   let _aside = workspace::SetAside::hold();
   let mut kept: Option<Id> = None;
-  for (path, entry) in differ.iter().filter(|(path, _)| from_server.contains(path)) {
+  for (path, entry) in differ.iter().filter(|(path, _)| from_server.is_none_or(|from_server| from_server.contains(path))) {
     if entry.is_some_and(|e| e.is_dir()) || workspace::link_on_the_way(&ws.root, path).is_some() {
       continue;
     }

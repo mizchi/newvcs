@@ -3872,7 +3872,7 @@ fn arrive_from(
     let found = workspace::untracked_under(store, ws, ws.head, &theirs_files)?;
     if !found.is_empty() {
       return Err(format!(
-        "not tracked here, and where the ref brings a file of its own: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, then sync.",
+        "not tracked here, and where the ref brings a file of its own, or in a directory where it brings one: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, then sync.",
         found.join(", ")
       ));
     }
@@ -4519,6 +4519,10 @@ fn arrive_from(
     // sync merged or wrote, found by what the file system says of it against what the look saw
     // (fifty-seventh round: written over, the edit was in no state).
     let saved_since = !resuming && changed_since_looked(ws, &index, &path);
+    // Finishing one cut short, what is at the path as this run looks at it: what it swaps out is
+    // kept where it is not that (sixty-third round: a save renamed in while a sync cut short was
+    // finished was written over, and was in no state).
+    let mut resumed_look: Option<Option<Entry>> = None;
     if trusting_disk || saved_since {
       let target = match outcome.get(&path) {
         Some(Outcome::Both(text, mode)) => Some((*mode, Some(crate::store::object_id(Kind::Blob, text)))),
@@ -4526,6 +4530,9 @@ fn arrive_from(
         None => Some((new.map_or(0, |e| e.mode), new.map(|e| e.id))),
       };
       let disk = workspace::content_at(&ws.root, &path);
+      if resuming && let Ok(disk) = &disk {
+        resumed_look = Some(disk.as_ref().map(|(mode, bytes)| Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }));
+      }
       // What cannot be read may be the writer's, edited since: not written over, and said.
       if disk == Err(workspace::Unknown::Unreadable) {
         return Err(if resuming {
@@ -4590,6 +4597,21 @@ fn arrive_from(
         if !is(was) && !is(Some(target)) {
           let wanted = match outcome.remove(&path) {
             Some(Outcome::Pending(wanted)) => wanted,
+            // Saved by a writer before this sync came to leave both versions in it: the save is
+            // the writer's, left as it is, a change not committed on top of the ref's, and said.
+            // It holds no markers and was merged with nothing (sixty-third round: it was said to
+            // be the sync's merge, and settling it as one published the save over the ref's line).
+            Some(Outcome::Both(..)) if saved_since => {
+              let ours = match &disk {
+                Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
+                None => None,
+              };
+              if ours != new {
+                pending.push((path.clone(), ours));
+              }
+              done.saved_while_writing.push(name(&path));
+              continue;
+            }
             Some(Outcome::Both(..)) => {
               // A file left for a person, then edited: the edit stands, and it is still to be settled.
               match new {
@@ -4629,11 +4651,7 @@ fn arrive_from(
             Some((text, true, mode)) => {
               let entry = Entry { mode, id: store.put(Kind::Blob, &text, ours.map(|e| e.id))? };
               if Some(entry) != ours {
-                let (result, displaced) = if resuming {
-                  (workspace::place(store, &ws.root, &path, entry), Vec::new())
-                } else {
-                  workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
-                };
+                let (result, displaced) = workspace::swapping(|| workspace::place(store, &ws.root, &path, entry));
                 placed.add(path.clone(), result?);
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
                 set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
@@ -4657,13 +4675,9 @@ fn arrive_from(
                 }
                 _ => (0o100644, 0o644),
               };
-              if resuming {
-                workspace::write_text(&ws.root, &file, &text, Some(bits))?;
-              } else {
-                let (result, displaced) = workspace::swapping(|| workspace::write_text(&ws.root, &file, &text, Some(bits)));
-                result?;
-                set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
-              }
+              let (result, displaced) = workspace::swapping(|| workspace::write_text(&ws.root, &file, &text, Some(bits)));
+              result?;
+              set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
               note_arrived_as(ws, &path, Some((mode, written)), Some(length))?;
               given.insert(path.clone(), length);
               match new {
@@ -4723,9 +4737,7 @@ fn arrive_from(
         let written = crate::store::object_id(Kind::Blob, &text);
         // The text is for a person to settle; the mode is settled already, and is on the file.
         let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        if resuming {
-          workspace::write_text(&ws.root, &file, &text, Some(bits))?;
-        } else {
+        {
           // Swapped in: what was saved at the path after the look comes out, and is kept
           // (sixty-first round: the markers were written over an editor's save).
           let held = watching
@@ -4735,7 +4747,7 @@ fn arrive_from(
           let open = held.as_ref().map(|(file, mark)| (file, *mark));
           let (result, displaced) = workspace::swapping(|| workspace::write_text(&ws.root, &file, &text, Some(bits)));
           result?;
-          set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+          set_aside(store, ws, author, displaced, open, &path, resumed_look, &mut done)?;
         }
         // With the length its markers were merged with, where it was merged here: a file taken
         // as an earlier arrival wrote it has that arrival's.
@@ -4763,30 +4775,21 @@ fn arrive_from(
           let held = held.map(|(file, mark)| (file.try_clone().ok(), mark));
           match wanted {
             Some(entry) => {
-              let (result, displaced) = if resuming {
-                (workspace::place(store, &ws.root, &path, entry), Vec::new())
-              } else {
-                workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
-              };
+              let (result, displaced) = workspace::swapping(|| workspace::place(store, &ws.root, &path, entry));
               placed.add(path.clone(), result?);
               if !entry.is_dir() {
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
               }
               let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-              set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+              set_aside(store, ws, author, displaced, open, &path, resumed_look, &mut done)?;
             }
             None => {
-              let displaced = if resuming {
-                workspace::unplace(&ws.root, &path);
-                Vec::new()
-              } else {
-                let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
-                aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect()
-              };
+              let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
+              let displaced = aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect();
               index.remove(&path);
               note_arrived(ws, &path, None)?;
               let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-              set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+              set_aside(store, ws, author, displaced, open, &path, resumed_look, &mut done)?;
             }
           }
         }
@@ -4808,32 +4811,23 @@ fn arrive_from(
         if entry.mode != MODE_GITLINK && !store.contains(&entry.id) {
           return Err(format!("the server did not hand over the content of {}", name(&path)));
         }
-        let (result, displaced) = if resuming {
-          (workspace::place(store, &ws.root, &path, entry), Vec::new())
-        } else {
-          workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
-        };
+        let (result, displaced) = workspace::swapping(|| workspace::place(store, &ws.root, &path, entry));
         placed.add(path.clone(), result?);
         if !entry.is_dir() {
           note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
         }
         done.written += 1;
         let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-        set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+        set_aside(store, ws, author, displaced, open, &path, resumed_look, &mut done)?;
       }
       None => {
-        let displaced = if resuming {
-          workspace::unplace(&ws.root, &path);
-          Vec::new()
-        } else {
-          let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
-          aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect()
-        };
+        let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
+        let displaced = aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect();
         index.remove(&path);
         note_arrived(ws, &path, None)?;
         done.removed += 1;
         let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-        set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+        set_aside(store, ws, author, displaced, open, &path, resumed_look, &mut done)?;
       }
     }
   }

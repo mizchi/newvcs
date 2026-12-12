@@ -6701,6 +6701,79 @@ fn beside_git_a_git_commit_during_a_sync_keeps_the_workspaces_own_edits() {
   assert_eq!(said.lines().last(), Some("1"), "the workspace's own edit was put back: {said}");
 }
 
+/// A Git commit made while `nv restore` went back over commits (`before-sync` over what a sync
+/// brought, `pushed` over the workspace's own): Git's commit stands on what the restore went back
+/// over, and the files the restore wrote are put back as that commit has them. Left, they were a
+/// revert of the commits below it, as uncommitted changes, and the next commit published it
+/// (sixty-third round: B's next `nv commit` and `nv push` took A's work off the ref, and
+/// `nv check` said the two were in step).
+#[test]
+fn beside_git_a_git_commit_during_a_restore_does_not_revert_what_it_stands_on() {
+  for to in ["before-sync", "pushed"] {
+    let Some((root, url)) = shared_file("git-commit-mid-restore") else { return };
+    // `before-sync`: the commit A pushed is what the restore goes back over. `pushed`: B's own.
+    let setup = if to == "before-sync" {
+      "cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null"
+    } else {
+      "echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null"
+    };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && echo mine > m.txt && git add m.txt && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 3 && git commit -q -m mid && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && git log --format=%s && echo status: && git status --porcelain && echo files: && cat a.txt b.txt m.txt"
+      ),
+    );
+    assert_eq!(code, 0, "{to}: {said}");
+    let (_, after) = said.split_once("status:\n").unwrap_or_default();
+    // A Git hook of nv's that outlives `git commit` may say what it did after.
+    assert!(
+      after.starts_with("files:\ntheirs\ntheirs\nmine\n"),
+      "{to}: the files were left a revert of what Git's commit stands on: {said}"
+    );
+    assert!(said.contains("what nv had written is back as Git's commit has it"), "{to}: {said}");
+  }
+}
+
+/// A sync that finishes one cut short writes over a file saved in its window, renamed in, as one
+/// that is not finishing does not: what it swaps out is kept, and the state named (sixty-third
+/// round: the save was merged with what the ref brought, or written over, and kept whole nowhere).
+#[test]
+fn a_save_made_while_a_sync_cut_short_is_finished_is_kept() {
+  let Some((root, url)) = shared_file("finish-sync-save") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main d >/dev/null 2>&1 && cd c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null 2>&1 && cd ../d && NV_NO_WATCH=1 NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let kept = said.split("checkout <store> ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_default();
+  assert_eq!(kept.len(), 64, "the save was not said to be kept: {said}");
+  // A state on where the workspace stood before the sync: written out elsewhere, it has the save.
+  let (_, back) = script(&root, &format!("cd d && $NV checkout .nv/store {kept} ../kept 2>&1 >/dev/null; cat ../kept/a.txt"));
+  assert_eq!(back.trim_end(), "SAVED", "{said}");
+}
+
+/// A file saved whole while a sync wrote, where the sync was to leave both versions of it with an
+/// edit not committed: the save is the writer's, left as it is and said to be, never said to be
+/// a merge the sync made (sixty-third round: the sync said it had merged the file, "0 files
+/// written", and the advice to edit and commit it published the save as the settled merge, taking
+/// the other writer's line off the ref).
+#[test]
+fn a_file_saved_while_a_sync_writes_is_not_said_to_be_merged() {
+  let Some((root, url)) = shared_file("sync-save-not-merged") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine > b.txt && $NV snapshot . >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && echo EDITOR > .b.tmp && mv -f .b.tmp b.txt && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && echo files: && cat a.txt b.txt && $NV status . 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("files:\ntheirs\nEDITOR\n"), "{said}");
+  assert!(said.contains("saved here while the sync wrote") && said.contains(": b.txt."), "the save was not said to be one: {said}");
+  assert!(!said.contains("both sides changed the same lines of: b.txt"), "a merge the sync did not make was said: {said}");
+}
+
 /// A file nv does not track, because Git is told to leave it out, standing where the ref brings a
 /// file of that name: the sync refuses and names it, before anything is written, as `git pull`
 /// refuses over an untracked file it would overwrite (sixty-second round: it was merged with what
@@ -6718,6 +6791,25 @@ fn beside_git_a_sync_does_not_write_over_a_file_git_leaves_out() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("x.log") && !said.contains("sync=0"), "the sync went ahead over the file: {said}");
   assert!(said.trim_end().ends_with("mine\nfirst"), "the file was written over, or something moved: {said}");
+}
+
+/// A directory Git is told to leave out, standing where the ref brings a file: the sync refuses and
+/// names what is in it, before anything is written (sixty-third round: it wrote the files sorted
+/// before the directory, stopped on "Is a directory", and every command after was refused as one
+/// following a sync cut short until the directory was moved away).
+#[test]
+fn beside_git_a_sync_does_not_stop_half_way_on_a_directory_git_leaves_out() {
+  let Some((root, url)) = shared_file("ignored-dir-in-way") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > build && git add -f build && $NV commit . 'adds build' >/dev/null && $NV push . >/dev/null && cd ../d && echo 'build/' >> .git/info/exclude && mkdir build && echo precious > build/out && $NV sync . 2>&1; echo sync=$?; cat a.txt build/out; git log -1 --format=%s; $NV check . 2>&1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("build/out") && !said.contains("sync=0"), "the sync went ahead: {said}");
+  assert!(said.contains("first\nin step"), "something moved, or a sync was left cut short: {said}");
+  assert!(!said.contains("theirs"), "a file was written: {said}");
 }
 
 /// Sixty-first round: a sync that found Git on another branch at its end (`git switch` made while
@@ -6760,6 +6852,41 @@ fn a_fork_does_not_go_back_below_what_its_parent_pushed() {
   }
 }
 
+/// In the safe range, a workspace whose last push was not heard back from is not forked: the push
+/// may have landed, and the fork would send it again as its own (sixty-third round: the fork's
+/// push said it had pushed the parent's commit, and the fork's reset below it and commit took the
+/// parent's line off the ref).
+#[test]
+fn a_fork_in_the_safe_range_waits_for_the_parents_push_to_be_heard() {
+  let Some((root, url)) = shared_file("fork-unheard") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && echo LP >> a.txt && $NV commit . X >/dev/null && (NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true) && $NV git reset -q --hard HEAD~1 && cd .. && NV_SAFE=1 $NV fork p f 2>&1; echo fork=$?; test -e f && echo made; cd p && ($NV push . >/dev/null 2>&1; true) && cd .. && NV_SAFE=1 $NV fork p f >/dev/null 2>&1; echo again=$?"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("not heard back from") && !said.contains("fork=0") && !said.contains("made"), "{said}");
+  assert!(said.contains("again=0"), "heard back from, the fork goes ahead: {said}");
+}
+
+/// In the safe range, a workspace in the middle of a merge that stopped for a person is not
+/// forked (sixty-third round: the fork settled the parent's stopped merge of a branch it had not
+/// pushed, and pushed the parent's commit as the fork's).
+#[test]
+fn a_fork_in_the_safe_range_waits_for_a_stopped_merge() {
+  let Some((root, url)) = shared_file("fork-in-merge") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && $NV git switch -q -c t && echo LT > a.txt && $NV git commit -qam X && $NV git switch -q main && echo LM > a.txt && $NV commit . M >/dev/null && $NV push . >/dev/null 2>&1; $NV git merge -q t >/dev/null 2>&1; echo merge=$?; cd .. && NV_SAFE=1 $NV fork p f 2>&1; echo fork=$?; test -e f && echo made; true"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("merge=1"), "the merge did not stop: {said}");
+  assert!(said.contains("middle of a merge") && !said.contains("fork=0") && !said.contains("made"), "{said}");
+}
+
 /// A commit the parent made and did not push, kept on another branch, set aside or reset away,
 /// is not the fork's: gone to in the fork, it would be the work of both, and either could make
 /// it again over what the other pushed since (sixty-second round: the fork went ahead, as only
@@ -6767,16 +6894,24 @@ fn a_fork_does_not_go_back_below_what_its_parent_pushed() {
 /// the parent had removed on the ref).
 #[test]
 fn a_fork_does_not_take_the_parents_commits_not_pushed_for_its_own() {
-  for how in ["branch", "reset", "set-aside"] {
+  // `merge`: the fork merges the parent's branch (sixty-third round: it went ahead).
+  // `mark`: the fork restores to the parent's mark of it (sixty-third round: it went ahead).
+  for how in ["branch", "merge", "reset", "set-aside", "mark"] {
     let Some((root, url)) = shared_file(&format!("fork-unpushed-{how}")) else { return };
     let away = match how {
-      "branch" => {
+      "branch" | "merge" => {
         "$NV git switch -q -c t && echo LT >> a.txt && $NV git commit -qam X && $NV git rev-parse HEAD > ../x && $NV git switch -q main"
       }
       "reset" => "echo LT >> a.txt && $NV git commit -qam X && $NV git rev-parse HEAD > ../x && $NV git reset -q --hard HEAD~1",
+      "mark" => "echo LT >> a.txt && $NV commit . X >/dev/null && $NV mark . mx >/dev/null && $NV git reset -q --hard HEAD~1",
       _ => "echo LT >> a.txt && $NV commit . X >/dev/null && $NV git rev-parse HEAD > ../x && $NV restore . pushed >/dev/null",
     };
-    let go = if how == "branch" { "$NV git switch t" } else { "$NV git reset --hard $(cat ../x)" };
+    let go = match how {
+      "branch" => "$NV git switch t",
+      "merge" => "$NV git merge t",
+      "mark" => "$NV restore . mx",
+      _ => "$NV git reset --hard $(cat ../x)",
+    };
     let (code, said) = script(
       &root,
       &format!(
@@ -6784,7 +6919,10 @@ fn a_fork_does_not_take_the_parents_commits_not_pushed_for_its_own() {
       ),
     );
     assert_eq!(code, 1, "{how}: {said}");
-    assert!(said.contains("did not make") && !said.contains("go=0"), "{how}: the fork took the parent's commit for its own: {said}");
+    assert!(
+      (said.contains("did not make") || said.contains("parent made before the fork")) && !said.contains("go=0"),
+      "{how}: the fork took the parent's commit for its own: {said}"
+    );
   }
 }
 
