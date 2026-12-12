@@ -688,7 +688,9 @@ There Git is Git:
   first compares that with Git's `HEAD`, which is two small files read,
   and if Git has moved takes the new commits in with their ids. On oxc,
   after a raw `git commit`, that costs 15 ms once. `nv check <dir>` says
-  how the two stand without changing anything.
+  how the two stand without changing anything, and exits 0 only when they
+  are in step and nothing is waiting to be finished: with a command cut
+  short (a restore, a sync), it says so first, and exits 1.
 - **`nv commit` is a commit by Git.** The paths that differ between the
   last commit and the recorded state are staged with `git add` and
   committed with `git commit`, from the files. So what

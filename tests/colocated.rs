@@ -1512,7 +1512,9 @@ fn what_a_killed_commit_left_is_said_as_it_is() {
 
 /// Thirty-second round, the random tester run on the fixes: a restore cut short (a SIGTERM),
 /// then every snapshot, mark, commit and other restore refused until it was finished, while
-/// `nv check` said only "in step". It says what is cut short, and what finishes it.
+/// `nv check` said only "in step". It says what is cut short, and what finishes it; and not
+/// "in step" first, with exit 0, while nothing can be recorded (fifty-fifth round: read by its
+/// first line, or its exit code, it said all was well).
 #[test]
 fn check_says_what_was_cut_short() {
   let dir = adopted("check-cut-short");
@@ -1521,9 +1523,11 @@ fn check_says_what_was_cut_short() {
   let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
   assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
   let checked = sh(&dir, "$NV check .");
-  assert_eq!(checked.status.code(), Some(0), "{}", text(&checked));
+  assert_eq!(checked.status.code(), Some(1), "{}", text(&checked));
   let said = text(&checked);
-  assert!(said.starts_with("in step\n") && said.contains("cut short") && said.contains("finishes it"), "{said}");
+  assert!(!said.contains("in step"), "{said}");
+  assert!(said.starts_with("Git and nv are at the same commit, but a command was cut short here:\n"), "{said}");
+  assert!(said.contains("cut short") && said.contains("finishes it"), "{said}");
   ok(&dir, &format!("$NV restore . {state} >/dev/null"));
   assert_eq!(ok(&dir, "$NV check ."), "in step");
 }

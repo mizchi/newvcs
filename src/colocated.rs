@@ -806,7 +806,7 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
     (None, None) => None,
   };
   let both = format!("Git is at {} on {}, nv at {}", short(&oid), branch.as_deref().unwrap_or("no branch"), short(&nv));
-  let (code, mut said) = match drift {
+  let (mut code, mut said) = match drift {
     Drift::InStep => (0, "in step".to_string()),
     Drift::NvMoved => (1, format!("nv caught up with a server and Git was not brought along: {both}\n`nv reconcile .` brings it")),
     // nv's own commit, which a publishing cut short made and did not take in, is not a move of
@@ -830,6 +830,12 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
   // finished: said here too, as `status` says it (thirty-second round: a restore cut by SIGTERM,
   // every snapshot and commit refused, and `check` said only "in step").
   if let Err(why) = workspace::interrupted(&ws) {
+    // Not "in step" first, nor exit 0, while nothing can be recorded (fifty-fifth round: read by
+    // its first line or its exit code, it said all was well).
+    if code == 0 {
+      code = 1;
+      said = said.replacen("in step", "Git and nv are at the same commit, but a command was cut short here:", 1);
+    }
     said = format!("{said}\n{why}");
   }
   if let Some(off) = off_branch_said(&ws) {
