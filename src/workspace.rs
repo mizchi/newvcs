@@ -3282,7 +3282,17 @@ fn own_repository(dir: &Path) -> bool {
       }),
       Err(_) => false,
     };
-    head && at.join("objects").is_dir() && at.join("refs").is_dir()
+    // A linked worktree's directory has its objects and refs where its `commondir` says, as Git
+    // reads it (fifty-sixth round: a worktree made inside the directory was taken for its files).
+    let common = match std::fs::read(at.join("commondir")) {
+      Ok(said) => {
+        let said = said.strip_suffix(b"\n").unwrap_or(&said);
+        let said = said.strip_suffix(b"\r").unwrap_or(said);
+        at.join(std::ffi::OsStr::from_bytes(said))
+      }
+      Err(_) => at.to_path_buf(),
+    };
+    head && common.join("objects").is_dir() && common.join("refs").is_dir()
   }
   let git = dir.join(".git");
   match std::fs::metadata(&git) {

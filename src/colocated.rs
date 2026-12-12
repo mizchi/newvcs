@@ -1917,6 +1917,14 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // And of those, the ones Git is told to leave as they are (`skip-worktree`, `assume-unchanged`):
   // Git would not commit an edit of one, and nv does not leave it out unsaid.
   let mut let_be = Vec::new();
+  // And of those nv has an edit of, the ones whose record in Git's index has the file's size and
+  // time of writing (fifty-sixth round: an edit made with the time put back, as `cp -p` leaves
+  // it). Git compares the time the file last changed in any way to the second, or not at all
+  // (`core.trustctime`), and took the file for unchanged: nothing was committed, or the rest was,
+  // unsaid. Their records in nv's copy of the index lose what Git compares, so that Git reads them.
+  // Where nv cannot read Git's index, each of them is.
+  let mut doubted: Vec<u8> = Vec::new();
+  let mut doubt_all = false;
   // Read from Git's index where nv can read it as Git does; else asked of `ls-files`, which reads
   // no list of paths from a file: they are given as arguments, some at a time.
   let gits = gits_index(&dir);
@@ -1937,10 +1945,21 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         {
           let_be.push(format!("{} ({how})", String::from_utf8_lossy(&name)));
         }
+        if entry.is_some()
+          && let Some(meta) = on_disk(&dir, path)
+          && meta.is_file()
+          && u64::from(found.stat.size) == meta.len() & 0xffff_ffff
+          && i64::from(found.stat.mtime.secs) == std::os::unix::fs::MetadataExt::mtime(&meta)
+        {
+          doubted.extend(format!("{:o} {}\t", found.mode.bits(), found.id.to_hex()).as_bytes());
+          doubted.extend(&name);
+          doubted.push(0);
+        }
         in_index.insert(name);
       }
       continue;
     }
+    doubt_all = true;
     let names: Vec<std::ffi::OsString> =
       some.iter().map(|(path, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(&dir, path))).collect();
     let known = looking(git(&dir))
@@ -1966,6 +1985,23 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         let_be.push(format!("{} ({how})", String::from_utf8_lossy(&path)));
       }
       in_index.insert(path);
+    }
+  }
+  // Under a sparse checkout, a file outside its definition, written on disk: Git takes the bit
+  // that keeps it out off the file once it finds it present, and then stages it no more than
+  // before (`git add` refuses it, `git commit -a` passes over it). nv committed the rest and left
+  // it out unsaid (fifty-sixth round); it names it. Git says which paths are inside.
+  if kept_out_by_rules(&dir) {
+    let edited: Vec<Vec<u8>> = changed.iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| git_name(&dir, path)).collect();
+    let inside = sparse_inside(&dir, &edited)?;
+    let mut outside: Vec<String> =
+      edited.iter().filter(|path| !inside.contains(*path)).map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+    if !outside.is_empty() {
+      outside.sort();
+      return Err(format!(
+        "these are outside the sparse checkout's definition, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nCommit them with Git (`git add --sparse <path>` and `git commit`), undo the edits, or widen the definition (`git sparse-checkout add`), and `nv commit` again. Nothing was touched.",
+        outside.join(", ")
+      ));
     }
   }
   if !let_be.is_empty() {
@@ -2093,6 +2129,19 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   } else {
     "some"
   };
+  // Over the commit Git is on, nothing of Git's records is read.
+  if how != "these" && (doubt_all || !doubted.is_empty()) {
+    let done = if doubt_all {
+      let paths: Vec<Vec<u8>> = to_add.iter().map(|path| git_name(&dir, path)).collect();
+      copy_entries(&dir, &own, &paths)
+    } else {
+      own_entries(&dir, &own, &doubted)
+    };
+    if let Err(e) = done {
+      let _ = std::fs::remove_file(&own);
+      return Err(e);
+    }
+  }
   let (_, before) = git_head(&dir);
   let before_text = before.clone().unwrap_or_else(|| "-".to_string());
   // What is about to be committed, on what, and whether all of the index is nv's to bring up to
@@ -2394,6 +2443,26 @@ fn renamed_out_of_sight(root: &Path, staged: &[Staged], changed: &[(Vec<u8>, Opt
   Ok(found)
 }
 
+/// Put records (`<mode> <id>\t<path>`, each ended by a NUL) into the index nv builds its commit
+/// in, each with nothing of the file's times or size, so that Git reads the file before it takes
+/// it for its record.
+fn own_entries(root: &Path, own: &Path, records: &[u8]) -> Result<()> {
+  let mut child = git(root)
+    .env("GIT_INDEX_FILE", own)
+    .args(["update-index", "-z", "--index-info"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  feed(&mut child, records)?;
+  let out = child.wait_with_output().map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!("Git would not take its records into nv's index:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  Ok(())
+}
+
 /// Put what Git's index has at these paths into the index nv builds its commit in.
 fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
   let names: Vec<std::ffi::OsString> =
@@ -2407,20 +2476,7 @@ fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
   if !listed.status.success() {
     return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&listed.stderr).trim()));
   }
-  let mut child = git(root)
-    .env("GIT_INDEX_FILE", own)
-    .args(["update-index", "-z", "--index-info"])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::piped())
-    .spawn()
-    .map_err(|e| format!("cannot run git: {e}"))?;
-  feed(&mut child, &listed.stdout)?;
-  let out = child.wait_with_output().map_err(|e| e.to_string())?;
-  if !out.status.success() {
-    return Err(format!("Git would not take the renamed files into nv's index:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
-  }
-  Ok(())
+  own_entries(root, own, &listed.stdout)
 }
 
 /// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part
@@ -4043,16 +4099,45 @@ pub fn published(store: &mut Store, ws: &Workspace) -> Result<()> {
 /// checkout, `skip-worktree`): absent from the disk, and not removed. `None` where Git is
 /// not asked to keep anything out, which is nearly everywhere, and then no process is started.
 pub fn kept_out(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
-  if !shared(root) {
-    return None;
-  }
-  let sparse = root.join(".git").join("info").join("sparse-checkout").is_file()
-    || crate::git::config_value(root, "core", "sparsecheckout").is_some_and(|value| value == "true");
-  if !sparse {
+  if !shared(root) || !kept_out_by_rules(root) {
     return None;
   }
   let out = looking(git(root)).args(["ls-files", "-t", "-z"]).output().ok()?;
   Some(out.stdout.split(|&b| b == 0).filter_map(|line| line.strip_prefix(b"S ")).map(<[u8]>::to_vec).collect())
+}
+
+/// Whether Git keeps paths out of the working tree by rules of a sparse checkout.
+fn kept_out_by_rules(root: &Path) -> bool {
+  root.join(".git").join("info").join("sparse-checkout").is_file()
+    || crate::git::config_value(root, "core", "sparsecheckout").is_some_and(|value| value == "true")
+}
+
+/// Which of these paths (Git's names) the sparse checkout's definition takes in, as Git says.
+fn sparse_inside(root: &Path, paths: &[Vec<u8>]) -> Result<std::collections::HashSet<Vec<u8>>> {
+  if paths.is_empty() {
+    return Ok(Default::default());
+  }
+  let mut child = looking(git(root))
+    .args(["sparse-checkout", "check-rules", "-z"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  let mut listed = Vec::new();
+  for path in paths {
+    listed.extend(path);
+    listed.push(0);
+  }
+  feed(&mut child, &listed)?;
+  let out = child.wait_with_output().map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!(
+      "Git would not say which paths its sparse checkout takes in (`git sparse-checkout check-rules`, Git 2.41 and later), and nv does not commit what Git may leave out. Nothing was touched.\n{}",
+      String::from_utf8_lossy(&out.stderr).trim()
+    ));
+  }
+  Ok(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 const EXCLUDED: &str = ".nv/";

@@ -4050,3 +4050,81 @@ fn a_directory_where_git_let_go_of_a_file_is_not_left_out() {
   ok(&dir, "$NV commit . 'add util/' >/dev/null");
   assert_eq!(ok(&dir, "git show HEAD:util/mod.py"), "precious");
 }
+
+/// Fifty-sixth round: an edit that keeps a file's size and its time of writing (as `cp -p`,
+/// `rsync -a` or `touch -r` leave it) is a change nv sees, by the time the file last changed in
+/// any way, and Git does not, where it compares that time to the second or not at all
+/// (`core.trustctime`). `nv commit` said "nothing to commit" and took Git's word for the file from
+/// then on; with another file changed, it published that one and left the edit out unsaid. The
+/// edit is committed with the rest.
+#[test]
+fn an_edit_that_keeps_size_and_time_is_committed_beside_git() {
+  // Alone, with another edit, and with something the user staged (the commit is `--only` its paths).
+  for (other, staged) in [(false, false), (true, false), (false, true)] {
+    let dir = adopted(&format!("same-size-same-time-{other}-{staged}"));
+    ok(&dir, "git config core.trustctime false && touch -d '2020-01-01' a.txt && git update-index -q --refresh");
+    ok(&dir, "printf 'ONE\\ntwo\\nthree\\n' | dd of=a.txt conv=notrunc status=none && touch -d '2020-01-01' a.txt");
+    if other {
+      ok(&dir, "echo y > d/x.txt");
+    }
+    if staged {
+      ok(&dir, "git update-index --chmod=+x d/x.txt");
+    }
+    let fooled = if other {
+      " M d/x.txt"
+    } else if staged {
+      "MM d/x.txt"
+    } else {
+      ""
+    };
+    assert_eq!(String::from_utf8_lossy(&sh(&dir, "git status --porcelain").stdout).trim_end(), fooled, "Git is fooled");
+    let said = ok(&dir, "$NV commit . 'edit a' 2>&1");
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "ONE\ntwo\nthree", "{said}");
+    assert_eq!(
+      String::from_utf8_lossy(&sh(&dir, "git status --porcelain").stdout).trim_end(),
+      if staged { "MM d/x.txt" } else { "" },
+      "{said}"
+    );
+    assert!(!ok(&dir, "$NV status . 2>&1").contains("a.txt"), "{said}");
+  }
+}
+
+/// Fifty-sixth round: a tracked file outside a sparse checkout's definition, written on disk.
+/// Git leaves it out of what it stages (`git add` refuses it, `git commit -a` passes over it), and
+/// `nv commit` published the rest without it and said nothing; alone, Git made no commit. nv does
+/// not leave a recorded edit out unsaid: it refuses, names the file and says how to commit it.
+#[test]
+fn an_edit_outside_the_sparse_definition_is_not_left_out_unsaid() {
+  let dir = adopted("sparse-outside");
+  ok(&dir, "git sparse-checkout set --no-cone /d/ && test ! -e a.txt");
+  // Git takes the bit that keeps it out off a file it finds present.
+  ok(&dir, "echo written > a.txt && echo y > d/x.txt && git status >/dev/null && git ls-files -t a.txt | grep -q '^H '");
+  let head = ok(&dir, "git rev-parse HEAD");
+  let out = sh(&dir, "$NV commit . both");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("a.txt") && said.contains("sparse"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), head, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "written");
+  // Committed with Git, the rest is nv's to publish.
+  ok(&dir, "git add --sparse a.txt && git commit -qm a");
+  ok(&dir, "$NV commit . rest >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt; git show HEAD:a.txt"), "y\nwritten");
+}
+
+/// Fifty-sixth round: a linked worktree of the repository made inside the adopted directory
+/// (`git worktree add wt`) is a repository of its own to Git (`?? wt/`), and its files are not
+/// this one's. nv took them for this one's: `nv status` listed them, `nv commit` failed with
+/// "Git did not make the commit", and a restore to before the worktree removed one of its files.
+/// The `.git` file of a linked worktree names a directory with no objects of its own: they are
+/// where its `commondir` says.
+#[test]
+fn a_linked_worktree_inside_the_directory_is_not_its_files() {
+  let dir = adopted("worktree-inside");
+  ok(&dir, "$NV mark . before >/dev/null && git branch b1 && git worktree add -q wt b1 && echo x > wt/a.txt");
+  assert!(!ok(&dir, "$NV status . 2>&1").contains("wt/"), "status lists the worktree's files");
+  ok(&dir, "echo edited > a.txt && $NV commit . edit >/dev/null");
+  assert_eq!(ok(&dir, "git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt");
+  ok(&dir, "$NV restore . before >/dev/null");
+  assert_eq!(ok(&dir, "cat wt/a.txt; cd wt && git status --porcelain"), "x\n M a.txt");
+}
