@@ -93,7 +93,9 @@ pub fn header_as_git_takes(rest: &[u8]) -> bool {
     Some(end) => (&rest[..end + 1], true),
     None => (rest, rest.ends_with(b"\n")),
   };
-  if !ended || !rest_ok(rest) {
+  // Nor a NUL anywhere, the message included: Git's commit refuses one and its `fsck --strict`
+  // calls it `nulInCommit` (sixty-third round: a server took one, and the history failed fsck).
+  if !ended || !rest_ok(rest) || rest.contains(&0) {
     return false;
   }
   let lines: Vec<&[u8]> = header.strip_suffix(b"\n").unwrap_or(header).split(|&b| b == b'\n').collect();
@@ -434,6 +436,10 @@ mod tests {
       b"author a <a<b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n",
       b"author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000",
       b"author a <a@b> 1 +0000\nParent 0123\ncommitter a <a@b> 1 +0000\n\nm\n",
+      // A NUL in the message, which Git's commit refuses and its `fsck --strict` calls
+      // `nulInCommit` (sixty-third round: a server took it, and the history failed Git's fsck).
+      b"author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\0x\n",
+      b"author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n\0",
     ] {
       assert!(!header_as_git_takes(rest), "{}", String::from_utf8_lossy(rest));
     }

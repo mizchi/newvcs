@@ -8,7 +8,7 @@ import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo } = await import("../src/repo.ts");
+const { Repo, SCOPE_REFS } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
@@ -487,6 +487,31 @@ test("a label granted a new key lets go of what its old key declared", async () 
   assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: "src", key: w2 })).status, 200);
   const events = ((await body(await t.ask("/o/r/events/all?after=0", { key: w2 }))).events as Json[]).filter((e) => e.kind === "released");
   assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]]);
+});
+
+test("a label holds declarations on a bounded number of refs, so taking its key back costs a bounded step", async () => {
+  // Sixty-third round: a key declared 256 paths on each of 6,000 refs nobody pushed to; none of
+  // them lapsed, and taking the key back let go of 1.5 million in one step, the repository held
+  // for 4.3 s. What has lapsed does not count, and is let go of, with its event, when it is asked.
+  const t = await team();
+  const declare = (ref: string, ttl = 60) => t.ask(`/o/r/scope/${ref}?ttl=${ttl}`, { method: "POST", body: "src", key: t.worker });
+  for (let i = 0; i < SCOPE_REFS; i++) assert.equal((await declare(`d${i}`, i < 2 ? 3 : 60)).status, 200, `d${i}`);
+  const refused = await declare(`d${SCOPE_REFS}`);
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.match((await body(refused)).error as string, new RegExp(`${SCOPE_REFS} refs`));
+  // Declared again where it holds already: what it says now.
+  assert.equal((await declare("d5")).status, 200);
+  // Released on one, it may declare on another.
+  assert.equal((await t.ask(`/o/r/scope/d5`, { method: "DELETE", key: t.worker })).status, 204);
+  assert.equal((await declare(`d${SCOPE_REFS}`)).status, 200);
+  // Lapsed on two refs nobody touched: those are let go of, and two more may be declared.
+  assert.equal((await declare(`d${SCOPE_REFS + 1}`)).status, 409);
+  await wait(3200);
+  assert.equal((await declare(`d${SCOPE_REFS + 1}`)).status, 200);
+  assert.equal((await declare(`d${SCOPE_REFS + 2}`)).status, 200);
+  assert.equal((await declare(`d${SCOPE_REFS + 3}`)).status, 409);
+  const lapsed = ((await body(await t.ask("/o/r/events/all?after=0", { key: t.worker }))).events as Json[]).filter((e) => e.kind === "lapsed");
+  assert.deepEqual(lapsed.map((e) => [e.ref, e.by, e.paths]).sort(), [["d0", "w1", ["src"]], ["d1", "w1", ["src"]]]);
 });
 
 test("a ref that differs from one here only in case is not told to push its first commit", async () => {

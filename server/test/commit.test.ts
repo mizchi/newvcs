@@ -136,6 +136,14 @@ test("the server and the client take the same headers", () => {
   assert.deepEqual(differ.slice(0, 10), []);
 });
 
+test("a NUL in a commit's message is refused, as Git's fsck refuses it", () => {
+  // Sixty-third round: the header was held to having none, the message was not, and a ref took a
+  // commit that Git's commit would not make and its `fsck --strict` calls `nulInCommit`.
+  const rest = (message: string) => new TextEncoder().encode(`author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n${message}`);
+  assert.ok(headerAsGitTakes(rest("m\n")));
+  for (const message of ["m\0x\n", "\0", "m\n\n\0\n"]) assert.ok(!headerAsGitTakes(rest(message)), JSON.stringify(message));
+});
+
 test("a date is read as Git's fsck reads it", () => {
   // The same as `commit::tests::a_header_is_held_to_what_git_takes_where_a_server_hands_it_over`:
   // spaces and tabs before it, and no sign, other white space or zero first after them.

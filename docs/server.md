@@ -622,13 +622,17 @@ nv team follow ./w w                     # a worker: the events since its cursor
   path no tree may have is refused as a push's would be, and so is one with
   `.gitmodules` or `.gitattributes` as a directory on its way. A ref a push
   could not start (`MAIN` beside `main`, `main/x`) takes no declaration. At
-  most 256 paths. The server takes a time in seconds, from one second to a
-  day (`ttl`), 1,800 seconds where none is given; `nv team scope` takes
+  most 256 paths, and a label holds declarations on at most 64 refs at once:
+  a 65th is refused (409) until one is released or lapses, so taking a key
+  back lets go of at most 16,384 paths in its one step (sixty-third round:
+  6,000 refs of 256 paths each, on refs nobody pushed to, held the
+  repository 4.3 s). The server takes a time in seconds, from one second to
+  a day (`ttl`), 1,800 seconds where none is given; `nv team scope` takes
   minutes, from one to 1,440.
 - A declaration holds for its time after its holder last declared or pushed
   to the ref: a push by its label keeps it. Past that it lapses, with a
-  `lapsed` event, at the next write to the ref's declarations or the next
-  push to the ref; `GET /<o>/<r>/scope/<ref>` (`nv team scopes`) leaves out
+  `lapsed` event, at the next write to the ref's declarations, the next
+  push to the ref, or the next declaration by its label on any ref; `GET /<o>/<r>/scope/<ref>` (`nv team scopes`) leaves out
   what has lapsed and writes nothing. `nv team release` (`DELETE`) lets go,
   with a `released` event. Declaring is `scoped`. `nv team events` and
   `nv team follow` give all three.

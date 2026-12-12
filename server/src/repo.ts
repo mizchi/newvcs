@@ -180,6 +180,10 @@ export const SCOPE_TTL = 1800;
 export const SCOPE_TTL_MAX = 86400;
 /// The most paths one declaration names.
 export const SCOPE_PATHS = 256;
+/// The most refs one label holds declarations on at once: what a label holds is what taking its
+/// key back lets go of in one step (sixty-third round: 6,000 refs of 256 paths held the
+/// repository 4.3 s).
+export const SCOPE_REFS = 64;
 
 /// A path's entry, as a pusher states it and as the server knows it.
 export type Stated = { mode: number; id: string };
@@ -297,6 +301,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS provenance (landed BLOB PRIMARY KEY, submitted BLOB NOT NULL, ref TEXT NOT NULL, seq INTEGER NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, signed BLOB) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS provenance_submitted ON provenance (submitted);
       CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS scopes_by ON scopes (by, ref);
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -1859,6 +1864,19 @@ export class Repo extends DurableObject<Env> {
     for (const [by, paths] of byLabel) this.event("lapsed", { ref, by, paths });
   }
 
+  /// A label's declarations, on any ref, whose time is past are let go, each ref's with an event,
+  /// as `lapse` lets go of a ref's: one on a ref nobody touches still lapses when its holder
+  /// declares again.
+  private lapseOf(by: string, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const gone = sql.exec<{ ref: string; path: string }>("SELECT ref, path FROM scopes WHERE by = ? AND active + ttl * 1000 < ? ORDER BY ref, path", by, now).toArray();
+    if (gone.length === 0) return;
+    sql.exec("DELETE FROM scopes WHERE by = ? AND active + ttl * 1000 < ?", by, now);
+    const byRef = new Map<string, string[]>();
+    for (const { ref, path } of gone) byRef.set(ref, [...(byRef.get(ref) ?? []), path]);
+    for (const [ref, paths] of byRef) this.event("lapsed", { ref, by, paths });
+  }
+
   /// The live declarations of other labels than `by` that hold any of `paths`, folded as a file
   /// system that does not tell case apart takes them.
   private heldAgainst(ref: string, by: string, paths: string[], now: number): { path: string; by: string; held: string; until: number }[] {
@@ -1924,6 +1942,11 @@ export class Repo extends DurableObject<Env> {
       }
       const now = Date.now();
       this.lapse(ref, now);
+      this.lapseOf(by, now);
+      const [{ n: elsewhere }] = sql.exec<{ n: number }>("SELECT COUNT(DISTINCT ref) AS n FROM scopes WHERE by = ? AND ref != ?", by, ref).toArray() as [{ n: number }];
+      if (elsewhere >= SCOPE_REFS) {
+        return { status: 409, body: { error: `${by} holds declarations on ${elsewhere} refs, and a label holds them on at most ${SCOPE_REFS} refs at once: nothing was declared; release one first` } };
+      }
       const held = this.heldAgainst(ref, by, paths, now);
       if (held.length > 0) {
         const first = held[0]!;

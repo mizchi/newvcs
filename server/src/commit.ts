@@ -167,7 +167,9 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
       break;
     }
   }
-  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest)) return false;
+  // Nor a NUL anywhere, the message included: Git's commit refuses one and its `fsck --strict`
+  // calls it `nulInCommit` (sixty-third round: one was taken, and the history failed fsck).
+  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest) || rest.includes(0)) return false;
   const header = new TextDecoder("latin1").decode(rest.subarray(0, end < 0 ? rest.length : end));
   const lines = header.replace(/\n$/, "").split("\n");
   // The date as Git's fsck reads it: spaces and tabs before it (the thirteenth round's third
