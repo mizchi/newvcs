@@ -2357,7 +2357,9 @@ fn left_by_a_checkout(
             && std::fs::read_link(&at).is_ok_and(|to| blob(store, &entry.id).is_ok_and(|want| to.as_os_str().as_bytes() == want.as_slice()))
         }
         Some(entry)
-          if entry.mode != MODE_GITLINK && meta.is_file() && (meta.permissions().mode() & 0o111 != 0) == (entry.mode & 0o111 != 0) =>
+          if entry.mode != MODE_GITLINK
+            && meta.is_file()
+            && (meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0) == (entry.mode & 0o111 != 0) =>
         {
           let bytes = std::fs::read(&at).map_err(|e| fail(&at, e))?;
           match converted(store, eols, &path, entry)? {
@@ -2461,7 +2463,7 @@ fn read_content(path: &Path, meta: &std::fs::Metadata) -> Result<Content> {
     let to = std::fs::read_link(path).map_err(|e| e.to_string())?;
     return Ok((MODE_LINK, to.into_os_string().into_vec()));
   }
-  let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
+  let mode = if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 };
   Ok((mode, std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?))
 }
 
@@ -2520,7 +2522,7 @@ fn unchanged(known: &Indexed, meta: &std::fs::Metadata, ctimes: Ctimes, modes: b
     && known.size == meta.len()
     && known.mtime == mtime_of(meta)
     && link == meta.file_type().is_symlink()
-    && (link || !modes || (known.entry.mode & 0o111 != 0) == (meta.permissions().mode() & 0o111 != 0))
+    && (link || !modes || (known.entry.mode & 0o111 != 0) == (meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0))
 }
 
 /// Whether the executable bit of a file on disk says what its mode is: Git's `core.fileMode`,

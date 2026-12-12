@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MODE_DIR: u32 = 0o40000;
 pub const MODE_LINK: u32 = 0o120000;
+/// The bit of a file's mode on disk that makes it executable to Git: the owner's alone. A file
+/// only others may run is not executable to Git (fifty-third round: one of mode 0655 was recorded
+/// as 100755, and the commit's Git id was not the one Git gives the same files).
+pub const OWNER_RUNS: u32 = 0o100;
 /// A commit of another repository: a submodule. Its id is Git's, zero-padded.
 pub const MODE_GITLINK: u32 = 0o160000;
 

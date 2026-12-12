@@ -4324,7 +4324,7 @@ fn arrive_from(
               let written = crate::store::object_id(Kind::Blob, &text);
               let mode = std::fs::symlink_metadata(&file).map_or(0o100644, |meta| {
                 use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
+                if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 }
               });
               workspace::write_text(&ws.root, &file, &text, None)?;
               note_arrived_as(ws, &path, Some((mode, written)), Some(length))?;

@@ -287,7 +287,7 @@ fn on_disk_as_is(root: &Path, path: &[u8]) -> Option<(u32, std::sync::Arc<Vec<u8
   if !meta.is_file() {
     return None;
   }
-  let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
+  let mode = if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 };
   Some((mode, std::sync::Arc::new(std::fs::read(&full).ok()?)))
 }
 

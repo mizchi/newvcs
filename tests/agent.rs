@@ -4258,3 +4258,20 @@ fn a_checkout_does_not_amend_the_commit_it_started_on() {
     "mkdir ../amend-new && cd ../amend-new && $NV git init -q && echo x > x && $NV commit . x >/dev/null && echo y > x && $NV git commit -qa --amend -m again",
   );
 }
+
+#[test]
+fn a_file_only_others_may_execute_is_not_executable_as_git_sees_it() {
+  // Fifty-third round: a file of mode 0655 was recorded as 100755; Git looks at the owner's bit
+  // alone and records 100644, so nv's commit had another tree and another Git id than Git's.
+  let dir = workspace("exec-owner");
+  ok(&dir, "echo x > f && chmod 0655 f && echo y > g && chmod 0744 g && $NV commit . modes >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree HEAD");
+  assert!(tree.lines().any(|l| l.starts_with("100644") && l.ends_with("\tf")), "{tree}");
+  assert!(tree.lines().any(|l| l.starts_with("100755") && l.ends_with("\tg")), "{tree}");
+  // Made executable and committed, the owner's bit taken away again is a change, and checking
+  // the file out puts it back.
+  ok(&dir, "chmod 0755 f && $NV commit . exec >/dev/null && chmod 0655 f");
+  assert_eq!(ok(&dir, "$NV git status --short"), "M f", "a file the owner may not run is a change");
+  ok(&dir, "$NV git checkout -- f");
+  assert_eq!(ok(&dir, "stat -c %a f"), "755");
+}
