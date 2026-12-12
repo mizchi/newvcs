@@ -3988,3 +3988,46 @@ fn every_reported_write_to_a_file_git_took_away_is_kept() {
   // Never published.
   assert!(!text(&sh(&dir, "for c in $(git log --all --format=%H); do git show $c:f 2>/dev/null; done")).contains("agent"));
 }
+
+/// Fifty-fourth round: a write to a file Git stopped tracking that no command names was in no
+/// state: one made by a shell command, which the hook takes in by looking at every file, and one
+/// made while the watcher was down, which its first look takes in. Both looks passed over files
+/// Git had let go of, and `git reset --hard ORIG_HEAD` took the write. A look at every file looks
+/// at those too, and keeps what they hold as last round's fix keeps a reported write.
+#[test]
+fn a_write_nobody_named_to_a_file_git_took_away_is_kept_by_a_look_at_every_file() {
+  for (name, how) in [("shell", "hook"), ("walk", "snapshot")] {
+    let dir = adopted(&format!("unnamed-write-after-git-reset-{name}"));
+    ok(&dir, "echo f1 > f.txt && git add f.txt && git commit -qm 'add f' && $NV reconcile . >/dev/null");
+    ok(&dir, "git reset -q HEAD~1 && $NV reconcile . >/dev/null && echo unnamed > f.txt");
+    if how == "hook" {
+      let full = std::fs::canonicalize(&dir).unwrap();
+      let event = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","cwd":"{}","tool_input":{{"command":"echo unnamed > f.txt"}},"tool_response":{{"stdout":""}}}}"#,
+        full.display()
+      );
+      std::fs::write(dir.join(format!("../{name}-event.json")), event).unwrap();
+      let out = sh(&dir, &format!("$NV hook claude < ../{name}-event.json"));
+      assert!(out.status.success(), "{}", text(&out));
+      let said = String::from_utf8_lossy(&out.stdout).into_owned();
+      assert!(said.contains("kept as"), "{name}: the session is told: {said}");
+    } else {
+      ok(&dir, "$NV snapshot . >/dev/null");
+    }
+    ok(&dir, "git reset -q --hard ORIG_HEAD");
+    assert_eq!(ok(&dir, "cat f.txt"), "f1");
+    let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+    let kept = ids.lines().any(|id| {
+      let out = dir.join(format!("../kept-unnamed-{name}-{}", &id[..12]));
+      let _ = std::fs::remove_dir_all(&out);
+      sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+        && std::fs::read_to_string(out.join("f.txt")).is_ok_and(|f| f == "unnamed\n")
+    });
+    assert!(kept, "{name}: the write is in some state");
+    // Looked at again with nothing new, nothing more is kept.
+    let before = ok(&dir, "$NV log . | wc -l");
+    ok(&dir, "git reset -q HEAD~1 && $NV reconcile . >/dev/null && $NV snapshot . >/dev/null && $NV snapshot . >/dev/null");
+    let after: usize = ok(&dir, "$NV log . | grep -c 'kept, not published' || true").parse().unwrap_or(0);
+    assert!(after <= before.parse::<usize>().unwrap(), "{name}");
+  }
+}

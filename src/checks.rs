@@ -355,6 +355,8 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
   // own, whose tree and home nobody else may enter.
   let nobody = (unsafe { libc::geteuid() } == 0).then(own_user);
   if let Some(id) = nobody {
+    // Whatever runs as that user now is left from a check that was itself killed: it goes first.
+    stop_all_of(id)?;
     for at in [dir, home.as_path()] {
       given_to(at, id)?;
       std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -396,7 +398,14 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
       command.uid(id).gid(id);
     }
     let started = Instant::now();
-    let outcome = match crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name)) {
+    let ran = crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name));
+    // What it left running (a process put in a session of its own) goes with it: left, it would
+    // write into the next check that runs as the same user, of whatever repository (fifty-fourth
+    // round: a candidate's leftover wrote `good` into another repository's check, which passed).
+    if let Some(id) = nobody {
+      stop_all_of(id)?;
+    }
+    let outcome = match ran {
       Ok(status) if status.success() => Outcome::Passed,
       Ok(_) => Outcome::Failed,
       Err(why) if why.contains("did not finish") => Outcome::TimedOut,
@@ -405,6 +414,64 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
     results.push((check.name.clone(), outcome, started.elapsed()));
   }
   Ok(results)
+}
+
+/// Stop every process that runs as `id`, the user of a check: from a process of that user, which
+/// may signal those and no other, until there is none (`kill(-1)` passes over the one sending).
+fn stop_all_of(id: u32) -> Result<()> {
+  let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+  command.arg("stop-all-of-this-user").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).env_clear();
+  {
+    use std::os::unix::process::CommandExt;
+    command.uid(id).gid(id);
+  }
+  for _ in 0..3 {
+    let status = crate::limits::run(&mut command, Some(Duration::from_secs(30)), "the stop of what a check left running")?;
+    // Asked again from here, where every process is seen.
+    if status.success() && !running_as(id, std::process::id()) {
+      return Ok(());
+    }
+  }
+  Err(format!("what a check left running, as user {id}, could not be stopped: nothing is recorded"))
+}
+
+/// The program that `stop_all_of` runs as the check's user: everything else that user runs is
+/// stopped, then killed, again until nothing is left to signal.
+pub fn stop_all_of_this_user() -> i32 {
+  // Stopped first, nothing forks; a second pass reaches what forked before the first. Then
+  // killed, and looked for until none is left that runs, three looks in a row: a process forked
+  // while a signal went round can be passed over by it, and one killed is gone once it is
+  // reaped, and until then signalled as if it were there. Where there is no `/proc` to look in,
+  // the signals are sent until none is taken.
+  let looks = std::path::Path::new("/proc/self/status").exists();
+  let mut none_seen = 0;
+  for _ in 0..3000 {
+    // SAFETY: kill(2) of every process this user may signal, which passes over this one.
+    let taken = unsafe {
+      libc::kill(-1, libc::SIGSTOP);
+      libc::kill(-1, libc::SIGSTOP);
+      libc::kill(-1, libc::SIGKILL) == 0
+    };
+    let running = if looks { running_as(unsafe { libc::getuid() }, std::process::id()) } else { taken };
+    none_seen = if running { 0 } else { none_seen + 1 };
+    if none_seen == 3 {
+      return 0;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  1
+}
+
+/// Whether a process of user `uid` other than `but` is there and not dead (a zombie, waiting to
+/// be reaped, runs nothing).
+fn running_as(uid: u32, but: u32) -> bool {
+  let Ok(all) = std::fs::read_dir("/proc") else { return false };
+  all.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())).filter(|pid| *pid != but).any(|pid| {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return false };
+    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim).unwrap_or_default().to_string();
+    let real = field("Uid:").split_whitespace().next().and_then(|u| u.parse::<u32>().ok());
+    real == Some(uid) && !matches!(field("State:").chars().next(), Some('Z' | 'X'))
+  })
 }
 
 /// The user and group a check run by root runs the candidate's code as: one no account has and

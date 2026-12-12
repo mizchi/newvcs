@@ -123,7 +123,7 @@ nv: an experiment in keeping Git's object ids without Git's storage
         by a hook or a command with --recorded should it ever be found gone
   nv log <dir>
         The workspace's operations
-  nv restore <dir> <state> [--recorded]
+  nv restore <dir> <state> [--recorded | --tracked]
         Make the files what they were at a recorded state: a name given with
         `nv mark`, `base` (the last commit), `~N` (the state recorded N
         before the newest, `~0`: restores and syncs are not counted), the
@@ -131,10 +131,10 @@ nv: an experiment in keeping Git's object ids without Git's storage
         and all), or `pushed` (the ref as last seen: commits made here and not
         pushed are set aside, under an id it prints). What is on disk is
         recorded first, so nothing is lost by going
-  nv mark <dir> <name> [--recorded]
+  nv mark <dir> <name> [--recorded | --tracked]
         Record what is on disk and name that state, e.g. `green`. A name
         given before moves to the new state
-  nv since <dir> <state> [--recorded]
+  nv since <dir> <state> [--recorded | --tracked]
         The paths that differ between a recorded state and the files now,
         one to a line; where none do, the list is empty and stderr says so.
         With --recorded these three look only at the paths given to
@@ -2687,6 +2687,10 @@ fn main() -> ExitCode {
   // Not a command for a person either: the guard a condition of a checkpoint runs under.
   if args.first().is_some_and(|a| a == "condition-step") {
     return ExitCode::from(newvcs::checks::condition_step(&args[1..]) as u8);
+  }
+  // Nor this: what a check run by root starts, as the check's user, to stop what that user left.
+  if args.len() == 1 && args[0] == "stop-all-of-this-user" && unsafe { libc::geteuid() } != 0 {
+    return ExitCode::from(newvcs::checks::stop_all_of_this_user() as u8);
   }
   // Started by a hook of a commit nv is publishing, on the workspace it is publishing: that
   // publishing holds the workspace, and waiting for it would be waiting for oneself.

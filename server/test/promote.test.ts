@@ -257,6 +257,14 @@ test("a checker's key is granted nothing else, in any repository", async () => {
   const made = await grant("r", "c", "checker");
   assert.equal(made.status, 200, await made.clone().text());
   const checker = (await body(made)).hash as string;
+  // Granted again under its own label in its own repository, as something else: refused too, and
+  // it stays a checker (fifty-fourth round: it became a supervisor's key in o/r, and then one
+  // anywhere).
+  for (const may of ["supervisor", "worker", "write", "read"]) {
+    const again = await grant("r", "c", may, checker);
+    assert.equal(again.status, 409, `${may}: ${await again.clone().text()}`);
+  }
+  assert.equal((await grant("r7", "s", "supervisor", checker)).status, 409);
   // Promoting elsewhere with a key that runs candidates' code here: refused, and says where.
   const elsewhere = await grant("r2", "s", "supervisor", checker);
   assert.equal(elsewhere.status, 409, await elsewhere.clone().text());

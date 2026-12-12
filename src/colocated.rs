@@ -2696,6 +2696,7 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
 /// kept as a state of its own, on the one the workspace stands on, and said; never published.
 fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<Id>, gone: &[Vec<u8>]) -> Result<()> {
   let mut found = Vec::new();
+  let mut held = Vec::new();
   for path in gone {
     let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
     let had = match agreed {
@@ -2704,10 +2705,14 @@ fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<
     };
     let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
     if had.is_some_and(|had| had.id == id && had.mode == mode) {
+      held.push((path.clone(), (mode, id)));
       continue;
     }
     found.push((path.clone(), mode, bytes, had.map(|had| had.id)));
   }
+  // What Git had of them is what they last held that some commit keeps: a write after it is found
+  // against it by any later look (fifty-fourth round).
+  note_kept_last(&ws.root, held)?;
   keep_aside(
     store,
     ws,
@@ -2731,11 +2736,22 @@ pub(crate) fn keep_reported_untracked(store: &mut Store, ws: &Workspace, reporte
     return Ok(());
   }
   let last = kept_last(&ws.root);
+  let stood = match ws.head {
+    Some(head) => crate::commit::root_of(store, &head)?,
+    None => None,
+  };
   let mut found = Vec::new();
   for path in reported.iter().filter(|path| noted.contains(*path)) {
     let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
     let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
-    let before = last.get(path).copied();
+    // What was last kept of it, or else what the state the workspace stands on has of it.
+    let before = match last.get(path).copied() {
+      Some(kept) => Some(kept),
+      None => match stood {
+        Some(root) => crate::manifest::lookup(store, root, path)?.map(|had| (had.mode, had.id)),
+        None => None,
+      },
+    };
     if before.is_some_and(|(was_mode, was)| was == id && was_mode == mode) {
       continue;
     }
@@ -2746,6 +2762,21 @@ pub(crate) fn keep_reported_untracked(store: &mut Store, ws: &Workspace, reporte
 
 /// What was last kept of each file Git does not track any more, by `keep_aside`: path, id, mode.
 const KEPT_LAST: &str = "git-untracked-kept";
+
+fn note_kept_last(root: &Path, held: Vec<(Vec<u8>, (u32, Id))>) -> Result<()> {
+  if held.is_empty() {
+    return Ok(());
+  }
+  let mut last = kept_last(root);
+  last.extend(held);
+  let mut note = Vec::new();
+  for (path, (mode, id)) in &last {
+    note.extend(path.iter().chain([&0u8]));
+    note.extend(hex(id).bytes().chain([0u8]));
+    note.extend(mode.to_string().bytes().chain([0u8]));
+  }
+  crate::write_whole(&meta(root, KEPT_LAST), note).map_err(|e| e.to_string())
+}
 
 fn kept_last(root: &Path) -> std::collections::HashMap<Vec<u8>, (u32, Id)> {
   let bytes = std::fs::read(meta(root, KEPT_LAST)).unwrap_or_default();
@@ -2792,17 +2823,7 @@ fn keep_aside(store: &mut Store, ws: &Workspace, found: Vec<Found>, why: &str) -
   root_of(store, &id)?;
   store.durable()?;
   ws.log("snapshot", &id)?;
-  let mut last = kept_last(&ws.root);
-  for (path, entry) in kept {
-    last.insert(path, (entry.mode, entry.id));
-  }
-  let mut note = Vec::new();
-  for (path, (mode, id)) in &last {
-    note.extend(path.iter().chain([&0u8]));
-    note.extend(hex(id).bytes().chain([0u8]));
-    note.extend(mode.to_string().bytes().chain([0u8]));
-  }
-  crate::write_whole(&meta(&ws.root, KEPT_LAST), note).map_err(|e| e.to_string())?;
+  note_kept_last(&ws.root, kept.into_iter().map(|(path, entry)| (path, (entry.mode, entry.id))).collect())?;
   let said = format!(
     "{}, and kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
     why.replace("{}", &named.join(", ")),

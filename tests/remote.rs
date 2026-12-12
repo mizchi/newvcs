@@ -5462,10 +5462,15 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
        p=$PPID\n\
        while [ \"$p\" -gt 1 ] 2>/dev/null; do tr '\\0' '\\n' < /proc/$p/environ >> {seen} 2>/dev/null; p=$(awk '/^PPid/{{print $2}}' /proc/$p/status 2>/dev/null); done\n\
        echo \"tree $(stat -c %u:%a .)\" >> {seen}\n\
+       ls -l /proc/$$/fd/ | grep pipe: | sed 's/^/pipe given /' >> {seen}\n\
+       ls ../source >/dev/null 2>&1 && echo 'source readable' >> {seen}\n\
+       ls .. >/dev/null 2>&1 && echo 'scratch listed' >> {seen}\n\
+       setsid sh -c 'while :; do touch {alive}; sleep 0.1; done' </dev/null >/dev/null 2>&1 &\n\
        env >> {seen}\n\
        id -u >> {seen}\n\
        true\n",
-      seen = seen.display()
+      seen = seen.display(),
+      alive = out.join("alive").display()
     ),
   )
   .unwrap();
@@ -5506,7 +5511,16 @@ fn a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_reposit
     assert_ne!(uid, "0", "the candidate's code ran as root: {seen}");
     assert_ne!(uid, "65534", "the candidate's code ran as nobody, whom other checks run as too: {seen}");
     assert!(seen.contains(&format!("tree {uid}:700")), "the tree is not the check's own alone: {seen}");
+    // Fifty-fourth round: the clone of the repository, with its history, and the logs were open
+    // to every local user; what the candidate started outlived the check, and wrote into the next
+    // check run as the same user; and it was handed the check's own signal pipe.
+    assert!(!seen.contains("source readable") && !seen.contains("scratch listed"), "{seen}");
+    let alive = out.join("alive");
+    let _ = std::fs::remove_file(&alive);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(!alive.exists(), "what the candidate started runs on after its check: {seen}");
   }
+  assert!(!seen.contains("pipe given"), "the candidate was handed a pipe of the check's: {seen}");
   assert!(seen.starts_with('|'), "NV_TOKEN given to the policy: {seen}");
   assert!(!root.join(format!("tmp/nv-check-1-{dead}-1")).exists(), "a dead check's clone is left");
   let left: Vec<_> = std::fs::read_dir(root.join("tmp")).unwrap().flatten().map(|e| e.file_name()).collect();
@@ -10574,4 +10588,101 @@ fn a_ref_started_on_another_refs_commit_can_be_cloned() {
   ok(&format!("$NV clone {url} dev c >/dev/null 2>&1 || $NV clone {url} dev c"));
   assert_eq!(ok("cat c/a c/b c/c"), "one\nthree\ntwo\ndev\n");
   assert_eq!(ok("$NV git -C c log --format=%s"), "dev\nthree\ntwo\none\n");
+}
+
+/// Fifty-fourth round: a clone whose tip was another writer's commit was reset below it (`nv git
+/// reset --soft HEAD~1`) and committed again, and `nv restore <dir> ~1` went to the commit below,
+/// as back through a commit it made itself. Its files were from before the other writer's push,
+/// and the next commit took that push back on the ref, unsaid. A state is somewhere to go only
+/// where it has behind it what the workspace last saw of the ref that it did not make itself.
+#[test]
+fn a_restore_back_through_a_commit_made_again_below_the_ref_keeps_another_writers_push() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-restore-below-reset");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/restore-below-reset-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main seed && printf 'b1\\nb2\\n' > seed/f && $NV commit seed init >/dev/null && $NV remote seed $URL main >/dev/null && $NV push seed >/dev/null \
+     && $NV clone $URL main w1 >/dev/null && printf 'b1\\nw1\\nb2\\n' > w1/f && $NV commit w1 'w1 work' >/dev/null && $NV push w1 >/dev/null \
+     && $NV clone $URL main w3 >/dev/null && cd w3 && $NV git reset -q --soft HEAD~1 && $NV git commit -q -a -m redo && cd ..",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV restore w3 '~1'");
+  // Refused, or gone through with the other writer's line still there: never its push undone.
+  if code == 0 {
+    assert!(run("cat w3/f").1.contains("w1"), "{said}");
+  }
+  let (_, said) = run(
+    "echo own >> w3/f && $NV commit w3 'w3 work' >/dev/null; $NV push w3; $NV sync w3; $NV push w3; $NV clone $URL main check >/dev/null && cat check/f",
+  );
+  assert!(said.contains("w1\n"), "another writer's pushed line left the ref: {said}");
+}
+
+/// Fifty-fourth round: workspace A's commit, pushed by a checkout of A's store, and then made
+/// again by A without one of its lines: the sync said the commit made again was on the ref
+/// already, and the line stayed there and came back into A's files. Pushed from A itself, the
+/// line is taken back. A commit the workspace's log says it made is its own on the ref, whoever
+/// pushed it.
+#[test]
+fn a_commit_made_again_takes_back_its_line_when_another_workspace_on_the_store_pushed_it() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-remade-pushed-by-store");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/remade-pushed-by-store-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main seed && printf 'b1\\nb2\\nb3\\nb4\\nb5\\nb6\\nb7\\nb8\\n' > seed/f && $NV commit seed init >/dev/null && $NV remote seed $URL main >/dev/null && $NV push seed >/dev/null \
+     && $NV clone $URL main a >/dev/null && printf 'b1\\nA1\\nb2\\nb3\\nb4\\nA0\\nb5\\nb6\\nb7\\nb8\\n' > a/f && $NV commit a x >/dev/null \
+     && $NV checkout a/.nv/store $(sed -n 's/^base //p' a/.nv/workspace) b >/dev/null && $NV remote b $URL main >/dev/null && $NV push b >/dev/null \
+     && $NV clone $URL main c >/dev/null && printf 'b1\\nA1\\nb2\\nb3\\nb4\\nA0\\nb5\\nb6\\nb7\\nC1\\nb8\\n' > c/f && $NV commit c y >/dev/null && $NV push c >/dev/null \
+     && printf 'b1\\nA1\\nb2\\nb3\\nb4\\nb5\\nb6\\nb7\\nb8\\n' > a/f && cd a && $NV git reset -q --soft HEAD~1 && $NV git commit -q -a -m 'x without A0' && cd ..",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = run("$NV push a; $NV sync a; $NV push a; $NV clone $URL main check >/dev/null && cat check/f");
+  let ref_has: Vec<&str> = said.lines().rev().take(10).collect();
+  assert!(!ref_has.contains(&"A0"), "the line taken back is still on the ref: {said}");
+  assert!(ref_has.contains(&"C1") && ref_has.contains(&"A1"), "{said}");
 }

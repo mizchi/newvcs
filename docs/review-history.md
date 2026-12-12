@@ -6488,3 +6488,62 @@ promotion of candidates (#98), on a local server.
     (`a_file_only_others_may_execute_is_not_executable_as_git_sees_it`, case 06).
 
 Counted towards three clean rounds: not this one. Work was lost beside Git inside the range.
+
+## The fifty-fourth round
+
+Kept to the safe range, on 0b459f6, with the same three random testers and the adversary of the
+promotion of candidates (#98), on a local server.
+
+- **Beside Git**, against Git in a twin directory: 80 seeds, about 9,400 nv commands and 11,700
+  Git commands, 1,380 kills of nv, 172 of Git and 299 of the watcher, 2,979 hook events and
+  13,640 comparisons of the twins.
+  - **Work lost inside the range, twice.** A write to a file Git had stopped tracking that no
+    command named was looked at by nothing: one made by a shell command, which the hook takes
+    in by looking at every file, and one made while the watcher was down, which its first look
+    takes in. Both looks passed over such files, and `git reset --hard ORIG_HEAD` took the
+    write. A look at every file now reads each of them and keeps what differs from what was
+    last kept of it, or from what the workspace stands on, and says so
+    (`a_write_nobody_named_to_a_file_git_took_away_is_kept_by_a_look_at_every_file`,
+    `docs/git.md`).
+- **Many writers on a local server**, against a model of the lines each writer added: 51 seeds
+  of 3 to 7 writers, about 27,000 commands, 1,446 kills, 3,004 pushes, 3,113 syncs, 294
+  clashes, 2,069 restores, 496 amends and 437 soft resets each followed by a commit, and at
+  least 268 answers to pushes dropped after they landed.
+  - **Work lost inside the range.** A clone whose tip was another writer's commit was reset
+    below it (`nv git reset --soft HEAD~1`) and committed again, and `nv restore <dir> ~1` went
+    to the commit below as back through a commit of its own: its files were from before the
+    other writer's push, and the next commit took that push off the ref, unsaid. Going back
+    through commits the workspace made stops at the newest commit of the ref, as last seen,
+    that it did not make
+    (`a_restore_back_through_a_commit_made_again_below_the_ref_keeps_another_writers_push`).
+  - **Work lost inside the range.** A commit pushed by a checkout of the same store and then
+    made again by the workspace that made it, without one of its lines: the line stayed on the
+    ref. Only commits the workspace pushed counted as its own there; every commit its log says
+    it made does now
+    (`a_commit_made_again_takes_back_its_line_when_another_workspace_on_the_store_pushed_it`,
+    `docs/safety.md`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: 246 seeds, about
+  135,400 commands, 3,864 kills and 3,691 groups run at once; 68 seeds of killed restores
+  (1,358 kills); Git ids of 669 commits checked against Git's. Nothing was lost.
+  - `nv mark <dir> 9429e17b`, the start of a recorded state's id, was taken, and `nv restore`
+    of that prefix went to the mark's state from then on. Six hex digits or more is no name
+    (`a_mark_cannot_take_a_name_restore_takes_for_the_start_of_an_id`).
+  - `nv help` did not say that `restore`, `mark` and `since` take `--tracked`.
+- **The promotion of candidates**, against its model: 22 seeds, about 17,100 requests and 1,470
+  nv commands, 119 kills of pushes, 197 checks and 43 promotions; 504 grants raced across
+  repositories; 40 kills of `nv team check` and 25 of `nv team follow`. Main never moved but as
+  the model said. Outside the safe range, since promotion is not part of it:
+  - What a candidate's commands left running outlived the check, and the user it ran as comes
+    back with the process id: a leftover of one repository's candidate wrote into another's
+    check, and a failing candidate was promoted. Whatever the check's user runs is stopped
+    before and after each command.
+  - The clone of the repository being checked, history and all, and the logs were readable by
+    every local user. The check's directory may not be listed, and they are root's alone.
+  - The commands were handed the pipe the check stops itself through; writing to it ended the
+    check with no outcome recorded and nothing said. Neither end goes to what nv starts.
+  - A checker's key granted again in its own repository, under its own label, as a
+    supervisor's was one, and then could be one anywhere. The repository itself is asked too
+    (`a checker's key is granted nothing else, in any repository`).
+
+Counted towards three clean rounds: not this one. Work was lost beside Git and between writers
+inside the range.

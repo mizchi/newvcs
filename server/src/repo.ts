@@ -265,8 +265,11 @@ export class Repo extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
     const checker = may === "checker";
+    // The repository asked of too: a checker's key granted again there under its own label, as
+    // something else, is a checker's key made something else (fifty-fourth round: it became a
+    // supervisor's in its own repository, and so could be one anywhere).
     const conflicts = sql
-      .exec<{ repo: string; may: string }>("SELECT DISTINCT repo, may FROM claims WHERE hash = ? AND repo != ?", hash, repo)
+      .exec<{ repo: string; may: string }>("SELECT DISTINCT repo, may FROM claims WHERE hash = ?", hash)
       .toArray()
       .filter((row) => (row.may === "checker") !== checker)
       .map((row) => `${row.repo} (\`${row.may}\`)`);

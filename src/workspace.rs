@@ -676,11 +676,21 @@ impl Workspace {
   /// The commits this workspace sent in a push (or that landed for it under ids of the server's
   /// making) since it was forked, as its log says: what is its own on the ref, published from
   /// here. A fork's log is its parent's up to the fork, and a commit the parent made and pushed
-  /// after is the parent's, not the fork's to take back (thirty-eighth round).
+  /// after is the parent's, not the fork's to take back (thirty-eighth round). And the commits it
+  /// made: on the ref, they are its own whoever pushed them (fifty-fourth round: one pushed by a
+  /// checkout of this workspace's store, and then made again here, was taken for someone else's,
+  /// and what the commit made again took back stayed on the ref). Not those it set aside since
+  /// (`restore pushed`): given up here, what brings them to the ref is somebody else's doing.
   pub fn pushed_from_here(&self) -> std::collections::HashSet<String> {
     let operations = self.operations();
     let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
-    operations[since..].iter().filter(|(_, what, _)| what == "pushed" || what == "landed").map(|(_, _, id)| id.clone()).collect()
+    let kept = operations.iter().rposition(|(_, what, _)| what == "set-aside").map_or(since, |at| (at + 1).max(since));
+    operations[since..]
+      .iter()
+      .enumerate()
+      .filter(|(at, (_, what, _))| what == "pushed" || what == "landed" || (what == "commit" && since + at >= kept))
+      .map(|(_, (_, _, id))| id.clone())
+      .collect()
   }
 
   /// The log on the disk, what was appended to it so far: before a file that is about to name
@@ -4297,8 +4307,14 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
   let seen = reported_so_far(ws)?;
   // A write reported to a file Git does not track any more is left out of the look, as Git
   // leaves it out: it is kept aside first, or it would be in no state (fifty-third round).
+  // A look at every file looks at those too: a write nobody named (a shell command, one made while
+  // the watcher was down) is found by it or by nothing (fifty-fourth round).
   if !arriving {
-    crate::colocated::keep_reported_untracked(store, ws, &ws.recorded())?;
+    let mut asked = ws.recorded();
+    if look == Look::Everywhere {
+      asked.extend(crate::colocated::untracked_by_git(&ws.root));
+    }
+    crate::colocated::keep_reported_untracked(store, ws, &asked)?;
   }
   // A look is not one moment: a directory made a file and back while it walked can be found as
   // both, a file and files below it, which no tree holds. Looked at again, a few times; then
@@ -5537,13 +5553,29 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
     // Whether every commit below where the workspace is was made here, down to the first: only
     // then is a state with nothing before it on nothing anyone else made.
     let mut all_made = false;
-    while made.contains(hex(&at).as_str()) {
+    // The newest commit on the ref, as the workspace last saw it, that it did not make itself:
+    // what a state has to have behind it. Back from where the workspace is through commits made
+    // here, the way down passes it, or it went beside it: a commit made again below it (a soft
+    // reset and a commit) has under it what the ref had before somebody else's push, and going
+    // there would take that push back (fifty-fourth round).
+    let mut floor = ws.pushed;
+    for _ in 0..65536 {
+      let Some(id) = floor.filter(|id| made.contains(hex(id).as_str())) else { break };
+      floor = Commit::parents_of(store, &id)?.first().copied();
+    }
+    while made.contains(hex(&at).as_str()) && Some(at) != floor {
       let Some(parent) = Commit::parents_of(store, &at)?.first().copied() else {
         all_made = true;
         break;
       };
       stands_on.insert(parent);
       at = parent;
+    }
+    if floor.is_some_and(|floor| !stands_on.contains(&floor)) {
+      all_made = false;
+      if !made.contains(hex(&at).as_str()) && at != base {
+        stands_on.remove(&at);
+      }
     }
     // The state has to stand on one of those: be it, or have it behind it. A state that has more
     // behind it than the workspace now does, because the workspace was reset to an older commit,
@@ -7422,6 +7454,11 @@ pub fn mark_name(name: &str) -> Result<()> {
     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     && !name.starts_with('.');
   // Names nv gives, in any case: a file system that folds case takes `BEFORE-UNDO` for the same file.
+  // Six hex digits or more is what `restore` takes for the start of an id: as a name, it would
+  // stand for a state it never named (fifty-fourth round).
+  if name.len() >= 6 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return Err(format!("`{name}` cannot be a name: six hex digits or more is taken for the start of a state's id"));
+  }
   if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
     return Err(format!(
       "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"

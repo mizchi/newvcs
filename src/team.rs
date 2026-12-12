@@ -7,6 +7,7 @@ use crate::checks::{self, Outcome};
 use crate::remote::{self, repository};
 use crate::store::{Kind, Store};
 use crate::{Result, hex};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -181,6 +182,17 @@ pub fn check(url: &str, n: &str) -> Result<Checked> {
   clear_dead_checks();
   let scratch = Scratch(std::env::temp_dir().join(format!("nv-check-{attempt}")));
   std::fs::create_dir_all(&scratch.0).map_err(|e| format!("cannot create {}: {e}", scratch.0.display()))?;
+  // Nobody but this user lists it or reads what it holds: the clone of the repository, with its
+  // whole history, and the logs (fifty-fourth round: any local user read both while a check ran).
+  // The check's own user passes through it to its tree and home, which are its alone.
+  std::fs::set_permissions(&scratch.0, std::os::unix::fs::PermissionsExt::from_mode(0o711))
+    .map_err(|e| format!("cannot keep {} to the check: {e}", scratch.0.display()))?;
+  for kept in ["source", "logs"] {
+    std::fs::DirBuilder::new()
+      .mode(0o700)
+      .create(scratch.0.join(kept))
+      .map_err(|e| format!("cannot create {}: {e}", scratch.0.join(kept).display()))?;
+  }
   check_in(&scratch.0, &exe, &at, &c, &attempt, n)
 }
 
@@ -227,8 +239,12 @@ fn check_in(dir: &Path, exe: &Path, at: &str, c: &Candidate, attempt: &str, n: &
   // What the commands it runs say goes to a log, and is shown only where one fails.
   let nv = |args: &[&std::ffi::OsStr], what: &str| -> Result<()> {
     let log_path = dir.join("steps.log");
-    let log =
-      std::fs::File::options().create(true).append(true).open(&log_path).map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    let log = std::fs::File::options()
+      .create(true)
+      .append(true)
+      .mode(0o600)
+      .open(&log_path)
+      .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
     let mut command = std::process::Command::new(exe);
     command.args(args).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
     match crate::limits::run(&mut command, None, what)? {
@@ -239,7 +255,7 @@ fn check_in(dir: &Path, exe: &Path, at: &str, c: &Candidate, attempt: &str, n: &
       }
     }
   };
-  let clone = dir.join("source");
+  let clone = dir.join("source").join("clone");
   nv(&["clone".as_ref(), at.as_ref(), c.source.as_ref(), clone.as_os_str()], &format!("a clone of `{}`", c.source))?;
   let mut store = Store::open(&clone.join(".nv").join("store"))?;
   let unhexed = |id: &str| -> Result<crate::Id> {

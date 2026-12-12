@@ -4276,3 +4276,21 @@ fn a_file_only_others_may_execute_is_not_executable_as_git_sees_it() {
   ok(&dir, "$NV git checkout -- f");
   assert_eq!(ok(&dir, "stat -c %a f"), "755");
 }
+
+/// Fifty-fourth round: `nv mark <dir> 9429e17b`, the start of a recorded state's id, was taken,
+/// and from then on `nv restore <dir> 9429e17b`, copied from `nv log`, went to the mark's state.
+/// A name restore would take for the start of an id is no name.
+#[test]
+fn a_mark_cannot_take_a_name_restore_takes_for_the_start_of_an_id() {
+  let dir = workspace("mark-hex-name");
+  let first = id_of(&ok(&dir, "echo one > a.txt && $NV snapshot ."));
+  let prefix = &first[..8];
+  let (code, said) = code_of(&dir, &format!("echo two > a.txt && $NV mark . {prefix}"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("start of"), "{said}");
+  assert!(!dir.join(".nv/marks").join(prefix).exists(), "{said}");
+  ok(&dir, &format!("$NV restore . {prefix} >/dev/null"));
+  assert_eq!(ok(&dir, "cat a.txt"), "one");
+  // A name with a letter past `f`, or under six digits, is still a name.
+  ok(&dir, "$NV mark . deadbeefz >/dev/null && $NV mark . abc >/dev/null");
+}

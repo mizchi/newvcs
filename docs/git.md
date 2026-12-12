@@ -832,8 +832,13 @@ There Git is Git:
   every later write a writer reports to it (the hook, the watcher,
   `nv record`), where it is not what was last kept, and the hook tells
   the session so (fifty-third round: the second write was in no state,
-  and `git switch -f` took it). A write to it that nobody reports is not
-  looked at, as for any file Git does not track. What nv does not
+  and `git switch -f` took it). A look at every file (`nv snapshot`
+  with nothing reported, a shell command's hook, a watcher's first look)
+  reads and hashes each such file too and keeps it the same way, so a
+  write nobody named is found by the next such look (fifty-fourth round:
+  a shell command's write, and one made while the watcher was down,
+  were in no state, and `git reset --hard` took them). A `--recorded`
+  command does not look at files nobody reported. What nv does not
   see is a commit made and undone with Git between two nv commands: HEAD
   is then where nv left it, and the file is a new file like any other.
   Nor can a name with a newline be noted.

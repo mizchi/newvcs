@@ -198,7 +198,11 @@ were. Its counterexamples, each then reproduced with nv against the server:
   what was pushed, so its newer version stands beside what others changed since, and what the
   commits made again took back, a line or a whole file, is taken back on the ref, and the sync
   names it (thirty-third round: a file taken back whole came back, while a line taken back
-  beside another change stood). `nv restore <dir> before-sync` goes back to before it. Commits
+  beside another change stood). A commit the log says the workspace made counts whoever pushed
+  it: a checkout of the same store, say (fifty-fourth round: pushed so, it was taken for
+  someone else's, and what the commit made again took back stayed on the ref, unsaid); not one
+  it set aside since with `restore pushed`, which it gave up.
+  `nv restore <dir> before-sync` goes back to before it. Commits
   made again as they were are dropped
   (`a_pushed_commit_made_again_is_merged_on_what_was_pushed`,
   `a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed`,

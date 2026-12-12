@@ -282,7 +282,13 @@ before:
   and push then removed the other writer's work for everyone without a
   word. A reviewer followed the invitation and found that. The price is
   that a mark made before a sync is no longer somewhere to go back to;
-  and once the workspace has pushed, there is no sync left to undo. The
+  and once the workspace has pushed, there is no sync left to undo.
+  Going back through commits the workspace made itself stops at the
+  newest commit of the ref, as last seen, that it did not make: a soft
+  reset below it and a commit put such a commit's parent under the
+  workspace, and `restore ~1` went there (fifty-fourth round: its files
+  were from before another writer's push, and the next commit took that
+  push back on the ref). The
   other way round holds too: once the sync is undone, a state from after
   it (a mark, or `before-undo`, what the undo wrote over) is refused
   until a sync takes the ref's commits in again, since its files on the
@@ -464,8 +470,11 @@ in `nv team` (after the list).
   what is to be repaired). `write` and `worker` keys do not check, pin or
   promote; checkers and supervisors do not push. A checker's key runs
   candidates' code, so it is a checker's in every repository it is
-  granted in: granting it anything else anywhere, or making another key a
-  checker's, is refused (409) and names the repositories. The server keeps
+  granted in: granting it anything else anywhere, its own repository and
+  its own label included, or making another key a checker's, is refused
+  (409) and names the repositories (fifty-fourth round: granted again in
+  its own repository as a supervisor's, it was one, and then could be one
+  anywhere). Taken back everywhere first, it may be granted anew. The server keeps
   what each key is in every repository in one object of its own, asked
   in the same step as it is told, before the repository grants; a grant
   cut short leaves it refusing more, never less.
@@ -559,6 +568,20 @@ nv team follow ./w w                     # a worker: the events since its cursor
   environment but `PATH`, `LANG`, `LC_*`, `TZ` and `TERM`, and a `HOME`,
   `XDG_CONFIG_HOME`, `USER` and `NV_STATE` of their own (fifty-third round:
   a key the checker kept in another variable reached them).
+  Whatever the commands leave running as that user (a process in a session
+  of its own) is stopped and killed when each ends, and before a check
+  runs anything as that user: the number comes back with the process id,
+  and what one candidate left would write into another repository's check
+  (fifty-fourth round: it did, and a failing candidate was promoted). The
+  check's directory is root's and may not be listed; the clone of the
+  repository and the logs in it are root's alone (fifty-fourth round: any
+  local user read the clone, history and all, while a check ran). Nothing
+  the check holds open goes to the commands (fifty-fourth round: they were
+  handed the pipe the check stops itself through, and a failing candidate
+  ended its check with no outcome recorded and nothing said). A check run
+  by root needs the `nv` it runs reachable by that user: under a directory
+  only root may enter, every condition fails to start, and nothing is
+  recorded.
   A check that was killed leaves its directory; the next check removes
   those whose process is gone.
 - A ref started on a commit another ref has (`nv remote <dir> <url> dev`
