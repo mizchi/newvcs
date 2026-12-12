@@ -1691,6 +1691,21 @@ export class Repo extends DurableObject<Env> {
       // A promotion is one step of the repository, as a push is, and takes no more than one.
       if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(ref, to - from));
       const by = this.labelOf(asker);
+      // Asked again as it was, by the same supervisor, it is answered as it was: the candidate it
+      // made, while that one stands (not stale, not promoted), and no second event (sixty-fourth
+      // round: a pin sent twice made two candidates, and checkers checked one commit twice).
+      const was = sql
+        .exec<{ id: number }>(
+          "SELECT id FROM candidates WHERE ref = ? AND source = ? AND commit_id = ? AND expect = ? AND policy = ? AND by = ? AND id NOT IN (SELECT candidate FROM stale) AND id NOT IN (SELECT candidate FROM promotions) ORDER BY id DESC LIMIT 1",
+          ref,
+          source,
+          commit,
+          expect,
+          policy,
+          by,
+        )
+        .toArray()[0];
+      if (was) return { status: 200, body: { candidate: was.id, ref, source, commit, expect, policy, by, again: true } };
       sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now());
       const candidate = sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").toArray()[0]!.id;
       const pinned = { candidate, ref, source, commit, expect, policy, by };
@@ -1848,6 +1863,15 @@ export class Repo extends DurableObject<Env> {
       signed: row.signed !== null,
       ...(row.signed !== null ? { commit: hex(new Uint8Array(row.signed)) } : {}),
       landings: all.map((l) => ({ landed: hex(new Uint8Array(l.landed)), ref: l.ref, seq: l.seq, by: l.by, at: l.at })),
+      // A landing that was itself sent on, by a writer that had synced it, and landed as yet
+      // another: where it went next (sixty-fourth round: asked of it, only how it came was said).
+      sent: (asLanded ? sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq`, id).toArray() : []).map((l) => ({
+        landed: hex(new Uint8Array(l.landed)),
+        ref: l.ref,
+        seq: l.seq,
+        by: l.by,
+        at: l.at,
+      })),
     };
   }
 

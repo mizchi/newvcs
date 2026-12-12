@@ -614,3 +614,44 @@ test("a commit sent to two refs and put on a newer tip on each is known by its i
   assert.equal(byFeat.ref, "feat");
   assert.equal((byFeat.landings as Json[]).length, 2);
 });
+
+test("a commit that landed as another and was then sent on itself names where it went next", async () => {
+  // Sixty-fourth round: X landed on dev as X', a writer that synced dev sent X' to feat, where it
+  // landed as X''; asked of X', provenance said only that X had landed as it on dev.
+  const t = await team();
+  const f = text("f\n");
+  const onFeat = commit(idOf(t.dev[1]!), [["f", f]], "feat");
+  assert.equal((await t.ask("/o/r/push/feat?after=0", { method: "POST", body: frame(onFeat, f), key: t.worker })).status, 200);
+  const x = text("x\n");
+  const sent = commit(idOf(t.dev[0]!), [["x", x]], "x");
+  const landed = (await body(await t.ask("/o/r/push/dev?after=1", { method: "POST", body: frame(sent, x), key: t.worker }))).commits as string[];
+  const since = (await body(await t.ask("/o/r/since/dev?after=0", { key: t.worker }))).since as Json[];
+  const bytes = Uint8Array.from((since.find((c) => c.id === landed[0])!.bytes as string).match(/../g)!.map((b) => parseInt(b, 16)));
+  const again = (await body(await t.ask("/o/r/push/feat?after=1", { method: "POST", body: frame(bytes, x), key: t.worker }))).commits as string[];
+  assert.notEqual(again[0], landed[0]);
+  const p = await body(await t.ask(`/o/r/provenance/${landed[0]}`, { key: t.worker }));
+  assert.equal(p.submitted, hex(idOf(sent)));
+  assert.equal(p.ref, "dev");
+  assert.deepEqual((p.sent as Json[]).map((l) => [l.ref, l.landed]), [["feat", again[0]]]);
+  // One that was never sent on has nothing there.
+  const other = await body(await t.ask(`/o/r/provenance/${again[0]}`, { key: t.worker }));
+  assert.equal(other.submitted, landed[0]);
+  assert.deepEqual(other.sent, []);
+});
+
+test("a pin asked again as it was is answered as it was, with no second candidate", async () => {
+  // Sixty-fourth round: the same pin sent twice made candidates 1 and 2, and two `pinned` events,
+  // so that checkers following the events checked one commit twice.
+  const t = await team();
+  const first = await body(await t.pin(t.dev[0]!));
+  const again = await t.pin(t.dev[0]!);
+  assert.equal(again.status, 200, await again.clone().text());
+  const second = await body(again);
+  assert.equal(second.candidate, first.candidate);
+  assert.equal(second.again, true);
+  const events = (await body(await t.ask("/o/r/events/all?after=0", { key: t.worker }))).events as Json[];
+  assert.equal(events.filter((e) => e.kind === "pinned").length, 1);
+  // Another commit, or another policy, is another candidate.
+  const other = await body(await t.pin(t.dev[1]!));
+  assert.notEqual(other.candidate, first.candidate);
+});

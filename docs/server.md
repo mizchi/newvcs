@@ -502,7 +502,11 @@ in `nv team` (after the list).
   at `expect`, and `commit` is on `dev` past `expect`, at most 4,096
   commits past it (413 past that: what a push may take; pin one nearer
   first). The answer is the candidate's number. A later push to `dev` is
-  not this candidate.
+  not this candidate. The same pin asked again by the same supervisor
+  (commit, `expect` and policy) while its candidate stands, not stale and
+  not promoted, is answered with that candidate and `again`, and no second
+  `pinned` event (sixty-fourth round: it made a second candidate, and
+  checkers following the events checked one commit twice).
 - **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
   by a checker. Under the candidate's own policy, approved, on a
   candidate that is not stale and was not promoted, or refused (409); an
@@ -660,7 +664,7 @@ nv team follow ./w w                     # a worker: the events since its cursor
   landed as it was sent has nothing to answer (404). A commit sent to two
   refs and put on a newer tip on each is known by its id as both:
   `landings` lists every one, and `nv team provenance` names the others
-  (fifty-sixth round: it gave one and said nothing of the other). The client holds the
+  (fifty-sixth round: it gave one and said nothing of the other). A commit that landed as another and was then sent on itself, by a writer that had synced it, and landed again as a third, is answered for with `sent`: where it went next (sixty-fourth round: asked of the second, only how it came was said). The client holds the
   answer to the id it asked of, and the kept commit to the id it is said to
   have. Only a commit that landed as another is written down, and only one
   that lost a signature keeps its bytes twice; a commit that lands as sent
@@ -934,7 +938,15 @@ What the fifteenth round's server reviewer asked to have written down:
   bytes and numbers, in parts of 4 MiB or 65,536 directories, the
   directories below before those above, each part one step of the
   repository: a directory the repository knows has every directory below
-  it known. A tree object of more than 31 MiB is refused (413). Before
+  it known. One it knows already, handed over again, is neither checked
+  nor noted again: only where its entries begin is read, for the files
+  below it still to be sent. Before (sixty-fourth round), a flat
+  directory of 520,000 entries handed over again took 4.5 s, and four at
+  once 15–16 s while another repository waited 8–10 s; now four at once
+  take 1.5 s, and the other waited 0.8 s (`cf dev`, the 4-core Linux VM).
+  The files below are found once each by a table of their ids rather
+  than by sorting them (0.6 s of an adoption of 520,000 files of one
+  content). A tree object of more than 31 MiB is refused (413). Before
   (twenty-ninth round), 20 to 31 MiB of directories, under the 32 MiB a
   body may be, were refused with workerd's own words. The parts cost:
   16 MiB of flat directories (66,314) took 8.0–8.8 s before and 9.7–10.6
@@ -995,7 +1007,15 @@ What the fifteenth round's server reviewer asked to have written down:
   once by a key that may only read, took 11.9 s each, and a `refs` of
   the same repository waited 4.0 s (3.7 s for another repository, on
   `cf dev`, a 4-core Linux VM); now each answer is 4,096 directories in
-  1.7 s, and `refs` waited 0.5 s.
+  1.7 s, and `refs` waited 0.5 s. The first directory is not bounded: one
+  flat directory of 520,000 entries (23.8 MiB) is handed back whole. It
+  was checked when it came in, and a read looks in it only for the
+  directories it names. Before (sixty-fourth round), each read checked
+  every entry again and made an object of each: one read by a key that
+  may only read took 2.3–2.9 s, four at once 6.3–7.5 s, and a `refs` of
+  another repository waited 2.2 s; now one takes 0.51 s, four at once
+  1.6 s, and `refs` waited at most 1.2 s (`cf dev`, the 4-core Linux VM,
+  with other reviewers' load on it).
 - **An answer of contents is made as it is read.** A fetch reads the
   bucket a span of a pack at a time, at most 16 MiB and eight reads ahead
   of what it has handed over, and unpacks a content kept compressed only

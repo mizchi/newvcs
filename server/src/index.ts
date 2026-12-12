@@ -95,7 +95,7 @@ import compiledMerger from "./merger.wasm";
 import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
-import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
+import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 
 
@@ -216,27 +216,37 @@ function idsEndToEnd(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/// Ids end to end, each once, in the order of their bytes: sorted where each is, by a list of
-/// where they are, not as a string of hex each (round 30).
+/// Ids end to end, each once, in the order each first comes: found by a table of where they are,
+/// keyed by their first bytes, not as a string of hex each (round 30), nor sorted (sixty-fourth
+/// round: 520,000 ids of one content, compared 32 bytes at a time to sort them, 0.6 s of each
+/// adoption). Ids are BLAKE3: their first bytes are as good as any key made of them.
 function uniqueIds(all: Uint8Array): Uint8Array {
   const n = all.length / 32;
-  const order = new Uint32Array(n);
-  for (let i = 0; i < n; i++) order[i] = i;
-  const compare = (a: number, b: number) => {
-    for (let k = 0; k < 32; k++) {
-      const d = all[32 * a + k]! - all[32 * b + k]!;
-      if (d !== 0) return d;
-    }
-    return 0;
+  const view = new DataView(all.buffer, all.byteOffset, all.byteLength);
+  let size = 1;
+  while (size < 2 * n) size *= 2;
+  const mask = size - 1;
+  const slots = new Int32Array(size).fill(-1);
+  const same = (a: number, b: number) => {
+    for (let k = 0; k < 32; k++) if (all[32 * a + k] !== all[32 * b + k]) return false;
+    return true;
   };
-  order.sort(compare);
-  let unique = 0;
-  for (let j = 0; j < n; j++) if (j === 0 || compare(order[j - 1]!, order[j]!) !== 0) unique++;
-  const out = new Uint8Array(32 * unique);
-  for (let j = 0, m = 0; j < n; j++) {
-    if (j > 0 && compare(order[j - 1]!, order[j]!) === 0) continue;
-    out.set(all.subarray(32 * order[j]!, 32 * order[j]! + 32), 32 * m++);
+  const first: number[] = [];
+  for (let i = 0; i < n; i++) {
+    let slot = view.getUint32(32 * i, true) & mask;
+    for (;;) {
+      const there = slots[slot]!;
+      if (there < 0) {
+        slots[slot] = i;
+        first.push(i);
+        break;
+      }
+      if (same(there, i)) break;
+      slot = (slot + 1) & mask;
+    }
   }
+  const out = new Uint8Array(32 * first.length);
+  first.forEach((i, m) => out.set(all.subarray(32 * i, 32 * i + 32), 32 * m));
   return out;
 }
 
@@ -823,10 +833,12 @@ async function* treesBelow(env: Env, repo: DurableObjectStub<Repo>, roots: Place
         count++;
         bytes += tree.length;
         yield tree;
-        for (const e of decodeTree(tree)) {
-          if (e.mode === MODE_DIR && !seen.has(hex(e.id))) {
-            seen.add(hex(e.id));
-            next.set(hex(e.id), e.id);
+        // Checked when it came in: only the directories it names are looked for.
+        for (const id of dirsOf(tree)) {
+          const key = hex(id);
+          if (!seen.has(key)) {
+            seen.add(key);
+            next.set(key, id);
           }
         }
       }
@@ -1701,14 +1713,21 @@ export default {
           // `workerd` 748 MB more, its entries and their ids each an object or a string of hex).
           // Others are let in before each step that writes, and each asks again whether the key
           // still may (round 30).
-          const trees: { id: Uint8Array; key: string; tree: Tree }[] = [];
+          const handed: { id: Uint8Array; bytes: Uint8Array }[] = [];
           for (const bytes of frames(await body())) {
             if (bytes.length > ADOPT_TREE_MAX) {
               return json({ error: `a directory is ${ADOPT_TREE_MAX.toLocaleString("en-US")} bytes at most as a tree object` }, 413);
             }
-            const id = objectId(KIND_TREE, bytes);
-            trees.push({ id, key: hex(id), tree: scanTree(bytes) });
+            handed.push({ id: objectId(KIND_TREE, bytes), bytes });
           }
+          // One the repository has already was checked when it came: its bytes are those, and
+          // only where its entries begin is read (sixty-fourth round: handed over again, one of
+          // 520,000 entries was checked again, 4.5 s while the repository's others waited).
+          const had = new Set(await inParts(handed.map((h) => h.id), async (part) => repo.trees(part)));
+          const trees: { id: Uint8Array; key: string; tree: Tree }[] = handed.map(({ id, bytes }) => {
+            const key = hex(id);
+            return { id, key, tree: had.has(key) ? knownTree(bytes) : scanTree(bytes) };
+          });
           const given = new Set(trees.map((t) => t.key));
           const byId = new Map(trees.map((t) => [t.key, t]));
           // No path below these longer than a file system takes, those handed over before
@@ -1720,7 +1739,7 @@ export default {
           const fileCount = new Map<string, number>();
           const linkBelow = new Map<string, boolean>();
           // Each directory after those below it, as they were worked out.
-          const order: string[] = [];
+          const sorted: string[] = [];
           // The directories below these, the links, and how many files.
           const dirsBelow = new Map<string, Uint8Array>();
           const linkIds = new Map<string, Uint8Array>();
@@ -1778,7 +1797,7 @@ export default {
               deepest.set(id, longest);
               fileCount.set(id, count);
               linkBelow.set(id, anyLink);
-              order.push(id);
+              sorted.push(id);
               for (const parent of above.get(id) ?? []) {
                 const left = waiting.get(parent)! - 1;
                 waiting.set(parent, left);
@@ -1874,6 +1893,10 @@ export default {
           // more than may cross to the object, and workerd refused it in its own words).
           const placedAt = new Map(placedTrees.map((p) => [hex(p.id), p.at]));
           const pack = placedTrees[0]?.pack ?? null;
+          // One the repository had is noted already, with what it holds and how deep it goes, in
+          // the step that made it one (sixty-fourth round: handed over again, its 520,000 entries
+          // were written again, most of 4.5 s).
+          const order = sorted.filter((key) => !had.has(key));
           for (let from = 0; from < order.length; ) {
             let to = from;
             let bytes = 0;

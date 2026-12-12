@@ -1526,3 +1526,13 @@
   into a directory another label declared, or a signed commit of about
   60,000 paths put on a newer tip (fifty-ninth round). The same push with
   nothing declared, or unsigned, lands.
+- A commit whose header has a second `author` or `committer` line after
+  the committer's is refused by the server and by a client asking of what
+  a server hands over, where Git takes it (`git hash-object -t commit`
+  writes one and `git fsck --strict` passes): a Git history holding such a
+  commit is read, and cannot be pushed (sixty-fourth round). nv takes the
+  first of each as who made the commit; a second, read by another tool as
+  the one that counts, would make the two disagree, and refusing it was
+  chosen over that.
+- `say` sent twice is said twice: two events, as two messages are. A pin
+  asked again is answered as it was (sixty-fourth round).

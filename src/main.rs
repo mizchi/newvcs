@@ -455,6 +455,11 @@ fn team(args: &[String]) -> Result<()> {
         let o = |name: &str| other[name].as_str().unwrap_or_default().to_string();
         println!("also on `{}` as {} at position {}, pushed by {}", o("ref"), o("landed"), other["seq"], o("by"));
       }
+      // Itself sent on by a writer that had synced it, it landed again as another.
+      for next in found["sent"].as_array().into_iter().flatten() {
+        let o = |name: &str| next[name].as_str().unwrap_or_default().to_string();
+        println!("sent on to `{}`, landed as {} at position {}, pushed by {}", o("ref"), o("landed"), next["seq"], o("by"));
+      }
       if found["signed"].as_bool() == Some(true) {
         println!("its signature was made over the commit as it was submitted:\n{}", s("commit"));
       }

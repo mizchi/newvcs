@@ -84,6 +84,39 @@ export function scanTree(bytes: Uint8Array): Tree {
   return new Tree(bytes, Uint32Array.from(starts));
 }
 
+/// A tree whose bytes were checked by `scanTree` when they came in, read again: where each entry
+/// begins, and nothing else looked at (sixty-fourth round: a directory of 520,000 entries handed
+/// over again was checked again, its names folded and compared, 2.4 to 3.3 s each time).
+export function knownTree(bytes: Uint8Array): Tree {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const starts: number[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    if (at + 8 > bytes.length) throw new Error("a tree object is cut short");
+    const end = at + 8 + view.getUint32(at + 4, true) + 32;
+    if (end > bytes.length) throw new Error("a tree object is cut short");
+    starts.push(at);
+    at = end;
+  }
+  return new Tree(bytes, Uint32Array.from(starts));
+}
+
+/// The ids of the directories a tree that was checked when it came in names, each a copy, in order:
+/// nothing made of its other entries (sixty-fourth round: every read of a directory of 520,000
+/// files made an object of each entry, 2.4 to 3.3 s, while the repository's others waited).
+export function dirsOf(bytes: Uint8Array): Uint8Array[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dirs: Uint8Array[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    if (at + 8 > bytes.length) throw new Error("a tree object is cut short");
+    const mode = view.getUint32(at, true);
+    const end = at + 8 + view.getUint32(at + 4, true) + 32;
+    if (end > bytes.length) throw new Error("a tree object is cut short");
+    if (mode === MODE_DIR) dirs.push(bytes.slice(end - 32, end));
+    at = end;
+  }
+  return dirs;
+}
+
 /// The entries of a tree, checked as `scanTree` checks them, each an object of its own.
 export function decodeTree(bytes: Uint8Array): TreeEntry[] {
   const tree = scanTree(bytes);
