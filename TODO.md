@@ -1,10 +1,42 @@
 # TODO
 
+## From the fifty-ninth round
+
+- [ ] A fork lists what is not tracked only in the directories the index knows: a file made or
+  moved, while the fork copies, into a directory nothing tracked is in (`u/` made a second
+  before) is in the fork but not in its list of writes, and `commit --recorded` there leaves it
+  out (and publishes a file moved into it as removed). A walking `status` or `commit` finds it.
+- [ ] `nv log` of a fork of a workspace with no commit names the fork as `0000…`, which
+  `restore` does not take; after a torn end of the segment is cut, the log repeats one snapshot
+  id, so `~1` is the state `~0` is; `nv checkout` into a store's `refs/` or `.nv/` is taken; a
+  pushed `restore` or `before-sync` stopped by a directory that cannot be written says the file
+  was "not recorded".
+- [ ] Beside Git, after `git pull` of a commit that removed a file, `nv sync` over a later push
+  that adds it back is refused as if this workspace changed it, which it never did.
+- [ ] A push killed right after the server answered, into a path another declared, is told
+  "nothing to push" when sent again, and never names the declaration. `nv team provenance` takes
+  only nv ids, where a push says Git's.
+- [ ] Server: `events/all` from a cursor before more than 32 MiB of events (declarations carry
+  every path they declare: about 140 re-declarations of 256 long paths) is refused with workerd's
+  own words, for every reader, and each refusal costs about a second and 150 MB; `scope/<ref>`
+  meets the same bound with about 130 labels of 256 long paths. Events should be answered in
+  pages, as a log is.
+- [ ] Server: a push whose stored answer (the notes of another label's declaration it went into,
+  or a signed commit's copy kept as it was sent) passes SQLite's bound for one value (8 to 10 MB
+  locally; deployed Durable Objects say 2 MB) is refused 400 with `SQLITE_TOOBIG`, and nothing
+  lands; the same push with nothing declared, or unsigned, lands. Such values should be kept in
+  parts, or in the bucket.
+- [ ] Server, minor: `say` with bytes that are not UTF-8 is answered in the runtime's words;
+  `say` to a label not granted is taken; the answer to a push sent again carries the commits'
+  bytes the first did not (same status and ids); `head` and `FETCH_HEAD` are taken as ref names
+  where `HEAD` is refused.
+
 ## From the fifty-eighth round
 
-- [ ] After `nv remote` is given again (or in a fork: `nv fork`, `nv git switch -c f1`, then
-  `nv remote`), `nv git switch` back to a branch is refused as at commits this workspace did not
-  make, though it made them. `nv restore <dir> <state>` gets there.
+- [ ] In a fork (`nv fork`, `nv git switch -c f1`, then `nv remote`), `nv git switch` back to a
+  branch is refused as at commits this workspace did not make, though it made them. `nv restore
+  <dir> <state>` gets there. (A clone given the same ref again with `nv remote` keeps where it
+  stands since the fifty-ninth round.)
 - [ ] Beside Git, an edit nv recorded and Git then undid (`git checkout -- d2/y`), followed by a
   sparse checkout that leaves `d2/` out, is still taken by nv as the edit: `nv status` lists
   `M d2/y` and every `nv commit` is refused naming it. Widening the sparse checkout, or

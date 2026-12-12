@@ -195,7 +195,10 @@
   tree's ready copy is cloned without being read; `nv verify` reads it,
   and the index kept with it. One that differs is taken away, which is the
   one thing `verify` writes: a ready copy is made again from the store when
-  next needed, and is not the store.
+  next needed, and is not the store (fifty-ninth round: `verify` of a
+  fork's store, after the workspace it came from appended, rewrote the
+  store's sorted tables as a command that appends does; it now keeps what
+  it works out to itself, as the other looks do).
 - A restore lets go of what `nv git` had staged at the paths it writes: the
   file is the state's after it, and what was staged of the file before is not
   what is there. What was staged elsewhere stays staged.
@@ -830,6 +833,19 @@
   file system is such a place: nv writes each file in `.nv` and renames it
   into place, which cannot cross file systems, so nothing under it is
   written by a restore, a sync or a checkout. Git writes there in place.
+- A restore or a sync writing over a file that another process is still
+  writing to keeps what that process wrote, as a state it names, when the
+  write lands between the restore's look at the file and its new file
+  taking the old one's place: the restore holds the old file open from
+  before it looks to after the rename, and what the old file says then is
+  kept (fifty-ninth round: a writer appending a line every millisecond
+  lost about one line for each restore, 34 of 590 over ten, and a sync 98
+  of 53,563). What that process writes after the rename goes into a file
+  that is no longer there, as with any program that keeps a file open
+  across another's rename, and is lost. A file written again each time
+  the restore looks, eight times running, is left as it is and named (the
+  restore does not wait on a writer that does not stop). A restore cut
+  short and finished later does not hold its files open across the cut.
 - A look at the files is not one moment. A file removed, or made a
   directory, while a snapshot looks is taken as gone; one the look found
   both as a file and as a directory with files in it is looked at again,
@@ -1447,3 +1463,16 @@
   that has one (fifty-sixth round). Beside Git, Git commits it, and the
   push of that commit is refused; a history imported from Git with such a
   name cannot be pushed either.
+- `events` is answered as one value, which workerd bounds at 32 MiB: from a
+  cursor before more events than that (a declaration carries every path it
+  declares, so about 140 declarations of 256 long paths), the read is
+  refused, for every reader, and `nv team events` and `nv team follow`
+  exit 2 until a later cursor is given; `scope/<ref>` meets the same
+  bound with about 130 labels of 256 long paths (fifty-ninth round).
+- What the server keeps of a push's answer, and of a signed commit as it
+  was sent, is one value of SQLite's: past its bound (8 to 10 MB on a
+  local server; Durable Objects say 2 MB) the push is refused with
+  `SQLITE_TOOBIG` and nothing lands. That is a push of some 60,000 files
+  into a directory another label declared, or a signed commit of about
+  60,000 paths put on a newer tip (fifty-ninth round). The same push with
+  nothing declared, or unsigned, lands.

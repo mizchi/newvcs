@@ -803,3 +803,30 @@ test("a union merge reads each content it needs once, and a pack a span at a tim
   assert.equal(answer.status, "rebased", JSON.stringify(answer));
   assert.ok(reads() - before <= 8, `${reads() - before} reads of the bucket for a merge of 300 paths of 4 contents`);
 });
+
+test("the same push merged by union, sent eight times at once, lands once and each is told that landing", async () => {
+  // Fifty-ninth round: a writer that sent its push again before it heard back had it merged and
+  // landed eight times, each told another commit, and the list had its line eight times.
+  const { ask } = server();
+  const rules = text("list merge=union\n");
+  const [start, a, m] = [text("start\n"), text("start\na\n"), text("start\nm\n")];
+  const base = commit(null, [[".gitattributes", rules], ["list", start]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start) })).status, 200);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), [["list", a]]), a) })).status, 200);
+  const stated = {
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+    union: [{ path: "list", base: { mode: 0o100644, id: hex(blobIdOf(start)) } }],
+  };
+  const body = frame(commit(idOf(base), [["list", m]]), text(JSON.stringify(stated)), m);
+  const answers = await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      const pushed = await ask("/o/r/push/main?stated=1", { method: "POST", body });
+      return { status: pushed.status, answer: (await pushed.json()) as { commit?: string } };
+    }),
+  );
+  assert.deepEqual(answers.map((a) => a.status), Array(8).fill(200), JSON.stringify(answers));
+  const landed = new Set(answers.map((a) => a.answer.commit));
+  assert.equal(landed.size, 1, `landed as ${[...landed].join(", ")}`);
+  const refs = (await (await ask("/o/r/refs/main")).json()) as { seq: number };
+  assert.equal(refs.seq, 3, "the same push landed more than once");
+});

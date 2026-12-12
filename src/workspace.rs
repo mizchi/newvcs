@@ -509,7 +509,10 @@ impl Workspace {
     // asked where it stood as if it had never seen the ref, and took what it had fetched from
     // either ref for commits made here.
     let mut seen = refs_seen(self);
-    let mut back = (None, 0);
+    // The ref it already follows, given again: where it stands there stays (fifty-ninth round: it
+    // was forgotten, an amend of a commit the ref had went through, and `restore pushed` said
+    // the workspace had never pushed).
+    let mut back = if elsewhere { (None, 0) } else { (self.pushed, self.seq) };
     if elsewhere {
       if let (Some(old_url), Some(old_name), Some(pushed)) = (&self.remote, &self.remote_ref, self.pushed) {
         seen.retain(|(u, n, _, _)| (u, n) != (old_url, old_name));
@@ -530,6 +533,13 @@ impl Workspace {
       let _ = std::fs::remove_file(landed_apart(self));
     }
     Ok(())
+  }
+
+  /// Forget where the workspace stands on the ref it follows: the next push or sync asks the
+  /// server anew (`remote::find_place`).
+  pub fn forget_place(&mut self) -> Result<()> {
+    (self.pushed, self.seq) = (None, 0);
+    self.save()
   }
 
   /// Take a new state arrived at by `remote::sync`.
@@ -1337,8 +1347,9 @@ fn place_as(
     None => converted(store, eols, path, entry)?,
   };
   if let Some(bytes) = bytes {
-    // Whatever is there, a link included, makes way: the bytes go into a file of this name.
-    let _ = std::fs::remove_file(&dest);
+    // Whatever is there, a link included, makes way: the bytes go into a file of this name, put
+    // in place by a rename, so that there is no moment with no file there for a writer to make
+    // one that the rename then takes away (fifty-ninth round).
     let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true, ready: None })?;
     return Ok(Indexed { entry, size, mtime, ctime: 0 });
   }
@@ -4239,10 +4250,11 @@ fn rules_outside(ws: &Workspace) -> String {
       Err(_) => hasher.update(b"-"),
     };
   }
-  // Beside Git, the user's own file of patterns too, and which file it is (fifty-seventh round: a
-  // change to it, or to `core.excludesFile`, was not a reason to look, and a file it had left out
-  // was not committed once it was not).
-  if crate::colocated::shared(&ws.root) {
+  // The user's own file of patterns too, and which file it is (fifty-seventh round: a change to
+  // it, or to `core.excludesFile`, was not a reason to look, and a file it had left out was not
+  // committed once it was not). With no Git beside the workspace as well: it is held to there
+  // all the same (fifty-ninth round).
+  {
     match crate::git::global_excludes(&ws.root) {
       Some(file) => {
         let name = file.as_os_str().as_bytes();
@@ -5287,6 +5299,12 @@ pub fn pending_of(store: &mut Store, base: Option<Id>, pushed: Option<Id>, start
   Ok(chain)
 }
 
+/// A commit's subject: the first line of its message (the text after the header).
+pub fn subject_of(rest: &[u8]) -> String {
+  let said = String::from_utf8_lossy(rest);
+  said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().trim().to_string()
+}
+
 /// Whether `again` is `commit` made again on another base, as a sync makes the workspace's
 /// commits on the ref's tip: one by one with what each said (author, time and message), or
 /// folded into one whose subject lists each subject, joined by `; `.
@@ -6313,6 +6331,10 @@ fn restore_noted_as(
     // remove, as a restore that finds one before it begins refuses (fifty-sixth round: one made
     // while the restore ran was taken away).
     // And one saved since that may not be read: there is nothing to keep it as.
+    // The file as it stands, held open: a write that reaches it after the last look, and before
+    // it is written over or removed, is in it still when that is done, and is kept from it.
+    let held = held_open(&ws.root, &path);
+    let mut mark = held.as_ref().and_then(moment_of);
     let since = if link_on_the_way(&ws.root, &path).is_some() {
       Since::Same
     } else if resuming {
@@ -6374,11 +6396,19 @@ fn restore_noted_as(
     } else if let Since::Saved(found) = since {
       saved = Some((path.clone(), found));
     }
-    if let Some((at, saved)) = saved {
+    // Keeping takes some milliseconds (the store, the log and the note go to the disk first),
+    // and a writer still at the file may save again meanwhile: it is looked at once more after,
+    // and kept again, until a look finds it as it was kept, with nothing to wait for between that
+    // look and the write (fifty-ninth round: a line appended every millisecond was lost about
+    // once a restore). One that does not stand still is left as it was.
+    let mut restless = false;
+    let mut times = 0;
+    let mut last_kept: Option<Id> = None;
+    while let Some((at, kept)) = saved.take() {
       // Named before it is written over: a kill after leaves it kept, and said.
       let on = done.kept.or(went_from).or(ws.head);
       let rest = rest_of(author, "what was on disk, saved while a restore was writing, before the restore wrote over it");
-      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(at, Some(saved))] }.store(store)?;
+      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(at.clone(), Some(kept))] }.store(store)?;
       root_of(store, &id)?;
       store.durable()?;
       ws.log("snapshot", &id)?;
@@ -6388,7 +6418,46 @@ fn restore_noted_as(
       // review of the pull request), as a run that finds an edit made after a kill does.
       name_kept_in_note(&note_file, &id)?;
       done.kept = Some(id);
+      last_kept = Some(kept.id);
+      if at != path {
+        break;
+      }
+      let full = ws.root.join(to_path(&path));
+      mark = held.as_ref().and_then(moment_of);
+      let now = std::fs::symlink_metadata(&full).ok().and_then(|meta| read_content(&full, &meta).ok());
+      match now {
+        Some((mode, bytes)) if mode != kept.mode || object_id(Kind::Blob, &bytes) != kept.id => {
+          times += 1;
+          if times >= 8 {
+            restless = true;
+            break;
+          }
+          saved = Some((at, Entry { mode, id: store.put(Kind::Blob, &bytes, Some(kept.id))? }));
+        }
+        _ => {}
+      }
     }
+    if restless {
+      let said = format!(
+        "{} (written again and again while the restore ran: what was there last is kept, and the file is left as it is)",
+        String::from_utf8_lossy(&path)
+      );
+      match entry {
+        Some(entry) => {
+          placed.add(path.clone(), Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+          unwritten.push(said);
+        }
+        None => {
+          index.remove(&path);
+          stuck.push(said);
+        }
+      }
+      left_as_was.push(path.clone());
+      ways.forget();
+      continue;
+    }
+    // The last look at this file done, and nothing written over it yet.
+    crate::limits::pause_at("restore-placing");
     match entry {
       Some(entry) => {
         // As the file was when it was recorded, where the rules of line endings would write it otherwise.
@@ -6432,6 +6501,29 @@ fn restore_noted_as(
           stuck.push(String::from_utf8_lossy(&path).into_owned());
           left_as_was.push(path.clone());
         }
+      }
+    }
+    // What reached the file after the last look, in the file it held as it was written over.
+    if !left_as_was.contains(&path)
+      && let Some(file) = held
+      && moment_of(&file).is_some_and(|now| Some(now) != mark)
+      && let Some(bytes) = read_held(&file)
+    {
+      let id = object_id(Kind::Blob, &bytes);
+      let before = last_kept.or_else(|| index.get(&path).map(|known| known.entry.id));
+      if before != Some(id) {
+        let mode = file.metadata().map_or(0o100644, |meta| if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 });
+        let id = store.put(Kind::Blob, &bytes, before)?;
+        let on = done.kept.or(went_from).or(ws.head);
+        let rest = rest_of(author, "what was written to a file while a restore wrote over it, after it was last looked at");
+        let kept =
+          Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.clone(), Some(Entry { mode, id }))] }.store(store)?;
+        root_of(store, &kept)?;
+        store.durable()?;
+        ws.log("snapshot", &kept)?;
+        ws.sync_log()?;
+        name_kept_in_note(&note_file, &kept)?;
+        done.kept = Some(kept);
       }
     }
   }
@@ -8177,6 +8269,72 @@ enum Since {
 /// files were recorded: saved since by someone else. A file the index did not have and that is
 /// there now was made since. One changed since that may not be read is not taken for unchanged
 /// (fifty-seventh round: made unreadable while a restore ran, it was written over).
+/// A tracked file as it stands, open to be read, where it is a plain file that may be read.
+pub fn held_open(root: &Path, path: &[u8]) -> Option<std::fs::File> {
+  use std::os::unix::fs::OpenOptionsExt;
+  if link_on_the_way(root, path).is_some() {
+    return None;
+  }
+  let full = root.join(to_path(path));
+  if !std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
+    return None;
+  }
+  let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&full).ok()?;
+  file.metadata().is_ok_and(|meta| meta.is_file()).then_some(file)
+}
+
+/// When a file held open was last written to, and how long it is.
+pub fn moment_of(file: &std::fs::File) -> Option<(u64, i64, i64)> {
+  use std::os::unix::fs::MetadataExt;
+  file.metadata().ok().map(|meta| (meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// What a file held open has, where it is no longer the file at its path (written over by a
+/// rename, or removed) and was written to since `mark`: what reached it after it was last looked
+/// at, which is on disk nowhere else.
+pub fn written_late(root: &Path, path: &[u8], file: &std::fs::File, mark: Option<(u64, i64, i64)>) -> Option<(u32, Vec<u8>)> {
+  use std::os::unix::fs::MetadataExt;
+  let now = file.metadata().ok()?;
+  if Some((now.len(), now.mtime(), now.mtime_nsec())) == mark {
+    return None;
+  }
+  let there = std::fs::symlink_metadata(root.join(to_path(path))).ok();
+  if there.is_some_and(|there| there.ino() == now.ino() && there.dev() == now.dev()) {
+    return None;
+  }
+  let mode = if now.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
+  Some((mode, read_held(file)?))
+}
+
+/// Keeps what reached a file after it was looked at, as a state on `on`: the file it went into
+/// was written over or removed by the command, and the state is all there is of it.
+pub fn keep_late(store: &mut Store, ws: &Workspace, author: &str, on: Option<Id>, path: &[u8], mode: u32, bytes: &[u8]) -> Result<Id> {
+  let id = store.put(Kind::Blob, bytes, None)?;
+  let rest = rest_of(author, "what was written to a file after it was last looked at, while a command wrote over it");
+  let kept = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.to_vec(), Some(Entry { mode, id }))] }.store(store)?;
+  root_of(store, &kept)?;
+  store.durable()?;
+  ws.log("snapshot", &kept)?;
+  ws.sync_log()?;
+  Ok(kept)
+}
+
+fn read_held(file: &std::fs::File) -> Option<Vec<u8>> {
+  use std::os::unix::fs::FileExt;
+  let len = file.metadata().ok()?.len();
+  let mut bytes = vec![0u8; len as usize];
+  let mut at = 0;
+  while at < bytes.len() {
+    match file.read_at(&mut bytes[at..], at as u64) {
+      Ok(0) => break,
+      Ok(n) => at += n,
+      Err(_) => return None,
+    }
+  }
+  bytes.truncate(at);
+  Some(bytes)
+}
+
 fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[u8], eols: &mut Eols) -> Result<Since> {
   if link_on_the_way(&ws.root, path).is_some() {
     return Ok(Since::Same);

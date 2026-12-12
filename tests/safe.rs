@@ -199,3 +199,18 @@ fn a_state_recorded_under_a_conversion_by_any_command_makes_restores_outside_the
     assert_eq!(ok(&dir, "cat app/a.txt"), "zz", "{how}");
   }
 }
+
+/// Fifty-ninth round: beside Git, a commit Git made that nv had not taken in yet was not counted,
+/// and the fork went ahead. A Git that moved is taken in first, with `nv reconcile`.
+#[test]
+fn a_fork_right_after_a_commit_git_made_is_outside_the_safe_range() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("safe-fork-git-moved");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "git init -q -b main w && cd w && echo a > a && git add -A && git commit -qm init && $NV adopt . >/dev/null");
+  ok(&dir, "cd w && echo a2 > a && git commit -qam two");
+  refused(&dir, "NV_SAFE=1 $NV fork w forked");
+  assert!(!dir.join("forked").exists());
+  ok(&dir, "$NV reconcile w >/dev/null");
+  refused(&dir, "NV_SAFE=1 $NV fork w forked");
+}

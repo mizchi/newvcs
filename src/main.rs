@@ -600,6 +600,13 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
         return Ok(());
       }
       let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
+      // Beside Git, a commit Git made that nv has not taken in is one not pushed all the same, and
+      // nothing has counted it yet (fifty-ninth round: a fork right after `git commit` went ahead).
+      if newvcs::colocated::shared(&ws.root) && newvcs::colocated::moved_said(&ws, "").is_some() {
+        return newvcs::safe::refuse(
+          "a fork of a workspace whose Git has moved since nv last looked: what it moved to may be commits not pushed (`nv reconcile <dir>` takes the move in, and the fork is then counted as any other)",
+        );
+      }
       let mut store = Store::open(&ws.store)?;
       let pending = workspace::pending(&mut store, &ws)?.len();
       if pending > 0 {
@@ -1747,7 +1754,13 @@ fn run(args: &[String]) -> Result<()> {
       // Said, so that a typo in the address or the name is seen before the first push (dogfooding).
       let said = format!("`{}` follows `{name}` on {url}: `nv sync` catches up with it, `nv push` publishes to it", arg(1)?);
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
+      let again = ws.remote.as_deref() == Some(url) && ws.remote_ref.as_deref() == Some(name);
       ws.set_remote(url, name)?;
+      // The same ref given again keeps where the workspace stands on it, unless the ref says it
+      // does not hold that: then the workspace asks anew, as the refusal of a false place says.
+      if again && newvcs::remote::place_stands(&ws, url, name) == Some(false) {
+        ws.forget_place()?;
+      }
       // On no branch, and standing where the ref's branch is (or, with no such branch yet, checked
       // out by its name): on it from now on, as a clone of the ref is (DA3). Elsewhere, putting it
       // there would move a branch; checked out by `HEAD` or an id, it stays where it was put.
@@ -2334,7 +2347,8 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.unstaged.is_empty()
     && s.stood_over.is_empty()
     && s.stood_over_removed.is_empty()
-    && s.saved_while_writing.is_empty();
+    && s.saved_while_writing.is_empty()
+    && s.written_late.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
       "finished the sync that was cut short: it had brought everything, and nothing else came from the ref".to_string()
@@ -2473,6 +2487,14 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
       s.saved_while_writing.join(", ")
+    ));
+  }
+  if let Some(kept) = s.written_late_kept {
+    text.push_str(&format!(
+      "\nwritten to while the sync wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+      s.written_late.join(", "),
+      &hex(&kept)[..12],
+      &hex(&kept)[..12]
     ));
   }
   if !s.stood_over_removed.is_empty() {
@@ -2906,6 +2928,12 @@ fn main() -> ExitCode {
   let lists_links = args.first().is_some_and(|a| a == "links") && !args.iter().any(|a| a == "--update");
   if lists_links || matches!(args.first().map(String::as_str), Some("status" | "since" | "log" | "pending")) {
     newvcs::output::keep();
+    newvcs::store::only_looking();
+  }
+  // `verify` reads the store and writes none of it: what it worked out of the logs is not written
+  // back as sorted tables (fifty-ninth round: a fork's tables were rewritten by it). A ready copy
+  // that differs is taken away, which is not the store.
+  if args.first().is_some_and(|a| a == "verify") {
     newvcs::store::only_looking();
   }
   let done = run(&args);

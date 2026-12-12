@@ -6804,3 +6804,79 @@ server, on a local server.
 
 Counted towards three clean rounds: not this one. Work was lost by a writer who merged the ref's
 commits in with `nv git` rather than taking them in with a sync.
+
+## The fifty-ninth round
+
+Kept to the safe range, on 792af57, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Many writers on a local server**, against a model of the lines each writer added: 121 seeds
+  and 590 workspaces, about 51,000 commands, 1,099 kills and 4,826 pushes, and 6 runs of 26
+  writers at once (8,708 commands, 337 kills).
+  - **Work lost inside the range.** The ref's commits were still taken in as this workspace's
+    own without `nv git merge`: by `nv git reset --hard origin/main` after `nv git fetch`, and in
+    a checkout of a shared store by `nv git merge main` or `reset --hard main` onto the other
+    workspace's branch. `nv rebuild` then put back a removal another writer had pushed. A reset
+    to commits the workspace did not make, and a merge of them, are refused with `nv sync` as
+    the way on (`a_reset_to_the_refs_commits_is_not_taken_for_this_workspaces_own`), so the
+    amend of another's commit that followed such a reset is not reached either.
+  - After `nv remote` was given the same ref again, the workspace forgot where it stood: an amend
+    of the ref's first commit went through and every push after it was refused, and `restore
+    pushed` said the workspace had never pushed. The same ref given again keeps where the
+    workspace stands, unless the server says the ref's history does not hold it, as after a lying
+    server's answer (`the_same_ref_given_again_keeps_where_the_workspace_stands`); that also lets
+    the switch back of the fifty-eighth round through.
+  - A fetched commit could not be named by its Git id until something named `origin/main`
+    (`a_fetched_commit_is_found_by_its_git_id`).
+  - `nv sync` and `nv push` went ahead inside an `nv git merge` that stopped on a conflict
+    (`nothing_is_synced_or_pushed_in_the_middle_of_a_merge_that_stopped`); a merge commit was
+    named in a refusal by its message's last line, not its subject.
+  - A push sent again after a kill does not name the declaration it went into, and provenance
+    takes only nv ids: written down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory: 315 seeds and 82,433 steps, 43,769 nv and
+  27,425 Git commands, 2,135 kills of nv, 602 of Git and 179 of the watcher, 60,266
+  comparisons; and 75 seeds of two adopted repositories joined on one ref (11,250 steps).
+  - **Work lost inside the range.** Git's own `git pull --no-rebase` of the ref's commit, over a
+    commit of the workspace's own, made a merge nv took as the workspace's; after the ref took a
+    revert of that commit, `nv sync` put the merge back on top as its change against its first
+    parent, and the revert was undone on the ref. A sync or push whose commits not yet on the ref
+    are merges of commits the ref has is refused, with `git reset --keep` and `nv sync` as the
+    way on (`a_git_merge_of_the_refs_commits_is_not_made_again_on_the_ref`).
+  - `nv fork` skipped the safe range's refusal of a workspace with commits not pushed when the
+    commit was Git's and not yet followed
+    (`a_fork_right_after_a_commit_git_made_is_outside_the_safe_range`).
+  - After `git pull` of a removal, a sync over a later push that adds the file back is refused
+    as if the workspace changed it: written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states: about 650,000
+  commands, 25,000 kills, 57,000 restores, 3,800 forks and 45,000 checkouts, among them 251
+  seeds run as a user that may not read some files.
+  - **Work lost inside the range.** A restore and a sync wrote over what another process wrote
+    to a file between their look at it and the rename of the new file into its place: a writer
+    appending a line every millisecond lost 34 of 590 lines over ten restores, and 98 of 53,563
+    over syncs. Both now hold the file open from before they look to after the rename, and keep
+    what it says then as a state they name
+    (`a_write_after_the_last_look_and_before_the_restore_writes_is_kept`; restoring 2,000 files
+    took 196.5 ms before and 193.5 ms after). What is written after the rename is still lost:
+    written down in `limitations.md`.
+  - **A wrong commit published.** With no Git beside it, a change to the user's global excludes
+    was not a reason to look again: a file newly left out was still published
+    (`a_change_to_the_users_patterns_is_a_reason_to_look_with_no_git_beside`).
+  - `nv verify` rewrote a fork's sorted tables after the workspace it came from appended. It
+    only looks now (`verifying_a_store_leaves_it_byte_for_byte`).
+  - A fork's list of writes leaves out what was made in a directory the index does not know, and
+    a few names and messages are wrong: written down in `TODO.md`.
+- **The server, given its address and nothing else**: about 39,000 requests to 2,250
+  repositories.
+  - A union-merged push sent eight times at once landed eight times, each sender told another
+    commit (two sends 50 ms apart landed twice). The same push merged while another was merging
+    is answered with the first landing (`the same push merged by union, sent eight times at
+    once, lands once`, in `server/test/worker.test.ts`).
+  - `events/all` is refused for everyone past 32 MiB of events, and a push whose stored answer
+    or signed copy passes SQLite's bound for one value is refused: written down in
+    `limitations.md` and `TODO.md`, with four minor ones.
+  - `server/test/hostile.ts` had two cases left behind by the thirty-ninth round's bound on
+    contents a push may carry; they are brought up to it, and it passes.
+
+Counted towards three clean rounds: not this one. Work was lost between writers who took the
+ref's commits in with a reset or with Git's own pull, and by a restore or sync under a writer
+that kept writing.

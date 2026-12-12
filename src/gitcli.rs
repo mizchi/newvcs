@@ -886,6 +886,25 @@ impl Repo {
     self.merging().is_some() || self.meta("git-unmerged").exists()
   }
 
+  /// The commit whose Git id is `oid`, deriving the Git ids of what this workspace stands on and
+  /// what it last saw of the ref where they are not known yet: commits a fetch or a sync brought
+  /// have none until something asks (fifty-ninth round: a commit fetched was "not a valid object
+  /// name" by its id until `origin/main` had been named once).
+  fn of_git_derived(&mut self, oid: &crate::store::GitOid) -> Option<Id> {
+    if let Some(id) = self.store.of_git(oid) {
+      return Some(id);
+    }
+    let tips: Vec<Id> = [self.ws.head, self.ws.base, self.ws.pushed, workspace::ref_as_seen(&self.ws)].into_iter().flatten().collect();
+    for tip in tips {
+      if crate::git::git_id_of(&mut self.store, &tip).is_ok()
+        && let Some(id) = self.store.of_git(oid)
+      {
+        return Some(id);
+      }
+    }
+    crate::git::by_git_id(&mut self.store, oid)
+  }
+
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
   fn merging(&self) -> Option<(Id, String)> {
     let text = std::fs::read_to_string(self.meta("git-merge")).ok()?;
@@ -1242,7 +1261,7 @@ impl Repo {
       if !self.all_named(name).is_empty() && ambiguous(name) {
         eprintln!("{REF_NAMED_AS_AN_ID}");
       }
-      unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.store.of_git(&oid))
+      unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.of_git_derived(&oid))
     } else if let Some((_, tip)) = self.named(name) {
       // A ref whose name is also the start of one object's id is the ref, and Git warns.
       if (4..40).contains(&name.len()) && hex && self.store.of_git_beginning(&name.to_ascii_lowercase()).len() == 1 {
@@ -5160,6 +5179,32 @@ fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8
     .collect()
 }
 
+/// Of the commits a move to `tip` would make this workspace's own, not yet pushed, those it did
+/// not make: another workspace of the store made them, or took them in from the ref. Gone to, a
+/// push, a rebuild or a sync would take them for this workspace's work (fifty-seventh round, by
+/// `switch`; fifty-ninth, by `reset --hard origin/main` and by `merge` of another's branch).
+fn made_elsewhere(repo: &mut Repo, tip: Id) -> Res<Vec<String>> {
+  if repo.ws.remote.is_none() || Some(tip) == repo.ws.base {
+    return Ok(Vec::new());
+  }
+  let made: std::collections::HashSet<String> =
+    repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+  Ok(
+    workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
+      .into_iter()
+      .filter(|(id, _)| !made.contains(&hex(id)))
+      .map(|(id, _)| hex(&id)[..12].to_string())
+      .collect(),
+  )
+}
+
+fn made_elsewhere_said(name: &str, others: &[String]) -> String {
+  format!(
+    "fatal: '{name}' is at commits this workspace did not make ({}): another workspace of this store made them, or took them in from the ref. Gone to, they would be taken for this workspace's own, not yet pushed.\n`nv sync` takes in what the ref has, as this workspace's own sync.",
+    others.join(", ")
+  )
+}
+
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let mode = args.iter().rev().find(|a| ["--hard", "--soft", "--mixed"].contains(a)).copied().unwrap_or("--mixed");
   // A first argument that names a commit is the commit; the rest, or all after `--`, are paths.
@@ -5180,6 +5225,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   {
     return Err(refusal);
   }
+  let given_name: Option<&str> = given.first().filter(|_| before_dashes > 0).copied();
   let target = match given.first().filter(|_| before_dashes > 0) {
     // With no `--` it must not be a file's name too.
     Some(spec) if explicit.is_none() && repo.resolve(spec).is_ok() && repo.names_on_disk(spec) => {
@@ -5213,6 +5259,13 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   let before = repo.ws.head;
   let target = target.or(before);
+  if let Some(to) = target {
+    let others = made_elsewhere(&mut repo, to)?;
+    if !others.is_empty() {
+      let name = given_name.unwrap_or("HEAD");
+      return fatal(128, made_elsewhere_said(name, &others));
+    }
+  }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   // In a view, what is outside it is on no disk: a reset that keeps the files keeps no file there
   // to hold what the commit moved from had, and the commit after it would take that back, or
@@ -9372,23 +9425,9 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
   // back and push (fifty-seventh round: another writer's file, taken in by the other workspace,
   // was taken off the ref by this one's commits, and nothing said whose it was). Git does not
   // check out a branch another worktree has; nor is this one gone to.
-  if repo.ws.remote.is_some() && Some(tip) != repo.ws.base {
-    let made: std::collections::HashSet<String> =
-      repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
-    let others: Vec<String> = workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
-      .into_iter()
-      .filter(|(id, _)| !made.contains(&hex(id)))
-      .map(|(id, _)| hex(&id)[..12].to_string())
-      .collect();
-    if !others.is_empty() {
-      return fatal(
-        128,
-        format!(
-          "fatal: '{name}' is at commits this workspace did not make ({}): another workspace of this store made them, or took them in from the ref. Gone to, they would be taken for this workspace's own, not yet pushed.\n`nv sync` takes in what the ref has, as this workspace's own sync.",
-          others.join(", ")
-        ),
-      );
-    }
+  let others = made_elsewhere(&mut repo, tip)?;
+  if !others.is_empty() {
+    return fatal(128, made_elsewhere_said(name, &others));
   }
   let mut planned = switch_planned(&mut repo, tip, command)?;
   merge_left(&mut planned);
@@ -9495,6 +9534,26 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
       return unsupported(format_args!(
         "merge {name}` (it brings in commits of the ref this workspace has not taken in, which would be taken for its own; `nv sync` takes them in as the ref's)"
       ));
+    }
+  }
+  // Nor commits another workspace of the store made or took in from the ref (fifty-ninth round:
+  // `merge main` of a checkout's branch whose `main` another workspace had synced; its commits
+  // were this one's to rebuild, and another writer's removal came back with them).
+  if repo.ws.remote.is_some() {
+    let taken = match repo.ws.pushed.or(repo.ws.start) {
+      Some(id) => ancestors(&mut repo.store, id)?,
+      None => Default::default(),
+    };
+    let made: std::collections::HashSet<String> =
+      repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+    let mut others: Vec<String> = ahead
+      .iter()
+      .filter(|id| !behind.contains(*id) && !taken.contains(*id) && !made.contains(&hex(id.as_slice())))
+      .map(|id| hex(id.as_slice())[..12].to_string())
+      .collect();
+    if !others.is_empty() {
+      others.sort();
+      return fatal(128, made_elsewhere_said(name, &others));
     }
   }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));

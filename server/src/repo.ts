@@ -592,34 +592,8 @@ export class Repo extends DurableObject<Env> {
       }
 
       // Landed before, as it was or moved: the same answer again.
-      const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
-      if (before && at) {
-        const landed = new Uint8Array(before.landed);
-        const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, landed).toArray()[0]!.seq;
-        const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", ref, seq - chain.length, seq).toArray();
-        // How far behind it was, as it was told the first time: from where its base was to where
-        // the chain was put (twelfth round: sent again, it was told 0).
-        const parent = first.parents[0];
-        // A chain with no parent was put on the tip as from the ref's start, as the first time.
-        const base = parent ? sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0]?.seq : 0;
-        const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
-        // And what the server merged of it, as it was told the first time (thirteenth round).
-        const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
-        // And whose declarations it went into, as it was told then (fifty-fifth round: sent again,
-        // the answer named none, and a writer that had not heard the first never learned of them).
-        const scopedThen = sql.exec<{ said: string }>("SELECT said FROM landed_scoped WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
-        return {
-          status: before.moved ? "rebased" : "updated",
-          commit: hex(landed),
-          commits: ids.map((r) => hex(new Uint8Array(r.id))),
-          seq,
-          behind,
-          since: since(),
-          ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
-          ...(scopedThen ? { scoped: JSON.parse(scopedThen.said) as Scoped[] } : {}),
-          again: true,
-        };
-      }
+      const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
+      if (again) return again;
 
       // Every one of them is on the ref already, though not from this push: the ref has them.
       if (had === all.length && at) {
@@ -1056,6 +1030,41 @@ export class Repo extends DurableObject<Env> {
   /// Land what the server merged for a push: `merged` is the push's chain made again on the tip
   /// the plan was made at, with the union paths' merged contents, which are in `contents`.
   /// `{ moved: true }` if the ref moved since, for the merge to be made again.
+  /// The answer a push of `sent` to `ref` was given when it landed, given again: as it was or
+  /// moved, how far behind it was, what the server merged of it, and whose declarations it went
+  /// into. `null` where it has not landed.
+  private landedBefore(ref: string, sent: Uint8Array, first: { parents: Uint8Array[] }, length: number, since: () => Step[]): PushResult | null {
+    const sql = this.ctx.storage.sql;
+    const chain = { length };
+    const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    if (!before) return null;
+    const landed = new Uint8Array(before.landed);
+    const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, landed).toArray()[0]!.seq;
+    const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", ref, seq - chain.length, seq).toArray();
+    // How far behind it was, as it was told the first time: from where its base was to where
+    // the chain was put (twelfth round: sent again, it was told 0).
+    const parent = first.parents[0];
+    // A chain with no parent was put on the tip as from the ref's start, as the first time.
+    const base = parent ? sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0]?.seq : 0;
+    const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
+    // And what the server merged of it, as it was told the first time (thirteenth round).
+    const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    // And whose declarations it went into, as it was told then (fifty-fifth round: sent again,
+    // the answer named none, and a writer that had not heard the first never learned of them).
+    const scopedThen = sql.exec<{ said: string }>("SELECT said FROM landed_scoped WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    return {
+      status: before.moved ? "rebased" : "updated",
+      commit: hex(landed),
+      commits: ids.map((r) => hex(new Uint8Array(r.id))),
+      seq,
+      behind,
+      since: since(),
+      ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
+      ...(scopedThen ? { scoped: JSON.parse(scopedThen.said) as Scoped[] } : {}),
+      again: true,
+    };
+  }
+
   landMerged(
     ref: string,
     chain: Uint8Array[],
@@ -1072,30 +1081,37 @@ export class Repo extends DurableObject<Env> {
     const commits = chain.map(decode);
     const remade = merged.map(decode);
     const sent = idOf(chain[chain.length - 1]!);
+    // The same commits, but for the parents and the union paths' contents, which the repository has.
+    const union = new Set(unionPaths);
+    if (remade.length !== commits.length) throw new Error("a merge on the server is a chain as long as the push");
+    remade.forEach((commit, i) => {
+      const was = commits[i]!;
+      // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
+      // parent and the tree (a review of the thirty-second round's pull request: held to the
+      // signed header, a signed push that needed a union merge was refused).
+      if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
+      commit.changes.forEach((c, j) => {
+        const w = was.changes[j]!;
+        if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");
+        const same = (c.entry === null && w.entry === null) || (c.entry && w.entry && c.entry.mode === w.entry.mode && hex(c.entry.id) === hex(w.entry.id));
+        if (!same && !union.has(decoder.decode(c.path))) throw new Error("a merge on the server changed a path that is not merged by union");
+      });
+    });
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
+      // The same push, sent again while this one was being merged, may have landed first: it is
+      // not merged and landed a second time, and this one gets its answer (fifty-ninth round: sent
+      // eight times at once, it landed eight times, each told another id).
+      const again = this.landedBefore(ref, sent, commits[0]!, chain.length, () =>
+        after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
+      );
+      if (again) return again;
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at || at.seq !== tipSeq) return { moved: true as const };
       this.place(contents);
-      // The same commits, but for the parents and the union paths' contents, which the repository has.
-      const union = new Set(unionPaths);
-      if (remade.length !== commits.length) throw new Error("a merge on the server is a chain as long as the push");
       remade.forEach((commit, i) => {
         const on = i === 0 ? new Uint8Array(at.tip) : idOf(merged[i - 1]!);
         if (commit.parents.length !== 1 || hex(commit.parents[0]!) !== hex(on)) throw new Error("a merge on the server is a chain on the tip");
-      });
-      remade.forEach((commit, i) => {
-        const was = commits[i]!;
-        // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
-        // parent and the tree (a review of the thirty-second round's pull request: held to the
-        // signed header, a signed push that needed a union merge was refused).
-        if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
-        commit.changes.forEach((c, j) => {
-          const w = was.changes[j]!;
-          if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");
-          const same = (c.entry === null && w.entry === null) || (c.entry && w.entry && c.entry.mode === w.entry.mode && hex(c.entry.id) === hex(w.entry.id));
-          if (!same && !union.has(decoder.decode(c.path))) throw new Error("a merge on the server changed a path that is not merged by union");
-        });
       });
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");

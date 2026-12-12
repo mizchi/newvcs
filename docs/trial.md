@@ -131,6 +131,18 @@ ref had on them. It found a fork that left a file made while it copied out of wh
 recorded there, an undo of a sync held over a file it could not read, and on the server, the
 server's own key granted as a repository's. All are fixed, and the fifty-eighth is not counted
 as clean.
+The fifty-ninth lost work three ways. Between writers, the ref's commits were still taken for the
+workspace's own: by `nv git reset --hard origin/main` after a fetch, by a merge or reset onto a
+branch of another workspace of the same store, and beside Git by Git's own `git pull`, which
+makes a merge nv then put back on top of a revert the ref had since; a later sync or rebuild took
+back what the ref had on them. A restore and a sync wrote over what another process wrote to a
+file in the milliseconds between their look at it and the rename. And with no Git beside it, a
+change to the user's global excludes was not a reason to look again, so a file newly left out was
+published. It also found sync and push going on inside a merge that stopped, a fork that skipped
+the safe range's refusal after a raw `git commit`, `nv verify` writing a store's tables, and on
+the server, a union-merged push sent eight times at once landing eight times. Those are fixed;
+the server's limits on what one value may hold (32 MiB of events, notes and signed copies over a
+few megabytes) are written down, and the fifty-ninth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

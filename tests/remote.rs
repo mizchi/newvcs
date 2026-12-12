@@ -11039,3 +11039,150 @@ fn an_undo_of_a_sync_over_a_file_that_may_not_be_read_is_done_but_for_it() {
   assert!(!said.contains("cut short"), "{said}");
   assert_eq!(run("w1", "chmod 644 a.txt && cat a.txt").1, "THE-EDIT\n");
 }
+
+/// Fifty-ninth round: beside Git, the ref's commits taken in with Git's own `git pull --no-rebase`
+/// were in a merge commit that sync took for this workspace's own work, and made again on the
+/// ref's tip as its changes against its first parent: another writer's revert pushed since was
+/// taken back. Such a sync is refused before anything is written, with the way to take them in.
+#[test]
+fn a_git_merge_of_the_refs_commits_is_not_made_again_on_the_ref() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-git-merge-of-ref");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("a")).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/git-merge-of-ref-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |dir: &str, script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(root.join(dir))
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", dir)
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", dir)
+        .env("GIT_COMMITTER_EMAIL", "c@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let ok = |dir: &str, script: &str| {
+    let (code, said) = run(dir, script);
+    assert_eq!(code, 0, "{script}: {said}");
+    said
+  };
+  ok(
+    "a",
+    "git init -q -b main . && printf '1\\n2\\n3\\n' > m && echo c > c && git add -A && git commit -qm init \
+     && $NV adopt . >/dev/null && $NV remote . $URL main >/dev/null && $NV push . >/dev/null",
+  );
+  ok(".", "git clone -q a b && cd b && $NV adopt . >/dev/null && $NV remote . $URL main >/dev/null && $NV sync . >/dev/null");
+  ok("a", "printf '1A\\n2\\n3\\n' > m && git commit -qam 'X: A edits m' && $NV push . >/dev/null");
+  ok("b", "echo c-B > c && $NV commit . 'B edits c' >/dev/null && git pull -q --no-rebase --no-edit origin main");
+  ok("a", "git revert --no-edit HEAD >/dev/null && $NV push . >/dev/null");
+  let (code, said) = run("b", "$NV sync . && $NV push .");
+  if code == 0 {
+    ok("a", "$NV sync . >/dev/null");
+    assert_eq!(ok("a", "head -1 m"), "1\n", "the revert was taken back: {said}");
+  } else {
+    assert!(said.contains("is a merge") && said.contains("nv sync"), "{said}");
+    assert_eq!(ok("b", "git status --porcelain; head -1 m"), "1A\n", "{said}");
+  }
+}
+
+/// Fifty-ninth round: the ref's commits reached by `nv git reset --hard origin/main` (or its id)
+/// after a fetch were this workspace's own to `pending` and `rebuild`, and rebuilt and pushed,
+/// they took back another writer's removal pushed since. Such a move is refused, as a switch to
+/// a branch at commits this workspace did not make is, with `nv sync` as the way to take them in.
+#[test]
+fn a_reset_to_the_refs_commits_is_not_taken_for_this_workspaces_own() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("reset-origin");
+  assert_eq!(run("w2", "echo LB >> b.txt && $NV commit . 'B adds LB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "$NV git fetch -q").0, 0);
+  for to in ["origin/main", "$($NV git rev-parse origin/main)"] {
+    let (code, said) = run("w1", &format!("$NV git reset -q --hard {to}"));
+    assert_eq!(code, 128, "{to}: {said}");
+    assert!(said.contains("did not make") && said.contains("nv sync"), "{to}: {said}");
+    assert_eq!(run("w1", "cat b.txt").1, "x\n", "{to}");
+  }
+  assert_eq!(run("w2", "echo x > b.txt && $NV commit . 'B removes LB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  let (code, said) =
+    run("w1", "echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV sync . >/dev/null && $NV push . && cat b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("x\n"), "{said}");
+}
+
+/// Fifty-ninth round: a sync and a push went ahead in the middle of an `nv git merge` that
+/// stopped on a conflict, as `nv commit` and Git's own pull do not.
+#[test]
+fn nothing_is_synced_or_pushed_in_the_middle_of_a_merge_that_stopped() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("sync-in-merge");
+  let (code, said) = run(
+    "w1",
+    "$NV git switch -q -c t && sed -i 's/^3$/3t/' a.txt && $NV git commit -qam on-t && $NV git switch -q main \
+     && sed -i 's/^3$/3m/' a.txt && $NV git commit -qam on-main && $NV git merge -q --no-edit t",
+  );
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo FB > fB.txt && $NV commit . 'B adds fB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  for what in ["sync", "push"] {
+    let (code, said) = run("w1", &format!("$NV {what} ."));
+    assert_ne!(code, 0, "{what}: {said}");
+    assert!(said.contains("not concluded"), "{what}: {said}");
+  }
+  assert!(!root.join("w1/fB.txt").exists());
+}
+
+/// Fifty-ninth round: a commit `nv git fetch` brought was "not a valid object name" by its Git id
+/// until something had named `origin/main`.
+#[test]
+fn a_fetched_commit_is_found_by_its_git_id() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("fetched-id");
+  let (code, id) =
+    run("w2", "echo LB >> b.txt && $NV commit . 'B adds LB' >/dev/null && $NV push . >/dev/null 2>&1 && $NV git rev-parse HEAD");
+  assert_eq!(code, 0, "{id}");
+  let id = id.trim();
+  let (code, said) = run("w1", &format!("$NV git fetch -q && $NV git cat-file -t {id} && $NV git log --format=%s -1 {id}"));
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said, "commit\nB adds LB\n");
+}
+
+/// Fifty-ninth round: `nv remote` given the ref the workspace already follows forgot where it
+/// stood there: an amend of the ref's commit went through (and, of its first, every push and sync
+/// after was refused), and `restore pushed` said the workspace had never pushed.
+#[test]
+fn the_same_ref_given_again_keeps_where_the_workspace_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("remote-again");
+  let (code, url) = run("w2", "sed -n 's/^remote //p' .nv/workspace");
+  assert_eq!(code, 0, "{url}");
+  let url = url.trim().to_string();
+  assert!(url.starts_with("http"), "{url}");
+  assert_eq!(run("w2", &format!("$NV remote . {url} main >/dev/null")).0, 0);
+  let (code, said) = run("w2", "echo L >> a.txt && $NV git commit -q -a --amend -m amended");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot amend"), "{said}");
+  let (code, said) = run("w2", "$NV git checkout -q -- a.txt; $NV restore . pushed");
+  assert_eq!(code, 0, "{said}");
+}

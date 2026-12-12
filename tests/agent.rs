@@ -4540,3 +4540,68 @@ fn nothing_goes_on_while_a_move_is_cut_short() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("cut short") && !fork.exists(), "{said}");
 }
+
+/// Fifty-ninth round: with no Git beside the workspace, the user's file of patterns
+/// (`core.excludesFile`) is held to all the same, but a change to it was no reason to look: a
+/// line taken away left a file out of `commit --recorded` that `status` showed as new, and a line
+/// added let a file recorded before it was published by the next commit.
+#[test]
+fn a_change_to_the_users_patterns_is_a_reason_to_look_with_no_git_beside() {
+  let dir = workspace("users-patterns-no-git");
+  let config = dir.join("../agent-users-patterns.gitconfig");
+  let patterns = dir.join("../agent-users-patterns.ignore");
+  std::fs::write(&config, format!("[core]\n\texcludesFile = {}\n", patterns.display())).unwrap();
+  let with = format!("export GIT_CONFIG_GLOBAL='{}'; ", config.display());
+  std::fs::write(&patterns, "build/\n").unwrap();
+  ok(&dir, &format!("{with} mkdir build && echo out > build/out && $NV commit . first >/dev/null 2>&1 || true"));
+  std::fs::write(&patterns, "").unwrap();
+  ok(&dir, &format!("{with} $NV commit . second --recorded >/dev/null"));
+  assert_eq!(ok(&dir, &format!("{with} $NV git show --name-only --format= HEAD")), "build/out");
+  // The other way: recorded, then left out by a line added.
+  ok(&dir, &format!("{with} echo t > t.out && $NV snapshot . >/dev/null"));
+  std::fs::write(&patterns, "*.out\n").unwrap();
+  for how in ["--recorded", ""] {
+    let (_, said) = code_of(&dir, &format!("{with} $NV commit . third {how}"));
+    assert!(!ok(&dir, &format!("{with} $NV git ls-tree -r --name-only HEAD")).contains("t.out"), "{how}: {said}");
+  }
+  let _ = std::fs::remove_file(&patterns);
+  let _ = std::fs::remove_file(&config);
+}
+
+/// Fifty-ninth round: a write that reached a file after the restore last looked at it, and before
+/// the restore wrote over it, was on disk no more and in no state (a writer appending a line every
+/// millisecond lost one about every restore). The file it went into is held open, and what reached
+/// it is kept.
+#[test]
+fn a_write_after_the_last_look_and_before_the_restore_writes_is_kept() {
+  let dir = workspace("restore-late-write");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  ok(&dir, "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base >/dev/null 2>&1) & sleep 1 && echo LATE >> a.txt && wait");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1");
+  let log = ok(&dir, "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -5");
+  let found = log.lines().any(|id| {
+    let (_, said) =
+      code_of(&dir, &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && cat ../late-{id}/a.txt; rm -rf ../late-{id}"));
+    said.contains("LATE")
+  });
+  assert!(found, "the late write is in no state: {log}");
+}
+
+/// Fifty-ninth round: after the workspace a fork was made from appended many snapshots, `nv
+/// verify` of the fork's store rewrote its sorted tables (`git.idx`, `objects.idx`, `roots.idx`),
+/// where `status`, `log` and the other looks left it as it was. Verifying is looking.
+#[test]
+fn verifying_a_store_leaves_it_byte_for_byte() {
+  let dir = workspace("verify-leaves-the-store");
+  let forks = fresh("verify-leaves-the-store-forks");
+  let fork = forks.join("f");
+  ok(&dir, &format!("$NV fork . {} >/dev/null", fork.display()));
+  ok(&dir, "for k in $(seq 1 30); do for i in $(seq 1 300); do echo \"$k $i\" > f$i; done; $NV snapshot . >/dev/null; done");
+  let store = format!(
+    "cd {}/.nv/store && find . -path ./trees -prune -o -path ./files -prune -o -type f ! -name '*lock' -print | sort | xargs cksum",
+    fork.display()
+  );
+  let before = ok(&dir, &store);
+  ok(&dir, &format!("$NV verify {}/.nv/store >/dev/null", fork.display()));
+  assert_eq!(ok(&dir, &store), before, "`nv verify` wrote to the store");
+}
