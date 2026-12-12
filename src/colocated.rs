@@ -1533,6 +1533,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       }
       let mut put_back: Vec<String> = Vec::new();
       let mut gone_back: Vec<String> = Vec::new();
+      let mut took_back: Option<(Id, Vec<String>)> = None;
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
@@ -1579,6 +1580,29 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         {
           let base = root_of(store, ws.base)?;
           put_back_as_git_has(store, ws, None, base, from, &differ, &mut gone_back)?;
+          // And the files Git's commit took in as nv had written them: what nv went back over,
+          // committed by Git as a revert of what its commit stands on, which nobody asked for.
+          // Still as nv wrote them, they are put back as they were where the two last agreed, a
+          // change on top of Git's commit, said: left, the next commit published the revert
+          // (sixty-fourth round: A's work was taken off the ref, from a restore finished after a
+          // kill, and from one whose files Git's commit caught part way).
+          let (agreed, git_has) = (root_of(store, Some(was))?, root_of(store, Some(theirs))?);
+          let mut taken: Vec<crate::manifest::Change> = Vec::new();
+          for (path, entry) in crate::manifest::diff(store, base, agreed)? {
+            let wrote = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+            let committed = git_has.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+            if committed == wrote && workspace::still_as_indexed(ws, &index, &path) {
+              taken.push((path, entry));
+            }
+          }
+          let mut reverted = Vec::new();
+          put_back_as_git_has(store, ws, None, base, from, &taken, &mut reverted)?;
+          for path in &reverted {
+            let _ = ws.record(path.as_bytes());
+          }
+          if !reverted.is_empty() {
+            took_back = Some((was, reverted));
+          }
         }
         // One Git's commit does not have and its index does not either (`git rm --cached` and a
         // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
@@ -1645,6 +1669,13 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         back.push_str(&format!(
           ". Git committed on what nv went back over, while nv wrote: what nv had written is back as Git's commit has it, which stands on what was gone back over: {}",
           gone_back.join(", ")
+        ));
+      }
+      if let Some((agreed, paths)) = &took_back {
+        let at = store.git_of(agreed).map_or_else(|| format!("nv {}", &hex(agreed)[..12]), |oid| hex(&oid)[..7].to_string());
+        back.push_str(&format!(
+          ". Git's commit took in what nv had written as it went back over what Git's commit stands on, a revert nobody asked for: put back as {at} has it, a change on top of Git's commit that the next commit publishes ({}). To keep the revert instead: `git checkout HEAD -- <path>`, or removing the file where Git's commit has none",
+          paths.join(", ")
         ));
       }
       Ok(Some(match kept {

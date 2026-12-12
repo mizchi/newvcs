@@ -2994,7 +2994,19 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
       let (_, name) = remote_of(ws)?;
       let name = name.to_string();
       if ws.base.is_some() || ws.pushed.is_some() {
-        find_place(store, ws, url, &name)?;
+        // Beside Git, a commit the ref has amended or rebased since: refused as any sync is, and
+        // said how to finish this one (sixty-fourth round: every command was refused, with no way
+        // out said).
+        find_place(store, ws, url, &name).map_err(|e| {
+          if e.starts_with("the ref's history does not reach") && crate::colocated::shared(&ws.root) {
+            format!(
+              "{e}
+Here a sync was cut short, and Git has since gone to commits the ref does not have (an amend or a rebase of a commit the ref has), so nothing is recorded or committed until it is finished: put Git back where the sync began (`git reset --soft HEAD@{{1}}` right after the amend, or the commit `git reflog` names), then sync again"
+            )
+          } else {
+            e
+          }
+        })?;
       }
       // How many commits it brings: those of the ref's one line between where the workspace
       // stands on it and the tip the arrival was for.
@@ -3419,6 +3431,10 @@ fn arrive_from(
   // what the writer did since.
   let resuming = how != Resuming::No;
   let trusting_disk = how == Resuming::AfterAKill;
+  if resuming {
+    // What the one cut short took out of paths and did not keep is kept first.
+    crate::workspace::sweep_writing(&ws.root);
+  }
   let mut done = Synced::default();
   let Tip { id: tip, seq } = tip;
   // What is on disk first, so that nothing unrecorded is written over.
@@ -3868,11 +3884,23 @@ fn arrive_from(
   // directory: refused and named, before anything is written, as `git pull` refuses over an
   // untracked file (sixty-second round: it was merged with what the ref brought, or set beside it
   // as a save made while the sync wrote, and an undoing of the sync removed it).
-  if staging == Staging::Refuse && !resuming {
-    let found = workspace::untracked_under(store, ws, ws.head, &theirs_files)?;
+  // And by the sync that finishes one cut short, of what is still to be written: one put there
+  // since the kill is as much in the way (sixty-fourth round: a directory left out, made where the
+  // ref brought a file, was gone past, and the next commit removed the ref's file). What the sync
+  // cut short wrote itself is not, and what the rules do not leave out is taken in as the
+  // writer's, as before.
+  if staging == Staging::Refuse || resuming {
+    let to_check: Vec<Change> = if resuming {
+      let wrote = arrived(ws);
+      theirs_files.iter().filter(|(path, _)| !wrote.contains_key(path)).cloned().collect()
+    } else {
+      theirs_files.clone()
+    };
+    let found = workspace::untracked_under_as(store, ws, ws.head, &to_check, resuming)?;
     if !found.is_empty() {
+      let again = if resuming { "then sync again, which finishes the sync that was cut short" } else { "then sync" };
       return Err(format!(
-        "not tracked here, and where the ref brings a file of its own, or in a directory where it brings one: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, then sync.",
+        "not tracked here, and where the ref brings a file of its own, or in a directory where it brings one: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, {again}.",
         found.join(", ")
       ));
     }
@@ -4639,7 +4667,7 @@ fn arrive_from(
             _ => None,
           };
           // The look at this file done, and nothing written over it yet.
-          crate::limits::pause_at("arrive-placing");
+          crate::workspace::placing(&ws.root, "arrive-placing")?;
           // Written over by an exchange, what comes out looked at against what was read: a file
           // saved since by a rename is kept (sixty-first round: the save was in no state).
           let held = watching
@@ -4721,7 +4749,7 @@ fn arrive_from(
       }
     }
     // The look at this file done, and nothing written over it yet.
-    crate::limits::pause_at("arrive-placing");
+    crate::workspace::placing(&ws.root, "arrive-placing")?;
     match outcome.remove(&path) {
       // Both versions between markers, on disk and not recorded: theirs is what the workspace is on.
       Some(Outcome::Both(text, mode)) => {

@@ -11605,3 +11605,101 @@ fn the_same_ref_given_again_keeps_where_the_workspace_stands() {
   let (code, said) = run("w2", "$NV git checkout -q -- a.txt; $NV restore . pushed");
   assert_eq!(code, 0, "{said}");
 }
+
+/// A sync killed once it had taken a writer's save out of its path, and finished by the next sync:
+/// what it took out is moved from `.nv/writing` to `.nv/aside`, or is in a state, and nothing of
+/// it is left where no command looks (sixty-fourth round: the finishing sync wrote nothing, never
+/// looked in `.nv/writing`, and the save stayed there unnamed through snapshot, commit and push).
+#[test]
+fn a_save_taken_out_by_a_sync_killed_after_its_exchange_is_kept_by_the_finishing_sync() {
+  let Some((root, url)) = shared_file("sync-cut-save-in-writing") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main d >/dev/null 2>&1 && cd c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null 2>&1 && cd ../d && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing NV_DIE_AT=arrive-written $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && while ! grep -q '^end$' ../sync.out; do sleep 1; done && NV_NO_WATCH=1 $NV sync . 2>&1; echo in-writing: $(grep -rl SAVED .nv/writing 2>/dev/null); echo in-aside: $(grep -rl SAVED .nv/aside 2>/dev/null | wc -l)"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("in-writing:\n"), "the save was left in .nv/writing: {said}");
+  assert!(
+    said.contains("in-aside: 1") || said.contains("checkout <store> "),
+    "the save is neither aside nor said to be in a state: {said}"
+  );
+}
+
+/// A Git commit made while `nv restore . before-sync` finishes one that was killed after writing
+/// some of its files: what the killed one wrote is put back as Git's commit stands on, as what this
+/// one wrote is (sixty-fourth round: only what the finishing run wrote was put back, the file the
+/// killed run had written went into Git's commit as a revert, and B's push took A's work off the
+/// ref).
+#[test]
+fn beside_git_a_git_commit_while_a_killed_restore_is_finished_does_not_revert_what_it_stands_on() {
+  let Some((root, url)) = shared_file("git-commit-finishing-restore") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && echo mine > u.txt && NV_NO_WATCH=1 NV_DIE_AT=restore-swapped $NV restore . before-sync >/dev/null 2>&1; echo killed: && (cat a.txt b.txt 2>&1; true) && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 3 && git commit -qam mid && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo mid: && (git show HEAD:a.txt HEAD:b.txt 2>&1; true) && $NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1; cd ../c && $NV sync . >/dev/null 2>&1; echo ref: && cat a.txt b.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, on_ref) = said.split_once("ref:\n").unwrap_or_default();
+  assert!(on_ref.starts_with("theirs\ntheirs\n"), "A's work was taken off the ref: {said}");
+}
+
+/// Sixty-fourth round: a `git commit -am` after `nv restore <dir> before-sync` was killed took in
+/// the files the undo had half written; finishing the undo then moved Git back to before the sync,
+/// and Git's commit was on no branch. The undo is not finished over it: nothing is written, Git
+/// keeps its commit, and the way on is said.
+#[test]
+fn beside_git_a_git_commit_after_a_killed_restore_is_not_dropped_by_finishing_it() {
+  let Some((root, url)) = shared_file("git-commit-after-killed-restore") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && echo mine > shared.txt && NV_NO_WATCH=1 NV_DIE_AT=restore-swapped $NV restore . before-sync >/dev/null 2>&1; git commit -qam mid && NV_NO_WATCH=1 $NV restore . before-sync > ../said 2>&1; echo rc=$? && cat ../said && echo head: && git log --format=%s -1 && $NV push . 2>&1; echo push=$? && git reset -q --soft $(grep -o 'git reset --soft [0-9a-f]*' ../said | cut -d' ' -f4) && NV_NO_WATCH=1 $NV restore . before-sync >/dev/null 2>&1; echo again=$? && echo files: && cat a.txt shared.txt | head -2 && git log --format=%s -1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("rc=2"), "the undo was finished over Git's commit: {said}");
+  assert!(said.contains("git reset --soft"), "{said}");
+  assert!(said.contains("head:\nmid\n"), "Git's commit was dropped: {said}");
+  assert!(!said.contains("push=0"), "a push went ahead with the undo half done: {said}");
+  // The way out said: back where the undo began, it is finished, with the edit made before it kept.
+  assert!(said.contains("again=0\nfiles:\none\nline 1\nfirst\n"), "{said}");
+}
+
+/// Sixty-fourth round: a sync killed before it wrote a file the ref changed; a directory Git is
+/// told to leave out made where that file was; the sync that finished the one cut short went
+/// past it, where a sync begun then refuses, and the next commit removed the ref's file from the
+/// ref. Refused as a sync begun then is, with the directory as it was.
+#[test]
+fn beside_git_a_finishing_sync_refuses_what_is_left_out_where_the_ref_brings_a_file() {
+  let Some((root, url)) = shared_file("finishing-sync-left-out-dir") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && NV_NO_WATCH=1 NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; rm a.txt && mkdir a.txt && echo precious > a.txt/keep && echo a.txt/ >> .git/info/exclude && NV_NO_WATCH=1 $NV sync . 2>&1; echo rc=$? && cat a.txt/keep && $NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1; cd ../c && $NV sync . >/dev/null 2>&1; echo ref: && cat a.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("a.txt/keep") && !said.contains("rc=0"), "the finishing sync went past what is left out: {said}");
+  assert!(said.contains("precious\n"), "{said}");
+  assert!(said.ends_with("ref:\ntheirs\n"), "the ref's file was taken off the ref: {said}");
+}
+
+/// Sixty-fourth round: a sync killed, then the commit the workspace stands on, which the ref has,
+/// amended with Git. Every command was refused, the sync that finishes the one cut short as well,
+/// with nothing to say how to get out. Said; and that way finishes it.
+#[test]
+fn beside_git_a_sync_cut_short_and_an_amend_of_what_the_ref_has_says_the_way_out() {
+  let Some((root, url)) = shared_file("cut-sync-then-amend") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && NV_NO_WATCH=1 NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; echo mine > shared.txt && git commit -q --amend --no-edit -a && NV_NO_WATCH=1 $NV sync . 2>&1; echo rc=$? && git reset -q --soft 'HEAD@{{1}}' && NV_NO_WATCH=1 $NV sync . >/dev/null 2>&1; echo again=$? && cat a.txt shared.txt | head -2"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("git reset --soft HEAD@{1}"), "{said}");
+  assert!(said.ends_with("again=0\ntheirs\nmine\n"), "{said}");
+}

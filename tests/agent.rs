@@ -4944,3 +4944,59 @@ fn verifying_a_store_leaves_it_byte_for_byte() {
   ok(&dir, &format!("$NV verify {}/.nv/store >/dev/null", fork.display()));
   assert_eq!(ok(&dir, &store), before, "`nv verify` wrote to the store");
 }
+
+/// Sixty-fourth round: a tracked directory made a file (or a link), and the paths that were in it
+/// reported as written, by a writer or by a fork that saw them go while it copied: `--recorded`
+/// committed their removal and left the file out, and a walk found it added after the push.
+#[test]
+fn a_reported_path_under_a_directory_made_a_file_brings_the_file_in() {
+  for made in ["echo new > d", "ln -s a d"] {
+    let dir = fresh(&format!("dir-made-file-reported-{}", made.len()));
+    ok(
+      &dir,
+      "$NV git init -q -b main . && mkdir -p a d/e && echo f > a/f && echo g > d/e/g && echo h > d/h && $NV commit . first >/dev/null",
+    );
+    ok(&dir, &format!("rm -r d && {made} && $NV record . d/h d/e/g && $NV commit . second --recorded >/dev/null"));
+    let tree = ok(&dir, "$NV git ls-tree -r --name-only HEAD");
+    assert_eq!(tree, "a/f\nd", "{made}");
+    assert_eq!(ok(&dir, "$NV status ."), "", "{made}");
+  }
+}
+
+/// Sixty-fourth round: a restore waiting before it writes, the workspace moved away and another
+/// directory made at its path, with files of its own: the restore removed the other directory's
+/// file, unread, and said only "No such file or directory". Nothing is written or removed there.
+#[test]
+fn a_restore_does_not_write_into_what_was_put_where_the_workspace_was() {
+  let dir = fresh("moved-in-window");
+  ok(
+    &dir,
+    "$NV git init -q -b main w && echo u1 > w/u && echo k > w/k && $NV commit w first | head -c 64 > first && echo u2 > w/u && echo x2 > w/x && $NV commit w second >/dev/null",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "( NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore w $(cat first) > out 2>&1; echo \"rc $?\" >> out ) & sleep 1; mv w w.moved && mkdir w && echo OTHER-U > w/u && echo OTHER-X > w/x; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out; echo; cat w/u w/x",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("OTHER-U\nOTHER-X"), "the other directory's files were touched: {said}");
+  assert!(said.contains("was moved"), "{said}");
+}
+
+/// Sixty-fourth round: a restore finished after a kill, which is to remove a file the state does
+/// not have, found a directory there with a file nv does not track in it, and stopped again saying
+/// only the name. Said with why, and what to do.
+#[test]
+fn a_restore_that_cannot_remove_a_directory_made_where_a_file_was_says_why() {
+  let dir = fresh("restore-dir-in-way");
+  ok(
+    &dir,
+    "$NV git init -q -b main w && echo u1 > w/u && $NV commit w first | head -c 64 > first && echo z > w/zz && $NV commit w second >/dev/null",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "NV_NO_WATCH=1 NV_DIE_AT=restore-noted $NV restore w $(cat first) >/dev/null 2>&1; rm w/zz && mkdir w/zz && echo mine > w/zz/f && NV_NO_WATCH=1 $NV restore w $(cat first) 2>&1; echo rc=$?; cat w/zz/f",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("zz (a directory now"), "{said}");
+  assert!(said.ends_with("mine\n"), "{said}");
+}

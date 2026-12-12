@@ -169,6 +169,12 @@ committing while a restore wrote: saves written over, and files left as a revert
 commit stood on. A fork took its parent's commit not pushed by a merge, a restore, a push sent
 again and a stopped merge settled. All are fixed or refused, and the sixty-third is not counted
 as clean.
+The sixty-fourth lost work where a command finishing what a kill cut short met a move of Git's: a
+Git commit made while, or after, an undo of a sync was finished held the undo's half-written
+files, and the next push took the other writer's work off the ref; and a finishing sync went past
+a directory left out where the ref brought a file. A fork's report of a path under a directory
+made a file left the file out, and a workspace moved while files were placed had them placed
+in what was put at its path. All are fixed, and the sixty-fourth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

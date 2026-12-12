@@ -1,5 +1,22 @@
 # TODO
 
+## From the sixty-fourth round
+
+- [ ] Snapshots and restores: `nv restore <dir> pushed` cut short never names the id it set
+  aside; after a restore cut short the watcher reports what the restore wrote as writes; a mark
+  may be given a name that looks like a checkpoint's.
+- [ ] Beside Git: two seeds of the tester (20000, 16010) stuck after the ref moved before a
+  finishing run, and one (15008) asking for a settling already committed, not reduced. `git
+  rebase --abort` is advised where it does nothing; the settling documentation and what a push
+  folds disagree; "cannot be merged as text" is said of a directory nv does not track; a finishing
+  restore's message speaks of a sync.
+- [ ] Many writers: `nv git branch -D` of a branch another workspace on the store has checked
+  out is done, where Git refuses one checked out in another worktree; `nv git rev-parse HEAD^0`
+  is refused in words not Git's.
+- [ ] Server: the server's test "an answer to since is made as
+  it is read" fails here on its memory bound (23–26 MB against 12 MB), with or without the
+  sixty-fourth round's changes: not looked into.
+
 ## From the sixty-third round
 
 - [ ] Beside Git: a pipe put where a sync writes is named in words meant for an unreadable file;

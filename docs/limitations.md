@@ -123,6 +123,14 @@
   state is restored, or `git reset --hard <commit>` in its place, stands on them again. Where
   one of them was made again in place of a commit already pushed, the restore of that state is
   refused as one from before Git moved, and the same `git reset` is the way back.
+- Beside Git, a `git commit` made while `nv restore <dir> before-sync` (or `pushed`) writes can
+  hold the files as nv had written them, a revert of what Git's commit stands on. nv cannot
+  rewrite Git's commit: it puts those files back on disk as they were where the two last agreed,
+  and the next commit takes the revert back out, so Git's history has both. Git's commit made
+  after such an undo was killed and before it was finished stops the undo instead, with every
+  commit and push refused until `git reset --soft` to where the undo began (sixty-fourth round).
+  Likewise a sync cut short, then the commit it stood on amended or rebased: nothing goes on until
+  Git is put back where the sync began (`git reset --soft HEAD@{1}` right after the amend).
 - A sync cut short before it wrote the ref's version of a file, and that file then removed, is
   finished with the ref's version put back and named. Made a directory or a link instead, the
   writer's directory or link stands, on top of what arrived, and is shown as a change not

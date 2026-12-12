@@ -7145,3 +7145,85 @@ many writers, and an adversary of the server, on a local server.
 Counted towards three clean rounds: not this one. Work was lost by a Git commit made while a
 restore wrote, by saves made while a cut-short sync or restore was finished, and by a write in
 place that straddled an exchange; and four refusals of the safe range were got past by forks.
+
+## The sixty-fourth round
+
+Kept to the safe range, on 42080e7, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Snapshots, restores, checkouts and forks**, against a model of states:
+  - **Work lost inside the range.** A file under a directory, reported as written after the
+    directory was made a file (or a link) of the same name, was committed without the file: the
+    report named a path that no longer is one, and nothing looked at what stood in its place. A
+    reported path now brings in the first of its directories that is not one any more
+    (`a_reported_path_under_a_directory_made_a_file_brings_the_file_in`). Found in a fork.
+  - **Work lost inside the range.** A workspace moved away, or a link put at its path, while a
+    restore or a sync placed files: the command went on writing and removing at the path, in
+    what was now another directory. Before each placing it now asks whether the workspace is
+    still the one whose lock it holds, and stops, saying so, where it is not
+    (`a_restore_does_not_write_into_what_was_put_where_the_workspace_was`).
+  - A save a sync took out of a path, the sync killed just after the exchange, was left in
+    `.nv/writing`, where no command looked for it. The sync that finishes it moves it to
+    `.nv/aside` and says so
+    (`a_save_taken_out_by_a_sync_killed_after_its_exchange_is_kept_by_the_finishing_sync`).
+  - `restore pushed` cut short never naming the id it set aside, the watcher's reports after a
+    restore cut short, and marks with names that look like checkpoints: written down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory, with commands paused while they placed files
+  and killed in between:
+  - **Work lost inside the range.** `nv restore <dir> before-sync` was killed, and a
+    `git commit -am` was made while the restore that finished it wrote. Git's commit held the
+    files as the undo had written them, a revert of what the sync brought; nv took it in, and
+    the next `nv commit` and `nv push` took the other writer's work off the ref. The same
+    happened when Git's commit caught part of a first run's writes. The files nv had written,
+    still as it wrote them, are put back as they were where the two last agreed, a change on top
+    of Git's commit, and said
+    (`beside_git_a_git_commit_while_a_killed_restore_is_finished_does_not_revert_what_it_stands_on`).
+  - **Work lost inside the range.** A `git commit` made after the undo was killed and before it
+    was finished: the undo, finished, took Git back to before the sync, and Git's commit was on
+    no branch. The undo is not finished over a move of Git's: nothing is written, commits and
+    pushes stay refused, and the way on is said (`git reset --soft` to where the undo began)
+    (`beside_git_a_git_commit_after_a_killed_restore_is_not_dropped_by_finishing_it`).
+  - **Work lost inside the range.** A directory Git is told to leave out, made where a file the
+    ref changed was, after a sync was killed: the sync that finished it went past, where a sync
+    begun then refuses, and the next commit removed the ref's file from the ref. It refuses as
+    one begun then
+    (`beside_git_a_finishing_sync_refuses_what_is_left_out_where_the_ref_brings_a_file`).
+  - A sync killed, then the commit it stood on (which the ref has) amended with Git: every
+    command was refused, with no way out said. The way out is said, and works
+    (`beside_git_a_sync_cut_short_and_an_amend_of_what_the_ref_has_says_the_way_out`).
+  - A restore that could not remove a directory made where a file was stopped again naming only
+    the path. It says why, and what to do
+    (`a_restore_that_cannot_remove_a_directory_made_where_a_file_was_says_why`).
+  - Two seeds stuck after the ref moved before a finishing run, and one asking for a settling
+    already committed, not reduced; and four wordings: written down in `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added: nothing
+  lost. `nv git branch -D` of a branch another workspace on the store has checked out, and
+  `nv git rev-parse HEAD^0` refused in words not Git's: written down in `TODO.md`.
+- **The server, given its address and nothing else**: the adversary sent about 21,000 requests (10,364 from the old fuzzer over two seeds, 6,476
+  from a new one that pushes files and whole directories against a model of each ref's tree and
+  clones every ref with `nv` at the end, over seven seeds; the rest from 150 regression scripts and
+  30 new probes) to about 350 repositories. Every earlier repro behaved as in the last round. No data
+  was lost and no key reached what it may not. What it found:
+  - **Provenance left out a second landing.** X landed on `dev` as X'; a writer that had synced
+    `dev` sent X' to `feat`, where it landed as X''. Asked of X', provenance said only how X' came.
+    The answer now has `sent`, where a landing went next, and `nv team provenance` says it.
+  - **A key that only reads held the server.** `fetch/trees` bounds what comes after the first
+    directory, not the first: a flat directory of 520,000 entries (23.8 MiB) was checked again and
+    made an object of each entry on every read, 2.3–2.9 s, while another repository's `refs` waited
+    2.2 s (four at once 6.3–7.5 s). A read now looks only for the directories it names: 0.51 s, four
+    at once 1.6 s, the other repository waiting at most 1.2 s.
+  - **Handing over a directory the repository has cost as much as a new one.** The same directory
+    handed over again was checked and its 520,000 entries noted again: 4.5 s each, four at once
+    15–16 s, another repository waiting 8–10 s. One the repository has is now neither checked nor
+    noted again, and the files below are found once each by a table, not a sort: four at once 1.5 s,
+    the other waiting 0.8 s.
+  - **A pin asked again made a second candidate** and a second `pinned` event; it is now answered
+    as it was, while the candidate stands.
+  - **Commit headers Git takes and the server refuses** (a second `author` or `committer` after the
+    committer's): kept, and written down in the limitations, since nv and another tool could then
+    disagree on who made the commit.
+
+Counted towards three clean rounds: not this one. Work was lost by a fork's report of a path
+under a directory made a file, by a workspace moved while a command placed files, and, beside
+Git, by Git commits made while or after an undo of a sync was cut short and by a finishing sync
+that went past a directory left out.

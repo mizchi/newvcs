@@ -874,6 +874,32 @@ impl Workspace {
     paths.dedup();
     paths
   }
+
+  /// Of the paths reported, the first directory of each that has since been made a file or a
+  /// link: what now stands where the directory was is a write too, and goes with the report
+  /// (sixty-fourth round: a fork that saw `d/h` go, as `d` became a file while it copied, reported
+  /// `d/h` alone, and `--recorded` committed its removal and left the file out). Each directory
+  /// looked at once. Not for a restore, whose own look notes what it is to write: something not
+  /// recorded standing where a directory of those was is in its way, and refused.
+  fn reported_made_files(&self) -> Vec<Vec<u8>> {
+    let mut dirs: std::collections::HashMap<Vec<u8>, bool> = std::collections::HashMap::new();
+    let mut above = Vec::new();
+    for path in self.recorded() {
+      for (at, _) in path.iter().enumerate().filter(|&(_, &b)| b == b'/') {
+        let dir = &path[..at];
+        let is_dir = *dirs
+          .entry(dir.to_vec())
+          .or_insert_with(|| std::fs::symlink_metadata(self.root.join(to_path(dir))).map_or(true, |meta| meta.is_dir()));
+        if !is_dir {
+          above.push(dir.to_vec());
+          break;
+        }
+      }
+    }
+    above.sort();
+    above.dedup();
+    above
+  }
 }
 
 /// How a snapshot finds what changed.
@@ -1474,19 +1500,7 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
     let meta = root.join(META);
     let dir = if meta.is_dir() {
       let writing = meta.join("writing");
-      // What a command that was killed left there, half written: removed by the first write of
-      // the next command, once (thirteenth round: left for good). A directory is named for the
-      // process that made it; one whose process still lives is its own to remove.
-      static SWEPT: std::sync::Once = std::sync::Once::new();
-      SWEPT.call_once(|| {
-        for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
-          let name = entry.file_name().to_string_lossy().into_owned();
-          let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
-          if owner.is_some_and(process_gone) && rescue_aside(&entry.path()) {
-            let _ = std::fs::remove_dir_all(entry.path());
-          }
-        }
-      });
+      sweep_writing(root);
       // Emptied as it is made: what is in it is from a process that had this number before, or
       // what this thread wrote and put in place. Then nothing is there but what this thread
       // makes, and a name is not asked after before each file (a look for each of 2,000 files).
@@ -1519,6 +1533,26 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
       return name;
     }
   }
+}
+
+/// What a command that was killed left in `.nv/writing`, half written or taken out of a path:
+/// kept in `.nv/aside` where it may be a writer's, and the rest removed, by the first write of the
+/// next command, once (thirteenth round: left for good), or first thing by a command that finishes
+/// one cut short, which may have nothing left to write (sixty-fourth round: a finished sync wrote
+/// nothing, and a save a killed one had taken out of its path stayed there unnamed). A directory
+/// is named for the process that made it; one whose process still lives is its own to remove.
+pub(crate) fn sweep_writing(root: &Path) {
+  static SWEPT: std::sync::Once = std::sync::Once::new();
+  SWEPT.call_once(|| {
+    let writing = root.join(META).join("writing");
+    for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
+      if owner.is_some_and(process_gone) && rescue_aside(&entry.path()) {
+        let _ = std::fs::remove_dir_all(entry.path());
+      }
+    }
+  });
 }
 
 /// Clear a workspace's `.nv` of the files a command killed between writing one whole and renaming
@@ -1944,6 +1978,7 @@ fn untracked_in_the_way(
   from: Option<Id>,
   changes: &[Change],
   links_make_way: bool,
+  over_tracked: bool,
 ) -> Result<Vec<Vec<u8>>> {
   // A file removed is the one standing under another spelling only where the file system takes
   // the two for one (fifty-fifth round: with `q` leaving, an untracked file `Q` where a directory
@@ -2019,8 +2054,11 @@ fn untracked_in_the_way(
     // round: a directory Git was told to leave out, where the ref brought a file, stopped a sync
     // half-way on "Is a directory", the files before it written).
     // Another repository's commit (a gitlink) is a directory on disk, its own.
+    // A tracked file made a directory since nv last looked is that directory, for a command that
+    // does not look first (sixty-fourth round: a sync finishing one cut short went past what was in
+    // it, left out, and the next commit removed the ref's file).
     if arriving.is_some_and(|entry| entry.mode != MODE_GITLINK && !entry.is_dir())
-      && !tracked(store, path)?
+      && (over_tracked || !tracked(store, path)?)
       && (known || all_plain || link_on_the_way(root, path).is_none())
       && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| meta.is_dir())
     {
@@ -4834,6 +4872,9 @@ fn rules_unnoted(ws: &Workspace) {
 }
 
 pub fn snapshot(store: &mut Store, ws: &mut Workspace, author: &str, look: Look) -> Result<Option<Id>> {
+  if look != Look::Everywhere {
+    ws.note(&ws.reported_made_files())?;
+  }
   snapshot_looking(store, ws, author, look).map(|(id, _)| id)
 }
 
@@ -6013,8 +6054,36 @@ pub fn lock(root: &Path) -> Result<std::fs::File> {
   let path = root.join(META).join("lock");
   let file = std::fs::File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
   crate::limits::lock(&file, &format!("the workspace {}", root.display()))?;
+  if let Ok(meta) = file.metadata() {
+    use std::os::unix::fs::MetadataExt;
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((root.to_path_buf(), (meta.dev(), meta.ino())));
+  }
   crate::gitcli::put_back_a_killed_commit_all(root)?;
   Ok(file)
+}
+
+/// The workspaces this process holds the lock of, each by where it was and the lock file it holds.
+static HELD: std::sync::Mutex<Vec<(PathBuf, (u64, u64))>> = std::sync::Mutex::new(Vec::new());
+
+/// Before a file of the workspace is written over or removed, once what is there was looked at:
+/// the workspace is still the one whose lock is held, at the path the command was given. Moved
+/// away while the command waited, with another directory, or a link, put at its path, what the
+/// command writes and removes there would be in a directory nv knows nothing of (sixty-fourth
+/// round: a restore removed a file of another directory, unread, and said only "No such file").
+pub(crate) fn placing(root: &Path, at: &str) -> Result<()> {
+  crate::limits::pause_at(at);
+  let held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let found = held.iter().rev().find(|(r, _)| r == root).or(if held.len() == 1 { held.first() } else { None }).map(|(_, id)| *id);
+  drop(held);
+  let Some(id) = found else { return Ok(()) };
+  use std::os::unix::fs::MetadataExt;
+  match std::fs::metadata(root.join(META).join("lock")) {
+    Ok(meta) if (meta.dev(), meta.ino()) == id => Ok(()),
+    _ => Err(format!(
+      "the workspace was moved from {}, or something else was put at its path, while this command ran: nothing more is written or removed there. What the command wrote is in the workspace where it is now, and is finished by running the command again there",
+      root.display()
+    )),
+  }
 }
 
 /// Report what the operating system said was written. A file is reported
@@ -6505,6 +6574,10 @@ fn restore_noted_as(
   // other in `restoring`.
   let note_file = if undo.is_some() { undoing(ws) } else { restoring(ws) };
   let resuming = note_file.exists();
+  if resuming {
+    // What the one cut short took out of paths and did not keep is kept first.
+    sweep_writing(&ws.root);
+  }
   let before = ws.head;
   if look == Look::Recorded {
     let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
@@ -6666,7 +6739,7 @@ fn restore_noted_as(
   }
   // And a file where a directory has to be made for one of them.
   blocking.extend(
-    untracked_in_the_way(store, &ws.root, from, &changes, true)?
+    untracked_in_the_way(store, &ws.root, from, &changes, true, false)?
       .into_iter()
       .filter(|path| !changes.iter().any(|(changed, _)| changed == path)),
   );
@@ -7047,7 +7120,7 @@ fn restore_noted_as(
     // What the last look saw at the path: what is set aside from it is kept where it is not that.
     let looked = last_kept_entry.or(if resuming { resumed_look } else { index.get(&path).map(|known| known.entry) });
     // The last look at this file done, and nothing written over it yet.
-    crate::limits::pause_at("restore-placing");
+    placing(&ws.root, "restore-placing")?;
     // Whether the file held open is still as it was looked at, all of it: then what the swap sets
     // aside, if it is that file and nothing more reached it, need not be read again.
     let still = held.as_ref().is_some_and(|file| moment_of(file) == mark);
@@ -7105,7 +7178,15 @@ fn restore_noted_as(
         if removed {
           done.removed += 1;
         } else {
-          stuck.push(String::from_utf8_lossy(&path).into_owned());
+          // Said with why, where it is a directory now: the next run stops at it again until it is
+          // moved, and a bare name left the writer guessing (sixty-fourth round).
+          let full = ws.root.join(to_path(&path));
+          let why = if std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_dir()) {
+            " (a directory now, with what nv does not track in it, which it does not remove: move it out of the workspace, then run the restore again)"
+          } else {
+            ""
+          };
+          stuck.push(format!("{}{why}", String::from_utf8_lossy(&path)));
           left_as_was.push(path.clone());
         }
       }
@@ -7434,6 +7515,9 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
   // it would drop them without a word.
   // An undo cut short is finished, wherever it had got to.
   let resuming = undoing(ws).exists();
+  if resuming {
+    sweep_writing(&ws.root);
+  }
   // Undone already: the workspace stands where it stood before the catching-up. Said as that,
   // with what that undo kept, which is what a writer whose undo was killed once it was done and
   // before it said so is looking for (fourth pass: it was "has committed since", and the state
@@ -7463,6 +7547,22 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
     Ok(text) => text.split_whitespace().nth(1).and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok()),
     Err(_) => ws.base,
   };
+  // Beside Git, a commit or another move of Git's since the undo was cut short, and before it
+  // moved the workspace: Git's commit has the files as the undo left them, half of a revert of
+  // what the sync brought. Finished over it, the undo took Git back to before the sync and left
+  // Git's commit on no branch (sixty-fourth round). Not finished: nothing is written, and the
+  // note stays, which keeps commits and pushes from publishing the half-done undo.
+  if resuming && crate::colocated::shared(&ws.root) && ws.base != based && ws.base != was.base {
+    let named = |store: &mut Store, id: Option<Id>| match id {
+      Some(id) => store.git_of(&id).map_or_else(|| format!("nv {}", &hex(&id)[..12]), |oid| hex(&oid)[..7].to_string()),
+      None => "no commit".to_string(),
+    };
+    return Err(format!(
+      "Git has moved (a commit, a reset, a switch of branch) since `nv restore <dir> before-sync` was cut short: Git is at {}, which may hold the files as the undo left them, half of a revert of what the sync brought. The undo is not finished over it, and nothing was written; commits and pushes are refused until it is finished.\nTo finish it: git reset --soft {} (Git's commit stays in its reflog; what was on disk when the undo began is kept by it), then nv restore <dir> before-sync",
+      named(store, ws.base),
+      based.map_or("<commit>".to_string(), |id| named(store, Some(id)))
+    ));
+  }
   let note = format!("{} {}\n", hex(&head), based.map_or("-".to_string(), |id| hex(&id)));
   let done = restore_noted(store, ws, head, author, look, Going::Undo(&note), None)?;
   // A push the catching-up found on the ref is, back before it, one not heard back from: noted
@@ -9171,7 +9271,7 @@ pub fn write_entries(
   let mut late = Late::default();
   let _aside = SetAside::hold();
   for (path, entry) in entries {
-    crate::limits::pause_at("git-move-placing");
+    placing(&ws.root, "git-move-placing")?;
     let (written, displaced) = swapping(|| place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways));
     late.keep(store, ws, displaced, &looked)?;
     written?;
@@ -9501,7 +9601,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
     }
     // The look at what is on disk done, and nothing written over it yet.
     if write {
-      crate::limits::pause_at("git-move-placing");
+      placing(&ws.root, "git-move-placing")?;
     }
     match becomes {
       Becomes::Gone => {
@@ -9758,7 +9858,7 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
       staged_there.join(", ")
     ));
   }
-  let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes, false)?;
+  let mut untracked = untracked_in_the_way(store, &ws.root, from, &changes, false, false)?;
   untracked.retain(|path| {
     !kept.iter().any(|k| k == path)
       && !found.iter().any(|(p, new, _)| p == path && changes.iter().any(|(c, entry)| c == p && already(p, new, entry)))
@@ -9799,7 +9899,7 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
     None => None,
   };
   let mut blocking = in_the_way(&ws.root, changes);
-  blocking.extend(untracked_in_the_way(store, &ws.root, from, changes, false)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, from, changes, false, false)?);
   blocking.sort();
   blocking.dedup();
   Ok(shown_all(&blocking))
@@ -9809,11 +9909,27 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
 /// stands where `changes` would write a file or make a directory: a file it leaves out (one Git
 /// is told to leave out, say). To be asked before the first of them is written.
 pub fn untracked_under(store: &mut Store, ws: &Workspace, head: Option<Id>, changes: &[Change]) -> Result<Vec<String>> {
+  untracked_under_as(store, ws, head, changes, false)
+}
+
+/// `untracked_under`, and with `left_out_only` only what the rules leave out: for a command that
+/// finishes one cut short, which takes in what else it finds as the writer's (it took no snapshot).
+pub fn untracked_under_as(
+  store: &mut Store,
+  ws: &Workspace,
+  head: Option<Id>,
+  changes: &[Change],
+  left_out_only: bool,
+) -> Result<Vec<String>> {
   let from = match head {
     Some(head) => root_of(store, &head)?,
     None => None,
   };
-  Ok(shown_all(&untracked_in_the_way(store, &ws.root, from, changes, false)?))
+  let mut found = untracked_in_the_way(store, &ws.root, from, changes, false, true)?;
+  if left_out_only {
+    found.retain(|path| crate::ignore::is_ignored(&ws.root, path));
+  }
+  Ok(shown_all(&found))
 }
 
 /// What nv does not track and that stands in the way of putting every tracked file back as the
@@ -9831,12 +9947,12 @@ pub fn hard_reset_blocked(
   let (from, to) = (tree(store, ws.head)?, tree(store, target.or(ws.head))?);
   // The tracked files that are not as committed: each is written again.
   let mut changes: Vec<Change> = found.iter().filter_map(|(path, _, old)| old.map(|old| (path.clone(), Some(old)))).collect();
-  let mut blocking = untracked_in_the_way(store, &ws.root, from, &changes, true)?;
+  let mut blocking = untracked_in_the_way(store, &ws.root, from, &changes, true, false)?;
   blocking.extend(in_the_way(&ws.root, &changes));
   // And what going to the target writes.
   changes = crate::manifest::diff(store, from, to)?;
   blocking.extend(in_the_way(&ws.root, &changes));
-  blocking.extend(untracked_in_the_way(store, &ws.root, from, &changes, true)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, from, &changes, true, false)?);
   // Less what the reset removes itself before it writes: files added and in no commit.
   blocking.retain(|path| !going.contains(path));
   blocking.sort();
@@ -9920,7 +10036,7 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
   }
   // And what nv does not track, standing where something has to be written: found before the first write.
   let mut blocking = self::in_the_way(&ws.root, changes);
-  blocking.extend(untracked_in_the_way(store, &ws.root, root, changes, false)?);
+  blocking.extend(untracked_in_the_way(store, &ws.root, root, changes, false, false)?);
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();
