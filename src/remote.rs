@@ -3864,6 +3864,19 @@ fn arrive_from(
     }
   }
   let theirs_files = workspace::removals_first(expand(store, theirs_from, &theirs)?);
+  // A file nv does not track (one it is told to leave out) where the ref brings a file, or has a
+  // directory: refused and named, before anything is written, as `git pull` refuses over an
+  // untracked file (sixty-second round: it was merged with what the ref brought, or set beside it
+  // as a save made while the sync wrote, and an undoing of the sync removed it).
+  if staging == Staging::Refuse && !resuming {
+    let found = workspace::untracked_under(store, ws, ws.head, &theirs_files)?;
+    if !found.is_empty() {
+      return Err(format!(
+        "not tracked here, and where the ref brings a file of its own: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, then sync.",
+        found.join(", ")
+      ));
+    }
+  }
   // Where this file system takes two names for one, a directory of the ref's that has both cannot
   // be written: one would land on the other, or be written through it.
   if ws.root.join(".NV").join("workspace").is_file() {

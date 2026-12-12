@@ -1325,7 +1325,7 @@ export default {
           if (request.method === "DELETE") return (await repo.setRule(arg, null), new Response(null, { status: 204 }));
           if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
           if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\`: ?rule=${PROMOTED}` }, 400);
-          if (!(await repo.setRule(arg, PROMOTED))) return json({ error: `\`${arg}\` has no commit yet: push its first one before it is under a rule` }, 409);
+          if (!(await repo.setRule(arg, PROMOTED))) return json({ error: await repo.unstarted(arg) }, 409);
           return json({ ref: arg, rule: PROMOTED });
         }
         if (!/^[0-9a-f]{64}$/.test(arg)) return json({ error: "a policy is named by its id: 64 lowercase hex digits" }, 400);

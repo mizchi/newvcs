@@ -1560,8 +1560,8 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           && let (Some(was), Some(theirs)) = (was, id)
           && holds(store, theirs, was)?
         {
-          let agreed = root_of(store, Some(was))?;
-          put_back_as_git_has(store, ws, agreed, from, &differ, &mut put_back)?;
+          let (agreed, base) = (root_of(store, Some(was))?, root_of(store, ws.base)?);
+          put_back_as_git_has(store, ws, agreed, base, from, &differ, &mut put_back)?;
         }
         // One Git's commit does not have and its index does not either (`git rm --cached` and a
         // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
@@ -1634,18 +1634,23 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
 }
 
 /// Put back as Git's commit has them (`differ`, against nv's) the files that came from a server
-/// (changed between where the two last agreed, `agreed`, and nv's commit, `from`), each swapped
-/// out and kept where it is no longer what nv wrote. Named in `said`.
+/// (changed between where the two last agreed, `agreed`, and nv's commit, `base`) and that the
+/// workspace has not changed since (the same in `from`, where it stands, as in `base`), each
+/// swapped out and kept where it is no longer what nv wrote. Named in `said`. A file the
+/// workspace changed is its own work, and stays as it is (sixty-second round: a file the ref
+/// never touched, edited and not committed, was put back as Git's commit had it, the edit in
+/// no state anything named).
 fn put_back_as_git_has(
   store: &mut Store,
   ws: &Workspace,
   agreed: Option<Id>,
+  base: Option<Id>,
   from: Option<Id>,
   differ: &[crate::manifest::Change],
   said: &mut Vec<String>,
 ) -> Result<()> {
   let from_server: std::collections::HashSet<Vec<u8>> =
-    crate::manifest::diff(store, agreed, from)?.into_iter().map(|(path, _)| path).collect();
+    crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
   let _aside = workspace::SetAside::hold();
   let mut kept: Option<Id> = None;
   for (path, entry) in differ.iter().filter(|(path, _)| from_server.contains(path)) {
@@ -1656,6 +1661,13 @@ fn put_back_as_git_has(
       Some(from) => crate::manifest::lookup(store, from, path)?.filter(|e| !e.is_dir()),
       None => None,
     };
+    let came = match base {
+      Some(base) => crate::manifest::lookup(store, base, path)?.filter(|e| !e.is_dir()),
+      None => None,
+    };
+    if wrote != came {
+      continue;
+    }
     let displaced = match entry {
       Some(entry) => {
         let (result, displaced) = workspace::swapping(|| workspace::place(store, &ws.root, path, *entry));

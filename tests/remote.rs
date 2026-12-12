@@ -6685,6 +6685,41 @@ fn beside_git_a_git_commit_during_a_sync_does_not_make_the_refs_change_the_works
   assert!(said.contains("w.txt") && said.contains("z.txt"), "{said}");
 }
 
+/// Sixty-second round: what is put back as Git's commit has it is only what the sync wrote of the
+/// server's. An edit of the workspace's own, not committed, of a file the ref never touched, was
+/// put back too, and was then in no state anything named.
+#[test]
+fn beside_git_a_git_commit_during_a_sync_keeps_the_workspaces_own_edits() {
+  let Some((root, url)) = shared_file("git-commit-mid-sync-own") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && perl -pi -e 's/^line 5$/my own edit/' shared.txt && echo z > z.txt && git add z.txt && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 3 && git commit -q -m z && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && grep -c '^my own edit$' shared.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said.lines().last(), Some("1"), "the workspace's own edit was put back: {said}");
+}
+
+/// A file nv does not track, because Git is told to leave it out, standing where the ref brings a
+/// file of that name: the sync refuses and names it, before anything is written, as `git pull`
+/// refuses over an untracked file it would overwrite (sixty-second round: it was merged with what
+/// the ref brought, between markers, or for a binary file said to be saved while the sync wrote,
+/// and `restore before-sync` then removed it).
+#[test]
+fn beside_git_a_sync_does_not_write_over_a_file_git_leaves_out() {
+  let Some((root, url)) = shared_file("ignored-in-way") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > x.log && git add -f x.log && $NV commit . 'adds x.log' >/dev/null && $NV push . >/dev/null && cd ../d && echo '*.log' >> .git/info/exclude && echo mine > x.log && $NV sync . 2>&1; echo sync=$?; cat x.log; git log -1 --format=%s"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("x.log") && !said.contains("sync=0"), "the sync went ahead over the file: {said}");
+  assert!(said.trim_end().ends_with("mine\nfirst"), "the file was written over, or something moved: {said}");
+}
+
 /// Sixty-first round: a sync that found Git on another branch at its end (`git switch` made while
 /// it wrote) brought that branch along to the ref's commit, where the one the sync started on
 /// stayed behind. Git is left as it is, and said to be elsewhere; back on the branch, the next

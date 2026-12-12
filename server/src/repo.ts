@@ -318,8 +318,24 @@ export class Repo extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const [other] = sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ? AND label != ?", hash, label).toArray();
     if (other) return other.label;
-    sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
-    return null;
+    return this.ctx.storage.transactionSync(() => {
+      // The key it replaces is taken back as by `revoke`, and what it declared let go of with it
+      // (sixty-second round: the declarations stayed, held by the new key, with no event).
+      const [old] = sql.exec<{ hash: string }>("SELECT hash FROM keys WHERE label = ?", label).toArray();
+      if (old && old.hash !== hash) this.letGoOf(label);
+      sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
+      return null;
+    });
+  }
+
+  /// Let go of what a label declared, each with an event, as a release is.
+  private letGoOf(label: string): void {
+    const sql = this.ctx.storage.sql;
+    const held = sql.exec<{ ref: string; path: string }>("SELECT ref, path FROM scopes WHERE by = ? ORDER BY ref, path", label).toArray();
+    sql.exec("DELETE FROM scopes WHERE by = ?", label);
+    const byRef = new Map<string, string[]>();
+    for (const { ref, path } of held) byRef.set(ref, [...(byRef.get(ref) ?? []), path]);
+    for (const [ref, paths] of byRef) this.event("released", { ref, by: label, paths });
   }
 
   /// The hash of the key a label has here, if it has one.
@@ -377,11 +393,7 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten === 0) return false;
-      const held = sql.exec<{ ref: string; path: string }>("SELECT ref, path FROM scopes WHERE by = ? ORDER BY ref, path", label).toArray();
-      sql.exec("DELETE FROM scopes WHERE by = ?", label);
-      const byRef = new Map<string, string[]>();
-      for (const { ref, path } of held) byRef.set(ref, [...(byRef.get(ref) ?? []), path]);
-      for (const [ref, paths] of byRef) this.event("released", { ref, by: label, paths });
+      this.letGoOf(label);
       return true;
     });
   }
@@ -1583,6 +1595,18 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.sql.exec<{ rule: string }>("SELECT rule FROM ref_rules WHERE ref = ?", ref).toArray()[0]?.rule ?? null;
   }
 
+  /// Why a ref with no commit is not put under a rule: no commit yet, or none it could have, beside
+  /// a ref here that a push to it is refused for (sixty-second round: `MAIN` beside `main` was told
+  /// to push its first commit, which no push can).
+  unstarted(ref: string): string {
+    this.schema();
+    for (const { name: other } of this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+      const why = refBeside(ref, other);
+      if (why) return why;
+    }
+    return `\`${ref}\` has no commit yet: push its first one before it is under a rule`;
+  }
+
   /// Put a ref under a rule, or take it from under one (`null`). A ref with no commit is not put
   /// under one: nothing could start it then, neither a push nor a pin (fifty-fifth round).
   setRule(ref: string, rule: string | null): boolean {
@@ -1653,7 +1677,7 @@ export class Repo extends DurableObject<Env> {
       if (ref === source) return refusal(400, "a candidate comes from another ref than the one it is promoted to");
       if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return refusal(409, `the check policy ${policy} is not approved here`);
       const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
-      if (!at) return refusal(409, `\`${ref}\` has no commit yet: push its first one before it is under a rule`);
+      if (!at) return refusal(409, this.unstarted(ref));
       if (hex(new Uint8Array(at.tip)) !== expect) return refusal(409, `\`${ref}\` is at ${hex(new Uint8Array(at.tip))}, not at the ${expect} expected`);
       const to = this.seqOn(source, unhexId(commit));
       if (to === null) return refusal(409, `${commit} is not on \`${source}\``);

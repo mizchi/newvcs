@@ -476,6 +476,34 @@ test("a key taken back lets go of what it declared", async () => {
   assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]]);
 });
 
+test("a label granted a new key lets go of what its old key declared", async () => {
+  // Sixty-second round: a new grant takes the key it replaced back "as by revoke", but what the
+  // label declared stayed, held by the new key, with no event, and others were refused the path.
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=86400`, { method: "POST", body: "src", key: t.worker })).status, 200);
+  assert.equal((await t.ask(`/o/r/keys/w1?may=worker`, { method: "POST" })).status, 200);
+  assert.deepEqual((await body(await t.ask(`/o/r/scope/dev`))).held, []);
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: "src", key: w2 })).status, 200);
+  const events = ((await body(await t.ask("/o/r/events/all?after=0", { key: w2 }))).events as Json[]).filter((e) => e.kind === "released");
+  assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]]);
+});
+
+test("a ref that differs from one here only in case is not told to push its first commit", async () => {
+  // Sixty-second round: `pin/MAIN` and `rule/MAIN` beside `main` said "push its first one", which
+  // no push can: a push to `MAIN` is refused for its case.
+  const t = await team();
+  for (const asked of [
+    t.ask(`/o/r/pin/MAIN?from=dev&commit=${hex(idOf(t.dev[0]!))}&expect=${hex(idOf(t.base))}&policy=${POLICY}`, { method: "POST", key: t.supervisor }),
+    t.ask(`/o/r/rule/MAIN?rule=promoted`, { method: "POST" }),
+  ]) {
+    const refused = await asked;
+    assert.equal(refused.status, 409);
+    const said = (await body(refused)).error as string;
+    assert.ok(said.includes("only in case") && !said.includes("push its first"), said);
+  }
+});
+
 test("a check asked again as it was is answered as it was, whatever the policy is now", async () => {
   // Fifty-sixth round: a repeated check whose answer was lost got 409 "stale" while the policy was
   // retired, and 200 once it was approved again.

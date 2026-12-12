@@ -9619,6 +9619,17 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
   Ok(shown_all(&blocking))
 }
 
+/// What nv does not track, the workspace's state `head` having nothing at that path, and that
+/// stands where `changes` would write a file or make a directory: a file it leaves out (one Git
+/// is told to leave out, say). To be asked before the first of them is written.
+pub fn untracked_under(store: &mut Store, ws: &Workspace, head: Option<Id>, changes: &[Change]) -> Result<Vec<String>> {
+  let from = match head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  Ok(shown_all(&untracked_in_the_way(store, &ws.root, from, changes, false)?))
+}
+
 /// What nv does not track and that stands in the way of putting every tracked file back as the
 /// workspace's commit has it and then going to `target`: found before a hard reset discards
 /// anything, so that it is done whole or not begun.

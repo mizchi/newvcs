@@ -1,5 +1,21 @@
 # TODO
 
+## From the sixty-second round
+
+- [ ] Beside Git, a `git commit` made while a sync wrote puts back as Git's commit has them the
+  files the sync wrote of the ref's and the workspace had not changed. A file the ref changed and
+  the workspace had also edited, not committed, stays as the sync merged it: the ref's change
+  sits in it as one of the workspace's, and the next commit publishes it so.
+- [ ] A file nv does not track, standing where the ref brings one, is refused by a sync. In the
+  catching-up after a push that landed it is too late to refuse, and the file is merged with the
+  ref's or set beside it as before.
+- [ ] Beside Git, `git mv` of a file while a sync wrote is said to be a save made meanwhile.
+  After a `git switch` during a sync, a commit on that branch and a switch back, `nv status`
+  shows the ref's files as modified until the next sync.
+- [ ] Not reproduced: `nv hook claude` taking about 7 s, and `before-sync` without a write the
+  hook had reported, in two seeds of the beside-Git tester; and twelve of its runs in which nv
+  and the twin did not agree in the end, not looked into.
+
 ## From the sixty-first round
 
 - [ ] Server: a push's cost follows how many distinct directories its paths are in. 50,000 paths

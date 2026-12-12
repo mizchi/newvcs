@@ -7009,3 +7009,35 @@ server, on a local server.
 Counted towards three clean rounds: not this one. Work was lost by a fork going back below its
 parent's push, by a sync renaming over a save and moving a branch Git had switched to, and by
 saves a killed restore had set aside.
+
+## The sixty-second round
+
+Kept to the safe range, on 0f66506, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory: 58 seeds and 3,449 steps, 1,384 nv commands
+  (876 of them paused while they placed files) and 943 Git commands, 41 kills of nv (20 of them
+  in the placing window) and 15 of `nv watch`, 74 saves, 67 Git commands and 18 odd acts (an
+  unreadable file, a pipe, a directory, a link, a `chmod`) in the windows of paused commands.
+  - **Work lost inside the range.** A Git commit made while a sync wrote (a `git commit` of
+    something staged, a `cherry-pick`, a `merge`) had the workspace's uncommitted edits of files
+    the ref never touched put back as Git's commit had them, with the edits in no state anything
+    named. Only the files the sync wrote of the ref's, and the workspace had not changed since,
+    are put back now
+    (`beside_git_a_git_commit_during_a_sync_keeps_the_workspaces_own_edits`).
+  - A file Git is told to leave out, standing where the ref brings a file of that name, was
+    merged with the ref's between markers (a binary one was said to be saved while the sync
+    wrote), and `restore before-sync` then removed it. The sync refuses and names it
+    (`beside_git_a_sync_does_not_write_over_a_file_git_leaves_out`).
+  - A `git mv` during a sync said to be a save, `nv status` after a switch during a sync, a
+    slow `nv hook claude` in two seeds and twelve runs that did not agree with the twin in the
+    end: written down in `TODO.md`.
+- **The server, given its address and nothing else**: about 9,000 requests to about 230
+  repositories. Nothing lost and no repository reaching another's.
+  - A label granted a new key kept what its old key had declared, held by the new one, with no
+    `released` event. A new grant lets go of them, as `revoke` does
+    (`a label granted a new key lets go of what its old key declared`).
+  - A rule asked for `MAIN` beside `main` was answered that `MAIN` had no commit yet, which no
+    push can give it. It is told the ref it differs from in case
+    (`a ref that differs from one here only in case is not told to push its first commit`).
+
