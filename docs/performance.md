@@ -646,6 +646,15 @@ processes (load 7.7 on 4 cores), medians of sixteen runs interleaved with
 the binary from before the change: 672.6 ms before, 634.3 ms after. The
 extra `lstat`s are within the noise of a busy machine.
 
+Since the sixty-fifth round, each file is put in place from its directory
+opened one name at a time from the workspace's top (`openat` with
+`O_NOFOLLOW`), never through a path a link could stand in: a link made
+where a directory was, between the look and the write, was written through.
+2,000 files in 20 directories, each edited and restored to the first
+commit five times, on the 4-core Linux VM (load 0.9), two runs of each
+interleaved with the binary from before the change: 324 ms before and
+334 ms after, the mean of ten restores each (3%).
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

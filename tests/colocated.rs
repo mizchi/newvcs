@@ -4257,3 +4257,37 @@ fn a_tree_git_would_not_write_today_is_stood_on_not_taken_in() {
     }
   }
 }
+
+/// Sixty-fifth round: the workspace was moved while the pre-commit hook of `nv commit` ran. Git
+/// reads the index again after its hook, by the name it was handed; under the old path there was
+/// none, and Git committed an empty tree, which removed every file, and nv published it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_commit_whose_workspace_is_moved_while_its_hook_runs_holds_every_file() {
+  let dir = adopted("moved-in-hook");
+  let moved = dir.with_file_name("colocated-moved-in-hook-moved");
+  let _ = std::fs::remove_dir_all(&moved);
+  ok(&dir, &format!("printf '#!/bin/sh\\nmv \"$PWD\" {}\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit", moved.display()));
+  let _ = sh(&dir, "echo four >> a.txt && $NV commit . 'moved meanwhile'");
+  assert!(moved.join(".git").exists(), "the hook did not move the workspace");
+  assert_eq!(ok(&moved, "git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt", "{}", ok(&moved, "git log --stat --format=%s"));
+}
+
+/// Sixty-fifth round: with a blob replaced (`git replace`), nv took the replacement in as the
+/// commit's content: it published `fake` under a commit whose Git id says `real`, and the ref got
+/// another Git id for it. A replacement is a way for a person to look at history; what a commit holds
+/// is what its tree names, as `git push` sends it.
+#[test]
+fn a_replaced_object_is_not_what_a_commit_holds() {
+  let dir = adopted("replaced");
+  ok(
+    &dir,
+    "echo real > r && git add r && git commit -q -m real && git replace $(git rev-parse HEAD:r) $(echo fake | git hash-object -w --stdin)",
+  );
+  ok(&dir, "$NV reconcile .");
+  let out = dir.with_file_name("colocated-replaced-out");
+  let _ = std::fs::remove_dir_all(&out);
+  ok(&dir, &format!("$NV checkout .nv/store $(sed -n 's/^base //p' .nv/workspace) {}", out.display()));
+  assert_eq!(std::fs::read_to_string(out.join("r")).unwrap(), "real\n");
+  assert_eq!(ok(&dir, "$NV git rev-parse HEAD"), ok(&dir, "git rev-parse HEAD"));
+}

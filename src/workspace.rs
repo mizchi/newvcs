@@ -428,6 +428,11 @@ impl Workspace {
   /// The workspace `dir` is the top of, or is somewhere inside.
   pub fn open(dir: &Path) -> Result<Workspace> {
     let Some(found) = top_of(dir) else { return Err(format!("{} is not a workspace, nor inside one", dir.display())) };
+    // Where the workspace is, whatever the directory the command runs in becomes: a command given
+    // `.` followed the directory when it was moved for its files and kept the old path for its
+    // store, and wrote that path into the moved workspace's file (sixty-fifth round). Named in
+    // full, a move is found before anything more is written (`placing`).
+    let found = if found.is_relative() { std::path::absolute(&found).map_err(|e| e.to_string())? } else { found };
     let root = found.as_path();
     let mut text =
       std::fs::read_to_string(root.join(META).join("workspace")).map_err(|_| format!("{} is not a workspace", root.display()))?;
@@ -851,6 +856,7 @@ impl Workspace {
     // snapshot forgets what it read by replacing the file with what came after (`forget_reported`),
     // and an append into the file it replaced would be lost with it (sixteenth round).
     let journal = self.root.join(META).join("journal");
+    still_held(&journal)?;
     loop {
       let mut file = std::fs::File::options().append(true).create(true).open(&journal).map_err(|e| e.to_string())?;
       crate::limits::lock(&file, "the reports of writes")?;
@@ -1019,7 +1025,7 @@ pub(crate) fn write_text(root: &Path, file: &Path, bytes: &[u8], bits: Option<u3
     crate::limits::die_at("text-writing");
     // Swapped in, where the caller looks at what comes out (sixty-first round: a sync wrote its
     // markers over a file saved after its look, by a rename that took the save away).
-    if SWAPPING.with(std::cell::Cell::get) { swap_into(&temp, file) } else { std::fs::rename(&temp, file) }
+    if SWAPPING.with(std::cell::Cell::get) { swap_into(&temp, root, file) } else { std::fs::rename(&temp, file) }
   })();
   written.map_err(|e| {
     let _ = std::fs::remove_file(&temp);
@@ -1052,12 +1058,16 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
     std::fs::create_dir_all(&dest).map_err(|e| fail("create", &dest, e))?;
     return Ok((0, 0));
   }
+  // Swapped in, the file is looked at as it was written, before: the path, once it is in place,
+  // may lead anywhere a writer has put a link since.
+  let mut put_as = None;
   if job.entry.mode == MODE_LINK && SWAPPING.with(std::cell::Cell::get) {
     // Made under another name and swapped in, as a file is: what stood at the path is set aside.
     let to = to_path(job.bytes.as_deref().ok_or("a link without a target")?);
     let temp = writing_name(root, &dest);
     std::os::unix::fs::symlink(&to, &temp).map_err(|e| fail("link", &dest, e))?;
-    swap_into(&temp, &dest).map_err(|e| {
+    put_as = std::fs::symlink_metadata(&temp).ok();
+    swap_into(&temp, root, &dest).map_err(|e| {
       let _ = std::fs::remove_file(&temp);
       fail("link", &dest, e)
     })?;
@@ -1105,7 +1115,9 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
       std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
     }
     let put = if SWAPPING.with(std::cell::Cell::get) {
-      swap_into(&temp, &dest)
+      crate::limits::pause_at("place-put");
+      put_as = std::fs::symlink_metadata(&temp).ok();
+      swap_into(&temp, root, &dest)
     } else {
       std::fs::rename(&temp, &dest).or_else(|e| {
         if !std::fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
@@ -1120,7 +1132,10 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
       return Err(fail("write", &dest, e));
     }
   }
-  let meta = std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?;
+  let meta = match put_as {
+    Some(meta) => meta,
+    None => std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?,
+  };
   Ok((meta.len(), mtime_of(&meta)))
 }
 
@@ -1187,15 +1202,19 @@ pub(crate) fn swapping<T>(place: impl FnOnce() -> Result<T>) -> (Result<T>, Vec<
 /// Put `temp` at `dest`, what is at `dest` that moment set aside at `temp` (`DISPLACED`). A
 /// directory with something in it is never set aside: swapped back, and refused as a rename
 /// over it is.
-fn swap_into(temp: &Path, dest: &Path) -> std::io::Result<()> {
+fn swap_into(temp: &Path, root: &Path, dest: &Path) -> std::io::Result<()> {
   use std::os::unix::fs::MetadataExt;
   let ours = std::fs::symlink_metadata(temp).ok().map(|meta| (meta.dev(), meta.ino()));
+  // Put into the directory as it is held open, never through a link put on the way since the
+  // command looked.
+  let rel = dest.strip_prefix(root).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+  let at = under(root, rel.as_os_str().as_bytes(), true)?;
   for _ in 0..8 {
-    match exchange(temp, dest) {
+    match exchange_at(temp, &at) {
       Ok(()) => {
         let out = std::fs::symlink_metadata(temp);
         if out.as_ref().is_ok_and(|meta| meta.is_dir()) && !remove_empty_dirs(temp) {
-          let back = exchange(temp, dest);
+          let back = exchange_at(temp, &at);
           // What comes back is the file written here, unless a writer renamed theirs over the path
           // in between: that one stays where it is, under a name the next command moves to
           // `.nv/aside` (sixty-second round: it was removed as the file written here).
@@ -1217,7 +1236,7 @@ fn swap_into(temp: &Path, dest: &Path) -> std::io::Result<()> {
         return Ok(());
       }
       // Nothing at the path: put there only where still nothing is.
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => match rename_new(temp, dest) {
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => match rename_new_at(temp, &at) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
         Err(e) if cannot_swap(&e) => break,
@@ -1227,7 +1246,7 @@ fn swap_into(temp: &Path, dest: &Path) -> std::io::Result<()> {
       Err(e) => return Err(e),
     }
   }
-  std::fs::rename(temp, dest)
+  rename_at(temp, &at)
 }
 
 /// Remove a directory that holds nothing but directories that hold nothing, as a plain write
@@ -1251,13 +1270,55 @@ fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
   std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-/// Swap two names at once.
-#[cfg(target_os = "linux")]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-  let (a, b) = (c_path(a)?, c_path(b)?);
-  // SAFETY: both are NUL-terminated paths that live across the call.
-  let done = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) };
-  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+/// A name in a directory of the workspace, the directory held open: what is done to it is done
+/// there, wherever a writer moves things meanwhile, and never beyond a link put on the way.
+struct Under {
+  dir: std::os::fd::OwnedFd,
+  name: std::ffi::CString,
+}
+
+/// `path` of the workspace at `root`, its directory opened one name at a time from `root`, none
+/// of them followed where it is a link (sixty-fifth round: a link to a directory outside, put
+/// where one of the workspace's was between a restore's look for links and its write, had the
+/// file written there, over one of the same name). A directory not there is made where `make`.
+/// A link or a file on the way is an error that names it.
+fn under(root: &Path, path: &[u8], make: bool) -> std::io::Result<Under> {
+  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+  let open = |at: libc::c_int, name: &std::ffi::CStr, follow: bool| -> std::io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
+    // SAFETY: a NUL-terminated name, and a descriptor that is open or AT_FDCWD.
+    let fd = unsafe { libc::openat(at, name.as_ptr(), flags) };
+    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
+  };
+  let mut dir = open(libc::AT_FDCWD, &c_path(root)?, true)?;
+  let mut parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+  let name = parts.pop().unwrap_or_default();
+  let mut upto = 0;
+  for part in parts {
+    upto += part.len() + 1;
+    let part = std::ffi::CString::new(part).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let next = match open(dir.as_raw_fd(), &part, false) {
+      Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
+        // SAFETY: as above.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), part.as_ptr(), 0o777) } != 0 {
+          let e = std::io::Error::last_os_error();
+          if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+          }
+        }
+        open(dir.as_raw_fd(), &part, false)
+      }
+      other => other,
+    };
+    dir = next.map_err(|e| match e.raw_os_error() {
+      Some(libc::ELOOP | libc::ENOTDIR) => std::io::Error::other(format!(
+        "{} is not a directory now (a link or a file was put there): nothing is written or removed beyond it",
+        String::from_utf8_lossy(&path[..upto - 1])
+      )),
+      _ => e,
+    })?;
+  }
+  Ok(Under { dir, name: std::ffi::CString::new(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))? })
 }
 
 /// Rename where nothing is at the new name.
@@ -1270,14 +1331,6 @@ fn rename_new(a: &Path, b: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-  let (a, b) = (c_path(a)?, c_path(b)?);
-  // SAFETY: both are NUL-terminated paths that live across the call.
-  let done = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
-  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
-}
-
-#[cfg(target_os = "macos")]
 fn rename_new(a: &Path, b: &Path) -> std::io::Result<()> {
   let (a, b) = (c_path(a)?, c_path(b)?);
   // SAFETY: both are NUL-terminated paths that live across the call.
@@ -1285,9 +1338,78 @@ fn rename_new(a: &Path, b: &Path) -> std::io::Result<()> {
   if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// Swap two names at once, the second in a directory held open.
+#[cfg(target_os = "linux")]
+fn exchange_at(a: &Path, b: &Under) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let a = c_path(a)?;
+  // SAFETY: NUL-terminated names that live across the call, and an open descriptor.
+  let done = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), b.dir.as_raw_fd(), b.name.as_ptr(), libc::RENAME_EXCHANGE) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// `rename_new`, the second name in a directory held open.
+#[cfg(target_os = "linux")]
+fn rename_new_at(a: &Path, b: &Under) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let a = c_path(a)?;
+  // SAFETY: as above.
+  let done = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), b.dir.as_raw_fd(), b.name.as_ptr(), libc::RENAME_NOREPLACE) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn exchange_at(a: &Path, b: &Under) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let a = c_path(a)?;
+  // SAFETY: as above.
+  let done = unsafe { libc::renameatx_np(libc::AT_FDCWD, a.as_ptr(), b.dir.as_raw_fd(), b.name.as_ptr(), libc::RENAME_SWAP) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_new_at(a: &Path, b: &Under) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let a = c_path(a)?;
+  // SAFETY: as above.
+  let done = unsafe { libc::renameatx_np(libc::AT_FDCWD, a.as_ptr(), b.dir.as_raw_fd(), b.name.as_ptr(), libc::RENAME_EXCL) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
+fn exchange_at(_: &Path, _: &Under) -> std::io::Result<()> {
   Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_new_at(_: &Path, _: &Under) -> std::io::Result<()> {
+  Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+/// A rename from `a` to the name in a directory held open, over what is there.
+fn rename_at(a: &Path, b: &Under) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let a = c_path(a)?;
+  // SAFETY: as above.
+  let done = unsafe { libc::renameat(libc::AT_FDCWD, a.as_ptr(), b.dir.as_raw_fd(), b.name.as_ptr()) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// A rename of the name in a directory held open to `b`.
+fn rename_from(a: &Under, b: &Path) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  let b = c_path(b)?;
+  // SAFETY: as above.
+  let done = unsafe { libc::renameat(a.dir.as_raw_fd(), a.name.as_ptr(), libc::AT_FDCWD, b.as_ptr()) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Remove the name in a directory held open: a file or a link, or with `dir` an empty directory.
+fn remove_at(a: &Under, dir: bool) -> std::io::Result<()> {
+  use std::os::fd::AsRawFd;
+  // SAFETY: as above.
+  let done = unsafe { libc::unlinkat(a.dir.as_raw_fd(), a.name.as_ptr(), if dir { libc::AT_REMOVEDIR } else { 0 }) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1308,7 +1430,9 @@ pub(crate) fn unplace_setting_aside(root: &Path, path: &[u8]) -> (bool, Option<P
     _ => return (unplace(root, path), None),
   }
   let aside = writing_name_as(root, &dest, ASIDE_PREFIX);
-  if std::fs::rename(&dest, &aside).is_err() {
+  // Taken from the directory as it is held open: a link put on the way since is not followed.
+  let Ok(at) = under(root, path, false) else { return (true, None) };
+  if rename_from(&at, &aside).is_err() {
     return (unplace(root, path), None);
   }
   // The file is out of the path: what stands there now a writer put there since, and it stays
@@ -1910,8 +2034,11 @@ fn unplace_as(root: &Path, path: &[u8], finishing: bool) -> bool {
   // is, or where someone stands (a review of the thirty-second round's pull request: a reset run
   // from inside it removed it).
   let was_there = std::fs::symlink_metadata(&dest).is_ok();
-  if std::fs::remove_file(&dest).is_err() && !stood_in(&dest) {
-    let _ = std::fs::remove_dir(&dest);
+  // Removed from the directory as it is held open: a link put on the way since the look above
+  // is not followed, and what is beyond it is not the workspace's.
+  let Ok(at) = under(root, path, false) else { return true };
+  if remove_at(&at, false).is_err() && !stood_in(&dest) {
+    let _ = remove_at(&at, true);
   }
   let removed = std::fs::symlink_metadata(&dest).is_err();
   crate::limits::die_at("unplace-file");
@@ -3495,6 +3622,20 @@ fn reported_or_staged(ws: &Workspace) -> Vec<Vec<u8>> {
 /// the index says, the index is brought up to date so that it is not read
 /// again. That is the one thing this writes.
 pub fn status(ws: &Workspace, look: Look) -> Result<(Vec<Difference>, Looked)> {
+  status_also(ws, look, &[])
+}
+
+/// `status`, where a look that trusts what it was told looks at `also` besides.
+fn status_also(ws: &Workspace, look: Look, also: &[Vec<u8>]) -> Result<(Vec<Difference>, Looked)> {
+  let reported_or_staged = |ws: &Workspace| {
+    let mut paths = reported_or_staged(ws);
+    if !also.is_empty() {
+      paths.extend(also.iter().cloned());
+      paths.sort();
+      paths.dedup();
+    }
+    paths
+  };
   match look {
     Look::Everywhere => status_at(ws, false, &[Vec::new()]),
     // What the index knows, and besides it what was reported: a file recorded once and since made
@@ -5019,6 +5160,7 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
   store.flush()?;
   // Named only once the bytes it names are in the store.
   if !as_written.is_empty() {
+    still_held(&as_written_note(ws))?;
     std::fs::File::options()
       .append(true)
       .create(true)
@@ -6056,14 +6198,55 @@ pub fn lock(root: &Path) -> Result<std::fs::File> {
   crate::limits::lock(&file, &format!("the workspace {}", root.display()))?;
   if let Ok(meta) = file.metadata() {
     use std::os::unix::fs::MetadataExt;
-    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((root.to_path_buf(), (meta.dev(), meta.ino())));
+    let id = (meta.dev(), meta.ino());
+    let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The same workspace held again (a watcher holds it for each snapshot) is one entry.
+    if !held.iter().any(|(r, _, i)| r == root && *i == id) {
+      let whole = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+      let real = std::fs::canonicalize(root).ok();
+      held.push((root.to_path_buf(), (whole, real), id));
+    }
   }
   crate::gitcli::put_back_a_killed_commit_all(root)?;
   Ok(file)
 }
 
-/// The workspaces this process holds the lock of, each by where it was and the lock file it holds.
-static HELD: std::sync::Mutex<Vec<(PathBuf, (u64, u64))>> = std::sync::Mutex::new(Vec::new());
+/// The workspaces this process holds the lock of, each by where it was (as given, in full, and
+/// with no link in it) and the lock file it holds.
+type Held = (PathBuf, (PathBuf, Option<PathBuf>), (u64, u64));
+static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+
+/// Before a file that says where a workspace or a ref stands is written at `path`: every workspace
+/// this process holds whose directory `path` is under is still the one whose lock it holds. A
+/// workspace moved away, or swapped with another, while a command looked at its files had what
+/// the command recorded written into whatever stood at its path: another workspace's head, ref and
+/// log set to commits its store did not have (sixty-fifth round).
+pub(crate) fn still_held(path: &Path) -> Result<()> {
+  let held: Vec<Held> = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  if held.is_empty() {
+    return Ok(());
+  }
+  let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+  use std::os::unix::fs::MetadataExt;
+  for (root, (full, real), id) in &held {
+    let under = whole.starts_with(full) || real.as_ref().is_some_and(|real| whole.starts_with(real));
+    if !under {
+      continue;
+    }
+    match std::fs::metadata(full.join(META).join("lock")) {
+      Ok(meta) if (meta.dev(), meta.ino()) == *id => {}
+      _ => return Err(moved_from(root)),
+    }
+  }
+  Ok(())
+}
+
+fn moved_from(root: &Path) -> String {
+  format!(
+    "the workspace was moved from {}, or something else was put at its path, while this command ran: nothing more is written or removed there. What the command wrote is in the workspace where it is now, and is finished by running the command again there",
+    root.display()
+  )
+}
 
 /// Before a file of the workspace is written over or removed, once what is there was looked at:
 /// the workspace is still the one whose lock is held, at the path the command was given. Moved
@@ -6073,16 +6256,13 @@ static HELD: std::sync::Mutex<Vec<(PathBuf, (u64, u64))>> = std::sync::Mutex::ne
 pub(crate) fn placing(root: &Path, at: &str) -> Result<()> {
   crate::limits::pause_at(at);
   let held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-  let found = held.iter().rev().find(|(r, _)| r == root).or(if held.len() == 1 { held.first() } else { None }).map(|(_, id)| *id);
+  let found = held.iter().rev().find(|(r, _, _)| r == root).or(if held.len() == 1 { held.first() } else { None }).map(|(_, _, id)| *id);
   drop(held);
   let Some(id) = found else { return Ok(()) };
   use std::os::unix::fs::MetadataExt;
   match std::fs::metadata(root.join(META).join("lock")) {
     Ok(meta) if (meta.dev(), meta.ino()) == id => Ok(()),
-    _ => Err(format!(
-      "the workspace was moved from {}, or something else was put at its path, while this command ran: nothing more is written or removed there. What the command wrote is in the workspace where it is now, and is finished by running the command again there",
-      root.display()
-    )),
+    _ => Err(moved_from(root)),
   }
 }
 
@@ -6954,6 +7134,7 @@ fn restore_noted_as(
     if !more.is_empty() {
       // Named only once the bytes it names are in the store.
       store.durable()?;
+      still_held(&as_written_note(ws))?;
       std::fs::File::options()
         .append(true)
         .create(true)
@@ -8652,7 +8833,10 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
     then.insert(path.clone(), was);
     now.insert(path, entry);
   }
-  let found = status(ws, look)?.0;
+  // With what stands where a directory of a reported path was, as a snapshot takes it (sixty-fifth
+  // round: `since --recorded` listed the reported removal alone).
+  let made = if look == Look::Everywhere { Vec::new() } else { ws.reported_made_files() };
+  let found = status_also(ws, look, &made)?.0;
   // What a snapshot added that Git does not track and the rules now leave out is gone from what the
   // next snapshot records, and so from here (thirty-ninth round: it was unchanged until a snapshot
   // let go of it, and removed after, with no file touched).
@@ -10459,6 +10643,7 @@ pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result
 fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
   use std::io::{Read, Seek};
   let path = root.join(META).join("oplog");
+  still_held(&path)?;
   let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
   let at = now_nanos() / 1_000_000;
   let mut record: String = ids.iter().map(|id| format!("{at} {what} {}\n", hex(id))).collect();

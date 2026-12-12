@@ -13,7 +13,7 @@ import { blobIdOf, decode, encode, hex, idOf, type Commit } from "../src/commit.
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo } = await import("../src/repo.ts");
+const { Repo, STARTS_MAX } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
 const KEY = "refs-test-key-not-a-secret";
@@ -321,4 +321,16 @@ test("a union merge on the server costs what its paths and commits are, not thei
   const large = await timed(1000);
   // Four times the paths: four times the work, and a margin for what is fixed in a push.
   assert.ok(large < small * 8, `250 paths ${small.toFixed(0)} ms, 1,000 paths ${large.toFixed(0)} ms`);
+});
+
+test("a ref is started on a line of refs started on refs no deeper than a clone follows", async () => {
+  // Sixty-fifth round: refs started each on the one before, 66 deep, were taken; a clone follows
+  // 64 starts, and of the deepest ref said the commit it began on was never given.
+  const repo = fresh();
+  let tip = await landed(repo, "main", [commit(null, [["c", "0\n"]])], ["0\n"]);
+  tip = await landed(repo, "main", [commit(tip, [["c", "1\n"]])], ["1\n"]);
+  for (let i = 1; i <= STARTS_MAX; i++) tip = await landed(repo, `r${i}`, [commit(tip, [[`f${i}`, `${i}\n`]])], [`${i}\n`]);
+  const deeper = `r${STARTS_MAX + 1}`;
+  await refused(repo, deeper, [commit(tip, [["g", "g\n"]])], ["g\n"], new RegExp(`${STARTS_MAX} refs`), "a ref started deeper than a clone follows");
+  assert.equal((await call(`${repo}/refs/${deeper}`)).status, 404);
 });

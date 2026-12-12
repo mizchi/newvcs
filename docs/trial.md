@@ -175,6 +175,12 @@ files, and the next push took the other writer's work off the ref; and a finishi
 a directory left out where the ref brought a file. A fork's report of a path under a directory
 made a file left the file out, and a workspace moved while files were placed had them placed
 in what was put at its path. All are fixed, and the sixty-fourth is not counted as clean.
+The sixty-fifth lost work where the workspace moved under a command: Git, running a hook of
+`nv commit`, lost the path of nv's index and committed an empty tree, which nv published; a
+workspace swapped with its own fork while a commit read its files had the commit recorded in the
+fork; and a link put where a directory was had a restore write through it. A blob replaced with `git replace`
+had nv publish the replacement under the commit's Git id. All are fixed (the first on Linux
+only), and the sixty-fifth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

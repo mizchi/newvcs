@@ -3444,6 +3444,27 @@ fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {
   (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
 }
 
+/// `path`, under `dir`, named through `held` (`dir` open) so that the name leads to it wherever
+/// `dir` is moved: on Linux, by the descriptor's own name in `/proc`, which follows the directory
+/// itself. The name is the holder's own (`/proc/self`): the process given it must hold the same
+/// descriptor, which outlives this one (a step killed while Git ran a hook left Git a name that
+/// led nowhere). Elsewhere, none.
+fn through_held(held: &std::fs::File, dir: &Path, path: &Path) -> Option<PathBuf> {
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::fd::AsRawFd;
+    let rel = path.strip_prefix(dir).ok()?;
+    let through = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    // Only where the name leads where it should (a /proc that is not mounted leads nowhere).
+    through.join(rel).parent().is_some_and(|parent| parent.is_dir()).then(|| through.join(rel))
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    let _ = (held, dir, path);
+    None
+  }
+}
+
 /// The step of publishing that must not be left half done: Git's commit, from the index nv built
 /// for it, and then Git's own index brought up to that commit. Run as a process of its own; the
 /// paths committed come on its input when only some of the index is nv's.
@@ -3466,7 +3487,23 @@ pub fn publish_step(args: &[String]) -> i32 {
   // Not quiet: what Git prints last, after its hooks, names the commit it made, which is how that
   // commit is known for nv's (twenty-ninth round: a developer's `git commit` that let go of the
   // index before its hook ran landed under nv's, and was the first commit in HEAD's log).
-  commit.env("GIT_INDEX_FILE", own).env("NV_PUBLISHING", dir).env_remove(STEP_LOCK_FD).args(["commit", "-m", message]);
+  // The index is named to Git through the directory as this step holds it open, which goes with
+  // the workspace wherever it is moved: Git reads its index again after the pre-commit hook, and
+  // under the old path there was none (sixty-fifth round: the workspace moved while a hook ran,
+  // Git committed an empty index, which removed every file, and nv published it).
+  let held_dir = std::fs::File::open(dir).ok();
+  let through = held_dir.as_ref().and_then(|held| through_held(held, dir, own));
+  if through.is_some()
+    && let Some(held) = &held_dir
+  {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fd = held.as_raw_fd();
+    // SAFETY: `fcntl` is safe to call between fork and exec; the flag is the child's descriptor's.
+    unsafe { commit.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+  }
+  let own_for_git = through.unwrap_or_else(|| own.to_path_buf());
+  commit.env("GIT_INDEX_FILE", &own_for_git).env("NV_PUBLISHING", dir).env_remove(STEP_LOCK_FD).args(["commit", "-m", message]);
   // HEAD's log says `commit:` of this commit, which is how it is known for nv's: an action the
   // command was started with (`git pull` running it) would have Git say that instead (a reviewer
   // of the pull request: the commit was made, and nv said none was).

@@ -417,6 +417,7 @@ impl Index {
       crate::write_whole(&self.dir.join(BOOT), format!("{now}\n"))?;
     }
     use std::os::unix::fs::FileExt;
+    crate::workspace::still_held(&self.dir)?;
     let log =
       std::fs::File::options().read(true).write(true).create(true).truncate(false).open(self.dir.join("index.log")).map_err(fail)?;
     let len = log.metadata().map_err(fail)?.len();

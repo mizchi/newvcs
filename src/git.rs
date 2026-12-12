@@ -25,6 +25,10 @@ pub fn git(repo: &Path) -> Command {
   let mut c = Command::new(std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into()));
   // A partial clone would otherwise fetch what it lacks, one object at a time.
   c.env("GIT_NO_LAZY_FETCH", "1").arg("-C").arg(repo);
+  // What a commit holds is what its ids name. A replacement (`git replace`) is how a person may
+  // choose to look at history; read through, it made nv publish one content under a commit whose
+  // Git id names another (sixty-fifth round). `git push` does not follow one either.
+  c.env("GIT_NO_REPLACE_OBJECTS", "1");
   // The repository is the one named. Inside a hook, or a command a rebase runs, the environment
   // names another repository, index or work tree, and Git would obey it over `-C`.
   for name in [
@@ -59,6 +63,11 @@ pub fn with_users_pathspecs(c: &mut Command) -> &mut Command {
       c.env(name, value);
     }
   }
+  // And whether replacements are followed: a hook looks at history as the user does.
+  match std::env::var_os("GIT_NO_REPLACE_OBJECTS") {
+    Some(theirs) => c.env("GIT_NO_REPLACE_OBJECTS", theirs),
+    None => c.env_remove("GIT_NO_REPLACE_OBJECTS"),
+  };
   c
 }
 

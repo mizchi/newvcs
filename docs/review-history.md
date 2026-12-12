@@ -7227,3 +7227,76 @@ Counted towards three clean rounds: not this one. Work was lost by a fork's repo
 under a directory made a file, by a workspace moved while a command placed files, and, beside
 Git, by Git commits made while or after an undo of a sync was cut short and by a finishing sync
 that went past a directory left out.
+
+## The sixty-fifth round
+
+Kept to the safe range, on 88af03b, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Snapshots, restores, checkouts and forks**, against a model of states (31 seeds, 22,057
+  commands, 852 kills), on one shared store (494 seeds, about 449,000 commands) and as a user who
+  may not read every file (738 seeds, about 237,000 commands):
+  - **Work lost inside the range.** A workspace swapped with its own fork (`mv w w.moved; mv f w`)
+    while `nv commit` read a large file: what the commit recorded went by path into the fork,
+    whose ref moved to the commit and whose own commit dropped off its branch; its next push
+    published the other workspace's commit. Swapped with another workspace, or with a plain
+    directory, the command set that one's head, ref and log to commits its store did not have, or
+    gave it a `.nv`, and exited 0. A command checked only before each file it placed that the
+    workspace was still the one whose lock it held. Every file that says where a workspace or a ref
+    stands, and every log, is now written only once that holds of each workspace the command holds
+    whose directory the file is under (`a_commit_writes_nothing_into_a_workspace_put_where_its_own_was`).
+  - `since --recorded`, after a directory a reported path was under was made a file, left the
+    file out. It looks at it now, as a snapshot does
+    (`a_look_at_reported_paths_under_a_directory_made_a_file_sees_the_file`).
+  - `restore --recorded` in the same case, to a state that does not need the directory: the file
+    is left on disk, untracked, and the state kept as what was on disk does not have it (nothing is
+    lost; where the state needs the directory, the restore refuses, as it should). And
+    `nv record W ../w/a`, a path inside the workspace named through its parent, is refused: both
+    written down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory, with commands paused while they placed files
+  and the workspace moved in between:
+  - **Work lost inside the range.** The workspace moved while the pre-commit hook of
+    `nv commit` ran: Git, handed the path of nv's own index, found none there, and committed an
+    empty tree, which nv then published. On Linux Git is now handed the index through the
+    directory Git is handed open, which follows the move, and which Git holds for as long as it
+    runs (`a_commit_whose_workspace_is_moved_while_its_hook_runs_holds_every_file`). Elsewhere this
+    is still open (`limitations.md`).
+  - **Work lost inside the range.** A blob replaced with `git replace`: nv read the commit
+    through the replacement and published its content under the commit's Git id, which the
+    other side then made into another commit. A commit or tree replaced left every push refused,
+    naming a cause that was not it. nv's Git does not follow replacements
+    (`a_replaced_object_is_not_what_a_commit_holds`); the hooks Git runs for nv still do as the
+    user's environment says.
+  - A command run as `.` from inside the workspace, the workspace moved while it placed files:
+    the files followed the directory and the store kept the old path. The store was made again
+    where the workspace had been, and the moved workspace's file was rewritten to name it, after
+    which every command there said "is not a store". A workspace is now opened by its full path
+    whatever it is given as, and the command stops as one given the full path does
+    (`a_restore_run_as_dot_stops_when_the_workspace_is_moved`).
+  - A file made a directory, staged whole with `git add -A`, is refused by `nv commit`; and
+    three wordings: written down in `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added: nothing
+  lost.
+  - A link put where a directory was while a restore placed files under it: the restore wrote
+    through the link, outside the workspace. Each file is now written and removed from its
+    directory opened one name at a time, never through a link
+    (`a_restore_writes_nothing_beyond_a_link_made_where_a_directory_was_while_it_placed`,
+    `a_hard_reset_writes_nothing_beyond_a_link_made_where_a_directory_was_while_it_placed`).
+  - `nv team provenance` given a commit's Git id, as `nv git log` shows it, said it knew no such
+    commit. It looks the id up in the workspace it is run from, in full or as a prefix.
+  - A bare "No such file or directory" when the workspace was moved after the last file was
+    placed, and one seed (9914) where a squash brought back lines another writer had taken out
+    after a hard reset and a restore, not reduced: written down in `TODO.md`.
+- **The server, given its address and nothing else**: the adversary sent about 29,000 requests,
+  over the old fuzzers and new probes. No data was lost and no key reached what it may not. What
+  it found:
+  - A label granted again with its own key's hash, as `read` or `supervisor`, kept what it had
+    declared: the key could no longer release it, and every other label was refused those paths
+    until it lapsed. It is let go of, as when the label is given a new key.
+  - Refs started on refs 66 deep were taken, and `nv clone` follows 64. The server takes a ref
+    started on another no deeper than that (`STARTS_MAX`).
+  - A ref started on another ref's commit does not find history below its start when a client
+    asks where it stands, and sync, pin and push were refused as "started from other commits":
+    written down in `limitations.md`.
+  - `say/<label>` to a label no key has is taken; a key made `read` while its body came is
+    refused in words that say it was taken back: written down in `TODO.md`.

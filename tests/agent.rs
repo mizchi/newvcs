@@ -5000,3 +5000,101 @@ fn a_restore_that_cannot_remove_a_directory_made_where_a_file_was_says_why() {
   assert!(said.contains("zz (a directory now"), "{said}");
   assert!(said.ends_with("mine\n"), "{said}");
 }
+
+/// Sixty-fifth round: a writer put a link to a directory outside the workspace where one of the
+/// workspace's directories was, while a restore placed its files, between the restore's look for
+/// links and its write: the file was written beyond the link, over one of the same name out
+/// there. Nothing is written beyond a link, whenever it was made.
+#[test]
+fn a_restore_writes_nothing_beyond_a_link_made_where_a_directory_was_while_it_placed() {
+  let dir = fresh("link-in-window");
+  ok(
+    &dir,
+    "mkdir outside && echo precious > outside/f && $NV git init -q -b main w && mkdir w/d && echo v0 > w/d/f && $NV commit w first | head -c 64 > first && echo v1 > w/d/f && $NV snapshot w >/dev/null",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "( NV_NO_WATCH=1 NV_PAUSE_AT=place-put $NV restore w $(cat first) > out 2>&1; echo \"rc $?\" >> out ) & sleep 1; mv w/d d.real && ln -s \"$PWD/outside\" w/d; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out; echo; cat outside/f",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("precious\n"), "the file beyond the link was written over: {said}");
+}
+
+/// The same, for `nv git reset --hard`.
+#[test]
+fn a_hard_reset_writes_nothing_beyond_a_link_made_where_a_directory_was_while_it_placed() {
+  let dir = fresh("link-in-window-reset");
+  ok(
+    &dir,
+    "mkdir outside && echo precious > outside/f && $NV git init -q -b main w && mkdir w/d && echo v0 > w/d/f && $NV commit w first >/dev/null && echo v1 > w/d/f && $NV commit w second >/dev/null",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "( cd w && NV_NO_WATCH=1 NV_PAUSE_AT=place-put $NV git reset -q --hard HEAD~1 > ../out 2>&1; echo \"rc $?\" >> ../out ) & sleep 1; mv w/d d.real && ln -s \"$PWD/outside\" w/d; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out; echo; cat outside/f",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("precious\n"), "the file beyond the link was written over: {said}");
+}
+
+/// Sixty-fifth round: as `a_restore_does_not_write_into_what_was_put_where_the_workspace_was`, run
+/// from inside the workspace as `.`. The command followed the directory for its files and the old
+/// path for its store: it recreated `.nv/store` where the workspace had been, and wrote that path
+/// into the moved workspace's file, after which every command there said "is not a store". It
+/// stops as one given the workspace's path does, and the moved workspace keeps working.
+#[test]
+fn a_restore_run_as_dot_stops_when_the_workspace_is_moved() {
+  let dir = fresh("moved-in-window-dot");
+  ok(
+    &dir,
+    "$NV git init -q -b main w && echo u1 > w/u && echo k > w/k && $NV commit w first | head -c 64 > first && echo u2 > w/u && echo x2 > w/x && $NV commit w second | head -c 64 > second",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "( cd w && NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . $(cat ../first) > ../out 2>&1; echo \"rc $?\" >> ../out ) & sleep 1; mv w w.moved; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("was moved"), "{said}");
+  assert!(!dir.join("w").exists(), "something was made where the workspace was: {said}");
+  let moved = dir.join("w.moved");
+  assert_eq!(ok(&moved, "sed -n 's/^store //p' .nv/workspace"), ".nv/store");
+  ok(&moved, "$NV status . && $NV restore . $(cat ../first) && $NV restore . $(cat ../second)");
+  assert_eq!(std::fs::read_to_string(moved.join("u")).unwrap(), "u2\n");
+}
+
+/// Sixty-fifth round: the workspace swapped with another (`mv w w.moved; mv b w`) while a commit
+/// or a snapshot looked at its files. What the command recorded went by path into the other
+/// workspace: its head, its ref and its log were set to commits its store did not have, and the
+/// command said it had committed. Nothing is written into what stands at the path now; the command
+/// says the workspace was moved.
+#[test]
+fn a_commit_writes_nothing_into_a_workspace_put_where_its_own_was() {
+  for cmd in ["commit w msg", "snapshot w"] {
+    let dir = fresh(&format!("swapped-in-window-{}", &cmd[..4]));
+    ok(
+      &dir,
+      "$NV git init -q -b main w && echo a > w/a && $NV commit w first >/dev/null && echo more >> w/a && $NV git init -q -b main b && echo mine > b/mine && $NV commit b bfirst >/dev/null",
+    );
+    let before = ok(&dir, "cat b/.nv/workspace b/.nv/store/refs/heads/main b/.nv/oplog | md5sum");
+    let (code, said) = code_of(
+      &dir,
+      &format!(
+        "( NV_NO_WATCH=1 NV_PAUSE_AT=snapshot-looked $NV {cmd} > out 2>&1; echo \"rc $?\" >> out ) & sleep 1; mv w w.moved && mv b w; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("was moved") && !said.contains("rc 0"), "{cmd}: {said}");
+    assert_eq!(ok(&dir, "cat w/.nv/workspace w/.nv/store/refs/heads/main w/.nv/oplog | md5sum"), before, "{cmd}: {said}");
+    assert_eq!(ok(&dir.join("w"), "$NV status . && $NV git log --format=%s"), "bfirst", "{cmd}");
+    assert_eq!(ok(&dir.join("w.moved"), "$NV git log -1 --format=%s"), "first", "{cmd}");
+  }
+}
+
+/// Sixty-fifth round: as `a_reported_path_under_a_directory_made_a_file_brings_the_file_in`, for
+/// a look that records nothing: `since --recorded` listed only the reported removal.
+#[test]
+fn a_look_at_reported_paths_under_a_directory_made_a_file_sees_the_file() {
+  let dir = fresh("dir-made-file-looked");
+  ok(&dir, "$NV git init -q -b main . && mkdir -p d/e && echo g > d/e/g && echo h > d/h && echo k > k && $NV commit . first >/dev/null");
+  ok(&dir, "rm -r d && echo NEWFILE > d && $NV record . d/h");
+  assert_eq!(ok(&dir, "$NV since . base --recorded"), ok(&dir, "$NV since . base"));
+}

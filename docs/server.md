@@ -239,7 +239,10 @@ before:
   started on another ref's commit has that ref's history behind it, and is
   checked against it, through as many refs as it was started on
   (thirty-seventh round: the pusher's word was taken there, and a base
-  with another writer's line in it dropped that line). Where no history
+  with another writer's line in it dropped that line). A ref is started
+  on another only where that one is fewer than 64 starts from a ref
+  begun from nothing (`STARTS_MAX`), as deep as `nv clone` follows
+  (sixty-fifth round: a ref 66 deep was taken, and no clone could take it). Where no history
   the server has says (below a directory set whole, or a ref begun before
   its paths were indexed), it is taken on the pusher's word. That gives a writer nothing it could not have by
   syncing and pushing whatever it liked on top, and a union never drops a

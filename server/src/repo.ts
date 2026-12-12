@@ -39,6 +39,10 @@ const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 /// What a key may do. `read` and `write` as ever; and for a team that promotes candidates
 /// (mizchi/newvcs#98), a `worker` writes as `write` does, a `checker` records how checks went, and
 /// a `supervisor` pins candidates, promotes them and says what is to be repaired. Each reads.
+/// How deep a line of refs, each started on the one before, may go: as far as a clone follows
+/// (`whole_history_at` in the client).
+export const STARTS_MAX = 64;
+
 export type May = "read" | "write" | "worker" | "checker" | "supervisor";
 export const KINDS: readonly May[] = ["read", "write", "worker", "checker", "supervisor"];
 /// What a request asks to do.
@@ -326,8 +330,11 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       // The key it replaces is taken back as by `revoke`, and what it declared let go of with it
       // (sixty-second round: the declarations stayed, held by the new key, with no event).
+      // So is it where the label's key may no longer write, and so could never let it go itself
+      // (sixty-fifth round: granted again with its own key as `read` or `supervisor`, its
+      // declarations held others off the paths until they lapsed).
       const [old] = sql.exec<{ hash: string }>("SELECT hash FROM keys WHERE label = ?", label).toArray();
-      if (old && old.hash !== hash) this.letGoOf(label);
+      if (old && (old.hash !== hash || !enough(may, "write"))) this.letGoOf(label);
       sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
       return null;
     });
@@ -641,6 +648,13 @@ export class Repo extends DurableObject<Env> {
       // nothing, took `a` beside the `A` of a commit named first and given after, and stood on
       // another repository's commit). A workspace on history from elsewhere sends that history.
       const startedOn = !at && first.parents[0] ? this.originOf(first.parents[0]) : null;
+      // A ref is not started deeper in a line of refs started on refs than a clone follows
+      // (sixty-fifth round: a ref 66 deep was taken, and no new workspace could take it).
+      if (startedOn && this.startDepth(startedOn.ref) >= STARTS_MAX) {
+        throw new Error(
+          `\`${startedOn.ref}\` is the last of ${STARTS_MAX} refs each started on the one before, as deep as a new workspace follows: start \`${ref}\` on a commit of a ref nearer the first, or push the history it stands on to it`,
+        );
+      }
       if (!at && first.parents[0] && !startedOn) {
         if (this.commit(first.parents[0]) !== null) {
           throw new Error("the push starts the ref on a commit this repository has on none of its refs (a push kept aside): start it on a commit a ref has, or push that commit itself");
@@ -867,6 +881,18 @@ export class Repo extends DurableObject<Env> {
     const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
     if (said.length > 0) sql.exec("INSERT OR REPLACE INTO landed_scoped (ref, sent, said) VALUES (?, ?, ?)", ref, sent, JSON.stringify(said));
     return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
+  }
+
+  /// How many refs a ref stands on, each started on the next: 0 for one started on nothing.
+  private startDepth(ref: string): number {
+    const sql = this.ctx.storage.sql;
+    let depth = 0;
+    for (let at = ref; depth <= STARTS_MAX; depth++) {
+      const [started] = sql.exec<{ origin: string }>("SELECT origin FROM ref_origin WHERE ref = ?", at).toArray();
+      if (!started) break;
+      at = started.origin;
+    }
+    return depth;
   }
 
   /// Where a commit is that a new ref starts on: a ref that holds it after its start, and at which

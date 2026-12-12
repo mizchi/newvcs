@@ -1,5 +1,25 @@
 # TODO
 
+## From the sixty-fifth round
+
+- [ ] Beside Git: a file made a directory, staged whole (`git add -A`), is refused by
+  `nv commit`, which Git commits; the advice after an undo is refused is not in backticks;
+  commit and push name only `restore before-sync` as the way back; `nv adopt .` of a workspace
+  already adopted exits 0 having done nothing; `nv push .` whose workspace is moved while it
+  catches up stops saying only "cannot write …/.nv/landed-apart" (the sync that finishes it
+  loses nothing).
+- [ ] Many writers: a workspace moved after a sync placed its last file says only "No such file
+  or directory"; seed 9914 of the writers' tester (a squash after `nv git reset --hard` and a
+  restore brings back six lines another writer took out), not reduced.
+- [ ] Snapshots and restores: `nv record W ../w/a`, a path inside the workspace named through
+  its parent, is refused as not inside it; `restore --recorded`, after a directory a reported
+  path was under was made a file, to a state that does not need the directory, leaves the file
+  untracked and keeps as "what was on disk" a state without it (seed 65516 of the states tester).
+- [ ] Server: `say/<label>` to a label no key has is taken and recorded; a key made `read` while
+  its body comes is refused as "taken back".
+- [ ] Beside Git, elsewhere than Linux: the index nv hands Git for a commit is named by its path,
+  so a workspace moved while a hook runs has Git commit an empty tree (`limitations.md`).
+
 ## From the sixty-fourth round
 
 - [ ] Snapshots and restores: `nv restore <dir> pushed` cut short never names the id it set

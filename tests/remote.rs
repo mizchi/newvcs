@@ -5469,6 +5469,12 @@ fn a_team_declares_what_it_works_on_and_finds_a_commit_by_the_id_it_was_sent_wit
   }
   let (code, said) = run("w1", &format!("$NV team provenance {url} {} 2>&1", "0".repeat(64)));
   assert_ne!(code, 0, "{said}");
+  // Sixty-fifth round: the Git id, the one `nv push` and `nv git log` print, is taken too, in a
+  // workspace that knows it, whole or the start of it.
+  for len in [40, 9] {
+    let found = ok("w2", &format!("cd b && $NV team provenance {url} $($NV git rev-parse HEAD | head -c {len}) 2>&1"));
+    assert!(found.contains(&format!("landed    {landed}")), "{found}");
+  }
 
   // Released, the paths are free; the events say who declared, who let go.
   ok("w1", &format!("$NV team release {url} dev"));

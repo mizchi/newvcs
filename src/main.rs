@@ -440,6 +440,29 @@ fn team(args: &[String]) -> Result<()> {
       }
     }
     ["provenance", url, commit] => {
+      // A Git id, whole or its start, is the one the workspace this is run from knows by it: that
+      // is the id `nv push` and `nv git log` print (sixty-fifth round).
+      let is_hex = !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit());
+      let commit = if is_hex && commit.len() != 64 && commit.len() >= 4 {
+        let root = workspace::top_of(Path::new(".")).ok_or_else(|| {
+          format!("`{commit}` is not an nv id: a Git id is looked up in the workspace this is run from, and this is run from none")
+        })?;
+        let ws = Workspace::open(&root)?;
+        let mut store = Store::open(&ws.store)?;
+        let lower = commit.to_ascii_lowercase();
+        let found = match newvcs::unhex(&lower).filter(|_| lower.len() == 40) {
+          Some(oid) => <[u8; 20]>::try_from(oid.as_slice()).ok().and_then(|oid| store.of_git(&oid)).into_iter().collect(),
+          None => store.of_git_beginning(&lower),
+        };
+        match found.as_slice() {
+          [id] => hex(id),
+          [] => return Err(format!("no commit this workspace knows has the Git id `{commit}`")),
+          _ => return Err(format!("more than one commit this workspace knows has a Git id beginning `{commit}`")),
+        }
+      } else {
+        commit.to_string()
+      };
+      let commit = commit.as_str();
       let found = team::provenance(url, commit)?;
       let s = |name: &str| found[name].as_str().unwrap_or_default().to_string();
       println!(
@@ -680,19 +703,13 @@ fn run(args: &[String]) -> Result<()> {
       let mut checkout_as = None;
       let plain = rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) && !rev.contains("..") && !rev.starts_with('/');
       if limit.is_none() && plain {
-        let tip = std::process::Command::new("git")
-          .arg("-C")
-          .arg(arg(1)?)
-          .args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
-          .output()
-          .ok();
+        let tip = git::git(Path::new(arg(1)?)).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).output().ok();
         let tip = tip.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).and_then(|oid| store.resolve(&oid));
         if let Some(tip) = tip {
           store.set_ref(rev, tip)?;
           // And by the branch HEAD is on, as `git log` and the user call it (dogfooding: `nv
           // checkout <store> main` was "unknown revision" after an import of `main`).
-          let branch =
-            std::process::Command::new("git").arg("-C").arg(arg(1)?).args(["symbolic-ref", "-q", "--short", "HEAD"]).output().ok();
+          let branch = git::git(Path::new(arg(1)?)).args(["symbolic-ref", "-q", "--short", "HEAD"]).output().ok();
           let branch = branch.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|name| {
             rev == "HEAD"
               && !name.is_empty()

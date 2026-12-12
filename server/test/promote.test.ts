@@ -489,6 +489,23 @@ test("a label granted a new key lets go of what its old key declared", async () 
   assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]]);
 });
 
+test("a label granted again, its own key now unable to write, lets go of what it declared", async () => {
+  // Sixty-fifth round: granted again with its own key's hash as `read` or `supervisor`, the label
+  // kept its declarations, which its key could no longer let go of, and others were refused the
+  // paths until they lapsed.
+  for (const may of ["read", "supervisor"]) {
+    const t = await team();
+    const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+    assert.equal((await t.ask(`/o/r/scope/dev?ttl=86400`, { method: "POST", body: "src", key: t.worker })).status, 200);
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t.worker))));
+    assert.equal((await t.ask(`/o/r/keys/w1?may=${may}&hash=${hash}`, { method: "POST" })).status, 200);
+    assert.deepEqual((await body(await t.ask(`/o/r/scope/dev`))).held, [], may);
+    assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: "src", key: w2 })).status, 200, may);
+    const events = ((await body(await t.ask("/o/r/events/all?after=0", { key: w2 }))).events as Json[]).filter((e) => e.kind === "released");
+    assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]], may);
+  }
+});
+
 test("a label holds declarations on a bounded number of refs, so taking its key back costs a bounded step", async () => {
   // Sixty-third round: a key declared 256 paths on each of 6,000 refs nobody pushed to; none of
   // them lapsed, and taking the key back let go of 1.5 million in one step, the repository held

@@ -1486,6 +1486,22 @@
   (`git read-tree HEAD`), Git sees the file as changed and nv does not
   (forty-fifth round).
 
+- Beside Git, elsewhere than Linux, nv hands Git the index of a commit by its path. A workspace
+  moved while a hook of that commit runs leaves Git with no index there, and Git commits an empty
+  tree, which nv publishes (sixty-fifth round). On Linux the index is handed through the
+  directory nv holds open, which follows the move.
+
+- A workspace is written by its path. A command asks, before each file it places and each file
+  that says where the workspace stands, whether the directory at that path is still the one whose
+  lock it holds, and stops where it is not; a workspace moved or swapped with another between that
+  question and the write it comes before (microseconds) is not caught (sixty-fifth round).
+
+- A ref started on another ref's commit does not find the history below its start when a client
+  asks where it stands: a workspace on it whose last look was below the start is refused by
+  sync, pin and push as "started from other commits" (sixty-fifth round). A clone of the ref
+  works. The server takes a ref started on another only 64 deep, which is as deep as a clone
+  follows.
+
 ## Teams (mizchi/newvcs#98)
 
 - A checker clones the whole source ref for each check: the cost is a

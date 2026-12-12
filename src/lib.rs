@@ -189,6 +189,10 @@ pub fn write_synced(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<(
     return Err(fail(e));
   }
   crate::limits::die_at("write-whole");
+  if let Err(e) = workspace::still_held(path) {
+    let _ = std::fs::remove_file(&temp);
+    return Err(e);
+  }
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
@@ -220,6 +224,10 @@ pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()
   let temp = temporary_for(path);
   std::fs::write(&temp, bytes).map_err(fail)?;
   crate::limits::die_at("write-whole");
+  if let Err(e) = workspace::still_held(path) {
+    let _ = std::fs::remove_file(&temp);
+    return Err(e);
+  }
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
