@@ -846,6 +846,19 @@
   the restore looks, eight times running, is left as it is and named (the
   restore does not wait on a writer that does not stop). A restore cut
   short and finished later does not hold its files open across the cut.
+- What is put at a path in that same window, rather than written into
+  the file that was there, is kept too: a file saved as editors save
+  (written under another name and renamed over the path), a file made
+  where there was none, a link, a change of mode. A restore, a sync and
+  the `nv git` commands that put files back (with no Git beside them)
+  put their file in place by exchanging it with whatever is at the path
+  at that moment (`renameat2` on Linux, `renamex_np` on macOS), and keep
+  what comes out as a state when it is not what they looked at
+  (sixtieth round: such saves were in no state). A file system that cannot exchange
+  two names gets the plain rename, and with it the loss. A directory
+  with files in it made at the path in the window is exchanged back and
+  the command stops naming it, with nothing lost. A restore or a sync
+  that finishes one cut short does not exchange.
 - A look at the files is not one moment. A file removed, or made a
   directory, while a snapshot looks is taken as gone; one the look found
   both as a file and as a directory with files in it is looked at again,

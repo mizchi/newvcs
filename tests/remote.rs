@@ -6596,6 +6596,64 @@ fn beside_git_a_sync_over_a_path_staged_in_gits_index_is_refused() {
   assert_eq!((code, said.trim()), (0, "1"), "{said}");
 }
 
+/// Sixtieth round: a sync held open the file it wrote over, and kept only what was written into
+/// that file. A writer that saved as editors do (a new file renamed over the path) after the
+/// sync's look and before it wrote lost the save: it was on disk no more and in no state.
+#[test]
+fn a_file_renamed_over_the_path_while_a_sync_writes_is_kept() {
+  let Some((root, url)) = shared_file("sync-renamed-save") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1 &) && sleep 1 && echo LATE > tmp.x && mv tmp.x a.txt && sleep 3 && cat ../sync.out"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let log = script(&root.join("d"), "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -8").1;
+  let found = log.lines().any(|id| {
+    script(
+      &root.join("d"),
+      &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && cat ../late-{id}/a.txt; rm -rf ../late-{id}"),
+    )
+    .1
+    .trim()
+      == "LATE"
+  });
+  assert!(found, "the save is in no state: {said}\n{log}");
+}
+
+/// Beside Git, an edit of a file Git is told to leave as it is (`assume-unchanged`,
+/// `skip-worktree`) is one Git does not see and nv does not commit. A sync over it where the ref
+/// changed the file is refused, as `git pull` refuses it; a push that lands and catches up keeps
+/// Git told to leave the file, so that no later commit takes the edit in unsaid (sixtieth round:
+/// the sync merged the file and Git's index lost the flag, and the next `nv commit`, made to add
+/// another file, published the edit).
+#[test]
+fn beside_git_a_sync_over_an_edit_git_is_told_to_leave_is_refused() {
+  for how in ["assume-unchanged", "skip-worktree"] {
+    let Some((root, url)) = shared_file(&format!("let-be-{how}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && perl -pi -e 's/^line 10$/theirs/' shared.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && git update-index --{how} shared.txt && perl -pi -e 's/^line 2$/hidden/' shared.txt && md5sum shared.txt > ../was.md5 && $NV sync . 2>&1; echo sync=$?; md5sum -c ../was.md5 >/dev/null && echo file-kept; git ls-files -v shared.txt"
+      ),
+    );
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("sync=2") && said.contains("shared.txt") && said.contains("file-kept"), "{how}: {said}");
+    assert!(said.lines().last().is_some_and(|l| l.starts_with(if how == "skip-worktree" { "S " } else { "h " })), "{how}: {said}");
+    // Too late to refuse: a push of another file lands on the newer tip and catches up. Git is
+    // still told to leave the file, and the next commit does not take the edit in.
+    let (code, said) = script(
+      &root.join("d"),
+      "echo other > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null 2>&1; git ls-files -v shared.txt; echo y > y.txt; $NV commit . y >/dev/null 2>&1; git show HEAD:shared.txt | grep -c '^hidden$'; grep -c '^hidden$' shared.txt",
+    );
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(lines.first().is_some_and(|l| l.starts_with(if how == "skip-worktree" { "S " } else { "h " })), "{how}: {said} ({code})");
+    assert_eq!(lines.get(1).copied(), Some("0"), "{how}: the edit was published: {said}");
+    assert_eq!(lines.get(2).copied(), Some("1"), "{how}: the edit is gone from the disk: {said}");
+  }
+}
+
 /// Beside Git, `origin/<ref>` is Git's own remote's, not the server's ref: a fetch there says
 /// where the ref is by the Git id its commit will have, and that Git sees it once a sync brings
 /// it (dogfooding: the fetch said `origin/main` was at an nv id, and `nv git show origin/main:<path>`
@@ -11121,6 +11179,63 @@ fn a_reset_to_the_refs_commits_is_not_taken_for_this_workspaces_own() {
     run("w1", "echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV sync . >/dev/null && $NV push . && cat b.txt");
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("x\n"), "{said}");
+}
+
+/// Sixtieth round: as the reset to the ref's commits, a branch made at them (`switch -c t
+/// origin/main`, `checkout -b t origin/main`, or the id) went ahead, and its commits were this
+/// workspace's own to `pending`, rebuild and push.
+#[test]
+fn a_branch_made_at_the_refs_commits_is_not_taken_for_this_workspaces_own() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("branch-origin");
+  assert_eq!(run("w2", "echo LB >> b.txt && $NV commit . 'B adds LB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "$NV git fetch -q").0, 0);
+  for (n, how) in ["switch -q -c", "checkout -q -b"].into_iter().enumerate() {
+    for (m, to) in ["origin/main", "$($NV git rev-parse origin/main)"].into_iter().enumerate() {
+      let (code, said) = run("w1", &format!("$NV git {how} t{n}{m} {to}"));
+      assert_eq!(code, 128, "{how} {to}: {said}");
+      assert!(said.contains("did not make") && said.contains("nv sync"), "{how} {to}: {said}");
+      assert_eq!(run("w1", "cat b.txt").1, "x\n", "{how} {to}");
+      assert_eq!(run("w1", "$NV git branch --show-current").1, "main\n", "{how} {to}");
+      assert_ne!(run("w1", &format!("$NV git rev-parse -q --verify t{n}{m}")).0, 0, "{how} {to}: the branch was made");
+    }
+  }
+}
+
+/// Sixtieth round: after `nv git reset --hard` (or `--soft`) to a commit below another writer's
+/// push the workspace had caught up with, a state from before that catching-up was gone back to:
+/// the reset's commit was where the workspace stood, and the state, on it too, was taken to
+/// stand on where the workspace is. Its files were the other writer's removal undone, and the
+/// next push put the line back on the ref.
+#[test]
+fn a_state_from_before_the_last_sync_is_not_gone_to_after_a_reset_below_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for mode in ["--hard", "--soft"] {
+    let (_root, run) = two_writers(&format!("reset-below-sync{mode}"));
+    assert_eq!(run("w2", "echo LB >> b.txt && $NV commit . 'B adds LB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+    let (code, said) = run(
+      "w1",
+      "$NV sync . >/dev/null && echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV push . >/dev/null && $NV mark . s",
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && echo x > b.txt && $NV commit . 'B removes LB' >/dev/null && $NV push . >/dev/null 2>&1").0,
+      0
+    );
+    assert_eq!(run("w1", "$NV sync . >/dev/null && cat b.txt").1, "x\n");
+    let (code, said) = run("w1", &format!("$NV git reset -q {mode} $($NV git log --format=%H | tail -1)"));
+    assert_eq!(code, 0, "{mode}: {said}");
+    let (code, said) = run("w1", "$NV restore . s");
+    assert_ne!(code, 0, "{mode}: {said}");
+    assert!(said.contains("before this workspace last caught up"), "{mode}: {said}");
+    assert!(!run("w1", "cat b.txt").1.contains("LB"), "{mode}");
+  }
 }
 
 /// Fifty-ninth round: a sync and a push went ahead in the middle of an `nv git merge` that

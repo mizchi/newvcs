@@ -485,8 +485,14 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
     // Told path by path what changed since the two agreed: Git need not compare two trees to find out.
     Some(was) => {
       let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
+      let changed = crate::manifest::diff(store, from, to)?;
+      // What Git is told to leave as it is stays so: a path's record replaced loses it, and an
+      // edit Git did not see would then be committed (sixtieth round). Read before, given again
+      // after; killed in between, the flag is lost (`docs/limitations.md`).
+      let paths: Vec<Vec<u8>> = changed.iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| path.clone()).collect();
+      let flagged = let_be_of(&ws.root, &paths)?;
       let mut lines = Vec::new();
-      for (path, entry) in crate::manifest::diff(store, from, to)? {
+      for (path, entry) in changed {
         let (mode, oid) = match entry {
           Some(entry) if entry.mode == crate::manifest::MODE_GITLINK => (entry.mode, hex(&entry.id[..20])),
           Some(entry) => (entry.mode, hex(&crate::git::git_blob_of(store, &entry.id, &mut |_, _| Ok(()))?)),
@@ -504,6 +510,26 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
       feed(&mut child, &lines)?;
       if !child.wait().map_err(|e| e.to_string())?.success() {
         return Err("git would not take the changes into its index".into());
+      }
+      for how in ["skip-worktree", "assume-unchanged"] {
+        let mut names = Vec::new();
+        for (name, _) in flagged.iter().filter(|(_, was)| *was == how) {
+          names.extend_from_slice(name);
+          names.push(0);
+        }
+        if names.is_empty() {
+          continue;
+        }
+        let mut child = git(&ws.root)
+          .env("GIT_LITERAL_PATHSPECS", "1")
+          .args(["update-index", &format!("--{how}"), "-z", "--stdin"])
+          .stdin(std::process::Stdio::piped())
+          .spawn()
+          .map_err(|e| format!("cannot run git: {e}"))?;
+        feed(&mut child, &names)?;
+        if !child.wait().map_err(|e| e.to_string())?.success() {
+          return Err(format!("git would not be told again to leave as they are what it was told to ({how})"));
+        }
       }
     }
     None => {
@@ -2487,6 +2513,119 @@ fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
     return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&listed.stderr).trim()));
   }
   own_entries(root, own, &listed.stdout)
+}
+
+/// Of `paths`, those Git's index tells Git to leave as they are (`skip-worktree`,
+/// `assume-unchanged`), with which of the two, as Git names them. Read from Git's index where nv
+/// can read it as Git does, else asked of `ls-files`, some paths at a time.
+fn let_be_of(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, &'static str)>> {
+  let mut out = Vec::new();
+  if let Some(index) = gits_index(root) {
+    for path in paths {
+      let name = git_name(root, path);
+      let Some(found) = index.entry_by_path(bstr::ByteSlice::as_bstr(name.as_slice())) else { continue };
+      if found.flags.contains(gix_index::entry::Flags::SKIP_WORKTREE) {
+        out.push((name, "skip-worktree"));
+      } else if found.flags.contains(gix_index::entry::Flags::ASSUME_VALID) {
+        out.push((name, "assume-unchanged"));
+      }
+    }
+    return Ok(out);
+  }
+  for some in paths.chunks(256) {
+    let names: Vec<std::ffi::OsString> =
+      some.iter().map(|path| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(root, path))).collect();
+    let known = looking(git(root))
+      .env("GIT_LITERAL_PATHSPECS", "1")
+      .args(["ls-files", "-v", "-z", "--"])
+      .args(&names)
+      .output()
+      .map_err(|e| format!("cannot run git: {e}"))?;
+    if !known.status.success() {
+      return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&known.stderr).trim()));
+    }
+    // Each `<tag> <path>`: `S` for skip-worktree, a small letter for assume-unchanged.
+    for line in known.stdout.split(|&b| b == 0).filter(|line| line.len() > 2) {
+      match line[0] {
+        b'S' | b's' => out.push((line[2..].to_vec(), "skip-worktree")),
+        tag if tag.is_ascii_lowercase() => out.push((line[2..].to_vec(), "assume-unchanged")),
+        _ => {}
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Beside Git, of the paths the ref changed, those Git is told to leave as they are whose file
+/// is not what Git's index has: an edit, or a removal, that Git does not see and nv does not
+/// commit. `git pull` refuses to merge over one, and so does a sync (sixtieth round: the sync
+/// merged the file, Git's index lost the flag, and the next `nv commit` published the edit). A
+/// file kept out of a sparse checkout is not on disk by design, and is no edit.
+pub fn hidden_edits(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<String>> {
+  let flagged = let_be_of(root, paths)?;
+  if flagged.is_empty() {
+    return Ok(Vec::new());
+  }
+  let staged = looking(git(root))
+    .env("GIT_LITERAL_PATHSPECS", "1")
+    .args(["ls-files", "-s", "-z", "--"])
+    .args(flagged.iter().map(|(name, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(name.clone())))
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  if !staged.status.success() {
+    return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&staged.stderr).trim()));
+  }
+  // `<mode> <id> <stage>\t<path>`.
+  let mut in_index = std::collections::HashMap::new();
+  for line in staged.stdout.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+    let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+    let head = String::from_utf8_lossy(&line[..tab]).into_owned();
+    let mut fields = head.split(' ');
+    let (Some(mode), Some(id)) = (fields.next(), fields.next()) else { continue };
+    in_index.insert(line[tab + 1..].to_vec(), (mode.to_string(), id.to_string()));
+  }
+  let mut hidden = Vec::new();
+  let mut regular = Vec::new();
+  for (name, how) in &flagged {
+    let said = || format!("{} ({how})", String::from_utf8_lossy(name));
+    match (on_disk(root, name), in_index.get(name)) {
+      (None, _) if *how == "skip-worktree" => {}
+      (None, _) | (_, None) => hidden.push(said()),
+      (Some(meta), Some((mode, _))) if !meta.is_file() || !mode.starts_with("100") => hidden.push(said()),
+      (Some(_), Some((_, id))) => regular.push((name.clone(), id.clone(), said())),
+    }
+  }
+  if !regular.is_empty() {
+    // Hashed as Git would stage them: with the path's filters and line endings.
+    let mut paths = Vec::new();
+    for (name, _, _) in &regular {
+      paths.extend_from_slice(name);
+      paths.push(b'\n');
+    }
+    let mut child = looking(git(root))
+      .args(["hash-object", "--stdin-paths"])
+      .stdin(std::process::Stdio::piped())
+      .stdout(std::process::Stdio::piped())
+      .spawn()
+      .map_err(|e| format!("cannot run git: {e}"))?;
+    let mut input = child.stdin.take().ok_or("cannot write to git")?;
+    let writer = std::thread::spawn(move || std::io::Write::write_all(&mut input, &paths));
+    let out = child.wait_with_output().map_err(|e| format!("cannot run git: {e}"))?;
+    let _ = writer.join();
+    if !out.status.success() {
+      return Err(format!(
+        "Git would not hash the files it is told to leave as they are:\n{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+      ));
+    }
+    let ids: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap_or_default().lines().collect();
+    for (i, (_, id, named)) in regular.into_iter().enumerate() {
+      if ids.get(i) != Some(&id.as_str()) {
+        hidden.push(named);
+      }
+    }
+  }
+  Ok(hidden)
 }
 
 /// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part

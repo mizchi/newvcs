@@ -1145,7 +1145,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
 /// A merge `nv git merge` stopped, not concluded: nothing goes to or comes from the ref until it
 /// is (fifty-ninth round: a sync and a push went ahead in the middle of it, as `nv commit` and
 /// Git's own pull do not).
-fn refuse_in_stopped_merge(ws: &Workspace, what: &str) -> Result<()> {
+pub fn refuse_in_stopped_merge(ws: &Workspace, what: &str) -> Result<()> {
   if !crate::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() {
     return Err(format!(
       "`nv git merge` stopped, and is not concluded: no {what} until it is. `nv git commit` concludes it, once its files are settled and added, or `nv git merge --abort` undoes it. Nothing was touched"
@@ -3404,7 +3404,7 @@ fn changed_since_looked(ws: &Workspace, index: &crate::index::Index, path: &[u8]
 
 /// A file a sync is about to write over, held open from before it is looked at: its path, the
 /// open file, and when it last changed as the file system says.
-type Held = (Vec<u8>, std::fs::File, Option<(u64, i64, i64)>);
+type Held = (Vec<u8>, std::fs::File, Option<workspace::Moment>);
 
 fn arrive_from(
   store: &mut Store,
@@ -3702,6 +3702,19 @@ fn arrive_from(
   // wrote the ref's version into Git's index over what the user had staged).
   let beside_git = crate::colocated::shared(&ws.root);
   let staged = if beside_git { crate::colocated::staged_in_gits_index(&ws.root)? } else { workspace::staged_apart(store, ws)? };
+  // And an edit of a file Git is told to leave as it is, which neither Git nor nv commits: `git
+  // pull` refuses to merge over it, and so does a sync. Too late to refuse, Git is told again to
+  // leave the file as it is once the files are written (`colocated::mirror`).
+  if beside_git && staging == Staging::Refuse && !resuming {
+    let changed: Vec<Vec<u8>> = theirs.iter().map(|(t, _)| t.clone()).collect();
+    let hidden = crate::colocated::hidden_edits(&ws.root, &changed)?;
+    if !hidden.is_empty() {
+      return Err(format!(
+        "Git is told to leave these as they are, they hold an edit Git does not see, and the ref changed them: {}. Nothing was touched.\nGit's `pull` refuses here too: undo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`) and commit it, then sync.",
+        hidden.join(", ")
+      ));
+    }
+  }
   let hit: Vec<Vec<u8>> = staged.into_iter().filter(|p| theirs.iter().any(|(t, _)| paths_conflict(t, p))).collect();
   if !hit.is_empty() {
     let named = hit.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>();
@@ -4391,16 +4404,46 @@ fn arrive_from(
                    author: &str,
                    path: &[u8],
                    file: &std::fs::File,
-                   mark: Option<(u64, i64, i64)>,
+                   mark: Option<workspace::Moment>,
                    done: &mut Synced|
    -> Result<()> {
     if let Some((mode, bytes)) = workspace::written_late(&ws.root, path, file, mark) {
       let on = done.written_late_kept.or(before);
       done.written_late_kept = Some(workspace::keep_late(store, ws, author, on, path, mode, &bytes)?);
-      done.written_late.push(String::from_utf8_lossy(path).into_owned());
+      let said = String::from_utf8_lossy(path).into_owned();
+      if !done.written_late.contains(&said) {
+        done.written_late.push(said);
+      }
     }
     Ok(())
   };
+  // What a write or removal set aside from a path (sixtieth round: a file renamed over the path,
+  // or made where there was none, after it was looked at, was taken away and in no state): kept
+  // where it is not what was recorded there, as what reached a file late is.
+  let set_aside = |store: &mut Store,
+                   ws: &Workspace,
+                   author: &str,
+                   displaced: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+                   held: Option<(&std::fs::File, Option<workspace::Moment>)>,
+                   path: &[u8],
+                   done: &mut Synced|
+   -> Result<()> {
+    for (at_path, aside) in displaced {
+      let rel = at_path.strip_prefix(&ws.root).unwrap_or(&at_path).as_os_str().as_encoded_bytes().to_vec();
+      let seen = at(store, head_root, &rel)?.filter(|e| !e.is_dir());
+      let open = if rel == path { held } else { None };
+      if let Some(found) = workspace::set_aside_kept(store, &aside, seen, open)? {
+        let on = done.written_late_kept.or(before);
+        done.written_late_kept = Some(workspace::keep_found(store, ws, author, on, &rel, found)?);
+        let said = String::from_utf8_lossy(&rel).into_owned();
+        if !done.written_late.contains(&said) {
+          done.written_late.push(said);
+        }
+      }
+    }
+    Ok(())
+  };
+  let _aside = workspace::SetAside::hold();
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;
@@ -4613,6 +4656,8 @@ fn arrive_from(
         }
       }
     }
+    // The look at this file done, and nothing written over it yet.
+    crate::limits::pause_at("arrive-placing");
     match outcome.remove(&path) {
       // Both versions between markers, on disk and not recorded: theirs is what the workspace is on.
       Some(Outcome::Both(text, mode)) => {
@@ -4647,17 +4692,37 @@ fn arrive_from(
         // and the sync, refused, was cut short for good).
         let held_whole = wanted.is_some_and(|e| e.is_dir()) && wanted == at(store, head_root, &path)?;
         if wanted != on_disk && !held_whole {
+          let held = watching
+            .as_ref()
+            .filter(|(at, file, mark)| *at == path && workspace::moment_of(file) == *mark)
+            .map(|(_, file, mark)| (file, *mark));
+          let held = held.map(|(file, mark)| (file.try_clone().ok(), mark));
           match wanted {
             Some(entry) => {
-              placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+              let (result, displaced) = if resuming {
+                (workspace::place(store, &ws.root, &path, entry), Vec::new())
+              } else {
+                workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
+              };
+              placed.add(path.clone(), result?);
               if !entry.is_dir() {
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
               }
+              let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
+              set_aside(store, ws, author, displaced, open, &path, &mut done)?;
             }
             None => {
-              workspace::unplace(&ws.root, &path);
+              let displaced = if resuming {
+                workspace::unplace(&ws.root, &path);
+                Vec::new()
+              } else {
+                let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
+                aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect()
+              };
               index.remove(&path);
               note_arrived(ws, &path, None)?;
+              let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
+              set_aside(store, ws, author, displaced, open, &path, &mut done)?;
             }
           }
         }
@@ -4671,22 +4736,40 @@ fn arrive_from(
     if new == on_disk {
       continue;
     }
+    let held =
+      watching.as_ref().filter(|(at, file, mark)| *at == path && workspace::moment_of(file) == *mark).map(|(_, file, mark)| (file, *mark));
+    let held = held.map(|(file, mark)| (file.try_clone().ok(), mark));
     match new {
       Some(entry) => {
         if entry.mode != MODE_GITLINK && !store.contains(&entry.id) {
           return Err(format!("the server did not hand over the content of {}", name(&path)));
         }
-        placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+        let (result, displaced) = if resuming {
+          (workspace::place(store, &ws.root, &path, entry), Vec::new())
+        } else {
+          workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
+        };
+        placed.add(path.clone(), result?);
         if !entry.is_dir() {
           note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
         }
         done.written += 1;
+        let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
+        set_aside(store, ws, author, displaced, open, &path, &mut done)?;
       }
       None => {
-        workspace::unplace(&ws.root, &path);
+        let displaced = if resuming {
+          workspace::unplace(&ws.root, &path);
+          Vec::new()
+        } else {
+          let (_, aside) = workspace::unplace_setting_aside(&ws.root, &path);
+          aside.map(|aside| (ws.root.join(workspace::to_path(&path)), aside)).into_iter().collect()
+        };
         index.remove(&path);
         note_arrived(ws, &path, None)?;
         done.removed += 1;
+        let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
+        set_aside(store, ws, author, displaced, open, &path, &mut done)?;
       }
     }
   }

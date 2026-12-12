@@ -626,6 +626,18 @@ page cache and the syncs are the cost), medians of eight runs interleaved
 with the binary from before the change: 196.5 ms before, 193.5 ms after.
 The extra open is within the noise.
 
+Since the sixtieth round they put each file in place by exchanging it
+with what is at the path (`renameat2` with `RENAME_EXCHANGE` on Linux),
+look at what came out, and remove it, so that a file renamed over the path
+in that window is kept too. On a 4-core Linux VM (ext4), 2,000 files of
+20 lines in 40 directories, each edited and snapshotted and then restored
+to `base`, medians of sixteen runs interleaved with the binary from before
+the change: 396.9 ms before, 400.2 ms after. Removing what came out at
+once, between one file's write and the next one's sync, cost 11% (411 ms
+before, 458 ms after): each removal went into what the next sync waited
+for. What comes out is removed once all the files are written, and a kill
+before that leaves it under `.nv/writing`, which the next command clears.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

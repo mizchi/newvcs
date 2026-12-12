@@ -1560,6 +1560,8 @@ fn run(args: &[String]) -> Result<()> {
       }
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
+      // Sixtieth round: it rebuilt commits under a merge still to be concluded.
+      newvcs::remote::refuse_in_stopped_merge(&ws, "rebuilding")?;
       workspace::not_moved_half(&ws)?;
       let rest = &args[2..];
       if !rest.len().is_multiple_of(2) {
@@ -1610,6 +1612,9 @@ fn run(args: &[String]) -> Result<()> {
         )?;
       }
       let (mut ws, mut store) = opened(arg(1)?)?;
+      // Sixtieth round: it put a state's files under a merge still to be concluded, whose commit
+      // then took them for the merge's.
+      newvcs::remote::refuse_in_stopped_merge(&ws, "restore")?;
       let target = workspace::state_named(&mut store, &ws, arg(2)?)?;
       newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
       let done = match arg(2)? {

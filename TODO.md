@@ -1,5 +1,32 @@
 # TODO
 
+## From the sixtieth round
+
+- [ ] Server: a union push of 1,000 paths 500 directories deep holds the server 11 to 13 s
+  (0.7 to 1.3 s at depth 3; the cost grows with depth), and a plain push one commit behind
+  pays the depth too (1,990 paths 500 deep: 1.8 s at the tip, 9.1 s one behind). The same push
+  sent four times at once while the first is still being worked is worked four times (50 s for
+  the union one) and lands once. A push sent again while its first copy is at work should wait
+  for that copy's answer, and walking a deep path should not cost its depth once per path.
+- [ ] Beside Git, with `ident` or a smudge filter (`*.txt ident`), nv takes the converted bytes
+  on disk for an edit (`nv status` lists `M f.txt` where `git status` is clean), and a sync over
+  another's change to the file writes conflict markers into a file this workspace never changed.
+  `git pull` writes the other's version cleanly.
+- [ ] Beside Git, in a sparse checkout that leaves `d/` out, a sync of another's change to
+  `d/c` writes `d/c` and takes its skip-worktree bit off, and says it was "removed here since
+  the sync was cut short", which it was not: following that advice would publish a removal.
+  `git pull` keeps `d/c` out.
+- [ ] After `nv sync` and `nv restore before-sync`, a commit the sync brought is in the store
+  but not found by its Git id (`nv git cat-file -t`, `rev-parse`), unless it was looked up
+  before the undo.
+- [ ] Minor: `nv restore . before-sync` beside Git resets the staging of a file the sync changed
+  and the user then staged (its content is kept as `before-undo`); a raw `git commit` during a
+  sync leaves one `nv-kept-*` branch each time, which pile up; a commit already pushed and then
+  amended with Git is pushed on top of the first, where Git refuses; a restore into a directory
+  that is `chmod 555` says its files are "not recorded"; `nv status` says nothing of a half-done
+  `nv git reset --hard` (`nv git status` does); `nv git commit` with no Git beside it commits
+  `README` and `readme` together, which `nv commit` refuses.
+
 ## From the fifty-ninth round
 
 - [ ] A fork lists what is not tracked only in the directories the index knows: a file made or

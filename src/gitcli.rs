@@ -5132,13 +5132,18 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
   }
   // What is on disk and goes, recorded first as a state beside the commit (twenty-first round:
   // an edit put back was had back from nowhere).
-  let edited: Vec<(Vec<u8>, workspace::Kept)> = wanted
-    .iter()
-    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
-    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
-    .collect();
+  let edited: Vec<(Vec<u8>, workspace::Kept)> =
+    wanted.iter().filter_map(|(path, _)| Some((path.clone(), kept(states.get(path)?)?))).collect();
+  // What each path held when it was looked at: what reaches it after that is kept as it is written over.
+  let looked = |states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]| {
+    states.get(path).and_then(|state| match &state.disk {
+      _ if state.disk_is_index => state.index,
+      Some((mode, bytes)) => Some(Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }),
+      None => None,
+    })
+  };
   workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
-  workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
+  workspace::write_entries(&mut repo.store, &repo.ws, &wanted, |path| looked(&states, path), verb)?;
   // An attributes file put back says anew what the others are: Git writes it before the files
   // after it and judges them by it (thirty-eighth round: a file the replaced rules called clean
   // was left as it was, and nv's own status then called it modified). Looked at again, once.
@@ -5152,21 +5157,28 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
     .filter(|(path, state)| under(paths, path) && !state.disk_is_index && !wanted.iter().any(|(done, _)| done == *path))
     .filter_map(|(path, state)| Some((path.clone(), state.index?)))
     .collect();
-  let edited: Vec<(Vec<u8>, workspace::Kept)> = again
-    .iter()
-    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
-    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
-    .collect();
+  let edited: Vec<(Vec<u8>, workspace::Kept)> =
+    again.iter().filter_map(|(path, _)| Some((path.clone(), kept(states.get(path)?)?))).collect();
   if !again.is_empty() {
     workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
-    workspace::write_entries(&mut repo.store, &repo.ws, &again)?;
+    workspace::write_entries(&mut repo.store, &repo.ws, &again, |path| looked(&states, path), verb)?;
   }
   Ok(wanted.len() + again.len())
 }
 
-/// Of the tracked files, what is on disk and is not what the index has, and what the index has
-/// and the last commit does not: what a command that puts files back as committed discards. A
-/// file the index let go of is not among them, nor one gone from the disk.
+/// What a file put back as the index has loses of what the disk had: its bytes, or that it is
+/// gone (sixtieth round: the state kept had the edits and brought the removed files back).
+fn kept(state: &State) -> Option<workspace::Kept> {
+  match &state.disk {
+    Some((mode, bytes)) => Some(workspace::Kept::Bytes(*mode, bytes.clone())),
+    None if !state.disk_is_index && state.index.is_some() => Some(workspace::Kept::Gone),
+    None => None,
+  }
+}
+
+/// Of the tracked files, what is on disk and is not what the index has, what is gone from the
+/// disk, and what the index has and the last commit does not: what a command that puts files
+/// back as committed discards. A file the index let go of is not among them.
 fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8>, workspace::Kept)> {
   states
     .iter()
@@ -5174,6 +5186,7 @@ fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8
     .filter_map(|(path, state)| match (&state.disk, state.index) {
       (Some((mode, bytes)), _) => Some((path.clone(), workspace::Kept::Bytes(*mode, bytes.clone()))),
       (None, Some(index)) if state.disk_is_index && state.head != Some(index) => Some((path.clone(), workspace::Kept::Stored(index))),
+      (None, Some(_)) if !state.disk_is_index => Some((path.clone(), workspace::Kept::Gone)),
       _ => None,
     })
     .collect()
@@ -9311,6 +9324,17 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if repo.branch_tip(name).is_some() {
       return fatal(128, format!("fatal: a branch named '{name}' already exists"));
     }
+    // Made at commits another workspace made or took in from the ref, a branch would make them
+    // this workspace's own, not yet pushed, as a reset to them would (sixtieth round: `switch -c
+    // t origin/main` after a fetch, and its commits rebuilt and pushed as this workspace's).
+    if let (Some(at), [from]) = (start, &plain[..])
+      && Some(at) != repo.ws.head
+    {
+      let others = made_elsewhere(&mut repo, at)?;
+      if !others.is_empty() {
+        return fatal(128, made_elsewhere_said(from, &others));
+      }
+    }
     crate::limits::pause_at("branch-looked");
     // Made from one of origin's branches, it follows that branch, as Git sets it up, whatever
     // its own name (second pass: it followed nothing, and `pull` was refused on it).
@@ -9667,7 +9691,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
       .collect();
     let changes: Vec<Change> = back.iter().map(|(path, entry)| (path.clone(), Some(*entry))).collect();
     if !back.is_empty() && workspace::blocked(&mut repo.store, &repo.ws, &changes)?.is_empty() {
-      workspace::write_entries(&mut repo.store, &repo.ws, &back)?;
+      workspace::write_entries(&mut repo.store, &repo.ws, &back, |_| None, "merge")?;
     }
     // Named as the changes to the index are, a rename by where it went (thirty-second round: by
     // both of its paths).

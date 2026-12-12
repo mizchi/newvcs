@@ -1008,7 +1008,7 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
   // workspace's. A directory holding nothing but directories makes way too. A file is put in
   // place by a rename, which takes the place of a link and does not follow it: only where the
   // rename finds a directory is the path looked at (a look before each of 2,000 files).
-  let file = job.entry.mode != MODE_GITLINK && job.entry.mode != MODE_LINK;
+  let file = job.entry.mode != MODE_GITLINK && (job.entry.mode != MODE_LINK || SWAPPING.with(std::cell::Cell::get));
   match if file { None } else { std::fs::symlink_metadata(&dest).ok() } {
     Some(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&dest).map_err(|e| fail("remove the link at", &dest, e))?,
     Some(meta) if meta.is_dir() && job.entry.mode != MODE_GITLINK => remove_empty(&dest).map_err(|e| fail("write", &dest, e))?,
@@ -1024,7 +1024,16 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
     std::fs::create_dir_all(&dest).map_err(|e| fail("create", &dest, e))?;
     return Ok((0, 0));
   }
-  if job.entry.mode == MODE_LINK {
+  if job.entry.mode == MODE_LINK && SWAPPING.with(std::cell::Cell::get) {
+    // Made under another name and swapped in, as a file is: what stood at the path is set aside.
+    let to = to_path(job.bytes.as_deref().ok_or("a link without a target")?);
+    let temp = writing_name(root, &dest);
+    std::os::unix::fs::symlink(&to, &temp).map_err(|e| fail("link", &dest, e))?;
+    swap_into(&temp, &dest).map_err(|e| {
+      let _ = std::fs::remove_file(&temp);
+      fail("link", &dest, e)
+    })?;
+  } else if job.entry.mode == MODE_LINK {
     let to = to_path(job.bytes.as_deref().ok_or("a link without a target")?);
     if std::os::unix::fs::symlink(&to, &dest).is_err() {
       let _ = std::fs::remove_file(&dest);
@@ -1045,10 +1054,13 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
       if let Some(bytes) = &job.bytes {
         // Written under another name first: a reader never sees half a file.
         let made = cached.with_extension(format!("tmp{}-{:?}", std::process::id(), std::thread::current().id()));
-        // Its directory is made when it turns out not to be there, not asked after for every file.
+        // Its directory is made when it turns out not to be there, not asked after for every file;
+        // another writer of the store may have made it meanwhile, which is as good (sixtieth
+        // round: the second of two checkouts failed on a directory the first had just made).
         if let Err(e) = std::fs::write(&made, bytes.as_slice()) {
           let dir = cached.parent().expect("under files");
-          if e.kind() != std::io::ErrorKind::NotFound || dir.is_dir() {
+          crate::limits::pause_at("shared-copy-missing");
+          if e.kind() != std::io::ErrorKind::NotFound {
             return Err(fail("write", &made, e));
           }
           std::fs::create_dir_all(dir).map_err(|e| fail("create", dir, e))?;
@@ -1064,13 +1076,17 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
     if job.entry.mode & 0o111 != 0 {
       std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
     }
-    let put = std::fs::rename(&temp, &dest).or_else(|e| {
-      if !std::fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
-        return Err(e);
-      }
-      remove_empty(&dest)?;
-      std::fs::rename(&temp, &dest)
-    });
+    let put = if SWAPPING.with(std::cell::Cell::get) {
+      swap_into(&temp, &dest)
+    } else {
+      std::fs::rename(&temp, &dest).or_else(|e| {
+        if !std::fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
+          return Err(e);
+        }
+        remove_empty(&dest)?;
+        std::fs::rename(&temp, &dest)
+      })
+    };
     if let Err(e) = put {
       let _ = std::fs::remove_file(&temp);
       return Err(fail("write", &dest, e));
@@ -1078,6 +1094,208 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
   }
   let meta = std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?;
   Ok((meta.len(), mtime_of(&meta)))
+}
+
+thread_local! {
+  /// Whether `place_one` swaps what it wrote in for what is at the path, on this thread, and sets
+  /// that aside (`swapping`).
+  static SWAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  /// What the swaps set aside, under names of nv's: each path, and the file or link that stood at
+  /// it at that moment.
+  static DISPLACED: std::cell::RefCell<Vec<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+  /// What was set aside and looked at, to be removed once the command has written its files.
+  static LEFT_ASIDE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While it is held, what is set aside and looked at is removed only when it is let go of, after
+/// the files are written: removed one by one between the writes, each removal went into what the
+/// next file's sync waited for, and a restore of 2,000 files took 11% longer. Left behind by a
+/// kill, they are under `.nv/writing`, which the next command clears.
+pub(crate) struct SetAside(());
+
+impl SetAside {
+  pub(crate) fn hold() -> SetAside {
+    SetAside(())
+  }
+}
+
+impl Drop for SetAside {
+  fn drop(&mut self) {
+    for aside in LEFT_ASIDE.with(|left| std::mem::take(&mut *left.borrow_mut())) {
+      if std::fs::remove_file(&aside).is_err() {
+        let _ = std::fs::remove_dir(&aside);
+      }
+    }
+  }
+}
+
+thread_local! {}
+
+/// Run `place` with what it writes swapped in for what is at the path at that moment, which is
+/// handed back, set aside under a name of nv's, for the caller to look at and remove (sixtieth
+/// round: a file renamed over the path after the last look, a file made where there was none, a
+/// link put in its place, were taken away by the rename and in no state; holding the file open
+/// kept only what was written into that file). Where the file system cannot swap two names at
+/// once, the rename takes what is there, as before.
+pub(crate) fn swapping<T>(place: impl FnOnce() -> Result<T>) -> (Result<T>, Vec<(PathBuf, PathBuf)>) {
+  SWAPPING.with(|on| on.set(true));
+  DISPLACED.with(|at| at.borrow_mut().clear());
+  let out = place();
+  SWAPPING.with(|on| on.set(false));
+  (out, DISPLACED.with(|at| std::mem::take(&mut *at.borrow_mut())))
+}
+
+/// Put `temp` at `dest`, what is at `dest` that moment set aside at `temp` (`DISPLACED`). A
+/// directory with something in it is never set aside: swapped back, and refused as a rename
+/// over it is.
+fn swap_into(temp: &Path, dest: &Path) -> std::io::Result<()> {
+  for _ in 0..8 {
+    match exchange(temp, dest) {
+      Ok(()) => {
+        let out = std::fs::symlink_metadata(temp);
+        if out.as_ref().is_ok_and(|meta| meta.is_dir()) && !remove_empty_dirs(temp) {
+          let back = exchange(temp, dest);
+          let _ = std::fs::remove_file(temp);
+          back?;
+          return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if out.is_ok_and(|meta| !meta.is_dir()) {
+          DISPLACED.with(|at| at.borrow_mut().push((dest.to_path_buf(), temp.to_path_buf())));
+        }
+        return Ok(());
+      }
+      // Nothing at the path: put there only where still nothing is.
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => match rename_new(temp, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        Err(e) if cannot_swap(&e) => break,
+        Err(e) => return Err(e),
+      },
+      Err(e) if cannot_swap(&e) => break,
+      Err(e) => return Err(e),
+    }
+  }
+  std::fs::rename(temp, dest)
+}
+
+/// Remove a directory that holds nothing but directories that hold nothing, as a plain write
+/// there makes way for them: whether it is gone. One with a file or a link in it stays whole.
+fn remove_empty_dirs(dir: &Path) -> bool {
+  let Ok(entries) = std::fs::read_dir(dir) else { return false };
+  for entry in entries {
+    let Ok(entry) = entry else { return false };
+    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !remove_empty_dirs(&entry.path()) {
+      return false;
+    }
+  }
+  std::fs::remove_dir(dir).is_ok()
+}
+
+fn cannot_swap(e: &std::io::Error) -> bool {
+  matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP))
+}
+
+fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
+  std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// Swap two names at once.
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+  let (a, b) = (c_path(a)?, c_path(b)?);
+  // SAFETY: both are NUL-terminated paths that live across the call.
+  let done = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Rename where nothing is at the new name.
+#[cfg(target_os = "linux")]
+fn rename_new(a: &Path, b: &Path) -> std::io::Result<()> {
+  let (a, b) = (c_path(a)?, c_path(b)?);
+  // SAFETY: both are NUL-terminated paths that live across the call.
+  let done = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+  let (a, b) = (c_path(a)?, c_path(b)?);
+  // SAFETY: both are NUL-terminated paths that live across the call.
+  let done = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_new(a: &Path, b: &Path) -> std::io::Result<()> {
+  let (a, b) = (c_path(a)?, c_path(b)?);
+  // SAFETY: both are NUL-terminated paths that live across the call.
+  let done = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+  if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
+  Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+  Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+/// Remove a file of the workspace by setting it aside first, under a name of nv's: what stood at
+/// the path at that moment is handed back for the caller to look at and remove, and the
+/// directories it leaves empty go. A directory at the path is removed as `unplace` removes it.
+pub(crate) fn unplace_setting_aside(root: &Path, path: &[u8]) -> (bool, Option<PathBuf>) {
+  if link_on_the_way(root, path).is_some() {
+    return (true, None);
+  }
+  let dest = root.join(to_path(path));
+  match std::fs::symlink_metadata(&dest) {
+    Ok(meta) if !meta.is_dir() => {}
+    _ => return (unplace(root, path), None),
+  }
+  let aside = writing_name(root, &dest);
+  if std::fs::rename(&dest, &aside).is_err() {
+    return (unplace(root, path), None);
+  }
+  (unplace_as(root, path, true), Some(aside))
+}
+
+/// What was set aside from a path, as it stood: stored and handed back where it is not `looked`
+/// (what the command last saw there), and removed either way.
+/// `held` is the file looked at, held open since, and how it stood then: where what was set aside
+/// is that file, and nothing about it changed since, it is not read again.
+pub(crate) fn set_aside_kept(
+  store: &mut Store,
+  aside: &Path,
+  looked: Option<Entry>,
+  held: Option<(&std::fs::File, Option<Moment>)>,
+) -> Result<Option<Entry>> {
+  let meta = std::fs::symlink_metadata(aside).ok();
+  // The file held open, as it was last looked at: its moment names it (device and inode), so
+  // the name it was set aside under is all that is looked at again.
+  let unchanged = match (&meta, held) {
+    (Some(meta), Some((_, Some(mark)))) => same_but_renamed(moment_in(meta), mark),
+    _ => false,
+  };
+  let found = match meta {
+    Some(meta) if !meta.is_dir() && !unchanged => read_content(aside, &meta).ok(),
+    _ => None,
+  };
+  let kept = match found {
+    Some((mode, bytes)) => {
+      let id = object_id(Kind::Blob, &bytes);
+      if looked.is_some_and(|looked| looked.mode == mode && looked.id == id) {
+        None
+      } else {
+        Some(Entry { mode, id: store.put(Kind::Blob, &bytes, looked.map(|looked| looked.id))? })
+      }
+    }
+    None => None,
+  };
+  LEFT_ASIDE.with(|left| left.borrow_mut().push(aside.to_path_buf()));
+  Ok(kept)
 }
 
 /// A name for a file of the tree while it is made, on the file system the tree is on, so that it
@@ -1331,6 +1549,14 @@ fn place_as(
     // A link where a directory of the tree has to be makes way for the directory: the file is
     // written in the workspace, never wherever the link leads.
     while let Some(link) = link_on_the_way(root, path) {
+      // Set aside, where the caller looks at what it takes away: a link made there after its last
+      // look is the writer's, and kept (sixtieth round).
+      if SWAPPING.with(std::cell::Cell::get) {
+        let aside = writing_name(root, &link);
+        std::fs::rename(&link, &aside).map_err(|e| fail(&link, e))?;
+        DISPLACED.with(|at| at.borrow_mut().push((link.clone(), aside)));
+        continue;
+      }
       std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
     }
     std::fs::create_dir_all(parent).map_err(|e| fail(&dest, e))?;
@@ -3887,12 +4113,24 @@ pub fn keep_aside(store: &mut Store, ws: &Workspace, files: Vec<(Vec<u8>, Kept)>
     return Ok(None);
   }
   let mut changes: Vec<Change> = Vec::with_capacity(files.len());
+  let root = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
   for (path, kept) in files {
     let entry = match kept {
-      Kept::Bytes(mode, bytes) => Entry { mode, id: store.put(Kind::Blob, &bytes, None)? },
-      Kept::Stored(entry) => entry,
+      Kept::Bytes(mode, bytes) => Some(Entry { mode, id: store.put(Kind::Blob, &bytes, None)? }),
+      Kept::Stored(entry) => Some(entry),
+      // A removal is a change only to a path the state stands on has.
+      Kept::Gone => match root {
+        Some(root) if crate::manifest::lookup(store, root, &path)?.is_some_and(|e| !e.is_dir()) => None,
+        _ => continue,
+      },
     };
-    changes.push((path, Some(entry)));
+    changes.push((path, entry));
+  }
+  if changes.is_empty() {
+    return Ok(None);
   }
   changes.sort_by(|a, b| a.0.cmp(&b.0));
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, message), changes }.store(store)?;
@@ -3903,10 +4141,13 @@ pub fn keep_aside(store: &mut Store, ws: &Workspace, files: Vec<(Vec<u8>, Kept)>
   Ok(Some(id))
 }
 
-/// What `keep_aside` keeps of a file: its bytes as on disk, or what the store has already.
+/// What `keep_aside` keeps of a file: its bytes as on disk, what the store has already, or that
+/// it is gone from the disk (sixtieth round: a state kept before a discard had the edits and not
+/// the removals, so going to it brought the removed files back).
 pub enum Kept {
   Bytes(u32, std::sync::Arc<Vec<u8>>),
   Stored(Entry),
+  Gone,
 }
 
 fn rest_of(author: &str, message: &str) -> Vec<u8> {
@@ -5619,7 +5860,10 @@ impl Restored {
 /// about to be overwritten are looked at. A change nobody reported, to a
 /// file the two states agree on, then stays as it is on disk.
 pub fn restore_to(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
-  let done = restore_to_now(store, ws, target, author, look)?;
+  let aside = SetAside::hold();
+  let done = restore_to_now(store, ws, target, author, look);
+  drop(aside);
+  let done = done?;
   // The state it went to may hold what the rules leave out now and Git does not track.
   doubt_rules(ws);
   Ok(done)
@@ -5685,6 +5929,22 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       stands_on.insert(parent);
       at = parent;
     }
+    // Where the workspace stands is below the floor itself, after a reset down past what a sync
+    // brought: a state has to have the floor behind it, and standing on the commit the reset went
+    // to is not enough (sixtieth round: a state from before the last sync, on that commit too,
+    // was gone back to, and its files undid the other writer's push the sync had brought).
+    let mut below_floor = false;
+    if let Some(floor) = floor.filter(|floor| !stands_on.contains(floor)) {
+      let mut down = Commit::parents_of(store, &floor)?.first().copied();
+      for _ in 0..65536 {
+        let Some(id) = down else { break };
+        if id == base {
+          below_floor = true;
+          break;
+        }
+        down = Commit::parents_of(store, &id)?.first().copied();
+      }
+    }
     if let Some(floor) = floor.filter(|floor| !stands_on.contains(floor)) {
       all_made = false;
       if !made.contains(hex(&at).as_str()) && at != base {
@@ -5731,8 +5991,11 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         passed.clear();
         break;
       };
+      if Some(id) == floor {
+        below_floor = false;
+      }
       if stands_on.contains(&id) {
-        within = true;
+        within = !(below_floor && id == base);
         break;
       }
       all_own &= own.contains(hex(&id).as_str());
@@ -6404,6 +6667,7 @@ fn restore_noted_as(
     let mut restless = false;
     let mut times = 0;
     let mut last_kept: Option<Id> = None;
+    let mut last_kept_entry: Option<Entry> = None;
     while let Some((at, kept)) = saved.take() {
       // Named before it is written over: a kill after leaves it kept, and said.
       let on = done.kept.or(went_from).or(ws.head);
@@ -6419,6 +6683,7 @@ fn restore_noted_as(
       name_kept_in_note(&note_file, &id)?;
       done.kept = Some(id);
       last_kept = Some(kept.id);
+      last_kept_entry = Some(kept);
       if at != path {
         break;
       }
@@ -6456,8 +6721,14 @@ fn restore_noted_as(
       ways.forget();
       continue;
     }
+    // What the last look saw at the path: what is set aside from it is kept where it is not that.
+    let looked = last_kept_entry.or_else(|| index.get(&path).map(|known| known.entry));
     // The last look at this file done, and nothing written over it yet.
     crate::limits::pause_at("restore-placing");
+    // Whether the file held open is still as it was looked at, all of it: then what the swap sets
+    // aside, if it is that file and nothing more reached it, need not be read again.
+    let still = held.as_ref().is_some_and(|file| moment_of(file) == mark);
+    let mut displaced: Vec<(PathBuf, PathBuf)> = Vec::new();
     match entry {
       Some(entry) => {
         // As the file was when it was recorded, where the rules of line endings would write it otherwise.
@@ -6469,7 +6740,13 @@ fn restore_noted_as(
         // it was, and the rest are written: what was there before is kept, and the restore says
         // which it could not write and where the rest went (fifty-first round: it stopped at the
         // first, and named the state kept of the files it had written over nowhere).
-        match place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways) {
+        let (result, aside) = if resuming {
+          (place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways), Vec::new())
+        } else {
+          swapping(|| place_as(store, &ws.root, &path, entry, &mut eols, written, &mut ways))
+        };
+        displaced = aside;
+        match result {
           Ok(indexed) => {
             placed.add(path.clone(), indexed);
             done.written += 1;
@@ -6495,7 +6772,16 @@ fn restore_noted_as(
         let made_way = written.iter().any(|w| w.starts_with(&under))
           && link_on_the_way(&ws.root, &path).is_none()
           && std::fs::symlink_metadata(ws.root.join(to_path(&path))).is_ok_and(|meta| meta.is_dir());
-        if made_way || unplace(&ws.root, &path) {
+        let removed = if made_way {
+          true
+        } else if resuming {
+          unplace(&ws.root, &path)
+        } else {
+          let (removed, aside) = unplace_setting_aside(&ws.root, &path);
+          displaced.extend(aside.map(|aside| (ws.root.join(to_path(&path)), aside)));
+          removed
+        };
+        if removed {
           done.removed += 1;
         } else {
           stuck.push(String::from_utf8_lossy(&path).into_owned());
@@ -6503,10 +6789,38 @@ fn restore_noted_as(
         }
       }
     }
+    // What stood at the path, or where one of its directories is, when the restore put its own in
+    // place: one that is not what the last look saw was put there since, and is kept.
+    for (at, aside) in displaced {
+      let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_bytes().to_vec();
+      if rel != path && links_kept.contains(&rel) {
+        let _ = std::fs::remove_file(&aside);
+        continue;
+      }
+      let (seen, open) = if rel == path {
+        (looked, held.as_ref().filter(|_| still).map(|file| (file, mark)))
+      } else {
+        (index.get(&rel).map(|known| known.entry), None)
+      };
+      if let Some(found) = set_aside_kept(store, &aside, seen, open)? {
+        let on = done.kept.or(went_from).or(ws.head);
+        let rest = rest_of(author, "what was put at a path while a restore wrote there, after it was last looked at");
+        let kept = Commit { parents: on.into_iter().collect(), rest, changes: vec![(rel.clone(), Some(found))] }.store(store)?;
+        root_of(store, &kept)?;
+        store.durable()?;
+        ws.log("snapshot", &kept)?;
+        ws.sync_log()?;
+        name_kept_in_note(&note_file, &kept)?;
+        done.kept = Some(kept);
+        if rel == path {
+          last_kept = Some(found.id);
+        }
+      }
+    }
     // What reached the file after the last look, in the file it held as it was written over.
     if !left_as_was.contains(&path)
       && let Some(file) = held
-      && moment_of(&file).is_some_and(|now| Some(now) != mark)
+      && moment_of(&file).is_some_and(|now| !(still && mark.is_some_and(|mark| same_but_renamed(now, mark))))
       && let Some(bytes) = read_held(&file)
     {
       let id = object_id(Kind::Blob, &bytes);
@@ -8283,19 +8597,34 @@ pub fn held_open(root: &Path, path: &[u8]) -> Option<std::fs::File> {
   file.metadata().is_ok_and(|meta| meta.is_file()).then_some(file)
 }
 
-/// When a file held open was last written to, and how long it is.
-pub fn moment_of(file: &std::fs::File) -> Option<(u64, i64, i64)> {
+/// How long a file held open is, when it was last written to, when it last changed in any way,
+/// and its mode: all of what the file system says of a change (sixtieth round: a write with its
+/// time put back, and a `chmod`, were not seen).
+pub type Moment = (u64, i64, i64, i64, i64, u32, (u64, u64));
+
+/// A file's `Moment`, as it stands open.
+pub fn moment_of(file: &std::fs::File) -> Option<Moment> {
+  file.metadata().ok().map(|meta| moment_in(&meta))
+}
+
+/// The same but for when the file last changed in any way, which a rename of it changes: the
+/// look before the rename compares that too.
+pub fn same_but_renamed(a: Moment, b: Moment) -> bool {
+  (a.0, a.1, a.2, a.5, a.6) == (b.0, b.1, b.2, b.5, b.6)
+}
+
+fn moment_in(meta: &std::fs::Metadata) -> Moment {
   use std::os::unix::fs::MetadataExt;
-  file.metadata().ok().map(|meta| (meta.len(), meta.mtime(), meta.mtime_nsec()))
+  (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.mode(), (meta.dev(), meta.ino()))
 }
 
 /// What a file held open has, where it is no longer the file at its path (written over by a
 /// rename, or removed) and was written to since `mark`: what reached it after it was last looked
 /// at, which is on disk nowhere else.
-pub fn written_late(root: &Path, path: &[u8], file: &std::fs::File, mark: Option<(u64, i64, i64)>) -> Option<(u32, Vec<u8>)> {
+pub fn written_late(root: &Path, path: &[u8], file: &std::fs::File, mark: Option<Moment>) -> Option<(u32, Vec<u8>)> {
   use std::os::unix::fs::MetadataExt;
   let now = file.metadata().ok()?;
-  if Some((now.len(), now.mtime(), now.mtime_nsec())) == mark {
+  if mark.is_some_and(|mark| same_but_renamed(moment_in(&now), mark)) {
     return None;
   }
   let there = std::fs::symlink_metadata(root.join(to_path(path))).ok();
@@ -8312,6 +8641,17 @@ pub fn keep_late(store: &mut Store, ws: &Workspace, author: &str, on: Option<Id>
   let id = store.put(Kind::Blob, bytes, None)?;
   let rest = rest_of(author, "what was written to a file after it was last looked at, while a command wrote over it");
   let kept = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.to_vec(), Some(Entry { mode, id }))] }.store(store)?;
+  root_of(store, &kept)?;
+  store.durable()?;
+  ws.log("snapshot", &kept)?;
+  ws.sync_log()?;
+  Ok(kept)
+}
+
+/// `keep_late`, of what was set aside from a path and stored already.
+pub fn keep_found(store: &mut Store, ws: &Workspace, author: &str, on: Option<Id>, path: &[u8], found: Entry) -> Result<Id> {
+  let rest = rest_of(author, "what was put at a path after it was last looked at, while a command wrote there");
+  let kept = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.to_vec(), Some(found))] }.store(store)?;
   root_of(store, &kept)?;
   store.durable()?;
   ws.log("snapshot", &kept)?;
@@ -8492,13 +8832,69 @@ fn index_ahead_entries(changes: &[(Vec<u8>, Option<Entry>)]) -> String {
 
 /// Write these entries to their paths, without the workspace taking them as
 /// what it is on: the files then differ from its commit by exactly this.
-pub fn write_entries(store: &mut Store, ws: &Workspace, entries: &[(Vec<u8>, Entry)]) -> Result<()> {
+/// Write these files of the index, each swapped in: what is taken out of a path and is not what
+/// `looked` says was there when the command looked is kept as a state, and named.
+pub fn write_entries(
+  store: &mut Store,
+  ws: &Workspace,
+  entries: &[(Vec<u8>, Entry)],
+  looked: impl Fn(&[u8]) -> Option<Entry>,
+  command: &str,
+) -> Result<()> {
   let mut eols = Eols::of_worktree(&ws.root);
   let mut ways = Ways::default();
+  let mut late = Late::default();
+  let _aside = SetAside::hold();
   for (path, entry) in entries {
-    place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?;
+    crate::limits::pause_at("git-move-placing");
+    let (written, displaced) = swapping(|| place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways));
+    late.keep(store, ws, displaced, &looked)?;
+    written?;
   }
+  late.say(command);
   Ok(())
+}
+
+/// What a command that writes over files took out of their paths after it last looked at them:
+/// the paths, and the state that keeps it.
+#[derive(Default)]
+struct Late {
+  paths: Vec<String>,
+  kept: Option<Id>,
+}
+
+impl Late {
+  /// Keep each of `displaced` that is not what was looked at there, on the last state kept.
+  fn keep(
+    &mut self,
+    store: &mut Store,
+    ws: &Workspace,
+    displaced: Vec<(PathBuf, PathBuf)>,
+    looked: impl Fn(&[u8]) -> Option<Entry>,
+  ) -> Result<()> {
+    for (at, aside) in displaced {
+      let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_encoded_bytes().to_vec();
+      if let Some(found) = set_aside_kept(store, &aside, looked(&rel), None)? {
+        self.kept = Some(keep_found(store, ws, crate::AUTHOR, self.kept.or(ws.head), &rel, found)?);
+        let said = String::from_utf8_lossy(&rel).into_owned();
+        if !self.paths.contains(&said) {
+          self.paths.push(said);
+        }
+      }
+    }
+    Ok(())
+  }
+
+  fn say(&self, command: &str) {
+    if let Some(state) = self.kept {
+      eprintln!(
+        "nv: written to while `nv git {command}` wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+        self.paths.join(", "),
+        &hex(&state)[..12],
+        &hex(&state)[..12]
+      );
+    }
+  }
 }
 
 /// Move the workspace to another commit. Refused, with nothing touched, if
@@ -8739,6 +9135,9 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
   let mut ways = Ways::default();
   // What `nv git` staged over the index, read when a file gone from disk is first removed.
   let mut gits_index: Option<crate::gitcli::Staged> = None;
+  // What a swap took out of a path, and the state that keeps what was not looked at.
+  let (mut displaced, mut late) = (Vec::new(), Late::default());
+  let _aside = SetAside::hold();
   for (path, was, becomes) in order {
     let after = match becomes {
       Becomes::File(entry) => Some((entry.mode, entry.id)),
@@ -8775,6 +9174,10 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         kept.push(String::from_utf8_lossy(path).into_owned());
       }
     }
+    // The look at what is on disk done, and nothing written over it yet.
+    if write {
+      crate::limits::pause_at("git-move-placing");
+    }
     match becomes {
       Becomes::Gone => {
         if write {
@@ -8788,8 +9191,11 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
           };
           if in_gits_index && std::fs::symlink_metadata(ws.root.join(to_path(path))).is_err() {
             unplace_left(&ws.root, path);
-          } else {
+          } else if resuming {
             unplace(&ws.root, path);
+          } else {
+            let (_, aside) = unplace_setting_aside(&ws.root, path);
+            displaced.extend(aside.map(|aside| (ws.root.join(to_path(path)), aside)));
           }
           ways.forget();
         }
@@ -8798,7 +9204,13 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
         }
       }
       Becomes::File(entry) if write => {
-        let written = place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?;
+        let written = if resuming {
+          place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?
+        } else {
+          let (written, aside) = swapping(|| place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways));
+          displaced.extend(aside);
+          written?
+        };
         if !planned.keep_index {
           placed.add(path.clone(), written);
         }
@@ -8826,10 +9238,17 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       }
       Becomes::Bytes(_) | Becomes::Untracked | Becomes::Kept(_) => {}
     }
+    // What was put at the path after the move looked at it, swapped out as the move's file went
+    // in: kept as a state where it is not what was looked at (sixtieth round: a line appended, or
+    // a file saved by renaming another over it, in that window was in no state).
+    let looked =
+      |rel: &[u8]| if rel == path.as_slice() { was.map(|(mode, id)| Entry { mode, id }) } else { index.get(rel).map(|known| known.entry) };
+    late.keep(store, ws, std::mem::take(&mut displaced), looked)?;
     if write {
       crate::limits::die_at("git-move-file");
     }
   }
+  late.say(&planned.command);
   if !kept.is_empty() {
     eprintln!("nv: changed since the {} was cut short, and left as they are: {}", planned.command, kept.join(", "));
   }
@@ -9495,8 +9914,6 @@ fn made_since_looked(ws: &Workspace, to: &Path, since: std::time::SystemTime) ->
 /// sharing its blocks until either side writes.
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
   let opened = Workspace::open(from)?;
-  // Files half written by a command cut short are neither state: not copied as either.
-  interrupted(&opened)?;
   if to.exists() {
     // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
     // something else, and is said as that (thirtieth round: it was said to be what a killed fork
@@ -9597,6 +10014,10 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     crate::limits::pause_at("fork-opened");
     let _lock = lock(from)?;
     let now = Workspace::open(from)?;
+    // Files half written by a command cut short are neither state: not copied as either. Looked
+    // for once the workspace is the fork's: a command still at work is not one cut short
+    // (sixtieth round: a fork during a restore said the restore was cut short).
+    interrupted(&now)?;
     let head = now.head;
     // Before the look, and a second earlier: the file system's clock may lag the one asked here.
     let looked_at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);

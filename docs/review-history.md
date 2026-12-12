@@ -6880,3 +6880,71 @@ server, on a local server.
 Counted towards three clean rounds: not this one. Work was lost between writers who took the
 ref's commits in with a reset or with Git's own pull, and by a restore or sync under a writer
 that kept writing.
+
+## The sixtieth round
+
+Kept to the safe range, on f93550f, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Many writers on a local server**, against a model of the lines each writer added: 247
+  seeds and 1,267 writers, about 107,000 commands, 2,234 kills (and 300 just after the server
+  answered, 415 dropped connections), 10,353 pushes and 5,883 syncs; and 23 seeds of 4 to 6
+  writers at once (51,745 commands, 1,533 kills).
+  - **Work lost inside the range.** A branch made at the ref's commits (`nv git switch -c t
+    origin/main` after a fetch, `checkout -b t origin/main`, or a branch of another workspace of
+    the store) took them for this workspace's own: a rebuild, an amend of the other's commit, or
+    a restore of a state recorded there put a line the other had since removed back on the ref.
+    Such a branch is refused as the resets and merges of the fifty-ninth round are
+    (`a_branch_made_at_the_refs_commits_is_not_taken_for_this_workspaces_own`).
+  - **Work lost inside the range.** After `nv git reset --hard HEAD~3` (or `--soft`) to below
+    another writer's push, `nv restore` to a state from before the last sync went ahead, and the
+    next push put back what the other had removed. The rule is now held below the place the
+    workspace last caught up, wherever the head is
+    (`a_state_from_before_the_last_sync_is_not_gone_to_after_a_reset_below_it`).
+  - `nv restore` and `nv rebuild` went ahead inside an `nv git merge` that stopped, and the
+    merge was then finished with the same commit as both parents. They wait for it, as sync and
+    push do (`restore_and_rebuild_wait_for_a_stopped_merge`).
+  - After `restore before-sync`, a commit the sync brought is not found by its Git id: written
+    down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory: 76 seeds and 20,019 steps, 8,056 nv and
+  5,850 Git commands, 919 races of a Git command with an nv one, about 250 kills, 1,001
+  comparisons.
+  - **A wrong commit published.** A sync whose ref changed a file marked `assume-unchanged` or
+    `skip-worktree`, holding an edit Git does not see, merged the edit, took the flag off, and
+    the next `nv commit`, made for another file, published the edit. The sync is refused with
+    nothing touched, as `git pull` is, and a sync keeps the flags on the files it writes
+    (`beside_git_a_sync_over_an_edit_git_is_told_to_leave_is_refused`).
+  - With `ident` or a smudge filter a sync writes markers into a file the workspace never
+    changed, and in a sparse checkout it widens the cone with a false message: written down in
+    `TODO.md`, with four minor ones.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 767 seeds and
+  516,087 commands, 18,577 kills, 41,864 restores and 28,800 checkouts.
+  - **Work lost inside the range.** What was put at a path between a restore's or a sync's last
+    look and its rename (a file saved as editors save it, a file made where there was none, a
+    link, a change of mode, a rewrite that kept the size and put the time back) was taken away
+    by the rename and in no state: 8 of about 700 lines over 20 restores, 34 of 8,788 over 40
+    syncs. Each file is now exchanged with what is at the path (`renameat2` with
+    `RENAME_EXCHANGE`), and what comes out is kept where it is not what was looked at
+    (`a_file_put_in_place_after_the_last_look_and_before_the_restore_writes_is_kept`,
+    `a_file_renamed_over_the_path_while_a_sync_writes_is_kept`; restoring 2,000 files took
+    396.9 ms before and 400.2 ms after). A file system that cannot exchange two names keeps the
+    loss: written down in `limitations.md`.
+  - **Work lost inside the range.** `nv git reset --hard`, `nv git restore <path>` and
+    `nv git checkout -- <path>`, with no Git beside them, recorded a file and then wrote over
+    what reached it after that: 39 to 56 lines over 20 runs of each. They exchange their files
+    in the same way (`a_write_after_nv_git_looked_and_before_it_writes_is_kept`).
+  - The state those commands keep of what was on disk had the edits and not the removals, so
+    going to it brought removed files back. It has the removals too
+    (`the_state_kept_before_nv_git_discards_has_the_removals_too`).
+  - `nv fork` started while a restore was at work said the restore was cut short. It waits for
+    the workspace and looks then (`a_fork_waits_for_a_restore_at_work`).
+  - A checkout of a shared store failed once on a directory of shared copies another checkout
+    made at the same moment (`a_shared_copys_directory_made_by_another_meanwhile_is_written_into`).
+- **The server, given its address and nothing else**: about 13,000 requests to about 220
+  repositories. Nothing lost and no repository reaching another's. A union push of paths 500
+  directories deep holds the server for 13 s, and sent four times at once for 50 s: written
+  down in `TODO.md`.
+
+Counted towards three clean rounds: not this one. Work was lost by a branch made at the ref's
+commits, by a restore after a reset below another's push, and by restores, syncs and `nv git`
+commands under a writer that saved by renaming.

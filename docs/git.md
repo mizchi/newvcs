@@ -958,7 +958,13 @@ admission and it is paid once; `--undo` takes 10 ms.
 Not done here: a Git worktree or submodule (`.git` as a file) is not
 recognised. A file marked `skip-worktree` or `assume-unchanged` that nv
 recorded an edit of stops `nv commit`, which names it (Git would not
-commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
+commit it, and nv does not leave it out unsaid), and a sync whose ref
+changed such a file while it holds an edit Git does not see is refused
+with nothing touched, as Git's `pull` is (sixtieth round: the sync
+merged the edit, took the flag off, and the next commit, made for another
+file, published the edit). A sync keeps the two flags on the files it writes; one killed between
+writing Git's index and setting them again leaves the flags off, which
+`git ls-files -v` shows. Files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` and `nv pending` do not

@@ -4587,6 +4587,149 @@ fn a_write_after_the_last_look_and_before_the_restore_writes_is_kept() {
   assert!(found, "the late write is in no state: {log}");
 }
 
+/// Sixtieth round: holding the file open keeps only what is written into that file. A writer that
+/// saves as editors do (a new file renamed over the path), one that makes a file where there was
+/// none, one that puts a link where the file was, and one that only marks it executable, after the
+/// restore's last look and before it writes: each was on disk no more and in no state. The restore
+/// now swaps its file in, and keeps what it took out where that is not what it looked at.
+#[test]
+fn a_file_put_in_place_after_the_last_look_and_before_the_restore_writes_is_kept() {
+  for (name, setup, write, kept) in [
+    ("renamed", "echo a2 > a.txt", "echo LATE > tmp.x && mv tmp.x a.txt", "a.txt:LATE"),
+    ("made", "rm a.txt", "echo LATE > a.txt", "a.txt:LATE"),
+    ("removed-then-made", "echo a2 > a.txt", "rm a.txt && echo LATE > a.txt", "a.txt:LATE"),
+    ("linked", "echo a2 > a.txt", "rm a.txt && ln -s LATE a.txt", "a.txt->LATE"),
+    ("executable", "echo a2 > a.txt", "chmod +x a.txt", "a.txt:x"),
+    // Written into, its size and the time it was written put back: only the time the file system
+    // says it last changed tells, and the exchange changes that too.
+    ("same-size-and-time", "echo a2 > a.txt", "touch -r a.txt ../ref-same && echo XY > a.txt && touch -r ../ref-same a.txt", "a.txt:XY"),
+    (
+      "gone-then-made",
+      "echo b > b.txt && $NV snapshot . >/dev/null && rm b.txt && $NV snapshot . >/dev/null && echo b > b.txt",
+      "rm b.txt && echo LATE > b.txt",
+      "b.txt:LATE",
+    ),
+  ] {
+    let dir = workspace(&format!("restore-late-{name}"));
+    ok(&dir, &format!("{setup} && $NV snapshot . >/dev/null"));
+    // Back to the commit, which `b.txt` is not in for the last case.
+    ok(&dir, &format!("(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base >/dev/null 2>&1) & sleep 1 && {write} && wait"));
+    let log = ok(&dir, "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -6");
+    let (file, what) = kept.split_once([':', '-']).unwrap();
+    let found = log.lines().any(|id| {
+      let look = match what {
+        ">LATE" => format!("readlink ../late-{id}/{file}"),
+        "x" => format!("test -x ../late-{id}/{file} && echo x"),
+        _ => format!("cat ../late-{id}/{file}"),
+      };
+      let (_, said) = code_of(&dir, &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && {look}; rm -rf ../late-{id}"));
+      said.trim() == what.trim_start_matches('>')
+    });
+    assert!(found, "{name}: the late write is in no state: {log}");
+  }
+}
+
+/// Sixtieth round: `nv git reset --hard`, `nv git restore <path>` and `nv git checkout -- <path>`
+/// (no Git beside them) record a file before they write over it, but not what reaches it after
+/// that look: a line appended, or a file saved as editors save, was on disk no more and in no
+/// state. They now swap their file in, and keep what comes out where it is not what they looked at.
+#[test]
+fn a_write_after_nv_git_looked_and_before_it_writes_is_kept() {
+  for command in ["reset -q --hard HEAD", "restore a.txt", "checkout -q -- a.txt"] {
+    for (name, write) in [("appended", "echo LATE >> a.txt"), ("renamed", "echo LATE > tmp.x && mv tmp.x a.txt")] {
+      let dir = workspace(&format!("git-late-{}-{name}", command.split(' ').next().unwrap()));
+      let _ = std::fs::remove_dir_all(dir.parent().unwrap().join("late"));
+      ok(&dir, "echo a2 > a.txt");
+      ok(&dir, &format!("(NV_NO_WATCH=1 NV_PAUSE_AT=git-move-placing $NV git {command} >/dev/null 2>&1) & sleep 1 && {write} && wait"));
+      assert_eq!(ok(&dir, "cat a.txt"), "a1", "{command} {name}");
+      let log = ok(&dir, "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -6");
+      let found = log.lines().any(|id| {
+        let (_, said) = code_of(
+          &dir,
+          &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && cat ../late-{id}/a.txt; rm -rf ../late-{id}"),
+        );
+        said.contains("LATE")
+      });
+      assert!(found, "{command} {name}: the late write is in no state: {log}");
+    }
+  }
+}
+
+/// Sixtieth round: `nv restore` and `nv rebuild` went ahead while `nv git merge` was stopped on a
+/// conflict, as `nv commit`, `nv sync` and `nv push` do not: the restore put a state's files
+/// under a merge still to be concluded, whose commit then took them for the merge's.
+#[test]
+fn restore_and_rebuild_wait_for_a_stopped_merge() {
+  let dir = workspace("restore-in-stopped-merge");
+  ok(
+    &dir,
+    "$NV git switch -q -c t && echo T > a.txt && $NV git commit -qam t && $NV git switch -q main && echo M > a.txt && $NV git commit -qam m",
+  );
+  let (code, _) = code_of(&dir, "$NV git merge -q --no-edit t");
+  assert_eq!(code, 1);
+  let before = ok(&dir, "cat a.txt");
+  for command in ["$NV restore . base", "$NV rebuild . HEAD squashed"] {
+    let (code, said) = code_of(&dir, command);
+    assert_ne!(code, 0, "{command}: {said}");
+    assert!(said.contains("`nv git merge` stopped"), "{command}: {said}");
+    assert_eq!(ok(&dir, "cat a.txt"), before, "{command}");
+  }
+}
+
+/// Sixtieth round: two commands of workspaces that share a store, each writing the first file of
+/// a directory of the store's shared copies, met: the one whose write found no directory found it
+/// there when it looked, made by the other, and gave up (`nv restore` exit 1, the file not
+/// written). A directory made by someone else meanwhile is one to write into.
+#[test]
+fn a_shared_copys_directory_made_by_another_meanwhile_is_written_into() {
+  let dir = workspace("shared-copy-dir-race");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null && rm -rf .nv/store/files");
+  let (code, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=shared-copy-missing $NV restore . base > ../race.out 2>&1; echo \"exit $?\" >> ../race.out) & sleep 1 && for i in $(seq 0 255); do mkdir -p .nv/store/files/$(printf %02x $i); done; wait; cat ../race.out",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("exit 0"), "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1", "{said}");
+}
+
+/// Sixtieth round: a fork made while a restore (or a sync) was writing in the workspace said
+/// the restore had been cut short, and made nothing: it looked for what a command cut short
+/// leaves before it waited for the workspace, while the restore was still at work. It waits,
+/// and is then of the state the restore went to.
+#[test]
+fn a_fork_waits_for_a_restore_at_work() {
+  let dir = workspace("fork-waits-for-restore");
+  let _ = std::fs::remove_dir_all(dir.parent().unwrap().join("fork-waits-for-restore-f"));
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let (code, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base >/dev/null 2>&1 &) ; sleep 1 && $NV fork . ../fork-waits-for-restore-f",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("forked"), "{said}");
+  assert_eq!(ok(&dir, "cat ../fork-waits-for-restore-f/a.txt"), "a1");
+  let _ = std::fs::remove_dir_all(dir.parent().unwrap().join("fork-waits-for-restore-f"));
+}
+
+/// Sixtieth round: the state `nv git reset --hard`, `nv git checkout -- .` and `nv git restore .`
+/// keep of what was on disk before them had the edits and not the removals: going back to it
+/// brought back files that had been removed.
+#[test]
+fn the_state_kept_before_nv_git_discards_has_the_removals_too() {
+  for command in ["reset -q --hard", "checkout -q -- .", "restore ."] {
+    let dir = workspace(&format!("kept-removals-{}", command.split(' ').next().unwrap()));
+    ok(&dir, "echo EDIT > a.txt && rm b.txt && rm -r d");
+    ok(&dir, &format!("$NV git {command}"));
+    assert_eq!(ok(&dir, "cat b.txt d/x.txt"), "b1\nx1", "{command}");
+    let kept = ok(&dir, "$NV log . | tail -1 | awk '{print $NF}'");
+    ok(&dir, &format!("$NV restore . {kept} >/dev/null"));
+    assert_eq!(ok(&dir, "cat a.txt"), "EDIT", "{command}");
+    let (code, _) = code_of(&dir, "test -e b.txt || test -e d/x.txt");
+    assert_ne!(code, 0, "{command}: the state kept brought back what had been removed");
+  }
+}
+
 /// Fifty-ninth round: after the workspace a fork was made from appended many snapshots, `nv
 /// verify` of the fork's store rewrote its sorted tables (`git.idx`, `objects.idx`, `roots.idx`),
 /// where `status`, `log` and the other looks left it as it was. Verifying is looking.

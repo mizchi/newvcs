@@ -143,6 +143,14 @@ the safe range's refusal after a raw `git commit`, `nv verify` writing a store's
 the server, a union-merged push sent eight times at once landing eight times. Those are fixed;
 the server's limits on what one value may hold (32 MiB of events, notes and signed copies over a
 few megabytes) are written down, and the fifty-ninth is not counted as clean.
+The sixtieth lost work three ways. Between writers, a branch made at the ref's commits
+(`nv git switch -c t origin/main`) still took them for the workspace's own, and a restore to a
+state from before the last sync went ahead after a reset below another's push; either way a later
+push took back what the other had removed. And a restore, a sync and `nv git reset --hard` with no
+Git beside it took away what a writer put at a path between their look and their rename: a file
+saved as editors save, a file made, a link, a change of mode. Beside Git, a sync merged an edit
+Git was told to leave alone and took the flag off, so the next commit published it. All are
+fixed, files are now exchanged with what is at the path, and the sixtieth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
