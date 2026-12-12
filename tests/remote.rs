@@ -10820,3 +10820,49 @@ fn a_commit_made_again_takes_back_its_line_when_another_workspace_on_the_store_p
   assert!(!ref_has.contains(&"A0"), "the line taken back is still on the ref: {said}");
   assert!(ref_has.contains(&"C1") && ref_has.contains(&"A1"), "{said}");
 }
+
+/// Fifty-sixth round: two commits of this workspace's own put on another writer's commit that
+/// changes a file the first of them changes: `nv pending` said of the last, which changes nothing
+/// of the other writer's, that its message was written before it was put on top of that commit.
+/// It is said of the commit whose files the other writer changed.
+#[test]
+fn the_note_of_a_message_written_on_another_base_is_under_the_commit_it_is_of() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-moved-note-per-commit");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/moved-note-per-commit-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main seed && printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n' > seed/a.txt && $NV commit seed first >/dev/null && $NV remote seed $URL main >/dev/null && $NV push seed >/dev/null \
+     && $NV clone $URL main a >/dev/null && $NV clone $URL main b >/dev/null \
+     && sed -i 's/^2$/2\\nA/' a/a.txt && $NV commit a 'A edits a' >/dev/null && echo x > a/new.txt && $NV commit a 'A adds new' >/dev/null \
+     && sed -i 's/^7$/7\\nB/' b/a.txt && $NV commit b 'B edits a' >/dev/null && $NV push b >/dev/null && $NV sync a",
+  );
+  assert_eq!(code, 0, "{said}");
+  let said = run("$NV pending a").1;
+  let note = said.find("its message was written before it was put on top of: B edits a").unwrap_or_else(|| panic!("{said}"));
+  let (edits, adds) = (said.find("A edits a").unwrap(), said.find("A adds new").unwrap());
+  assert!(edits < note && note < adds, "under `A edits a`: {said}");
+  assert_eq!(said.matches("written before it was put on top of").count(), 1, "{said}");
+}

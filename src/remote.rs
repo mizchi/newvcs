@@ -454,6 +454,9 @@ const UNPACK_RATIO: usize = 32;
 const PUSH_COMMITS_MAX: usize = 4096;
 /// How many paths a server takes changed in one push, over all its commits (`PUSH_PATHS_MAX`).
 const PUSH_PATHS_MAX: usize = 100_000;
+/// How many parts of paths a server takes in one push, over all its commits: each path's
+/// file name and each directory on its way (`PUSH_PARTS_MAX`): what reading a path costs it.
+const PUSH_PARTS_MAX: usize = 1_000_000;
 /// How many bytes of commits, framed, history sent ahead of a push puts in one: half of what a
 /// server takes in one body (`PUSH_BODY_MAX`), the rest for what goes with them, and what does
 /// not fit there goes by itself (`push_body`). A commit says up to a megabyte (`COMMIT_SAID_MAX`,
@@ -462,16 +465,19 @@ const PUSH_PATHS_MAX: usize = 100_000;
 const PUSH_COMMIT_BYTES_MAX: usize = PUSH_BODY_MAX / 2;
 
 /// How many of `commits`, in the order given, go in one push: at least `whole` of them, and then as
-/// many as a server takes in one push, by their number, by the paths they change and by their
-/// bytes.
+/// many as a server takes in one push, by their number, by the paths they change, by the parts of
+/// those paths and by their bytes.
 fn within_a_push<'a>(commits: impl Iterator<Item = &'a Commit>, whole: usize) -> usize {
-  let (mut taken, mut paths, mut bytes) = (0, 0, 0);
+  let (mut taken, mut paths, mut parts, mut bytes) = (0, 0, 0, 0);
   for commit in commits {
     let (more, heavier) = (paths + commit.changes.len(), bytes + 4 + commit.encoded_len());
-    if taken >= whole && (taken + 1 > PUSH_COMMITS_MAX || more > PUSH_PATHS_MAX || heavier > PUSH_COMMIT_BYTES_MAX) {
+    let deeper = parts + commit.changes.iter().map(|(path, _)| 1 + path.iter().filter(|&&b| b == b'/').count()).sum::<usize>();
+    if taken >= whole
+      && (taken + 1 > PUSH_COMMITS_MAX || more > PUSH_PATHS_MAX || deeper > PUSH_PARTS_MAX || heavier > PUSH_COMMIT_BYTES_MAX)
+    {
       break;
     }
-    (taken, paths, bytes) = (taken + 1, more, heavier);
+    (taken, paths, parts, bytes) = (taken + 1, more, deeper, heavier);
   }
   taken
 }
@@ -4697,15 +4703,19 @@ compared
   // message was written on another base, and what it says of what was there may not hold.
   if Some(base) != standing.base {
     let mut over: Vec<String> = Vec::new();
+    let mut moved: Vec<Id> = Vec::new();
     if Some(base) != Some(tip) {
       let mine = Commit::load(store, &base)?;
       // Its paths, and those of the commits of its own put on the tip below it, and those the sync
       // left out of them, which are theirs as well.
       let mut own_changes: Vec<Vec<u8>> = Vec::new();
+      // And each of them by itself, newest first: the note is of those whose files theirs change.
+      let mut own_commits: Vec<(Id, Vec<Vec<u8>>)> = Vec::new();
       let mut at_own = Some(base);
       while let Some(id) = at_own.filter(|id| *id != tip) {
         let c = Commit::load(store, &id)?;
         own_changes.extend(c.changes.iter().map(|(p, _)| p.clone()));
+        own_commits.push((id, c.changes.iter().map(|(p, _)| p.clone()).collect()));
         at_own = c.parents.first().copied();
       }
       let paths: std::collections::HashSet<&[u8]> =
@@ -4721,11 +4731,13 @@ compared
         at_mine = c.parents.first().copied();
         walked_mine += 1;
       }
+      let mut their_paths: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
       let mut at = Some(tip);
       let mut walked = 0;
       while let Some(id) = at.filter(|id| Some(*id) != common) {
         let theirs = Commit::load(store, &id)?;
         if !own_rests.contains(&theirs.rest) && theirs.changes.iter().any(|(p, _)| paths.contains(p.as_slice())) {
+          their_paths.extend(theirs.changes.iter().map(|(p, _)| p.clone()));
           let said = String::from_utf8_lossy(&theirs.rest).into_owned();
           over.push(said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string());
         }
@@ -4736,8 +4748,15 @@ compared
         }
       }
       over.reverse();
+      // The note is under each commit of its own whose files theirs change (fifty-sixth round: it
+      // was under the last, which changed none of them); where none does, as when what met is
+      // only what the sync held out, under the last.
+      moved = own_commits.iter().filter(|(_, paths)| paths.iter().any(|p| their_paths.contains(p))).map(|(id, _)| *id).rev().collect();
+      if moved.is_empty() && !over.is_empty() {
+        moved.push(base);
+      }
     }
-    workspace::set_moved(ws, (!over.is_empty()).then_some(base), &over)?;
+    workspace::set_moved(ws, if over.is_empty() { &[] } else { &moved }, &over)?;
     done.moved_under = over;
   }
   // What it wrote, on the disk before the workspace says it stands where the arrival went: the
@@ -4829,6 +4848,15 @@ mod tests {
     let long: Vec<_> = (0..40).map(|_| long.clone()).collect();
     assert_eq!(super::within_a_push(long.iter(), 0), 16);
     assert_eq!(super::within_a_push(long.iter(), 20), 20);
+    // And by the parts of their paths, the file's name and each directory on the way (fifty-sixth
+    // round: a push of deep paths cost the server its depth over again).
+    let deep = |paths: usize| crate::commit::Commit {
+      changes: (0..paths).map(|i| (format!("{}f{i}", "d/".repeat(99)).into_bytes(), None)).collect(),
+      ..commit(0)
+    };
+    let deep: Vec<_> = (0..4).map(|_| deep(4_000)).collect();
+    assert_eq!(super::within_a_push(deep.iter(), 0), 2);
+    assert_eq!(super::within_a_push(deep.iter(), 3), 3);
   }
 
   /// The server reads what a client compressed with the client's own decoder, at the same

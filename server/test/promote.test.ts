@@ -455,3 +455,102 @@ test("a ref with no commit is not put under a rule, and a rule that lands while 
   const refused = await pushing;
   assert.equal(refused.status, 403, await refused.clone().text());
 });
+
+test("a key taken back lets go of what it declared", async () => {
+  // Fifty-sixth round: a revoked worker's declaration held for its whole time, refusing everyone,
+  // and nobody could let it go but a key granted the label again.
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=86400`, { method: "POST", body: "src", key: t.worker })).status, 200);
+  assert.equal((await t.ask(`/o/r/keys/w1`, { method: "DELETE" })).status, 204);
+  assert.deepEqual((await body(await t.ask(`/o/r/scope/dev`))).held, []);
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: "src", key: w2 })).status, 200);
+  const events = ((await body(await t.ask("/o/r/events/all?after=0", { key: w2 }))).events as Json[]).filter((e) => e.kind === "released");
+  assert.deepEqual(events.map((e) => [e.by, e.paths]), [["w1", ["src"]]]);
+});
+
+test("a check asked again as it was is answered as it was, whatever the policy is now", async () => {
+  // Fifty-sixth round: a repeated check whose answer was lost got 409 "stale" while the policy was
+  // retired, and 200 once it was approved again.
+  const t = await team();
+  const n = (await body(await t.pin(t.dev[1]!))).candidate;
+  const first = await body(await t.check(n, "pass"));
+  assert.equal((await t.promote(n)).status, 200);
+  assert.equal((await t.ask(`/o/r/policy/${POLICY}`, { method: "DELETE" })).status, 204);
+  const again = await t.check(n, "pass");
+  assert.equal(again.status, 200, await again.clone().text());
+  const answer = await body(again);
+  assert.equal(answer.again, true);
+  assert.equal(answer.outcome, first.outcome);
+  // Not as it was: refused, as before.
+  assert.equal((await t.check(n, "fail")).status, 409);
+});
+
+test("a promotion takes no more than a push may: a candidate further ahead is refused, a nearer one lands", async () => {
+  // Fifty-sixth round: a promotion took in all a candidate had, one step of the repository holding
+  // every other request for as long as that took (42 s for 65,536 commits).
+  const t = await team();
+  let parent = idOf(t.dev[1]!);
+  let after = 2;
+  const pushed: Uint8Array[] = [];
+  for (const count of [4096, 1]) {
+    const commits: Uint8Array[] = [];
+    const contents: Uint8Array[] = [];
+    for (let i = 0; i < count; i++) {
+      const content = text(`m${pushed.length}\n`);
+      const c = commit(parent, [[`m/${pushed.length}`, content]], `more ${pushed.length}`);
+      commits.push(c);
+      contents.push(content);
+      pushed.push(c);
+      parent = idOf(c);
+    }
+    const r = await t.ask(`/o/r/push/dev?after=${after}&commits=${count}`, { method: "POST", body: frame(...commits, ...contents), key: t.worker });
+    assert.equal(r.status, 200, await r.clone().text());
+    after += count;
+  }
+  // 4,099 commits past main's tip (two on dev, then 4,097): more than a push carries.
+  const far = await t.pin(pushed[pushed.length - 1]!);
+  assert.equal(far.status, 413, await far.clone().text());
+  assert.match(String((await body(far)).error), /4,096 commits/);
+  // 4,096 past it: as much as a push, and it lands.
+  const near = (await body(await t.pin(pushed[4093]!))).candidate;
+  assert.equal((await t.check(near, "pass")).status, 200);
+  const promoted = await t.promote(near);
+  assert.equal(promoted.status, 200, await promoted.clone().text());
+  assert.equal(await t.tip("main"), hex(idOf(pushed[4093]!)));
+});
+
+test("a push has at most a million parts of paths, each name on the way counted, and is refused before it is read", async () => {
+  // Fifty-sixth round: 38,000 paths 400 deep, under every other bound, held the server 26 s.
+  const t = await team();
+  const content = text("deep\n");
+  const deep = (n: number) => commit(idOf(t.dev[1]!), Array.from({ length: n }, (_, i) => [`${"d/".repeat(399)}f${i}`, content] as [string, Uint8Array]), "deep");
+  const over = await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(deep(2_501), content), key: t.worker });
+  assert.equal(over.status, 413, await over.clone().text());
+  assert.match(String((await body(over)).error), /1,000,000 parts/);
+  const within = await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(deep(2_500), content), key: t.worker });
+  assert.equal(within.status, 200, await within.clone().text());
+});
+
+test("a commit sent to two refs and put on a newer tip on each is known by its id as both landings", async () => {
+  // Fifty-sixth round: asked by the id it was sent with, provenance named one of them, whichever.
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  const f = text("f\n");
+  const first = commit(idOf(t.base), [["f", f]], "feat");
+  assert.equal((await t.ask("/o/r/push/feat?after=0", { method: "POST", body: frame(first, f), key: w2 })).status, 200);
+  const x = text("x\n");
+  const sent = commit(idOf(t.base), [["x", x]], "x");
+  const onDev = (await body(await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(sent, x), key: w2 }))).commits as string[];
+  const onFeat = (await body(await t.ask("/o/r/push/feat?after=1", { method: "POST", body: frame(sent, x), key: w2 }))).commits as string[];
+  assert.notEqual(onDev[0], onFeat[0]);
+  for (let i = 0; i < 3; i++) {
+    const p = await body(await t.ask(`/o/r/provenance/${hex(idOf(sent))}`, { key: t.worker }));
+    assert.equal(p.ref, "dev", "the first landing, every time");
+    assert.deepEqual((p.landings as Json[]).map((l) => [l.ref, l.landed]), [["dev", onDev[0]], ["feat", onFeat[0]]]);
+  }
+  // Asked by where it landed, that landing, and the others beside it.
+  const byFeat = await body(await t.ask(`/o/r/provenance/${onFeat[0]}`, { key: t.worker }));
+  assert.equal(byFeat.ref, "feat");
+  assert.equal((byFeat.landings as Json[]).length, 2);
+});

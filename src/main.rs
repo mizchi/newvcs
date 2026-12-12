@@ -450,6 +450,11 @@ fn team(args: &[String]) -> Result<()> {
         found["seq"],
         s("by")
       );
+      // Sent to more than one ref, it landed on each: the others are said too.
+      for other in found["landings"].as_array().into_iter().flatten().filter(|l| l["landed"].as_str() != Some(&s("landed"))) {
+        let o = |name: &str| other[name].as_str().unwrap_or_default().to_string();
+        println!("also on `{}` as {} at position {}, pushed by {}", o("ref"), o("landed"), other["seq"], o("by"));
+      }
       if found["signed"].as_bool() == Some(true) {
         println!("its signature was made over the commit as it was submitted:\n{}", s("commit"));
       }
@@ -1477,7 +1482,7 @@ fn run(args: &[String]) -> Result<()> {
         for path in held.get(id).into_iter().flatten() {
           println!("       {path} (held out until it is settled)");
         }
-        if let Some((_, under)) = workspace::moved_under(&ws).filter(|(moved, _)| moved == id) {
+        if let Some((_, under)) = workspace::moved_under(&ws).filter(|(moved, _)| moved.contains(id)) {
           println!(
             "       its message was written before it was put on top of: {} (they change files it changes); what it says of them may not hold. Read it: `nv rebuild` writes it again, or, given the same message, keeps it and says no more of it; a push does not wait on it",
             under.join("; ")
@@ -2003,7 +2008,7 @@ fn run(args: &[String]) -> Result<()> {
       if done.history > 0 && !quiet {
         let n = done.history;
         println!(
-          "`{}` was given the {n} {} of history this workspace stands on first, which the server did not have (from Git, or from another repository): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole",
+          "`{}` was given the {n} {} of history this workspace stands on first, which the server did not have as they are (from Git, from another repository, or pushed before and put on a newer tip there): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole",
           ws.remote_ref.as_deref().unwrap_or("?"),
           if n == 1 { "commit" } else { "commits" }
         );

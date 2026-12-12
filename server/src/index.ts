@@ -92,7 +92,7 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
@@ -123,19 +123,6 @@ const OBJECT: Bounds = { ...BODY, max: 4 * 1024 ** 3 };
 const UNPACK_RATIO = 32;
 const unpackBound = (sent: number) => PACKED_MAX + UNPACK_RATIO * sent;
 
-/// How many commits one push carries at most. What a push makes the repository do while every
-/// other request of it waits, and what it holds meanwhile, grows with its commits (round 29: a push
-/// of 80,000 small commits, 15 MiB, held the repository for 20 s on `cf dev`, and made workerd
-/// hold 470 MB more where a deployed Worker has 128 MB). The client refuses to send more, and says
-/// how to make fewer.
-const PUSH_COMMITS_MAX = 4096;
-
-/// How many paths one push changes at most, over all its commits. The repository writes rows for
-/// each while every other request of it waits, and on `cf dev` every other request of the server
-/// (round 32: one commit of 300,000 paths held it 44.7 s). A tree of 91,497 files is one push; a
-/// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
-/// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
-const PUSH_PATHS_MAX = 100_000;
 
 /// How long a commit's header and message are at most (Git's own are a few kilobytes): every
 /// answer that hands the commit over carries it (round 32: a message of 30 MiB held the server
@@ -1486,6 +1473,16 @@ export default {
             changes += view.getUint32(at + 4 + said, true);
             if (changes > PUSH_PATHS_MAX) {
               return json({ error: `a push changes at most ${PUSH_PATHS_MAX.toLocaleString("en-US")} paths over all its commits: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
+            }
+          }
+          // And how many parts their paths have, each name on the way and the file's own, counted
+          // from the bytes before anything is decoded: reading a path costs its parts (fifty-sixth
+          // round: 38,000 paths 400 deep, under every other bound, held the server 26 s).
+          let parts = 0;
+          for (const bytes of all.slice(0, count)) {
+            parts += partsOf(bytes);
+            if (parts > PUSH_PARTS_MAX) {
+              return json({ error: `the paths of a push have at most ${PUSH_PARTS_MAX.toLocaleString("en-US")} parts over all its commits, counting each directory on the way and the file's name: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
             }
           }
           for (const bytes of all.slice(0, count)) {

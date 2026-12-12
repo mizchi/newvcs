@@ -57,7 +57,55 @@ export type Answer = { status: number; body: Record<string, unknown> };
 const refusal = (status: number, error: string): Answer => ({ status, body: { error } });
 /// The rule of a ref that only promotion moves.
 export const PROMOTED = "promoted";
+/// How many commits one push carries at most. What a push makes the repository do while every
+/// other request of it waits, and what it holds meanwhile, grows with its commits (round 29: a push
+/// of 80,000 small commits, 15 MiB, held the repository for 20 s on `cf dev`, and made workerd
+/// hold 470 MB more where a deployed Worker has 128 MB). The client refuses to send more, and says
+/// how to make fewer.
+export const PUSH_COMMITS_MAX = 4096;
+
+/// How many paths one push changes at most, over all its commits. The repository writes rows for
+/// each while every other request of it waits, and on `cf dev` every other request of the server
+/// (round 32: one commit of 300,000 paths held it 44.7 s). A tree of 91,497 files is one push; a
+/// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
+/// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
+export const PUSH_PATHS_MAX = 100_000;
+
+/// How many parts the paths of one push have at most, over all its commits: each directory on the
+/// way and the file's own name. Reading a path, and landing it, costs its parts; a push of 100,000
+/// paths ten deep is within it. The client sends history in pushes within it (`src/remote.rs`).
+export const PUSH_PARTS_MAX = 1_000_000;
+
+/// The parts of the paths a commit, as sent, changes, read from where each says how long it is:
+/// nothing decoded or checked, and a commit cut short counts what it has.
+export function partsOf(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const u32 = () => (at + 4 <= bytes.length ? view.getUint32((at += 4) - 4, true) : -1);
+  const parents = u32();
+  if (parents < 0) return 0;
+  at += 32 * parents;
+  const said = u32();
+  if (said < 0) return 0;
+  at += said;
+  let parts = 0;
+  for (let n = u32(); n > 0; n--) {
+    const length = u32();
+    if (length < 0 || at + length > bytes.length) return parts;
+    parts += 1;
+    for (let i = at; i < at + length; i++) if (bytes[i] === 0x2f) parts += 1;
+    at += length;
+    if (at >= bytes.length) return parts;
+    const kind = bytes[at]!;
+    at += kind === 0 ? 1 : 1 + 4 + 32;
+  }
+  return parts;
+}
+
 export const PROMOTED_ONLY = "moves only by promotion: push to another ref, and have a candidate of it pinned and promoted";
+/// Why a candidate is too far ahead to be promoted in one step, and what to do.
+const farther = (ref: string, commits: number, what = `${PUSH_COMMITS_MAX.toLocaleString("en-US")} commits`) =>
+  `a promotion takes what a push may, at most ${what}, and this candidate is ${commits.toLocaleString("en-US")} commits past \`${ref}\`'s tip: pin one nearer first`;
 export const promotedOnly = (ref: string) => `\`${ref}\` ${PROMOTED_ONLY}`;
 const unhexId = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
 /// The most bytes of what a supervisor says to a worker.
@@ -324,9 +372,20 @@ export class Repo extends DurableObject<Env> {
   }
 
   /// Whether there was a key under that label to take back.
+  /// What the label declared is let go with it, each with an event, as a release is (fifty-sixth
+  /// round: a declaration of a key taken back held for its whole time, and nobody could let it go).
   revoke(label: string): boolean {
     this.schema();
-    return this.ctx.storage.sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten > 0;
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten === 0) return false;
+      const held = sql.exec<{ ref: string; path: string }>("SELECT ref, path FROM scopes WHERE by = ? ORDER BY ref, path", label).toArray();
+      sql.exec("DELETE FROM scopes WHERE by = ?", label);
+      const byRef = new Map<string, string[]>();
+      for (const { ref, path } of held) byRef.set(ref, [...(byRef.get(ref) ?? []), path]);
+      for (const [ref, paths] of byRef) this.event("released", { ref, by: label, paths });
+      return true;
+    });
   }
 
   /// The labels, what each may do, and the hash its key is known by. Not the keys: nobody has
@@ -1530,6 +1589,8 @@ export class Repo extends DurableObject<Env> {
       if (to === null) return refusal(409, `${commit} is not on \`${source}\``);
       const from = this.seqOn(source, unhexId(expect));
       if (from === null || from >= to) return refusal(409, `${commit} is not ahead of \`${ref}\` on \`${source}\`: \`${ref}\`'s tip is not below it there`);
+      // A promotion is one step of the repository, as a push is, and takes no more than one.
+      if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(ref, to - from));
       const by = this.labelOf(asker);
       sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now());
       const candidate = sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").toArray()[0]!.id;
@@ -1561,13 +1622,15 @@ export class Repo extends DurableObject<Env> {
       const c = sql.exec<{ policy: string }>("SELECT policy FROM candidates WHERE id = ?", id).toArray()[0];
       if (!c) return refusal(404, "no such candidate");
       if (c.policy !== policy) return refusal(409, `the candidate is to be checked under the policy ${c.policy}, not ${policy}`);
-      const stale = this.staleness(id, c.policy);
-      if (stale) return refusal(409, stale);
+      // Asked again as it was recorded, it is answered as it was, whatever the policy's state is
+      // now (fifty-sixth round: "stale" while the policy was retired, 200 once it was approved).
       const was = sql.exec<{ outcome: string }>("SELECT outcome FROM checks WHERE candidate = ? AND attempt = ?", id, attempt).toArray()[0];
       if (was) {
         if (was.outcome !== outcome) return refusal(409, `the attempt ${attempt} is recorded already, as ${was.outcome}`);
         return { status: 200, body: { candidate: id, attempt, policy, outcome, again: true } };
       }
+      const stale = this.staleness(id, c.policy);
+      if (stale) return refusal(409, stale);
       // A promoted candidate's commit is on the ref: a check of it now would be recorded on a
       // promotion that cannot be taken back (fifty-third round: one promoted before its policy was
       // retired took new checks once the policy was approved again).
@@ -1608,15 +1671,23 @@ export class Repo extends DurableObject<Env> {
       const from = this.seqOn(c.source, unhexId(c.expect));
       const to = this.seqOn(c.source, unhexId(c.commit_id));
       if (from === null || to === null || from >= to) return refusal(409, `the candidate is not ahead of \`${c.ref}\` on \`${c.source}\``);
+      // No more than a push takes (fifty-sixth round: a promotion of 65,536 commits held every
+      // request for 42 s), counted before a commit is decoded.
+      if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(c.ref, to - from));
       const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", c.source, from, to).toArray();
       const chain: Uint8Array[] = [];
       const changes: Commit["changes"][] = [];
       let previous: Uint8Array = unhexId(c.expect);
+      let [paths, parts] = [0, 0];
       for (const row of ids) {
         const bytes = this.commit(new Uint8Array(row.id));
         if (!bytes) return refusal(409, "a commit between the tip and the candidate is not here");
+        parts += partsOf(bytes);
+        if (parts > PUSH_PARTS_MAX) return refusal(413, farther(c.ref, ids.length, `${PUSH_PARTS_MAX.toLocaleString("en-US")} parts of paths`));
         const decoded = decode(bytes);
         if (!decoded.parents[0] || hex(decoded.parents[0]) !== hex(previous)) return refusal(409, "the commits up to the candidate are not a line from the tip: it is not a fast-forward");
+        paths += decoded.changes.length;
+        if (paths > PUSH_PATHS_MAX) return refusal(413, farther(c.ref, ids.length, `${PUSH_PATHS_MAX.toLocaleString("en-US")} paths`));
         chain.push(bytes);
         changes.push(decoded.changes);
         previous = idOf(bytes);
@@ -1657,12 +1728,16 @@ export class Repo extends DurableObject<Env> {
   /// commit that landed as it was sent, or that this repository was never sent.
   provenance(id: Uint8Array): Record<string, unknown> | null {
     this.schema();
-    const [row] = this.ctx.storage.sql
-      .exec<{ landed: ArrayBuffer; submitted: ArrayBuffer; ref: string; seq: number; by: string; at: number; signed: ArrayBuffer | null }>(
-        "SELECT landed, submitted, ref, seq, by, at, signed FROM provenance WHERE landed = ?1 UNION ALL SELECT landed, submitted, ref, seq, by, at, signed FROM provenance WHERE submitted = ?1 LIMIT 1",
-        id,
-      )
-      .toArray();
+    type Row = { landed: ArrayBuffer; submitted: ArrayBuffer; ref: string; seq: number; by: string; at: number; signed: ArrayBuffer | null };
+    const sql = this.ctx.storage.sql;
+    const columns = "landed, submitted, ref, seq, by, at, signed";
+    // Where it landed, if that is what is asked; else the first of its landings, the same every
+    // time; and beside it every landing of what was sent (fifty-sixth round: a commit sent to two
+    // refs was known by its id as one of them, whichever).
+    const [asLanded] = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE landed = ?`, id).toArray();
+    const submitted = asLanded ? asLanded.submitted : id;
+    const all = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq`, submitted).toArray();
+    const row = asLanded ?? all[0];
     if (!row) return null;
     return {
       submitted: hex(new Uint8Array(row.submitted)),
@@ -1673,8 +1748,10 @@ export class Repo extends DurableObject<Env> {
       at: row.at,
       signed: row.signed !== null,
       ...(row.signed !== null ? { commit: hex(new Uint8Array(row.signed)) } : {}),
+      landings: all.map((l) => ({ landed: hex(new Uint8Array(l.landed)), ref: l.ref, seq: l.seq, by: l.by, at: l.at })),
     };
   }
+
 
   /// Declarations on a ref whose holders have been idle past their time are let go, each with an
   /// event: what lapses is said where a worker reads, as a release is.
