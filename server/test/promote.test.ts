@@ -8,7 +8,7 @@ import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo, SCOPE_REFS } = await import("../src/repo.ts");
+const { Repo, SCOPE_REFS, CHECKS_SHOWN } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
@@ -671,4 +671,21 @@ test("a pin asked again as it was is answered as it was, with no second candidat
   // Another commit, or another policy, is another candidate.
   const other = await body(await t.pin(t.dev[1]!));
   assert.notEqual(other.candidate, first.candidate);
+});
+
+test("what a candidate answers is bounded however many checks it has, and says how many", async () => {
+  // Sixty-sixth round: a candidate's answer listed every check recorded on it, about 200 bytes
+  // each, so that checks enough made it more than may cross from the repository's object.
+  const t = await team();
+  const candidate = (await body(await t.pin(t.dev[0]!))).candidate;
+  const many = CHECKS_SHOWN + 6;
+  for (let i = 0; i < many; i++) assert.equal((await t.check(candidate, i === many - 1 ? "pass" : "fail", { attempt: `a${i}` })).status, 200);
+  const read = await body(await t.ask(`/o/r/candidate/${candidate}`, { key: t.worker }));
+  const checks = read.checks as Json[];
+  assert.equal(checks.length, CHECKS_SHOWN);
+  assert.equal(read.checked, many);
+  // The newest are the ones shown, in the order they were recorded.
+  assert.equal(checks[0]!.attempt, `a${many - CHECKS_SHOWN}`);
+  assert.equal(checks.at(-1)!.attempt, `a${many - 1}`);
+  assert.equal((await t.promote(candidate)).status, 200);
 });

@@ -533,6 +533,14 @@ in `nv team` (after the list).
   tip advance it once: the second finds `main` moved. A promotion asked
   again after its answer was lost gets the receipt it had, and no second
   event.
+- **Read**: `GET /<o>/<r>/candidate/<n>`, by any key that reads, gives the
+  candidate as it was pinned (ref, source, commit, `expect`, policy, who
+  pinned it and when), its checks (attempt, policy, outcome, the checker's
+  label, when), the newest 1,024 of them in the order they were recorded
+  with how many there are (`checked`), and its promotion's receipt, or
+  null (sixty-sixth round: every check was listed, about 200 bytes each,
+  so that enough of them made an answer larger than may cross from the
+  repository's object).
 - **Events**: `GET /<o>/<r>/events/all?after=<seq>`, by any key that
   reads, gives the events after a cursor in order (`pinned`, `checked`,
   `promoted`, `said`), each with a number that never changes, a thousand

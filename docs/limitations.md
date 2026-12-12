@@ -743,8 +743,9 @@
   need a sync and a second push from one of the writers; the merge is the
   client's. Nor does it follow a move: a push that edits a file the ref
   moved is refused at the old path, and the sync makes the edit at the
-  new one. A push that was refused stays on the server as a row nobody
-  reads or removes.
+  new one. A push that was refused is kept aside, the newest 64 of each
+  ref, for whoever reads `divergent/<ref>` ([server](server.md)); the
+  contents that came with it stay.
 - A ref has to be started from history its writers share. The server knows
   the ref's own commits and the one before the first; a workspace on
   something older cannot find its place.

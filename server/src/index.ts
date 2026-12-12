@@ -1692,7 +1692,9 @@ export default {
           const found = await repo.locate(arg, Array.from({ length: Math.floor(ids.length / 32) }, (_, i) => ids.slice(i * 32, i * 32 + 32)));
           return found ? json(found) : json({ error: "none of these commits is in the ref's history" }, 404);
         }
-        if (what === "adopt") {
+        // An operation's second part is its name, as the first is (sixty-sixth round: `adopt/<any>`
+        // adopted and `fetch/<any>` fetched, where any other name is unknown).
+        if (what === "adopt" && arg === "trees") {
           // What is taken over from another repository is read from it: by a key that may.
           // Named as a repository is named, or not named: a source spelled some other way is not
           // taken for none (review of the keys: it went past this check, and was answered).
@@ -1932,7 +1934,7 @@ export default {
           if (found.length !== roots.length || asTrees.size !== new Set(roots.map(hex)).size) return json({ error: "no such directory" }, 404);
           return new Response(streamedFrames(null, treesBelow(env, repo, found)));
         }
-        if (what === "fetch") {
+        if (what === "fetch" && arg === "objects") {
           // Each content once, however often it is asked for: an answer is no larger than what the
           // repository holds (twelfth round: one id a thousand times was a thousand copies).
           const ids = await hexIds();

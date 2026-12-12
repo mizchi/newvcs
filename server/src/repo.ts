@@ -41,6 +41,8 @@ const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 /// a `supervisor` pins candidates, promotes them and says what is to be repaired. Each reads.
 /// How deep a line of refs, each started on the one before, may go: as far as a clone follows
 /// (`whole_history_at` in the client).
+/// How many of a candidate's checks its answer shows: the newest.
+export const CHECKS_SHOWN = 1024;
 export const STARTS_MAX = 64;
 
 export type May = "read" | "write" | "worker" | "checker" | "supervisor";
@@ -1746,10 +1748,15 @@ export class Repo extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const c = sql.exec("SELECT id, ref, source, commit_id, expect, policy, by, at FROM candidates WHERE id = ?", id).toArray()[0];
     if (!c) return refusal(404, "no such candidate");
-    const checks = sql.exec("SELECT attempt, policy, outcome, checker, at FROM checks WHERE candidate = ? ORDER BY rowid", id).toArray();
+    // The newest checks, in the order they were recorded, and how many there are: what one answer
+    // carries is bounded however many attempts a checker records (sixty-sixth round).
+    const checks = sql
+      .exec("SELECT attempt, policy, outcome, checker, at FROM (SELECT rowid AS r, * FROM checks WHERE candidate = ? ORDER BY rowid DESC LIMIT ?) ORDER BY r", id, CHECKS_SHOWN)
+      .toArray();
+    const checked = sql.exec<{ n: number }>("SELECT count(*) AS n FROM checks WHERE candidate = ?", id).toArray()[0]!.n;
     const promoted = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
     const { commit_id, ...rest } = c as Record<string, unknown>;
-    return { status: 200, body: { ...rest, commit: commit_id, checks, promoted: promoted ? JSON.parse(promoted.receipt) : null } };
+    return { status: 200, body: { ...rest, commit: commit_id, checks, checked, promoted: promoted ? JSON.parse(promoted.receipt) : null } };
   }
 
   /// How one attempt to check a candidate went. Under the policy the candidate was pinned with, or
