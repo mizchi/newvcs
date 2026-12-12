@@ -4164,6 +4164,14 @@ fn keep_from_cleaning(root: &Path) {
 /// are, and Git is left as it is.
 pub fn adopt(root: &Path) -> Result<String> {
   if !shared(root) {
+    // A `.git` that is a file: a linked worktree (`git worktree add`) or a repository kept
+    // elsewhere. nv's Git is the directory `.git` (fifty-sixth round: it said "not the top").
+    if std::fs::symlink_metadata(root.join(".git")).is_ok_and(|meta| meta.is_file()) {
+      return Err(format!(
+        "{}'s `.git` is a file: a linked worktree, or a repository kept elsewhere, and nv adopts only a directory whose `.git` is the repository itself. Adopt the main worktree; for another working copy beside it, `nv fork` that one. Nothing was touched.",
+        root.display()
+      ));
+    }
     return Err(format!("{} is not the top of a Git repository", root.display()));
   }
   // An adoption that was cut short is finished here; one that was finished is not done twice.

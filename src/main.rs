@@ -1541,6 +1541,10 @@ fn run(args: &[String]) -> Result<()> {
     }
     "rebuild" => {
       workspace::refuse_unspoken_commit(Path::new(arg(1)?), "`nv rebuild`", false)?;
+      // Refused before Git's moves are taken in: a command not done here does nothing.
+      if newvcs::colocated::shared(&Workspace::open(Path::new(arg(1)?))?.root) {
+        return Err("rebuilding commits is not done beside Git: there, Git's own commands do it".to_string());
+      }
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
       let rest = &args[2..];

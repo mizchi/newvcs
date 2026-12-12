@@ -4128,3 +4128,30 @@ fn a_linked_worktree_inside_the_directory_is_not_its_files() {
   ok(&dir, "$NV restore . before >/dev/null");
   assert_eq!(ok(&dir, "cat wt/a.txt; cd wt && git status --porcelain"), "x\n M a.txt");
 }
+
+/// Fifty-sixth round: `nv adopt` in a linked worktree (its `.git` a file) said the directory was
+/// "not the top of a Git repository". It is the top of one; nv does not adopt it, and says so.
+#[test]
+fn adopting_a_linked_worktree_says_why_it_is_not_done() {
+  let dir = adopted("adopt-linked-worktree");
+  let _ = std::fs::remove_dir_all(dir.join("../adopt-linked-worktree-lw"));
+  ok(&dir, "git branch b1 && git worktree add -q ../adopt-linked-worktree-lw b1");
+  let out = sh(&dir.join("../adopt-linked-worktree-lw"), "$NV adopt .");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("linked worktree") && !said.contains("not the top"), "{said}");
+  assert_eq!(ok(&dir.join("../adopt-linked-worktree-lw"), "ls -A"), ".git\na.txt\nd");
+  ok(&dir, "git worktree remove --force ../adopt-linked-worktree-lw");
+}
+
+/// Fifty-sixth round: `nv rebuild` beside Git took in Git's commits before it refused: a command
+/// that is not done here does nothing.
+#[test]
+fn a_rebuild_beside_git_is_refused_before_anything_is_done() {
+  let dir = adopted("rebuild-refused");
+  ok(&dir, "echo two > a.txt && git commit -qam two");
+  let out = sh(&dir, "$NV rebuild . 1 again");
+  let said = text(&out);
+  assert!(!out.status.success() && said.contains("not done beside Git"), "{said}");
+  assert!(!said.contains("took in"), "{said}");
+}

@@ -487,6 +487,11 @@
   The next checkout of the same commit into it finishes it; one of
   another commit, or one that finds a file there that is not the
   commit's, refuses and says which.
+- A linked worktree of Git's (`git worktree add`, whose `.git` is a file)
+  is not adopted: `nv adopt` there refuses and says so. The main worktree
+  is adopted, and `nv fork` of it is the second working copy. A linked
+  worktree made inside an adopted directory is, as to Git, a repository
+  of its own there, and nv leaves its files alone.
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.
