@@ -1218,6 +1218,26 @@ What the fifteenth round's server reviewer asked to have written down:
   (`server/test/push-bench.ts`). On `cf dev` the repositories and the
   Worker share one thread, and a push holds the others for as long as
   its repository's step takes.
+  Put on a tip that moved since its base, a push asked again for each
+  directory of each path whether it had moved, and a union merge asked
+  it twice more and named each directory of each path again (sixtieth
+  round). Each directory is now asked once, and a path looks no higher
+  than the first directory above it that was looked at before; a test
+  counts 2,100 statements at most where 500 paths 200 deep one commit
+  behind took 102,055. On `cf dev` (the same VM, with four reviewers at
+  work beside it), paths 500 directories deep:
+
+  | Push | Before | After |
+  | --- | ---: | ---: |
+  | 1,990 paths, one commit behind (on the tip: 2.6 s) | 9.5 s | 2.7 s |
+  | 1,000 union paths, merged here | 13.5 s | 2.9 s |
+  | the same, with 8 writers moving the ref | 14 to 22 s | 4.1 s |
+  | the same, sent 4 times at once (lands once) | 50 to 54 s | 8.1 s |
+  | 1,000 union paths 3 deep, for comparison | 1.1 s | 0.8 s |
+
+  A push sent again while the first is still being worked is checked in
+  full, as every arrival is: four at once cost about four pushes, and
+  land once.
 - **A push holds the server for as long as its paths, and its paths are
   bounded.** Its cost a path is a statement's share of writing it, and
   the commit decoded in the Worker and again in the repository: 62 to

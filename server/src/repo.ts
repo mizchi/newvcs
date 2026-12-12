@@ -200,8 +200,6 @@ export type UnionPlan = {
 const decoder = nameText;
 const encoder = new TextEncoder();
 const REGULAR = [0o100644, 0o100755, 0o100664];
-/// The directories whose `.gitattributes` speak of a path, the top first (`union::attribute_dirs`).
-const attributeDirs = (path: string) => ["", ...[...path.matchAll(/\//g)].map((m) => path.slice(0, m.index))];
 const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattributes");
 
 /// How many pushes a ref keeps of those it refused: the newest. A refused push is its writer's
@@ -404,15 +402,57 @@ export class Repo extends DurableObject<Env> {
     return ["refs", "keys", "placed"].some((table) => tables.has(table) && sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length > 0);
   }
 
+  /// Whether a path changed on the ref after position `since`, each path asked once.
+  private movedSince(ref: string, since: number): (path: string) => boolean {
+    const sql = this.ctx.storage.sql;
+    const seen = new Map<string, boolean>();
+    return (path) => {
+      let moved = seen.get(path);
+      if (moved === undefined) {
+        moved = sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, path, since).toArray().length > 0;
+        seen.set(path, moved);
+      }
+      return moved;
+    };
+  }
+
+  /// Whether `holds` is true of a directory above a path: each directory asked once, and a path
+  /// looks no higher than the first directory above it that was looked at before (sixtieth round:
+  /// every directory of every path asked, and named again, 1,000 union paths 500 directories deep
+  /// held every repository for 13 s; a plain push of 1,990 of them put on a moved tip 9 s).
+  private static above(holds: (dir: string) => boolean): (path: string) => boolean {
+    // Whether it is true of the directory or of one above it.
+    const known = new Map<string, boolean>();
+    return (path) => {
+      const fresh: string[] = [];
+      let answer = false;
+      for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+        const dir = path.slice(0, i);
+        const was = known.get(dir);
+        if (was !== undefined) {
+          answer = was;
+          break;
+        }
+        fresh.push(dir);
+      }
+      for (let n = fresh.length - 1; n >= 0; n--) {
+        answer = answer || holds(fresh[n]!);
+        known.set(fresh[n]!, answer);
+      }
+      return answer;
+    };
+  }
+
   /// The paths of `mine` that changed after position `since`, or that a
   /// change after it sits above or below.
   private clashes(ref: string, mine: string[], since: number): string[] {
     const sql = this.ctx.storage.sql;
     const moved = (path: string) => sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, path, since).toArray().length > 0;
+    const dirMoved = Repo.above(this.movedSince(ref, since));
     return mine.filter((path) => {
       if (moved(path)) return true;
       // A file where this push has a directory...
-      for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) if (moved(path.slice(0, i))) return true;
+      if (dirMoved(path)) return true;
       // ...or anything inside a directory where this push has a file. `0` is the character after `/`.
       return sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", since).toArray().length > 0;
     });
@@ -952,6 +992,9 @@ export class Repo extends DurableObject<Env> {
     // A ref started on another ref's commit has that commit's history behind it, and the server
     // has it (thirty-seventh round: the pusher's word was taken there, and a base with another
     // writer's line in it dropped the line).
+    const setWhole = Repo.above((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR);
+    const movedAfter = this.movedSince(ref, base);
+    const movedAbove = Repo.above(movedAfter);
     const atBase = (path: string) => {
       const found = this.entryAt(ref, path, base);
       if (found !== undefined) return found;
@@ -959,7 +1002,7 @@ export class Repo extends DurableObject<Env> {
         const was = this.entryOf(ref, path, base);
         return was && { mode: was.mode, id: was.id };
       }
-      return attributeDirs(path).slice(1).some((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR) ? undefined : null;
+      return setWhole(path) ? undefined : null;
     };
     const paths = [...new Set(commits.flatMap((c) => c.changes.map((x) => decoder.decode(x.path))))];
     const clash = this.clashes(ref, paths, base);
@@ -984,7 +1027,7 @@ export class Repo extends DurableObject<Env> {
       // The path itself moved, as a file, and nothing above or below it did.
       const theirs = this.entryAt(ref, path, at.seq);
       if (!theirs || !REGULAR.includes(theirs.mode)) return { why: `${path} is not a file on the ref` };
-      const above = attributeDirs(path).slice(1).some((dir) => sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, dir, base).toArray().length > 0);
+      const above = movedAbove(path);
       const below = sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", base).toArray().length > 0;
       if (above || below) return { why: `a directory moved at ${path}` };
       // Its entry at the base: the ref's word where it has one, the pusher's where it has none.
@@ -1000,7 +1043,13 @@ export class Repo extends DurableObject<Env> {
       if (baseEntry && baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
       plan.paths.push({ path, mode: theirs.mode, base: baseEntry && hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
       wanted.push(...(baseEntry ? [baseEntry.id] : []), theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
-      for (const dir of attributeDirs(path)) dirs.add(dir);
+      // Its directories, up to the first one another path named.
+      for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+        const dir = path.slice(0, i);
+        if (dirs.has(dir)) break;
+        dirs.add(dir);
+      }
+      dirs.add("");
     }
     // The rules are the ones the pusher started from, and still the ref's: where they moved since
     // the base, or move in the push, they are not the pusher's to state.
@@ -1008,7 +1057,7 @@ export class Repo extends DurableObject<Env> {
       const file = attributesAt(dir);
       if (!statedAttributes.has(file)) return { why: `${file} is not stated` };
       if (paths.includes(file)) return { why: `the push changes ${file}` };
-      if (sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, file, base).toArray().length > 0) return { why: `${file} changed on the ref since the base` };
+      if (movedAfter(file)) return { why: `${file} changed on the ref since the base` };
       const indexedRule = atBase(file);
       const said = statedAttributes.get(file) ?? null;
       if (indexedRule !== undefined && !sameAs(indexedRule, said)) return { why: `${file} was not at the base what the push says` };
