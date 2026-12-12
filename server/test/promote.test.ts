@@ -417,6 +417,13 @@ test("a declaration is held to what a push is: its ref, its paths, its label; a 
   // The server's own key is recorded under `server`: no other key is given that label.
   assert.equal((await t.ask(`/o/r/keys/server?may=write`, { method: "POST" })).status, 400);
   assert.equal((await t.ask(`/o/r/keys/server?may=write&hash=${"0".repeat(64)}`, { method: "POST" })).status, 400);
+  // Nor is the server's own key granted under another label: it would be a repository's key too
+  // (fifty-eighth round: granted as a checker, it was then refused anything else anywhere).
+  const own = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ADMIN))));
+  for (const may of ["read", "checker"]) {
+    assert.equal((await t.ask(`/o/r/keys/mine?may=${may}&hash=${own}`, { method: "POST" })).status, 400, may);
+  }
+  assert.equal((await t.ask(`/o/r/keys/mine?may=read&hash=${own.toUpperCase()}`, { method: "POST" })).status, 400);
   // Paths a push is refused, a declaration is: Git's own files are not directories.
   for (const path of [".gitmodules/x", ".gitattributes/x", "a/.GITMODULES/x"]) {
     assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: path, key: t.worker })).status, 400, path);

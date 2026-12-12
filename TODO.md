@@ -1,5 +1,20 @@
 # TODO
 
+## From the fifty-eighth round
+
+- [ ] After `nv remote` is given again (or in a fork: `nv fork`, `nv git switch -c f1`, then
+  `nv remote`), `nv git switch` back to a branch is refused as at commits this workspace did not
+  make, though it made them. `nv restore <dir> <state>` gets there.
+- [ ] Beside Git, an edit nv recorded and Git then undid (`git checkout -- d2/y`), followed by a
+  sparse checkout that leaves `d2/` out, is still taken by nv as the edit: `nv status` lists
+  `M d2/y` and every `nv commit` is refused naming it. Widening the sparse checkout, or
+  `nv restore <dir> base`, gets past it.
+- [ ] An untracked file named `.NV`, `.Nv` or `.nv.` anywhere stops every look over the tree
+  (snapshot, commit, restore, the hook, the watcher) until it goes; one Git committed is left
+  out and the rest goes on. An untracked one should be left out the same way.
+- [ ] Server, minor: `say` with no candidate and an empty body is taken; `events` with a cursor
+  past the end is answered 200.
+
 ## From the fifty-seventh round
 
 - [ ] A sync that takes back on the ref what a commit made again in place of a pushed one does

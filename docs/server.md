@@ -251,7 +251,9 @@ before:
   changes, beside the row it had). A merged push writes the bucket twice:
   the contents it brought, then the merged ones. A file over 256 KiB is
   not merged here, nor a push whose paths come to more than 32,768 lines
-  (each path's largest side, once for each commit that changes it): the
+  or more than 1 MiB (each path's largest side, once for each commit that
+  changes it; fifty-eighth round: four paths of 240 KB merged and five were
+  refused, as were 1,000 paths of 9 KB): the
   push is refused and its writer's sync merges it, so that no push holds
   the server for longer than a moment. What a merge costs follows its
   paths and commits: it reads each content it needs once, those of a pack
@@ -1137,7 +1139,14 @@ What the fifteenth round's server reviewer asked to have written down:
   push's: starting a ref on a commit of 100,000 paths takes 0.26 s on
   node and 0.7 to 4.7 s on `cf dev` (a 4-core Linux VM shared with other
   servers; the next push to it is 1 ms on node), and the ref keeps rows
-  of its own for every path, as `main` does. A ref is not started on a
+  of its own for every path, as `main` does. It is the tree's once for
+  each ref on that way whose paths changed since: the fifty-eighth round
+  started each of 14 refs on the first commit of the one before, after
+  that one had changed all of 20,000 paths, and the start took 3.2 s at
+  the second level and 19.6 s at the fourteenth (`cf dev`), holding every
+  repository's requests that long. A ref started on an older commit of a
+  ref that was itself started on an older one is the costly case; a ref
+  started on a ref's tip costs the tree once. This is in "Not done". A ref is not started on a
   commit the repository was not given: that push is refused as
   `unknown-base` (409), as a push to a ref that never was at its base is,
   and the client gives the ref the history it stands on first (below).

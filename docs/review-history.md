@@ -6751,3 +6751,56 @@ server, on a local server.
 
 Counted towards three clean rounds: not this one. Work was lost by writers sharing a store and by
 a writer whose push was not heard back from, and in restores and syncs that a writer saved under.
+
+## The fifty-eighth round
+
+Kept to the safe range, on 694b458, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Many writers on a local server**, against a model of the lines each writer added: 33 seeds
+  and 6 runs of writers at once, about 42,000 commands and 946 kills.
+  - **Work lost inside the range.** `nv git fetch` and then `nv git merge origin/main` (or
+    `--ff-only`) took the ref's commits in as this workspace's own, not yet pushed; a sync
+    then put them back on top of what the ref had since, and took back a removal another
+    writer had pushed. A merge that would bring in commits of the ref this workspace has not
+    taken in is refused, with `nv sync` as the way on
+    (`the_refs_commits_are_not_merged_in_as_this_workspaces_own`).
+  - A merge commit this workspace made was not among the commits it had made, and a switch
+    back to its branch was refused as at commits it did not make
+    (`a_merge_this_workspace_made_is_its_own_to_go_back_to`). After `nv remote` is given
+    again, the same refusal remains: written down in `TODO.md`.
+- **Beside Git**, against Git in a twin directory: 65 seeds and 15,925 steps, 8,413 nv and 5,273
+  Git commands, 354 kills of nv, 100 of Git and 43 of the watcher, and 11,012 comparisons.
+  Nothing was lost.
+  - With `core.symlinks` false beside Git, nv lists a link Git wrote as a file as changed for
+    good: written down in `limitations.md`.
+  - An edit undone with Git and then left out by a sparse checkout blocks every `nv commit`,
+    and an untracked `.NV` stops every look over the tree: written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 166 seeds, 127,768
+  commands, 5,490 kills, 6,698 restores and 751 forks, with 47 seeds of syncs and 16 of
+  repeated cuts. Nothing was lost.
+  - A file made, or a tracked file renamed, after `nv fork` looked and before it copied was in
+    the fork but in no list of writes there: `commit --recorded` in the fork left the new file
+    out, and published the renamed one as removed. The fork lists what is not tracked in each
+    directory that changed since it looked
+    (`a_file_made_or_renamed_while_a_fork_is_made_is_recorded_in_the_fork`; a fork of 20,000
+    files in 1,000 directories took 338 to 351 ms before and after).
+  - An undo of a sync (`before-sync`) over an edited file that may not be read, and that the
+    undo had nothing to write at, stopped there and held the workspace as cut short: nothing
+    could be recorded or committed. It finishes, as a plain restore does, and names the file
+    (`an_undo_of_a_sync_over_a_file_that_may_not_be_read_is_done_but_for_it`, which runs only
+    where permissions bind, not as root; checked here as `nobody`). Setting aside
+    (`restore pushed`) finishes the same way.
+- **The server, given its address and nothing else**: about 22,000 requests to 200
+  repositories, with oracles of `git check-attr` and `git merge-file --union` for the union
+  merge, which matched them everywhere.
+  - The server's own key could be granted, by its hash, as a key of a repository, and was then
+    taken for one there and in the index of keys. It is refused (`a declaration is held to what
+    a push is`).
+  - Starting a ref on an older commit of a ref that was itself started on an older one costs
+    the tree once for each ref on that way (19.6 s for 14 refs of 20,000 paths): written down
+    in `server.md` and `limitations.md`.
+  - The union merge's bound of 1 MiB for a push was not written down: it is, in `server.md`.
+
+Counted towards three clean rounds: not this one. Work was lost by a writer who merged the ref's
+commits in with `nv git` rather than taking them in with a sync.

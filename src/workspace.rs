@@ -5560,6 +5560,33 @@ pub struct Restored {
   /// Finishing one cut short: the paths changed after it was cut short that it had nothing to
   /// write at, left as they are on top of the state (forty-first round: they were not named).
   pub left: Vec<Vec<u8>>,
+  /// Files that may not be read: not recorded, and so not restored. Said as an error once the rest
+  /// of what was asked is done.
+  pub unread: Vec<Vec<u8>>,
+}
+
+impl Restored {
+  /// A restore that left files it may not read is not one that went through: said so, with what
+  /// it did, once everything else it was asked to do is done (fifty-eighth round: an undo of a sync
+  /// stopped there, and held the workspace as cut short over a file it had nothing to write at).
+  fn finished(self) -> Result<Restored> {
+    self.finished_then("Make them readable and restore again.")
+  }
+
+  fn finished_then(self, then: &str) -> Result<Restored> {
+    if self.unread.is_empty() {
+      return Ok(self);
+    }
+    let mut left: Vec<String> = self.unread.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+    left.sort();
+    let kept = self.kept.map(|id| format!(" What was on disk before it is kept as {}.", hex(&id))).unwrap_or_default();
+    Err(format!(
+      "restored, except these, which may not be read: they were not recorded, and are left as they are: {}\n{} files written, {} removed.{kept} {then}",
+      left.join(", "),
+      self.written,
+      self.removed
+    ))
+  }
 }
 
 /// Make the files what they were at `target`, a snapshot or a commit.
@@ -5590,7 +5617,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       return Err(cut_short_said(cut));
     }
     if !crate::colocated::shared(&ws.root) {
-      return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+      return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on).and_then(Restored::finished);
     }
     // Git moved back, or to a commit the state stands on as well: finished from the files as they
     // were when it began, it would write nothing for a file Git took away or changed since, and nv
@@ -5780,12 +5807,12 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
           None => true,
         }
       {
-        return restore_noted(store, ws, target, author, look, Going::State, Some(*stood_on));
+        return restore_noted(store, ws, target, author, look, Going::State, Some(*stood_on)).and_then(Restored::finished);
       }
     }
   }
   if let Some(cut) = cut {
-    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on);
+    return restore_noted(store, ws, target, author, look, Going::State, cut.stand_on).and_then(Restored::finished);
   }
   restore_across(store, ws, target, author, look)
 }
@@ -5821,7 +5848,7 @@ fn given_up_after_git(store: &Store, ws: &Workspace, cut: &CutShort) -> Result<S
 
 /// `restore_to` without asking whether the state knows of what the ref has.
 fn restore_across(store: &mut Store, ws: &mut Workspace, target: Id, author: &str, look: Look) -> Result<Restored> {
-  restore_noted(store, ws, target, author, look, Going::State, None)
+  restore_noted(store, ws, target, author, look, Going::State, None).and_then(Restored::finished)
 }
 
 /// What a restore goes back to, as its note says it.
@@ -5926,7 +5953,7 @@ fn restore_noted_as(
     None => None,
   };
   let to = root_of(store, &target)?;
-  let mut done = Restored { kept, written: 0, removed: 0, began_with: None, left: Vec::new() };
+  let mut done = Restored { kept, written: 0, removed: 0, began_with: None, left: Vec::new(), unread: Vec::new() };
   let mut stuck: Vec<String> = Vec::new();
   let mut unwritten: Vec<String> = Vec::new();
   let mut left_as_was: Vec<Vec<u8>> = Vec::new();
@@ -6495,16 +6522,7 @@ fn restore_noted_as(
   }
   // A file that may not be read was not recorded, and so was not restored: what it holds is not
   // known to be what the state has. Not a restore that went through.
-  if !looked.unreadable.is_empty() {
-    let mut left: Vec<String> = looked.unreadable.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
-    left.sort();
-    return Err(format!(
-      "restored, except these, which may not be read: they were not recorded, and are left as they are: {}\n{} files written, {} removed.{kept} Make them readable and restore again.",
-      left.join(", "),
-      done.written,
-      done.removed
-    ));
-  }
+  done.unread = looked.unreadable.into_iter().collect();
   Ok(done)
 }
 
@@ -6753,7 +6771,8 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
   }
   let _ = std::fs::remove_file(undoing(ws));
   crate::limits::die_at("undo-done");
-  Ok(done)
+  // The undo is done, and is not run again: what they hold is an edit on top of where it went.
+  done.finished_then("The undo is done: once they may be read, what they hold is taken as a change made on top of it.")
 }
 
 /// In a workspace `nv git` answers for, the branch it is on is where its commit is. A command
@@ -6816,7 +6835,7 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   // it was asked to set aside is the state it began with, and is named too (thirty-sixth round: only
   // a snapshot no output named held an edit not committed).
   done.began_with = was.filter(|was| Some(*was) != kept);
-  Ok(done)
+  done.finished()
 }
 
 /// What a sync left with both versions, and the commits of others' it met there: for the commit
@@ -9271,6 +9290,49 @@ fn changed_since_looked(ws: &Workspace) -> Vec<Vec<u8>> {
   })
 }
 
+/// The names in the copy `to` of what is not tracked, in each directory of the workspace that
+/// changed (by its file system's word: a name made, removed or renamed in it) at or after `since`:
+/// files made, or renamed to, after the fork's look. Asked of each directory the index knows, one
+/// stat each; only those that changed are listed. A directory nobody touched since is as the look
+/// saw it, and what was not tracked there then the look found.
+fn made_since_looked(ws: &Workspace, to: &Path, since: std::time::SystemTime) -> Vec<Vec<u8>> {
+  use std::os::unix::fs::MetadataExt;
+  let index = ws.load_index();
+  let since = since.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+  let mut dirs: std::collections::BTreeSet<&[u8]> = std::collections::BTreeSet::new();
+  dirs.insert(b"");
+  let entries = index.entries_borrowed();
+  for (path, _) in &entries {
+    let mut path = *path;
+    while let Some(slash) = path.iter().rposition(|&b| b == b'/') {
+      path = &path[..slash];
+      if !dirs.insert(path) {
+        break;
+      }
+    }
+  }
+  let mut made = Vec::new();
+  for dir in dirs {
+    let changed = std::fs::symlink_metadata(ws.root.join(to_path(dir)))
+      .map_or(true, |meta| std::time::Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().clamp(0, 999_999_999) as u32) >= since);
+    if !changed {
+      continue;
+    }
+    let Ok(listing) = std::fs::read_dir(to.join(to_path(dir))) else { continue };
+    for entry in listing.flatten() {
+      let name = entry.file_name().into_vec();
+      if dir.is_empty() && (name == META.as_bytes() || name == b".git") {
+        continue;
+      }
+      let path = if dir.is_empty() { name } else { [dir, b"/", &name].concat() };
+      if index.get(&path).is_none() && !index.has_under(&path) {
+        made.push(path);
+      }
+    }
+  }
+  made
+}
+
 /// A second workspace with everything the first has on disk, tracked or not,
 /// sharing its blocks until either side writes.
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
@@ -9378,6 +9440,8 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     let _lock = lock(from)?;
     let now = Workspace::open(from)?;
     let head = now.head;
+    // Before the look, and a second earlier: the file system's clock may lag the one asked here.
+    let looked_at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     let (found, _) = status(&now, Look::Everywhere)?;
     crate::limits::pause_at("fork-looked");
     // A store inside the workspace is not copied with it byte for byte where it need not be.
@@ -9402,7 +9466,12 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     // that does not wait for nv's lock, may have been given back its size and its time: in the
     // copy its new bytes would pass for what the index has (mizchi/newvcs#24). When it last
     // changed, by the original's file system, is what says so; looked at once more, now.
-    let mut moved = changed_since_looked(&Workspace::open(from)?);
+    let after = Workspace::open(from)?;
+    let mut moved = changed_since_looked(&after);
+    // Nor is a file made, or renamed to, in that time, which no index vouches for and no look found
+    // (fifty-eighth round: a `commit --recorded` in the fork left it out, or published the file
+    // renamed as removed).
+    moved.extend(made_since_looked(&after, to, looked_at));
     moved.extend(found.into_iter().map(|(path, _, _)| path));
     (moved, head)
   };

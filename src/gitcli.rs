@@ -9478,6 +9478,25 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     return Ok(0);
   }
   let ahead = ancestors(&mut repo.store, theirs)?;
+  // Commits of the ref this workspace has not taken in are not merged in here: to its sync,
+  // push and rebuild they would be its own, not yet pushed, and made again on the ref's tip
+  // (fifty-eighth round: `merge origin/main`, then a sync, took back another writer's removal
+  // pushed since). A sync is how the ref's commits come in, as the ref's.
+  if repo.ws.remote.is_some()
+    && let Some(seen) = workspace::ref_as_seen(&repo.ws)
+    && Some(seen) != repo.ws.pushed
+  {
+    let taken = match repo.ws.pushed.or(repo.ws.start) {
+      Some(id) => ancestors(&mut repo.store, id)?,
+      None => Default::default(),
+    };
+    let refs = ancestors(&mut repo.store, seen)?;
+    if refs.iter().any(|id| ahead.contains(id) && !behind.contains(id) && !taken.contains(id)) {
+      return unsupported(format_args!(
+        "merge {name}` (it brings in commits of the ref this workspace has not taken in, which would be taken for its own; `nv sync` takes them in as the ref's)"
+      ));
+    }
+  }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   // The base is the best common ancestor: one both have that no other they both have comes after
   // (twenty-third round: the first met walking back from theirs was taken, the root where the
@@ -10066,6 +10085,9 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   utf8_warning(false);
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
+  // This workspace's own, as every commit it makes is said to be before anything names it
+  // (fifty-eighth round: going back to the branch was refused as at a commit it did not make).
+  repo.ws.log_commits(&mut repo.store, &[id])?;
   // The commit is stored before the move that names it is noted.
   planned.head = Some(id);
   planned.refs.extend(repo.advance_noted(Some(ours), id)?);

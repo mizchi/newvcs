@@ -1046,6 +1046,26 @@ fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
 }
 
 #[test]
+fn a_file_made_or_renamed_while_a_fork_is_made_is_recorded_in_the_fork() {
+  // Fifty-eighth round: a file made, or a tracked file renamed, after the fork's look and before
+  // the copy was copied, but was in no list of writes in the fork. A `commit --recorded` there left
+  // the new file out, and published the renamed one as removed.
+  let dir = fresh("fork-new");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && mkdir d && echo a > a.txt && echo b > d/b.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  ok(&dir, "touch -t 202009131226.40 main/a.txt main/d/b.txt main/d main && sleep 1 && $NV status main --unrecorded");
+  ok(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=fork-looked $NV fork main copy >/dev/null) & sleep 1 && echo new > main/zz.txt && mv main/d/b.txt main/d/c.txt && wait",
+  );
+  ok(&dir, "NV_NO_WATCH=1 $NV commit copy 'in the fork' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV git -C copy ls-tree -r --name-only HEAD"), "a.txt\nd/c.txt\nzz.txt");
+  assert_eq!(ok(&dir, "$NV status copy --unrecorded 2>/dev/null"), "");
+}
+
+#[test]
 fn a_fork_made_while_a_restore_runs_logs_the_state_it_copied() {
   // Forty-sixth round: a fork read where the workspace stood before it had the workspace's lock,
   // and a restore that ran in between left the fork with the files of one state and a log whose

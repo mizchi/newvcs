@@ -125,6 +125,12 @@ or made unreadable meanwhile. It found an amend of a pushed commit below the tip
 a move cut short, and beside Git, edits a commit took from Git's index where Git was told to
 trust it; and on the server, a union merge whose cost was the square of its paths. All are fixed
 but a message that names less than it took back, and the fifty-seventh is not counted as clean.
+The fifty-eighth lost work once, between writers: `nv git merge` of the ref's commits fetched
+with `nv git fetch` took them for the workspace's own, and the next sync took back a removal the
+ref had on them. It found a fork that left a file made while it copied out of what was
+recorded there, an undo of a sync held over a file it could not read, and on the server, the
+server's own key granted as a repository's. All are fixed, and the fifty-eighth is not counted
+as clean.
 
 Inside the range, the last random testers ran, among others:
 

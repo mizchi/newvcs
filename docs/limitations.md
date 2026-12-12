@@ -156,6 +156,13 @@
   all of a repository. A file with a sync's markers in it
   is refused by the client's commit and push whatever became of
   `.nv/conflicts` (mizchi/newvcs#28); the server does not look for them.
+- Starting a ref on an older commit of another ref costs the tree once for
+  each ref on its way that changed its paths since, and holds every
+  repository's requests for that long ([server.md](server.md), fifty-eighth
+  round: 19.6 s for a chain of 14 refs of 20,000 paths each changed
+  whole). A key that may write can start such refs one after another. The
+  server keeps no history of a ref's rows that would let it read a path
+  at an older commit at once.
 - The store is one segment. Bytes cut from its end take the commits written
   last with them, and every mark that named them, until `nv recover` puts
   them back from a copy `nv mirror` made: what was written after the last
@@ -566,7 +573,11 @@
   character Git chooses (`auto`), `pull.rebase` or `branch.<name>.rebase`
   set to rebase (a pull without `--no-rebase`), `merge.autoStash` (a
   merge with changes to set aside), and `core.symlinks` false
-  (any command that looks at or writes the files). So does configuration
+  (any command that looks at or writes the files; beside Git, where Git
+  answers, nv's own commands are not refused: a link Git wrote as a file
+  that holds its target is listed by `nv status` as changed for as long as
+  the setting stands, and no `nv commit` publishes it, as Git finds
+  nothing to commit; fifty-eighth round). So does configuration
   that changes what Git prints, where it would: `diff.renames`,
   `status.renames` or `merge.renames` other than true, `diff.mnemonicPrefix`,
   `core.abbrev` other than `auto`, `log.abbrevCommit` and `format.pretty`

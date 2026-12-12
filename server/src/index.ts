@@ -1291,6 +1291,12 @@ export default {
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
         if (known !== null && !/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
+        // The server's own key is no repository's: granted, it would be taken for a key of one
+        // there and in the index of keys, while all it does is still recorded as `server`'s
+        // (fifty-eighth round).
+        if (known !== null && known === (await adminHash((env as { NV_ADMIN?: string }).NV_ADMIN ?? ""))) {
+          return json({ error: "that is the server's own key: it may do everything already, and is granted nothing" }, 400);
+        }
         const key = known === null ? `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}` : null;
         const hash = known ?? (await keyHash(key!));
         const conflicts = await index.claim(hash, name, may);

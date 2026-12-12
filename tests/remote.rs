@@ -10962,3 +10962,80 @@ fn a_commit_the_ref_has_below_its_tip_is_not_amended() {
   let (code, said) = run("w1", "$NV git commit -qm on-top && $NV sync . && $NV push .");
   assert_eq!(code, 0, "{said}");
 }
+
+/// Fifty-eighth round: commits of the ref taken in with `nv git merge origin/<ref>` were this
+/// workspace's own to its sync, which made them again on the ref's tip: another writer's removal
+/// pushed since was taken back. Such a merge is refused, with `nv sync` as the way to take them in.
+#[test]
+fn the_refs_commits_are_not_merged_in_as_this_workspaces_own() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("merge-origin");
+  assert_eq!(run("w2", "echo FB > fB.txt && $NV commit . 'B adds fB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV git fetch -q").0, 0);
+  for how in ["--no-edit", "--ff-only", "--no-ff --no-edit"] {
+    let (code, said) = run("w1", &format!("$NV git merge -q {how} origin/main"));
+    assert_ne!(code, 0, "{how}: {said}");
+    assert!(said.contains("nv sync"), "{how}: {said}");
+    assert!(!root.join("w1/fB.txt").exists(), "{how}: the merge wrote the ref's file");
+  }
+  assert_eq!(run("w2", "rm fB.txt && $NV commit . 'B removes fB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  let (code, said) = run("w1", "$NV sync . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && ls && grep -c LA a.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("fB.txt"), "B's removal was taken back: {said}");
+}
+
+/// Fifty-eighth round: a merge commit this workspace made was not among the commits it had made,
+/// and going back to its branch was refused as "commits this workspace did not make".
+#[test]
+fn a_merge_this_workspace_made_is_its_own_to_go_back_to() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("own-merge-switch");
+  let (code, said) = run(
+    "w1",
+    "$NV git switch -q -c t && echo T >> b.txt && $NV git commit -qam on-t && $NV git switch -q main \
+     && $NV git merge -q --no-ff --no-edit t && $NV git switch -q -c t2 && echo T2 > c.txt && $NV git add c.txt \
+     && $NV git commit -qm on-t2 && $NV git switch main",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV push . --flatten");
+  assert_eq!(code, 0, "{said}");
+}
+
+/// Fifty-eighth round: an undo of a sync over a file it had nothing to write at, edited and not to
+/// be read, stopped there and held the workspace as cut short: nothing could be recorded or
+/// committed until the file was made readable. A plain restore goes through but for that file, and
+/// says so; the undo does the same.
+#[test]
+fn an_undo_of_a_sync_over_a_file_that_may_not_be_read_is_done_but_for_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("undo-unreadable");
+  let probe = root.join("probe");
+  std::fs::write(&probe, "x").unwrap();
+  sh(&root, "chmod 000 probe");
+  if std::fs::read(&probe).is_ok() {
+    eprintln!("a file made unreadable can be read here (root): skipping");
+    return;
+  }
+  assert_eq!(run("w2", "echo k2 > b.txt && $NV commit . 'B changes b' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "echo 7 >> a.txt && $NV commit . 'A changes a' >/dev/null && $NV sync . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "cat b.txt").1, "k2\n");
+  let (code, said) = run("w1", "echo THE-EDIT > a.txt && chmod 000 a.txt && $NV restore . before-sync");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("may not be read") && said.contains("a.txt") && !said.contains("cut short"), "{said}");
+  assert_eq!(run("w1", "cat b.txt").1, "x\n");
+  let (code, said) = run("w1", "$NV snapshot .");
+  assert_ne!(code, 2, "{said}");
+  assert!(!said.contains("cut short"), "{said}");
+  assert_eq!(run("w1", "chmod 644 a.txt && cat a.txt").1, "THE-EDIT\n");
+}
