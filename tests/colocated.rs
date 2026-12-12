@@ -4035,3 +4035,18 @@ fn a_write_nobody_named_to_a_file_git_took_away_is_kept_by_a_look_at_every_file(
     assert!(after <= before.parse::<usize>().unwrap(), "{name}");
   }
 }
+
+/// A file Git stopped tracking, left on disk, and then made a directory: what is written in the
+/// directory is not the file Git let go of. The rule nv keeps for the file (`/util`) matched the
+/// directory too, and every file in it was left out: no snapshot, no status, nothing to commit,
+/// and the next write lost the first (fifty-sixth round).
+#[test]
+fn a_directory_where_git_let_go_of_a_file_is_not_left_out() {
+  let dir = adopted("dir-where-git-let-go-of-a-file");
+  ok(&dir, "echo v1 > util && git add util && git commit -qm 'add util' && $NV reconcile . >/dev/null");
+  ok(&dir, "git reset -q HEAD~1 && $NV snapshot . >/dev/null 2>&1; rm util && mkdir util && echo precious > util/mod.py");
+  assert!(ok(&dir, "$NV status .").contains("util/mod.py"), "status lists it");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  ok(&dir, "$NV commit . 'add util/' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:util/mod.py"), "precious");
+}
