@@ -1481,8 +1481,14 @@ fn untracked_in_the_way(
   changes: &[Change],
   links_make_way: bool,
 ) -> Result<Vec<Vec<u8>>> {
+  // A file removed is the one standing under another spelling only where the file system takes
+  // the two for one (fifty-fifth round: with `q` leaving, an untracked file `Q` where a directory
+  // `Q` had to be was not found on a file system that tells them apart, and the restore failed
+  // half-way).
+  let folds = root.join(META.to_ascii_uppercase()).join("workspace").is_file();
+  let key = |path: &[u8]| if folds { Names::fold(path) } else { path.to_vec() };
   let leaving: std::collections::HashSet<Vec<u8>> =
-    changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| Names::fold(path)).collect();
+    changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| key(path)).collect();
   let tracked = |store: &mut Store, path: &[u8]| -> Result<bool> {
     Ok(match from {
       // As a file: a directory the commit has is not a file it has at that path.
@@ -1514,7 +1520,7 @@ fn untracked_in_the_way(
       // Whatever stands here, file or link, nothing below it is in the workspace: what a link
       // leads to is not looked at (forty-sixth round: a file of that name in a directory outside
       // was taken for one in the way).
-      if leaving.contains(&Names::fold(parent)) || tracked(store, parent)? {
+      if leaving.contains(&key(parent)) || tracked(store, parent)? {
         break;
       }
       // A link standing where the commit left has a directory is that directory replaced: to a
@@ -1537,7 +1543,7 @@ fn untracked_in_the_way(
     }
     // What the commit tracks or the changes remove is asked first: only for the rest is the file
     // looked at (a hard reset looked at each of the 2,000 files it wrote, all of them tracked).
-    if !leaving.contains(&Names::fold(path))
+    if !leaving.contains(&key(path))
       && !tracked(store, path)?
       && (known || all_plain || link_on_the_way(root, path).is_none())
       && std::fs::symlink_metadata(root.join(to_path(path))).is_ok_and(|meta| !meta.is_dir())
@@ -5571,10 +5577,23 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
       stands_on.insert(parent);
       at = parent;
     }
-    if floor.is_some_and(|floor| !stands_on.contains(&floor)) {
+    if let Some(floor) = floor.filter(|floor| !stands_on.contains(floor)) {
       all_made = false;
       if !made.contains(hex(&at).as_str()) && at != base {
         stands_on.remove(&at);
+      }
+      // Nor anything the ref had behind it, though this workspace made it: a commit of its own,
+      // pushed before the other writer's, is from before that push all the same (fifty-fifth
+      // round: a mark of it, after a soft reset below the other writer's commit and a commit made
+      // again, was gone back to, and the next push took the other writer's line off the ref).
+      let mut below = Commit::parents_of(store, &floor)?.first().copied();
+      for _ in 0..65536 {
+        // Only as far down as there is anything left to take out.
+        let Some(id) = below.filter(|_| stands_on.iter().any(|on| *on != base)) else { break };
+        if id != base {
+          stands_on.remove(&id);
+        }
+        below = Commit::parents_of(store, &id)?.first().copied();
       }
     }
     // The state has to stand on one of those: be it, or have it behind it. A state that has more
@@ -6022,8 +6041,19 @@ fn restore_noted(
     // well, in what is kept, and left as it is, a change on top of the state (twenty-fourth round:
     // the edit was left on disk in no state, though the restore said what was on disk was kept).
     let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(changed, _)| changed.as_slice()).collect();
+    let mut links: Vec<Vec<u8>> = Vec::new();
     for (path, now, _) in status(ws, look)?.0 {
-      if !in_view(&ws.prefixes, &path, false) || changing.contains(path.as_slice()) || link_on_the_way(&ws.root, &path).is_some() {
+      if !in_view(&ws.prefixes, &path, false) || changing.contains(path.as_slice()) {
+        continue;
+      }
+      // A tracked file beyond a link is gone, and the link is what stands there: an untracked
+      // thing to a look that asks only about what is tracked, so taken from here (fifty-fifth
+      // round: with `--tracked`, a directory made a link was neither kept nor said).
+      if let Some(link) = link_on_the_way(&ws.root, &path) {
+        let rel = link.strip_prefix(&ws.root).unwrap_or(&link).as_os_str().as_bytes().to_vec();
+        if !changing.contains(rel.as_slice()) && !links.contains(&rel) {
+          links.push(rel);
+        }
         continue;
       }
       let had = match from {
@@ -6038,11 +6068,33 @@ fn restore_noted(
           }
           Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
         }
-        None if had.is_none() => continue,
+        // A file gone where what it went from has a directory: the file was the index's, from
+        // before, and what is in the directory is each file's own path (fifty-fifth round: `sub`,
+        // a file once and a directory again, was taken for gone, directory and all).
+        None if had.is_none_or(|e| e.is_dir()) => continue,
         None => None,
       };
       done.left.push(path.clone());
       edited.push((path, now));
+    }
+    for rel in links {
+      if edited.iter().any(|(path, _)| *path == rel) {
+        continue;
+      }
+      let full = ws.root.join(to_path(&rel));
+      let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+      let Ok((mode, bytes)) = read_content(&full, &meta) else { continue };
+      let had = match from {
+        Some(root) => crate::manifest::lookup(store, root, &rel)?,
+        None => None,
+      };
+      let id = object_id(Kind::Blob, &bytes);
+      if had.is_some_and(|e| e.mode == mode && e.id == id) {
+        continue;
+      }
+      let id = store.put(Kind::Blob, &bytes, had.filter(|e| !e.is_dir()).map(|e| e.id))?;
+      done.left.push(rel.clone());
+      edited.push((rel, Some(Entry { mode, id })));
     }
     if let (false, Some(went)) = (edited.is_empty(), went_from.or(ws.head)) {
       let rest = rest_of(
@@ -6217,6 +6269,24 @@ fn restore_noted(
     Going::State => on_where_it_stands(store, ws, target, author)?,
     _ => target,
   });
+  // A restore finished from a state it kept may write a file where the index still has one of
+  // its directories as a file, or a file where it has files below: the state has neither, and
+  // neither has the index (fifty-fifth round: `sub`, a file in the index and a directory of the
+  // state's files on disk, was a file gone to every later look, and the next snapshot dropped
+  // the directory).
+  if resuming {
+    // What is placed below goes into the index after this.
+    for path in &written {
+      for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+        if index.get(&path[..at]).is_some() {
+          index.remove(&path[..at]);
+        }
+      }
+      for below in index.paths_under(path) {
+        index.remove(&below);
+      }
+    }
+  }
   placed.into_index(&mut index);
   // On the disk before the note goes: a file system that keeps renames in no order could keep the
   // note's removal and not the workspace's file, and the files written be taken for an edit of

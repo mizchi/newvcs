@@ -138,6 +138,11 @@ every write: a walk of the tree afterwards found nothing left over.
 | Snapshots | one per tool call | one per burst of writes (25 ms of quiet ends a burst) |
 | When it is not there | nothing is recorded, silently | started again by the next hook or `--recorded` command, and looks at every file once |
 
+While a restore is cut short, nothing is recorded until it is finished, and
+a watcher is not started: `nv watch` refuses (exit 2) and names the
+`nv restore` that finishes it (fifty-fifth round: this was not written
+down).
+
 So the hook is exact and immediate for the agent's own tools and pays a
 walk for every shell command; the watcher pays nothing per tool and makes
 `--recorded` true for everything, at the price of a process and a short

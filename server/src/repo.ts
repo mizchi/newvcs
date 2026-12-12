@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, pathsConflict, refBeside, unsigned } from "./commit.ts";
+import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, refBeside, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
@@ -57,7 +57,8 @@ export type Answer = { status: number; body: Record<string, unknown> };
 const refusal = (status: number, error: string): Answer => ({ status, body: { error } });
 /// The rule of a ref that only promotion moves.
 export const PROMOTED = "promoted";
-export const promotedOnly = (ref: string) => `\`${ref}\` moves only by promotion: push to another ref, and have a candidate of it pinned and promoted`;
+export const PROMOTED_ONLY = "moves only by promotion: push to another ref, and have a candidate of it pinned and promoted";
+export const promotedOnly = (ref: string) => `\`${ref}\` ${PROMOTED_ONLY}`;
 const unhexId = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
 /// The most bytes of what a supervisor says to a worker.
 export const SAY_MAX = 4096;
@@ -235,6 +236,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -544,6 +546,9 @@ export class Repo extends DurableObject<Env> {
         const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
         // And what the server merged of it, as it was told the first time (thirteenth round).
         const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+        // And whose declarations it went into, as it was told then (fifty-fifth round: sent again,
+        // the answer named none, and a writer that had not heard the first never learned of them).
+        const scopedThen = sql.exec<{ said: string }>("SELECT said FROM landed_scoped WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
         return {
           status: before.moved ? "rebased" : "updated",
           commit: hex(landed),
@@ -552,6 +557,7 @@ export class Repo extends DurableObject<Env> {
           behind,
           since: since(),
           ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
+          ...(scopedThen ? { scoped: JSON.parse(scopedThen.said) as Scoped[] } : {}),
           again: true,
         };
       }
@@ -769,6 +775,7 @@ export class Repo extends DurableObject<Env> {
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
     const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
+    if (said.length > 0) sql.exec("INSERT OR REPLACE INTO landed_scoped (ref, sent, said) VALUES (?, ?, ?)", ref, sent, JSON.stringify(said));
     return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
   }
 
@@ -1447,11 +1454,20 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.sql.exec<{ rule: string }>("SELECT rule FROM ref_rules WHERE ref = ?", ref).toArray()[0]?.rule ?? null;
   }
 
-  /// Put a ref under a rule, or take it from under one (`null`).
-  setRule(ref: string, rule: string | null): void {
+  /// Put a ref under a rule, or take it from under one (`null`). A ref with no commit is not put
+  /// under one: nothing could start it then, neither a push nor a pin (fifty-fifth round).
+  setRule(ref: string, rule: string | null): boolean {
     this.schema();
-    if (rule === null) this.ctx.storage.sql.exec("DELETE FROM ref_rules WHERE ref = ?", ref);
-    else this.ctx.storage.sql.exec("INSERT OR REPLACE INTO ref_rules (ref, rule) VALUES (?, ?)", ref, rule);
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      if (rule === null) {
+        sql.exec("DELETE FROM ref_rules WHERE ref = ?", ref);
+        return true;
+      }
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) return false;
+      sql.exec("INSERT OR REPLACE INTO ref_rules (ref, rule) VALUES (?, ?)", ref, rule);
+      return true;
+    });
   }
 
   /// Approve a check policy, by its id; or take the approval back, which leaves every candidate
@@ -1679,11 +1695,32 @@ export class Repo extends DurableObject<Env> {
       .exec<{ by: string; path: string; ttl: number; active: number }>("SELECT by, path, ttl, active FROM scopes WHERE ref = ? AND by != ? AND active + ttl * 1000 >= ? ORDER BY by, path", ref, by, now)
       .toArray();
     if (rows.length === 0) return [];
-    const held = rows.map((r) => ({ ...r, fold: folded(r.path) }));
+    // Each declared path by its folded spelling, and each directory above one: a path is then
+    // asked about itself and the directories on its way, and costs its own depth, not how much is
+    // declared (fifty-fifth round: every path pushed was compared with every path declared, and
+    // 15,360 declared made a push of 100,000 paths take 38 s, the server held all along).
+    type Held = (typeof rows)[number];
+    const exact = new Map<string, Held[]>();
+    const above = new Map<string, Held[]>();
+    const add = (map: Map<string, Held[]>, key: string, h: Held) => {
+      const list = map.get(key);
+      if (list) list.push(h);
+      else map.set(key, [h]);
+    };
+    for (const h of rows) {
+      const fold = folded(h.path);
+      add(exact, fold, h);
+      for (let i = fold.indexOf("/"); i >= 0; i = fold.indexOf("/", i + 1)) add(above, fold.slice(0, i), h);
+    }
     const out: { path: string; by: string; held: string; until: number }[] = [];
+    const said = (path: string, list: Held[] | undefined) => {
+      for (const h of list ?? []) out.push({ path, by: h.by, held: h.path, until: h.active + h.ttl * 1000 });
+    };
     for (const path of paths) {
       const fold = folded(path);
-      for (const h of held) if (pathsConflict(fold, h.fold)) out.push({ path, by: h.by, held: h.path, until: h.active + h.ttl * 1000 });
+      said(path, exact.get(fold));
+      said(path, above.get(fold));
+      for (let i = fold.indexOf("/"); i >= 0; i = fold.indexOf("/", i + 1)) said(path, exact.get(fold.slice(0, i)));
     }
     return out;
   }
@@ -1706,6 +1743,14 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
       const by = this.labelOf(asker);
+      // On a ref a push could be to: one beside another as Git cannot hold them is none, and a
+      // declaration there holds nothing anyone pushes (fifty-fifth round: `MAIN` beside `main`).
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) {
+        for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+          const why = refBeside(ref, other);
+          if (why) return { status: 400, body: { error: why } };
+        }
+      }
       const now = Date.now();
       this.lapse(ref, now);
       const held = this.heldAgainst(ref, by, paths, now);

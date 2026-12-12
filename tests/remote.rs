@@ -10722,6 +10722,58 @@ fn a_restore_back_through_a_commit_made_again_below_the_ref_keeps_another_writer
   assert!(said.contains("w1\n"), "another writer's pushed line left the ref: {said}");
 }
 
+/// Fifty-fifth round: as above, but to a mark of the workspace's own pushed commit, made before
+/// the sync that brought another writer's commit on top of it. The commit below the one made
+/// again is the workspace's own, and the restore went there: its files were from before the
+/// other writer's push, and the next commit and push took that push back. What the ref had
+/// behind the other writer's commit is not somewhere to go, whoever made it.
+#[test]
+fn a_restore_to_an_own_mark_below_another_writers_push_after_a_commit_made_again_is_refused() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-restore-own-mark-below-reset");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/restore-own-mark-below-reset-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main seed && echo one > seed/f && echo x > seed/g && $NV commit seed first >/dev/null && $NV remote seed $URL main >/dev/null && $NV push seed >/dev/null \
+     && $NV clone $URL main a >/dev/null && $NV clone $URL main b >/dev/null \
+     && echo a-line >> a/g && $NV commit a 'a work' >/dev/null && $NV push a >/dev/null && $NV mark a mine >/dev/null \
+     && echo b-line >> b/f && $NV commit b 'b work' >/dev/null && $NV sync b >/dev/null && $NV push b >/dev/null \
+     && $NV sync a >/dev/null && cd a && $NV git reset -q --soft HEAD~1 && cd .. && $NV commit a 'made again' >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV restore a mine");
+  // Refused, or gone through with the other writer's line still there: never its push undone.
+  if code == 0 {
+    assert!(run("cat a/f").1.contains("b-line"), "{said}");
+  }
+  let (_, said) = run(
+    "echo own >> a/g && $NV commit a 'a again' >/dev/null; $NV sync a >/dev/null; $NV push a; $NV clone $URL main check >/dev/null && cat check/f",
+  );
+  assert!(said.contains("b-line\n"), "another writer's pushed line left the ref: {said}");
+}
+
 /// Fifty-fourth round: workspace A's commit, pushed by a checkout of A's store, and then made
 /// again by A without one of its lines: the sync said the commit made again was on the ref
 /// already, and the line stayed there and came back into A's files. Pushed from A itself, the

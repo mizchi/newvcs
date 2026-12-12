@@ -6547,3 +6547,70 @@ promotion of candidates (#98), on a local server.
 
 Counted towards three clean rounds: not this one. Work was lost beside Git and between writers
 inside the range.
+
+## The fifty-fifth round
+
+Kept to the safe range, on f62f03c (with the declarations and provenance of #98), with the same
+three random testers and an adversary of the server, on a local server that stopped once for a
+few minutes; what ran while it was down was set aside and run again on new repositories.
+
+- **Beside Git**, against Git in a twin directory: about 275 seeds and 68,800 steps, 1,861 kills
+  of nv, 302 of Git and 257 of the watcher, and 50,693 comparisons of the twins. Nothing was
+  lost.
+  - `nv check` said "in step" first, and exited 0, while a command was cut short. It says the two
+    are at the same commit and that a command was cut short, and exits 1
+    (`check_says_what_was_cut_short`).
+- **Many writers on a local server**, against a model of the lines each writer added: about 59
+  seeds of 3 to 7 writers, 153,000 commands, 3,417 kills (861 of them answers dropped after a
+  push or sync landed), 19,755 pushes, 11,306 syncs, 9,817 restores, 4,243 declarations,
+  releases and listings, and 1,395 looks at provenance.
+  - **Work lost inside the range.** As in the fifty-fourth round, but to a mark of the
+    workspace's own pushed commit, made before the sync that brought another writer's commit
+    on top of it: after a soft reset below that commit and a commit made again, `nv restore`
+    went to the mark, as to a commit the workspace made, and the next commit and push took the
+    other writer's line off the ref. Nothing the ref had behind the other writer's commit is
+    somewhere to go now, whoever made it
+    (`a_restore_to_an_own_mark_below_another_writers_push_after_a_commit_made_again_is_refused`).
+  - Seen once and not reduced: a settling `nv commit` killed with no message, many commits
+    after it, then `nv git commit` completing the held commit beneath them; one of the writer's
+    own lines left the ref. Probes of killed settling commits at many delays did not bring it
+    back.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 606 seeds, about
+  438,900 commands, 19,803 kills, 12,250 groups run at once, 23,935 restores and 3,050 forks;
+  Git ids of 606 commits checked against Git's.
+  - A restore cut short twice, the second time after it kept what the files had become, over a
+    path that had been a file and was a directory of the state's files again: the run that
+    finished it took the file for gone, said the directory was left on top, and the next
+    snapshot dropped it from the head while the files stayed on disk; `since` said `D sub` and
+    a commit went out without them. The index no longer keeps the file under the directory, and
+    a file gone where the state kept has a directory is not taken for a removal
+    (`a_restore_finished_after_two_cuts_keeps_a_directory_that_was_a_file`).
+  - With `--tracked`, finishing a restore cut short passed over a directory made a link: the
+    tracked files beyond it were skipped, the link was in no state and nothing was said. The
+    link is kept and named, as without `--tracked`
+    (`a_restore_finished_with_tracked_keeps_a_link_made_of_a_directory`).
+  - With `--tracked` or `--recorded`, an untracked file `Q` where the state has a directory, with
+    a tracked `q` leaving, was taken for `q` on a file system that tells them apart: the restore
+    wrote, and failed half-way. Names are folded there only where the file system folds them
+    (`a_restore_finds_an_untracked_file_in_the_way_beside_a_case_twin_leaving`).
+  - That a watcher is not started while a restore is cut short was not written down
+    (`docs/agents.md`).
+- **The server, given its address and nothing else**: about 200,000 requests to some 160
+  repositories, by a fuzzer with a model of each and by hand.
+  - Every path pushed was compared with every path declared: 15,360 paths declared made a push
+    of 100,000 paths take 38.4 s instead of 4.2, and a read of another repository waited as
+    long. A path is asked about itself and its directories now: 3.4 s, beside 3.3 s with none
+    declared (`docs/server.md`).
+  - A push sent again was answered without the declarations it went into.
+  - A key could be given the label `server`, which the server's own key is recorded as, and
+    take over its declarations.
+  - A declaration took `.gitmodules/x`, and refs no push can start (`MAIN` beside `main`).
+  - A ref with no commit could be put under `promoted`, and then nothing could start it.
+  - A push whose ref was put under the rule while it was sent was refused 400, not 403.
+  - The documentation said a declaration holds from one minute; the server takes one second,
+    and `nv team scope` minutes. It says so now.
+  (`a declaration is held to what a push is: its ref, its paths, its label; a push sent again
+  says what it said`, `a ref with no commit is not put under a rule, and a rule that lands while
+  a push is sent refuses it as before`.)
+
+Counted towards three clean rounds: not this one. Work was lost between writers inside the range.

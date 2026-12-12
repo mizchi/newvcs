@@ -92,11 +92,11 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, promotedOnly, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
-import { contentSaid, dotfile } from "./fsck.ts";
+import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 
 
 export { Repo };
@@ -1274,6 +1274,9 @@ export default {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
         if (arg === "all" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "a key's label is 1 to 64 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is not `all`" }, 400);
+        // What the server's own key does is recorded as `server`'s: a key given that label would
+        // be taken for it, in what it declares, pushes and is said to have sent (fifty-fifth round).
+        if (request.method === "POST" && arg.toLowerCase() === "server") return json({ error: "`server` is what the server's own key is recorded as: give this key another label" }, 400);
         // What each key is in every repository: asked before a grant, told after one.
         const index = repos.get(repos.idFromName(KEY_INDEX));
         const settle = async (hash: string | null) => {
@@ -1320,7 +1323,7 @@ export default {
           if (request.method === "DELETE") return (await repo.setRule(arg, null), new Response(null, { status: 204 }));
           if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
           if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\`: ?rule=${PROMOTED}` }, 400);
-          await repo.setRule(arg, PROMOTED);
+          if (!(await repo.setRule(arg, PROMOTED))) return json({ error: `\`${arg}\` has no commit yet: push its first one before it is under a rule` }, 409);
           return json({ ref: arg, rule: PROMOTED });
         }
         if (!/^[0-9a-f]{64}$/.test(arg)) return json({ error: "a policy is named by its id: 64 lowercase hex digits" }, 400);
@@ -1414,6 +1417,11 @@ export default {
         if (paths.length === 0 || paths.length > SCOPE_PATHS) return json({ error: `a declaration names 1 to ${SCOPE_PATHS} paths, one to a line` }, 400);
         const wrong = paths.find((p) => !pathOk(new TextEncoder().encode(p)));
         if (wrong !== undefined) return json({ error: `\`${wrong}\` is not a path a tree may have` }, 400);
+        // Nor one a push is refused for: a file Git reads, made a directory (fifty-fifth round).
+        for (const path of paths) {
+          const said = pathSaid(path);
+          if (said) return json({ error: said }, 400);
+        }
         return answered(await repo.scope(who.admin ? null : who.hash, arg, paths, ttl));
       }
       if (what === "events" && request.method === "GET") {
@@ -2029,6 +2037,8 @@ export default {
       // Refused by the repository itself, in the step that would have written: the error crosses
       // to here as its message.
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);
+      // A ref put under its rule while the push was sent: refused as one sent after (fifty-fifth round: 400).
+      if (error instanceof Error && error.message.includes(PROMOTED_ONLY)) return json({ error: error.message, rule: PROMOTED }, 403);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }
   },

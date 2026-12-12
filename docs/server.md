@@ -480,8 +480,10 @@ in `nv team` (after the list).
   cut short leaves it refusing more, never less.
 - **A ref only promotion moves**: `POST /<o>/<r>/rule/<ref>?rule=promoted`
   with the server's own key (`DELETE` takes the rule away). A push to it
-  is refused (403) before its body is read, and again in the step that
-  would write, whoever sends it, the server's own key included.
+  is refused (403) before its body is read, and again (403) in the step
+  that would write, whoever sends it, the server's own key included. A ref
+  with no commit is not put under the rule (409): nothing could start it
+  then, neither a push nor a pin (fifty-fifth round).
 - **Approved policies**: `POST /<o>/<r>/policy/<id>` with the server's
   own key approves the check policy with that id (the id of the content
   of the file the checks are read from); `DELETE` takes it back, and
@@ -607,8 +609,11 @@ nv team follow ./w w                     # a worker: the events since its cursor
   label declared there before. Refused, naming the holder and until when,
   while another label's declaration holds one of them, or a directory above
   or below one, the names folded as for spellings (`SRC/A` is `src/a`); a
-  path no tree may have is refused as a push's would be. At most 256 paths,
-  and from one minute to a day.
+  path no tree may have is refused as a push's would be, and so is one with
+  `.gitmodules` or `.gitattributes` as a directory on its way. A ref a push
+  could not start (`MAIN` beside `main`, `main/x`) takes no declaration. At
+  most 256 paths. The server takes a time in seconds, from one second to a
+  day (`ttl`); `nv team scope` takes minutes, from one to 1,440.
 - A declaration holds for its time after its holder last declared or pushed
   to the ref: a push by its label keeps it. Past that it lapses, with a
   `lapsed` event, at the next write to the ref's declarations or the next
@@ -619,8 +624,17 @@ nv team follow ./w w                     # a worker: the events since its cursor
 - A declaration refuses nothing but another declaration. A push into what
   another label declared lands, as any push of different paths does (writers
   do not queue behind each other), and its answer names each such path, who
-  declared it and the path declared; `nv push` says so on stderr. A ref with
-  no declaration asks nothing more of a push than whether it has one.
+  declared it and the path declared; `nv push` says so on stderr. The same
+  push sent again gets the same answer, these included. A ref with no
+  declaration asks nothing more of a push than whether it has one. One with
+  declarations asks, of each path pushed, about itself and each directory on
+  its way: a push costs its own paths, not how much is declared. Measured
+  under `cf dev` on the 4-core Linux VM, a push of 100,000 paths with 60
+  labels of 256 paths each declared (15,360) took 38.4 s before and held a
+  read of another repository as long; after, 3.4 s, beside 3.3 s with none
+  declared (fifty-fifth round).
+- The label `server` is what the server's own key is recorded as: no key is
+  given it.
 - A commit the server puts on a newer tip is another commit than the one its
   writer sent: its parent is the tip, and a signature made over the old
   parent is dropped (round 32). Both ids are kept, with the ref, the

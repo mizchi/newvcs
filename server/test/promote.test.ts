@@ -410,3 +410,48 @@ test("a declaration nobody acts on lapses; a push by its holder keeps it", async
   assert.equal(events[1]!.by, "w1");
   assert.deepEqual(events[1]!.paths, ["src"]);
 });
+
+test("a declaration is held to what a push is: its ref, its paths, its label; a push sent again says what it said", async () => {
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  // The server's own key is recorded under `server`: no other key is given that label.
+  assert.equal((await t.ask(`/o/r/keys/server?may=write`, { method: "POST" })).status, 400);
+  assert.equal((await t.ask(`/o/r/keys/server?may=write&hash=${"0".repeat(64)}`, { method: "POST" })).status, 400);
+  // Paths a push is refused, a declaration is: Git's own files are not directories.
+  for (const path of [".gitmodules/x", ".gitattributes/x", "a/.GITMODULES/x"]) {
+    assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: path, key: t.worker })).status, 400, path);
+  }
+  // A ref no push can start, beside `main`, takes no declaration.
+  for (const ref of ["MAIN", "main/x"]) {
+    assert.equal((await t.ask(`/o/r/scope/${ref}?ttl=60`, { method: "POST", body: "a", key: t.worker })).status, 400, ref);
+  }
+  // A push into what another declared, sent again: the same answer, the declaration named.
+  assert.equal((await t.ask(`/o/r/scope/dev?ttl=60`, { method: "POST", body: "src", key: t.worker })).status, 200);
+  const c = commit(idOf(t.dev[1]!), [["src/f", text("f\n")]], "into w1's");
+  const first = await body(await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(c, text("f\n")), key: w2 }));
+  const again = await body(await t.ask("/o/r/push/dev?after=2", { method: "POST", body: frame(c, text("f\n")), key: w2 }));
+  assert.equal(again.commit, first.commit);
+  assert.deepEqual(first.scoped, [{ path: "src/f", by: "w1", held: "src" }]);
+  assert.deepEqual(again.scoped, first.scoped);
+});
+
+test("a ref with no commit is not put under a rule, and a rule that lands while a push is sent refuses it as before", async () => {
+  const t = await team();
+  const empty = await t.ask(`/o/r/rule/rel?rule=promoted`, { method: "POST" });
+  assert.equal(empty.status, 409, await empty.clone().text());
+  // A push whose body is still coming when its ref is put under the rule.
+  let send!: (bytes: Uint8Array | null) => void;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      send = (bytes) => (bytes ? controller.enqueue(bytes) : controller.close());
+    },
+  });
+  const c = commit(idOf(t.dev[1]!), [["late", text("late\n")]], "late");
+  const pushing = t.ask("/o/r/push/dev?after=2", { method: "POST", body: stream, duplex: "half", key: t.worker } as RequestInit & { key: string });
+  await wait(50);
+  assert.equal((await t.ask(`/o/r/rule/dev?rule=promoted`, { method: "POST" })).status, 200);
+  send(frame(c, text("late\n")));
+  send(null);
+  const refused = await pushing;
+  assert.equal(refused.status, 403, await refused.clone().text());
+});

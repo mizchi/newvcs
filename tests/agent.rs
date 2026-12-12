@@ -4294,3 +4294,68 @@ fn a_mark_cannot_take_a_name_restore_takes_for_the_start_of_an_id() {
   // A name with a letter past `f`, or under six digits, is still a name.
   ok(&dir, "$NV mark . deadbeefz >/dev/null && $NV mark . abc >/dev/null");
 }
+
+/// A restore cut short twice, the second time after it kept what the files had become: a path
+/// that had been a file and is a directory again, holding the state's files, is not a file gone.
+/// The run that finished it took `sub` for a removal, and the next snapshot dropped `sub/` from
+/// the head while the files stayed on disk and status said nothing (fifty-fifth round).
+#[test]
+fn a_restore_finished_after_two_cuts_keeps_a_directory_that_was_a_file() {
+  let dir = workspace("restore-cut-twice-dir");
+  ok(&dir, "mkdir -p sub/bulk && for i in 0 1 2 3 4 5; do echo f$i > sub/bulk/f$i; done && $NV mark . X");
+  ok(&dir, "rm -r sub && echo file > sub && echo a2 > a.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . X --tracked");
+  ok(&dir, "rm sub && mkdir -p sub/bulk && for i in 0 1 2; do echo f$i > sub/bulk/f$i; done && echo more >> sub/bulk/f0");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . X");
+  let (code, said) = code_of(&dir, "$NV restore . X");
+  assert_eq!(code, 0, "{said}");
+  assert!(!dir.join(".nv/restoring").exists());
+  assert_eq!(ok(&dir, "$NV since . X"), "", "the files are the state's");
+  ok(&dir, "$NV snapshot . && $NV commit . c");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD sub | wc -l"), "6");
+}
+
+/// A restore cut short, and a directory of files both states have made a link since: finishing
+/// it, with or without `--tracked` (or `--recorded`, the link reported), keeps the link in the
+/// state it names, and says it is left on top. With `--tracked` it said nothing, kept nothing of the link, and left `A/d` off the disk
+/// (fifty-fifth round).
+#[test]
+fn a_restore_finished_with_tracked_keeps_a_link_made_of_a_directory() {
+  for how in ["", " --tracked", " --recorded"] {
+    let dir = workspace(&format!("restore-cut-link-dir{}", how.replace(' ', "")));
+    ok(&dir, "mkdir A && echo d > A/d && $NV mark . X && echo b2 > b.txt && $NV snapshot .");
+    let _ = code_of(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . X{how}"));
+    assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+    ok(&dir, "rm -r A && ln -s elsewhere A");
+    if how == " --recorded" {
+      ok(&dir, "$NV record . A");
+    }
+    let (code, said) = code_of(&dir, &format!("$NV restore . X{how}"));
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("on top of it: A "), "{how}: says the link is left: {said}");
+    let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("{how}: names what it kept: {said}")));
+    ok(&dir, &format!("$NV restore . {kept}"));
+    assert_eq!(ok(&dir, "readlink A"), "elsewhere", "{how}");
+  }
+}
+
+/// An untracked file where the state has a directory, with a tracked file of the same name in
+/// another case leaving (`Q` and `q`): on a file system that tells the two apart, the file is still in the way,
+/// and a restore that does not record what is untracked refuses before it writes anything. It
+/// wrote, and failed half-way (fifty-fifth round).
+#[test]
+fn a_restore_finds_an_untracked_file_in_the_way_beside_a_case_twin_leaving() {
+  for how in ["--tracked", "--recorded"] {
+    let dir = workspace(&format!("restore-case-twin{how}"));
+    if ok(&dir, "echo x > CASE && ls; rm CASE").contains("case") {
+      return; // A file system that folds case: the two are one file there.
+    }
+    ok(&dir, "mkdir Q && echo base > Q/a && $NV mark . M0");
+    ok(&dir, "rm -r Q && mkdir -p Q/a && echo n > Q/a/f && echo low > q && echo b2 > b.txt && $NV snapshot .");
+    ok(&dir, "rm -r Q && echo untracked > Q");
+    let (code, said) = code_of(&dir, &format!("$NV restore . M0 {how}"));
+    assert_eq!(code, 2, "{how}: {said}");
+    assert!(said.contains("stand where the state restored has something else: Q"), "{how}: {said}");
+    assert_eq!(ok(&dir, "cat Q b.txt q"), "untracked\nb2\nlow", "{how}");
+  }
+}

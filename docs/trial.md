@@ -103,19 +103,26 @@ and a commit pushed by a checkout of the same store, then made again without a l
 line on the ref. It found a mark named like the start of an id, and checks whose candidates
 could outlive them, read the repository's clone, or stop the check unsaid, and a checker's
 key that could be made a supervisor's. All are fixed, and the fifty-fourth is not counted as
-clean.
+clean. The fifty-fifth lost work between writers: `restore` to a mark of the workspace's own
+pushed commit, after a soft reset below another writer's push and a commit made again, went to
+files from before that push, and the next push took it off the ref. It found a restore cut
+short twice whose finish took a directory of the state's files for a file gone, so that a
+commit went out without them; `--tracked` finishes that passed over a directory made a link,
+or an untracked file beside a tracked one of the same name in another case; and on the server,
+declarations that made a push cost what was declared, and a label taken for the server's own.
+All are fixed, and the fifty-fifth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
-- beside Git, against plain Git in a twin directory: 80 seeds, about 9,400 nv commands and
-  11,700 Git commands, 1,380 kills of nv, 172 of Git and 299 of the watcher (the fifty-fourth
+- beside Git, against plain Git in a twin directory: about 275 seeds and 68,800 steps, 1,861
+  kills of nv, 302 of Git and 257 of the watcher, and 50,693 comparisons (the fifty-fifth
   round);
-- snapshots, restores, checkouts and forks: 246 seeds and 68 of killed restores, about 135,400
-  commands and 5,200 kills, and 669 commits' Git ids checked against Git's;
-- many writers on one server: 51 seeds, about 27,000 commands, 1,446 kills and 3,004 pushes,
-  with amends and soft resets;
-- the promotion of candidates: 22 seeds and about 17,100 requests against a model, 197 checks
-  and 43 promotions, and 504 grants raced across repositories.
+- snapshots, restores, checkouts and forks: 606 seeds, about 438,900 commands, 19,803 kills and
+  23,935 restores, and 606 commits' Git ids checked against Git's;
+- many writers on one server: about 59 seeds, 153,000 commands, 3,417 kills and 19,755 pushes,
+  with amends, soft resets, declarations and provenance;
+- the server given its address alone: about 200,000 requests to 160 repositories, against a
+  model of each (the promotion of candidates included).
 
 ## Keep Git as where the work lives
 

@@ -51,6 +51,16 @@
 - [ ] `git rm --cached` of a file that a rule also ignores: `nv status` and the states nv
   records said different things of it (beside Git, minor).
 
+## From the fifty-fifth round
+
+- [ ] Seen once, not made again by probes of killed settling commits at many delays (seed 41 of
+  the many-writers tester): a settling `nv commit` with no message was killed, the workspace
+  went on taking `nv commit <msg>` while `nv git` said a pull --rebase had stopped, and
+  `nv git commit -m` then completed the held commit; the next sync put it beneath the later
+  commits, and one of the writer's own committed lines left the disk and the ref. In a related
+  probe, `nv git commit -m` during a stopped sync folded a held commit's content into the new
+  commit and dropped its message.
+
 ## From the forty-fourth round
 
 - [ ] Wording: an `nv commit` beside Git that loses to a slow `git commit` of a person's ends
