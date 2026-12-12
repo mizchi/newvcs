@@ -4629,6 +4629,34 @@ fn a_file_put_in_place_after_the_last_look_and_before_the_restore_writes_is_kept
   }
 }
 
+/// Sixty-first round: a restore looked for a link on the way to a directory once, and took the
+/// directory for one from then on. A directory replaced by a link to elsewhere after the first of
+/// its files was written had the second written through the link, over a file outside the
+/// workspace.
+#[test]
+fn a_directory_made_a_link_while_a_restore_writes_its_files_is_not_written_through() {
+  let dir = workspace("restore-link-between");
+  let out = dir.parent().unwrap().join("outside-link-between");
+  let away = dir.parent().unwrap().join("away-link-between");
+  let _ = std::fs::remove_dir_all(&out);
+  let _ = std::fs::remove_dir_all(&away);
+  std::fs::create_dir_all(&out).unwrap();
+  std::fs::write(out.join("y.txt"), "OUTSIDE\n").unwrap();
+  ok(
+    &dir,
+    "echo y1 > d/y.txt && $NV snapshot . >/dev/null && $NV mark . m1 >/dev/null && echo x3 > d/x.txt && echo y3 > d/y.txt && $NV snapshot . >/dev/null",
+  );
+  ok(
+    &dir,
+    &format!(
+      "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . m1 >/dev/null 2>&1 &) ; for i in $(seq 1 600); do grep -q '^x1$' d/x.txt 2>/dev/null && break; sleep 0.01; done; mv d {} && ln -s {} d && sleep 4",
+      away.display(),
+      out.display()
+    ),
+  );
+  assert_eq!(std::fs::read_to_string(out.join("y.txt")).unwrap(), "OUTSIDE\n", "written through the link");
+}
+
 /// Sixtieth round: `nv git reset --hard`, `nv git restore <path>` and `nv git checkout -- <path>`
 /// (no Git beside them) record a file before they write over it, but not what reaches it after
 /// that look: a line appended, or a file saved as editors save, was on disk no more and in no

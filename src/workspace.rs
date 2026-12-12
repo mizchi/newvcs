@@ -991,7 +991,9 @@ pub(crate) fn write_text(root: &Path, file: &Path, bytes: &[u8], bits: Option<u3
     out.write_all(bytes)?;
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(bits))?;
     crate::limits::die_at("text-writing");
-    std::fs::rename(&temp, file)
+    // Swapped in, where the caller looks at what comes out (sixty-first round: a sync wrote its
+    // markers over a file saved after its look, by a rename that took the save away).
+    if SWAPPING.with(std::cell::Cell::get) { swap_into(&temp, file) } else { std::fs::rename(&temp, file) }
   })();
   written.map_err(|e| {
     let _ = std::fs::remove_file(&temp);
@@ -1545,7 +1547,10 @@ fn place_as(
   if entry.mode == MODE_LINK || entry.mode == MODE_GITLINK || ways.0.contains(&dest) {
     ways.forget();
   }
-  if !ways.0.contains(parent) {
+  // Swapping, a writer may be at work in the workspace: its directories are looked at for each
+  // file, not taken for directories once one of their files is written (sixty-first round: a
+  // directory made a link between two of its files had the second written through the link).
+  if SWAPPING.with(std::cell::Cell::get) || !ways.0.contains(parent) {
     // A link where a directory of the tree has to be makes way for the directory: the file is
     // written in the workspace, never wherever the link leads.
     while let Some(link) = link_on_the_way(root, path) {

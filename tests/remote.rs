@@ -6622,6 +6622,87 @@ fn a_file_renamed_over_the_path_while_a_sync_writes_is_kept() {
   assert!(found, "the save is in no state: {said}\n{log}");
 }
 
+/// Sixty-first round: where a sync leaves both versions for a person, it wrote the file with the
+/// markers by a plain rename. A writer that saved as editors do after the sync's look and before
+/// it wrote lost the save: it was on disk no more, in no state, and nothing said so. The same
+/// where the file was edited and not committed, and the sync merged the edit.
+#[test]
+fn a_file_renamed_over_the_path_while_a_sync_writes_both_versions_is_kept() {
+  for (name, mine) in [
+    ("committed", "echo mine > a.txt && $NV commit . mine >/dev/null"),
+    ("uncommitted", "echo mine > a.txt"),
+    ("merged", "perl -pi -e 's/^line 2$/mine/' shared.txt"),
+  ] {
+    let Some((root, url)) = shared_file(&format!("sync-both-saved-{name}")) else { return };
+    let file = if name == "merged" { "shared.txt" } else { "a.txt" };
+    let theirs = if name == "merged" { "perl -pi -e 's/^line 10$/theirs/' shared.txt" } else { "echo theirs > a.txt" };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && {theirs} && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && {mine} && (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1 &) && sleep 1 && echo LATE > tmp.x && mv tmp.x {file} && sleep 3 && cat ../sync.out"
+      ),
+    );
+    assert_eq!(code, 0, "{name}: {said}");
+    let log = script(&root.join("d"), "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -8").1;
+    let found = log.lines().any(|id| {
+      script(
+        &root.join("d"),
+        &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && cat ../late-{id}/{file}; rm -rf ../late-{id}"),
+      )
+      .1
+      .trim()
+        == "LATE"
+    });
+    assert!(found, "{name}: the save is in no state: {said}\n{log}");
+    assert!(said.contains(file), "{name}: nothing said: {said}");
+  }
+}
+
+/// Sixty-first round: a `git commit` made while a sync wrote files left the sync's work in a
+/// branch `nv-kept-…` and the files the sync had written, the ref's, on disk as changes not
+/// committed on top of Git's commit. The next commit took them in as the workspace's own, and
+/// once the ref had reverted the other writer's change, a push took the revert back. The files
+/// the sync wrote are put back as Git's commit has them, and the next sync brings the ref's
+/// change as the ref's.
+#[test]
+fn beside_git_a_git_commit_during_a_sync_does_not_make_the_refs_change_the_workspaces() {
+  let Some((root, url)) = shared_file("git-commit-mid-sync") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine > x.txt && $NV commit . mine >/dev/null && (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1 &) && sleep 1 && echo z > z.txt && git add z.txt && git commit -q -m z && sleep 3 && cat ../sync.out && echo status=[$(git status --short --untracked-files=no | tr '\\n' ' ')]"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("status=[]"), "the ref's change is left as the workspace's: {said}");
+  // The other writer takes its change back; this workspace commits and pushes something else.
+  let (code, said) = script(
+    &root,
+    "cd c && echo one > a.txt && $NV commit . revert >/dev/null && $NV push . >/dev/null && cd ../d && echo w > w.txt && $NV commit . w >/dev/null && ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV push . 2>&1)) && cd ../c && $NV sync . >/dev/null 2>&1; cat a.txt; ls",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(said.lines().next(), Some("one"), "the revert was taken back: {said}");
+  assert!(said.contains("w.txt") && said.contains("z.txt"), "{said}");
+}
+
+/// Sixty-first round: a sync that found Git on another branch at its end (`git switch` made while
+/// it wrote) brought that branch along to the ref's commit, where the one the sync started on
+/// stayed behind. Git is left as it is, and said to be elsewhere; back on the branch, the next
+/// sync brings it along.
+#[test]
+fn beside_git_a_branch_switched_to_during_a_sync_is_not_moved() {
+  let Some((root, url)) = shared_file("switch-mid-sync") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && git rev-parse HEAD > ../before && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo sync=$? >> ../sync.out) & ) && sleep 1 && git switch -q -c side && sleep 3 && cat ../sync.out && test $(git rev-parse side) = $(cat ../before) && echo side-kept && git switch -q main && $NV sync . 2>&1 && git log -1 --format=%s main && cat a.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("side-kept"), "the branch switched to was moved: {said}");
+  assert!(said.trim_end().ends_with("theirs\ntheirs"), "main was not brought along after: {said}");
+}
+
 /// Beside Git, an edit of a file Git is told to leave as it is (`assume-unchanged`,
 /// `skip-worktree`) is one Git does not see and nv does not commit. A sync over it where the ref
 /// changed the file is refused, as `git pull` refuses it; a push that lands and catches up keeps

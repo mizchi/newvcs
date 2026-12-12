@@ -964,7 +964,17 @@ with nothing touched, as Git's `pull` is (sixtieth round: the sync
 merged the edit, took the flag off, and the next commit, made for another
 file, published the edit). A sync keeps the two flags on the files it writes; one killed between
 writing Git's index and setting them again leaves the flags off, which
-`git ls-files -v` shows. Files a sparse checkout keeps out of
+`git ls-files -v` shows. Too late to refuse is a push that lands on a
+newer tip which changed such a file: it catches up as any push does, the
+file is merged on disk and Git is still told to leave it, so the merged
+edit is in no commit until the flag is taken off (sixty-first round,
+where it was found; refusing the push after it landed would leave the
+ref ahead of the workspace). A sync that finds Git on another branch
+than the one the workspace publishes from, because Git was switched
+while it wrote, does not bring Git along: the workspace stands on the
+ref's commit, Git's branches are left as they were, and switching back
+lets any command of nv's bring Git along there (sixty-first round: the
+branch switched to was moved to the ref's commit). Files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` and `nv pending` do not

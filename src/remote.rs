@@ -4426,11 +4426,16 @@ fn arrive_from(
                    displaced: Vec<(std::path::PathBuf, std::path::PathBuf)>,
                    held: Option<(&std::fs::File, Option<workspace::Moment>)>,
                    path: &[u8],
+                   looked: Option<Option<Entry>>,
                    done: &mut Synced|
    -> Result<()> {
     for (at_path, aside) in displaced {
       let rel = at_path.strip_prefix(&ws.root).unwrap_or(&at_path).as_os_str().as_encoded_bytes().to_vec();
-      let seen = at(store, head_root, &rel)?.filter(|e| !e.is_dir());
+      // What the look found at the path: the commit's, or what the file was read as.
+      let seen = match looked {
+        Some(looked) if rel == path => looked,
+        _ => at(store, head_root, &rel)?.filter(|e| !e.is_dir()),
+      };
       let open = if rel == path { held } else { None };
       if let Some(found) = workspace::set_aside_kept(store, &aside, seen, open)? {
         let on = done.written_late_kept.or(before);
@@ -4591,12 +4596,27 @@ fn arrive_from(
             }
             _ => None,
           };
+          // The look at this file done, and nothing written over it yet.
+          crate::limits::pause_at("arrive-placing");
+          // Written over by an exchange, what comes out looked at against what was read: a file
+          // saved since by a rename is kept (sixty-first round: the save was in no state).
+          let held = watching
+            .as_ref()
+            .filter(|(at, file, mark)| *at == path && workspace::moment_of(file) == *mark)
+            .and_then(|(_, file, mark)| Some((file.try_clone().ok()?, *mark)));
+          let open = held.as_ref().map(|(file, mark)| (file, *mark));
           match merged {
             Some((text, true, mode)) => {
               let entry = Entry { mode, id: store.put(Kind::Blob, &text, ours.map(|e| e.id))? };
               if Some(entry) != ours {
-                placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
+                let (result, displaced) = if resuming {
+                  (workspace::place(store, &ws.root, &path, entry), Vec::new())
+                } else {
+                  workspace::swapping(|| workspace::place(store, &ws.root, &path, entry))
+                };
+                placed.add(path.clone(), result?);
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
+                set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
               }
               if Some(entry) != new {
                 pending.push((path.clone(), Some(entry)));
@@ -4605,15 +4625,25 @@ fn arrive_from(
             // Both changed the same lines: both versions, as a sync leaves them, for a person.
             Some((text, false, _)) => {
               let file = ws.root.join(workspace::to_path(&path));
-              if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+              if resuming && std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 std::fs::remove_file(&file).map_err(|e| e.to_string())?;
               }
               let written = crate::store::object_id(Kind::Blob, &text);
-              let mode = std::fs::symlink_metadata(&file).map_or(0o100644, |meta| {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 }
-              });
-              workspace::write_text(&ws.root, &file, &text, None)?;
+              let (mode, bits) = match std::fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_file() => {
+                  use std::os::unix::fs::PermissionsExt;
+                  let runs = meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0;
+                  (if runs { 0o100755 } else { 0o100644 }, meta.permissions().mode() & 0o7777)
+                }
+                _ => (0o100644, 0o644),
+              };
+              if resuming {
+                workspace::write_text(&ws.root, &file, &text, Some(bits))?;
+              } else {
+                let (result, displaced) = workspace::swapping(|| workspace::write_text(&ws.root, &file, &text, Some(bits)));
+                result?;
+                set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
+              }
               note_arrived_as(ws, &path, Some((mode, written)), Some(length))?;
               given.insert(path.clone(), length);
               match new {
@@ -4665,14 +4695,28 @@ fn arrive_from(
         if let Some(parent) = file.parent() {
           std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // A link standing there makes way: the text is never written through it.
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        // A link standing there makes way: the text is never written through it. (A rename
+        // takes its place; swapped, it is looked at with the rest of what comes out.)
+        if resuming && std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
           std::fs::remove_file(&file).map_err(|e| e.to_string())?;
         }
         let written = crate::store::object_id(Kind::Blob, &text);
         // The text is for a person to settle; the mode is settled already, and is on the file.
         let bits = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-        workspace::write_text(&ws.root, &file, &text, Some(bits))?;
+        if resuming {
+          workspace::write_text(&ws.root, &file, &text, Some(bits))?;
+        } else {
+          // Swapped in: what was saved at the path after the look comes out, and is kept
+          // (sixty-first round: the markers were written over an editor's save).
+          let held = watching
+            .as_ref()
+            .filter(|(at, file, mark)| *at == path && workspace::moment_of(file) == *mark)
+            .and_then(|(_, file, mark)| Some((file.try_clone().ok()?, *mark)));
+          let open = held.as_ref().map(|(file, mark)| (file, *mark));
+          let (result, displaced) = workspace::swapping(|| workspace::write_text(&ws.root, &file, &text, Some(bits)));
+          result?;
+          set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
+        }
         // With the length its markers were merged with, where it was merged here: a file taken
         // as an earlier arrival wrote it has that arrival's.
         let length = given.get(&path).copied().unwrap_or_else(|| length_now(&path));
@@ -4709,7 +4753,7 @@ fn arrive_from(
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
               }
               let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-              set_aside(store, ws, author, displaced, open, &path, &mut done)?;
+              set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
             }
             None => {
               let displaced = if resuming {
@@ -4722,7 +4766,7 @@ fn arrive_from(
               index.remove(&path);
               note_arrived(ws, &path, None)?;
               let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-              set_aside(store, ws, author, displaced, open, &path, &mut done)?;
+              set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
             }
           }
         }
@@ -4755,7 +4799,7 @@ fn arrive_from(
         }
         done.written += 1;
         let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-        set_aside(store, ws, author, displaced, open, &path, &mut done)?;
+        set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
       }
       None => {
         let displaced = if resuming {
@@ -4769,7 +4813,7 @@ fn arrive_from(
         note_arrived(ws, &path, None)?;
         done.removed += 1;
         let open = held.as_ref().and_then(|(file, mark)| file.as_ref().map(|file| (file, *mark)));
-        set_aside(store, ws, author, displaced, open, &path, &mut done)?;
+        set_aside(store, ws, author, displaced, open, &path, None, &mut done)?;
       }
     }
   }

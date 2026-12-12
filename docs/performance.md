@@ -638,6 +638,14 @@ before, 458 ms after): each removal went into what the next sync waited
 for. What comes out is removed once all the files are written, and a kill
 before that leaves it under `.nv/writing`, which the next command clears.
 
+Since the sixty-first round, while they exchange, they look at every
+directory of every file they put in place for a link, not once per
+directory: a directory made a link between two files was written through.
+The same 2,000 files on the same VM, this time busy with four other
+processes (load 7.7 on 4 cores), medians of sixteen runs interleaved with
+the binary from before the change: 672.6 ms before, 634.3 ms after. The
+extra `lstat`s are within the noise of a busy machine.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

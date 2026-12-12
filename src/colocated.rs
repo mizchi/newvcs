@@ -471,6 +471,17 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
   if let Some(what) = busy(&ws.root) {
     return Err(format!("Git is in the middle of {what}: finish or abort it with Git, and Git will be brought along then"));
   }
+  // What came from the ref belongs on the branch the workspace publishes from: Git switched to
+  // another while a sync wrote is not moved there (sixty-first round: `side`, made during the
+  // sync, was moved to the ref's commit and `main` stayed behind). Git is left as it is.
+  if let Some((now, from)) = off_branch(ws) {
+    return Err(format!(
+      "Git is on {} and the workspace publishes from {}: Git was not brought along, and nothing of Git's was changed. `git switch {}` and any command of nv's brings it along there",
+      branch_named(&now),
+      branch_named(&from),
+      from.as_deref().unwrap_or("<branch>")
+    ));
+  }
   locked(&ws.root)?;
   // Git's history holds every version of every file; what came from a server came with the
   // latest only. The rest is fetched before Git is written to.
@@ -1520,6 +1531,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         let _ = std::fs::remove_file(meta(&root, KEEPING));
         kept = Some(name);
       }
+      let mut put_back: Vec<String> = Vec::new();
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
@@ -1538,6 +1550,19 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         let index = ws.load_index();
         let differ: Vec<_> =
           crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| workspace::still_as_indexed(ws, &index, path)).collect();
+        // A commit Git made on the point the two last agreed, while nv went on from there with
+        // what came from a server (a `git commit` made while a sync wrote): the files nv wrote
+        // of the server's, still as it wrote them, are put back as Git's commit has them. Left,
+        // they were the ref's change on disk as one of the workspace's own, and the next commit
+        // published it (sixty-first round: a push took back a revert the ref had made since).
+        // nv's commit is under its branch, and the next sync brings the ref's change as the ref's.
+        if kept.is_some()
+          && let (Some(was), Some(theirs)) = (was, id)
+          && holds(store, theirs, was)?
+        {
+          let agreed = root_of(store, Some(was))?;
+          put_back_as_git_has(store, ws, agreed, from, &differ, &mut put_back)?;
+        }
         // One Git's commit does not have and its index does not either (`git rm --cached` and a
         // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
         // takes it for one too, and publishes it no more (forty-ninth round: the next `nv commit`
@@ -1594,13 +1619,64 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         Some(_) => return Ok(Some(format!("followed Git to {at}, without its history, which nv cannot take in (`nv check .` says why)"))),
         None => {}
       }
+      let back = if put_back.is_empty() {
+        String::new()
+      } else {
+        format!(". What it had written of the server's is back as Git's commit has it, and the next `nv sync` brings it again: {}", put_back.join(", "))
+      };
       Ok(Some(match kept {
-        Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git"),
+        Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git{back}"),
         None if own => format!("took in the commit an earlier `nv commit` made and did not live to take in: nv is at {at}"),
         None => format!("took in Git's commits: nv is at {at}"),
       }))
     }
   }
+}
+
+/// Put back as Git's commit has them (`differ`, against nv's) the files that came from a server
+/// (changed between where the two last agreed, `agreed`, and nv's commit, `from`), each swapped
+/// out and kept where it is no longer what nv wrote. Named in `said`.
+fn put_back_as_git_has(
+  store: &mut Store,
+  ws: &Workspace,
+  agreed: Option<Id>,
+  from: Option<Id>,
+  differ: &[crate::manifest::Change],
+  said: &mut Vec<String>,
+) -> Result<()> {
+  let from_server: std::collections::HashSet<Vec<u8>> =
+    crate::manifest::diff(store, agreed, from)?.into_iter().map(|(path, _)| path).collect();
+  let _aside = workspace::SetAside::hold();
+  let mut kept: Option<Id> = None;
+  for (path, entry) in differ.iter().filter(|(path, _)| from_server.contains(path)) {
+    if entry.is_some_and(|e| e.is_dir()) || workspace::link_on_the_way(&ws.root, path).is_some() {
+      continue;
+    }
+    let wrote = match from {
+      Some(from) => crate::manifest::lookup(store, from, path)?.filter(|e| !e.is_dir()),
+      None => None,
+    };
+    let displaced = match entry {
+      Some(entry) => {
+        let (result, displaced) = workspace::swapping(|| workspace::place(store, &ws.root, path, *entry));
+        result?;
+        displaced
+      }
+      None => {
+        let (_, aside) = workspace::unplace_setting_aside(&ws.root, path);
+        aside.map(|aside| (ws.root.join(workspace::to_path(path)), aside)).into_iter().collect()
+      }
+    };
+    for (at, aside) in displaced {
+      let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_encoded_bytes().to_vec();
+      let looked = if &rel == path { wrote } else { None };
+      if let Some(found) = workspace::set_aside_kept(store, &aside, looked, None)? {
+        kept = Some(workspace::keep_found(store, ws, crate::AUTHOR, kept.or(ws.head), &rel, found)?);
+      }
+    }
+    said.push(String::from_utf8_lossy(path).into_owned());
+  }
+  Ok(())
 }
 
 /// Whether Git's repository has this commit of nv's, by Git's id for it.

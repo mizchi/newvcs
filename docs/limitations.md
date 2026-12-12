@@ -858,7 +858,12 @@
   two names gets the plain rename, and with it the loss. A directory
   with files in it made at the path in the window is exchanged back and
   the command stops naming it, with nothing lost. A restore or a sync
-  that finishes one cut short does not exchange.
+  that finishes one cut short does not exchange. Writing through a link:
+  where one of a file's directories is made a link in that window, the
+  restore and the sync look at every directory of every file they put in
+  place (sixty-first round: a directory made a link between two files was
+  written through); a link made between that look and the exchange, a
+  window of microseconds, is still written through.
 - A look at the files is not one moment. A file removed, or made a
   directory, while a snapshot looks is taken as gone; one the look found
   both as a file and as a directory with files in it is looked at again,
