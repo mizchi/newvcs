@@ -343,7 +343,7 @@ mod tests {
   /// that only looks like one (another length, another name, text before it) is text.
   #[test]
   fn a_marker_is_one_of_the_length_the_path_was_given() {
-    let root = std::env::temp_dir().join(format!("nv-drivers-markers-{}", std::process::id()));
+    let root = crate::test_dir("nv-drivers-markers");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let seven = b"a\n<<<<<<< yours\nb\n=======\nc\n>>>>>>> theirs\nd\n";
@@ -365,7 +365,7 @@ mod tests {
   /// be; one that leads to a pipe is no result, and the merge does not wait on it.
   #[test]
   fn a_result_left_as_a_link_is_read_from_the_top() {
-    let root = std::env::temp_dir().join(format!("nv-drivers-link-{}", std::process::id()));
+    let root = crate::test_dir("nv-drivers-link");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join(".nv/merge-1-0")).unwrap();
     std::fs::write(root.join("kept.txt"), "kept\n").unwrap();
@@ -386,7 +386,7 @@ mod tests {
   /// the user's own file says, which is below both.
   #[test]
   fn gits_own_attributes_file_is_read_beside_it() {
-    let root = std::env::temp_dir().join(format!("nv-drivers-info-{}", std::process::id()));
+    let root = crate::test_dir("nv-drivers-info");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join(".git").join("info")).unwrap();
     std::fs::write(root.join(".gitattributes"), "list.txt -merge\nplain.txt merge=tree\n").unwrap();

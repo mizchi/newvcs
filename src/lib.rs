@@ -31,6 +31,7 @@ pub mod output;
 pub mod remote;
 pub mod safe;
 pub mod store;
+pub mod team;
 pub mod textdiff;
 pub mod union;
 pub mod watch;
@@ -202,6 +203,14 @@ pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<
   sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// A name for a ref, as the server holds it (`refOk` in `server/src/commit.ts`): a name Git can
+/// hold as a branch's.
+pub fn ref_name_ok(name: &str) -> bool {
+  let parts_ok = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+  let whole_ok = name != "HEAD" && !name.starts_with('-') && !name.ends_with('.') && !name.contains("..") && name.len() <= 255;
+  parts_ok && whole_ok && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
 /// Replace a file's contents so that whoever reads it, at any moment and
 /// after a process is killed at any moment, finds the old contents or the
 /// new, never a part of either. Every file that says where a workspace or
@@ -237,6 +246,27 @@ pub(crate) fn temporary_for(path: &std::path::Path) -> std::path::PathBuf {
   }
   let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
   path.with_file_name(format!(".{name}.tmp{}", std::process::id()))
+}
+
+/// Where a unit test keeps its files: under one directory for each run of the tests, in a place
+/// for files of the moment. A run takes away what runs before it left that are not running any
+/// more: each left its directories behind, and runs of them filled a disk (forty-ninth round).
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+  static CLEARED: std::sync::Once = std::sync::Once::new();
+  let all = std::env::temp_dir().join("nv-unit-tests");
+  CLEARED.call_once(|| {
+    for entry in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+      let pid = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
+      // A process that is gone answers a signal of 0 with ESRCH; one of another user's, with EPERM.
+      if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)) {
+        let _ = std::fs::remove_dir_all(entry.path());
+      }
+    }
+  });
+  let dir = all.join(std::process::id().to_string()).join(name);
+  let _ = std::fs::create_dir_all(all.join(std::process::id().to_string()));
+  dir
 }
 
 #[cfg(test)]

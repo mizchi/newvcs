@@ -314,7 +314,7 @@ nv push alice
   2  git d102f3f  nv 4740bd06396c  Add a script that greets the world  (conditions not run on it)
        A main.py
 pushed 2 commits: 2 as they were, 0 put on a newer tip; `main` on http://localhost:8799/dog/hello-walk-b is now at d102f3f
-`main` was given the 1 commit of history this workspace stands on first, which the server did not have (from Git, or from another repository): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole
+`main` was given the 1 commit of history this workspace stands on first, which the server did not have as they are (from Git, from another repository, or pushed before and put on a newer tip there): a ref begins on a commit the repository has, or on nothing, and `nv clone` takes it whole
 4 file contents sent; nothing else came from the ref in 332 ms
 ```
 

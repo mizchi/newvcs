@@ -318,26 +318,82 @@ fn configured(root: &Path) -> (How, bool) {
   })
 }
 
-/// Whether line endings may be converted in the workspace at `root`: `core.autocrlf` or
-/// `core.eol=crlf` set, or a rule of `text`, `eol` or `crlf` in the `.gitattributes` at its top
-/// or in `.git/info/attributes`. For the safe range (`crate::safe`), which takes the files'
-/// rules as they are said at the top, not in every directory.
-pub fn converted_somewhere(root: &Path) -> bool {
+/// Whether the files of the workspace at `root` are converted on their way in or out: by
+/// `core.autocrlf` or `core.eol=crlf`, or by a rule of `text`, `eol`, `crlf`,
+/// `working-tree-encoding`, `filter` or `ident` in any `.gitattributes` the index has, in
+/// `.git/info/attributes`, or in the user's or the system's attributes file. For the safe range
+/// (`crate::safe`), which takes any such rule as a conversion, whatever files it names.
+/// `everywhere`: the `.gitattributes` of every directory of the index is looked for too, on disk;
+/// otherwise only the one at the top, which costs nothing in the size of the tree.
+pub fn converted_somewhere(root: &Path, everywhere: bool) -> bool {
   let (otherwise, text_crlf) = configured(root);
   if !matches!(otherwise, How::AsIs) || text_crlf {
     return true;
   }
-  let converts = |text: String| {
-    text.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
+  let converts = |text: &[u8]| {
+    String::from_utf8_lossy(text).lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
       line.split_whitespace().skip(1).any(|attr| {
         let name = attr.split('=').next().unwrap_or(attr);
-        !attr.starts_with('-') && !attr.starts_with('!') && matches!(name, "text" | "eol" | "crlf")
+        !attr.starts_with('-')
+          && !attr.starts_with('!')
+          && matches!(name, "text" | "eol" | "crlf" | "working-tree-encoding" | "filter" | "ident")
       })
     })
   };
-  [root.join(".gitattributes"), root.join(".git").join("info").join("attributes")]
-    .into_iter()
-    .any(|file| std::fs::read_to_string(file).is_ok_and(converts))
+  if crate::git::outer_attributes(root).is_some_and(|text| converts(&text)) {
+    return true;
+  }
+  let mut files = vec![b".gitattributes".to_vec()];
+  if everywhere && let Ok(ws) = crate::workspace::Workspace::open(root) {
+    // Each directory the index has a file in, whether or not the index has its `.gitattributes`:
+    // Git reads one that is not tracked as well.
+    let mut dirs: Vec<Vec<u8>> = ws
+      .load_index()
+      .entries()
+      .into_iter()
+      .filter_map(|(path, _)| path.iter().rposition(|&b| b == b'/').map(|at| path[..at].to_vec()))
+      .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for dir in dirs {
+      let mut at = dir.len();
+      loop {
+        all.push(dir[..at].to_vec());
+        match dir[..at].iter().rposition(|&b| b == b'/') {
+          Some(slash) => at = slash,
+          None => break,
+        }
+      }
+    }
+    all.sort();
+    all.dedup();
+    files.extend(all.into_iter().map(|dir| [dir.as_slice(), b"/.gitattributes"].concat()));
+  }
+  let read = |path: &[u8]| std::fs::read(root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))).ok();
+  files
+    .iter()
+    .filter_map(|path| read(path))
+    .chain(std::fs::read(root.join(".git").join("info").join("attributes")).ok())
+    .any(|text| converts(&text))
+}
+
+/// The note a workspace keeps once a command of the safe range found its files converted: a state
+/// recorded then holds them as the rules wrote them, and going back to it once nothing converts
+/// writes them otherwise.
+pub const CONVERTED_ONCE: &str = "converted-once";
+
+/// Where the safe range is on, note in the workspace at `root` that it recorded something while
+/// line endings were converted (the configuration, or a rule at the top or outside the tree): its
+/// restores are outside the range from then on. Every command that records a state comes here, by
+/// the log of it (forty-seventh round: the hook, the watcher, `checkpoint` and `adopt` noted
+/// nothing, and a restore to what they recorded gave LF where the file had CRLF).
+pub fn note_if_converted(root: &Path) -> crate::Result<()> {
+  let note = root.join(".nv").join(CONVERTED_ONCE);
+  if !crate::safe::on().unwrap_or(false) || note.exists() || !converted_somewhere(root, false) {
+    return Ok(());
+  }
+  crate::write_whole(&note, b"")
 }
 
 impl Eols {

@@ -36,10 +36,82 @@ import { objectId } from "./hash.ts";
 const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 
 /// What a key may do in a repository. Writing includes reading.
-export type May = "read" | "write";
+/// What a key may do. `read` and `write` as ever; and for a team that promotes candidates
+/// (mizchi/newvcs#98), a `worker` writes as `write` does, a `checker` records how checks went, and
+/// a `supervisor` pins candidates, promotes them and says what is to be repaired. Each reads.
+export type May = "read" | "write" | "worker" | "checker" | "supervisor";
+export const KINDS: readonly May[] = ["read", "write", "worker", "checker", "supervisor"];
+/// What a request asks to do.
+export type Need = "read" | "write" | "check" | "supervise";
 
 /// Whether what a key may do is enough for what it asks.
-export const enough = (has: May | null, needs: May) => has === "write" || (has === "read" && needs === "read");
+export const enough = (has: May | null, needs: Need) =>
+  has !== null &&
+  (needs === "read" ||
+    (needs === "write" && (has === "write" || has === "worker")) ||
+    (needs === "check" && has === "checker") ||
+    (needs === "supervise" && has === "supervisor"));
+
+/// An answer of the promotion's: what to say, and the status to say it with.
+export type Answer = { status: number; body: Record<string, unknown> };
+const refusal = (status: number, error: string): Answer => ({ status, body: { error } });
+/// The rule of a ref that only promotion moves.
+export const PROMOTED = "promoted";
+/// How many commits one push carries at most. What a push makes the repository do while every
+/// other request of it waits, and what it holds meanwhile, grows with its commits (round 29: a push
+/// of 80,000 small commits, 15 MiB, held the repository for 20 s on `cf dev`, and made workerd
+/// hold 470 MB more where a deployed Worker has 128 MB). The client refuses to send more, and says
+/// how to make fewer.
+export const PUSH_COMMITS_MAX = 4096;
+
+/// How many paths one push changes at most, over all its commits. The repository writes rows for
+/// each while every other request of it waits, and on `cf dev` every other request of the server
+/// (round 32: one commit of 300,000 paths held it 44.7 s). A tree of 91,497 files is one push; a
+/// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
+/// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
+export const PUSH_PATHS_MAX = 100_000;
+
+/// How many parts the paths of one push have at most, over all its commits: each directory on the
+/// way and the file's own name. Reading a path, and landing it, costs its parts; a push of 100,000
+/// paths ten deep is within it. The client sends history in pushes within it (`src/remote.rs`).
+export const PUSH_PARTS_MAX = 1_000_000;
+
+/// The parts of the paths a commit, as sent, changes, read from where each says how long it is:
+/// nothing decoded or checked, and a commit cut short counts what it has.
+export function partsOf(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const u32 = () => (at + 4 <= bytes.length ? view.getUint32((at += 4) - 4, true) : -1);
+  const parents = u32();
+  if (parents < 0) return 0;
+  at += 32 * parents;
+  const said = u32();
+  if (said < 0) return 0;
+  at += said;
+  let parts = 0;
+  for (let n = u32(); n > 0; n--) {
+    const length = u32();
+    if (length < 0 || at + length > bytes.length) return parts;
+    parts += 1;
+    for (let i = at; i < at + length; i++) if (bytes[i] === 0x2f) parts += 1;
+    at += length;
+    if (at >= bytes.length) return parts;
+    const kind = bytes[at]!;
+    at += kind === 0 ? 1 : 1 + 4 + 32;
+  }
+  return parts;
+}
+
+export const PROMOTED_ONLY = "moves only by promotion: push to another ref, and have a candidate of it pinned and promoted";
+/// Why a candidate is too far ahead to be promoted in one step, and what to do.
+const farther = (ref: string, commits: number, what = `${PUSH_COMMITS_MAX.toLocaleString("en-US")} commits`) =>
+  `a promotion takes what a push may, at most ${what}, and this candidate is ${commits.toLocaleString("en-US")} commits past \`${ref}\`'s tip: pin one nearer first`;
+export const promotedOnly = (ref: string) => `\`${ref}\` ${PROMOTED_ONLY}`;
+const unhexId = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
+/// The most bytes of what a supervisor says to a worker.
+export const SAY_MAX = 4096;
+/// The most events one read hands over.
+export const EVENTS_PAGE = 1000;
 export type Step = { seq: number; id: string; bytes: Uint8Array };
 /// Where a file's content is in the bucket: at `at` in the pack `pack`, or
 /// in an object of its own when `pack` is null.
@@ -79,11 +151,35 @@ export function placedOf(spots: Spots, from = 0, to = spots.ids.length / 32): Pl
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
 /// `again`: the commits were on the ref before this push, which the ref may have gone on past; the
 /// Worker does not hand it on.
-export type Landed = { status: "updated" | "rebased"; commit: string; commits: string[]; seq: number; behind: number; since: Step[]; merged?: string[]; again?: true };
+export type Landed = {
+  status: "updated" | "rebased";
+  commit: string;
+  commits: string[];
+  seq: number;
+  behind: number;
+  since: Step[];
+  merged?: string[];
+  again?: true;
+  /// Paths the push changed that another key's live declaration holds (`scope`): said, not refused.
+  scoped?: Scoped[];
+};
+/// A path a push changed, the key whose declaration holds it, and the path declared.
+export type Scoped = { path: string; by: string; held: string };
 export type PushResult =
   | Landed
   | { status: "conflict"; commit: string; tip: string; paths: string[]; behind: number }
   | { status: "unknown-base"; tip: string | null };
+
+/// Who sent a push, and each of its commits as it was sent: what `accept` keeps beside a commit
+/// that lands as another, and asks declarations about.
+type Sender = { submitted: (i: number) => Uint8Array; asker: string | null };
+
+/// How long a declaration of paths holds when its holder neither pushes nor declares again, in
+/// seconds, unless it says; and the longest it may say.
+export const SCOPE_TTL = 1800;
+export const SCOPE_TTL_MAX = 86400;
+/// The most paths one declaration names.
+export const SCOPE_PATHS = 256;
 
 /// A path's entry, as a pusher states it and as the server knows it.
 export type Stated = { mode: number; id: string };
@@ -104,8 +200,6 @@ export type UnionPlan = {
 const decoder = nameText;
 const encoder = new TextEncoder();
 const REGULAR = [0o100644, 0o100755, 0o100664];
-/// The directories whose `.gitattributes` speak of a path, the top first (`union::attribute_dirs`).
-const attributeDirs = (path: string) => ["", ...[...path.matchAll(/\//g)].map((m) => path.slice(0, m.index))];
 const attributesAt = (dir: string) => (dir ? `${dir}/.gitattributes` : ".gitattributes");
 
 /// How many pushes a ref keeps of those it refused: the newest. A refused push is its writer's
@@ -188,10 +282,21 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS links_checked (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ref_rules (ref TEXT PRIMARY KEY, rule TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS policies (id TEXT PRIMARY KEY, made INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, source TEXT NOT NULL, commit_id TEXT NOT NULL, expect TEXT NOT NULL, policy TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS checks (candidate INTEGER NOT NULL, attempt TEXT NOT NULL, policy TEXT NOT NULL, outcome TEXT NOT NULL, checker TEXT NOT NULL, key TEXT, at INTEGER NOT NULL, PRIMARY KEY (candidate, attempt));
+      CREATE TABLE IF NOT EXISTS promotions (candidate INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS stale (candidate INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS provenance (landed BLOB PRIMARY KEY, submitted BLOB NOT NULL, ref TEXT NOT NULL, seq INTEGER NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, signed BLOB) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS provenance_submitted ON provenance (submitted);
+      CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -217,18 +322,68 @@ export class Repo extends DurableObject<Env> {
     return null;
   }
 
+  /// The hash of the key a label has here, if it has one.
+  hashOf(label: string): string | null {
+    if (!this.made) return null;
+    const [row] = this.ctx.storage.sql.exec<{ hash: string }>("SELECT hash FROM keys WHERE label = ?", label).toArray();
+    return row?.hash ?? null;
+  }
+
+  /// On the one object that holds every repository's grants (`KEY_INDEX`): a key's grants are all a
+  /// checker's or none of them is. A check runs a candidate's code with a checker's key, so that
+  /// key may do nothing anywhere that the code should not (fifty-second round: a key that was a
+  /// checker in one repository was a supervisor in another, and nothing asked). What is claimed
+  /// is claimed before the repository grants it, in one step with the look at what conflicts, and
+  /// let go of after: a grant cut short or refused leaves a claim that refuses more, never less.
+  /// The repositories whose grants of the key conflict, or none.
+  claim(hash: string, repo: string, may: May): string[] {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    const checker = may === "checker";
+    // The repository asked of too: a checker's key granted again there under its own label, as
+    // something else, is a checker's key made something else (fifty-fourth round: it became a
+    // supervisor's in its own repository, and so could be one anywhere).
+    const conflicts = sql
+      .exec<{ repo: string; may: string }>("SELECT DISTINCT repo, may FROM claims WHERE hash = ?", hash)
+      .toArray()
+      .filter((row) => (row.may === "checker") !== checker)
+      .map((row) => `${row.repo} (\`${row.may}\`)`);
+    if (conflicts.length > 0) return [...new Set(conflicts)].sort();
+    sql.exec("INSERT OR IGNORE INTO claims (hash, repo, may) VALUES (?, ?, ?)", hash, repo, may);
+    return [];
+  }
+
+  /// What a key is in a repository now that the repository has said (`null`: nothing): every
+  /// other claim of it there goes.
+  settle(hash: string, repo: string, may: May | null): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    sql.exec("DELETE FROM claims WHERE hash = ? AND repo = ? AND may != ?", hash, repo, may ?? "");
+  }
+
   /// Refuse, as a key taken back, a request whose key no longer may do what it asks. Asked in the
   /// same synchronous step as the write it guards, so that a key taken back before the write is
   /// refused by it, however long the request took to get here (twenty-second round: a push whose
   /// body had come, checked, landed after its key was taken back). `null` is the server's own key.
-  private hold(asker: string | null, needs: May): void {
+  private hold(asker: string | null, needs: Need): void {
     if (asker !== null && !enough(this.may(asker), needs)) throw new Error(TAKEN_BACK);
   }
 
   /// Whether there was a key under that label to take back.
+  /// What the label declared is let go with it, each with an event, as a release is (fifty-sixth
+  /// round: a declaration of a key taken back held for its whole time, and nobody could let it go).
   revoke(label: string): boolean {
     this.schema();
-    return this.ctx.storage.sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten > 0;
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten === 0) return false;
+      const held = sql.exec<{ ref: string; path: string }>("SELECT ref, path FROM scopes WHERE by = ? ORDER BY ref, path", label).toArray();
+      sql.exec("DELETE FROM scopes WHERE by = ?", label);
+      const byRef = new Map<string, string[]>();
+      for (const { ref, path } of held) byRef.set(ref, [...(byRef.get(ref) ?? []), path]);
+      for (const [ref, paths] of byRef) this.event("released", { ref, by: label, paths });
+      return true;
+    });
   }
 
   /// The labels, what each may do, and the hash its key is known by. Not the keys: nobody has
@@ -247,15 +402,57 @@ export class Repo extends DurableObject<Env> {
     return ["refs", "keys", "placed"].some((table) => tables.has(table) && sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length > 0);
   }
 
+  /// Whether a path changed on the ref after position `since`, each path asked once.
+  private movedSince(ref: string, since: number): (path: string) => boolean {
+    const sql = this.ctx.storage.sql;
+    const seen = new Map<string, boolean>();
+    return (path) => {
+      let moved = seen.get(path);
+      if (moved === undefined) {
+        moved = sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, path, since).toArray().length > 0;
+        seen.set(path, moved);
+      }
+      return moved;
+    };
+  }
+
+  /// Whether `holds` is true of a directory above a path: each directory asked once, and a path
+  /// looks no higher than the first directory above it that was looked at before (sixtieth round:
+  /// every directory of every path asked, and named again, 1,000 union paths 500 directories deep
+  /// held every repository for 13 s; a plain push of 1,990 of them put on a moved tip 9 s).
+  private static above(holds: (dir: string) => boolean): (path: string) => boolean {
+    // Whether it is true of the directory or of one above it.
+    const known = new Map<string, boolean>();
+    return (path) => {
+      const fresh: string[] = [];
+      let answer = false;
+      for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+        const dir = path.slice(0, i);
+        const was = known.get(dir);
+        if (was !== undefined) {
+          answer = was;
+          break;
+        }
+        fresh.push(dir);
+      }
+      for (let n = fresh.length - 1; n >= 0; n--) {
+        answer = answer || holds(fresh[n]!);
+        known.set(fresh[n]!, answer);
+      }
+      return answer;
+    };
+  }
+
   /// The paths of `mine` that changed after position `since`, or that a
   /// change after it sits above or below.
   private clashes(ref: string, mine: string[], since: number): string[] {
     const sql = this.ctx.storage.sql;
     const moved = (path: string) => sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, path, since).toArray().length > 0;
+    const dirMoved = Repo.above(this.movedSince(ref, since));
     return mine.filter((path) => {
       if (moved(path)) return true;
       // A file where this push has a directory...
-      for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) if (moved(path.slice(0, i))) return true;
+      if (dirMoved(path)) return true;
       // ...or anything inside a directory where this push has a file. `0` is the character after `/`.
       return sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", since).toArray().length > 0;
     });
@@ -385,6 +582,9 @@ export class Repo extends DurableObject<Env> {
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
+      // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
+      // the step that would write, as the rule may have been set since the Worker asked.
+      if (this.rule(ref) === PROMOTED) throw new Error(promotedOnly(ref));
       // The contents are in the bucket already. Whatever becomes of the commits, the repository has them.
       this.place(contents);
       if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
@@ -432,30 +632,8 @@ export class Repo extends DurableObject<Env> {
       }
 
       // Landed before, as it was or moved: the same answer again.
-      const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
-      if (before && at) {
-        const landed = new Uint8Array(before.landed);
-        const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, landed).toArray()[0]!.seq;
-        const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", ref, seq - chain.length, seq).toArray();
-        // How far behind it was, as it was told the first time: from where its base was to where
-        // the chain was put (twelfth round: sent again, it was told 0).
-        const parent = first.parents[0];
-        // A chain with no parent was put on the tip as from the ref's start, as the first time.
-        const base = parent ? sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0]?.seq : 0;
-        const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
-        // And what the server merged of it, as it was told the first time (thirteenth round).
-        const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
-        return {
-          status: before.moved ? "rebased" : "updated",
-          commit: hex(landed),
-          commits: ids.map((r) => hex(new Uint8Array(r.id))),
-          seq,
-          behind,
-          since: since(),
-          ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
-          again: true,
-        };
-      }
+      const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
+      if (again) return again;
 
       // Every one of them is on the ref already, though not from this push: the ref has them.
       if (had === all.length && at) {
@@ -485,6 +663,7 @@ export class Repo extends DurableObject<Env> {
           behind,
           sent,
           since,
+          { submitted: (i) => chain[i]!, asker },
         );
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
@@ -546,6 +725,7 @@ export class Repo extends DurableObject<Env> {
     behind: number,
     sent: Uint8Array,
     since: () => Step[],
+    from: Sender | null = null,
   ): PushResult {
     const sql = this.ctx.storage.sql;
     let seq = at?.seq ?? 0;
@@ -562,9 +742,10 @@ export class Repo extends DurableObject<Env> {
     // not asked again for each path (a push of one file ran 27 statements, where one before these
     // tables ran 15, each while every other writer of the repository waits).
     const [has] = sql
-      .exec<{ spelled: number; indexed: number; unspelled: number; dirs: number }>(
+      .exec<{ spelled: number; indexed: number; unspelled: number; dirs: number; scoped: number }>(
         `SELECT EXISTS (SELECT 1 FROM spelled_from_start WHERE ref = ?1) AS spelled, EXISTS (SELECT 1 FROM indexed WHERE ref = ?1) AS indexed,
-           EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs`,
+           EXISTS (SELECT 1 FROM live_unspelled WHERE ref = ?1) AS unspelled, EXISTS (SELECT 1 FROM ref_dirs WHERE ref = ?1) AS dirs,
+           EXISTS (SELECT 1 FROM scopes WHERE ref = ?1) AS scoped`,
         ref,
       )
       .toArray();
@@ -575,6 +756,12 @@ export class Repo extends DurableObject<Env> {
     const linked = { unspelled: has?.unspelled === 1 };
     let dirsHeld = has?.dirs === 1;
     let setDir = false;
+    // Who sent it, by label, asked only where it is needed: a commit that did not land as it was
+    // sent, or a ref with paths declared.
+    let by: string | null = null;
+    const sender = () => (by ??= this.labelOf(from!.asker));
+    const scoped = from !== null && has?.scoped === 1;
+    const touched: string[] = [];
     const ids: Uint8Array[] = [];
     let previous = onto;
     for (let i = 0; i < count; i++) {
@@ -585,6 +772,27 @@ export class Repo extends DurableObject<Env> {
       seq += 1;
       this.putCommit(id, encoded);
       sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, ?, ?)", ref, seq, id);
+      // Made again on a newer tip, a commit is not the one its writer sent, nor what a signature
+      // was made over: both ids are kept, and the commit as it was sent where a signature was
+      // dropped from it (mizchi/newvcs#98). Only the parent and the signature differ, so a
+      // commit that lost nothing but its parent is as long as it was.
+      // A commit that lands as it was sent is the very bytes it came as, and is not hashed again.
+      const submitted = from?.submitted(i);
+      if (submitted !== undefined && submitted !== encoded) {
+        const sentId = idOf(submitted);
+        if (hex(sentId) !== hex(id)) {
+          sql.exec(
+            "INSERT OR IGNORE INTO provenance (landed, submitted, ref, seq, by, at, signed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            id,
+            sentId,
+            ref,
+            seq,
+            sender(),
+            Date.now(),
+            submitted.length !== encoded.length ? submitted : null,
+          );
+        }
+      }
       // Spelled first, what is refused refused before anything is written of it (twenty-fifth round:
       // 200,000 removals of paths that never were were each indexed before the first was refused).
       // What the commit removes goes before what it sets, as it is one change of the files: in the
@@ -597,6 +805,7 @@ export class Repo extends DurableObject<Env> {
       spellSets(sql as unknown as Sql, ref, sets, (tree) => this.entriesOf(tree), linked);
       // Where each changed, and to what, as many rows to a statement as it binds.
       const paths = landed.changes.map((c) => decoder.decode(c.path));
+      if (scoped) touched.push(...paths);
       for (let from = 0; from < paths.length; from += PARAMS_MAX - 2) {
         const part = paths.slice(from, from + PARAMS_MAX - 2);
         sql.exec(
@@ -638,7 +847,9 @@ export class Repo extends DurableObject<Env> {
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
-    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since() };
+    const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
+    if (said.length > 0) sql.exec("INSERT OR REPLACE INTO landed_scoped (ref, sent, said) VALUES (?, ?, ?)", ref, sent, JSON.stringify(said));
+    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
   }
 
   /// Where a commit is that a new ref starts on: a ref that holds it after its start, and at which
@@ -781,6 +992,9 @@ export class Repo extends DurableObject<Env> {
     // A ref started on another ref's commit has that commit's history behind it, and the server
     // has it (thirty-seventh round: the pusher's word was taken there, and a base with another
     // writer's line in it dropped the line).
+    const setWhole = Repo.above((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR);
+    const movedAfter = this.movedSince(ref, base);
+    const movedAbove = Repo.above(movedAfter);
     const atBase = (path: string) => {
       const found = this.entryAt(ref, path, base);
       if (found !== undefined) return found;
@@ -788,7 +1002,7 @@ export class Repo extends DurableObject<Env> {
         const was = this.entryOf(ref, path, base);
         return was && { mode: was.mode, id: was.id };
       }
-      return attributeDirs(path).slice(1).some((dir) => this.entryAt(ref, dir, base)?.mode === MODE_DIR) ? undefined : null;
+      return setWhole(path) ? undefined : null;
     };
     const paths = [...new Set(commits.flatMap((c) => c.changes.map((x) => decoder.decode(x.path))))];
     const clash = this.clashes(ref, paths, base);
@@ -802,6 +1016,9 @@ export class Repo extends DurableObject<Env> {
       return { mode: said.mode, id: Uint8Array.from(said.id.match(/../g)!.map((b) => parseInt(b, 16))) };
     };
     const plan: UnionPlan = { tip: hex(new Uint8Array(at.tip)), tipSeq: at.seq, paths: [], attributes: [], contents: [] };
+    // Each commit's changes by path, looked up once each (fifty-seventh round: a scan of every
+    // commit's changes for every path held the server for the square of the paths, 20 s for 1,000).
+    const byPath = commits.map((c) => new Map(c.changes.map((x) => [decoder.decode(x.path), x])));
     const wanted: Uint8Array[] = [];
     const dirs = new Set<string>();
     for (const path of clash) {
@@ -810,7 +1027,7 @@ export class Repo extends DurableObject<Env> {
       // The path itself moved, as a file, and nothing above or below it did.
       const theirs = this.entryAt(ref, path, at.seq);
       if (!theirs || !REGULAR.includes(theirs.mode)) return { why: `${path} is not a file on the ref` };
-      const above = attributeDirs(path).slice(1).some((dir) => sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, dir, base).toArray().length > 0);
+      const above = movedAbove(path);
       const below = sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", base).toArray().length > 0;
       if (above || below) return { why: `a directory moved at ${path}` };
       // Its entry at the base: the ref's word where it has one, the pusher's where it has none.
@@ -821,12 +1038,18 @@ export class Repo extends DurableObject<Env> {
       // thirteenth round: 8 of 1,100 union pushes were refused for it). Only where the ref's
       // history says it was not there, or is silent, which the check above has made sure of.
       const baseEntry = said === null ? null : unhexed(said);
-      const changes = commits.map((c) => c.changes.find((x) => decoder.decode(x.path) === path));
+      const changes = byPath.map((changed) => changed.get(path));
       if (changes.some((c) => c && (!c.entry || c.entry.mode !== theirs.mode))) return { why: `${path} is removed or changes mode` };
       if (baseEntry && baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
       plan.paths.push({ path, mode: theirs.mode, base: baseEntry && hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
       wanted.push(...(baseEntry ? [baseEntry.id] : []), theirs.id, ...changes.flatMap((c) => (c?.entry ? [c.entry.id] : [])));
-      for (const dir of attributeDirs(path)) dirs.add(dir);
+      // Its directories, up to the first one another path named.
+      for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+        const dir = path.slice(0, i);
+        if (dirs.has(dir)) break;
+        dirs.add(dir);
+      }
+      dirs.add("");
     }
     // The rules are the ones the pusher started from, and still the ref's: where they moved since
     // the base, or move in the push, they are not the pusher's to state.
@@ -834,7 +1057,7 @@ export class Repo extends DurableObject<Env> {
       const file = attributesAt(dir);
       if (!statedAttributes.has(file)) return { why: `${file} is not stated` };
       if (paths.includes(file)) return { why: `the push changes ${file}` };
-      if (sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, file, base).toArray().length > 0) return { why: `${file} changed on the ref since the base` };
+      if (movedAfter(file)) return { why: `${file} changed on the ref since the base` };
       const indexedRule = atBase(file);
       const said = statedAttributes.get(file) ?? null;
       if (indexedRule !== undefined && !sameAs(indexedRule, said)) return { why: `${file} was not at the base what the push says` };
@@ -845,8 +1068,10 @@ export class Repo extends DurableObject<Env> {
       }
     }
     // Every content read for the merge is one this repository was given.
-    const found = this.where(wanted);
-    if (new Set(found.map((c) => hex(c.id))).size !== new Set(wanted.map(hex)).size) return { why: "a content the merge needs was not sent" };
+    // Each once, however many paths and commits have it.
+    const distinct = [...new Map(wanted.map((id) => [hex(id), id])).values()];
+    const found = this.where(distinct);
+    if (found.length !== distinct.length) return { why: "a content the merge needs was not sent" };
     plan.contents = found;
     return plan;
   }
@@ -854,6 +1079,41 @@ export class Repo extends DurableObject<Env> {
   /// Land what the server merged for a push: `merged` is the push's chain made again on the tip
   /// the plan was made at, with the union paths' merged contents, which are in `contents`.
   /// `{ moved: true }` if the ref moved since, for the merge to be made again.
+  /// The answer a push of `sent` to `ref` was given when it landed, given again: as it was or
+  /// moved, how far behind it was, what the server merged of it, and whose declarations it went
+  /// into. `null` where it has not landed.
+  private landedBefore(ref: string, sent: Uint8Array, first: { parents: Uint8Array[] }, length: number, since: () => Step[]): PushResult | null {
+    const sql = this.ctx.storage.sql;
+    const chain = { length };
+    const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    if (!before) return null;
+    const landed = new Uint8Array(before.landed);
+    const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, landed).toArray()[0]!.seq;
+    const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", ref, seq - chain.length, seq).toArray();
+    // How far behind it was, as it was told the first time: from where its base was to where
+    // the chain was put (twelfth round: sent again, it was told 0).
+    const parent = first.parents[0];
+    // A chain with no parent was put on the tip as from the ref's start, as the first time.
+    const base = parent ? sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0]?.seq : 0;
+    const behind = before.moved && base !== undefined ? Math.max(0, seq - chain.length - base) : 0;
+    // And what the server merged of it, as it was told the first time (thirteenth round).
+    const merged = sql.exec<{ paths: string }>("SELECT paths FROM landed_merged WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    // And whose declarations it went into, as it was told then (fifty-fifth round: sent again,
+    // the answer named none, and a writer that had not heard the first never learned of them).
+    const scopedThen = sql.exec<{ said: string }>("SELECT said FROM landed_scoped WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    return {
+      status: before.moved ? "rebased" : "updated",
+      commit: hex(landed),
+      commits: ids.map((r) => hex(new Uint8Array(r.id))),
+      seq,
+      behind,
+      since: since(),
+      ...(merged ? { merged: JSON.parse(merged.paths) as string[] } : {}),
+      ...(scopedThen ? { scoped: JSON.parse(scopedThen.said) as Scoped[] } : {}),
+      again: true,
+    };
+  }
+
   landMerged(
     ref: string,
     chain: Uint8Array[],
@@ -870,36 +1130,55 @@ export class Repo extends DurableObject<Env> {
     const commits = chain.map(decode);
     const remade = merged.map(decode);
     const sent = idOf(chain[chain.length - 1]!);
+    // The same commits, but for the parents and the union paths' contents, which the repository has.
+    const union = new Set(unionPaths);
+    if (remade.length !== commits.length) throw new Error("a merge on the server is a chain as long as the push");
+    remade.forEach((commit, i) => {
+      const was = commits[i]!;
+      // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
+      // parent and the tree (a review of the thirty-second round's pull request: held to the
+      // signed header, a signed push that needed a union merge was refused).
+      if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
+      commit.changes.forEach((c, j) => {
+        const w = was.changes[j]!;
+        if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");
+        const same = (c.entry === null && w.entry === null) || (c.entry && w.entry && c.entry.mode === w.entry.mode && hex(c.entry.id) === hex(w.entry.id));
+        if (!same && !union.has(decoder.decode(c.path))) throw new Error("a merge on the server changed a path that is not merged by union");
+      });
+    });
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
+      // The same push, sent again while this one was being merged, may have landed first: it is
+      // not merged and landed a second time, and this one gets its answer (fifty-ninth round: sent
+      // eight times at once, it landed eight times, each told another id).
+      const again = this.landedBefore(ref, sent, commits[0]!, chain.length, () =>
+        after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
+      );
+      if (again) return again;
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at || at.seq !== tipSeq) return { moved: true as const };
       this.place(contents);
-      // The same commits, but for the parents and the union paths' contents, which the repository has.
-      const union = new Set(unionPaths);
-      if (remade.length !== commits.length) throw new Error("a merge on the server is a chain as long as the push");
       remade.forEach((commit, i) => {
         const on = i === 0 ? new Uint8Array(at.tip) : idOf(merged[i - 1]!);
         if (commit.parents.length !== 1 || hex(commit.parents[0]!) !== hex(on)) throw new Error("a merge on the server is a chain on the tip");
       });
-      remade.forEach((commit, i) => {
-        const was = commits[i]!;
-        // Unsigned, as a commit put on a newer tip is (`unsigned`): a signature is made over the
-        // parent and the tree (a review of the thirty-second round's pull request: held to the
-        // signed header, a signed push that needed a union merge was refused).
-        if (hex(commit.rest) !== hex(unsigned(was.rest)) || commit.changes.length !== was.changes.length) throw new Error("a merge on the server changed more than contents");
-        commit.changes.forEach((c, j) => {
-          const w = was.changes[j]!;
-          if (hex(c.path) !== hex(w.path)) throw new Error("a merge on the server changed a path");
-          const same = (c.entry === null && w.entry === null) || (c.entry && w.entry && c.entry.mode === w.entry.mode && hex(c.entry.id) === hex(w.entry.id));
-          if (!same && !union.has(decoder.decode(c.path))) throw new Error("a merge on the server changed a path that is not merged by union");
-        });
-      });
       const ids = remade.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [x.entry.id] : [])));
       if (new Set(this.where(ids).map((c) => hex(c.id))).size !== new Set(ids.map(hex)).size) throw new Error("a merged content is not in the repository");
       const base = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, commits[0]!.parents[0]!).toArray()[0]!.seq;
-      const result = this.accept(ref, at, commits[0]!.parents[0] ?? null, null, remade.length, (i) => merged[i]!, (i) => remade[i]!.changes, new Uint8Array(at.tip), "rebased", at.seq - base, sent, () =>
-        after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
+      const result = this.accept(
+        ref,
+        at,
+        commits[0]!.parents[0] ?? null,
+        null,
+        remade.length,
+        (i) => merged[i]!,
+        (i) => remade[i]!.changes,
+        new Uint8Array(at.tip),
+        "rebased",
+        at.seq - base,
+        sent,
+        () => (after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX))),
+        { submitted: (i) => chain[i]!, asker },
       );
       if (result.status === "rebased" || result.status === "updated") {
         // Landed, it is no longer a push kept aside.
@@ -1253,6 +1532,16 @@ export class Repo extends DurableObject<Env> {
     return at ? { tip: hex(new Uint8Array(at.tip)), seq: at.seq } : null;
   }
 
+  /// Where the ref is, and, for one started on a commit another ref holds, which ref and at what
+  /// position: the history a workspace with no commit takes first, as that ref's (fifty-first
+  /// round: a ref begun on `main`'s tip could not be cloned).
+  headAndOrigin(ref: string): { tip: string; seq: number; origin?: { ref: string; seq: number } } | null {
+    const head = this.head(ref);
+    if (!head) return null;
+    const [started] = this.ctx.storage.sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray();
+    return started ? { ...head, origin: { ref: started.origin, seq: started.seq } } : head;
+  }
+
   /// The ref's tip and the commits it went through after position `after`.
   since(ref: string, after: number, budget = RPC_MAX): { tip: string; seq: number; since: Step[] } | null {
     this.schema();
@@ -1288,6 +1577,370 @@ export class Repo extends DurableObject<Env> {
   /// The pushes the ref keeps aside, oldest first: each with the first of the paths it clashed on
   /// and how many there were. One kept before only the first were kept has all of them in its row,
   /// and is answered as the others are.
+  /// The rule a ref is under, if any: `promoted` for one only a promotion moves.
+  rule(ref: string): string | null {
+    if (!this.made) return null;
+    return this.ctx.storage.sql.exec<{ rule: string }>("SELECT rule FROM ref_rules WHERE ref = ?", ref).toArray()[0]?.rule ?? null;
+  }
+
+  /// Put a ref under a rule, or take it from under one (`null`). A ref with no commit is not put
+  /// under one: nothing could start it then, neither a push nor a pin (fifty-fifth round).
+  setRule(ref: string, rule: string | null): boolean {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      if (rule === null) {
+        sql.exec("DELETE FROM ref_rules WHERE ref = ?", ref);
+        return true;
+      }
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) return false;
+      sql.exec("INSERT OR REPLACE INTO ref_rules (ref, rule) VALUES (?, ?)", ref, rule);
+      return true;
+    });
+  }
+
+  /// Approve a check policy, by its id; or take the approval back, which leaves every candidate
+  /// pinned under it stale.
+  approve(policy: string): void {
+    this.schema();
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO policies (id, made) VALUES (?, ?)", policy, Date.now());
+  }
+  /// Stale is for good: the policy approved again is approved for candidates pinned from then on
+  /// (fiftieth round: a pass recorded while it was retired promoted a candidate once it was back).
+  retire(policy: string): boolean {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("INSERT OR IGNORE INTO stale (candidate) SELECT id FROM candidates WHERE policy = ? AND id NOT IN (SELECT candidate FROM promotions)", policy);
+      return sql.exec("DELETE FROM policies WHERE id = ?", policy).rowsWritten > 0;
+    });
+  }
+
+  /// Why a candidate pinned under `policy` can no longer be checked or promoted, if it cannot.
+  private staleness(id: number, policy: string): string | null {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM stale WHERE candidate = ?", id).toArray().length > 0) return `the policy ${policy} was retired after the candidate was pinned: the candidate is stale. Pin it again`;
+    if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return `the policy ${policy} is no longer approved: the candidate is stale`;
+    return null;
+  }
+
+  /// Who a key is, by the label it was granted under; the server's own key is `server`.
+  private labelOf(asker: string | null): string {
+    if (asker === null) return "server";
+    return this.ctx.storage.sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ?", asker).toArray()[0]?.label ?? "?";
+  }
+
+  /// An event, numbered in the order the repository took it: what a worker reads from its cursor.
+  private event(kind: string, body: Record<string, unknown>): number {
+    const sql = this.ctx.storage.sql;
+    sql.exec("INSERT INTO events (kind, at, body) VALUES (?, ?, ?)", kind, Date.now(), JSON.stringify(body));
+    return sql.exec<{ seq: number }>("SELECT last_insert_rowid() AS seq").toArray()[0]!.seq;
+  }
+
+  /// Where a commit is on a ref's history, if it is there.
+  private seqOn(ref: string, id: Uint8Array): number | null {
+    return this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, id).toArray()[0]?.seq ?? null;
+  }
+
+  /// Pin `commit` of `source` as a candidate for `ref`: the exact commit, the tip `ref` is expected
+  /// to be at when it is promoted, and the check policy it is to pass under. A later push to
+  /// `source` is not this candidate; it is a later one's to pin.
+  pin(asker: string | null, ref: string, source: string, commit: string, expect: string, policy: string): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      const sql = this.ctx.storage.sql;
+      if (ref === source) return refusal(400, "a candidate comes from another ref than the one it is promoted to");
+      if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return refusal(409, `the check policy ${policy} is not approved here`);
+      const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
+      if (!at) return refusal(409, `\`${ref}\` has no commit yet: push its first one before it is under a rule`);
+      if (hex(new Uint8Array(at.tip)) !== expect) return refusal(409, `\`${ref}\` is at ${hex(new Uint8Array(at.tip))}, not at the ${expect} expected`);
+      const to = this.seqOn(source, unhexId(commit));
+      if (to === null) return refusal(409, `${commit} is not on \`${source}\``);
+      const from = this.seqOn(source, unhexId(expect));
+      if (from === null || from >= to) return refusal(409, `${commit} is not ahead of \`${ref}\` on \`${source}\`: \`${ref}\`'s tip is not below it there`);
+      // A promotion is one step of the repository, as a push is, and takes no more than one.
+      if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(ref, to - from));
+      const by = this.labelOf(asker);
+      sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now());
+      const candidate = sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").toArray()[0]!.id;
+      const pinned = { candidate, ref, source, commit, expect, policy, by };
+      const seq = this.event("pinned", pinned);
+      return { status: 200, body: { ...pinned, event: seq } };
+    });
+  }
+
+  /// A candidate as it was pinned, the checks recorded on it, and its promotion if it had one.
+  candidate(id: number): Answer {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const c = sql.exec("SELECT id, ref, source, commit_id, expect, policy, by, at FROM candidates WHERE id = ?", id).toArray()[0];
+    if (!c) return refusal(404, "no such candidate");
+    const checks = sql.exec("SELECT attempt, policy, outcome, checker, at FROM checks WHERE candidate = ? ORDER BY rowid", id).toArray();
+    const promoted = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
+    const { commit_id, ...rest } = c as Record<string, unknown>;
+    return { status: 200, body: { ...rest, commit: commit_id, checks, promoted: promoted ? JSON.parse(promoted.receipt) : null } };
+  }
+
+  /// How one attempt to check a candidate went. Under the policy the candidate was pinned with, or
+  /// not at all; an attempt is recorded once, and recorded again only as it was.
+  check(asker: string | null, id: number, attempt: string, policy: string, outcome: "pass" | "fail"): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "check");
+      const sql = this.ctx.storage.sql;
+      const c = sql.exec<{ policy: string }>("SELECT policy FROM candidates WHERE id = ?", id).toArray()[0];
+      if (!c) return refusal(404, "no such candidate");
+      if (c.policy !== policy) return refusal(409, `the candidate is to be checked under the policy ${c.policy}, not ${policy}`);
+      // Asked again as it was recorded, it is answered as it was, whatever the policy's state is
+      // now (fifty-sixth round: "stale" while the policy was retired, 200 once it was approved).
+      const was = sql.exec<{ outcome: string }>("SELECT outcome FROM checks WHERE candidate = ? AND attempt = ?", id, attempt).toArray()[0];
+      if (was) {
+        if (was.outcome !== outcome) return refusal(409, `the attempt ${attempt} is recorded already, as ${was.outcome}`);
+        return { status: 200, body: { candidate: id, attempt, policy, outcome, again: true } };
+      }
+      const stale = this.staleness(id, c.policy);
+      if (stale) return refusal(409, stale);
+      // A promoted candidate's commit is on the ref: a check of it now would be recorded on a
+      // promotion that cannot be taken back (fifty-third round: one promoted before its policy was
+      // retired took new checks once the policy was approved again).
+      if (sql.exec("SELECT 1 FROM promotions WHERE candidate = ?", id).toArray().length > 0) return refusal(409, `candidate ${id} was promoted: no check is recorded on it after that`);
+      const checker = this.labelOf(asker);
+      sql.exec("INSERT INTO checks (candidate, attempt, policy, outcome, checker, key, at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, attempt, policy, outcome, checker, asker, Date.now());
+      const recorded = { candidate: id, attempt, policy, outcome, checker };
+      const seq = this.event("checked", recorded);
+      return { status: 200, body: { ...recorded, event: seq } };
+    });
+  }
+
+  /// Advance the candidate's ref to the candidate's exact commit, in one step: the last check
+  /// recorded on it passed, under its policy, by a checker that still may check; the policy is
+  /// still approved; the ref is at the tip it was pinned expecting; and the commits from there to
+  /// the candidate are a line, each on the one before. A candidate promoted before is answered
+  /// with the receipt it had.
+  promote(asker: string | null, id: number): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      const sql = this.ctx.storage.sql;
+      const c = sql
+        .exec<{ ref: string; source: string; commit_id: string; expect: string; policy: string }>("SELECT ref, source, commit_id, expect, policy FROM candidates WHERE id = ?", id)
+        .toArray()[0];
+      if (!c) return refusal(404, "no such candidate");
+      const done = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
+      if (done) return { status: 200, body: JSON.parse(done.receipt) as Record<string, unknown> };
+      const stale = this.staleness(id, c.policy);
+      if (stale) return refusal(409, stale);
+      const last = sql.exec<{ outcome: string; policy: string; key: string | null; attempt: string }>("SELECT outcome, policy, key, attempt FROM checks WHERE candidate = ? ORDER BY rowid DESC LIMIT 1", id).toArray()[0];
+      if (!last) return refusal(409, "no check is recorded on the candidate: it stays where it is until one passes");
+      if (last.outcome !== "pass") return refusal(409, `the last check recorded on the candidate (${last.attempt}) did not pass`);
+      if (last.policy !== c.policy) return refusal(409, "the last check recorded on the candidate was under another policy");
+      if (last.key !== null && !enough(this.may(last.key), "check")) return refusal(409, "the key that recorded the passing check may no longer check: check it again");
+      const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", c.ref).toArray()[0];
+      if (!at || hex(new Uint8Array(at.tip)) !== c.expect) return refusal(409, `\`${c.ref}\` is no longer at ${c.expect}: pin a candidate on where it is now`);
+      const from = this.seqOn(c.source, unhexId(c.expect));
+      const to = this.seqOn(c.source, unhexId(c.commit_id));
+      if (from === null || to === null || from >= to) return refusal(409, `the candidate is not ahead of \`${c.ref}\` on \`${c.source}\``);
+      // No more than a push takes (fifty-sixth round: a promotion of 65,536 commits held every
+      // request for 42 s), counted before a commit is decoded.
+      if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(c.ref, to - from));
+      const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", c.source, from, to).toArray();
+      const chain: Uint8Array[] = [];
+      const changes: Commit["changes"][] = [];
+      let previous: Uint8Array = unhexId(c.expect);
+      let [paths, parts] = [0, 0];
+      for (const row of ids) {
+        const bytes = this.commit(new Uint8Array(row.id));
+        if (!bytes) return refusal(409, "a commit between the tip and the candidate is not here");
+        parts += partsOf(bytes);
+        if (parts > PUSH_PARTS_MAX) return refusal(413, farther(c.ref, ids.length, `${PUSH_PARTS_MAX.toLocaleString("en-US")} parts of paths`));
+        const decoded = decode(bytes);
+        if (!decoded.parents[0] || hex(decoded.parents[0]) !== hex(previous)) return refusal(409, "the commits up to the candidate are not a line from the tip: it is not a fast-forward");
+        paths += decoded.changes.length;
+        if (paths > PUSH_PATHS_MAX) return refusal(413, farther(c.ref, ids.length, `${PUSH_PATHS_MAX.toLocaleString("en-US")} paths`));
+        chain.push(bytes);
+        changes.push(decoded.changes);
+        previous = idOf(bytes);
+      }
+      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => []);
+      if (landed.status !== "updated" || landed.commit !== c.commit_id) throw new Error("a promotion landed on another commit than the candidate's");
+      const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy };
+      const seq = this.event("promoted", receipt);
+      const answer = { ...receipt, event: seq };
+      sql.exec("INSERT INTO promotions (candidate, receipt) VALUES (?, ?)", id, JSON.stringify(answer));
+      return { status: 200, body: answer };
+    });
+  }
+
+  /// Something a supervisor says to a worker (by its key's label), about a candidate or not: what
+  /// to repair, as an event the worker reads from its cursor.
+  say(asker: string | null, to: string, candidate: number | null, text: string): Answer {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "supervise");
+      if (candidate !== null && this.ctx.storage.sql.exec("SELECT 1 FROM candidates WHERE id = ?", candidate).toArray().length === 0) return refusal(404, "no such candidate");
+      const said = { to, candidate, text, by: this.labelOf(asker) };
+      return { status: 200, body: { ...said, event: this.event("said", said) } };
+    });
+  }
+
+  /// The events after `after`, in order, at most a page of them.
+  events(after: number, limit = EVENTS_PAGE): { seq: number; kind: string; at: number }[] {
+    this.schema();
+    return this.ctx.storage.sql
+      .exec<{ seq: number; kind: string; at: number; body: string }>("SELECT seq, kind, at, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit)
+      .toArray()
+      .map(({ body, ...row }) => ({ ...(JSON.parse(body) as Record<string, unknown>), ...row }));
+  }
+
+  /// Where a commit came from: the id it was sent with and the id it landed as, whichever is
+  /// asked, and the commit as it was sent where a signature was dropped from it. `null` for a
+  /// commit that landed as it was sent, or that this repository was never sent.
+  provenance(id: Uint8Array): Record<string, unknown> | null {
+    this.schema();
+    type Row = { landed: ArrayBuffer; submitted: ArrayBuffer; ref: string; seq: number; by: string; at: number; signed: ArrayBuffer | null };
+    const sql = this.ctx.storage.sql;
+    const columns = "landed, submitted, ref, seq, by, at, signed";
+    // Where it landed, if that is what is asked; else the first of its landings, the same every
+    // time; and beside it every landing of what was sent (fifty-sixth round: a commit sent to two
+    // refs was known by its id as one of them, whichever).
+    const [asLanded] = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE landed = ?`, id).toArray();
+    const submitted = asLanded ? asLanded.submitted : id;
+    const all = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq`, submitted).toArray();
+    const row = asLanded ?? all[0];
+    if (!row) return null;
+    return {
+      submitted: hex(new Uint8Array(row.submitted)),
+      landed: hex(new Uint8Array(row.landed)),
+      ref: row.ref,
+      seq: row.seq,
+      by: row.by,
+      at: row.at,
+      signed: row.signed !== null,
+      ...(row.signed !== null ? { commit: hex(new Uint8Array(row.signed)) } : {}),
+      landings: all.map((l) => ({ landed: hex(new Uint8Array(l.landed)), ref: l.ref, seq: l.seq, by: l.by, at: l.at })),
+    };
+  }
+
+
+  /// Declarations on a ref whose holders have been idle past their time are let go, each with an
+  /// event: what lapses is said where a worker reads, as a release is.
+  private lapse(ref: string, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const gone = sql.exec<{ by: string; path: string }>("SELECT by, path FROM scopes WHERE ref = ? AND active + ttl * 1000 < ? ORDER BY by, path", ref, now).toArray();
+    if (gone.length === 0) return;
+    sql.exec("DELETE FROM scopes WHERE ref = ? AND active + ttl * 1000 < ?", ref, now);
+    const byLabel = new Map<string, string[]>();
+    for (const { by, path } of gone) byLabel.set(by, [...(byLabel.get(by) ?? []), path]);
+    for (const [by, paths] of byLabel) this.event("lapsed", { ref, by, paths });
+  }
+
+  /// The live declarations of other labels than `by` that hold any of `paths`, folded as a file
+  /// system that does not tell case apart takes them.
+  private heldAgainst(ref: string, by: string, paths: string[], now: number): { path: string; by: string; held: string; until: number }[] {
+    const rows = this.ctx.storage.sql
+      .exec<{ by: string; path: string; ttl: number; active: number }>("SELECT by, path, ttl, active FROM scopes WHERE ref = ? AND by != ? AND active + ttl * 1000 >= ? ORDER BY by, path", ref, by, now)
+      .toArray();
+    if (rows.length === 0) return [];
+    // Each declared path by its folded spelling, and each directory above one: a path is then
+    // asked about itself and the directories on its way, and costs its own depth, not how much is
+    // declared (fifty-fifth round: every path pushed was compared with every path declared, and
+    // 15,360 declared made a push of 100,000 paths take 38 s, the server held all along).
+    type Held = (typeof rows)[number];
+    const exact = new Map<string, Held[]>();
+    const above = new Map<string, Held[]>();
+    const add = (map: Map<string, Held[]>, key: string, h: Held) => {
+      const list = map.get(key);
+      if (list) list.push(h);
+      else map.set(key, [h]);
+    };
+    for (const h of rows) {
+      const fold = folded(h.path);
+      add(exact, fold, h);
+      for (let i = fold.indexOf("/"); i >= 0; i = fold.indexOf("/", i + 1)) add(above, fold.slice(0, i), h);
+    }
+    const out: { path: string; by: string; held: string; until: number }[] = [];
+    const said = (path: string, list: Held[] | undefined) => {
+      for (const h of list ?? []) out.push({ path, by: h.by, held: h.path, until: h.active + h.ttl * 1000 });
+    };
+    for (const path of paths) {
+      const fold = folded(path);
+      said(path, exact.get(fold));
+      said(path, above.get(fold));
+      for (let i = fold.indexOf("/"); i >= 0; i = fold.indexOf("/", i + 1)) said(path, exact.get(fold.slice(0, i)));
+    }
+    return out;
+  }
+
+  /// After a push by `by`: what it changed that another's declaration holds, and its own
+  /// declaration on the ref kept, as its holder is at work.
+  private scopedBy(ref: string, by: string, paths: string[]): Scoped[] {
+    const now = Date.now();
+    this.lapse(ref, now);
+    this.ctx.storage.sql.exec("UPDATE scopes SET active = ? WHERE ref = ? AND by = ?", now, ref, by);
+    return this.heldAgainst(ref, by, [...new Set(paths)], now).map(({ path, by, held }) => ({ path, by, held }));
+  }
+
+  /// Declare the paths the bearer of a key works on in a ref, in place of what it declared there
+  /// before: refused while another key's declaration holds one of them, or a directory above or
+  /// below one. It holds for `ttl` seconds after its holder last declared or pushed to the ref.
+  scope(asker: string | null, ref: string, paths: string[], ttl: number): Answer {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      const by = this.labelOf(asker);
+      // On a ref a push could be to: one beside another as Git cannot hold them is none, and a
+      // declaration there holds nothing anyone pushes (fifty-fifth round: `MAIN` beside `main`).
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) {
+        for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+          const why = refBeside(ref, other);
+          if (why) return { status: 400, body: { error: why } };
+        }
+      }
+      const now = Date.now();
+      this.lapse(ref, now);
+      const held = this.heldAgainst(ref, by, paths, now);
+      if (held.length > 0) {
+        const first = held[0]!;
+        return {
+          status: 409,
+          body: { error: `\`${first.held}\` is declared by ${first.by} until ${new Date(first.until).toISOString()}: nothing was declared`, held },
+        };
+      }
+      sql.exec("DELETE FROM scopes WHERE ref = ? AND by = ?", ref, by);
+      for (const path of paths) sql.exec("INSERT INTO scopes (ref, by, path, ttl, active) VALUES (?, ?, ?, ?, ?)", ref, by, path, ttl, now);
+      const declared = { ref, by, paths, ttl, until: now + ttl * 1000 };
+      return { status: 200, body: { ...declared, event: this.event("scoped", declared) } };
+    });
+  }
+
+  /// Let go of what the bearer of a key declared in a ref.
+  release(asker: string | null, ref: string): void {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      const by = this.labelOf(asker);
+      const now = Date.now();
+      this.lapse(ref, now);
+      const paths = sql.exec<{ path: string }>("SELECT path FROM scopes WHERE ref = ? AND by = ? ORDER BY path", ref, by).toArray().map((r) => r.path);
+      if (paths.length === 0) return;
+      sql.exec("DELETE FROM scopes WHERE ref = ? AND by = ?", ref, by);
+      this.event("released", { ref, by, paths });
+    });
+  }
+
+  /// The declarations that hold on a ref now. Read, not written: one that lapsed and was not yet
+  /// let go is left out, and let go by the next write.
+  scopes(ref: string): { by: string; path: string; until: number }[] {
+    this.schema();
+    return this.ctx.storage.sql
+      .exec<{ by: string; path: string; ttl: number; active: number }>("SELECT by, path, ttl, active FROM scopes WHERE ref = ? AND active + ttl * 1000 >= ? ORDER BY by, path", ref, Date.now())
+      .toArray()
+      .map((r) => ({ by: r.by, path: r.path, until: r.active + r.ttl * 1000 }));
+  }
+
   divergent(ref: string): { id: string; onto: string; paths: string[]; clashes: number }[] {
     this.schema();
     const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; onto: ArrayBuffer; paths: string }>("SELECT id, onto, paths FROM divergent WHERE ref = ? ORDER BY rowid", ref);

@@ -616,6 +616,16 @@ before the syncs, which add about 15 ms on this VM (see
 place of a sync for each file would cost what other processes have left
 unwritten, not what the restore wrote, and is not used.
 
+Since the fifty-ninth round a restore and a sync hold each file they are
+about to write over open from before they look at it to after they have
+put the new one in its place, so that a write made in between is kept
+rather than lost (see [Limitations](limitations.md)): one more open and
+`fstat` for each file written. On the same VM, the same 2,000 files
+restored to `base` (each run makes them afresh, so the files are in the
+page cache and the syncs are the cost), medians of eight runs interleaved
+with the binary from before the change: 196.5 ms before, 193.5 ms after.
+The extra open is within the noise.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

@@ -282,3 +282,43 @@ test("a ref started on a commit with a directory set whole holds what is below i
   await refused(repo, "branch", [commit(b1, [["d/s/R2", null]])], [], /removes `d\/s\/R2`, which the ref does not have/, "the removal of what main added after");
   await landed(repo, "branch", [commit(b1, [["d/s/r", null], ["d/s/r2", "2\n"]])], ["2\n"]);
 });
+
+test("a union merge on the server costs what its paths and commits are, not their square", async () => {
+  // Fifty-seventh round: each union path of each commit was looked for among all of them, and
+  // 1,000 paths of two lines a side took 20 s, three commits of them 54 s, holding every other
+  // repository's reads as long.
+  const rules = "* merge=union\n";
+  const timed = async (count: number) => {
+    const repo = fresh();
+    const names = Array.from({ length: count }, (_, i) => `f${String(i).padStart(5, "0")}`);
+    const base = await landed(repo, "main", [commit(null, [[".gitattributes", rules], ...names.map((p): [string, string] => [p, "x\n"])])], [rules, "x\n"]);
+    await landed(repo, "main", [commit(base, names.map((p) => [p, "x\nA\n"]))], ["x\nA\n"]);
+    const chain: Uint8Array[] = [];
+    const bodies: string[] = [];
+    let parent: Uint8Array = base;
+    for (let k = 0; k < 3; k++) {
+      const body = "x\n" + Array.from({ length: k + 1 }, (_, i) => `B${i}\n`).join("");
+      bodies.push(body);
+      const made = commit(parent, names.map((p) => [p, body]));
+      chain.push(made);
+      parent = idOf(made);
+    }
+    const stated = {
+      attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(text(rules))) } }],
+      union: names.map((path) => ({ path, base: { mode: 0o100644, id: hex(blobIdOf(text("x\n"))) } })),
+    };
+    const parts = [...chain, text(JSON.stringify(stated)), ...[...bodies, "x\n", rules].map((b) => joined([Uint8Array.of(0), text(b)]))];
+    const began = performance.now();
+    const response = await call(`${repo}/push/main?commits=${chain.length}&z=1&stated=1`, { method: "POST", body: frame(parts) });
+    const answer = (await response.json()) as Answer;
+    const took = performance.now() - began;
+    assert.equal(response.status, 200, JSON.stringify(answer));
+    assert.equal(answer.status, "rebased", JSON.stringify(answer));
+    return took;
+  };
+  await timed(50);
+  const small = await timed(250);
+  const large = await timed(1000);
+  // Four times the paths: four times the work, and a margin for what is fixed in a push.
+  assert.ok(large < small * 8, `250 paths ${small.toFixed(0)} ms, 1,000 paths ${large.toFixed(0)} ms`);
+});

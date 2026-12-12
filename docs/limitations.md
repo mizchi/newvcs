@@ -128,6 +128,15 @@
   writer's directory or link stands, on top of what arrived, and is shown as a change not
   committed; the sync does not name it, and a commit of it takes the ref's change to the file
   with the file.
+- A sync rebases a series of commits by what each changed, and the ref's change to a file
+  meets the series' result for it. A commit that edited a file, followed by one that removed it,
+  where the ref removed it too, gives no conflict: the edit is in no commit of the ref (it is in
+  the workspace's log). The same holds line by line: a commit that changed a line, followed by
+  one that put it back, where the ref changed that line, gives no conflict, and the line the
+  first commit wrote is in no commit of the ref; the first commit goes out with the ref's line.
+  Git's rebase stops on that commit. Where a commit's own version of a file the sync held out
+  does not merge clean with what settled it, that commit is joined with the next, under both
+  messages.
 - A sync sees a move only where the file kept its content. A file the ref moved and edited in
   one commit, where a commit here removed it, is taken as the ref's removal and a new file: the
   sync goes on, the file under its new name, where Git's rebase stops on a rename/delete. The
@@ -147,6 +156,13 @@
   all of a repository. A file with a sync's markers in it
   is refused by the client's commit and push whatever became of
   `.nv/conflicts` (mizchi/newvcs#28); the server does not look for them.
+- Starting a ref on an older commit of another ref costs the tree once for
+  each ref on its way that changed its paths since, and holds every
+  repository's requests for that long ([server.md](server.md), fifty-eighth
+  round: 19.6 s for a chain of 14 refs of 20,000 paths each changed
+  whole). A key that may write can start such refs one after another. The
+  server keeps no history of a ref's rows that would let it read a path
+  at an older commit at once.
 - The store is one segment. Bytes cut from its end take the commits written
   last with them, and every mark that named them, until `nv recover` puts
   them back from a copy `nv mirror` made: what was written after the last
@@ -177,7 +193,15 @@
   bits in `roots.map` and `git.map` 130 times and `verify` passed 109 of
   them, without a wrong checkout or a wrong id coming of any. A whole
   tree's ready copy is cloned without being read; `nv verify` reads it,
-  and the index kept with it.
+  and the index kept with it. One that differs is taken away, which is the
+  one thing `verify` writes: a ready copy is made again from the store when
+  next needed, and is not the store (fifty-ninth round: `verify` of a
+  fork's store, after the workspace it came from appended, rewrote the
+  store's sorted tables as a command that appends does; it now keeps what
+  it works out to itself, as the other looks do).
+- A restore lets go of what `nv git` had staged at the paths it writes: the
+  file is the state's after it, and what was staged of the file before is not
+  what is there. What was staged elsewhere stays staged.
 - A file under an `eol` or `text` rule of `.gitattributes` comes back from
   `restore` with the line endings it had when it was recorded, but only
   where it differs from the workspace in what it stores: one whose stored
@@ -231,6 +255,13 @@
   Git switches branches: `nv remote` is run again for each move.
 - `nv checkout` writes into an empty directory or a new one, never over
   files: there is no checkout "in place".
+- A workspace made by `nv checkout` of a snapshot (a state, a mark, what
+  `restore pushed` set aside) stands on that snapshot as if it were a
+  commit: `nv push` from it, after `nv remote`, publishes the snapshot
+  under its message, "snapshot" (fifty-first round). Nothing is lost, but
+  a snapshot is meant never to reach a server. Take the files from such a
+  checkout into a workspace that stands on a commit and commit them there,
+  rather than pushing from it.
 - `nv git rm` and `nv git mv` refuse a path beyond a link (Git, forced,
   removes and moves what the link leads to). `nv git switch -c` and
   `reset --soft` refuse in the middle of a merge, as Git does.
@@ -466,6 +497,11 @@
   The next checkout of the same commit into it finishes it; one of
   another commit, or one that finds a file there that is not the
   commit's, refuses and says which.
+- A linked worktree of Git's (`git worktree add`, whose `.git` is a file)
+  is not adopted: `nv adopt` there refuses and says so. The main worktree
+  is adopted, and `nv fork` of it is the second working copy. A linked
+  worktree made inside an adopted directory is, as to Git, a repository
+  of its own there, and nv leaves its files alone.
 - Beside Git, a submodule's pointer is not nv's to publish: after a commit
   inside a submodule `nv commit` says there is nothing to commit, and
   `git commit` is what records it.
@@ -540,7 +576,11 @@
   character Git chooses (`auto`), `pull.rebase` or `branch.<name>.rebase`
   set to rebase (a pull without `--no-rebase`), `merge.autoStash` (a
   merge with changes to set aside), and `core.symlinks` false
-  (any command that looks at or writes the files). So does configuration
+  (any command that looks at or writes the files; beside Git, where Git
+  answers, nv's own commands are not refused: a link Git wrote as a file
+  that holds its target is listed by `nv status` as changed for as long as
+  the setting stands, and no `nv commit` publishes it, as Git finds
+  nothing to commit; fifty-eighth round). So does configuration
   that changes what Git prints, where it would: `diff.renames`,
   `status.renames` or `merge.renames` other than true, `diff.mnemonicPrefix`,
   `core.abbrev` other than `auto`, `log.abbrevCommit` and `format.pretty`
@@ -600,7 +640,9 @@
 - A push that had to catch up first (its commits put on a newer tip by
   the server, or a sync before it) leaves no sync to undo: `before-sync`
   undoes `nv sync` and `git pull`, and says there is nothing after a
-  push. Undoing a sync moves what the workspace believes of the ref back
+  push. A push that had nothing to send and only caught up was a sync,
+  and `before-sync` undoes it as one: nothing of the workspace's went to
+  the ref, so going back undoes no one's published work. Undoing a sync moves what the workspace believes of the ref back
   with it (`origin/<ref>` included); it is the one way a ref goes back as
   a workspace sees it, and only to where that workspace saw it before.
 - A state set aside by `nv restore <dir> pushed` holds the commits that
@@ -660,11 +702,11 @@
   it too, and when it is settled each is given its own version with what
   the settling brought in (three-way: from the last commit's version, to
   its own and to the settled one), and the same trailer, as a rebase
-  stopped at each would have them; where that does not merge clean, the
-  commit keeps the tip's version and nothing says so. A commit that
-  changed nothing but such files is on the tip with nothing in it until
-  then; where its version does not merge clean, it is one commit with the
-  one after it, under the lines of both. While such a commit waits, the
+  stopped at each would have them. A commit that changed nothing but such
+  files is on the tip with nothing in it until then. Where a commit's own
+  version of any of them does not merge clean, it is one commit with every
+  commit after it up to the one the settling completes, under the lines
+  of all of them, and the settling says so. While such a commit waits, the
   settling cannot be made a commit of its own (`nv commit <dir>
   <message>` is refused and says to give no message). A change that does
   not merge on the way, at a path the commits together leave as the ref
@@ -781,6 +823,35 @@
   says so and records; until then `nv status` says that it will be
   (thirty-first round: every one of them was refused, the watcher
   ended, and the advice named a restore that only gave it up).
+- A restore that cannot write a file (a full disk, an I/O error, a file
+  made immutable) writes the rest, leaves that file as it was, and exits 1
+  naming it and the state that keeps what was on disk before. The
+  workspace then stands on the state restored, and the file is a change
+  not yet recorded, which the next look finds (fifty-first round: it
+  stopped at the first such file, exit 2, and named the state kept
+  nowhere). A directory of the workspace that is a mount point of another
+  file system is such a place: nv writes each file in `.nv` and renames it
+  into place, which cannot cross file systems, so nothing under it is
+  written by a restore, a sync or a checkout. Git writes there in place.
+- A restore or a sync writing over a file that another process is still
+  writing to keeps what that process wrote, as a state it names, when the
+  write lands between the restore's look at the file and its new file
+  taking the old one's place: the restore holds the old file open from
+  before it looks to after the rename, and what the old file says then is
+  kept (fifty-ninth round: a writer appending a line every millisecond
+  lost about one line for each restore, 34 of 590 over ten, and a sync 98
+  of 53,563). What that process writes after the rename goes into a file
+  that is no longer there, as with any program that keeps a file open
+  across another's rename, and is lost. A file written again each time
+  the restore looks, eight times running, is left as it is and named (the
+  restore does not wait on a writer that does not stop). A restore cut
+  short and finished later does not hold its files open across the cut.
+- A look at the files is not one moment. A file removed, or made a
+  directory, while a snapshot looks is taken as gone; one the look found
+  both as a file and as a directory with files in it is looked at again,
+  up to five times, and a snapshot that still finds both records nothing
+  and says so (fifty-first round: a build replacing directories while a
+  snapshot walked).
 
 - Beside Git, a commit of Git's that has a name no tree of nv's may have
   (`.nv` in any case, a path past 1,024 bytes), or stands on one that
@@ -820,6 +891,22 @@
   new name with the old (the content changed too much), is the user's
   staging and stays staged when nv publishes beside it: nv has no record
   of it. `git commit` would commit it.
+
+- A sync that has to merge makes the commits not pushed one commit on top of the ref's, under
+  the lines of all their messages, and says so; `git pull --rebase` would keep them apart. The
+  states they passed through reach no ref. `nv restore <dir> before-sync` gives the commits back
+  until the next sync, and the store keeps them (forty-eighth round).
+
+- Beside Git, `nv commit --recorded` publishes what was reported and
+  nothing the user staged, as `git commit --only <paths>` would: Git's
+  index is the user's. After `git mv a.txt c.txt` with only `a.txt`
+  reported, the commit has the removal of `a.txt`, and `c.txt` stays
+  staged until a commit takes it (`nv commit` without a flag, or with
+  `--tracked`, or `git commit`); a push in between sends the ref without
+  it, though nothing is lost here. A writer that renames reports both
+  names. Where Git is not beside nv, what `nv git` staged is nv's own and
+  is published with reported writes (forty-sixth round). The
+  forty-seventh round took the difference for a loss.
 
 - `since` answers with at most 16 MiB of commits (one commit larger than
   that comes alone). A workspace further behind than that is brought as
@@ -1250,7 +1337,14 @@
   `cf dev`, a 4-core Linux VM shared with other servers, load 8 to 11):
   - A push changes at most 100,000 paths over all its commits, and a
     commit's header and message are at most 1 MiB; past either the push
-    is refused (413) before anything of it is decoded. Git bounds
+    is refused (413) before anything of it is decoded. Its paths have at
+    most 1,000,000 parts over all its commits (each directory on the way
+    and the file's name), refused (413) the same way: what a push costs
+    to check follows the parts, not the paths (fifty-sixth round, on
+    node, decoding and pushing: 38,000 paths of one part 389 and
+    1,386 ms; 10,000 paths of 400 parts 2,008 and 3,424 ms; 2,500 of
+    400 parts, the bound, 614 and 804 ms). History given a new ref first
+    is split at that bound too. Git bounds
     neither. A workspace whose commits not yet pushed change more paths
     than that, or one commit that does, or a commit with a longer
     message, cannot push them: the server's refusal says so, and nothing
@@ -1334,3 +1428,51 @@
   (`git read-tree HEAD`), Git sees the file as changed and nv does not
   (forty-fifth round).
 
+## Teams (mizchi/newvcs#98)
+
+- A checker clones the whole source ref for each check: the cost is a
+  clone's, not a checkout of one commit from a store already there.
+- The policy's commands run as the checker's user in the clean checkout,
+  with nothing more between them and the machine than any condition of
+  `nv.toml` has. Approving a policy is trusting its commands, and where
+  they run the candidate's own tests, trusting whoever wrote the
+  candidate. They are not given the checker's environment (only `PATH`,
+  the language and time zone, `TERM`, and a home and configuration
+  directory of their own), but a
+  test that knows where the checker keeps its keys file can still read
+  it, as the same user, and so can it read the environment of the
+  processes that started the check (a key given in `NV_TOKEN` is there,
+  in the shell's and in `timeout`'s); only the check's own process is kept
+  from it, on Linux, by being made not dumpable, and from root by running
+  the commands as a user of their own when the check is run by root. Two
+  checks run at once by one user who is not root are not kept from each
+  other: one candidate's code can write over the other's tree. A checker
+  whose key matters runs as a user of its own, or in a sandbox, with its
+  keys out of the candidate's reach. A key that may do more than record a
+  check in the candidate's repository runs nothing. Across repositories
+  the server holds it: a key granted `checker` anywhere is granted
+  nothing else anywhere, and no other key is made a checker's (fifty-second
+  round: a checker's key granted as a supervisor's in another repository
+  ran the candidate's code). Grants made before the server kept this are
+  not known to it until they are made again.
+- `nv team follow` can give an event twice after a kill (never none); the
+  event's number tells the two apart.
+- A name that is not UTF-8 is recorded and given back by `restore`, and
+  not committed: `nv commit` refuses it, and `nv git commit` refuses it as
+  not supported (125), since the server refuses every push of a commit
+  that has one (fifty-sixth round). Beside Git, Git commits it, and the
+  push of that commit is refused; a history imported from Git with such a
+  name cannot be pushed either.
+- `events` is answered as one value, which workerd bounds at 32 MiB: from a
+  cursor before more events than that (a declaration carries every path it
+  declares, so about 140 declarations of 256 long paths), the read is
+  refused, for every reader, and `nv team events` and `nv team follow`
+  exit 2 until a later cursor is given; `scope/<ref>` meets the same
+  bound with about 130 labels of 256 long paths (fifty-ninth round).
+- What the server keeps of a push's answer, and of a signed commit as it
+  was sent, is one value of SQLite's: past its bound (8 to 10 MB on a
+  local server; Durable Objects say 2 MB) the push is refused with
+  `SQLITE_TOOBIG` and nothing lands. That is a push of some 60,000 files
+  into a directory another label declared, or a signed commit of about
+  60,000 paths put on a newer tip (fifty-ninth round). The same push with
+  nothing declared, or unsigned, lands.

@@ -353,7 +353,7 @@ mod tests {
   /// and is refused where the whole commit would be for what stands there.
   #[test]
   fn the_front_of_a_commit_is_read_as_the_whole_reads_it() {
-    let dir = std::env::temp_dir().join(format!("nv-commit-told-{}", std::process::id()));
+    let dir = crate::test_dir("nv-commit-told");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let blob = store.put(Kind::Blob, b"x", None).unwrap();
@@ -661,7 +661,7 @@ mod tests {
 
   #[test]
   fn roots_are_derived_along_the_first_parent() {
-    let dir = std::env::temp_dir().join(format!("newvcs-commit-{}", std::process::id()));
+    let dir = crate::test_dir("newvcs-commit");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let file = |n: u8| Some(Entry { mode: 0o100644, id: [n; 32] });

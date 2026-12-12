@@ -1,5 +1,141 @@
 # TODO
 
+## From the fifty-ninth round
+
+- [ ] A fork lists what is not tracked only in the directories the index knows: a file made or
+  moved, while the fork copies, into a directory nothing tracked is in (`u/` made a second
+  before) is in the fork but not in its list of writes, and `commit --recorded` there leaves it
+  out (and publishes a file moved into it as removed). A walking `status` or `commit` finds it.
+- [ ] `nv log` of a fork of a workspace with no commit names the fork as `0000…`, which
+  `restore` does not take; after a torn end of the segment is cut, the log repeats one snapshot
+  id, so `~1` is the state `~0` is; `nv checkout` into a store's `refs/` or `.nv/` is taken; a
+  pushed `restore` or `before-sync` stopped by a directory that cannot be written says the file
+  was "not recorded".
+- [ ] Beside Git, after `git pull` of a commit that removed a file, `nv sync` over a later push
+  that adds it back is refused as if this workspace changed it, which it never did.
+- [ ] A push killed right after the server answered, into a path another declared, is told
+  "nothing to push" when sent again, and never names the declaration. `nv team provenance` takes
+  only nv ids, where a push says Git's.
+- [ ] Server: `events/all` from a cursor before more than 32 MiB of events (declarations carry
+  every path they declare: about 140 re-declarations of 256 long paths) is refused with workerd's
+  own words, for every reader, and each refusal costs about a second and 150 MB; `scope/<ref>`
+  meets the same bound with about 130 labels of 256 long paths. Events should be answered in
+  pages, as a log is.
+- [ ] Server: a push whose stored answer (the notes of another label's declaration it went into,
+  or a signed commit's copy kept as it was sent) passes SQLite's bound for one value (8 to 10 MB
+  locally; deployed Durable Objects say 2 MB) is refused 400 with `SQLITE_TOOBIG`, and nothing
+  lands; the same push with nothing declared, or unsigned, lands. Such values should be kept in
+  parts, or in the bucket.
+- [ ] Server, minor: `say` with bytes that are not UTF-8 is answered in the runtime's words;
+  `say` to a label not granted is taken; the answer to a push sent again carries the commits'
+  bytes the first did not (same status and ids); `head` and `FETCH_HEAD` are taken as ref names
+  where `HEAD` is refused.
+
+## From the fifty-eighth round
+
+- [ ] In a fork (`nv fork`, `nv git switch -c f1`, then `nv remote`), `nv git switch` back to a
+  branch is refused as at commits this workspace did not make, though it made them. `nv restore
+  <dir> <state>` gets there. (A clone given the same ref again with `nv remote` keeps where it
+  stands since the fifty-ninth round.)
+- [ ] Beside Git, an edit nv recorded and Git then undid (`git checkout -- d2/y`), followed by a
+  sparse checkout that leaves `d2/` out, is still taken by nv as the edit: `nv status` lists
+  `M d2/y` and every `nv commit` is refused naming it. Widening the sparse checkout, or
+  `nv restore <dir> base`, gets past it.
+- [ ] An untracked file named `.NV`, `.Nv` or `.nv.` anywhere stops every look over the tree
+  (snapshot, commit, restore, the hook, the watcher) until it goes; one Git committed is left
+  out and the rest goes on. An untracked one should be left out the same way.
+- [ ] Server, minor: `say` with no candidate and an empty body is taken; `events` with a cursor
+  past the end is answered 200.
+
+## From the fifty-seventh round
+
+- [ ] A sync that takes back on the ref what a commit made again in place of a pushed one does
+  not have names the files it takes back whole (`x.txt`), not a line it takes out of a file both
+  have (`LA` of `a.txt`, after `nv git reset --hard HEAD~1` over a commit heard as pushed). The
+  line is gone from the ref as the writer asked; the message should name `a.txt` too.
+- [ ] `nv record` given a list with one path whose name is not UTF-8 refuses the whole list,
+  not that path alone.
+- [ ] `nv fork <dir>` where `<dir>` is inside the workspace fails on the workspace's lock rather
+  than saying it cannot be inside; `nv checkout` into a directory inside a workspace is taken.
+- [ ] Server, minor: a pin through two levels of `promoted` refs is refused with the message of
+  one level; an `events` cursor of `-1` is answered 200; the 1,000 paths a `merge=union` list
+  may hold is not documented.
+- [ ] What a push holds the server for follows the bytes of its paths, not their number: 100,000
+  paths of one 255-byte part each (a body of 30 MB) held the local server's other requests for
+  12 to 15 s. A bound on a push's path bytes, as on its parts, would keep it to what 100,000
+  paths take.
+
+## From the fifty-first round
+
+- [ ] `nv checkout` of a snapshot makes a workspace that stands on the snapshot as a commit, and
+  a push from it publishes the snapshot. A store does not say which of its commits are snapshots:
+  the checkout should stand on the commit the state was recorded on, with the state's files as
+  changes not committed.
+- [ ] Beside Git, a commit made and undone with Git (`git commit`, then `git reset HEAD~1`) with
+  no nv command in between is not seen: HEAD is where nv last saw it, and the file is a new file
+  to nv, published by the next `nv commit`. Git's reflog says it was there.
+- [ ] Beside Git, a file whose name has a newline cannot be noted as one Git stopped tracking
+  (`.nv/git-untracked` is a rules file), and a plain `nv commit` publishes it again.
+
+## From the fiftieth round
+
+- [ ] Seen once and not again in 200 tries: a killed `nv checkout` left a whole directory without
+  its `.nv/checked-out-as`, and a second checkout of the same commit there was refused as "there
+  already" rather than finished.
+
+## From the forty-ninth round
+
+- [ ] A restore killed part way, then a file written under a directory the state makes a file:
+  finishing the restore refuses, naming that file, and nothing records it until the restore is
+  finished. The refusal says to move it out and put it back; a restore that finishes could
+  instead keep the file under the state it leaves, as it keeps an edit to a file it wrote.
+
+## From the forty-eighth round
+
+- [ ] Beside Git, a file a removed `eol` rule leaves with CRLF is changed to Git (`git status`
+  says `M`) and not to nv: `nv status`, `nv since` and `nv commit` say nothing differs, and no
+  note says why. Nothing is lost; restores are refused by `converted-once`.
+- [ ] Two `nv watch --start` at once: one fails ("the watcher ended as it started"), and once a
+  watcher was said to be running as a process with no id. The `--recorded` commands walk then.
+
+## From the forty-seventh round
+
+- [ ] `~0` is not the newest recorded state after a restore: mark `one`, edit and snapshot,
+  `restore one`, `snapshot` (nothing changed), edit, `restore '~0'` gives the state from before
+  the restore, not `one`. Nothing is lost (the edit is kept under an id), and "restores are not
+  counted" says as much, but it surprises one who has just taken a snapshot.
+
+## From the forty-sixth round
+
+- [ ] Seen once, not made again in two scripts of 60 to 80 kills each (seed 223 of the many-writers tester): after a
+  concurrent `nv sync` was killed, `s0.txt` held only its first line. The edit made then and
+  the finishing sync left the ref's and the workspace's own lines out of the file; `restore
+  before-sync` gave back the file from before the kill, and the edit only under `before-undo`.
+  A sync writes merged files whole (through `.nv/writing` and a rename), so how the file came
+  to have one line is not known.
+- [ ] `git rm --cached` of a file that a rule also ignores: `nv status` and the states nv
+  records said different things of it (beside Git, minor).
+
+## From the fifty-sixth round
+
+- [ ] Server, minor: `say` to a label no key has is taken; a `say` body that is not UTF-8 is
+  answered in the runtime's words; an `events` cursor past the end is answered 200 with
+  nothing; `DELETE` of a declaration on a ref no push can start answers 204; a pin to a ref
+  with no `promoted` rule is not documented; a body sent to an operation that takes none is
+  read and passed over; a carriage return in a declared path is taken.
+- [ ] The Cost table says what a push costs per path; it is per part of a path too (a million at
+  most), measured on node only.
+
+## From the fifty-fifth round
+
+- [ ] Seen once, not made again by probes of killed settling commits at many delays (seed 41 of
+  the many-writers tester): a settling `nv commit` with no message was killed, the workspace
+  went on taking `nv commit <msg>` while `nv git` said a pull --rebase had stopped, and
+  `nv git commit -m` then completed the held commit; the next sync put it beneath the later
+  commits, and one of the writer's own committed lines left the disk and the ref. In a related
+  probe, `nv git commit -m` during a stopped sync folded a held commit's content into the new
+  commit and dropped its message.
+
 ## From the forty-fourth round
 
 - [ ] Wording: an `nv commit` beside Git that loses to a slow `git commit` of a person's ends
@@ -8,8 +144,6 @@
   commit needs a message" where nothing is left to commit; a clone killed after it printed
   its result, run again, says the directory "is not an empty directory", though it is a
   whole workspace.
-- [ ] `before-sync` undoes the catching-up of a push that had nothing to push, where the
-  documentation says a push leaves no sync to undo.
 
 ## From the seventeenth round
 

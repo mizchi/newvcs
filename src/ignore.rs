@@ -36,6 +36,8 @@ struct Rules {
   /// The `.gitignore` to read, for one in the tree; none for a file read at once.
   file: Option<PathBuf>,
   parsed: OnceLock<List<Ignore>>,
+  /// Rules that name files and nothing else: a directory of the same name is not what they say.
+  files_only: bool,
 }
 
 /// How names are matched against rules in this workspace.
@@ -57,9 +59,9 @@ fn none() -> List<Ignore> {
 impl Ignores {
   pub fn new(root: &Path) -> Self {
     let mut lists = Vec::new();
-    let mut read = |bytes: &[u8], source: PathBuf| {
+    let mut read = |bytes: &[u8], source: PathBuf, files_only: bool| {
       let list = List::from_bytes(bytes, source, None, Ignore::default()).unwrap_or_else(|_| none());
-      lists.push(Arc::new(Rules { file: None, parsed: OnceLock::from(list) }));
+      lists.push(Arc::new(Rules { file: None, parsed: OnceLock::from(list), files_only }));
     };
     // Beside a Git repository, what Git leaves out is left out here: the user's file for
     // every repository, then this clone's own. A `.gitignore` in the tree outranks both.
@@ -67,12 +69,22 @@ impl Ignores {
       let files = crate::git::global_excludes(root).into_iter().chain([root.join(".git").join("info").join("exclude")]);
       for file in files {
         if let Ok(bytes) = std::fs::read(&file) {
-          read(&bytes, file);
+          read(&bytes, file, false);
         }
       }
     }
     if let Ok(bytes) = std::fs::read(root.join(crate::workspace::META).join("exclude")) {
-      read(&bytes, root.join(".nv/exclude"));
+      read(&bytes, root.join(".nv/exclude"), false);
+    }
+    // Files Git stopped tracking and left on disk: left out as Git leaves them out. A directory
+    // made where one was is not that file, and what is written in it is not left out (fifty-sixth
+    // round: `/util` matched the directory `util`, and every file in it was in no state).
+    // Only those Git's index does not have again: one given back with `git add -N` and no commit
+    // is tracked to Git, by a look that does not follow Git too (fifty-seventh round: `nv status`
+    // showed nothing of a write to it).
+    let untracked = root.join(crate::workspace::META).join(crate::colocated::UNTRACKED_BY_GIT);
+    if let Some(bytes) = crate::colocated::untracked_by_git_rules(root) {
+      read(&bytes, untracked, true);
     }
     Ignores { root: root.to_path_buf(), lists, case: case_of(root) }
   }
@@ -81,7 +93,7 @@ impl Ignores {
   /// asked for. `leave` is owed.
   pub fn enter(&mut self, dir: &[u8]) -> bool {
     let file = self.root.join(to_path(dir)).join(".gitignore");
-    self.lists.push(Arc::new(Rules { file: Some(file), parsed: OnceLock::new() }));
+    self.lists.push(Arc::new(Rules { file: Some(file), parsed: OnceLock::new(), files_only: false }));
     true
   }
 
@@ -99,6 +111,7 @@ impl Ignores {
       .lists
       .iter()
       .rev()
+      .filter(|rules| !(is_dir && rules.files_only))
       .find_map(|rules| pattern_matching_relative_path(self.parsed(rules), path, basename, Some(is_dir), self.case))
       .is_some_and(|found| !found.pattern.is_negative())
   }

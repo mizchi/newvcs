@@ -384,6 +384,23 @@ fn a_stopped_watcher_is_said_by_status_and_not_handed_to_a_fork() {
   assert!(!said.contains("watcher"), "{said}");
 }
 
+/// Fifty-first round: `nv watch --stop` killed after it signalled the watcher, and before the
+/// watcher was gone, left no watcher and none expected: a write made then was missing from a mark
+/// given `--recorded`.
+#[test]
+fn a_stop_killed_once_the_watcher_is_gone_leaves_it_expected() {
+  let dir = fresh("watch-stop-killed");
+  ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo a > a.txt && $NV git add -A && $NV git commit -q -m base");
+  let w = dir.join("w");
+  ok(&w, "$NV watch . --start >/dev/null");
+  let killed = sh_with(&w, "NV_DIE_AT=watch-halted $NV watch . --stop", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  ok(&w, "echo after > b.txt");
+  let mark = id_of(&ok(&w, "$NV mark . m --recorded 2>&1"));
+  assert_eq!(ok(&dir, &format!("$NV checkout w/.nv/store {mark} seen >/dev/null && cat seen/b.txt")), "after");
+  ok(&w, "$NV watch . --stop >/dev/null");
+}
+
 /// Thirty-first round: a fork made right after a write in a watched workspace, before the
 /// watcher reported it, was a copy whose reported writes lacked it. In the fork, `commit
 /// --recorded` said there was nothing to commit and `restore --recorded` wrote nothing and left
@@ -1026,6 +1043,164 @@ fn a_file_rewritten_while_a_fork_is_made_is_seen_in_the_fork() {
   assert_eq!(std::fs::read_to_string(dir.join("copy/a.txt")).unwrap(), "bbbb\n");
   assert_eq!(ok(&dir, "$NV status copy --unrecorded 2>/dev/null"), "M a.txt");
   assert_eq!(ok(&dir, "$NV status main --unrecorded 2>/dev/null"), "M a.txt");
+}
+
+#[test]
+fn a_file_made_or_renamed_while_a_fork_is_made_is_recorded_in_the_fork() {
+  // Fifty-eighth round: a file made, or a tracked file renamed, after the fork's look and before
+  // the copy was copied, but was in no list of writes in the fork. A `commit --recorded` there left
+  // the new file out, and published the renamed one as removed.
+  let dir = fresh("fork-new");
+  ok(
+    &dir,
+    "mkdir main && cd main && $NV git init -q -b main . && mkdir d && echo a > a.txt && echo b > d/b.txt && $NV git add -A && $NV git commit -q -m base",
+  );
+  ok(&dir, "touch -t 202009131226.40 main/a.txt main/d/b.txt main/d main && sleep 1 && $NV status main --unrecorded");
+  ok(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=fork-looked $NV fork main copy >/dev/null) & sleep 1 && echo new > main/zz.txt && mv main/d/b.txt main/d/c.txt && wait",
+  );
+  ok(&dir, "NV_NO_WATCH=1 $NV commit copy 'in the fork' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV git -C copy ls-tree -r --name-only HEAD"), "a.txt\nd/c.txt\nzz.txt");
+  assert_eq!(ok(&dir, "$NV status copy --unrecorded 2>/dev/null"), "");
+}
+
+#[test]
+fn a_fork_made_while_a_restore_runs_logs_the_state_it_copied() {
+  // Forty-sixth round: a fork read where the workspace stood before it had the workspace's lock,
+  // and a restore that ran in between left the fork with the files of one state and a log whose
+  // first line, `fork <id>`, named the other.
+  let dir = fresh("fork-restore");
+  ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo one > a.txt && $NV git add -A && $NV git commit -q -m base");
+  let one = id_of(&ok(&dir, "$NV mark w one"));
+  ok(&dir, "echo two > w/a.txt && $NV mark w two");
+  ok(&dir, "(NV_PAUSE_AT=fork-opened $NV fork w copy >/dev/null) & sleep 1 && $NV restore w one >/dev/null && wait");
+  assert_eq!(std::fs::read_to_string(dir.join("copy/a.txt")).unwrap(), "one\n");
+  let logged = ok(&dir, "$NV log copy | tail -1");
+  assert!(logged.ends_with(&one), "{logged}");
+}
+
+#[test]
+fn a_checkout_after_a_ready_tree_was_retired_half_way_is_whole() {
+  // Forty-sixth round: the store keeps the newest two whole trees, and removed an older one where
+  // it stood. Killed half-way, it left the tree with some of its files and its index under its
+  // name, and every checkout of it after had some of its files. Its index goes aside first now;
+  // killed there, the tree is left without one, and the next checkout of it builds it again.
+  let dir = fresh("tree-retired");
+  ok(
+    &dir,
+    "mkdir o && cd o && $NV git init -q -b main . && for i in 1 2 3 4 5 6 7 8; do mkdir -p d$i && echo $i > d$i/f$i; done && $NV git add -A && $NV git commit -q -m one \
+     && echo two > d1/f1 && $NV git commit -q -am two && echo three > d1/f1 && $NV git commit -q -am three",
+  );
+  let ids: Vec<String> = ok(&dir, "cd o && $NV git rev-parse HEAD~2 HEAD~1 HEAD").lines().map(str::to_string).collect();
+  ok(&dir, &format!("$NV checkout o/.nv/store {} a >/dev/null && $NV checkout o/.nv/store {} x >/dev/null", ids[0], ids[1]));
+  ok(&dir, &format!("NV_DIE_AT=tree-retiring $NV checkout o/.nv/store {} y >/dev/null 2>&1 || true", ids[2]));
+  ok(&dir, &format!("$NV checkout o/.nv/store {} b >/dev/null", ids[0]));
+  assert_eq!(ok(&dir, "diff -r -x .nv a b && echo same"), "same");
+  assert_eq!(ok(&dir, "$NV status b 2>/dev/null"), "");
+  // What the killed command moved aside is gone once another tree is built.
+  ok(&dir, &format!("rm -rf y && $NV checkout o/.nv/store {} y >/dev/null", ids[2]));
+  assert_eq!(ok(&dir, "ls o/.nv/store/trees | grep -c gone || true"), "0");
+}
+
+#[test]
+fn a_ready_tree_is_named_only_once_its_tree_is_in_the_store() {
+  // Forty-seventh round: a checkout of a state put the store's ready copy of its tree under the
+  // tree's id before the tree was written to the store. Killed in between, it left a copy naming
+  // a tree no store had, and every checkout built from it after, and `nv verify`, said the tree
+  // was not in the store.
+  let dir = fresh("ready-named");
+  ok(
+    &dir,
+    "mkdir o && cd o && $NV git init -q -b main . && for i in 1 2 3 4 5 6; do mkdir -p d$i && echo $i > d$i/f$i; done && $NV git add -A && $NV git commit -q -m base",
+  );
+  let state = |n: usize| id_of(&ok(&dir, &format!("echo {n} > o/d1/n{n} && $NV snapshot o")));
+  let (a, b, c, x) = (state(1), state(2), state(3), state(4));
+  for (id, to) in [(&a, "ca"), (&b, "cb"), (&c, "cc")] {
+    ok(&dir, &format!("$NV checkout o/.nv/store {id} {to} >/dev/null"));
+  }
+  ok(&dir, &format!("NV_DIE_AT=tree-placed $NV checkout o/.nv/store {x} cx >/dev/null 2>&1 || true"));
+  ok(&dir, &format!("rm -rf ca && $NV checkout o/.nv/store {a} ca >/dev/null"));
+  assert_eq!(ok(&dir, "cat ca/d1/n1"), "1");
+  ok(&dir, "$NV verify o/.nv/store >/dev/null");
+  // A store an earlier build left with such a copy: it is not built on, and `verify` takes it away.
+  let bogus = "ab".repeat(32);
+  ok(
+    &dir,
+    &format!(
+      "cd o/.nv/store/trees && t=$(for e in *; do [ -d \"$e\" ] && [ -d \"$e.meta\" ] && echo \"$e\" && break; done) && cp -a $t {bogus} && cp -a $t.meta {bogus}.meta && touch {bogus}"
+    ),
+  );
+  let y = state(5);
+  ok(&dir, &format!("$NV checkout o/.nv/store {y} cy >/dev/null && cat cy/d1/n5"));
+  ok(&dir, &format!("rm -rf ca && $NV checkout o/.nv/store {a} ca >/dev/null"));
+  let said = sh_with(&dir, "$NV verify o/.nv/store", "");
+  if std::path::Path::new(&dir.join("o/.nv/store/trees").join(&bogus)).exists() {
+    assert!(text(&said).contains("does not have"), "{}", text(&said));
+  }
+  ok(&dir, "$NV verify o/.nv/store >/dev/null");
+  assert!(!dir.join("o/.nv/store/trees").join(&bogus).exists());
+}
+
+/// Forty-ninth round: `nv verify` beside checkouts of other states read a ready tree a checkout
+/// was retiring, found its files gone, called it damaged, and exited 2 on a whole store. A copy
+/// taken away while it was read is not damage.
+#[test]
+fn verify_takes_a_tree_with_a_file_beside_a_directory_of_its_stem_for_whole() {
+  // Fifty-first round: a tree with `foo.rs` beside `foo/` had its ready copy taken for damaged,
+  // removed, and `verify` exited 2 on a store nobody had touched.
+  let dir = fresh("verify-file-beside-dir");
+  ok(
+    &dir,
+    "git init -q -b main g && mkdir -p g/src/foo && echo lib > g/src/foo.rs && echo bar > g/src/foo/bar.rs && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm i && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let (code, said) = code_of(&dir, "$NV verify store 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("was removed"), "{said}");
+}
+
+#[test]
+fn verify_beside_checkouts_takes_no_retired_tree_for_damage() {
+  let dir = fresh("verify-beside-checkouts");
+  ok(
+    &dir,
+    "git init -q -b main g && echo a > g/a && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm i && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let state = |n: usize| id_of(&ok(&dir, &format!("echo {n} > w/top && $NV snapshot w")));
+  let (a, b, c, d) = (state(1), state(2), state(3), state(4));
+  ok(&dir, &format!("$NV checkout store {a} ca >/dev/null && $NV checkout store {b} cb >/dev/null"));
+  // The checkouts of two other states retire both trees there were while `verify` reads one.
+  let said = sh_with(
+    &dir,
+    &format!(
+      "(NV_PAUSE_AT=copies-checking $NV verify store > verify.out 2>&1; echo \"exit $?\" >> verify.out) & sleep 0.5; \
+       $NV checkout store {c} cc >/dev/null && $NV checkout store {d} cd >/dev/null; wait; cat verify.out"
+    ),
+    "",
+  );
+  assert!(text(&said).contains("exit 0"), "{}", text(&said));
+  ok(&dir, "$NV verify store >/dev/null && cat ca/top cc/top cd/top");
+}
+
+/// Forty-eighth round: `nv verify` run while another workspace appended to the store found the
+/// record being written cut short, and said the store was damaged. A record being appended is
+/// whole once the segment is let go of, and is waited for.
+#[test]
+fn verify_waits_for_a_record_being_appended() {
+  let dir = fresh("verify-appending");
+  ok(
+    &dir,
+    "$NV git init -q -b main a && echo x > a/x && $NV snapshot a >/dev/null && cp -a a b && head -c 300000 /dev/urandom > b/r && $NV snapshot b >/dev/null",
+  );
+  let said = sh_with(
+    &dir,
+    // Perl for the lock and the size: macOS has neither `flock(1)` nor GNU `stat -c` (CI failed there).
+    "seg=a/.nv/store/objects.seg; tail -c +$(( $(wc -c < $seg) + 1 )) b/.nv/store/objects.seg > rec \
+     && perl -e 'use Fcntl qw(:flock); open(my $s, \">>\", $ARGV[0]) or die; flock($s, LOCK_EX) or die; open(my $r, \"<\", $ARGV[1]) or die; binmode $r; local $/; my $b = <$r>; syswrite($s, substr($b, 0, 20)); select(undef, undef, undef, 1); syswrite($s, substr($b, 20));' $seg rec & sleep 0.3; $NV verify a/.nv/store; echo \"exit $?\"; wait",
+    "",
+  );
+  assert!(text(&said).contains("exit 0"), "{}", text(&said));
+  ok(&dir, "$NV verify a/.nv/store >/dev/null");
 }
 
 #[test]
@@ -2022,7 +2197,7 @@ fn what_an_eleventh_reviewer_found_in_recording_stays_fixed() {
     ok(&dir, "$NV snapshot . >/dev/null; $NV mark . m >/dev/null && echo changed > b.txt && chmod 000 b.txt");
     for look in ["", "--recorded"] {
       let (code, said) = code_of(&dir, &format!("$NV record . b.txt && $NV restore . m {look} 2>&1"));
-      assert_eq!(code, 2, "{look}: {said}");
+      assert_eq!(code, 1, "{look}: {said}");
       assert!(said.contains("b.txt") && !said.starts_with("restored to"), "{look}: {said}");
     }
     assert_eq!(ok(&dir, "chmod 644 b.txt && cat b.txt"), "changed");
@@ -3335,6 +3510,67 @@ fn a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept
   assert_eq!(shown, "late", "the state the restore says it kept has the edit: {said}");
 }
 
+/// Fifty-sixth round: a link a writer made where a directory of the tree stood, while a restore
+/// was between looking and writing, made way for the files the restore wrote below it, and was in
+/// no state. A named pipe made at a path the restore writes or removes was taken away too, though
+/// one there before the restore began is refused. The link is kept before it makes way; the pipe
+/// is left as it is, and named.
+#[test]
+fn what_a_writer_makes_on_the_way_while_a_restore_runs_is_kept_or_left() {
+  use std::os::unix::fs::FileTypeExt;
+  for (n, before) in ["echo new > e/x.txt", "rm -r e"].iter().enumerate() {
+    let dir = workspace(&format!("restore-link-made-{n}"));
+    let elsewhere = dir.parent().unwrap().join(format!("restore-link-elsewhere-{n}"));
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("keep"), "E\n").unwrap();
+    ok(&dir, &format!("mkdir e && echo old > e/x.txt && $NV mark . s1 >/dev/null && {before} && $NV mark . s2 >/dev/null"));
+    let link = format!("rm -rf e && ln -s {} e", elsewhere.display());
+    let (_, said) = code_of(&dir, &format!("(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1 & sleep 1; {link}; wait)"));
+    assert_eq!(std::fs::read_to_string(elsewhere.join("keep")).unwrap(), "E\n", "nothing written beyond the link: {said}");
+    let kept =
+      said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect(&said).trim_end_matches('.').to_string();
+    let to = dir.parent().unwrap().join(format!("restore-link-kept-{n}"));
+    let _ = std::fs::remove_dir_all(&to);
+    ok(&dir, &format!("$NV checkout .nv/store {kept} {} >/dev/null", to.display()));
+    let target = std::fs::read_link(to.join("e")).map(|t| t.display().to_string()).unwrap_or_default();
+    assert_eq!(target, elsewhere.display().to_string(), "the link is in the state the restore kept: {said}");
+    let _ = std::fs::remove_dir_all(&to);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+  }
+  for (n, before) in
+    ["echo old > p && $NV mark . s1 >/dev/null && echo new > p", "$NV mark . s1 >/dev/null && echo new > p"].iter().enumerate()
+  {
+    let dir = workspace(&format!("restore-pipe-made-{n}"));
+    ok(&dir, &format!("{before} && $NV mark . s2 >/dev/null"));
+    let (code, said) = code_of(&dir, "(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1 & sleep 1; rm p && mkfifo p; wait)");
+    assert!(std::fs::symlink_metadata(dir.join("p")).is_ok_and(|meta| meta.file_type().is_fifo()), "the pipe is left: {said}");
+    assert!(said.contains("p ("), "and named: {code} {said}");
+  }
+}
+
+/// Fifty-sixth round: a restore that ran out of space after it had written some files said only
+/// "No space left on device", as a refusal that had done nothing would. It says that it was cut
+/// short, how it is finished, and which state has what was on disk.
+#[test]
+fn a_restore_that_fails_after_writing_says_it_was_cut_short() {
+  let dir = workspace("restore-fails-part-way");
+  ok(&dir, "echo whole > big && echo small > a.txt && $NV mark . s1 >/dev/null");
+  let was = id_of(&ok(&dir, "rm big && echo edited > a.txt && $NV mark . s2"));
+  // Once it has looked: a pipe where `big` is to be written, which it leaves, and the note of what
+  // it left as it was cannot be written (a directory where the file is stands in for a full disk).
+  let (code, said) = code_of(
+    &dir,
+    "(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1; echo \"exit $?\") & sleep 1; mkfifo big && rm -f .nv/journal && mkdir .nv/journal; wait",
+  );
+  assert!(!said.contains("exit 0"), "{code} {said}");
+  assert!(said.contains("cut short") && said.contains("nv restore"), "{said}");
+  assert!(said.contains(&was), "names the state that has what was on disk: {said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "small", "it wrote what it could");
+  ok(&dir, "rmdir .nv/journal && rm big && $NV restore . s1 >/dev/null");
+  assert_eq!(ok(&dir, "cat big"), "whole");
+}
+
 /// Twenty-ninth round: a commit whose write of the index's log failed part-way (a full disk,
 /// here a limit on how long a file may grow) left the part it wrote, and the next command
 /// appended after it. Torn after five bytes, the record after it was read as a path nobody had
@@ -3583,6 +3819,71 @@ fn in_a_view_a_reset_never_takes_what_is_outside_it_for_gone() {
   assert_eq!(said, "M  d1/f");
 }
 
+/// mizchi/newvcs#98: `nv team` given wrongly asks no server and writes nothing.
+#[test]
+fn a_team_command_given_wrongly_does_nothing() {
+  let dir = workspace("team-given-wrongly");
+  let (code, said) = code_of(&dir, "$NV team pin http://127.0.0.1:9/o/r main 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("not a form it takes"), "{said}");
+  let (code, said) = code_of(&dir, "printf 'not toml' > p.toml && $NV team policy p.toml 2>&1");
+  assert_ne!(code, 0, "a file the checks cannot be read from is no policy: {said}");
+  let (code, said) = code_of(&dir, "$NV team approve http://127.0.0.1:9/o/r 1234 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("64 lowercase hex"), "{said}");
+  let (code, said) = code_of(&dir, "$NV team check http://127.0.0.1:9/o/r 0 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("by its number"), "{said}");
+  let (code, said) = code_of(&dir, "$NV team follow . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("follows no ref"), "{said}");
+}
+
+/// Forty-ninth round: an edit nv was not told of, a `--recorded` restore cut short, then the edit
+/// reported. Finishing the restore leaves it, as a change made since, and said it changed after the
+/// cut, which it had not. It says what it cannot tell apart, and that restoring again writes it.
+#[test]
+fn a_restore_that_goes_through_in_part_names_what_it_kept() {
+  // Fiftieth round: with a file it may not read in the way, a restore wrote and removed the rest,
+  // and named nowhere the state that held a file it removed.
+  if !permissions_bind() {
+    return;
+  }
+  let dir = workspace("restore-in-part-names-kept");
+  ok(&dir, "$NV mark . one >/dev/null && echo two > a.txt && echo precious > b.txt && echo secret > u.txt && chmod 000 u.txt");
+  let (code, said) = code_of(&dir, "$NV restore . one 2>&1; code=$?; chmod 644 u.txt; exit $code");
+  // Done, except: a code of its own, not a refusal's that did nothing.
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("may not be read") && said.contains("u.txt"), "{said}");
+  let kept =
+    said.split("kept as ").nth(1).map(|rest| rest.chars().take(64).collect::<String>()).unwrap_or_else(|| panic!("no state named: {said}"));
+  assert_eq!(
+    ok(
+      &dir,
+      &format!(
+        "$NV checkout .nv/store {kept} ../restore-in-part-kept >/dev/null && cat ../restore-in-part-kept/b.txt; rm -rf ../restore-in-part-kept"
+      )
+    ),
+    "precious"
+  );
+}
+
+#[test]
+fn a_cut_restore_does_not_say_an_edit_reported_late_was_made_after_it() {
+  let dir = workspace("restore-cut-short-reported-late");
+  ok(&dir, "$NV mark . A && echo unreported > a.txt");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . A --recorded");
+  assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+  let (code, said) = code_of(&dir, "$NV record . a.txt && $NV restore . A --recorded");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "unreported", "{said}");
+  assert!(!said.contains("changed after the restore"), "{said}");
+  assert!(said.contains("reported only since") && said.contains("`nv restore` again"), "{said}");
+  let (code, said) = code_of(&dir, "$NV restore . A --recorded");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1", "{said}");
+}
+
 /// Forty-first round: a restore cut short, and then a file it had nothing to write at removed,
 /// and a new file made. The restore that finishes it said it was at the state, and named neither.
 /// They are changes made after the kill, on top of what the restore wrote, and stay (as the
@@ -3708,4 +4009,599 @@ fn a_forced_removal_and_an_aborted_merge_record_what_they_discard() {
   let state = ok(&dir, "$NV log . | tail -1 | awk '{print $3}'");
   ok(&dir, &format!("$NV restore . {state} >/dev/null"));
   assert_eq!(ok(&dir, "cat b.txt"), "settling work");
+}
+
+/// What `nv git` staged (`add`, `mv`, `rm`) is a write nobody reported: `--recorded` and
+/// `--tracked` look at it as they look at a reported path. They left it out and threw the staging
+/// away (forty-sixth round): a rename staged twice was published as the removal of its source
+/// alone, a file added with `nv git add` was not committed, and a mark said to record what was on
+/// disk had a file `nv git rm` had removed.
+#[test]
+fn what_nv_git_staged_is_looked_at_by_recorded_and_tracked() {
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-staged-recorded");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let made = |name: &str| {
+    ok(
+      &root,
+      &format!(
+        "$NV git init -q -b main {name} && cd {name} && printf 'one\\n' > a.txt && printf 'x\\n' > s.txt && $NV commit . init >/dev/null"
+      ),
+    );
+    root.join(name)
+  };
+  // A rename staged, recorded half by a walk, and staged again; then a reported edit elsewhere.
+  let dir = made("recorded");
+  ok(&dir, "$NV git mv a.txt b.txt && $NV snapshot . >/dev/null && $NV git mv b.txt c.txt");
+  ok(&dir, "echo y >> s.txt && $NV record . s.txt && $NV commit . 'edit s' --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show --name-status --format= HEAD"), "R100\ta.txt\tc.txt\nM\ts.txt");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  // A rename staged and nothing else.
+  let dir = made("recorded-only");
+  ok(&dir, "$NV git mv a.txt b.txt && $NV commit . move --recorded >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show --name-status --format= HEAD"), "R100\ta.txt\tb.txt");
+  // With --tracked, as `git commit -a` commits the same staging.
+  let dir = made("tracked");
+  ok(&dir, "printf 'new\\n' > n.txt && $NV git add n.txt && $NV git mv a.txt b.txt && echo y >> s.txt");
+  ok(&dir, "$NV commit . edit --tracked >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show --name-status --format= HEAD"), "R100\ta.txt\tb.txt\nA\tn.txt\nM\ts.txt");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  // A mark that records what is on disk has the removal `nv git rm` made.
+  let dir = made("mark");
+  ok(&dir, "$NV git rm -q a.txt && $NV mark . m --recorded >/dev/null && $NV git reset -q && $NV git checkout -- a.txt");
+  assert_eq!(ok(&dir, "cat a.txt"), "one");
+  ok(&dir, "$NV restore . m >/dev/null");
+  assert!(!dir.join("a.txt").exists(), "the mark has a.txt removed");
+}
+
+/// A restore writes the files of the state it goes back to, and what `nv git` staged of a path it
+/// writes or removes was staged of a file that is no more. It stayed staged (forty-sixth round): a
+/// removal `nv git rm` staged outlived the restore that put the file back, `nv since` said nothing
+/// differed, and the next `nv git commit -a` removed the file. Staging of paths the restore does
+/// not touch stays.
+#[test]
+fn a_restore_lets_go_of_what_was_staged_of_the_files_it_writes() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-restore-staging");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "$NV git init -q -b main . && echo keep > x.txt && echo 1 > s.txt && echo o > o.txt && $NV commit . init >/dev/null");
+  ok(&dir, "$NV mark . m >/dev/null && $NV git rm -q -f x.txt && echo staged > o.txt && $NV git add o.txt && echo m >> s.txt");
+  ok(&dir, "$NV restore . m >/dev/null");
+  assert_eq!(ok(&dir, "cat x.txt s.txt o.txt"), "keep\n1\no");
+  assert_eq!(ok(&dir, "$NV git status --short"), "");
+  ok(&dir, "echo 2 >> s.txt && $NV git commit -q -a -m edit");
+  assert_eq!(ok(&dir, "$NV git show --name-status --format= HEAD"), "M\ts.txt");
+  // A path the restore leaves as it is keeps its staging.
+  ok(&dir, "echo new > n.txt && $NV git add n.txt && $NV mark . n >/dev/null && echo 3 >> s.txt && $NV restore . n >/dev/null");
+  assert_eq!(ok(&dir, "$NV git status --short"), "A  n.txt");
+}
+
+/// A restore that makes a link where a directory was, killed once it had written its files, is
+/// finished by the restore it names (forty-sixth round: finishing it was refused, naming the link
+/// it had itself written as a file nv does not track, and every command that records waited for
+/// it: the workspace was stuck). Links standing where the restore goes are looked at, not
+/// through: one beyond which some other directory has a file of the name is no file in the way.
+#[test]
+fn a_restore_that_made_a_link_of_a_directory_is_finished_and_looks_at_links_not_through_them() {
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-restore-dir-link");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let dir = root.join("ws");
+  ok(
+    &root,
+    "$NV git init -q -b main ws && cd ws && ln -s x c && $NV mark . t >/dev/null && rm c && mkdir c && echo 1 > c/f && $NV snapshot . >/dev/null",
+  );
+  let (code, _) = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . t");
+  assert_ne!(code, 0, "killed");
+  let said = ok(&dir, "$NV restore . t 2>&1");
+  assert!(said.contains("restored"), "{said}");
+  assert_eq!(ok(&dir, "readlink c"), "x");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . m >/dev/null");
+  // A directory replaced by a link to a directory outside, which has a file where the state has one.
+  ok(
+    &root,
+    "mkdir outside && echo 'not the workspace' > outside/x && cd ws && rm c && mkdir -p d/x && echo tracked > d/x/f && $NV mark . before >/dev/null",
+  );
+  ok(&dir, "rm -r d && ln -s ../outside d && $NV restore . before >/dev/null");
+  assert_eq!(ok(&dir, "cat d/x/f"), "tracked");
+  assert_eq!(ok(&root, "cat outside/x"), "not the workspace", "nothing beyond the link is touched");
+}
+
+#[test]
+fn a_walk_takes_a_directory_that_went_while_it_walked_as_gone() {
+  // Fifty-first round: a directory a build took away, or made a file, while a snapshot walked
+  // failed the snapshot ("cannot list ./b: No such file or directory"), and nothing was recorded.
+  let dir = workspace("walk-vanishing-directory");
+  for i in 0..20 {
+    std::fs::create_dir_all(dir.join(format!("b{i}/c"))).unwrap();
+    std::fs::write(dir.join(format!("b{i}/c/f")), "x").unwrap();
+  }
+  let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let churn = {
+    let (dir, stop) = (dir.clone(), stop.clone());
+    std::thread::spawn(move || {
+      while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        for i in 0..20 {
+          let b = dir.join(format!("b{i}"));
+          if b.is_dir() {
+            let _ = std::fs::remove_dir_all(&b);
+            let _ = std::fs::write(&b, "f");
+          } else {
+            let _ = std::fs::remove_file(&b);
+            let _ = std::fs::create_dir_all(b.join("c"));
+            let _ = std::fs::write(b.join("c/f"), "x");
+          }
+        }
+      }
+    })
+  };
+  let mut failed = None;
+  for _ in 0..150 {
+    let (code, said) = code_of(&dir, "$NV snapshot . 2>&1 >/dev/null && $NV status . 2>&1 >/dev/null");
+    if code != 0 {
+      failed = Some(said);
+      break;
+    }
+  }
+  stop.store(true, std::sync::atomic::Ordering::Relaxed);
+  churn.join().unwrap();
+  assert!(failed.is_none(), "{failed:?}");
+  // Once the files stand still, a walk records them as they are.
+  ok(&dir, "$NV snapshot . >/dev/null");
+  let again = ok(&dir, "$NV snapshot . 2>&1");
+  assert!(again.contains("nothing changed"), "{again}");
+}
+
+#[test]
+fn checkouts_at_once_from_one_store_each_get_their_tree() {
+  // Fifty-first round: whole checkouts at once of a few commits took each other's ready tree
+  // away while it was cloned, three times over, and failed ("taken away each time it was
+  // cloned"), leaving an empty directory.
+  let dir = fresh("checkouts-at-once");
+  ok(
+    &dir,
+    "git init -q -b main g && for c in 1 2 3 4 5 6; do for i in $(seq 1 150); do mkdir -p g/d$((i % 10)); echo \"$c $i\" > g/d$((i % 10))/f$i; done; git -C g add -A; git -C g -c user.name=t -c user.email=t@x commit -qm c$c; done && $NV import g store >/dev/null",
+  );
+  let revs: Vec<String> = ok(&dir, "git -C g rev-list HEAD").lines().map(str::to_string).collect();
+  let workers: Vec<_> = (0..4)
+    .map(|k| {
+      let (dir, revs) = (dir.clone(), revs.clone());
+      std::thread::spawn(move || {
+        let mut failed = Vec::new();
+        for i in 0..12 {
+          let rev = &revs[(k * 7 + i * 5) % revs.len()];
+          let (code, said) = code_of(
+            &dir,
+            &format!("out=$($NV checkout store {rev} co_{k}_{i} 2>&1); s=$?; echo \"$out\" | tail -2; rm -rf co_{k}_{i}; exit $s"),
+          );
+          if code != 0 || said.contains("taken away") {
+            failed.push(said);
+          }
+        }
+        failed
+      })
+    })
+    .collect();
+  let failed: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+  assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn a_commit_killed_after_its_log_line_is_finished_by_the_next_command() {
+  // Fifty-first round: a commit killed between the line in the log that names it and the move of
+  // the workspace onto it left the log saying it was made; the next commit published on the old
+  // base, and the commit the log named never reached history.
+  let dir = fresh("commit-killed-logged");
+  ok(
+    &dir,
+    "git init -q -b main g && echo a > g/a && git -C g add -A && git -C g -c user.name=t -c user.email=t@x commit -qm first && $NV import g store >/dev/null && $NV checkout store HEAD w >/dev/null",
+  );
+  let w = dir.join("w");
+  let killed = sh_with(&w, "echo b > b && NV_DIE_AT=commit-logged $NV commit . killed", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  ok(&w, "echo c > c && $NV commit . next >/dev/null");
+  assert_eq!(ok(&w, "$NV git log --format=%s"), "next\nkilled\nfirst");
+  assert_eq!(ok(&w, "$NV git show --name-only --format= HEAD~1"), "b");
+}
+
+/// Fifty-first round: a restore that had kept what was on disk and written some files, and then
+/// could not write one (an immutable file here; a full disk or an I/O error elsewhere), stopped
+/// with "cannot write" and exit 2, and named the state that kept the files it had written over
+/// nowhere. It writes what it can, leaves the file it could not as it was, and says both, with the
+/// state kept, as a restore that went through in part.
+#[test]
+fn a_restore_that_cannot_write_one_file_names_what_it_kept() {
+  let dir = fresh("restore-unwritable");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir a b && echo a1 > a/x && echo b1 > b/y && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "echo a2 > a/x && echo b2 > b/y");
+  if !sh_with(&w, "chattr +i b/y", "").status.success() {
+    eprintln!("no chattr here: left out");
+    return;
+  }
+  let out = sh_with(&w, "$NV restore . m", "");
+  let _ = sh_with(&w, "chattr -i b/y", "");
+  let said = text(&out);
+  assert_eq!(out.status.code(), Some(1), "{said}");
+  assert!(said.contains("b/y"), "{said}");
+  let kept = ok(&w, "$NV log . | awk '$2==\"snapshot\"{id=$3} END{print id}'");
+  assert!(said.contains(&kept[..12]), "{said}");
+  assert_eq!(ok(&w, "cat a/x"), "a1");
+  assert_eq!(ok(&w, "cat b/y"), "b2");
+  assert_eq!(ok(&w, "$NV since . m --recorded"), "M b/y");
+  assert_eq!(ok(&w, "$NV status . 2>/dev/null"), "M b/y");
+  ok(&w, &format!("$NV restore . {kept}"));
+  assert_eq!(ok(&w, "cat a/x b/y"), "a2\nb2");
+}
+
+/// Fifty-first round: a directory replaced by a link to a directory outside the workspace, the
+/// link recorded, and a restore back to the state with the directory. It looked through the link,
+/// listed what was outside, and refused naming a file there as one to move away. The recorded
+/// link makes way for the directory, and nothing beyond it is read or written.
+#[test]
+fn a_restore_over_a_recorded_link_does_not_look_beyond_it() {
+  let dir = fresh("restore-over-link");
+  ok(&dir, "mkdir -p outside/sub && echo secret > outside/sub/f2");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir x && echo f > x/sub && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "rm -r x && ln -s ../outside x && $NV snapshot . >/dev/null");
+  let out = sh_with(&w, "$NV restore . m", "");
+  let said = text(&out);
+  assert!(out.status.success(), "{}: {said}", out.status);
+  // The name of the file beyond the link, not two characters an id printed may have in it.
+  assert!(!said.contains("sub/f2"), "{said}");
+  assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
+  assert_eq!(ok(&w, "test -d x && test ! -L x && cat x/sub"), "f");
+}
+
+/// And a link nv did not record, standing where the state has a directory, is in the way: named
+/// itself, not what is beyond it.
+#[test]
+fn a_restore_over_an_unrecorded_link_names_the_link() {
+  let dir = fresh("restore-over-unrecorded-link");
+  ok(&dir, "mkdir -p outside/sub && echo secret > outside/sub/f2");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && mkdir x && echo f > x/sub && echo t > t && $NV git add -A && $NV git commit -q -m base && $NV mark . m",
+  );
+  let w = dir.join("w");
+  ok(&w, "rm -r x && echo x > .gitignore && $NV snapshot . >/dev/null && ln -s ../outside x");
+  let out = sh_with(&w, "$NV restore . m", "");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(!said.contains("f2"), "{said}");
+  assert!(said.contains(": x\n") || said.contains(": x,") || said.contains(", x"), "{said}");
+  assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
+  assert_eq!(ok(&w, "readlink x"), "../outside");
+}
+
+/// Fifty-second round: a restore killed after it wrote a file whose name is not UTF-8 could not be
+/// finished. Finishing it took the file it had written itself for one in its way: the name was
+/// compared as printed, with the byte that is not UTF-8 replaced, and the refusal named a file of
+/// that printed name, which there was none of. Every other command waited on the restore.
+#[test]
+fn a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished() {
+  for kind in ["file", "link"] {
+    let dir = workspace(&format!("cut-short-not-utf8-{kind}"));
+    let make = if kind == "file" { "printf 'x\\n' > \"a/$(printf 'n\\377')\"" } else { "ln -s nowhere \"a/$(printf 'n\\377')\"" };
+    ok(&dir, &format!("$NV mark . A0 && mkdir -p a && {make} && $NV mark . B && $NV restore . A0 >/dev/null"));
+    assert!(!ok(&dir, "ls -A").contains("a\n"), "{kind}: the restore took a/ away");
+    let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . B");
+    assert!(dir.join(".nv/restoring").exists(), "{kind}: the restore was cut short");
+    let (code, said) = code_of(&dir, "$NV restore . B");
+    assert_eq!(code, 0, "{kind}: {said}");
+    assert!(!dir.join(".nv/restoring").exists(), "{kind}");
+    assert_eq!(ok(&dir, "$NV status . --unrecorded"), "", "{kind}");
+  }
+}
+
+/// A name that is not UTF-8 in the way of a restore is said so that it can be found: quoted, with
+/// the byte escaped, as Git prints it, not with that byte replaced by one that is not in the name.
+#[test]
+fn a_name_that_is_not_utf8_in_the_way_is_named_as_it_is() {
+  let dir = workspace("not-utf8-in-the-way");
+  ok(&dir, "$NV mark . A0 && mkdir -p a && printf 'x\\n' > \"a/$(printf 'n\\377')\" && $NV mark . B && $NV restore . A0 >/dev/null");
+  ok(&dir, "mkdir -p a && printf 'mine\\n' > \"a/$(printf 'n\\377')\" && echo 'a/' >> .gitignore");
+  let (code, said) = code_of(&dir, "$NV restore . B");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(r#""a/n\377""#), "{said}");
+  assert_eq!(ok(&dir, "cat \"a/$(printf 'n\\377')\""), "mine");
+}
+
+/// Fifty-sixth round: a file whose name is not UTF-8 was committed, and the server refused every
+/// push of the commit, and of each after it, until it was made again by hand. It is recorded, so
+/// that going back loses nothing, and not committed; renamed, it is.
+#[test]
+fn a_name_that_is_not_utf8_is_recorded_and_not_committed() {
+  let dir = workspace("not-utf8-commit");
+  ok(&dir, "printf 'x\\n' > \"d/caf$(printf '\\351')\"");
+  let state = id_of(&ok(&dir, "$NV mark . kept"));
+  let (code, said) = code_of(&dir, "$NV commit . latin");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(r#""d/caf\351""#) && said.contains("not UTF-8") && said.contains("Nothing was committed"), "{said}");
+  assert!(ok(&dir, "$NV git log --format=%s").starts_with("base"), "nothing committed");
+  let (_, refused) = code_of(&dir, "$NV git add -A && $NV git commit -q -m latin");
+  assert!(refused.contains("not UTF-8"), "{refused}");
+  ok(&dir, &format!("rm \"d/caf$(printf '\\351')\" && $NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat \"d/caf$(printf '\\351')\""), "x", "the state has it");
+  // Fifty-seventh round: edited and not reported, it is not recorded, and the refusal said it was.
+  let (code, said) = code_of(&dir, "echo v2 > \"d/caf$(printf '\\351')\" && $NV commit . latin --recorded");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("It is recorded"), "{said}");
+  ok(&dir, "mv \"d/caf$(printf '\\351')\" d/café && $NV commit . renamed");
+  assert!(ok(&dir, "$NV git log --format=%s").starts_with("renamed"));
+}
+
+/// Fifty-second round: a checkout of a store starts on a commit other workspaces have, and that
+/// one may be on a ref already. Amending it made the workspace a history of its own that no ref
+/// reaches, and every push and sync after was refused. It is refused, as amending the ref's tip
+/// is; amending a commit the workspace made itself is not.
+#[test]
+fn a_checkout_does_not_amend_the_commit_it_started_on() {
+  let dir = workspace("amend-start");
+  for left in ["../amend-start-k", "../amend-new"] {
+    let _ = std::fs::remove_dir_all(dir.join(left));
+  }
+  ok(&dir, "echo one > f.txt && $NV commit . first >/dev/null && $NV checkout .nv/store heads/main ../amend-start-k >/dev/null");
+  let k = dir.join("../amend-start-k");
+  ok(&k, "echo two >> f.txt");
+  let (code, said) = code_of(&k, "$NV git commit -a --amend -m amended");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot amend"), "{said}");
+  assert_eq!(ok(&k, "$NV git log --format=%s"), ok(&dir, "$NV git log --format=%s"));
+  // A commit of its own is its own to amend.
+  ok(&k, "$NV git commit -qam mine && echo three >> f.txt && $NV git commit -qa --amend -m 'mine, amended'");
+  assert_eq!(ok(&k, "$NV git log -1 --format=%s"), "mine, amended");
+  // And the first commit of a workspace that started from nothing.
+  ok(
+    &dir,
+    "mkdir ../amend-new && cd ../amend-new && $NV git init -q && echo x > x && $NV commit . x >/dev/null && echo y > x && $NV git commit -qa --amend -m again",
+  );
+}
+
+#[test]
+fn a_file_only_others_may_execute_is_not_executable_as_git_sees_it() {
+  // Fifty-third round: a file of mode 0655 was recorded as 100755; Git looks at the owner's bit
+  // alone and records 100644, so nv's commit had another tree and another Git id than Git's.
+  let dir = workspace("exec-owner");
+  ok(&dir, "echo x > f && chmod 0655 f && echo y > g && chmod 0744 g && $NV commit . modes >/dev/null");
+  let tree = ok(&dir, "$NV git ls-tree HEAD");
+  assert!(tree.lines().any(|l| l.starts_with("100644") && l.ends_with("\tf")), "{tree}");
+  assert!(tree.lines().any(|l| l.starts_with("100755") && l.ends_with("\tg")), "{tree}");
+  // Made executable and committed, the owner's bit taken away again is a change, and checking
+  // the file out puts it back.
+  ok(&dir, "chmod 0755 f && $NV commit . exec >/dev/null && chmod 0655 f");
+  assert_eq!(ok(&dir, "$NV git status --short"), "M f", "a file the owner may not run is a change");
+  ok(&dir, "$NV git checkout -- f");
+  assert_eq!(ok(&dir, "stat -c %a f"), "755");
+}
+
+/// Fifty-fourth round: `nv mark <dir> 9429e17b`, the start of a recorded state's id, was taken,
+/// and from then on `nv restore <dir> 9429e17b`, copied from `nv log`, went to the mark's state.
+/// A name restore would take for the start of an id is no name.
+#[test]
+fn a_mark_cannot_take_a_name_restore_takes_for_the_start_of_an_id() {
+  let dir = workspace("mark-hex-name");
+  let first = id_of(&ok(&dir, "echo one > a.txt && $NV snapshot ."));
+  let prefix = &first[..8];
+  let (code, said) = code_of(&dir, &format!("echo two > a.txt && $NV mark . {prefix}"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("start of"), "{said}");
+  assert!(!dir.join(".nv/marks").join(prefix).exists(), "{said}");
+  ok(&dir, &format!("$NV restore . {prefix} >/dev/null"));
+  assert_eq!(ok(&dir, "cat a.txt"), "one");
+  // A name with a letter past `f`, or under six digits, is still a name.
+  ok(&dir, "$NV mark . deadbeefz >/dev/null && $NV mark . abc >/dev/null");
+}
+
+/// A restore cut short twice, the second time after it kept what the files had become: a path
+/// that had been a file and is a directory again, holding the state's files, is not a file gone.
+/// The run that finished it took `sub` for a removal, and the next snapshot dropped `sub/` from
+/// the head while the files stayed on disk and status said nothing (fifty-fifth round).
+#[test]
+fn a_restore_finished_after_two_cuts_keeps_a_directory_that_was_a_file() {
+  let dir = workspace("restore-cut-twice-dir");
+  ok(&dir, "mkdir -p sub/bulk && for i in 0 1 2 3 4 5; do echo f$i > sub/bulk/f$i; done && $NV mark . X");
+  ok(&dir, "rm -r sub && echo file > sub && echo a2 > a.txt && $NV snapshot .");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . X --tracked");
+  ok(&dir, "rm sub && mkdir -p sub/bulk && for i in 0 1 2; do echo f$i > sub/bulk/f$i; done && echo more >> sub/bulk/f0");
+  let _ = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . X");
+  let (code, said) = code_of(&dir, "$NV restore . X");
+  assert_eq!(code, 0, "{said}");
+  assert!(!dir.join(".nv/restoring").exists());
+  assert_eq!(ok(&dir, "$NV since . X"), "", "the files are the state's");
+  ok(&dir, "$NV snapshot . && $NV commit . c");
+  assert_eq!(ok(&dir, "$NV git ls-tree -r --name-only HEAD sub | wc -l"), "6");
+}
+
+/// A restore cut short, and a directory of files both states have made a link since: finishing
+/// it, with or without `--tracked` (or `--recorded`, the link reported), keeps the link in the
+/// state it names, and says it is left on top. With `--tracked` it said nothing, kept nothing of the link, and left `A/d` off the disk
+/// (fifty-fifth round).
+#[test]
+fn a_restore_finished_with_tracked_keeps_a_link_made_of_a_directory() {
+  for how in ["", " --tracked", " --recorded"] {
+    let dir = workspace(&format!("restore-cut-link-dir{}", how.replace(' ', "")));
+    ok(&dir, "mkdir A && echo d > A/d && $NV mark . X && echo b2 > b.txt && $NV snapshot .");
+    let _ = code_of(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . X{how}"));
+    assert!(dir.join(".nv/restoring").exists(), "the restore was cut short");
+    ok(&dir, "rm -r A && ln -s elsewhere A");
+    if how == " --recorded" {
+      ok(&dir, "$NV record . A");
+    }
+    let (code, said) = code_of(&dir, &format!("$NV restore . X{how}"));
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("on top of it: A "), "{how}: says the link is left: {said}");
+    let kept = id_of(said.split("kept as").nth(1).unwrap_or_else(|| panic!("{how}: names what it kept: {said}")));
+    ok(&dir, &format!("$NV restore . {kept}"));
+    assert_eq!(ok(&dir, "readlink A"), "elsewhere", "{how}");
+  }
+}
+
+/// An untracked file where the state has a directory, with a tracked file of the same name in
+/// another case leaving (`Q` and `q`): on a file system that tells the two apart, the file is still in the way,
+/// and a restore that does not record what is untracked refuses before it writes anything. It
+/// wrote, and failed half-way (fifty-fifth round).
+#[test]
+fn a_restore_finds_an_untracked_file_in_the_way_beside_a_case_twin_leaving() {
+  for how in ["--tracked", "--recorded"] {
+    let dir = workspace(&format!("restore-case-twin{how}"));
+    if ok(&dir, "echo x > CASE && ls; rm CASE").contains("case") {
+      return; // A file system that folds case: the two are one file there.
+    }
+    ok(&dir, "mkdir Q && echo base > Q/a && $NV mark . M0");
+    ok(&dir, "rm -r Q && mkdir -p Q/a && echo n > Q/a/f && echo low > q && echo b2 > b.txt && $NV snapshot .");
+    ok(&dir, "rm -r Q && echo untracked > Q");
+    let (code, said) = code_of(&dir, &format!("$NV restore . M0 {how}"));
+    assert_eq!(code, 2, "{how}: {said}");
+    assert!(said.contains("stand where the state restored has something else: Q"), "{how}: {said}");
+    assert_eq!(ok(&dir, "cat Q b.txt q"), "untracked\nb2\nlow", "{how}");
+  }
+}
+
+/// Fifty-seventh round: a restore finishing one cut short skipped the look it takes at each file
+/// just before writing over it: a file a writer saved after the finishing run had looked was
+/// written over and was in no state, and a directory made a link was taken away. And a file a
+/// writer edited and made unreadable while any restore ran was taken for unchanged, written over,
+/// and was in no state: it is left as it is, and named.
+#[test]
+fn a_restore_finishing_one_cut_short_keeps_what_is_saved_while_it_writes() {
+  let dir = workspace("restore-resumed-saved-while-writing");
+  ok(&dir, "echo old > f && echo old > g && $NV mark . s1 >/dev/null && echo new > f && echo new > g && $NV mark . s2 >/dev/null");
+  code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . s1 >/dev/null 2>&1");
+  let (code, said) = code_of(&dir, "(NV_PAUSE_AT=restore-writing $NV restore . s1 2>&1 & sleep 1; echo the-writers-edit > g; wait)");
+  assert_eq!(ok(&dir, "cat f"), "old", "{code} {said}");
+  let kept = said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).map(|id| id.trim_end_matches('.').to_string());
+  let kept = kept.unwrap_or_else(|| panic!("the edit is kept, and said: {said}"));
+  let to = dir.parent().unwrap().join("restore-resumed-saved-kept");
+  let _ = std::fs::remove_dir_all(&to);
+  ok(&dir, &format!("$NV checkout .nv/store {kept} {} >/dev/null", to.display()));
+  assert_eq!(std::fs::read_to_string(to.join("g")).unwrap_or_default(), "the-writers-edit\n", "{said}");
+  let _ = std::fs::remove_dir_all(&to);
+  if permissions_bind() {
+    let dir = workspace("restore-unreadable-while-writing");
+    ok(&dir, "echo old > u && $NV mark . s1 >/dev/null && echo new > u && $NV mark . s2 >/dev/null");
+    let (code, said) =
+      code_of(&dir, "(NV_PAUSE_AT=restore-writing $NV restore . s1 2>&1 & sleep 1; echo the-writers-edit > u; chmod 000 u; wait)");
+    ok(&dir, "chmod 644 u");
+    assert_eq!(ok(&dir, "cat u"), "the-writers-edit", "{code} {said}");
+    assert!(said.contains("may not be read"), "{said}");
+  }
+}
+
+/// Fifty-seventh round: with no Git beside it, `nv git switch`, `checkout` and `merge` wrote the
+/// other branch's version over a tracked file edited and then made unreadable: left out of the
+/// look, it was taken for unchanged. Git goes by what the file system says of it, and refuses.
+#[test]
+fn a_switch_does_not_write_over_an_unreadable_edit() {
+  if !permissions_bind() {
+    return;
+  }
+  for (command, code) in [("switch other", 1), ("checkout other", 1), ("merge other", 2)] {
+    let dir = fresh(&format!("switch-over-unreadable-{}", command.split(' ').next().unwrap()));
+    ok(
+      &dir,
+      "$NV git init -q -b main . && echo u1 > u && echo k > k && $NV git add -A && $NV git commit -qm c1 && $NV git branch other \
+       && $NV git switch -q other && echo u-other > u && $NV git commit -qam other && $NV git switch -q main",
+    );
+    if command.starts_with("merge") {
+      ok(&dir, "echo k2 > k && $NV git commit -qam main2");
+    }
+    let (got, said) = code_of(&dir, &format!("echo the-edit > u; chmod 000 u; $NV git {command} 2>&1"));
+    ok(&dir, "chmod 644 u");
+    assert_eq!(ok(&dir, "cat u"), "the-edit", "{command}: {said}");
+    assert_eq!(got, code, "{command}: {said}");
+  }
+}
+
+/// Fifty-seventh round: while a `nv git reset --hard` was cut short, its files half the commit
+/// left and half the one gone to, `nv rebuild` made the commits again and `nv fork` copied the
+/// half-written files, and a push sent the commit the reset had left. The snapshot said nothing is
+/// recorded until the move is finished; nothing is made, copied or sent either.
+#[test]
+fn nothing_goes_on_while_a_move_is_cut_short() {
+  let dir = workspace("move-cut-short-then-rebuild");
+  ok(&dir, "echo a2 > a.txt && echo b2 > b.txt && $NV git commit -qam c1");
+  code_of(&dir, "NV_DIE_AT=git-move-file $NV git reset -q --hard HEAD~1");
+  assert!(dir.join(".nv/git-moving").exists(), "cut short");
+  let id = ok(&dir, "$NV git rev-parse HEAD@{1} 2>/dev/null || $NV git log -1 --format=%H");
+  let (code, said) = code_of(&dir, &format!("$NV rebuild . {id} renamed"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short"), "{said}");
+  let fork = dir.parent().unwrap().join("move-cut-short-fork");
+  let _ = std::fs::remove_dir_all(&fork);
+  let (code, said) = code_of(&dir, &format!("$NV fork . {}", fork.display()));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short") && !fork.exists(), "{said}");
+}
+
+/// Fifty-ninth round: with no Git beside the workspace, the user's file of patterns
+/// (`core.excludesFile`) is held to all the same, but a change to it was no reason to look: a
+/// line taken away left a file out of `commit --recorded` that `status` showed as new, and a line
+/// added let a file recorded before it was published by the next commit.
+#[test]
+fn a_change_to_the_users_patterns_is_a_reason_to_look_with_no_git_beside() {
+  let dir = workspace("users-patterns-no-git");
+  let config = dir.join("../agent-users-patterns.gitconfig");
+  let patterns = dir.join("../agent-users-patterns.ignore");
+  std::fs::write(&config, format!("[core]\n\texcludesFile = {}\n", patterns.display())).unwrap();
+  let with = format!("export GIT_CONFIG_GLOBAL='{}'; ", config.display());
+  std::fs::write(&patterns, "build/\n").unwrap();
+  ok(&dir, &format!("{with} mkdir build && echo out > build/out && $NV commit . first >/dev/null 2>&1 || true"));
+  std::fs::write(&patterns, "").unwrap();
+  ok(&dir, &format!("{with} $NV commit . second --recorded >/dev/null"));
+  assert_eq!(ok(&dir, &format!("{with} $NV git show --name-only --format= HEAD")), "build/out");
+  // The other way: recorded, then left out by a line added.
+  ok(&dir, &format!("{with} echo t > t.out && $NV snapshot . >/dev/null"));
+  std::fs::write(&patterns, "*.out\n").unwrap();
+  for how in ["--recorded", ""] {
+    let (_, said) = code_of(&dir, &format!("{with} $NV commit . third {how}"));
+    assert!(!ok(&dir, &format!("{with} $NV git ls-tree -r --name-only HEAD")).contains("t.out"), "{how}: {said}");
+  }
+  let _ = std::fs::remove_file(&patterns);
+  let _ = std::fs::remove_file(&config);
+}
+
+/// Fifty-ninth round: a write that reached a file after the restore last looked at it, and before
+/// the restore wrote over it, was on disk no more and in no state (a writer appending a line every
+/// millisecond lost one about every restore). The file it went into is held open, and what reached
+/// it is kept.
+#[test]
+fn a_write_after_the_last_look_and_before_the_restore_writes_is_kept() {
+  let dir = workspace("restore-late-write");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  ok(&dir, "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base >/dev/null 2>&1) & sleep 1 && echo LATE >> a.txt && wait");
+  assert_eq!(ok(&dir, "cat a.txt"), "a1");
+  let log = ok(&dir, "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -5");
+  let found = log.lines().any(|id| {
+    let (_, said) =
+      code_of(&dir, &format!("$NV checkout .nv/store {id} ../late-{id} >/dev/null 2>&1 && cat ../late-{id}/a.txt; rm -rf ../late-{id}"));
+    said.contains("LATE")
+  });
+  assert!(found, "the late write is in no state: {log}");
+}
+
+/// Fifty-ninth round: after the workspace a fork was made from appended many snapshots, `nv
+/// verify` of the fork's store rewrote its sorted tables (`git.idx`, `objects.idx`, `roots.idx`),
+/// where `status`, `log` and the other looks left it as it was. Verifying is looking.
+#[test]
+fn verifying_a_store_leaves_it_byte_for_byte() {
+  let dir = workspace("verify-leaves-the-store");
+  let forks = fresh("verify-leaves-the-store-forks");
+  let fork = forks.join("f");
+  ok(&dir, &format!("$NV fork . {} >/dev/null", fork.display()));
+  ok(&dir, "for k in $(seq 1 30); do for i in $(seq 1 300); do echo \"$k $i\" > f$i; done; $NV snapshot . >/dev/null; done");
+  let store = format!(
+    "cd {}/.nv/store && find . -path ./trees -prune -o -path ./files -prune -o -type f ! -name '*lock' -print | sort | xargs cksum",
+    fork.display()
+  );
+  let before = ok(&dir, &store);
+  ok(&dir, &format!("$NV verify {}/.nv/store >/dev/null", fork.display()));
+  assert_eq!(ok(&dir, &store), before, "`nv verify` wrote to the store");
 }

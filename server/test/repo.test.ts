@@ -242,6 +242,51 @@ test("a push costs each path and each directory on their way once, however deep 
   assert.throws(() => r.push("main", [twin], null, []), /macOS and Windows take for/);
 });
 
+// Sixtieth round: the same push put on a tip that moved since its base asked SQLite of every
+// directory of every path whether it had moved, and a union push asked it again, twice: 1,000
+// union paths 500 directories deep held every repository for 13 s, a plain push of 1,990 such
+// paths 9 s where on the tip it took 2.
+test("a push put on a moved tip, and its merge by union, cost each directory on their way once", () => {
+  const r = repo();
+  const id = (n: number) => new Uint8Array(32).fill(n);
+  const placed = (n: number) => ({ id: id(n), pack: new Uint8Array(32).fill(203), at: n * 10, length: 10 });
+  const deep = "d/".repeat(200);
+  const paths = Array.from({ length: 500 }, (_, i) => `${deep}f${i}`);
+  const rulesId = id(9);
+  const base = encode({
+    parents: [],
+    rest: said("base"),
+    changes: [{ path: text(".gitattributes"), entry: { mode: 0o100644, id: rulesId } }, ...paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(1) } }))],
+  });
+  assert.equal(r.push("main", [base], null, [placed(1), placed(9)]).status, "updated");
+  // Another writer's push lands first: elsewhere, and then on the same paths.
+  const other = encode({ parents: [idOf(base)], rest: said("other"), changes: [{ path: text("o"), entry: { mode: 0o100644, id: id(2) } }] });
+  assert.equal(r.push("main", [other], null, [placed(2)]).status, "updated");
+  const mine = encode({ parents: [idOf(base)], rest: said("mine"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(3) } })) });
+  // A few statements for each path and each directory (it replaces what each path was), not one
+  // for each directory of each path: 102,055 before.
+  const pushed = counted(r, () => r.push("main", [mine], null, [placed(3)]));
+  assert.equal(pushed.out.status, "rebased");
+  assert.ok(pushed.total <= 5 * (500 + 200), `${pushed.total} statements:\n${most(pushed)}`);
+  // The same paths again, on a tip that changed them: refused, and then planned as a union merge.
+  const landed = Uint8Array.from((pushed.out as { commit: string }).commit.match(/../g)!.map((b) => parseInt(b, 16)));
+  const theirs = encode({ parents: [landed], rest: said("theirs"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(4) } })) });
+  assert.equal(r.push("main", [theirs], null, [placed(4)]).status, "updated");
+  const again = encode({ parents: [landed], rest: said("again"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(5) } })) });
+  const refused = counted(r, () => r.push("main", [again], null, [placed(5)]));
+  assert.equal(refused.out.status, "conflict");
+  assert.ok(refused.total <= 5 * (500 + 200), `${refused.total} statements:\n${most(refused)}`);
+  const hexed = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  const dirs = Array.from({ length: 200 }, (_, k) => "d/".repeat(k + 1).slice(0, -1));
+  const attested = {
+    union: paths.map((path) => ({ path, base: { mode: 0o100644, id: hexed(id(3)) } })),
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hexed(rulesId) } }, ...dirs.map((d) => ({ path: `${d}/.gitattributes`, entry: null }))],
+  };
+  const planned = counted(r, () => r.unionPlan("main", [again], attested));
+  assert.ok(!("why" in planned.out), JSON.stringify(planned.out).slice(0, 200));
+  assert.ok(planned.total <= 5 * (500 + 200), `${planned.total} statements:\n${most(planned)}`);
+});
+
 test("a push of many paths runs fewer statements than it has paths", () => {
   const r = repo();
   const id = new Uint8Array(32).fill(4);

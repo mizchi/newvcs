@@ -70,7 +70,10 @@ nv's own directory are read once.
 
 What is in the tree and is neither a file nor a link (a pipe, a socket)
 is not looked at. A file that may not be read is named in a warning and
-left out; the others are recorded.
+left out; the others are recorded. A restore that meets one, or a file it
+could not remove, writes the rest, names those files and the state that
+keeps what was on disk, and exits 1: done but for those, where a refusal
+that did nothing exits 2.
 
 Every object read from the store is hashed and compared with its name
 before it is used. A bit that changed on disk is a refusal that names the
@@ -134,6 +137,11 @@ every write: a walk of the tree afterwards found nothing left over.
 | A shell command | 65 ms on oxc: the tree is walked, because nothing says what was written | the same 40 ms, and no walk |
 | Snapshots | one per tool call | one per burst of writes (25 ms of quiet ends a burst) |
 | When it is not there | nothing is recorded, silently | started again by the next hook or `--recorded` command, and looks at every file once |
+
+While a restore is cut short, nothing is recorded until it is finished, and
+a watcher is not started: `nv watch` refuses (exit 2) and names the
+`nv restore` that finishes it (fifty-fifth round: this was not written
+down).
 
 So the hook is exact and immediate for the agent's own tools and pays a
 walk for every shell command; the watcher pays nothing per tool and makes

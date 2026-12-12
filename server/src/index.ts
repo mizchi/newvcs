@@ -86,17 +86,17 @@
 // of them. What a repository may read is what its table says it was given:
 // knowing an id is not having the content.
 
-import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, refOk, unhex, unsigned } from "./commit.ts";
+import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, pathOk, refOk, unhex, unsigned } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Attested, enough, type Landed, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { decodeTree, KIND_TREE, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
-import { contentSaid, dotfile } from "./fsck.ts";
+import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 
 
 export { Repo };
@@ -123,19 +123,6 @@ const OBJECT: Bounds = { ...BODY, max: 4 * 1024 ** 3 };
 const UNPACK_RATIO = 32;
 const unpackBound = (sent: number) => PACKED_MAX + UNPACK_RATIO * sent;
 
-/// How many commits one push carries at most. What a push makes the repository do while every
-/// other request of it waits, and what it holds meanwhile, grows with its commits (round 29: a push
-/// of 80,000 small commits, 15 MiB, held the repository for 20 s on `cf dev`, and made workerd
-/// hold 470 MB more where a deployed Worker has 128 MB). The client refuses to send more, and says
-/// how to make fewer.
-const PUSH_COMMITS_MAX = 4096;
-
-/// How many paths one push changes at most, over all its commits. The repository writes rows for
-/// each while every other request of it waits, and on `cf dev` every other request of the server
-/// (round 32: one commit of 300,000 paths held it 44.7 s). A tree of 91,497 files is one push; a
-/// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
-/// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
-const PUSH_PATHS_MAX = 100_000;
 
 /// How long a commit's header and message are at most (Git's own are a few kilobytes): every
 /// answer that hands the commit over carries it (round 32: a message of 30 MiB held the server
@@ -172,6 +159,20 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "GET storage": [],
   "GET divergent": [],
   "GET commits": [],
+  "POST rule": ["rule"],
+  "DELETE rule": [],
+  "POST policy": [],
+  "DELETE policy": [],
+  "POST pin": ["from", "commit", "expect", "policy"],
+  "GET candidate": [],
+  "POST check": ["attempt", "policy", "outcome"],
+  "POST promote": [],
+  "POST say": ["candidate"],
+  "GET events": ["after"],
+  "POST scope": ["ttl"],
+  "GET scope": [],
+  "DELETE scope": [],
+  "GET provenance": [],
 };
 
 /// How long an adoption lets what else the server was asked go first, before each step that
@@ -964,20 +965,28 @@ const MERGE_LIMIT = 256 * 1024;
 const MERGE_ATTEMPTS = 16;
 const MERGE_PUSH_LIMIT = 1024 * 1024;
 
-/// The contents of these placed ids, from the bucket.
+/// The contents of these placed ids, from the bucket: those of a pack a span of it at a time, as a
+/// fetch reads them (fifty-seventh round: one read for each content of a merge of 1,000 paths).
 async function read(env: Env, placed: Placed[]): Promise<Map<string, Uint8Array>> {
   const out = new Map<string, Uint8Array>();
-  await Promise.all(
-    placed.map(async (c) => {
-      // Nothing to read of an empty content: a range of no bytes is one the bucket refuses.
-      if (c.length === 0) return void out.set(hex(c.id), new Uint8Array());
-      const object = c.pack
-        ? await env.OBJECTS.get(`packs/${hex(c.pack)}`, { range: { offset: c.at, length: c.length } })
-        : await env.OBJECTS.get(`objects/${hex(c.id)}`);
-      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-      out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
-    }),
-  );
+  const span = async (run: Run) => {
+    // Nothing to read of empty contents: a range of no bytes is one the bucket refuses.
+    if (run.to === run.from) {
+      for (const c of run.contents) out.set(hex(c.id), contentOf(c, new Uint8Array()));
+      return;
+    }
+    const object = await env.OBJECTS.get(`packs/${run.pack}`, { range: { offset: run.from, length: run.to - run.from } });
+    if (!object) throw new Error(`pack ${run.pack} is not in the bucket`);
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    for (const c of run.contents) out.set(hex(c.id), contentOf(c, bytes.slice(c.at - run.from, c.at - run.from + c.length)));
+  };
+  const alone = async (c: Placed) => {
+    if (c.length === 0) return void out.set(hex(c.id), new Uint8Array());
+    const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
+    if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
+    out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
+  };
+  await Promise.all([...runsOf(placed).map(span), ...placed.filter((c) => !c.pack).map(alone)]);
   return out;
 }
 
@@ -1019,6 +1028,7 @@ async function mergeOnServer(
     if (!plan.paths.every((p) => merger.isUnion(p.path, rules))) return null;
     if (plan.paths.some((p) => [p.base, p.theirs, ...p.chain].some((id) => id !== null && of(id).includes(0)))) return null;
     const commits = chain.map(decode);
+    const planned = new Map(plan.paths.map((p) => [p.path, p]));
     const made: Uint8Array[] = [];
     const contents: Uint8Array[] = [];
     // For each path, what it was before the commit being made again, as sent and as made.
@@ -1029,7 +1039,7 @@ async function mergeOnServer(
     for (const [i, commit] of commits.entries()) {
       const changes = commit.changes.map((c) => {
         const path = nameText.decode(c.path);
-        const p = plan.paths.find((x) => x.path === path);
+        const p = planned.get(path);
         if (!p || !c.entry) return c;
         const ours = of(p.chain[i]!);
         const mergedBytes = merger.mergeUnion(sentBefore.get(path)!, ours, madeBefore.get(path)!);
@@ -1106,6 +1116,10 @@ function adminHash(admin: string): Promise<string> {
 /// case, made before names were held to this, is still reached by it: only a new one is refused.
 const NAME_PART = /^[a-z0-9_](?:[a-z0-9_.-]{0,98}[a-z0-9_-])?$/;
 const OLD_NAME_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+/// The object that knows what each key is in every repository: under a name no repository may
+/// have (one has `/`), so that no request reaches it but the grants and revocations above.
+const KEY_INDEX = "keys:index";
+
 const NAME_RULE =
   "a repository is named /<owner>/<repo>, each 1 to 100 lowercase letters, digits, `.`, `_` and `-`, starting with a letter, a digit or `_`, not ending with `.`, with no `..`";
 function naming(owner: string, repository: string): "new" | "old" | null {
@@ -1256,31 +1270,166 @@ export default {
         if (!who.admin) return json({ error: "keys are made and taken back with the server's own key" }, 403);
         if (request.method === "GET" && arg === "all") return json(await repo.granted());
         if (arg === "all" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "a key's label is 1 to 64 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is not `all`" }, 400);
-        if (request.method === "DELETE") return (await repo.revoke(arg)) ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+        // What the server's own key does is recorded as `server`'s: a key given that label would
+        // be taken for it, in what it declares, pushes and is said to have sent (fifty-fifth round).
+        if (request.method === "POST" && arg.toLowerCase() === "server") return json({ error: "`server` is what the server's own key is recorded as: give this key another label" }, 400);
+        // What each key is in every repository: asked before a grant, told after one.
+        const index = repos.get(repos.idFromName(KEY_INDEX));
+        const settle = async (hash: string | null) => {
+          if (hash !== null) await index.settle(hash, name, await repo.may(hash));
+        };
+        const was = await repo.hashOf(arg);
+        if (request.method === "DELETE") {
+          const taken = await repo.revoke(arg);
+          await settle(was);
+          return taken ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+        }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
-        const may = url.searchParams.get("may");
-        if (may !== "read" && may !== "write") return json({ error: "a key may `read` or `write`: ?may=" }, 400);
+        const may = url.searchParams.get("may") as May | null;
+        if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker` or a `supervisor`: ?may=" }, 400);
         // A key someone has already, known here by its hash, for a second repository; or a new
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
-        if (known !== null) {
-          if (!/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
-          const other = await repo.grant(arg, known, may);
-          if (other !== null) return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
-          return json({ label: arg, may, hash: known });
+        if (known !== null && !/^[0-9a-f]{64}$/.test(known)) return json({ error: "a key's hash is 64 hex digits, as `keys/all` lists it" }, 400);
+        // The server's own key is no repository's: granted, it would be taken for a key of one
+        // there and in the index of keys, while all it does is still recorded as `server`'s
+        // (fifty-eighth round).
+        if (known !== null && known === (await adminHash((env as { NV_ADMIN?: string }).NV_ADMIN ?? ""))) {
+          return json({ error: "that is the server's own key: it may do everything already, and is granted nothing" }, 400);
         }
-        const key = `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}`;
-        const hash = await keyHash(key);
-        if ((await repo.grant(arg, hash, may)) !== null) throw new Error("a key just made is under another label already");
-        return json({ label: arg, may, hash, key });
+        const key = known === null ? `nv_${hex(crypto.getRandomValues(new Uint8Array(32)))}` : null;
+        const hash = known ?? (await keyHash(key!));
+        const conflicts = await index.claim(hash, name, may);
+        if (conflicts.length > 0) {
+          return json(
+            {
+              error: `that key is granted in ${conflicts.join(", ")}: a checker's key runs candidates' code, so it is granted nothing but \`checker\` anywhere, and no other key is made a checker's. Nothing was granted.`,
+            },
+            409,
+          );
+        }
+        const other = await repo.grant(arg, hash, may);
+        await settle(hash);
+        if (was !== hash) await settle(was);
+        if (other !== null) {
+          if (key !== null) throw new Error("a key just made is under another label already");
+          return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
+        }
+        return key === null ? json({ label: arg, may, hash }) : json({ label: arg, may, hash, key });
       }
-      const writes = (request.method === "POST" && (what === "push" || what === "adopt")) || (request.method === "PUT" && what === "objects");
+      // A ref's rule and the policies checks run under are the server's key's to set, as keys are.
+      if (what === "rule" || what === "policy") {
+        if (!who.admin) return json({ error: `a ref's rule and an approved policy are set with the server's own key` }, 403);
+        if (what === "rule") {
+          if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+          if (request.method === "DELETE") return (await repo.setRule(arg, null), new Response(null, { status: 204 }));
+          if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+          if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\`: ?rule=${PROMOTED}` }, 400);
+          if (!(await repo.setRule(arg, PROMOTED))) return json({ error: `\`${arg}\` has no commit yet: push its first one before it is under a rule` }, 409);
+          return json({ ref: arg, rule: PROMOTED });
+        }
+        if (!/^[0-9a-f]{64}$/.test(arg)) return json({ error: "a policy is named by its id: 64 lowercase hex digits" }, 400);
+        if (request.method === "DELETE") return (await repo.retire(arg)) ? new Response(null, { status: 204 }) : json({ error: "no such policy is approved" }, 404);
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        await repo.approve(arg);
+        return json({ policy: arg });
+      }
+      const writes =
+        (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope")) ||
+        (request.method === "PUT" && what === "objects") ||
+        (request.method === "DELETE" && what === "scope");
+      const needs: Need = writes
+        ? "write"
+        : request.method === "POST" && (what === "pin" || what === "promote" || what === "say")
+          ? "supervise"
+          : request.method === "POST" && what === "check"
+            ? "check"
+            : "read";
       if (!who.admin) {
         const may = await repo.may(who.hash);
-        if (!enough(may, writes ? "write" : "read")) {
-          return json({ error: may ? `this key may read ${name} and not write to it` : `this key opens nothing in ${name}` }, 403);
+        if (!enough(may, needs)) {
+          const not = needs === "write" ? "write to it" : needs === "check" ? "record a check in it" : "pin, promote or say anything in it";
+          return json({ error: may ? `this key (\`${may}\`) may read ${name} and not ${not}` : `this key opens nothing in ${name}` }, 403);
         }
-        still = async () => enough(await repo.may(who.hash), writes ? "write" : "read");
+        still = async () => enough(await repo.may(who.hash), needs);
+      }
+      // A push to a ref only promotion moves is refused before its body is read, whoever sends it.
+      if (request.method === "POST" && what === "push" && (await repo.rule(arg)) === PROMOTED) return json({ error: promotedOnly(arg), rule: PROMOTED }, 403);
+      const answered = (answer: Answer) => json(answer.body, answer.status);
+      const hex64 = (value: string | null) => (value !== null && /^[0-9a-f]{64}$/.test(value) ? value : null);
+      const candidateId = () => (/^[1-9][0-9]{0,15}$/.test(arg) ? Number(arg) : null);
+      if (what === "pin" && request.method === "POST") {
+        const source = url.searchParams.get("from");
+        const [commit, expect, policy] = ["commit", "expect", "policy"].map((k) => hex64(url.searchParams.get(k)));
+        if (!refOk(arg) || !source || !refOk(source)) return json({ error: "a candidate is pinned for a ref, `from` another ref" }, 400);
+        if (!commit || !expect || !policy) return json({ error: "`commit`, `expect` and `policy` are each an id: 64 lowercase hex digits" }, 400);
+        return answered(await repo.pin(who.admin ? null : who.hash, arg, source, commit, expect, policy));
+      }
+      if (what === "candidate" && request.method === "GET") {
+        const id = candidateId();
+        return id === null ? json({ error: "a candidate is named by its number" }, 400) : answered(await repo.candidate(id));
+      }
+      if (what === "check" && request.method === "POST") {
+        const id = candidateId();
+        const attempt = url.searchParams.get("attempt");
+        const policy = hex64(url.searchParams.get("policy"));
+        const outcome = url.searchParams.get("outcome");
+        if (id === null) return json({ error: "a candidate is named by its number" }, 400);
+        if (!attempt || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(attempt)) return json({ error: "an attempt is named by 1 to 64 letters, digits, `.`, `_` and `-`" }, 400);
+        if (!policy) return json({ error: "`policy` is an id: 64 lowercase hex digits" }, 400);
+        if (outcome !== "pass" && outcome !== "fail") return json({ error: "`outcome` is `pass` or `fail`" }, 400);
+        return answered(await repo.check(who.admin ? null : who.hash, id, attempt, policy, outcome));
+      }
+      if (what === "promote" && request.method === "POST") {
+        const id = candidateId();
+        return id === null ? json({ error: "a candidate is named by its number" }, 400) : answered(await repo.promote(who.admin ? null : who.hash, id));
+      }
+      if (what === "say" && request.method === "POST") {
+        const about = url.searchParams.get("candidate");
+        if (about !== null && !/^[1-9][0-9]{0,15}$/.test(about)) return json({ error: "a candidate is named by its number" }, 400);
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arg)) return json({ error: "what is said is said to a key's label" }, 400);
+        const said = await readBody(request, { ...BODY, max: SAY_MAX }, still);
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(said);
+        return answered(await repo.say(who.admin ? null : who.hash, arg, about === null ? null : Number(about), text));
+      }
+      if (what === "provenance" && request.method === "GET") {
+        const id = hex64(arg);
+        if (!id) return json({ error: "a commit is named by its id: 64 lowercase hex digits" }, 400);
+        const found = await repo.provenance(unhex(id));
+        return found ? json(found) : json({ error: "no commit was sent here as that id and landed as another, nor landed as that id from another" }, 404);
+      }
+      if (what === "scope") {
+        if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+        if (request.method === "GET") return json({ ref: arg, held: await repo.scopes(arg) });
+        if (request.method === "DELETE") return (await repo.release(who.admin ? null : who.hash, arg), new Response(null, { status: 204 }));
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        const ttlSaid = url.searchParams.get("ttl");
+        if (ttlSaid !== null && !/^[1-9][0-9]{0,5}$/.test(ttlSaid)) return json({ error: `\`ttl\` is a number of seconds from 1 to ${SCOPE_TTL_MAX}` }, 400);
+        const ttl = ttlSaid === null ? SCOPE_TTL : Number(ttlSaid);
+        if (ttl > SCOPE_TTL_MAX) return json({ error: `\`ttl\` is a number of seconds from 1 to ${SCOPE_TTL_MAX}` }, 400);
+        const said = await readBody(request, { ...BODY, max: SCOPE_PATHS * (MAX_PATH + 1) }, still);
+        let lines: string[];
+        try {
+          lines = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(said).split("\n");
+        } catch {
+          return json({ error: "paths are declared as UTF-8 text, one to a line" }, 400);
+        }
+        if (lines[lines.length - 1] === "") lines.pop();
+        const paths = [...new Set(lines)].sort();
+        if (paths.length === 0 || paths.length > SCOPE_PATHS) return json({ error: `a declaration names 1 to ${SCOPE_PATHS} paths, one to a line` }, 400);
+        const wrong = paths.find((p) => !pathOk(new TextEncoder().encode(p)));
+        if (wrong !== undefined) return json({ error: `\`${wrong}\` is not a path a tree may have` }, 400);
+        // Nor one a push is refused for: a file Git reads, made a directory (fifty-fifth round).
+        for (const path of paths) {
+          const said = pathSaid(path);
+          if (said) return json({ error: said }, 400);
+        }
+        return answered(await repo.scope(who.admin ? null : who.hash, arg, paths, ttl));
+      }
+      if (what === "events" && request.method === "GET") {
+        if (arg !== "all") return json({ error: "events are read as /events/all?after=<seq>" }, 404);
+        const events = await repo.events(Math.max(0, after ?? 0));
+        return json({ events, more: events.length === EVENTS_PAGE });
       }
       // An object is read or written, nothing else: a DELETE or a PATCH is not a read (sixteenth
       // round), and a POST is not an unknown operation.
@@ -1339,6 +1488,16 @@ export default {
             changes += view.getUint32(at + 4 + said, true);
             if (changes > PUSH_PATHS_MAX) {
               return json({ error: `a push changes at most ${PUSH_PATHS_MAX.toLocaleString("en-US")} paths over all its commits: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
+            }
+          }
+          // And how many parts their paths have, each name on the way and the file's own, counted
+          // from the bytes before anything is decoded: reading a path costs its parts (fifty-sixth
+          // round: 38,000 paths 400 deep, under every other bound, held the server 26 s).
+          let parts = 0;
+          for (const bytes of all.slice(0, count)) {
+            parts += partsOf(bytes);
+            if (parts > PUSH_PARTS_MAX) {
+              return json({ error: `the paths of a push have at most ${PUSH_PARTS_MAX.toLocaleString("en-US")} parts over all its commits, counting each directory on the way and the file's name: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
             }
           }
           for (const bytes of all.slice(0, count)) {
@@ -1864,7 +2023,7 @@ export default {
         });
       }
       if (what === "refs") {
-        const head = await repo.head(arg);
+        const head = await repo.headAndOrigin(arg);
         return head ? json(head) : json({ error: "no such ref" }, 404);
       }
       if (what === "log") {
@@ -1890,6 +2049,8 @@ export default {
       // Refused by the repository itself, in the step that would have written: the error crosses
       // to here as its message.
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);
+      // A ref put under its rule while the push was sent: refused as one sent after (fifty-fifth round: 400).
+      if (error instanceof Error && error.message.includes(PROMOTED_ONLY)) return json({ error: error.message, rule: PROMOTED }, 403);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }
   },

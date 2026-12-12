@@ -101,7 +101,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
-  fn word(self) -> &'static str {
+  pub fn word(self) -> &'static str {
     match self {
       Outcome::Passed => "passed",
       Outcome::Failed => "failed",
@@ -229,7 +229,7 @@ fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
   trusted(root, parse(&String::from_utf8_lossy(&bytes))?)
 }
 
-fn parse(text: &str) -> Result<Config> {
+pub fn parse(text: &str) -> Result<Config> {
   let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
   // A key nv does not know is a mistake, not nothing: a misspelt `after` would run a condition
   // before the one it waits for, and a misspelt `each` would commit nothing, both silently.
@@ -334,6 +334,163 @@ fn in_order(checks: Vec<Check>) -> Result<Vec<Check>> {
 
 fn runs_dir(root: &Path) -> PathBuf {
   root.join(workspace::META).join("checks")
+}
+
+/// Run the conditions of `config` in `dir`, which is no workspace of a writer's (a clean checkout
+/// of a candidate, mizchi/newvcs#98): each as `run` runs it, its output in `logs`, nothing
+/// recorded. `NV_STATE` is the commit checked. What runs is what the candidate holds (its own
+/// tests), so it is given none of the checker's keys: no `NV_TOKEN`, no `NV_KEYS`, and a home and
+/// configuration directory of its own, empty (fiftieth round: a worker's test copied `NV_TOKEN`,
+/// and recorded a pass with it on a candidate that had failed).
+pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<Vec<(String, Outcome, Duration)>> {
+  std::fs::create_dir_all(logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
+  let home = logs.with_file_name("home");
+  std::fs::create_dir_all(home.join(".config")).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+  // Run by root, what runs is not root: root reads the memory and environment of any process,
+  // not dumpable or not, and the key is in this one (fifty-second round: a test walked up to
+  // `nv team check`, read `NV_TOKEN` from its `/proc/<pid>/environ`, and recorded a pass). It runs
+  // as nobody, in a tree and a home that are nobody's.
+  // And not a user another check runs as (fifty-third round: two checks at once both ran as
+  // nobody, and one candidate's code wrote over the other's tree and passed it): a user of its
+  // own, whose tree and home nobody else may enter.
+  let nobody = (unsafe { libc::geteuid() } == 0).then(own_user);
+  if let Some(id) = nobody {
+    // Whatever runs as that user now is left from a check that was itself killed: it goes first.
+    stop_all_of(id)?;
+    for at in [dir, home.as_path()] {
+      given_to(at, id)?;
+      std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| format!("cannot keep {} to the check: {e}", at.display()))?;
+    }
+  }
+  let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
+  for check in &config.checks {
+    let waited_on = check.after.iter().all(|name| results.iter().any(|(n, o, _)| n == name && *o == Outcome::Passed));
+    if !waited_on {
+      results.push((check.name.clone(), Outcome::NotRun, Duration::ZERO));
+      continue;
+    }
+    let log = std::fs::File::create(logs.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    command
+      .arg("condition-step")
+      .arg(std::process::id().to_string())
+      .arg(&check.run)
+      .current_dir(dir)
+      // The checker's environment is the checker's: its keys under whatever name (fifty-third
+      // round: `NV_ADMIN` reached the candidate's code), its configuration, its temporary files.
+      // What runs is given where to find programs, the language, and its own home.
+      .env_clear()
+      .envs(
+        std::env::vars_os()
+          .filter(|(name, _)| name.to_str().is_some_and(|name| matches!(name, "PATH" | "LANG" | "TZ" | "TERM") || name.starts_with("LC_"))),
+      )
+      .env("NV_STATE", state)
+      .env("HOME", &home)
+      .env("XDG_CONFIG_HOME", home.join(".config"))
+      .env("USER", if nobody.is_some() { "nobody" } else { "" })
+      .stdin(std::process::Stdio::null())
+      .stdout(log.try_clone().map_err(|e| e.to_string())?)
+      .stderr(log);
+    if let Some(id) = nobody {
+      use std::os::unix::process::CommandExt;
+      // Supplementary groups are dropped with the user (the standard library does so for root).
+      command.uid(id).gid(id);
+    }
+    let started = Instant::now();
+    let ran = crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name));
+    // What it left running (a process put in a session of its own) goes with it: left, it would
+    // write into the next check that runs as the same user, of whatever repository (fifty-fourth
+    // round: a candidate's leftover wrote `good` into another repository's check, which passed).
+    if let Some(id) = nobody {
+      stop_all_of(id)?;
+    }
+    let outcome = match ran {
+      Ok(status) if status.success() => Outcome::Passed,
+      Ok(_) => Outcome::Failed,
+      Err(why) if why.contains("did not finish") => Outcome::TimedOut,
+      Err(why) => return Err(why),
+    };
+    results.push((check.name.clone(), outcome, started.elapsed()));
+  }
+  Ok(results)
+}
+
+/// Stop every process that runs as `id`, the user of a check: from a process of that user, which
+/// may signal those and no other, until there is none (`kill(-1)` passes over the one sending).
+fn stop_all_of(id: u32) -> Result<()> {
+  let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+  command.arg("stop-all-of-this-user").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).env_clear();
+  {
+    use std::os::unix::process::CommandExt;
+    command.uid(id).gid(id);
+  }
+  for _ in 0..3 {
+    let status = crate::limits::run(&mut command, Some(Duration::from_secs(30)), "the stop of what a check left running")?;
+    // Asked again from here, where every process is seen.
+    if status.success() && !running_as(id, std::process::id()) {
+      return Ok(());
+    }
+  }
+  Err(format!("what a check left running, as user {id}, could not be stopped: nothing is recorded"))
+}
+
+/// The program that `stop_all_of` runs as the check's user: everything else that user runs is
+/// stopped, then killed, again until nothing is left to signal.
+pub fn stop_all_of_this_user() -> i32 {
+  // Stopped first, nothing forks; a second pass reaches what forked before the first. Then
+  // killed, and looked for until none is left that runs, three looks in a row: a process forked
+  // while a signal went round can be passed over by it, and one killed is gone once it is
+  // reaped, and until then signalled as if it were there. Where there is no `/proc` to look in,
+  // the signals are sent until none is taken.
+  let looks = std::path::Path::new("/proc/self/status").exists();
+  let mut none_seen = 0;
+  for _ in 0..3000 {
+    // SAFETY: kill(2) of every process this user may signal, which passes over this one.
+    let taken = unsafe {
+      libc::kill(-1, libc::SIGSTOP);
+      libc::kill(-1, libc::SIGSTOP);
+      libc::kill(-1, libc::SIGKILL) == 0
+    };
+    let running = if looks { running_as(unsafe { libc::getuid() }, std::process::id()) } else { taken };
+    none_seen = if running { 0 } else { none_seen + 1 };
+    if none_seen == 3 {
+      return 0;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  1
+}
+
+/// Whether a process of user `uid` other than `but` is there and not dead (a zombie, waiting to
+/// be reaped, runs nothing).
+fn running_as(uid: u32, but: u32) -> bool {
+  let Ok(all) = std::fs::read_dir("/proc") else { return false };
+  all.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())).filter(|pid| *pid != but).any(|pid| {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return false };
+    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim).unwrap_or_default().to_string();
+    let real = field("Uid:").split_whitespace().next().and_then(|u| u.parse::<u32>().ok());
+    real == Some(uid) && !matches!(field("State:").chars().next(), Some('Z' | 'X'))
+  })
+}
+
+/// The user and group a check run by root runs the candidate's code as: one no account has and
+/// no other check running at once has, for a process id is not shared by two living processes.
+fn own_user() -> u32 {
+  0x7F00_0000 | (std::process::id() & 0x00FF_FFFF)
+}
+
+/// Make everything under `dir` belong to `id`, links themselves and not what they lead to.
+fn given_to(dir: &Path, id: u32) -> Result<()> {
+  let mut todo = vec![dir.to_path_buf()];
+  while let Some(at) = todo.pop() {
+    std::os::unix::fs::lchown(&at, Some(id), Some(id))
+      .map_err(|e| format!("cannot give {} to the user the check runs as: {e}", at.display()))?;
+    if std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir()) {
+      todo.extend(std::fs::read_dir(&at).map_err(|e| format!("cannot list {}: {e}", at.display()))?.flatten().map(|e| e.path()));
+    }
+  }
+  Ok(())
 }
 
 /// Record what is on disk, run the conditions against it, and make checkpoints of what passed.
@@ -1251,7 +1408,7 @@ mod tests {
   #[test]
   fn a_walk_back_that_runs_out_is_no_proof_the_files_stayed() {
     use crate::store::Kind;
-    let dir = std::env::temp_dir().join(format!("nv-checks-left-{}", std::process::id()));
+    let dir = crate::test_dir("nv-checks-left");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let (a, b) = (store.put(Kind::Blob, b"a", None).unwrap(), store.put(Kind::Blob, b"b", None).unwrap());

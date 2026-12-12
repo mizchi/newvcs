@@ -185,6 +185,20 @@ fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   Ok(false)
 }
 
+/// Beside Git, work Git brought into the files that its next commit is to hold and nv's states do
+/// not: what it is in the middle of, a squash merge (stopped or not, it leaves no MERGE_HEAD), or a
+/// conflict its index holds unsettled (a `cherry-pick -n`, a `stash pop`). Read once by a restore,
+/// which would write that work away and have the next commit undo it (forty-ninth round).
+pub fn bringing_in(root: &Path) -> Option<&'static str> {
+  if !shared(root) {
+    return None;
+  }
+  busy(root).or_else(|| root.join(".git").join("SQUASH_MSG").exists().then_some("a squash merge")).or_else(|| {
+    let index = gix_index::File::at(root.join(".git").join("index"), gix_index::hash::Kind::Sha1, false, Default::default()).ok()?;
+    index.entries().iter().any(|entry| entry.stage_raw() != 0).then_some("a conflict its index holds unsettled")
+  })
+}
+
 /// Whether Git is in the middle of something it has to finish itself.
 fn busy(root: &Path) -> Option<&'static str> {
   let dir = root.join(".git");
@@ -792,7 +806,7 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
     (None, None) => None,
   };
   let both = format!("Git is at {} on {}, nv at {}", short(&oid), branch.as_deref().unwrap_or("no branch"), short(&nv));
-  let (code, mut said) = match drift {
+  let (mut code, mut said) = match drift {
     Drift::InStep => (0, "in step".to_string()),
     Drift::NvMoved => (1, format!("nv caught up with a server and Git was not brought along: {both}\n`nv reconcile .` brings it")),
     // nv's own commit, which a publishing cut short made and did not take in, is not a move of
@@ -816,6 +830,12 @@ pub fn check(root: &Path) -> Result<(i32, String)> {
   // finished: said here too, as `status` says it (thirty-second round: a restore cut by SIGTERM,
   // every snapshot and commit refused, and `check` said only "in step").
   if let Err(why) = workspace::interrupted(&ws) {
+    // Not "in step" first, nor exit 0, while nothing can be recorded (fifty-fifth round: read by
+    // its first line or its exit code, it said all was well).
+    if code == 0 {
+      code = 1;
+      said = said.replacen("in step", "Git and nv are at the same commit, but a command was cut short here:", 1);
+    }
     said = format!("{said}\n{why}");
   }
   if let Some(off) = off_branch_said(&ws) {
@@ -1078,7 +1098,7 @@ pub fn unnameable_said(paths: &[Vec<u8>]) -> String {
 /// command that began to.
 pub fn standing_said(standing: &Standing) -> String {
   let mut said = format!(
-    "Git is on {}, which nv cannot take in: it, or a commit behind it, has a name no tree of nv's may have ({}).",
+    "Git is on {}, which nv cannot take in: it, or a commit behind it, has a name no tree of nv's may have, or a tree Git would not write today ({}).",
     &standing.git[..standing.git.len().min(7)],
     standing.why
   );
@@ -1100,7 +1120,7 @@ pub fn standing_said(standing: &Standing) -> String {
     ));
   }
   said.push_str(
-    "\nnv stands on Git's commit without taking in its history: snapshots, marks, restores and `nv commit` (made by Git) go on as before. What needs the history as nv's is refused: `nv push`, `nv sync`, links. To get past it, take the name out of the history with Git (`git rebase -i` from before the commit that added it, or `git filter-repo`), or move Git to a commit before it; nv takes in the rest then.",
+    "\nnv stands on Git's commit without taking in its history: snapshots, marks, restores and `nv commit` (made by Git) go on as before. What needs the history as nv's is refused: `nv push`, `nv sync`, links. To get past it, take the name out of the history with Git, or write the tree again (`git rebase -i` from before the commit that added it, or `git filter-repo`), or move Git to a commit before it; nv takes in the rest then.",
   );
   said
 }
@@ -1350,6 +1370,13 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
     clear_index_copies(&ws.root.join(".nv"));
   }
   repair(&ws.root)?;
+  // A file Git let go of and was given back without a commit (`git add -N`, `git add`) is tracked
+  // to Git again, and `git commit -a` commits a write to it: it is no longer left out, whether or
+  // not Git's HEAD moved (fifty-seventh round: a mark left the write out, a commit had nothing to
+  // commit, and a restore removed the file). Asked of Git only while something is noted.
+  if shared(&ws.root) {
+    note_untracked_by_git(&ws.root, &[])?;
+  }
   let Some(mut state) = drift(ws) else { return Ok(None) };
   let root = ws.root.clone();
   let (branch, git_at) = git_head(&root);
@@ -1483,11 +1510,35 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       if ws.head != id {
         let (from, to) = (root_of(store, ws.head)?, root_of(store, id)?);
         let index = ws.load_index();
-        for (path, _) in crate::manifest::diff(store, from, to)? {
-          if workspace::still_as_indexed(ws, &index, &path) {
+        let differ: Vec<_> =
+          crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| workspace::still_as_indexed(ws, &index, path)).collect();
+        // One Git's commit does not have and its index does not either (`git rm --cached` and a
+        // commit, `git reset HEAD~1`) is a file Git stopped tracking, as `git status` says: nv
+        // takes it for one too, and publishes it no more (forty-ninth round: the next `nv commit`
+        // put it back in Git).
+        // Only one Git had where the two last agreed: a file nv recorded and never published was
+        // never Git's to stop tracking. And whatever the file holds now, or nv recorded of it
+        // since: written before nv looked, or removed in nv and put back by Git, it is still a file
+        // Git stopped tracking (fifty-first round: those were published again).
+        let agreed = root_of(store, ws.base)?;
+        let gone: Vec<Vec<u8>> =
+          crate::manifest::diff(store, agreed, to)?.into_iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path).collect();
+        let staged = in_gits_index(&root, &gone)?;
+        let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
+        keep_what_git_did_not_have(store, ws, agreed, &gone)?;
+        let gone_set: std::collections::HashSet<&Vec<u8>> = gone.iter().collect();
+        for (path, _) in differ {
+          if !gone_set.contains(&path) {
             let _ = ws.record(&path);
           }
         }
+        // And so it stays, to a look at every file as well, and where nv had recorded an edit of
+        // it before: left out as Git leaves it out, until Git's index has it again (fiftieth
+        // round: a plain `nv commit`, or a `--recorded` one after an edit recorded before, put it
+        // back in Git).
+        note_untracked_by_git(&root, &gone)?;
+      } else {
+        note_untracked_by_git(&root, &[])?;
       }
       // Git wrote the files as it moved, so only what nv believes has to change. What is taken in
       // is noted first: killed before the point says the two agree there, nv's move is Git's,
@@ -1645,10 +1696,22 @@ fn index_seen(root: &Path) -> Option<IndexSeen> {
 
 fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<String>> {
   // A merge or a rebase that stopped is Git's to conclude: its index says what is settled and what is
-  // not, and a commit made around it would lose that.
+  // not, and a commit made around it would lose that. So is a squash merge, stopped or not: it
+  // leaves no `MERGE_HEAD`, and a commit around it took it in under the agent's message (fifty-first
+  // round).
+  // A conflict the index holds unsettled is named, path by path, where what is staged is read.
+  let squash = || (shared(&ws.root) && ws.root.join(".git").join("SQUASH_MSG").exists()).then_some("a squash merge");
   if let Some(what) = busy(&ws.root) {
     return Err(format!(
       "Git is in the middle of {what}: conclude it or abort it with Git first. Nothing was touched, and what nv recorded is kept."
+    ));
+  }
+  // Git has no abort for a squash: its note goes with the commit that concludes it, or with a
+  // reset (fifty-second round: the advice was to abort it, and a squash whose files had been put
+  // back by hand left the developer nothing to run).
+  if let Some(what) = squash() {
+    return Err(format!(
+      "Git is in the middle of {what}: `git commit` concludes it, and `git reset` gives it up (it leaves the files as they are and unstages what is staged). Nothing was touched, and what nv recorded is kept."
     ));
   }
   locked(&ws.root)?;
@@ -1861,6 +1924,14 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // And of those, the ones Git is told to leave as they are (`skip-worktree`, `assume-unchanged`):
   // Git would not commit an edit of one, and nv does not leave it out unsaid.
   let mut let_be = Vec::new();
+  // And of those nv has an edit of, the ones whose record in Git's index has the file's size and
+  // time of writing (fifty-sixth round: an edit made with the time put back, as `cp -p` leaves
+  // it). Git compares the time the file last changed in any way to the second, or not at all
+  // (`core.trustctime`), and took the file for unchanged: nothing was committed, or the rest was,
+  // unsaid. Their records in nv's copy of the index lose what Git compares, so that Git reads them.
+  // Where nv cannot read Git's index, each of them is.
+  let mut doubted: Vec<u8> = Vec::new();
+  let mut doubt_all = false;
   // Read from Git's index where nv can read it as Git does; else asked of `ls-files`, which reads
   // no list of paths from a file: they are given as arguments, some at a time.
   let gits = gits_index(&dir);
@@ -1876,15 +1947,29 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         } else {
           None
         };
+        // A removal too, of one Git takes for unchanged: Git's `commit -a` leaves it out as it
+        // leaves an edit (fifty-seventh round: the rest was committed and the removal left out
+        // unsaid). A file kept out of the tree is not on disk by design.
         if let Some(how) = how
-          && entry.is_some()
+          && (entry.is_some() || how == "assume-unchanged")
         {
           let_be.push(format!("{} ({how})", String::from_utf8_lossy(&name)));
+        }
+        if entry.is_some()
+          && let Some(meta) = on_disk(&dir, path)
+          && meta.is_file()
+          && u64::from(found.stat.size) == meta.len() & 0xffff_ffff
+          && i64::from(found.stat.mtime.secs) == std::os::unix::fs::MetadataExt::mtime(&meta)
+        {
+          doubted.extend(format!("{:o} {}\t", found.mode.bits(), found.id.to_hex()).as_bytes());
+          doubted.extend(&name);
+          doubted.push(0);
         }
         in_index.insert(name);
       }
       continue;
     }
+    doubt_all = true;
     let names: Vec<std::ffi::OsString> =
       some.iter().map(|(path, _)| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(git_name(&dir, path))).collect();
     let known = looking(git(&dir))
@@ -1905,16 +1990,33 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         _ => None,
       };
       if let Some(how) = how
-        && some.iter().any(|(changed, entry)| entry.is_some() && git_name(&dir, changed) == path)
+        && some.iter().any(|(changed, entry)| (entry.is_some() || how == "assume-unchanged") && git_name(&dir, changed) == path)
       {
         let_be.push(format!("{} ({how})", String::from_utf8_lossy(&path)));
       }
       in_index.insert(path);
     }
   }
+  // Under a sparse checkout, a file outside its definition, written on disk: Git takes the bit
+  // that keeps it out off the file once it finds it present, and then stages it no more than
+  // before (`git add` refuses it, `git commit -a` passes over it). nv committed the rest and left
+  // it out unsaid (fifty-sixth round); it names it. Git says which paths are inside.
+  if kept_out_by_rules(&dir) {
+    let edited: Vec<Vec<u8>> = changed.iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| git_name(&dir, path)).collect();
+    let inside = sparse_inside(&dir, &edited)?;
+    let mut outside: Vec<String> =
+      edited.iter().filter(|path| !inside.contains(*path)).map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+    if !outside.is_empty() {
+      outside.sort();
+      return Err(format!(
+        "these are outside the sparse checkout's definition, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nCommit them with Git (`git add --sparse <path>` and `git commit`), undo the edits, or widen the definition (`git sparse-checkout add`), and `nv commit` again. Nothing was touched.",
+        outside.join(", ")
+      ));
+    }
+  }
   if !let_be.is_empty() {
     return Err(format!(
-      "Git is told to leave these as they are, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
+      "Git is told to leave these as they are, and nv recorded an edit or a removal of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
       let_be.join(", ")
     ));
   }
@@ -2037,6 +2139,19 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   } else {
     "some"
   };
+  // Over the commit Git is on, nothing of Git's records is read.
+  if how != "these" && (doubt_all || !doubted.is_empty()) {
+    let done = if doubt_all {
+      let paths: Vec<Vec<u8>> = to_add.iter().map(|path| git_name(&dir, path)).collect();
+      copy_entries(&dir, &own, &paths)
+    } else {
+      own_entries(&dir, &own, &doubted)
+    };
+    if let Err(e) = done {
+      let _ = std::fs::remove_file(&own);
+      return Err(e);
+    }
+  }
   let (_, before) = git_head(&dir);
   let before_text = before.clone().unwrap_or_else(|| "-".to_string());
   // What is about to be committed, on what, and whether all of the index is nv's to bring up to
@@ -2338,6 +2453,26 @@ fn renamed_out_of_sight(root: &Path, staged: &[Staged], changed: &[(Vec<u8>, Opt
   Ok(found)
 }
 
+/// Put records (`<mode> <id>\t<path>`, each ended by a NUL) into the index nv builds its commit
+/// in, each with nothing of the file's times or size, so that Git reads the file before it takes
+/// it for its record.
+fn own_entries(root: &Path, own: &Path, records: &[u8]) -> Result<()> {
+  let mut child = git(root)
+    .env("GIT_INDEX_FILE", own)
+    .args(["update-index", "-z", "--index-info"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  feed(&mut child, records)?;
+  let out = child.wait_with_output().map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!("Git would not take its records into nv's index:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  Ok(())
+}
+
 /// Put what Git's index has at these paths into the index nv builds its commit in.
 fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
   let names: Vec<std::ffi::OsString> =
@@ -2351,20 +2486,7 @@ fn copy_entries(root: &Path, own: &Path, paths: &[Vec<u8>]) -> Result<()> {
   if !listed.status.success() {
     return Err(format!("Git would not say what its index has:\n{}", String::from_utf8_lossy(&listed.stderr).trim()));
   }
-  let mut child = git(root)
-    .env("GIT_INDEX_FILE", own)
-    .args(["update-index", "-z", "--index-info"])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::piped())
-    .spawn()
-    .map_err(|e| format!("cannot run git: {e}"))?;
-  feed(&mut child, &listed.stdout)?;
-  let out = child.wait_with_output().map_err(|e| e.to_string())?;
-  if !out.status.success() {
-    return Err(format!("Git would not take the renamed files into nv's index:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
-  }
-  Ok(())
+  own_entries(root, own, &listed.stdout)
 }
 
 /// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part
@@ -2429,6 +2551,20 @@ pub fn staged_in_gits_index(root: &Path) -> Result<Vec<Vec<u8>>> {
     return Err("Git could not say what is staged in its index. Nothing was touched".into());
   }
   Ok(listed.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Beside Git, the paths Git's index has and Git's commit does not: tracked to Git whatever the
+/// rules of what is left out say (`git add -f`, a soft reset of the commit that added them). Noted
+/// with the index's stamp where there are none, as all that is staged is, so that a look with
+/// nothing staged asks Git nothing.
+pub fn added_in_gits_index(root: &Path) -> Vec<Vec<u8>> {
+  if !shared(root) {
+    return Vec::new();
+  }
+  match staged_in_git(root) {
+    Ok((true, listed)) => listed.into_iter().filter(|(status, _)| status.as_slice() == b"A").map(|(_, path)| path).collect(),
+    _ => Vec::new(),
+  }
 }
 
 /// Which of these paths Git's index has, at any stage. Asked only of paths nv has reason to
@@ -2624,8 +2760,244 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
   dropped_from_git(&ws.root, removed)
 }
 
+/// Of the files taken for ones Git stopped tracking, those on disk that hold what Git did not have
+/// where the two last agreed: Git took the file away (`git rm`, a switch to a branch without it)
+/// and a writer wrote it again before nv followed, or a writer wrote over one Git let go of. Left
+/// out from here on, as Git leaves it out, what it holds now would be in no commit and no state,
+/// and a Git command that writes over untracked files would take it (fifty-second round). It is
+/// kept as a state of its own, on the one the workspace stands on, and said; never published.
+fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<Id>, gone: &[Vec<u8>]) -> Result<()> {
+  let mut found = Vec::new();
+  let mut held = Vec::new();
+  for path in gone {
+    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
+    let had = match agreed {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
+    if had.is_some_and(|had| had.id == id && had.mode == mode) {
+      held.push((path.clone(), (mode, id)));
+      continue;
+    }
+    found.push((path.clone(), mode, bytes, had.map(|had| had.id)));
+  }
+  // What Git had of them is what they last held that some commit keeps: a write after it is found
+  // against it by any later look (fifty-fourth round).
+  note_kept_last(&ws.root, held)?;
+  keep_aside(
+    store,
+    ws,
+    found,
+    "Git does not track {} any more, and what is on disk is not what Git had: it is left out as Git leaves it out",
+  )
+}
+
+/// Every write reported to a file Git does not track any more (noted in `UNTRACKED_BY_GIT`), as
+/// it is now, where it is not what was last kept of it: left out of every look as Git leaves it
+/// out, what it holds would be in no commit and no state, and a Git command that writes over
+/// untracked files would take it (fifty-third round: the write after the one kept when nv
+/// followed Git was recorded nowhere, and `git switch -f` took it). Kept as a state of its own and
+/// said, as `keep_what_git_did_not_have` keeps the first.
+pub(crate) fn keep_reported_untracked(store: &mut Store, ws: &Workspace, reported: &[Vec<u8>]) -> Result<()> {
+  if reported.is_empty() || !shared(&ws.root) {
+    return Ok(());
+  }
+  let noted: std::collections::HashSet<Vec<u8>> = untracked_by_git(&ws.root).into_iter().collect();
+  if noted.is_empty() {
+    return Ok(());
+  }
+  let last = kept_last(&ws.root);
+  let stood = match ws.head {
+    Some(head) => crate::commit::root_of(store, &head)?,
+    None => None,
+  };
+  let mut found = Vec::new();
+  for path in reported.iter().filter(|path| noted.contains(*path)) {
+    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
+    let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
+    // What was last kept of it, or else what the state the workspace stands on has of it.
+    let before = match last.get(path).copied() {
+      Some(kept) => Some(kept),
+      None => match stood {
+        Some(root) => crate::manifest::lookup(store, root, path)?.map(|had| (had.mode, had.id)),
+        None => None,
+      },
+    };
+    if before.is_some_and(|(was_mode, was)| was == id && was_mode == mode) {
+      continue;
+    }
+    found.push((path.clone(), mode, bytes, before.map(|(_, id)| id)));
+  }
+  keep_aside(store, ws, found, "{} is a file Git does not track any more: this write is left out as Git leaves it out")
+}
+
+/// What was last kept of each file Git does not track any more, by `keep_aside`: path, id, mode.
+const KEPT_LAST: &str = "git-untracked-kept";
+
+fn note_kept_last(root: &Path, held: Vec<(Vec<u8>, (u32, Id))>) -> Result<()> {
+  if held.is_empty() {
+    return Ok(());
+  }
+  let mut last = kept_last(root);
+  last.extend(held);
+  let mut note = Vec::new();
+  for (path, (mode, id)) in &last {
+    note.extend(path.iter().chain([&0u8]));
+    note.extend(hex(id).bytes().chain([0u8]));
+    note.extend(mode.to_string().bytes().chain([0u8]));
+  }
+  crate::write_whole(&meta(root, KEPT_LAST), note).map_err(|e| e.to_string())
+}
+
+fn kept_last(root: &Path) -> std::collections::HashMap<Vec<u8>, (u32, Id)> {
+  let bytes = std::fs::read(meta(root, KEPT_LAST)).unwrap_or_default();
+  let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+  fields
+    .chunks_exact(3)
+    .filter_map(|record| {
+      let id = unhex(std::str::from_utf8(record[1]).ok()?).and_then(|b| Id::try_from(b).ok())?;
+      let mode = std::str::from_utf8(record[2]).ok()?.parse().ok()?;
+      Some((record[0].to_vec(), (mode, id)))
+    })
+    .collect()
+}
+
+/// What is said of states kept here, for the session a hook answers: drained by `kept_said`.
+static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What this process said of states it kept aside, once.
+pub fn kept_said() -> Vec<String> {
+  SAID.lock().map(|mut said| std::mem::take(&mut *said)).unwrap_or_default()
+}
+
+/// A file found to keep: its path, mode, bytes on disk, and what Git had there, if anything.
+type Found = (Vec<u8>, u32, Vec<u8>, Option<Id>);
+
+/// Keep these files, as they are on disk, as one state on the one the workspace stands on: logged,
+/// never published, and said with how to get it back.
+fn keep_aside(store: &mut Store, ws: &Workspace, found: Vec<Found>, why: &str) -> Result<()> {
+  if found.is_empty() {
+    return Ok(());
+  }
+  let mut changes = Vec::new();
+  for (path, mode, bytes, base) in &found {
+    let id = store.put(crate::store::Kind::Blob, bytes, *base)?;
+    changes.push((path.clone(), Some(Entry { mode: *mode, id })));
+  }
+  let named: Vec<String> = changes.iter().map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
+  let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+  let author = crate::AUTHOR;
+  let rest =
+    format!("author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat files Git does not track held: kept, not published\n");
+  let kept: Vec<(Vec<u8>, Entry)> = changes.iter().filter_map(|(path, entry)| entry.map(|entry| (path.clone(), entry))).collect();
+  let id = Commit { parents: ws.head.into_iter().collect(), rest: rest.into_bytes(), changes }.store(store)?;
+  root_of(store, &id)?;
+  store.durable()?;
+  ws.log("snapshot", &id)?;
+  note_kept_last(&ws.root, kept.into_iter().map(|(path, entry)| (path, (entry.mode, entry.id))).collect())?;
+  let said = format!(
+    "{}, and kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
+    why.replace("{}", &named.join(", ")),
+    hex(&id),
+    ws.store.display(),
+    hex(&id)
+  );
+  eprintln!("nv: {said}");
+  if let Ok(mut all) = SAID.lock() {
+    all.push(said);
+  }
+  Ok(())
+}
+
 /// What Git's index had staged as removed when it was last asked, by `dropped_in_git`.
 const REMOVALS_STAGED: &str = "git-removals-staged";
+
+/// The files Git stopped tracking while they stayed on disk (`git rm --cached` and a commit, a
+/// `git reset` of the commit that added them), as rules of what is left out, one anchored path a
+/// line: the walk, `status` and every commit leave them out as Git does, until Git's index has
+/// them again. Read by `ignore::Ignores` beside `.nv/exclude`, and a change to it is one to the
+/// rules of what is left out (`workspace::rules_outside`).
+pub const UNTRACKED_BY_GIT: &str = "git-untracked";
+
+/// A path as a line of `.gitignore` that matches it and nothing else: from the top, with every
+/// character a pattern gives a meaning to taken literally. None for a name no line can hold.
+fn as_rule(path: &[u8]) -> Option<Vec<u8>> {
+  if path.contains(&b'\n') || path.contains(&b'\r') {
+    return None;
+  }
+  let mut line = vec![b'/'];
+  for &byte in path {
+    if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']' | b' ' | b'!' | b'#') {
+      line.push(b'\\');
+    }
+    line.push(byte);
+  }
+  Some(line)
+}
+
+fn from_rule(line: &[u8]) -> Option<Vec<u8>> {
+  let rest = line.strip_prefix(b"/")?;
+  let mut path = Vec::with_capacity(rest.len());
+  let mut bytes = rest.iter();
+  while let Some(&byte) = bytes.next() {
+    path.push(if byte == b'\\' { *bytes.next()? } else { byte });
+  }
+  Some(path)
+}
+
+/// The paths noted as left untracked by Git.
+pub fn untracked_by_git(root: &Path) -> Vec<Vec<u8>> {
+  std::fs::read(meta(root, UNTRACKED_BY_GIT))
+    .map(|bytes| bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).filter_map(from_rule).collect())
+    .unwrap_or_default()
+}
+
+/// The note of paths left untracked by Git as rules of what is left out, without those Git's index
+/// has again; as noted where Git cannot be asked. None where nothing is noted.
+pub fn untracked_by_git_rules(root: &Path) -> Option<Vec<u8>> {
+  let bytes = std::fs::read(meta(root, UNTRACKED_BY_GIT)).ok()?;
+  let noted: Vec<Vec<u8>> = bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).filter_map(from_rule).collect();
+  let Ok(tracked) = in_gits_index(root, &noted) else { return Some(bytes) };
+  if tracked.is_empty() {
+    return Some(bytes);
+  }
+  let mut rules = Vec::new();
+  for path in noted.iter().filter(|path| !tracked.contains(*path)) {
+    rules.extend(as_rule(path).unwrap_or_default());
+    rules.push(b'\n');
+  }
+  Some(rules)
+}
+
+/// Note these paths as left untracked by Git where the file is still on disk, and take out of the
+/// note what Git's index has again, or what is no longer on disk. Written only where it changed:
+/// a change to it is a look at every file for the next `--recorded` command.
+fn note_untracked_by_git(root: &Path, gone: &[Vec<u8>]) -> Result<()> {
+  let noted = untracked_by_git(root);
+  if noted.is_empty() && gone.is_empty() {
+    return Ok(());
+  }
+  let mut all: Vec<Vec<u8>> = noted.iter().chain(gone).cloned().collect();
+  all.sort();
+  all.dedup();
+  all.retain(|path| on_disk(root, path).is_some_and(|meta| !meta.is_dir()) && as_rule(path).is_some());
+  let tracked = in_gits_index(root, &all)?;
+  all.retain(|path| !tracked.contains(path));
+  if all == noted {
+    return Ok(());
+  }
+  if all.is_empty() {
+    let _ = std::fs::remove_file(meta(root, UNTRACKED_BY_GIT));
+    return Ok(());
+  }
+  let mut bytes = Vec::new();
+  for path in &all {
+    bytes.extend(as_rule(path).unwrap_or_default());
+    bytes.push(b'\n');
+  }
+  crate::write_whole(&meta(root, UNTRACKED_BY_GIT), bytes).map_err(|e| e.to_string())
+}
 
 /// Of the paths whose removal the user staged in Git's index (`removed`), those whose file is
 /// still on disk and that Git's rules leave out (`git rm --cached`, then a rule).
@@ -3754,16 +4126,45 @@ pub fn published(store: &mut Store, ws: &Workspace) -> Result<()> {
 /// checkout, `skip-worktree`): absent from the disk, and not removed. `None` where Git is
 /// not asked to keep anything out, which is nearly everywhere, and then no process is started.
 pub fn kept_out(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
-  if !shared(root) {
-    return None;
-  }
-  let sparse = root.join(".git").join("info").join("sparse-checkout").is_file()
-    || crate::git::config_value(root, "core", "sparsecheckout").is_some_and(|value| value == "true");
-  if !sparse {
+  if !shared(root) || !kept_out_by_rules(root) {
     return None;
   }
   let out = looking(git(root)).args(["ls-files", "-t", "-z"]).output().ok()?;
   Some(out.stdout.split(|&b| b == 0).filter_map(|line| line.strip_prefix(b"S ")).map(<[u8]>::to_vec).collect())
+}
+
+/// Whether Git keeps paths out of the working tree by rules of a sparse checkout.
+fn kept_out_by_rules(root: &Path) -> bool {
+  root.join(".git").join("info").join("sparse-checkout").is_file()
+    || crate::git::config_value(root, "core", "sparsecheckout").is_some_and(|value| value == "true")
+}
+
+/// Which of these paths (Git's names) the sparse checkout's definition takes in, as Git says.
+fn sparse_inside(root: &Path, paths: &[Vec<u8>]) -> Result<std::collections::HashSet<Vec<u8>>> {
+  if paths.is_empty() {
+    return Ok(Default::default());
+  }
+  let mut child = looking(git(root))
+    .args(["sparse-checkout", "check-rules", "-z"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  let mut listed = Vec::new();
+  for path in paths {
+    listed.extend(path);
+    listed.push(0);
+  }
+  feed(&mut child, &listed)?;
+  let out = child.wait_with_output().map_err(|e| e.to_string())?;
+  if !out.status.success() {
+    return Err(format!(
+      "Git would not say which paths its sparse checkout takes in (`git sparse-checkout check-rules`, Git 2.41 and later), and nv does not commit what Git may leave out. Nothing was touched.\n{}",
+      String::from_utf8_lossy(&out.stderr).trim()
+    ));
+  }
+  Ok(out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 const EXCLUDED: &str = ".nv/";
@@ -3790,6 +4191,14 @@ fn keep_from_cleaning(root: &Path) {
 /// are, and Git is left as it is.
 pub fn adopt(root: &Path) -> Result<String> {
   if !shared(root) {
+    // A `.git` that is a file: a linked worktree (`git worktree add`) or a repository kept
+    // elsewhere. nv's Git is the directory `.git` (fifty-sixth round: it said "not the top").
+    if std::fs::symlink_metadata(root.join(".git")).is_ok_and(|meta| meta.is_file()) {
+      return Err(format!(
+        "{}'s `.git` is a file: a linked worktree, or a repository kept elsewhere, and nv adopts only a directory whose `.git` is the repository itself. Adopt the main worktree; for another working copy beside it, `nv fork` that one. Nothing was touched.",
+        root.display()
+      ));
+    }
     return Err(format!("{} is not the top of a Git repository", root.display()));
   }
   // An adoption that was cut short is finished here; one that was finished is not done twice.
@@ -3861,6 +4270,8 @@ pub fn adopt(root: &Path) -> Result<String> {
   ws.save()?;
   store.flush()?;
   write_point(root, &Point { git: oid, branch: branch.clone(), nv: head })?;
+  // The first state is the files as Git wrote them.
+  crate::eol::note_if_converted(root)?;
   // One look at every file, so that the next is as quick as any.
   let (differences, looked) = workspace::status(&ws, Look::Everywhere)?;
   let adopted = format!(

@@ -277,6 +277,13 @@ fn stop_with_this_process() {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
       return;
     }
+    // Neither end goes to what this process starts: a program given the end this one writes to
+    // could stop it, and what it was running, with nothing said (fifty-fourth round: a candidate's
+    // test wrote a byte to it and its check ended with no outcome recorded).
+    for fd in fds {
+      // SAFETY: a flag on a descriptor made just above.
+      unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     SIGNALLED.store(fds[1], std::sync::atomic::Ordering::SeqCst);
     let reading = fds[0];
     std::thread::spawn(move || {

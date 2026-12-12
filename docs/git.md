@@ -688,7 +688,9 @@ There Git is Git:
   first compares that with Git's `HEAD`, which is two small files read,
   and if Git has moved takes the new commits in with their ids. On oxc,
   after a raw `git commit`, that costs 15 ms once. `nv check <dir>` says
-  how the two stand without changing anything.
+  how the two stand without changing anything, and exits 0 only when they
+  are in step and nothing is waiting to be finished: with a command cut
+  short (a restore, a sync), it says so first, and exits 1.
 - **`nv commit` is a commit by Git.** The paths that differ between the
   last commit and the recorded state are staged with `git add` and
   committed with `git commit`, from the files. So what
@@ -794,7 +796,64 @@ There Git is Git:
   it with Git. A
   commit made around a stopped merge would lose what the index says is
   settled; a reviewer showed the merge then concluding without the other
-  side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
+  side's files. Recording (`snapshot`, `mark`) goes on working; `restore`
+  refuses too, since the files it would write back are what Git brought in,
+  and the commit that concludes it would undo them (forty-eighth round).
+  The same holds where Git brought work in and left no `MERGE_HEAD`: a
+  squash merge, stopped or not, until it is committed or reset, and a
+  conflict Git's index holds unsettled after a `cherry-pick -n` or a
+  `stash pop` (forty-ninth round). A `cherry-pick -n` that applied cleanly
+  is only staging, which Git does not tell apart from the user's, and is
+  not refused.
+- **A file Git stopped tracking stays untracked.** After `git rm --cached`
+  and a commit, or `git reset HEAD~1` of the commit that added a file, the
+  file is on disk and in no commit or index of Git's; nv takes it for
+  untracked too, and `nv commit` (with `--recorded` and `--tracked` as
+  well) does not publish it again (forty-ninth round). nv notes it
+  (`.nv/git-untracked`, one anchored rule a line, read beside
+  `.nv/exclude`), so that a look at every file leaves it out too, as
+  does a state that had an edit of it recorded before Git let go of it,
+  and `status` and `restore` treat it as the untracked file it is
+  (fiftieth round: a plain `nv commit`, or a `--recorded` one after such
+  an edit, published it again, also after `nv commit` had said to
+  `git commit` its removal and the developer had). Once Git's index has
+  it again (`git add`), it is out of the note at the next move of Git's
+  that nv follows, and tracked like any other file. A change to the note
+  is a change to the rules of what is left out: the next `--recorded`
+  command looks at every file once. A file is taken for one Git stopped
+  tracking when Git had it where the two last agreed, whatever it holds
+  now: written again before nv looked, or removed in nv and put back by
+  Git (fifty-first round: those were published again). Where what the
+  file holds then is not what Git had, nobody but nv has it: Git let go
+  of it, or took it away (`git rm`, a switch to a branch without it) and
+  a writer wrote it again before nv followed, and the next `git reset
+  --hard` or `git switch -f` writes over it. nv keeps it, as a state of
+  its own on the one the workspace stands on, never published, and says
+  so with the state's id and the `nv checkout` that writes it out
+  (fifty-second round: it was in no state, and a reset took it). So is
+  every later write a writer reports to it (the hook, the watcher,
+  `nv record`), where it is not what was last kept, and the hook tells
+  the session so (fifty-third round: the second write was in no state,
+  and `git switch -f` took it). A look at every file (`nv snapshot`
+  with nothing reported, a shell command's hook, a watcher's first look)
+  reads and hashes each such file too and keeps it the same way, so a
+  write nobody named is found by the next such look (fifty-fourth round:
+  a shell command's write, and one made while the watcher was down,
+  were in no state, and `git reset --hard` took them). A `--recorded`
+  command does not look at files nobody reported. What nv does not
+  see is a commit made and undone with Git between two nv commands: HEAD
+  is then where nv left it, and the file is a new file like any other.
+  Nor can a name with a newline be noted.
+- **A file Git's index has is tracked, whatever the rules say.** One that
+  `git add -f` put there, or a soft reset left there, and that a rule of
+  what is left out matches, is looked at as Git's `commit -a` would: a
+  reported write to it is recorded, and published as staged (fifty-first
+  round: such a write was in no state, and `git checkout` lost it). Git
+  is asked only where something is staged, and only about such paths.
+- **No publishing during a squash merge either.** `git merge --squash`
+  leaves no `MERGE_HEAD`, applied clean or not; `nv commit` waits until
+  Git's commit or a reset ends it, as `restore` does (fifty-first round:
+  it published the squash under the agent's message).
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.
