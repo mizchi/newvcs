@@ -4172,8 +4172,9 @@ fn a_restore_over_a_recorded_link_does_not_look_beyond_it() {
   ok(&w, "rm -r x && ln -s ../outside x && $NV snapshot . >/dev/null");
   let out = sh_with(&w, "$NV restore . m", "");
   let said = text(&out);
-  assert!(out.status.success(), "{said}");
-  assert!(!said.contains("f2"), "{said}");
+  assert!(out.status.success(), "{}: {said}", out.status);
+  // The name of the file beyond the link, not two characters an id printed may have in it.
+  assert!(!said.contains("sub/f2"), "{said}");
   assert_eq!(ok(&dir, "cat outside/sub/f2"), "secret");
   assert_eq!(ok(&w, "test -d x && test ! -L x && cat x/sub"), "f");
 }
