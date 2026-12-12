@@ -7393,6 +7393,55 @@ fn a_restore_that_puts_both_versions_back_on_the_same_commit_holds_the_sync() {
   assert_eq!((code, said.as_str()), (0, "h\na1\nb1\nb2\n"), "{said}");
 }
 
+/// Fifty-third round: a commit not pushed by the workspace that made it was published by a
+/// checkout of the same store. `restore pushed` took it for the workspace's own unpublished work
+/// and set it aside, and the next sync brought it back as somebody else's change that clashed
+/// with the workspace's newer work. What the ref has of the workspace's own line is asked for
+/// first, and only what it does not have is set aside.
+#[test]
+fn restore_pushed_keeps_what_another_workspace_on_the_store_published() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-pushed-by-a-checkout");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{}/t/pushed-by-a-checkout-{unique}", server.trim_end_matches('/'));
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| -> (i32, String) {
+    let out = common::bounded(
+      Command::new("sh")
+        .arg("-c")
+        .arg(format!("{{ {script}; }} 2>&1"))
+        .current_dir(&root)
+        .env("NV", nv)
+        .env("URL", &url)
+        .env("GIT_AUTHOR_NAME", "w")
+        .env("GIT_AUTHOR_EMAIL", "w@example.com")
+        .env("GIT_COMMITTER_NAME", "w")
+        .env("GIT_COMMITTER_EMAIL", "w@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+    );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+  };
+  let (code, said) = run(
+    "$NV git init -q -b main a && printf 'h\\nx\\n' > a/f && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null \
+     && printf 'h\\n' > a/f && $NV commit a 'remove x' >/dev/null && printf 'h\\nmine\\n' > a/f && $NV commit a 'add mine' >/dev/null \
+     && $NV checkout a/.nv/store heads/main b >/dev/null && cd b && $NV git reset -q --hard HEAD~1 && cd .. && $NV remote b $URL main >/dev/null && $NV push b",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("$NV restore a pushed");
+  assert_eq!(code, 0, "{said}");
+  // `remove x` is on the ref: kept. `add mine` is not: set aside.
+  assert_eq!(run("cat a/f").1, "h\n", "{said}");
+  assert!(said.contains("set aside"), "{said}");
+  let (code, said) = run("echo y >> a/f && $NV commit a 'add y' >/dev/null && $NV sync a && $NV push a >/dev/null && cat a/f");
+  assert_eq!(code, 0, "the sync took the workspace's own commit for another's: {said}");
+  assert!(!said.contains("<<<<<<<") && said.ends_with("h\ny\n"), "{said}");
+}
+
 /// A review of the pull request: the restore of a state with both versions in a file noted them
 /// as unsettled only once it had returned, after its own note was gone. Killed between, nothing
 /// said they were to be settled, and the push went out without the file. They are noted inside

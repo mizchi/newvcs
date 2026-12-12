@@ -796,6 +796,42 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
   ))
 }
 
+/// Before the workspace goes back to the ref as it last saw it: which of its own commits the ref
+/// has taken since, from somewhere else than this workspace (another workspace on the same store
+/// pushed them), is asked, and the newest of them is where it stands. What the ref has is not set
+/// aside (fifty-third round: a checkout of the store published a commit of this workspace's, and
+/// `restore pushed` set it aside; the next sync brought it back as somebody else's change, in a
+/// clash with the workspace's newer work). The answer is held to the ref's own history.
+pub fn own_taken_since(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  let (Some(_), Ok((url, name))) = (ws.pushed, remote_of(ws)) else { return Ok(()) };
+  let (url, name) = (url.to_string(), name.to_string());
+  if workspace::cut_short(ws).is_some() {
+    return Ok(());
+  }
+  let pending = workspace::pending_of(store, ws.base, ws.pushed, ws.start)?;
+  if pending.is_empty() {
+    return Ok(());
+  }
+  let ids: Vec<u8> = pending.iter().take(IDS_MAX).flat_map(|(id, _)| id.to_vec()).collect();
+  let (status, answer) = send(("POST", &format!("{url}/locate/{name}")), Some(&ids))?;
+  if status == 404 {
+    return Ok(());
+  }
+  if status != 200 {
+    return Err(not_answered("which commits of this workspace's the ref has", status, &answer));
+  }
+  let answer = json(&answer)?;
+  let (id, seq) = (id_of(&answer["id"])?, answer["seq"].as_u64().unwrap_or(0));
+  if !pending.iter().any(|(own, _)| *own == id) || seq <= ws.seq || !held_by_the_ref(&url, &name, &id, seq)? {
+    return Err(format!(
+      "the server says `{name}` has {} (position {seq}), a commit of this workspace's, and does not hand it over with the ref's history standing on it: not taken, and nothing was touched. The same command again asks again",
+      &hex(&id)[..12]
+    ));
+  }
+  (ws.pushed, ws.seq) = (Some(id), seq);
+  ws.save_durable()
+}
+
 /// Whether the ref `name` holds the commit `id` at position `seq`: the server hands over the ref's
 /// history from that position, its first commit is `id`, whole, each after it stands on the one
 /// before, and the last is the ref's tip (as far as one answer of the server's goes, which is where

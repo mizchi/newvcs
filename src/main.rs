@@ -1558,6 +1558,7 @@ fn run(args: &[String]) -> Result<()> {
       let done = match arg(2)? {
         "before-sync" => workspace::restore_before_sync(&mut store, &mut ws, AUTHOR, look(3))?,
         "pushed" => {
+          remote::own_taken_since(&mut store, &mut ws)?;
           let done = workspace::set_aside(&mut store, &mut ws, AUTHOR, look(3))?;
           if let Some(id) = done.kept {
             println!(

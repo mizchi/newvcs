@@ -177,7 +177,13 @@ were. Its counterexamples, each then reproduced with nv against the server:
   a sync whose result was pushed, and an amend made the pushed commit again. Each made the
   next sync a conflict between two versions of the workspace's own. A push leaves a note from
   before it is sent until its answer is heard or a sync finds its commits on the ref, and
-  those three are refused while it is there.
+  those three are refused while it is there. A commit of the workspace's own that another
+  workspace on the same store pushed is the same (fifty-third round: a checkout of the store
+  published it, and `restore pushed` set it aside): `restore pushed` asks the server which of
+  the workspace's commits the ref has before it goes back, holds the answer to the ref's own
+  history, and sets aside only what the ref does not have. It needs the server for that when
+  there are commits not pushed from here, and refuses, touching nothing, when it is not
+  answered.
 - Found beside it: **amending a commit that was pushed and heard** did the same. A ref only
   goes forward, and the amend is refused. So is amending the commit a workspace was made at
   (a checkout of a store, a clone), which other workspaces have and a ref may have before this
