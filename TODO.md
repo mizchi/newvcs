@@ -1,5 +1,23 @@
 # TODO
 
+## From the fifty-seventh round
+
+- [ ] A sync that takes back on the ref what a commit made again in place of a pushed one does
+  not have names the files it takes back whole (`x.txt`), not a line it takes out of a file both
+  have (`LA` of `a.txt`, after `nv git reset --hard HEAD~1` over a commit heard as pushed). The
+  line is gone from the ref as the writer asked; the message should name `a.txt` too.
+- [ ] `nv record` given a list with one path whose name is not UTF-8 refuses the whole list,
+  not that path alone.
+- [ ] `nv fork <dir>` where `<dir>` is inside the workspace fails on the workspace's lock rather
+  than saying it cannot be inside; `nv checkout` into a directory inside a workspace is taken.
+- [ ] Server, minor: a pin through two levels of `promoted` refs is refused with the message of
+  one level; an `events` cursor of `-1` is answered 200; the 1,000 paths a `merge=union` list
+  may hold is not documented.
+- [ ] What a push holds the server for follows the bytes of its paths, not their number: 100,000
+  paths of one 255-byte part each (a body of 30 MB) held the local server's other requests for
+  12 to 15 s. A bound on a push's path bytes, as on its parts, would keep it to what 100,000
+  paths take.
+
 ## From the fifty-first round
 
 - [ ] `nv checkout` of a snapshot makes a workspace that stands on the snapshot as a commit, and

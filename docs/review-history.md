@@ -6675,3 +6675,79 @@ server, on a local server. A probe of one tester filled the disk part-way: 37 se
 
 Counted towards three clean rounds: not this one. Work was lost beside Git and in a restore,
 inside the range.
+
+## The fifty-seventh round
+
+Kept to the safe range, on 93e2e47, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory: 214 seeds and about 50,300 steps, 25,935 nv
+  and 16,823 Git commands, 1,283 kills of nv, 289 of Git and 128 of the watcher, and 35,682
+  comparisons. Nothing was lost inside the range.
+  - A file Git was told to take as unchanged (`update-index --assume-unchanged`) was committed
+    by nv from its entry in Git's index rather than from the file, beside a publish that left
+    the user's staging alone
+    (`publishing_leaves_what_the_user_staged_as_the_user_staged_it`).
+  - A change to the user's own ignore patterns (`core.excludesFile`) was not a reason to look
+    again, and a file the new patterns let through went unrecorded until something else was
+    looked at (`a_change_to_the_users_patterns_is_a_reason_to_look`).
+  - A file Git stopped tracking and then tracked again with `git add`, without a commit
+    between, stayed in nv's note of what Git does not track
+    (`a_file_git_tracks_again_without_a_commit_is_tracked_again`).
+  - A commit whose tree Git would not write today (names out of order, a name twice, a mode
+    with a leading zero) was taken in, and nv could not give its id back. It is stood on, not
+    taken in (`a_tree_git_would_not_write_today_is_stood_on_not_taken_in`).
+  - `git stash -a` leaves an empty entry: written down in the thirty-seventh round.
+- **Many writers on a local server**, against a model of the lines each writer added: 272 seeds
+  (about 152,300 commands, 2,730 kills, 14,758 pushes of which 9,069 landed, 8,531 syncs, 9,842
+  restores, 5,125 history rewrites through `nv git`), and 21 runs of writers at once (90 writers,
+  60,644 commands, 6,954 pushes landed).
+  - **Work lost inside the range.** Two workspaces of one store, on one branch: one switched to
+    the branch after the other had moved it with a sync, took the other's commits for its own,
+    not yet pushed, and its next push took back what the ref had had on top of them. A switch
+    to a branch at commits this workspace did not make is refused, with `nv sync` as the way on
+    (`a_branch_another_workspace_moved_is_not_taken_for_this_ones`).
+  - **Work lost inside the range.** A push whose answer did not come back landed; the
+    workspace made the same commit again (`nv git reset --soft` and a commit) before it heard,
+    and its next push undid the lines of the one that had landed. A push refuses when the
+    commit that landed apart was made again here
+    (`a_commit_made_again_after_a_push_not_heard_back_from_takes_nothing_back_unsaid`).
+  - A commit the ref had below its tip could be amended after `reset --hard HEAD~1`; the
+    refusal covered only the tip. Any commit the ref has is refused
+    (`a_commit_the_ref_has_below_its_tip_is_not_amended`).
+  - A push, `nv publish`, `nv rebuild` and `nv fork` went ahead while a move of `nv git` was
+    cut short, from files half of one commit and half of the other. They are refused until it
+    is finished (`nothing_goes_on_while_a_move_is_cut_short`).
+  - The message of a push that takes something back left out one line of what it took:
+    written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 106 seeds, about
+  76,700 commands, 2,764 kills.
+  - **Work lost inside the range.** A file a writer edited and made unreadable while a restore
+    was between looking and writing was written over unsaid. A file that cannot be read and
+    changed since the restore looked is left as it is and named.
+  - **Work lost inside the range.** A restore that finished one cut short did not keep a file
+    saved, or a link made, while it wrote: only a fresh restore did. Both keep them now
+    (`a_restore_finishing_one_cut_short_keeps_what_is_saved_while_it_writes`).
+  - **Work lost inside the range.** A sync wrote what the ref brought over a file saved while
+    it wrote, over an untracked file made then, and removed a link made then where a directory
+    stood. What was saved is left on disk as a change not committed on top of the ref's, and
+    the sync says which files those are (`a_file_saved_while_a_sync_writes_is_the_writers`).
+  - A sync wrote over a file that cannot be read and that the ref changed; `nv git switch`,
+    `checkout` and `merge` wrote over an unreadable edit. They refuse before they write and
+    name the file (`a_switch_does_not_write_over_an_unreadable_edit`).
+  - A file whose name is not UTF-8, given with `--recorded`, was said to be recorded when it was
+    not (`a_name_that_is_not_utf8_is_recorded_and_not_committed`).
+  - Small ones, written down in `TODO.md`.
+- **The server, given its address and nothing else.**
+  - A push merged by `merge=union` held the server for the square of its paths: it looked up
+    each path among every change of every commit, and read the bucket once for every side of
+    every path, the same few contents over and over. 1,000 paths of two lines a side took 20 s
+    on the local workerd server, and another repository's requests waited as long. Each
+    content is read once, a pack a span at a time: 1,000 paths in 0.6 s, three commits of them
+    in 0.8 s (`a union merge reads each content it needs once, and a pack a span at a time,
+    however many paths have it`: 901 reads of the bucket for 300 paths before, at most 8 now).
+  - What a push holds the server for follows the bytes of its paths, not their number: written
+    down in `TODO.md`, with small ones.
+
+Counted towards three clean rounds: not this one. Work was lost by writers sharing a store and by
+a writer whose push was not heard back from, and in restores and syncs that a writer saved under.

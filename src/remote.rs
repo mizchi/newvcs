@@ -1093,6 +1093,28 @@ fn made_again_of_pushed(store: &mut Store, ws: &Workspace, heard_at: Option<Id>)
   None
 }
 
+/// Whether a commit this workspace stands on is `id` made again by a sync or by the server, which
+/// keep what a commit says of itself (its message, who made it and when): one made again by the
+/// writer (a reset and a commit, an amend) says something else. A commit that is not in the store
+/// is taken for one made here. Looked for among the last commits only: the push it was in is one.
+fn remade_here(store: &mut Store, ws: &Workspace, id: &Id) -> bool {
+  let Ok(was) = Commit::load(store, id) else { return true };
+  let mut at = ws.base;
+  for _ in 0..1_000 {
+    match at {
+      Some(on) => {
+        let Ok(commit) = Commit::load(store, &on) else { return false };
+        if commit.rest == was.rest {
+          return true;
+        }
+        at = commit.parents.first().copied();
+      }
+      _ => return false,
+    }
+  }
+  false
+}
+
 /// What a refused push says of a commit this workspace pushed and has since made again.
 fn made_again_said(store: &mut Store, pushed: &Id) -> String {
   let subject = Commit::load(store, pushed).ok().map(|c| {
@@ -1196,6 +1218,7 @@ fn push_on(
   let (url, name) = (url.to_string(), name.to_string());
   not_undoing(ws)?;
   not_restoring(ws)?;
+  workspace::not_moved_half(ws)?;
   // An arrival a kill cut short is finished first: what it would leave unsettled is known only
   // once it is (killed after noting it, the workspace could otherwise never be moved again).
   *finished = resume(store, ws, &url, author)?;
@@ -1291,7 +1314,13 @@ fn push_on(
   // The last push landed and did not catch up: it catches up now, as that push would have, and
   // pushes what is left (twenty-fourth round: sent again, the commit that had landed met itself
   // on the ref, and the push was refused for the workspace's own file).
-  if known && workspace::landed_apart_commit(ws).is_some() {
+  if known && let Some(landed) = workspace::landed_apart_commit(ws) {
+    // Made again since (a reset past it and a commit), it is refused as a push heard back from
+    // is: catching up here would put the commit made again on the ref in its place, and take back
+    // what it carried, unsaid (fifty-seventh round). The sync takes it back, and names it.
+    if !stands_on(store, ws.base, &landed) && !remade_here(store, ws, &landed) {
+      return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &landed)));
+    }
     eprintln!(
       "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
     );
@@ -2132,6 +2161,9 @@ pub struct Synced {
   pub stood_over: Vec<String>,
   /// Of those, the ones the ref removed: taking the ref's is removing the file.
   pub stood_over_removed: Vec<String>,
+  /// Files a writer saved, and links made on the way to files, while this sync wrote, that cannot
+  /// be merged with what it brings: left as they are on disk, changes not committed.
+  pub saved_while_writing: Vec<String>,
   /// Where the command stopped at files an arrival cut short left with both versions: how many
   /// commits the ref has gone on past where that arrival went, which it did not bring.
   pub ref_ahead: usize,
@@ -2167,6 +2199,7 @@ impl Synced {
     all.unstaged_kept = all.unstaged_kept.or(self.unstaged_kept);
     all.stood_over.extend(self.stood_over);
     all.stood_over_removed.extend(self.stood_over_removed);
+    all.saved_while_writing.extend(self.saved_while_writing);
     all.taken_back.extend(self.taken_back);
     all.put_back.extend(self.put_back);
     all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
@@ -3333,6 +3366,12 @@ enum Resuming {
   AfterACrash,
 }
 
+/// Whether what is at `path` may have changed since a sync's look recorded it: the file system
+/// says something else of it than the index the look left, or the index was not sure of it.
+fn changed_since_looked(ws: &Workspace, index: &crate::index::Index, path: &[u8]) -> bool {
+  index.get(path).is_some_and(|known| known.mtime == 0) || !workspace::still_as_indexed(ws, index, path)
+}
+
 fn arrive_from(
   store: &mut Store,
   ws: &mut Workspace,
@@ -4226,6 +4265,34 @@ fn arrive_from(
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
     }
   }
+  // A file the arrival writes over or removes that nv may not read was left out of the look, and
+  // what it holds is in no state: refused before the first file is written, as a restore refuses
+  // it (fifty-seventh round: the ref's version was written over an edit nobody could get back).
+  if !resuming {
+    let mut unreadable = Vec::new();
+    for (path, new) in &paths {
+      if !in_view(&ws.prefixes, path, false) || workspace::link_on_the_way(&ws.root, path).is_some() {
+        continue;
+      }
+      let new = merged_published.get(path).map_or(*new, |merged| Some(*merged));
+      let on_disk = at(store, head_root, path)?.filter(|e| !e.is_dir());
+      if new == on_disk && !outcome.contains_key(path) {
+        continue;
+      }
+      let full = ws.root.join(workspace::to_path(path));
+      if std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file())
+        && std::fs::File::open(&full).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+      {
+        unreadable.push(name(path));
+      }
+    }
+    if !unreadable.is_empty() {
+      return Err(format!(
+        "these may not be read, so what they hold is not recorded, and the ref has something else at them: {}\nNothing was written; what was on disk and could be recorded, is. Let nv read them (or move them away) and sync again.",
+        unreadable.join(", ")
+      ));
+    }
+  }
   // What arrived and what was on disk, recorded, on the disk before anything names it: the note of
   // where `before-sync` goes back to, and the note of the arrival, before the first file is written
   // (`formal/crash`).
@@ -4248,6 +4315,7 @@ fn arrive_from(
   let boot = crate::boot_id().map_or(String::new(), |boot| format!(" {boot}"));
   crate::write_durable(&arriving(ws), format!("{} {seq}{boot}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
+  crate::limits::pause_at("arrive-writing");
   let mut index = ws.load_index();
   let mut placed = workspace::Placed::default();
   let mut pending: Vec<Change> = Vec::new();
@@ -4266,10 +4334,33 @@ fn arrive_from(
     // file finds on disk, the directory's files removed before a kill, is what was (round 20: it
     // was taken for the writer's removal of the file arriving, and published as one).
     let on_disk = at(store, head_root, &path)?.filter(|e| !e.is_dir());
+    // A link made where one of the path's directories stood, since the files were looked at (or
+    // since a kill): the writer's, and nothing is written beyond it or removed to make way for
+    // what arrives. Left as it is, a change not committed on top of the ref's, and said
+    // (fifty-seventh round: the link was taken away, and was in no state).
+    if let Some(link) = workspace::link_on_the_way(&ws.root, &path) {
+      let rel = link.strip_prefix(&ws.root).unwrap_or(&link).as_os_str().as_encoded_bytes().to_vec();
+      if at(store, head_root, &rel)?.is_none_or(|e| e.mode != crate::manifest::MODE_LINK) {
+        outcome.remove(&path);
+        index.remove(&path);
+        if new.is_some() {
+          pending.push((path.clone(), None));
+          let said = name(&rel);
+          let list = if resuming { &mut done.stood_over } else { &mut done.saved_while_writing };
+          if !list.contains(&said) {
+            list.push(said);
+          }
+        }
+        continue;
+      }
+    }
     // Finishing an arrival a kill cut short: a file that is now neither what the workspace had nor
     // what the arrival brings was written after the kill, on top of either. It is the writer's,
-    // and is merged with what arrives, never written over.
-    if trusting_disk {
+    // and is merged with what arrives, never written over. So is one a writer saved while this
+    // sync merged or wrote, found by what the file system says of it against what the look saw
+    // (fifty-seventh round: written over, the edit was in no state).
+    let saved_since = !resuming && changed_since_looked(ws, &index, &path);
+    if trusting_disk || saved_since {
       let target = match outcome.get(&path) {
         Some(Outcome::Both(text, mode)) => Some((*mode, Some(crate::store::object_id(Kind::Blob, text)))),
         Some(Outcome::Pending(wanted)) => Some((wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id))),
@@ -4278,10 +4369,17 @@ fn arrive_from(
       let disk = workspace::content_at(&ws.root, &path);
       // What cannot be read may be the writer's, edited since: not written over, and said.
       if disk == Err(workspace::Unknown::Unreadable) {
-        return Err(format!(
-          "{} cannot be read, and may have been written since a sync was cut short: nothing more is written until it can be",
-          name(&path)
-        ));
+        return Err(if resuming {
+          format!(
+            "{} cannot be read, and may have been written since a sync was cut short: nothing more is written until it can be",
+            name(&path)
+          )
+        } else {
+          format!(
+            "{} was changed while the sync wrote, and cannot be read: nothing more is written until it can be, and then `nv sync` finishes this one",
+            name(&path)
+          )
+        });
       }
       // Written by the arrival before the kill: as it was written, it is done; written since, it is
       // the writer's, on top of what arrived. Never worked out or merged again.
@@ -4414,6 +4512,9 @@ fn arrive_from(
             None => {
               if ours != new {
                 pending.push((path.clone(), ours));
+                if saved_since {
+                  done.saved_while_writing.push(name(&path));
+                }
               }
             }
           }

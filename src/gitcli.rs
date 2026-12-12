@@ -5710,7 +5710,18 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A ref only goes forward: a commit it has is not made again. After a sync that could not
   // merge, that is someone else's commit, with this workspace's work on top as changes to commit;
   // after a push, this workspace's own, which the next push could not put anywhere.
-  if amend && repo.ws.head.is_some() && repo.ws.pushed == repo.ws.head {
+  // Nor below its tip, gone back to by a reset: a commit of the ref's that is not one of this
+  // workspace's not pushed (fifty-seventh round: the ref's first commit was amended after a reset,
+  // and every push and sync after was refused).
+  if amend
+    && let Some(head) = repo.ws.head
+    && repo.ws.pushed.is_some()
+    && (repo.ws.pushed == Some(head)
+      || repo
+        .ws
+        .base
+        .is_some_and(|base| !workspace::pending(&mut repo.store, &repo.ws).is_ok_and(|chain| chain.iter().any(|(id, _)| *id == base))))
+  {
     return fatal(128, "fatal: HEAD is on the ref -- cannot amend: the ref only goes forward.\nCommit the change as a new commit on top.");
   }
   // Nor is the commit the workspace was made at (a checkout of a store, a clone): other
@@ -9356,6 +9367,29 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     };
   };
   let already = repo.branch().as_deref() == Some(name);
+  // A branch another workspace of the store moved, to commits it made or took in from the ref:
+  // gone to, they would be this workspace's commits not pushed, and its own to rebuild, take
+  // back and push (fifty-seventh round: another writer's file, taken in by the other workspace,
+  // was taken off the ref by this one's commits, and nothing said whose it was). Git does not
+  // check out a branch another worktree has; nor is this one gone to.
+  if repo.ws.remote.is_some() && Some(tip) != repo.ws.base {
+    let made: std::collections::HashSet<String> =
+      repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+    let others: Vec<String> = workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
+      .into_iter()
+      .filter(|(id, _)| !made.contains(&hex(id)))
+      .map(|(id, _)| hex(&id)[..12].to_string())
+      .collect();
+    if !others.is_empty() {
+      return fatal(
+        128,
+        format!(
+          "fatal: '{name}' is at commits this workspace did not make ({}): another workspace of this store made them, or took them in from the ref. Gone to, they would be taken for this workspace's own, not yet pushed.\n`nv sync` takes in what the ref has, as this workspace's own sync.",
+          others.join(", ")
+        ),
+      );
+    }
+  }
   let mut planned = switch_planned(&mut repo, tip, command)?;
   merge_left(&mut planned);
   planned.meta.push(Repo::branch_noted(name));
@@ -9973,10 +10007,13 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   // A tracked file the merge has to write that was changed here and not committed: Git will not
   // start. An untracked one in the way is the next check's.
   let states = repo.states_of_tracked()?;
+  // And one that may not be read, that the file system says was changed (fifty-seventh round: it
+  // was left out of the look and written over).
+  let index = repo.ws.load_index();
   let in_the_way: Vec<String> = their_changes
     .iter()
     .map(|(p, _)| p)
-    .filter(|p| overwrites_in(&repo.ws.root, &states, p))
+    .filter(|p| overwrites_in(&repo.ws.root, &states, p) || workspace::unreadable_and_changed(&repo.ws, &index, p))
     .map(|p| String::from_utf8_lossy(p).into_owned())
     .collect();
   if !in_the_way.is_empty() {

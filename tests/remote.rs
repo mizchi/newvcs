@@ -10866,3 +10866,99 @@ fn the_note_of_a_message_written_on_another_base_is_under_the_commit_it_is_of() 
   assert!(edits < note && note < adds, "under `A edits a`: {said}");
   assert_eq!(said.matches("written before it was put on top of").count(), 1, "{said}");
 }
+
+/// Fifty-seventh round: a push that landed on a newer tip and was not heard back from, then
+/// `nv git reset --hard HEAD~1` past the commit it carried and a commit of something else. The
+/// next push caught up and pushed the new commit as made again in place of the one that landed,
+/// which took back its line and its file on the ref, and said nothing of either. A push heard back
+/// from is refused for a commit made again, and the sync names what it takes back; so is this one.
+#[test]
+fn a_commit_made_again_after_a_push_not_heard_back_from_takes_nothing_back_unsaid() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("made-again-after-unheard");
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  run(
+    "w1",
+    "echo W1 >> b.txt && echo x > x.txt && $NV git add x.txt && $NV git commit -qam w1 && NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true",
+  );
+  assert!(root.join("w1/.nv/pushing").exists(), "killed before it heard");
+  run("w1", "$NV git reset -q --hard HEAD~1 && echo W1b > c.txt && $NV git add c.txt && $NV git commit -qm w1b");
+  let (code, said) = run("w1", "$NV push .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("made again"), "{said}");
+  // The sync takes back what the commit made again took back, and names it.
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("taken back") && said.contains("x.txt") && said.contains("b.txt"), "{said}");
+}
+
+/// Fifty-seventh round: a file a writer saved while a sync wrote the files of what it caught up
+/// with, before the sync reached it, was written over with the ref's version, and the edit was in
+/// no state; so was a file made at a path the ref brings. A restore keeps such a file, and a sync
+/// finishing one cut short merges it: so does a sync not cut short. One nv may not read is
+/// refused before anything is written.
+#[test]
+fn a_file_saved_while_a_sync_writes_is_the_writers() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (root, run) = two_writers("saved-while-sync-writes");
+  assert_eq!(run("w2", "echo W2 >> b.txt && echo W2 > c.txt && $NV git add c.txt && $NV git commit -qam w2 && $NV git push -q").0, 0);
+  let (code, said) =
+    run("w1", "(NV_PAUSE_AT=arrive-writing $NV sync . 2>&1 & sleep 1; echo the-writers-edit > b.txt; echo the-writers-file > c.txt; wait)");
+  assert_eq!(code, 0, "{said}");
+  let b = std::fs::read_to_string(root.join("w1/b.txt")).unwrap();
+  let c = std::fs::read_to_string(root.join("w1/c.txt")).unwrap();
+  assert!(b.contains("the-writers-edit"), "{b}\n{said}");
+  assert!(c.contains("the-writers-file"), "{c}\n{said}");
+}
+
+/// Fifty-seventh round: a second checkout of a workspace's store, on the same branch, went to the
+/// branch where the first workspace's sync had moved it, to another writer's commit, and took that
+/// commit for one of its own not pushed; its commits after took the writer's file off the ref, and
+/// nothing said whose it was. Git does not check out a branch another worktree has; nv does not go
+/// to commits it did not make, there, as its own.
+#[test]
+fn a_branch_another_workspace_moved_is_not_taken_for_this_ones() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("shared-branch");
+  let (code, said) = run(
+    ".",
+    "$NV checkout w1/.nv/store main c >/dev/null && $NV remote c $(sed -n 's/^remote //p' w1/.nv/workspace) main >/dev/null && $NV sync c >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo LB > fB.txt && $NV git add fB.txt && $NV git commit -qm 'B adds fB' && $NV git push -q").0, 0);
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  let (code, said) = run("c", "$NV git switch -q -c t && $NV git switch -q main");
+  let (_, pending) = run("c", "$NV pending .");
+  assert!(code != 0 || !pending.contains("fB.txt"), "{said}\n{pending}");
+}
+
+/// Fifty-seventh round: a workspace that pushed a commit, went back below it with a reset, and
+/// amended the ref's first commit stood on a history no ref reaches: every push and sync after
+/// was refused. Amending the ref's tip is refused; so is amending any commit the ref has.
+#[test]
+fn a_commit_the_ref_has_below_its_tip_is_not_amended() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("amend-below-the-tip");
+  assert_eq!(
+    run("w1", "echo LA >> a.txt && $NV git commit -qam A1 && echo LA1 >> a.txt && $NV git commit -qam A2 && $NV push . >/dev/null 2>&1").0,
+    0
+  );
+  let (code, said) =
+    run("w1", "$NV git reset -q --hard HEAD~1 && echo LA2 >> b.txt && $NV git add -A && $NV git commit -q --amend -m amended");
+  assert_eq!(code, 128, "{said}");
+  assert!(said.contains("cannot amend"), "{said}");
+  let (code, said) = run("w1", "$NV git commit -qm on-top && $NV sync . && $NV push .");
+  assert_eq!(code, 0, "{said}");
+}

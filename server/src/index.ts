@@ -965,20 +965,28 @@ const MERGE_LIMIT = 256 * 1024;
 const MERGE_ATTEMPTS = 16;
 const MERGE_PUSH_LIMIT = 1024 * 1024;
 
-/// The contents of these placed ids, from the bucket.
+/// The contents of these placed ids, from the bucket: those of a pack a span of it at a time, as a
+/// fetch reads them (fifty-seventh round: one read for each content of a merge of 1,000 paths).
 async function read(env: Env, placed: Placed[]): Promise<Map<string, Uint8Array>> {
   const out = new Map<string, Uint8Array>();
-  await Promise.all(
-    placed.map(async (c) => {
-      // Nothing to read of an empty content: a range of no bytes is one the bucket refuses.
-      if (c.length === 0) return void out.set(hex(c.id), new Uint8Array());
-      const object = c.pack
-        ? await env.OBJECTS.get(`packs/${hex(c.pack)}`, { range: { offset: c.at, length: c.length } })
-        : await env.OBJECTS.get(`objects/${hex(c.id)}`);
-      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-      out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
-    }),
-  );
+  const span = async (run: Run) => {
+    // Nothing to read of empty contents: a range of no bytes is one the bucket refuses.
+    if (run.to === run.from) {
+      for (const c of run.contents) out.set(hex(c.id), contentOf(c, new Uint8Array()));
+      return;
+    }
+    const object = await env.OBJECTS.get(`packs/${run.pack}`, { range: { offset: run.from, length: run.to - run.from } });
+    if (!object) throw new Error(`pack ${run.pack} is not in the bucket`);
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    for (const c of run.contents) out.set(hex(c.id), contentOf(c, bytes.slice(c.at - run.from, c.at - run.from + c.length)));
+  };
+  const alone = async (c: Placed) => {
+    if (c.length === 0) return void out.set(hex(c.id), new Uint8Array());
+    const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
+    if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
+    out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
+  };
+  await Promise.all([...runsOf(placed).map(span), ...placed.filter((c) => !c.pack).map(alone)]);
   return out;
 }
 
@@ -1020,6 +1028,7 @@ async function mergeOnServer(
     if (!plan.paths.every((p) => merger.isUnion(p.path, rules))) return null;
     if (plan.paths.some((p) => [p.base, p.theirs, ...p.chain].some((id) => id !== null && of(id).includes(0)))) return null;
     const commits = chain.map(decode);
+    const planned = new Map(plan.paths.map((p) => [p.path, p]));
     const made: Uint8Array[] = [];
     const contents: Uint8Array[] = [];
     // For each path, what it was before the commit being made again, as sent and as made.
@@ -1030,7 +1039,7 @@ async function mergeOnServer(
     for (const [i, commit] of commits.entries()) {
       const changes = commit.changes.map((c) => {
         const path = nameText.decode(c.path);
-        const p = plan.paths.find((x) => x.path === path);
+        const p = planned.get(path);
         if (!p || !c.entry) return c;
         const ours = of(p.chain[i]!);
         const mergedBytes = merger.mergeUnion(sentBefore.get(path)!, ours, madeBefore.get(path)!);

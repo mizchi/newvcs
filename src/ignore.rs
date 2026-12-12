@@ -79,8 +79,11 @@ impl Ignores {
     // Files Git stopped tracking and left on disk: left out as Git leaves them out. A directory
     // made where one was is not that file, and what is written in it is not left out (fifty-sixth
     // round: `/util` matched the directory `util`, and every file in it was in no state).
+    // Only those Git's index does not have again: one given back with `git add -N` and no commit
+    // is tracked to Git, by a look that does not follow Git too (fifty-seventh round: `nv status`
+    // showed nothing of a write to it).
     let untracked = root.join(crate::workspace::META).join(crate::colocated::UNTRACKED_BY_GIT);
-    if let Ok(bytes) = std::fs::read(&untracked) {
+    if let Some(bytes) = crate::colocated::untracked_by_git_rules(root) {
       read(&bytes, untracked, true);
     }
     Ignores { root: root.to_path_buf(), lists, case: case_of(root) }

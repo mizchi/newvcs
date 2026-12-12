@@ -1215,6 +1215,7 @@ fn run(args: &[String]) -> Result<()> {
       newvcs::colocated::refuse_off_branch(&Workspace::open(Path::new(arg(1)?))?, "`nv publish`", PUBLISH_WOULD)?;
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv publish`")?;
+      workspace::not_moved_half(&ws)?;
       // `--message <line>`: the line comes after the directory, as the arguments are laid out.
       let last_message = match (args.iter().any(|a| a == "--message"), args.get(2).filter(|a| !a.starts_with("--"))) {
         (true, Some(line)) => Some(line.clone()),
@@ -1552,6 +1553,7 @@ fn run(args: &[String]) -> Result<()> {
       }
       let (mut ws, mut store) = opened(arg(1)?)?;
       newvcs::colocated::refuse_standing(&ws, "`nv rebuild`")?;
+      workspace::not_moved_half(&ws)?;
       let rest = &args[2..];
       if !rest.len().is_multiple_of(2) {
         return Err("`nv rebuild` takes pairs: a commit, and the message of the commit that ends with it".to_string());
@@ -2331,7 +2333,8 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.moved_under.is_empty()
     && s.unstaged.is_empty()
     && s.stood_over.is_empty()
-    && s.stood_over_removed.is_empty();
+    && s.stood_over_removed.is_empty()
+    && s.saved_while_writing.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
       "finished the sync that was cut short: it had brought everything, and nothing else came from the ref".to_string()
@@ -2464,6 +2467,12 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     text.push_str(&format!(
       "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
       s.stood_over.join(", ")
+    ));
+  }
+  if !s.saved_while_writing.is_empty() {
+    text.push_str(&format!(
+      "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
+      s.saved_while_writing.join(", ")
     ));
   }
   if !s.stood_over_removed.is_empty() {

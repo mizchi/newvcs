@@ -560,6 +560,16 @@ fn publishing_leaves_what_the_user_staged_as_the_user_staged_it() {
   // Told to look again, Git commits it.
   ok(&dir, "git update-index --no-assume-unchanged d/x.txt && $NV commit . 'with it' >/dev/null");
   assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt\nd/x.txt");
+  // Nor its removal (fifty-seventh round: the rest was committed, and the removal left out unsaid),
+  // whichever way the commit looks.
+  for look in ["", "--tracked", "--recorded"] {
+    ok(&dir, "git update-index --assume-unchanged d/x.txt && rm d/x.txt && echo more >> a.txt && $NV record . -- d/x.txt a.txt");
+    let before = ok(&dir, "git rev-parse HEAD");
+    let out = sh(&dir, &format!("$NV commit . 'without a file taken for unchanged' {look}"));
+    assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("assume-unchanged"), "{look}: {}", text(&out));
+    assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "{look}");
+    ok(&dir, "git update-index --no-assume-unchanged d/x.txt && git checkout -q -- d/x.txt");
+  }
 }
 
 #[test]
@@ -4154,4 +4164,96 @@ fn a_rebuild_beside_git_is_refused_before_anything_is_done() {
   let said = text(&out);
   assert!(!out.status.success() && said.contains("not done beside Git"), "{said}");
   assert!(!said.contains("took in"), "{said}");
+}
+
+/// Fifty-seventh round: a change to the user's file of patterns (`core.excludesFile`, or the
+/// default one where the user's configuration is kept), or to the setting that names it, was not
+/// a reason to look at everything for a command that trusts reported writes: a file it had left
+/// out, written and reported while it was, was not committed once it was not left out.
+#[test]
+fn a_change_to_the_users_patterns_is_a_reason_to_look() {
+  for how in ["content", "unset"] {
+    let dir = adopted(&format!("users-patterns-{how}"));
+    let patterns = dir.join(format!("../colocated-users-patterns-{how}.ignore"));
+    std::fs::write(&patterns, "*.tmp\n").unwrap();
+    ok(&dir, &format!("git config core.excludesFile '{}'", patterns.display()));
+    ok(&dir, "echo x1 > x.tmp && $NV record . -- x.tmp && $NV snapshot . --recorded >/dev/null");
+    match how {
+      "content" => std::fs::write(&patterns, "").unwrap(),
+      _ => drop(ok(&dir, "git config --unset core.excludesFile")),
+    }
+    ok(&dir, "$NV commit . 'with x.tmp' --recorded >/dev/null");
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "x.tmp", "{how}");
+    let _ = std::fs::remove_file(&patterns);
+  }
+}
+
+/// Fifty-seventh round: a file Git let go of, added back with `git add -N` (or `git add`) without
+/// a commit, is tracked to Git again: `git commit -a` commits a write to it. nv still left it out
+/// as untracked until Git's HEAD moved: `nv mark` left the write out, `nv status` showed nothing,
+/// `nv commit` had nothing to commit, and a restore removed it from disk.
+#[test]
+fn a_file_git_tracks_again_without_a_commit_is_tracked_again() {
+  for (case, add, look) in [
+    ("intent-recorded", "git add -N f2.txt && echo agent > f2.txt", "--recorded"),
+    ("intent-everywhere", "git add -N f2.txt && echo agent > f2.txt", ""),
+    ("intent-tracked", "git add -N f2.txt && echo agent > f2.txt", "--tracked"),
+    ("added-recorded", "echo agent > f2.txt && git add f2.txt", "--recorded"),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-again-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && $NV snapshot . >/dev/null 2>&1");
+    ok(&dir, &format!("{add} && $NV record . f2.txt"));
+    assert!(ok(&dir, "$NV status . 2>/dev/null").contains("f2.txt"), "{case}");
+    let state = ok(&dir, &format!("$NV mark . m2 {look} 2>/dev/null | grep -o '[0-9a-f]\\{{64\\}}' | head -1"));
+    assert_eq!(
+      ok(&dir, &format!("$NV checkout .nv/store {state} ../ga-{case} >/dev/null && cat ../ga-{case}/f2.txt; rm -rf ../ga-{case}")),
+      "agent",
+      "{case}"
+    );
+    ok(&dir, &format!("$NV commit . 'agent f2' {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show HEAD:f2.txt; git status --porcelain"), "agent", "{case}");
+  }
+}
+
+/// Fifty-seventh round: a tree Git holds and would not write today (a name twice, names out of
+/// order, a mode with a zero before it, as old histories have) was taken in by following Git or by
+/// adopting a history that had it: its commit had a Git id no tree of nv's gives back, and from
+/// then on `nv verify` failed and every `nv export` was refused, whatever Git did next. It is a
+/// commit nv cannot take in: stood on, nothing of it stored.
+#[test]
+fn a_tree_git_would_not_write_today_is_stood_on_not_taken_in() {
+  for (case, entries) in [
+    ("twice", "100644 a.txt A1;100644 a.txt B1"),
+    ("unsorted", "100644 b.txt B1;100644 a.txt A1"),
+    ("zero-padded", "100644 a.txt A1;0100644 b.txt B1"),
+  ] {
+    for how in ["follow", "adopt"] {
+      let name = format!("odd-tree-{case}-{how}");
+      let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-{name}"));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).unwrap();
+      ok(&dir, "git init -q -b main . && echo a > a.txt && git add -A && git commit -qm base");
+      if how == "follow" {
+        ok(&dir, "$NV adopt . >/dev/null");
+      }
+      let script = format!(
+        "A1=$(git rev-parse HEAD:a.txt) && B1=$(echo b | git hash-object -w --stdin) && \
+         t=$(python3 -I -c 'import sys\nout=b\"\"\nfor e in sys.argv[1].split(\";\"):\n  m,n,h=e.split(\" \")\n  out+=m.encode()+b\" \"+n.encode()+b\"\\0\"+bytes.fromhex(h)\nsys.stdout.buffer.write(out)' \"$(echo '{entries}' | sed \"s/A1/$A1/g; s/B1/$B1/g\")\" | git hash-object -t tree -w --stdin --literally) && \
+         c=$(printf \"tree $t\\nparent $(git rev-parse HEAD)\\nauthor A <a@x> 1700000000 +0000\\ncommitter A <a@x> 1700000000 +0000\\n\\nodd\\n\" | git hash-object -t commit -w --stdin --literally) && \
+         git reset -q --hard $c && echo next >> a.txt && git commit -qam next"
+      );
+      ok(&dir, &script);
+      let said = if how == "adopt" { ok(&dir, "$NV adopt . 2>&1") } else { ok(&dir, "$NV reconcile . 2>&1") };
+      assert!(said.contains("cannot take in"), "{name}: {said}");
+      assert!(ok(&dir, "$NV verify .nv/store; echo rc=$?").ends_with("rc=0"), "{name}");
+      // Git moved back before it, nv takes in the rest, and exports it.
+      ok(&dir, "git reset -q --hard HEAD~2 && $NV reconcile . >/dev/null 2>&1 && git init -q --bare ../exp-$(basename $PWD)");
+      assert!(
+        ok(&dir, "$NV export . ../exp-$(basename $PWD) main >/dev/null 2>&1; echo rc=$?; rm -rf ../exp-$(basename $PWD)").ends_with("rc=0"),
+        "{name}"
+      );
+      assert!(ok(&dir, "$NV verify .nv/store; echo rc=$?").ends_with("rc=0"), "{name}");
+    }
+  }
 }

@@ -781,3 +781,25 @@ test("a parameter is said once, and a push carries as many commits as it says", 
   assert.match(((await short.json()) as { error: string }).error, /commits=4096.*1/);
   assert.equal((await (await ask("/o/r/refs/main")).json() as { seq: number }).seq, 1);
 });
+
+test("a union merge reads each content it needs once, and a pack a span at a time, however many paths have it", async () => {
+  // Fifty-seventh round: a merge of 1,000 paths read the bucket once for every path's every side,
+  // the same few contents thousands of times, and held every repository's requests for seconds.
+  const { ask, reads } = server();
+  const rules = text("* merge=union\n");
+  const [x, a, b] = [text("x\n"), text("x\nA\n"), text("x\nB\n")];
+  const names = Array.from({ length: 300 }, (_, i) => `f${String(i).padStart(4, "0")}`);
+  const base = commit(null, [[".gitattributes", rules], ...names.map((n): [string, Uint8Array] => [n, x])]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, x) })).status, 200);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), names.map((n): [string, Uint8Array] => [n, a])), a) })).status, 200);
+  const stated = {
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+    union: names.map((path) => ({ path, base: { mode: 0o100644, id: hex(blobIdOf(x)) } })),
+  };
+  const before = reads();
+  const pushed = await ask("/o/r/push/main?stated=1", { method: "POST", body: frame(commit(idOf(base), names.map((n): [string, Uint8Array] => [n, b])), text(JSON.stringify(stated)), b) });
+  const answer = (await pushed.json()) as { status?: string };
+  assert.equal(pushed.status, 200, JSON.stringify(answer));
+  assert.equal(answer.status, "rebased", JSON.stringify(answer));
+  assert.ok(reads() - before <= 8, `${reads() - before} reads of the bucket for a merge of 300 paths of 4 contents`);
+});

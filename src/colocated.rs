@@ -1098,7 +1098,7 @@ pub fn unnameable_said(paths: &[Vec<u8>]) -> String {
 /// command that began to.
 pub fn standing_said(standing: &Standing) -> String {
   let mut said = format!(
-    "Git is on {}, which nv cannot take in: it, or a commit behind it, has a name no tree of nv's may have ({}).",
+    "Git is on {}, which nv cannot take in: it, or a commit behind it, has a name no tree of nv's may have, or a tree Git would not write today ({}).",
     &standing.git[..standing.git.len().min(7)],
     standing.why
   );
@@ -1120,7 +1120,7 @@ pub fn standing_said(standing: &Standing) -> String {
     ));
   }
   said.push_str(
-    "\nnv stands on Git's commit without taking in its history: snapshots, marks, restores and `nv commit` (made by Git) go on as before. What needs the history as nv's is refused: `nv push`, `nv sync`, links. To get past it, take the name out of the history with Git (`git rebase -i` from before the commit that added it, or `git filter-repo`), or move Git to a commit before it; nv takes in the rest then.",
+    "\nnv stands on Git's commit without taking in its history: snapshots, marks, restores and `nv commit` (made by Git) go on as before. What needs the history as nv's is refused: `nv push`, `nv sync`, links. To get past it, take the name out of the history with Git, or write the tree again (`git rebase -i` from before the commit that added it, or `git filter-repo`), or move Git to a commit before it; nv takes in the rest then.",
   );
   said
 }
@@ -1370,6 +1370,13 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
     clear_index_copies(&ws.root.join(".nv"));
   }
   repair(&ws.root)?;
+  // A file Git let go of and was given back without a commit (`git add -N`, `git add`) is tracked
+  // to Git again, and `git commit -a` commits a write to it: it is no longer left out, whether or
+  // not Git's HEAD moved (fifty-seventh round: a mark left the write out, a commit had nothing to
+  // commit, and a restore removed the file). Asked of Git only while something is noted.
+  if shared(&ws.root) {
+    note_untracked_by_git(&ws.root, &[])?;
+  }
   let Some(mut state) = drift(ws) else { return Ok(None) };
   let root = ws.root.clone();
   let (branch, git_at) = git_head(&root);
@@ -1940,8 +1947,11 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         } else {
           None
         };
+        // A removal too, of one Git takes for unchanged: Git's `commit -a` leaves it out as it
+        // leaves an edit (fifty-seventh round: the rest was committed and the removal left out
+        // unsaid). A file kept out of the tree is not on disk by design.
         if let Some(how) = how
-          && entry.is_some()
+          && (entry.is_some() || how == "assume-unchanged")
         {
           let_be.push(format!("{} ({how})", String::from_utf8_lossy(&name)));
         }
@@ -1980,7 +1990,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
         _ => None,
       };
       if let Some(how) = how
-        && some.iter().any(|(changed, entry)| entry.is_some() && git_name(&dir, changed) == path)
+        && some.iter().any(|(changed, entry)| (entry.is_some() || how == "assume-unchanged") && git_name(&dir, changed) == path)
       {
         let_be.push(format!("{} ({how})", String::from_utf8_lossy(&path)));
       }
@@ -2006,7 +2016,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   }
   if !let_be.is_empty() {
     return Err(format!(
-      "Git is told to leave these as they are, and nv recorded an edit of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
+      "Git is told to leave these as they are, and nv recorded an edit or a removal of each: Git would not commit it, and nv does not leave it out unsaid: {}\nUndo the edit, or tell Git to look at the file again (`git update-index --no-skip-worktree <path>` or `--no-assume-unchanged`), and `nv commit` again. Nothing was touched.",
       let_be.join(", ")
     ));
   }
@@ -2941,6 +2951,23 @@ pub fn untracked_by_git(root: &Path) -> Vec<Vec<u8>> {
   std::fs::read(meta(root, UNTRACKED_BY_GIT))
     .map(|bytes| bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).filter_map(from_rule).collect())
     .unwrap_or_default()
+}
+
+/// The note of paths left untracked by Git as rules of what is left out, without those Git's index
+/// has again; as noted where Git cannot be asked. None where nothing is noted.
+pub fn untracked_by_git_rules(root: &Path) -> Option<Vec<u8>> {
+  let bytes = std::fs::read(meta(root, UNTRACKED_BY_GIT)).ok()?;
+  let noted: Vec<Vec<u8>> = bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).filter_map(from_rule).collect();
+  let Ok(tracked) = in_gits_index(root, &noted) else { return Some(bytes) };
+  if tracked.is_empty() {
+    return Some(bytes);
+  }
+  let mut rules = Vec::new();
+  for path in noted.iter().filter(|path| !tracked.contains(*path)) {
+    rules.extend(as_rule(path).unwrap_or_default());
+    rules.push(b'\n');
+  }
+  Some(rules)
 }
 
 /// Note these paths as left untracked by Git where the file is still on disk, and take out of the

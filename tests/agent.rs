@@ -4310,6 +4310,10 @@ fn a_name_that_is_not_utf8_is_recorded_and_not_committed() {
   assert!(refused.contains("not UTF-8"), "{refused}");
   ok(&dir, &format!("rm \"d/caf$(printf '\\351')\" && $NV restore . {state} >/dev/null"));
   assert_eq!(ok(&dir, "cat \"d/caf$(printf '\\351')\""), "x", "the state has it");
+  // Fifty-seventh round: edited and not reported, it is not recorded, and the refusal said it was.
+  let (code, said) = code_of(&dir, "echo v2 > \"d/caf$(printf '\\351')\" && $NV commit . latin --recorded");
+  assert_ne!(code, 0, "{said}");
+  assert!(!said.contains("It is recorded"), "{said}");
   ok(&dir, "mv \"d/caf$(printf '\\351')\" d/café && $NV commit . renamed");
   assert!(ok(&dir, "$NV git log --format=%s").starts_with("renamed"));
 }
@@ -4439,4 +4443,80 @@ fn a_restore_finds_an_untracked_file_in_the_way_beside_a_case_twin_leaving() {
     assert!(said.contains("stand where the state restored has something else: Q"), "{how}: {said}");
     assert_eq!(ok(&dir, "cat Q b.txt q"), "untracked\nb2\nlow", "{how}");
   }
+}
+
+/// Fifty-seventh round: a restore finishing one cut short skipped the look it takes at each file
+/// just before writing over it: a file a writer saved after the finishing run had looked was
+/// written over and was in no state, and a directory made a link was taken away. And a file a
+/// writer edited and made unreadable while any restore ran was taken for unchanged, written over,
+/// and was in no state: it is left as it is, and named.
+#[test]
+fn a_restore_finishing_one_cut_short_keeps_what_is_saved_while_it_writes() {
+  let dir = workspace("restore-resumed-saved-while-writing");
+  ok(&dir, "echo old > f && echo old > g && $NV mark . s1 >/dev/null && echo new > f && echo new > g && $NV mark . s2 >/dev/null");
+  code_of(&dir, "NV_DIE_AT=restore-noted $NV restore . s1 >/dev/null 2>&1");
+  let (code, said) = code_of(&dir, "(NV_PAUSE_AT=restore-writing $NV restore . s1 2>&1 & sleep 1; echo the-writers-edit > g; wait)");
+  assert_eq!(ok(&dir, "cat f"), "old", "{code} {said}");
+  let kept = said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).map(|id| id.trim_end_matches('.').to_string());
+  let kept = kept.unwrap_or_else(|| panic!("the edit is kept, and said: {said}"));
+  let to = dir.parent().unwrap().join("restore-resumed-saved-kept");
+  let _ = std::fs::remove_dir_all(&to);
+  ok(&dir, &format!("$NV checkout .nv/store {kept} {} >/dev/null", to.display()));
+  assert_eq!(std::fs::read_to_string(to.join("g")).unwrap_or_default(), "the-writers-edit\n", "{said}");
+  let _ = std::fs::remove_dir_all(&to);
+  if permissions_bind() {
+    let dir = workspace("restore-unreadable-while-writing");
+    ok(&dir, "echo old > u && $NV mark . s1 >/dev/null && echo new > u && $NV mark . s2 >/dev/null");
+    let (code, said) =
+      code_of(&dir, "(NV_PAUSE_AT=restore-writing $NV restore . s1 2>&1 & sleep 1; echo the-writers-edit > u; chmod 000 u; wait)");
+    ok(&dir, "chmod 644 u");
+    assert_eq!(ok(&dir, "cat u"), "the-writers-edit", "{code} {said}");
+    assert!(said.contains("may not be read"), "{said}");
+  }
+}
+
+/// Fifty-seventh round: with no Git beside it, `nv git switch`, `checkout` and `merge` wrote the
+/// other branch's version over a tracked file edited and then made unreadable: left out of the
+/// look, it was taken for unchanged. Git goes by what the file system says of it, and refuses.
+#[test]
+fn a_switch_does_not_write_over_an_unreadable_edit() {
+  if !permissions_bind() {
+    return;
+  }
+  for (command, code) in [("switch other", 1), ("checkout other", 1), ("merge other", 2)] {
+    let dir = fresh(&format!("switch-over-unreadable-{}", command.split(' ').next().unwrap()));
+    ok(
+      &dir,
+      "$NV git init -q -b main . && echo u1 > u && echo k > k && $NV git add -A && $NV git commit -qm c1 && $NV git branch other \
+       && $NV git switch -q other && echo u-other > u && $NV git commit -qam other && $NV git switch -q main",
+    );
+    if command.starts_with("merge") {
+      ok(&dir, "echo k2 > k && $NV git commit -qam main2");
+    }
+    let (got, said) = code_of(&dir, &format!("echo the-edit > u; chmod 000 u; $NV git {command} 2>&1"));
+    ok(&dir, "chmod 644 u");
+    assert_eq!(ok(&dir, "cat u"), "the-edit", "{command}: {said}");
+    assert_eq!(got, code, "{command}: {said}");
+  }
+}
+
+/// Fifty-seventh round: while a `nv git reset --hard` was cut short, its files half the commit
+/// left and half the one gone to, `nv rebuild` made the commits again and `nv fork` copied the
+/// half-written files, and a push sent the commit the reset had left. The snapshot said nothing is
+/// recorded until the move is finished; nothing is made, copied or sent either.
+#[test]
+fn nothing_goes_on_while_a_move_is_cut_short() {
+  let dir = workspace("move-cut-short-then-rebuild");
+  ok(&dir, "echo a2 > a.txt && echo b2 > b.txt && $NV git commit -qam c1");
+  code_of(&dir, "NV_DIE_AT=git-move-file $NV git reset -q --hard HEAD~1");
+  assert!(dir.join(".nv/git-moving").exists(), "cut short");
+  let id = ok(&dir, "$NV git rev-parse HEAD@{1} 2>/dev/null || $NV git log -1 --format=%H");
+  let (code, said) = code_of(&dir, &format!("$NV rebuild . {id} renamed"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short"), "{said}");
+  let fork = dir.parent().unwrap().join("move-cut-short-fork");
+  let _ = std::fs::remove_dir_all(&fork);
+  let (code, said) = code_of(&dir, &format!("$NV fork . {}", fork.display()));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("cut short") && !fork.exists(), "{said}");
 }

@@ -999,6 +999,9 @@ export class Repo extends DurableObject<Env> {
       return { mode: said.mode, id: Uint8Array.from(said.id.match(/../g)!.map((b) => parseInt(b, 16))) };
     };
     const plan: UnionPlan = { tip: hex(new Uint8Array(at.tip)), tipSeq: at.seq, paths: [], attributes: [], contents: [] };
+    // Each commit's changes by path, looked up once each (fifty-seventh round: a scan of every
+    // commit's changes for every path held the server for the square of the paths, 20 s for 1,000).
+    const byPath = commits.map((c) => new Map(c.changes.map((x) => [decoder.decode(x.path), x])));
     const wanted: Uint8Array[] = [];
     const dirs = new Set<string>();
     for (const path of clash) {
@@ -1018,7 +1021,7 @@ export class Repo extends DurableObject<Env> {
       // thirteenth round: 8 of 1,100 union pushes were refused for it). Only where the ref's
       // history says it was not there, or is silent, which the check above has made sure of.
       const baseEntry = said === null ? null : unhexed(said);
-      const changes = commits.map((c) => c.changes.find((x) => decoder.decode(x.path) === path));
+      const changes = byPath.map((changed) => changed.get(path));
       if (changes.some((c) => c && (!c.entry || c.entry.mode !== theirs.mode))) return { why: `${path} is removed or changes mode` };
       if (baseEntry && baseEntry.mode !== theirs.mode) return { why: `${path} changes mode` };
       plan.paths.push({ path, mode: theirs.mode, base: baseEntry && hex(baseEntry.id), theirs: hex(theirs.id), chain: changes.map((c) => (c?.entry ? hex(c.entry.id) : null)) });
@@ -1042,8 +1045,10 @@ export class Repo extends DurableObject<Env> {
       }
     }
     // Every content read for the merge is one this repository was given.
-    const found = this.where(wanted);
-    if (new Set(found.map((c) => hex(c.id))).size !== new Set(wanted.map(hex)).size) return { why: "a content the merge needs was not sent" };
+    // Each once, however many paths and commits have it.
+    const distinct = [...new Map(wanted.map((id) => [hex(id), id])).values()];
+    const found = this.where(distinct);
+    if (found.length !== distinct.length) return { why: "a content the merge needs was not sent" };
     plan.contents = found;
     return plan;
   }

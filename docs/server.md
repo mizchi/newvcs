@@ -253,7 +253,10 @@ before:
   not merged here, nor a push whose paths come to more than 32,768 lines
   (each path's largest side, once for each commit that changes it): the
   push is refused and its writer's sync merges it, so that no push holds
-  the server for longer than a moment. Where pushes
+  the server for longer than a moment. What a merge costs follows its
+  paths and commits: it reads each content it needs once, those of a pack
+  a span at a time (a push of 1,000 union paths merged in 0.6 s on the
+  local workerd server, 3 commits of them in 0.8 s). Where pushes
   arrive at once, a merge made on a tip that moved is made again, up to
   sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its

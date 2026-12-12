@@ -1789,15 +1789,24 @@ pub fn import_tips(store: &mut Store, repo: &Path, revs: &[&str], limit: Option<
         tree = git_tree_of(store, root, &mut memo, &mut |_, _| Ok(()))?;
       }
     }
+    // A tree Git holds and would not write today (a name twice, names out of order, a mode with a
+    // zero before it) has an id no tree of nv's gives back: taken in, the commit would have a Git
+    // id nothing derives again, and `nv verify` and every export would fail for good (fifty-seventh
+    // round). Not stored: it is a commit nv cannot take in, and stood on.
+    if tree != tree_oid {
+      return Err(format!(
+        "{CANNOT_TAKE_IN}{hash}: its tree {} is not one Git writes (a name twice, names out of order, or a mode written another way), and nv's tree for it would be {}",
+        hex(&tree_oid),
+        hex(&tree)
+      ));
+    }
+    if git_hash("commit", &git_commit_bytes(&tree, &parent_oids, rest)) != commit_oid {
+      return Err(format!("{CANNOT_TAKE_IN}{hash}: its commit object is not one nv can give back"));
+    }
     let id = Commit { parents, rest: rest.to_vec(), changes }.store(store)?;
     store.set_root(id, root)?;
     store.map_git(Kind::Commit, id, commit_oid)?;
     done.commits += 1;
-    if tree != tree_oid {
-      done.mismatches.push(format!("{hash}: tree {} instead of {}", hex(&tree), hex(&tree_oid)));
-    } else if git_hash("commit", &git_commit_bytes(&tree, &parent_oids, rest)) != commit_oid {
-      done.mismatches.push(format!("{hash}: commit object differs"));
-    }
   }
   // A history's worth of new objects is worth a new index of them at once; a few commits' worth is not.
   if done.commits + done.blobs >= 4096 {

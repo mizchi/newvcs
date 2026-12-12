@@ -116,7 +116,15 @@ and a link a writer made where a directory stood, while a restore ran, was taken
 in no state. It found edits beside Git that a commit left out (one that kept the size and the
 second, one outside a sparse definition), a name that is not UTF-8 committed and then refused by
 every push, and on the server a promotion of any length and a push whose cost followed the depth
-of its paths. All are fixed, and the fifty-sixth is not counted as clean.
+of its paths. All are fixed, and the fifty-sixth is not counted as clean. The fifty-seventh lost
+work between writers: a checkout of the same store that switched to a branch the other had moved
+took the other's commits for its own and its push took back what the ref had on them; and a push
+not heard back from, then made again, undid the one that had landed. It lost work under a writer
+saving while nv wrote: a restore finishing one cut short, and a sync, wrote over a file saved
+or made unreadable meanwhile. It found an amend of a pushed commit below the tip, pushes during
+a move cut short, and beside Git, edits a commit took from Git's index where Git was told to
+trust it; and on the server, a union merge whose cost was the square of its paths. All are fixed
+but a message that names less than it took back, and the fifty-seventh is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
@@ -128,7 +136,9 @@ Inside the range, the last random testers ran, among others:
   688 seeds, about 506,000 commands, with commands paused for a writer to act (the fifty-sixth);
 - many writers on one server: about 59 seeds, 153,000 commands, 3,417 kills and 19,755 pushes,
   with amends, soft resets, declarations and provenance (the fifty-fifth round), and 177 seeds,
-  175,500 commands, 5,441 kills and 16,990 pushes landed (the fifty-sixth);
+  175,500 commands, 5,441 kills and 16,990 pushes landed (the fifty-sixth), and 272 seeds and
+  21 runs of writers at once, about 213,000 commands, 2,730 kills and 16,023 pushes landed (the
+  fifty-seventh);
 - the server given its address alone: about 200,000 requests to 160 repositories, against a
   model of each (the promotion of candidates included).
 
