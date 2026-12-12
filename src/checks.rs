@@ -379,9 +379,10 @@ pub fn run_in(dir: &Path, logs: &Path, state: &str, config: &Config) -> Result<V
       // round: `NV_ADMIN` reached the candidate's code), its configuration, its temporary files.
       // What runs is given where to find programs, the language, and its own home.
       .env_clear()
-      .envs(std::env::vars_os().filter(|(name, _)| {
-        name.to_str().is_some_and(|name| matches!(name, "PATH" | "LANG" | "TZ" | "TERM") || name.starts_with("LC_"))
-      }))
+      .envs(
+        std::env::vars_os()
+          .filter(|(name, _)| name.to_str().is_some_and(|name| matches!(name, "PATH" | "LANG" | "TZ" | "TERM") || name.starts_with("LC_"))),
+      )
       .env("NV_STATE", state)
       .env("HOME", &home)
       .env("XDG_CONFIG_HOME", home.join(".config"))
