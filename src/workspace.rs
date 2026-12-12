@@ -4798,6 +4798,12 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
 /// every push until it was undone by hand). Only the directories a change gives a new name are
 /// looked in: a commit that changes files already there looks in none.
 fn refuse_folded_twins(store: &mut Store, from: Option<Id>, to: Option<Id>, changes: &[Change]) -> Result<()> {
+  // A name that is not UTF-8 is recorded, so that going back gives it back, and is not committed:
+  // the server refuses a commit that has one (fifty-sixth round: committed, every push after it
+  // was refused until the commit was made again by hand).
+  if let Some((path, _)) = changes.iter().find(|(path, entry)| entry.is_some() && std::str::from_utf8(path).is_err()) {
+    return Err(not_utf8_refusal(path, "commit"));
+  }
   let mut dirs: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
   for (path, entry) in changes {
     if entry.is_none() {
@@ -4837,6 +4843,13 @@ fn refuse_folded_twins(store: &mut Store, from: Option<Id>, to: Option<Id>, chan
   Ok(())
 }
 
+fn not_utf8_refusal(path: &[u8], what: &str) -> String {
+  format!(
+    "{} is a name that is not UTF-8: the server refuses a commit that has it. It is recorded (`nv mark`, `nv restore` give it back); rename it, then {what}. Nothing was committed.",
+    String::from_utf8_lossy(&crate::gitcli::quoted(path, false))
+  )
+}
+
 fn folded_refusal(a: &[u8], b: &[u8], what: &str) -> String {
   format!(
     "`{}` and `{}` are names a file system that does not tell case or composed characters apart (macOS, Windows) takes for one: a commit that has both cannot be checked out there, and the server refuses it. Rename or remove one of them, then {what}. Nothing was committed.",
@@ -4855,6 +4868,9 @@ pub fn refuse_folded_in_set(store: &mut Store, path: &[u8], id: Id, what: &str) 
   }
   if let Some((a, b)) = crate::manifest::folded_twins(store, id, path)? {
     return Err(folded_refusal(&a, &b, what));
+  }
+  if let Some(name) = crate::manifest::not_utf8_within(store, id, path)? {
+    return Err(not_utf8_refusal(&name, what));
   }
   if std::fs::create_dir_all(store.dir.join("trees")).is_ok() {
     let _ = std::fs::write(&noted, b"");
@@ -5796,6 +5812,37 @@ fn restore_noted(
   going: Going,
   stand_on: Option<Id>,
 ) -> Result<Restored> {
+  let undoing_sync = matches!(going, Going::Undo(_));
+  restore_noted_as(store, ws, target, author, look, going, stand_on).map_err(|e| {
+    // Failed once its note was written (a full disk, an I/O error): files may be the state's and
+    // others as they were, and a bare error reads as a refusal that did nothing (fifty-sixth
+    // round). Said, with how it is finished and which state has what was on disk.
+    let note = if undoing_sync { undoing(ws) } else { restoring(ws) };
+    let Ok(text) = std::fs::read_to_string(&note) else { return e };
+    if e.contains("was cut short") {
+      return e;
+    }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    let kept = fields.get(2).filter(|id| id.len() == 64).map(|id| format!(" What was on disk before it is kept as {id}.")).unwrap_or_default();
+    let finish = if undoing_sync {
+      "`nv restore <dir> before-sync` finishes it".to_string()
+    } else {
+      format!("`nv restore <dir> {}` finishes it", &hex(&target)[..12])
+    };
+    format!("{e}\nThe restore was cut short while it was writing files here: some may be the state's and others as they were. Once what stopped it is put right, {finish}.{kept}")
+  })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_noted_as(
+  store: &mut Store,
+  ws: &mut Workspace,
+  target: Id,
+  author: &str,
+  look: Look,
+  going: Going,
+  stand_on: Option<Id>,
+) -> Result<Restored> {
   let (undo, aside) = match going {
     Going::Undo(note) => (Some(note), false),
     Going::Aside => (None, true),
@@ -6192,12 +6239,61 @@ fn restore_noted(
   // Each file is looked at once more just before it is written over or removed: one saved since the
   // files were recorded is kept, on top of what was kept, before it goes (twenty-third round: an
   // edit made while a restore ran was written over, and was in no state).
+  let mut links_kept: Vec<Vec<u8>> = Vec::new();
   for (path, entry) in removals_first(changes) {
-    if !resuming && let Some(saved) = saved_since_looked(store, ws, &index, &path, &mut eols)? {
+    // Something no file system copies as a file, made at the path since the files were looked at
+    // (a named pipe, a socket, a device): nothing nv tracks, so nothing it may write over or
+    // remove, as a restore that finds one before it begins refuses (fifty-sixth round: one made
+    // while the restore ran was taken away).
+    if !resuming
+      && link_on_the_way(&ws.root, &path).is_none()
+      && std::fs::symlink_metadata(ws.root.join(to_path(&path)))
+        .is_ok_and(|meta| !meta.is_file() && !meta.is_dir() && !meta.file_type().is_symlink())
+    {
+      let said = format!(
+        "{} (made a named pipe, socket or device while the restore ran: nothing nv tracks, so nothing it may write over or remove)",
+        String::from_utf8_lossy(&path)
+      );
+      match entry {
+        Some(entry) => {
+          placed.add(path.clone(), Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+          unwritten.push(said);
+        }
+        None => {
+          index.remove(&path);
+          stuck.push(said);
+        }
+      }
+      left_as_was.push(path.clone());
+      ways.forget();
+      continue;
+    }
+    // A link made where one of the path's directories stood, since the files were looked at, makes
+    // way for the directory: kept first, as a file saved since is (fifty-sixth round: it was taken
+    // away and was in no state).
+    let mut saved = None;
+    if !resuming && let Some(link) = link_on_the_way(&ws.root, &path) {
+      let rel = link.strip_prefix(&ws.root).unwrap_or(&link).as_os_str().as_bytes().to_vec();
+      if !links_kept.contains(&rel) {
+        links_kept.push(rel.clone());
+        if let Ok(meta) = std::fs::symlink_metadata(&link)
+          && let Ok((mode, bytes)) = read_content(&link, &meta)
+        {
+          let id = object_id(Kind::Blob, &bytes);
+          let known = index.get(&rel).map(|known| known.entry);
+          if known.is_none_or(|known| known.mode != mode || known.id != id) {
+            saved = Some((rel, Entry { mode, id: store.put(Kind::Blob, &bytes, known.map(|known| known.id))? }));
+          }
+        }
+      }
+    } else if !resuming && let Some(found) = saved_since_looked(store, ws, &index, &path, &mut eols)? {
+      saved = Some((path.clone(), found));
+    }
+    if let Some((at, saved)) = saved {
       // Named before it is written over: a kill after leaves it kept, and said.
       let on = done.kept.or(went_from).or(ws.head);
       let rest = rest_of(author, "what was on disk, saved while a restore was writing, before the restore wrote over it");
-      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(path.clone(), Some(saved))] }.store(store)?;
+      let id = Commit { parents: on.into_iter().collect(), rest, changes: vec![(at, Some(saved))] }.store(store)?;
       root_of(store, &id)?;
       store.durable()?;
       ws.log("snapshot", &id)?;

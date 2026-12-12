@@ -494,14 +494,17 @@ in `nv team` (after the list).
   pinned again.
 - **Pin**: `POST /<o>/<r>/pin/main?from=dev&commit=<id>&expect=<id>&policy=<id>`,
   by a supervisor. Refused (409) unless the policy is approved, `main` is
-  at `expect`, and `commit` is on `dev` past `expect`. The answer is the
-  candidate's number. A later push to `dev` is not this candidate.
+  at `expect`, and `commit` is on `dev` past `expect`, at most 4,096
+  commits past it (413 past that: what a push may take; pin one nearer
+  first). The answer is the candidate's number. A later push to `dev` is
+  not this candidate.
 - **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
   by a checker. Under the candidate's own policy, approved, on a
   candidate that is not stale and was not promoted, or refused (409); an
   attempt is recorded once, with who recorded it, and recorded again only
-  as it was (also once the candidate was promoted, so that a check whose
-  answer was lost can be asked again). A check that never finished
+  as it was (also once the candidate was promoted, or its policy retired,
+  so that a check whose answer was lost can be asked again: fifty-sixth
+  round, it was refused as stale once the policy was). A check that never finished
   records nothing. A promoted candidate takes no new check, whatever
   became of its policy (fifty-third round: one promoted before its policy
   was retired took checks again once the policy was approved again).
@@ -510,7 +513,9 @@ in `nv team` (after the list).
   passed, under its policy, by a key that may still check; the policy is
   still approved; `main` is at the tip the candidate expects; and the
   commits of `dev` from there to the candidate are a line, each on the
-  one before. Then `main` takes those commits as they are, ending at the
+  one before, no more of them, nor of their paths and path parts, than a
+  push may have (413, fifty-sixth round: a promotion read a chain of any
+  length in one step). Then `main` takes those commits as they are, ending at the
   candidate's exact id, and a `promoted` event is appended. Anything else
   is refused (409) with `main` where it was. Two promotions from the same
   tip advance it once: the second finds `main` moved. A promotion asked
@@ -613,7 +618,8 @@ nv team follow ./w w                     # a worker: the events since its cursor
   `.gitmodules` or `.gitattributes` as a directory on its way. A ref a push
   could not start (`MAIN` beside `main`, `main/x`) takes no declaration. At
   most 256 paths. The server takes a time in seconds, from one second to a
-  day (`ttl`); `nv team scope` takes minutes, from one to 1,440.
+  day (`ttl`), 1,800 seconds where none is given; `nv team scope` takes
+  minutes, from one to 1,440.
 - A declaration holds for its time after its holder last declared or pushed
   to the ref: a push by its label keeps it. Past that it lapses, with a
   `lapsed` event, at the next write to the ref's declarations or the next
@@ -642,7 +648,10 @@ nv team follow ./w w                     # a worker: the events since its cursor
   was dropped, the commit as it was sent, so that the signature can be
   checked against what it was made over. `GET /<o>/<r>/provenance/<id>`
   (`nv team provenance <url> <id>`) answers for either id; a commit that
-  landed as it was sent has nothing to answer (404). The client holds the
+  landed as it was sent has nothing to answer (404). A commit sent to two
+  refs and put on a newer tip on each is known by its id as both:
+  `landings` lists every one, and `nv team provenance` names the others
+  (fifty-sixth round: it gave one and said nothing of the other). The client holds the
   answer to the id it asked of, and the kept commit to the id it is said to
   have. Only a commit that landed as another is written down, and only one
   that lost a signature keeps its bytes twice; a commit that lands as sent
@@ -1079,7 +1088,9 @@ What the fifteenth round's server reviewer asked to have written down:
   anything else is refused (400), where before any value but 1 was 0.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
-  where no key has that label. A request it began whose body was still
+  where no key has that label. What its label declared it works on goes
+  with it, with a `released` event for each ref (fifty-sixth round: the
+  declarations held others out until they lapsed). A request it began whose body was still
   coming is asked about its key again once the body has come, and refused
   (403) before anything is made of it (twentieth round: a push begun
   before the key was taken back landed after). The question is asked

@@ -51,6 +51,16 @@
 - [ ] `git rm --cached` of a file that a rule also ignores: `nv status` and the states nv
   records said different things of it (beside Git, minor).
 
+## From the fifty-sixth round
+
+- [ ] Server, minor: `say` to a label no key has is taken; a `say` body that is not UTF-8 is
+  answered in the runtime's words; an `events` cursor past the end is answered 200 with
+  nothing; `DELETE` of a declaration on a ref no push can start answers 204; a pin to a ref
+  with no `promoted` rule is not documented; a body sent to an operation that takes none is
+  read and passed over; a carriage return in a declared path is taken.
+- [ ] The Cost table says what a push costs per path; it is per part of a path too (a million at
+  most), measured on node only.
+
 ## From the fifty-fifth round
 
 - [ ] Seen once, not made again by probes of killed settling commits at many delays (seed 41 of

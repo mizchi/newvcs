@@ -3490,6 +3490,67 @@ fn a_restore_killed_after_keeping_an_edit_made_while_it_wrote_names_what_it_kept
   assert_eq!(shown, "late", "the state the restore says it kept has the edit: {said}");
 }
 
+/// Fifty-sixth round: a link a writer made where a directory of the tree stood, while a restore
+/// was between looking and writing, made way for the files the restore wrote below it, and was in
+/// no state. A named pipe made at a path the restore writes or removes was taken away too, though
+/// one there before the restore began is refused. The link is kept before it makes way; the pipe
+/// is left as it is, and named.
+#[test]
+fn what_a_writer_makes_on_the_way_while_a_restore_runs_is_kept_or_left() {
+  use std::os::unix::fs::FileTypeExt;
+  for (n, before) in ["echo new > e/x.txt", "rm -r e"].iter().enumerate() {
+    let dir = workspace(&format!("restore-link-made-{n}"));
+    let elsewhere = dir.parent().unwrap().join(format!("restore-link-elsewhere-{n}"));
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("keep"), "E\n").unwrap();
+    ok(&dir, &format!("mkdir e && echo old > e/x.txt && $NV mark . s1 >/dev/null && {before} && $NV mark . s2 >/dev/null"));
+    let link = format!("rm -rf e && ln -s {} e", elsewhere.display());
+    let (_, said) = code_of(&dir, &format!("(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1 & sleep 1; {link}; wait)"));
+    assert_eq!(std::fs::read_to_string(elsewhere.join("keep")).unwrap(), "E\n", "nothing written beyond the link: {said}");
+    let kept =
+      said.split("kept as ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect(&said).trim_end_matches('.').to_string();
+    let to = dir.parent().unwrap().join(format!("restore-link-kept-{n}"));
+    let _ = std::fs::remove_dir_all(&to);
+    ok(&dir, &format!("$NV checkout .nv/store {kept} {} >/dev/null", to.display()));
+    let target = std::fs::read_link(to.join("e")).map(|t| t.display().to_string()).unwrap_or_default();
+    assert_eq!(target, elsewhere.display().to_string(), "the link is in the state the restore kept: {said}");
+    let _ = std::fs::remove_dir_all(&to);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+  }
+  for (n, before) in
+    ["echo old > p && $NV mark . s1 >/dev/null && echo new > p", "$NV mark . s1 >/dev/null && echo new > p"].iter().enumerate()
+  {
+    let dir = workspace(&format!("restore-pipe-made-{n}"));
+    ok(&dir, &format!("{before} && $NV mark . s2 >/dev/null"));
+    let (code, said) = code_of(&dir, "(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1 & sleep 1; rm p && mkfifo p; wait)");
+    assert!(std::fs::symlink_metadata(dir.join("p")).is_ok_and(|meta| meta.file_type().is_fifo()), "the pipe is left: {said}");
+    assert!(said.contains("p ("), "and named: {code} {said}");
+  }
+}
+
+/// Fifty-sixth round: a restore that ran out of space after it had written some files said only
+/// "No space left on device", as a refusal that had done nothing would. It says that it was cut
+/// short, how it is finished, and which state has what was on disk.
+#[test]
+fn a_restore_that_fails_after_writing_says_it_was_cut_short() {
+  let dir = workspace("restore-fails-part-way");
+  ok(&dir, "echo whole > big && echo small > a.txt && $NV mark . s1 >/dev/null");
+  let was = id_of(&ok(&dir, "rm big && echo edited > a.txt && $NV mark . s2"));
+  // Once it has looked: a pipe where `big` is to be written, which it leaves, and the note of what
+  // it left as it was cannot be written (a directory where the file is stands in for a full disk).
+  let (code, said) = code_of(
+    &dir,
+    "(NV_PAUSE_AT=restore-noted $NV restore . s1 2>&1; echo \"exit $?\") & sleep 1; mkfifo big && rm -f .nv/journal && mkdir .nv/journal; wait",
+  );
+  assert!(!said.contains("exit 0"), "{code} {said}");
+  assert!(said.contains("cut short") && said.contains("nv restore"), "{said}");
+  assert!(said.contains(&was), "names the state that has what was on disk: {said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "small", "it wrote what it could");
+  ok(&dir, "rmdir .nv/journal && rm big && $NV restore . s1 >/dev/null");
+  assert_eq!(ok(&dir, "cat big"), "whole");
+}
+
 /// Twenty-ninth round: a commit whose write of the index's log failed part-way (a full disk,
 /// here a limit on how long a file may grow) left the part it wrote, and the next command
 /// appended after it. Torn after five bytes, the record after it was read as a path nobody had
@@ -4231,6 +4292,26 @@ fn a_name_that_is_not_utf8_in_the_way_is_named_as_it_is() {
   assert_ne!(code, 0, "{said}");
   assert!(said.contains(r#""a/n\377""#), "{said}");
   assert_eq!(ok(&dir, "cat \"a/$(printf 'n\\377')\""), "mine");
+}
+
+/// Fifty-sixth round: a file whose name is not UTF-8 was committed, and the server refused every
+/// push of the commit, and of each after it, until it was made again by hand. It is recorded, so
+/// that going back loses nothing, and not committed; renamed, it is.
+#[test]
+fn a_name_that_is_not_utf8_is_recorded_and_not_committed() {
+  let dir = workspace("not-utf8-commit");
+  ok(&dir, "printf 'x\\n' > \"d/caf$(printf '\\351')\"");
+  let state = id_of(&ok(&dir, "$NV mark . kept"));
+  let (code, said) = code_of(&dir, "$NV commit . latin");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains(r#""d/caf\351""#) && said.contains("not UTF-8") && said.contains("Nothing was committed"), "{said}");
+  assert!(ok(&dir, "$NV git log --format=%s").starts_with("base"), "nothing committed");
+  let (_, refused) = code_of(&dir, "$NV git add -A && $NV git commit -q -m latin");
+  assert!(refused.contains("not UTF-8"), "{refused}");
+  ok(&dir, &format!("rm \"d/caf$(printf '\\351')\" && $NV restore . {state} >/dev/null"));
+  assert_eq!(ok(&dir, "cat \"d/caf$(printf '\\351')\""), "x", "the state has it");
+  ok(&dir, "mv \"d/caf$(printf '\\351')\" d/café && $NV commit . renamed");
+  assert!(ok(&dir, "$NV git log --format=%s").starts_with("renamed"));
 }
 
 /// Fifty-second round: a checkout of a store starts on a commit other workspaces have, and that

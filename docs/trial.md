@@ -110,7 +110,13 @@ short twice whose finish took a directory of the state's files for a file gone, 
 commit went out without them; `--tracked` finishes that passed over a directory made a link,
 or an untracked file beside a tracked one of the same name in another case; and on the server,
 declarations that made a push cost what was declared, and a label taken for the server's own.
-All are fixed, and the fifty-fifth is not counted as clean.
+All are fixed, and the fifty-fifth is not counted as clean. The fifty-sixth lost work twice: beside
+Git, what was written in a directory where Git had let go of a file of that name was left out;
+and a link a writer made where a directory stood, while a restore ran, was taken away and was
+in no state. It found edits beside Git that a commit left out (one that kept the size and the
+second, one outside a sparse definition), a name that is not UTF-8 committed and then refused by
+every push, and on the server a promotion of any length and a push whose cost followed the depth
+of its paths. All are fixed, and the fifty-sixth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
@@ -118,9 +124,11 @@ Inside the range, the last random testers ran, among others:
   kills of nv, 302 of Git and 257 of the watcher, and 50,693 comparisons (the fifty-fifth
   round);
 - snapshots, restores, checkouts and forks: 606 seeds, about 438,900 commands, 19,803 kills and
-  23,935 restores, and 606 commits' Git ids checked against Git's;
+  23,935 restores, and 606 commits' Git ids checked against Git's (the fifty-fifth round), and
+  688 seeds, about 506,000 commands, with commands paused for a writer to act (the fifty-sixth);
 - many writers on one server: about 59 seeds, 153,000 commands, 3,417 kills and 19,755 pushes,
-  with amends, soft resets, declarations and provenance;
+  with amends, soft resets, declarations and provenance (the fifty-fifth round), and 177 seeds,
+  175,500 commands, 5,441 kills and 16,990 pushes landed (the fifty-sixth);
 - the server given its address alone: about 200,000 requests to 160 repositories, against a
   model of each (the promotion of candidates included).
 

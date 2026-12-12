@@ -5812,6 +5812,15 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // still what was staged (thirty-first round: nv carried the note of a file added in the second it
   // was written as one not believed, and an attribute changed after the commit made it modified,
   // where Git had it as committed).
+  // A name that is not UTF-8: Git commits it, and the server refuses every push of the commit
+  // and of those after it (fifty-sixth round). Refused, and left staged, as `nv commit` leaves it
+  // recorded.
+  if let Some((path, _)) = changes.iter().find(|(path, entry)| entry.is_some() && std::str::from_utf8(path).is_err()) {
+    return unsupported(format!(
+      "commit` of {}, a name that is not UTF-8: the server refuses a commit that has it",
+      String::from_utf8_lossy(&quoted(path, false))
+    ));
+  }
   let began = workspace::now_nanos();
   let notes = repo.notes();
   let mut eols = None;

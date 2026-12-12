@@ -1310,7 +1310,14 @@
   `cf dev`, a 4-core Linux VM shared with other servers, load 8 to 11):
   - A push changes at most 100,000 paths over all its commits, and a
     commit's header and message are at most 1 MiB; past either the push
-    is refused (413) before anything of it is decoded. Git bounds
+    is refused (413) before anything of it is decoded. Its paths have at
+    most 1,000,000 parts over all its commits (each directory on the way
+    and the file's name), refused (413) the same way: what a push costs
+    to check follows the parts, not the paths (fifty-sixth round, on
+    node, decoding and pushing: 38,000 paths of one part 389 and
+    1,386 ms; 10,000 paths of 400 parts 2,008 and 3,424 ms; 2,500 of
+    400 parts, the bound, 614 and 804 ms). History given a new ref first
+    is split at that bound too. Git bounds
     neither. A workspace whose commits not yet pushed change more paths
     than that, or one commit that does, or a commit with a longer
     message, cannot push them: the server's refusal says so, and nothing
@@ -1423,5 +1430,9 @@
   not known to it until they are made again.
 - `nv team follow` can give an event twice after a kill (never none); the
   event's number tells the two apart.
-- Scope declarations of what a worker is changing, and their expiry, are
-  not there.
+- A name that is not UTF-8 is recorded and given back by `restore`, and
+  not committed: `nv commit` refuses it, and `nv git commit` refuses it as
+  not supported (125), since the server refuses every push of a commit
+  that has one (fifty-sixth round). Beside Git, Git commits it, and the
+  push of that commit is refused; a history imported from Git with such a
+  name cannot be pushed either.

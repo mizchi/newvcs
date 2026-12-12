@@ -6614,3 +6614,64 @@ few minutes; what ran while it was down was set aside and run again on new repos
   a push is sent refuses it as before`.)
 
 Counted towards three clean rounds: not this one. Work was lost between writers inside the range.
+
+## The fifty-sixth round
+
+Kept to the safe range, on c22e836, with the same three random testers and an adversary of the
+server, on a local server. A probe of one tester filled the disk part-way: 37 seeds failed with
+`No space left on device` in that window, and all 37 passed when run again.
+
+- **Beside Git**, against Git in a twin directory: 103 seeds and 21,736 steps, 11,185 nv and
+  7,222 Git commands, 622 kills of nv, 121 of Git and 62 of the watcher, and 15,349 comparisons.
+  - **Work lost inside the range.** Where Git stopped tracking a file and a directory of that
+    name came in its place, `.nv/git-untracked` left out the directory, and what was written in
+    it was in no state. A path Git let go of leaves out that file only
+    (`a_directory_where_git_let_go_of_a_file_is_not_left_out`).
+  - An edit that kept a file's size and its time to the second, made while Git's index called
+    the file clean, was not in the commit nv had Git make: the commit's own index took Git's
+    entry. Such entries are taken from the files (`an_edit_that_keeps_size_and_time_is_committed_beside_git`).
+  - An edit nv recorded to a file outside a sparse checkout's definition was left out of the
+    commit unsaid. It is refused, with the way to commit it with Git
+    (`an_edit_outside_the_sparse_definition_is_not_left_out_unsaid`).
+  - A linked worktree inside the directory was taken for its files; adopting a linked worktree
+    failed without saying why; `nv rebuild` beside Git did half of what it does before it
+    refused (`a_linked_worktree_inside_the_directory_is_not_its_files`,
+    `adopting_a_linked_worktree_says_why_it_is_not_done`,
+    `a_rebuild_beside_git_is_refused_before_anything_is_done`).
+- **Many writers on a local server**, against a model of the lines each writer added: 115 seeds
+  of 400 steps (59,018 commands, 1,429 kills, 6,666 pushes, 3,863 syncs, 3,381 restores) and 62
+  more of about 260 writers in all (116,536 commands, 4,012 kills, 13,197 pushes landed). Nothing
+  was lost inside the range.
+  - A commit sent to two refs and put on a newer tip on each was known by its id as one landing.
+  - A key taken back left its label's declarations holding others out until they lapsed.
+  - The note `nv pending` keeps of a message written on another base was put under the base
+    rather than under the commits it is of
+    (`the_note_of_a_message_written_on_another_base_is_under_the_commit_it_is_of`).
+- **Snapshots, restores, checkouts and forks**, against a model of states: 688 seeds, about
+  506,000 commands, 3,039 of them paused at a moment of their own (`NV_PAUSE_AT`).
+  - **Work lost inside the range.** A link a writer made where a directory of the tree stood,
+    while a restore was between looking and writing, made way for the files the restore wrote
+    beneath it and was in no state; a named pipe made then at a path it wrote was taken away.
+    The link is kept first, as a file saved since is, and the pipe is left and named
+    (`what_a_writer_makes_on_the_way_while_a_restore_runs_is_kept_or_left`).
+  - A file whose name is not UTF-8 was committed, and the server refused every push after it.
+    It is recorded and not committed (`a_name_that_is_not_utf8_is_recorded_and_not_committed`).
+  - A restore that ran out of space after writing some files said only "No space left on
+    device". It says that it was cut short, how it is finished, and which state has what was
+    on disk (`a_restore_that_fails_after_writing_says_it_was_cut_short`).
+- **The server, given its address and nothing else.**
+  - A promotion read the chain from `main` to the candidate in one step, however long it was,
+    and a pin took a candidate any distance ahead. Both are held to what a push may take.
+  - What a push costs to check followed its paths' parts, not its paths: 10,000 paths of 400
+    parts took 3.4 s. A push has at most a million parts now, and the client splits history at
+    that bound.
+  - A key taken back left its declarations (as above); a check asked again as it was recorded
+    was refused as stale once its policy was retired.
+  - Small ones, written down in `TODO.md`.
+  (`a promotion takes no more than a push may`, `a push has at most a million parts of paths`,
+  `a key taken back lets go of what it declared`, `a check asked again as it was is answered as
+  it was, whatever the policy is now`, `a commit sent to two refs and put on a newer tip on each
+  is known by its id as both landings`.)
+
+Counted towards three clean rounds: not this one. Work was lost beside Git and in a restore,
+inside the range.

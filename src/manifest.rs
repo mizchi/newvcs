@@ -137,6 +137,24 @@ pub fn folded_twins_within(store: &mut Store, root: Id, at: &[u8], longest: usiz
   Ok(None)
 }
 
+/// The first path below `at` in the tree `root` whose name is not UTF-8: Git takes it, and the
+/// server refuses a commit that has it (`pathOk` in `server/src/commit.ts`).
+pub fn not_utf8_within(store: &mut Store, root: Id, at: &[u8]) -> Result<Option<Vec<u8>>> {
+  let mut todo = vec![(at.to_vec(), root)];
+  while let Some((dir, id)) = todo.pop() {
+    for (name, entry) in load(store, &id)? {
+      let path = if dir.is_empty() { name.clone() } else { [dir.as_slice(), b"/", name.as_slice()].concat() };
+      if std::str::from_utf8(&name).is_err() {
+        return Ok(Some(path));
+      }
+      if entry.is_dir() {
+        todo.push((path, entry.id));
+      }
+    }
+  }
+  Ok(None)
+}
+
 /// Whether one name, an entry of a directory, may be in a tree: not empty, not `.` or `..`,
 /// no `/` and no NUL in it, and not a name a file system takes for `.git` or `.nv`. Those are
 /// what a checkout would write into Git's directory or nv's own through, from a tree that came
