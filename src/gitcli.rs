@@ -5200,8 +5200,15 @@ fn made_elsewhere(repo: &mut Repo, tip: Id) -> Res<Vec<String>> {
   if repo.ws.remote.is_none() || Some(tip) == repo.ws.base {
     return Ok(Vec::new());
   }
+  // In a fork, the commits its parent made before the fork are the parent's: none of them is on
+  // the fork's line and not pushed (a fork of such a line is outside the safe range), so one
+  // that a move would make so is one the parent kept on another branch, set aside or reset away
+  // (sixty-second round: the fork went to it, and its amend put back what the parent took off
+  // the ref).
+  let operations = repo.ws.operations();
+  let forked_at = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
   let made: std::collections::HashSet<String> =
-    repo.ws.operations().into_iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id).collect();
+    operations[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.clone()).collect();
   Ok(
     workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
       .into_iter()

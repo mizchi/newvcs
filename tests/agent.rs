@@ -4608,6 +4608,33 @@ fn a_save_swapped_out_by_a_restore_that_stopped_is_not_removed() {
   assert!(said.lines().last().is_some_and(|l| l.contains(".nv/aside/")), "the save is not under .nv/aside: {said}");
 }
 
+/// Sixty-second round: what a stopped command took out of a path went to `.nv/aside` under its
+/// process's number, and a later one of the same number (the numbers come round) renamed its own
+/// over it. Each is kept under a name of its own.
+#[test]
+fn what_is_kept_aside_is_not_written_over_by_a_later_process_of_the_same_number() {
+  let dir = workspace("aside-same-number");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null && $NV mark . two >/dev/null");
+  let said = ok(
+    &dir,
+    "for w in FIRST SECOND; do mkdir -p .nv/writing/4000000-0 && echo $w > .nv/writing/4000000-0/s0 && NV_NO_WATCH=1 $NV restore . base >/dev/null 2>&1 && NV_NO_WATCH=1 $NV restore . two >/dev/null 2>&1; done; cat .nv/aside/* | sort | tr '\\n' ' '",
+  );
+  assert_eq!(said.trim(), "FIRST SECOND", "{said}");
+}
+
+/// Sixty-second round: where what a stopped command took out of a path could not be moved to
+/// `.nv/aside` (no inode left, say), the sweep removed it with the rest. It is left where it is.
+#[test]
+fn what_cannot_be_moved_aside_is_not_swept_away() {
+  let dir = workspace("aside-cannot-move");
+  ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let said = ok(
+    &dir,
+    "mkdir -p .nv/writing/4000000-0 && echo SAVED > .nv/writing/4000000-0/s0 && echo in-the-way > .nv/aside && NV_NO_WATCH=1 $NV restore . base >/dev/null 2>&1; grep -rl SAVED .nv | wc -l",
+  );
+  assert_eq!(said.trim(), "1", "the save was removed: {said}");
+}
+
 /// Sixty-first round: a pipe put at the path while a restore wrote there was swapped out, and the
 /// restore opened it to read it, and waited for ever holding the workspace. It is not opened: it is
 /// moved aside, as it was, and the restore goes on.

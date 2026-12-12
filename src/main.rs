@@ -600,15 +600,27 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
         return Ok(());
       }
       let Ok(ws) = Workspace::open(Path::new(dir)) else { return Ok(()) };
+      fork_outside_the_safe_range(&ws)
+    }
+    _ => Ok(()),
+  }
+}
+
+/// A fork of this workspace, as it is, is outside the safe range: asked before the fork, and
+/// again once the fork holds the workspace (sixty-second round: a commit made in between went
+/// with the fork).
+fn fork_outside_the_safe_range(ws: &Workspace) -> Result<()> {
+  {
+    {
       // Beside Git, a commit Git made that nv has not taken in is one not pushed all the same, and
       // nothing has counted it yet (fifty-ninth round: a fork right after `git commit` went ahead).
-      if newvcs::colocated::shared(&ws.root) && newvcs::colocated::moved_said(&ws, "").is_some() {
+      if newvcs::colocated::shared(&ws.root) && newvcs::colocated::moved_said(ws, "").is_some() {
         return newvcs::safe::refuse(
           "a fork of a workspace whose Git has moved since nv last looked: what it moved to may be commits not pushed (`nv reconcile <dir>` takes the move in, and the fork is then counted as any other)",
         );
       }
       let mut store = Store::open(&ws.store)?;
-      let pending = workspace::pending(&mut store, &ws)?.len();
+      let pending = workspace::pending(&mut store, ws)?.len();
       if pending > 0 {
         return newvcs::safe::refuse(&format!(
           "a fork of a workspace with {} not pushed (push them first, then fork)",
@@ -617,7 +629,6 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
       }
       Ok(())
     }
-    _ => Ok(()),
   }
 }
 
@@ -2195,7 +2206,8 @@ fn run(args: &[String]) -> Result<()> {
     }
     "fork" => {
       let watched = newvcs::watch::expected(Path::new(arg(1)?));
-      workspace::fork(Path::new(arg(1)?), Path::new(arg(2)?))?;
+      let safe = newvcs::safe::on()?;
+      workspace::fork_checked(Path::new(arg(1)?), Path::new(arg(2)?), &|ws| if safe { fork_outside_the_safe_range(ws) } else { Ok(()) })?;
       println!("forked in {:.0} ms", ms(started));
       // The watcher is the workspace's, not the fork's: said, since with none a command given
       // `--recorded` takes only what was reported (twenty-seventh round).

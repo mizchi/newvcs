@@ -12,6 +12,17 @@
 - [ ] Beside Git, `git mv` of a file while a sync wrote is said to be a save made meanwhile.
   After a `git switch` during a sync, a commit on that branch and a switch back, `nv status`
   shows the ref's files as modified until the next sync.
+- [ ] Many writers: forks are refused where the workspace has commits not pushed, and the
+  parent's commits are not the fork's to go to; a `nv checkout` of a store at a branch that
+  holds another workspace's commits not pushed is not, and its `reset --soft` and commit can put
+  back what the other took off the ref (Git does the same).
+- [ ] A fork fails for good where `.nv/aside` holds a file nv may not read, which nv itself moved
+  there. A directory exchanged back removes the empty directories it looked through before it
+  found a file. A file taken out by a killed command and already kept as a state is said to be
+  not yet kept.
+- [ ] Not reproduced: an edit in place that puts back a file's size and time in the microseconds
+  between a restore's last look and its exchange is taken as unchanged (`same_but_renamed` does
+  not look at the change time).
 - [ ] Not reproduced: `nv hook claude` taking about 7 s, and `before-sync` without a write the
   hook had reported, in two seeds of the beside-Git tester; and twelve of its runs in which nv
   and the twin did not agree in the end, not looked into.

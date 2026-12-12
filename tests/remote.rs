@@ -6760,6 +6760,34 @@ fn a_fork_does_not_go_back_below_what_its_parent_pushed() {
   }
 }
 
+/// A commit the parent made and did not push, kept on another branch, set aside or reset away,
+/// is not the fork's: gone to in the fork, it would be the work of both, and either could make
+/// it again over what the other pushed since (sixty-second round: the fork went ahead, as only
+/// the branch the parent was on was counted, and the fork's amend of the commit put back a line
+/// the parent had removed on the ref).
+#[test]
+fn a_fork_does_not_take_the_parents_commits_not_pushed_for_its_own() {
+  for how in ["branch", "reset", "set-aside"] {
+    let Some((root, url)) = shared_file(&format!("fork-unpushed-{how}")) else { return };
+    let away = match how {
+      "branch" => {
+        "$NV git switch -q -c t && echo LT >> a.txt && $NV git commit -qam X && $NV git rev-parse HEAD > ../x && $NV git switch -q main"
+      }
+      "reset" => "echo LT >> a.txt && $NV git commit -qam X && $NV git rev-parse HEAD > ../x && $NV git reset -q --hard HEAD~1",
+      _ => "echo LT >> a.txt && $NV commit . X >/dev/null && $NV git rev-parse HEAD > ../x && $NV restore . pushed >/dev/null",
+    };
+    let go = if how == "branch" { "$NV git switch t" } else { "$NV git reset --hard $(cat ../x)" };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && {away} && cd .. && NV_SAFE=1 $NV fork p f >/dev/null && cd f && {go} 2>&1; echo go=$?; grep -c LT a.txt"
+      ),
+    );
+    assert_eq!(code, 1, "{how}: {said}");
+    assert!(said.contains("did not make") && !said.contains("go=0"), "{how}: the fork took the parent's commit for its own: {said}");
+  }
+}
+
 /// Beside Git, an edit of a file Git is told to leave as it is (`assume-unchanged`,
 /// `skip-worktree`) is one Git does not see and nv does not commit. A sync over it where the ref
 /// changed the file is refused, as `git pull` refuses it; a push that lands and catches up keeps

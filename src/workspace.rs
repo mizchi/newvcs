@@ -1152,13 +1152,26 @@ pub(crate) fn swapping<T>(place: impl FnOnce() -> Result<T>) -> (Result<T>, Vec<
 /// directory with something in it is never set aside: swapped back, and refused as a rename
 /// over it is.
 fn swap_into(temp: &Path, dest: &Path) -> std::io::Result<()> {
+  use std::os::unix::fs::MetadataExt;
+  let ours = std::fs::symlink_metadata(temp).ok().map(|meta| (meta.dev(), meta.ino()));
   for _ in 0..8 {
     match exchange(temp, dest) {
       Ok(()) => {
         let out = std::fs::symlink_metadata(temp);
         if out.as_ref().is_ok_and(|meta| meta.is_dir()) && !remove_empty_dirs(temp) {
           let back = exchange(temp, dest);
-          let _ = std::fs::remove_file(temp);
+          // What comes back is the file written here, unless a writer renamed theirs over the path
+          // in between: that one stays where it is, under a name the next command moves to
+          // `.nv/aside` (sixty-second round: it was removed as the file written here).
+          let came_back = std::fs::symlink_metadata(temp).ok().map(|meta| (meta.dev(), meta.ino()));
+          if came_back.is_some() && came_back == ours {
+            let _ = std::fs::remove_file(temp);
+          } else if came_back.is_some() {
+            // Out of the way of the caller, which removes what it wrote when the write fails.
+            let mut kept = temp.as_os_str().to_os_string();
+            kept.push("-back");
+            let _ = rename_new(temp, Path::new(&kept));
+          }
           back?;
           return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
@@ -1262,7 +1275,27 @@ pub(crate) fn unplace_setting_aside(root: &Path, path: &[u8]) -> (bool, Option<P
   if std::fs::rename(&dest, &aside).is_err() {
     return (unplace(root, path), None);
   }
-  (unplace_as(root, path, true), Some(aside))
+  // The file is out of the path: what stands there now a writer put there since, and it stays
+  // (sixty-second round: it was removed as the file, and was in no state). Only the directories
+  // left empty go.
+  (unplace_dirs(root, path), Some(aside))
+}
+
+/// The directories a file removed from `path` left empty, removed as `unplace` removes them: the
+/// file itself is not touched.
+fn unplace_dirs(root: &Path, path: &[u8]) -> bool {
+  let dest = root.join(to_path(path));
+  let standing = std::env::current_dir().ok();
+  let stood_in = |d: &Path| standing.as_ref().is_some_and(|cwd| std::fs::canonicalize(d).is_ok_and(|d| cwd.starts_with(d)));
+  crate::limits::die_at("unplace-file");
+  let mut dir = dest.parent();
+  while let Some(d) = dir.filter(|d| *d != root) {
+    if stood_in(d) || std::fs::remove_dir(d).is_err() {
+      break;
+    }
+    dir = d.parent();
+  }
+  true
 }
 
 /// What was set aside from a path, as it stood: stored and handed back where it is not `looked`
@@ -1307,6 +1340,11 @@ pub(crate) fn set_aside_kept(
         // name the next command keeps whatever the store has, should this one be killed first.
         // Only what a writer put at the path in the window is renamed: one file in a race.
         let kept = Some(Entry { mode, id: store.put(Kind::Blob, &bytes, looked.map(|looked| looked.id))? });
+        // In the store's segment before it goes by a name that says so: a small content waits in
+        // memory, and a write that failed after (a full disk) left it nowhere, its file removed
+        // with what was looked at (sixty-second round). Failing here, it keeps its name, and the
+        // next command moves it to `.nv/aside`.
+        store.flush()?;
         if let Some(name) = aside.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix(ASIDE_PREFIX)) {
           let pending = aside.with_file_name(format!("{KEPT_PREFIX}{name}"));
           if std::fs::rename(aside, &pending).is_ok() {
@@ -1323,15 +1361,35 @@ pub(crate) fn set_aside_kept(
   Ok(kept)
 }
 
+/// Move `from` into `.nv/aside` (`to`) under `name`, or under `name` and a number where that is
+/// taken: never over what is kept there (sixty-second round: process numbers come round, and a
+/// later process's file of the same name replaced the earlier one's). Where it went.
+fn move_aside(from: &Path, to: &Path, name: &str) -> std::io::Result<PathBuf> {
+  std::fs::create_dir_all(to)?;
+  for n in 0..10_000u32 {
+    let at = if n == 0 { to.join(name) } else { to.join(format!("{name}.{n}")) };
+    match rename_new(from, &at) {
+      Ok(()) => return Ok(at),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(e) if cannot_swap(&e) => {
+        if std::fs::symlink_metadata(&at).is_ok() {
+          continue;
+        }
+        return std::fs::rename(from, &at).map(|()| at);
+      }
+      Err(e) => return Err(e),
+    }
+  }
+  Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+}
+
 /// Move what was taken out of a path and cannot be read to `.nv/aside`, and say where.
 fn keep_unread(aside: &Path) {
   let Some(to) = aside.parent().and_then(aside_dir) else { return };
-  let _ = std::fs::create_dir_all(&to);
   let tag = aside.parent().and_then(|dir| dir.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
   let name = format!("{tag}-{}", aside.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-  let at = to.join(name);
-  match std::fs::rename(aside, &at) {
-    Ok(()) => eprintln!(
+  match move_aside(aside, &to, &name) {
+    Ok(at) => eprintln!(
       "nv: what was put at a path while nv wrote there is no file it can read (a pipe, or one it may not read): it is kept as it was, at {}. Nothing removes it",
       at.display()
     ),
@@ -1391,8 +1449,7 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
         for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
           let name = entry.file_name().to_string_lossy().into_owned();
           let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
-          if owner.is_some_and(process_gone) {
-            rescue_aside(&entry.path());
+          if owner.is_some_and(process_gone) && rescue_aside(&entry.path()) {
             let _ = std::fs::remove_dir_all(entry.path());
           }
         }
@@ -1400,9 +1457,17 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
       // Emptied as it is made: what is in it is from a process that had this number before, or
       // what this thread wrote and put in place. Then nothing is there but what this thread
       // makes, and a name is not asked after before each file (a look for each of 2,000 files).
-      let dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
-      rescue_aside(&dir);
-      let _ = std::fs::remove_dir_all(&dir);
+      let mut dir = writing.join(format!("{pid}-{}", THREAD.with(|t| *t)));
+      if rescue_aside(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+      } else {
+        // What could not be moved stays, and this thread writes beside it.
+        let mut n = 0;
+        while std::fs::symlink_metadata(&dir).is_ok() {
+          n += 1;
+          dir = writing.join(format!("{pid}-{}-{n}", THREAD.with(|t| *t)));
+        }
+      }
       let _ = std::fs::create_dir_all(&dir);
       Some(dir)
     } else {
@@ -1452,8 +1517,13 @@ fn aside_dir(writing_dir: &Path) -> Option<PathBuf> {
 /// and say so: it may be a writer's save and is in no state (sixty-first round: the next command
 /// removed it with the rest of what the stopped one left). A file of this kind not yet swapped
 /// in is the stopped command's own, and moved too: which of the two it is, nothing says.
-fn rescue_aside(dir: &Path) {
-  let Some(to) = aside_dir(dir) else { return };
+/// Whether everything of this kind is out of `dir`: where something could not be moved, `dir` is
+/// not to be removed (sixty-second round: with no inode left to make `.nv/aside`, the sweep
+/// removed what it could not move).
+#[must_use]
+fn rescue_aside(dir: &Path) -> bool {
+  let Some(to) = aside_dir(dir) else { return true };
+  let mut all = true;
   let tag = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
   let mut moved = Vec::new();
   // The store is opened only where something was left.
@@ -1481,10 +1551,16 @@ fn rescue_aside(dir: &Path) {
         continue;
       }
     }
-    let _ = std::fs::create_dir_all(&to);
-    let at = to.join(format!("{tag}-{}", name.to_string_lossy()));
-    if std::fs::rename(entry.path(), &at).is_ok() {
-      moved.push(at);
+    match move_aside(&entry.path(), &to, &format!("{tag}-{}", name.to_string_lossy())) {
+      Ok(at) => moved.push(at),
+      Err(e) => {
+        all = false;
+        eprintln!(
+          "nv: what a command that stopped took out of a path, and may be a writer's, cannot be moved to {}: {e}. It is left at {}",
+          to.display(),
+          entry.path().display()
+        );
+      }
     }
   }
   if !moved.is_empty() {
@@ -1495,6 +1571,7 @@ fn rescue_aside(dir: &Path) {
       moved.iter().filter_map(|at| at.file_name()).map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ")
     );
   }
+  all
 }
 
 /// Whether the process of that number is another than this one and is not there any more: what
@@ -10074,6 +10151,12 @@ fn made_since_looked(ws: &Workspace, to: &Path, since: std::time::SystemTime) ->
 /// A second workspace with everything the first has on disk, tracked or not,
 /// sharing its blocks until either side writes.
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
+  fork_checked(from, to, &|_| Ok(()))
+}
+
+/// `fork`, refused where `check` refuses the workspace as it is once it is held: what was made
+/// there while the fork started is counted (sixty-second round: a commit made then was not).
+pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
     // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
@@ -10134,7 +10217,7 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
   std::fs::create_dir(&beside).map_err(|e| format!("cannot create {}: {e}", beside.display()))?;
   let made = std::fs::write(beside.join(FORKING), format!("a fork of {}\n", from.display()))
     .map_err(|e| format!("cannot write {}: {e}", beside.join(FORKING).display()))
-    .and_then(|()| fork_into(from, &opened, &beside.join("files")))
+    .and_then(|()| fork_into(from, &opened, &beside.join("files"), check))
     .and_then(|()| {
       crate::limits::die_at("fork-made");
       if std::fs::symlink_metadata(to).is_ok() {
@@ -10165,7 +10248,7 @@ fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
 const FORKING: &str = "forking";
 
 /// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
-fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
+fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {
   // The index goes along with the files. It is brought up to date first, with nobody else at the
   // workspace: an edit the index has not seen would otherwise be, in the fork, an edit nobody can see.
   // Where the workspace stands is read with the lock held, as the files are copied: a restore that
@@ -10175,6 +10258,7 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path) -> Result<()> {
     crate::limits::pause_at("fork-opened");
     let _lock = lock(from)?;
     let now = Workspace::open(from)?;
+    check(&now)?;
     // Files half written by a command cut short are neither state: not copied as either. Looked
     // for once the workspace is the fork's: a command still at work is not one cut short
     // (sixtieth round: a fork during a restore said the restore was cut short).

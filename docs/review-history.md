@@ -7032,6 +7032,39 @@ server, on a local server.
   - A `git mv` during a sync said to be a save, `nv status` after a switch during a sync, a
     slow `nv hook claude` in two seeds and twelve runs that did not agree with the twin in the
     end: written down in `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added: 191 seeds,
+  74,582 commands, 1,308 kills (and 239 just after the server answered), 6,482 pushes, 3,654
+  syncs, 176 forks (44 of them forks of forks); and 35 runs of writers at once (67,152
+  commands, 2,435 kills).
+  - **A safe-range refusal got past.** A fork was refused only where the branch the parent was
+    on had commits not pushed. One kept on another branch, reset away or set aside went with the
+    fork, which could go to it, amend it and put back a line the parent had removed on the ref.
+    In a fork, what the parent made before the fork is not the fork's to go to
+    (`a_fork_does_not_take_the_parents_commits_not_pushed_for_its_own`).
+  - **A safe-range refusal got past.** A commit made while `nv fork` started went with the fork:
+    it was counted before the fork held the workspace. It is counted again once held
+    (`a_commit_made_while_a_fork_starts_is_counted`).
+  - A checkout of the store at a branch with another workspace's commits not pushed: written
+    down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states: 63 seeds and 47,168
+  commands, 299 seeds of writers at once (273,702 commands, 9,657 kills), 454 seeds as a user
+  that may not read everything, and 267 seeds of restores of 400 files under four writers.
+  - **Work lost inside the range.** A small save taken out by an exchange waited in memory to be
+    stored, and with the disk full the command's failure removed its file. It is in the store's
+    segment before it is taken for kept.
+  - **Work lost inside the range.** Under `.nv/aside`, a later command of the same process number
+    replaced what an earlier one had kept there
+    (`what_is_kept_aside_is_not_written_over_by_a_later_process_of_the_same_number`).
+  - **Work lost inside the range.** What could not be moved to `.nv/aside` (no inode left) was
+    swept away with the rest (`what_cannot_be_moved_aside_is_not_swept_away`).
+  - **Work lost inside the range.** A restore that set a file aside to remove it then removed the
+    path again, and with it a save renamed over the path in between; and a directory exchanged
+    back put a second writer's save where the command's own file had been, which was then
+    removed. Both are kept (the reviewer's races, 0 lost of about 14,000 paths taken from
+    writers).
+  - A fork stopped by an unreadable file in `.nv/aside`, a save in the window of a restore
+    that finishes one cut short (`limitations.md`), and the change time a last look leaves out:
+    written down.
 - **The server, given its address and nothing else**: about 9,000 requests to about 230
   repositories. Nothing lost and no repository reaching another's.
   - A label granted a new key kept what its old key had declared, held by the new one, with no
@@ -7041,3 +7074,6 @@ server, on a local server.
     push can give it. It is told the ref it differs from in case
     (`a ref that differs from one here only in case is not told to push its first commit`).
 
+Counted towards three clean rounds: not this one. Work was lost by a Git commit made while a
+sync wrote, by saves a restore took out and could not keep, and two refusals of the safe range
+were got past by forks.

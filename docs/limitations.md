@@ -857,8 +857,14 @@
   (sixtieth round: such saves were in no state). A file system that cannot exchange
   two names gets the plain rename, and with it the loss. A directory
   with files in it made at the path in the window is exchanged back and
-  the command stops naming it, with nothing lost. A restore or a sync
-  that finishes one cut short does not exchange. Writing through a link:
+  the command stops naming it, with nothing lost; a file a second writer
+  renamed over the path in between is what comes back, and is kept under
+  `.nv/writing` as below (sixty-second round: it was removed as the
+  command's own). A file removed by a restore is set aside, and a save
+  renamed over the path just after stays where it is (sixty-second round:
+  it was removed too). A restore or a sync that finishes one cut short
+  does not exchange, and a save renamed over a path it writes in that
+  window is lost. Writing through a link:
   where one of a file's directories is made a link in that window, the
   restore and the sync look at every directory of every file they put in
   place (sixty-first round: a directory made a link between two files was
@@ -871,7 +877,13 @@
   before writing over it); nothing removes it
   (sixty-first round: the next command swept it away with the rest of
   the killed command's files). There it has a name made of the command
-  and the file's name, not the path it was at. What comes out and is not
+  and the file's name, not the path it was at, and a number after it
+  where that name is taken (sixty-second round: a later command of the
+  same process number replaced it). What cannot be moved there (no space,
+  no inode) is left under `.nv/writing` and named, not removed. One that
+  differed from what was looked at is in the store's segment before it is
+  taken for kept (sixty-second round: with the disk full, it waited in
+  memory, and the command's failure removed its file). What comes out and is not
   a file or a link (a pipe, a socket), or is a file nv may not read, is
   moved to `.nv/aside` as it is, unread and in no state, and the command
   says where (sixty-first round: a pipe there was opened and the restore

@@ -214,3 +214,17 @@ fn a_fork_right_after_a_commit_git_made_is_outside_the_safe_range() {
   ok(&dir, "$NV reconcile w >/dev/null");
   refused(&dir, "NV_SAFE=1 $NV fork w forked");
 }
+
+/// Sixty-second round: a commit made while `nv fork` started, before it held the workspace, was
+/// not counted, and the fork went ahead with it. It is counted with the workspace held.
+#[test]
+fn a_commit_made_while_a_fork_starts_is_counted() {
+  let dir = store("fork-race");
+  let out = sh(
+    &dir,
+    "(NV_SAFE=1 NV_PAUSE_AT=fork-opened $NV fork work forked > fork.out 2>&1; echo fork=$? >> fork.out) & sleep 1; echo two >> work/src/main.rs && $NV commit work two >/dev/null; wait; cat fork.out",
+  );
+  let said = String::from_utf8_lossy(&out.stdout).to_string();
+  assert!(said.contains("fork=2") && said.contains("safe range"), "{said}");
+  assert!(!dir.join("forked").exists());
+}

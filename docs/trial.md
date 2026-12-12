@@ -158,6 +158,12 @@ an editor's save, and one during which Git switched branches moved the new branc
 what a restore exchanged out of a path was swept away when the restore was killed. All are
 fixed, what is exchanged out and not kept is moved to `.nv/aside`, and the sixty-first is not
 counted as clean.
+The sixty-second lost work in the same windows, one step further. A Git commit made while a sync
+wrote put the workspace's uncommitted edits of other files back as Git's commit had them. Saves a
+restore took out were lost with the disk full, under a process number that came round, where
+`.nv/aside` could not be made, and in two races between writers. And the refusal of a fork of
+commits not pushed was got past by a commit kept on another branch and by one made while the fork
+started. All are fixed, and the sixty-second is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
