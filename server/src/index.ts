@@ -969,20 +969,25 @@ function sentAs(frame: Uint8Array, squeezed: boolean): Sent | { error: string } 
 }
 
 /// What a pusher states of its union paths, if it is well formed: nothing in it is believed yet.
+/// Well formed is as nv writes it: no byte-order mark, and each object has the keys nv gives it
+/// and no other (seventy-fourth round: a mark, and a `__proto__` key, were taken). A key given
+/// twice is not seen once parsed; the last is taken, and what it says is checked as any other.
 function statement(bytes: Uint8Array): Attested | null {
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   } catch {
     return null;
   }
+  const keys = (o: unknown, ...names: string[]) =>
+    typeof o === "object" && o !== null && !Array.isArray(o) && Object.keys(o).length === names.length && names.every((n) => Object.hasOwn(o, n));
   const entry = (e: unknown): e is Stated | null =>
-    e === null || (typeof e === "object" && typeof (e as Stated).mode === "number" && typeof (e as Stated).id === "string" && /^[0-9a-f]{64}$/.test((e as Stated).id));
+    e === null || (keys(e, "mode", "id") && typeof (e as Stated).mode === "number" && typeof (e as Stated).id === "string" && /^[0-9a-f]{64}$/.test((e as Stated).id));
   const v = value as Attested;
   const ok =
-    typeof v === "object" && v !== null && Array.isArray(v.union) && Array.isArray(v.attributes) && v.union.length <= 1000 && v.attributes.length <= 10_000 &&
-    v.union.every((u) => typeof u?.path === "string" && entry(u.base)) &&
-    v.attributes.every((a) => typeof a?.path === "string" && (a.path === ".gitattributes" || a.path.endsWith("/.gitattributes")) && entry(a.entry));
+    keys(v, "union", "attributes") && Array.isArray(v.union) && Array.isArray(v.attributes) && v.union.length <= 1000 && v.attributes.length <= 10_000 &&
+    v.union.every((u) => keys(u, "path", "base") && typeof u.path === "string" && entry(u.base)) &&
+    v.attributes.every((a) => keys(a, "path", "entry") && typeof a.path === "string" && (a.path === ".gitattributes" || a.path.endsWith("/.gitattributes")) && entry(a.entry));
   return ok ? { union: v.union.map((u) => ({ path: u.path, base: u.base })), attributes: v.attributes.map((a) => ({ path: a.path, entry: a.entry })) } : null;
 }
 

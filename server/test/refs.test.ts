@@ -194,6 +194,32 @@ test("a signed commit the server merges by union is put on the tip unsigned, and
   }
 });
 
+test("a statement of union paths is what nv writes, keys and all, or it is refused", async () => {
+  // Seventy-fourth round: a statement with a byte-order mark before it, or with a key nv never
+  // writes (`__proto__` among them), was taken; what comes in is checked, all of it.
+  const rules = "f merge=union\n";
+  const entry = (body: string) => ({ mode: 0o100644, id: hex(blobIdOf(text(body))) });
+  const stated = { attributes: [{ path: ".gitattributes", entry: entry(rules) }], union: [{ path: "f", base: entry("base\n") }] };
+  const said = JSON.stringify(stated);
+  const cases: [string, Uint8Array, number][] = [
+    ["a byte-order mark first", joined([Uint8Array.of(0xef, 0xbb, 0xbf), text(said)]), 400],
+    ["a __proto__ key", text(`${said.slice(0, -1)},"__proto__":{"union":[]}}`), 400],
+    ["another key", text(`${said.slice(0, -1)},"merged":[]}`), 400],
+    ["another key in a path's statement", text(said.replace('"path":"f"', '"path":"f","why":1')), 400],
+    ["another key in an entry", text(said.replace('"mode":33188,', '"mode":33188,"kind":"blob",')), 400],
+    ["as nv writes it", text(said), 200],
+  ];
+  for (const [why, statement, status] of cases) {
+    const repo = fresh();
+    const base = await landed(repo, "main", [commit(null, [[".gitattributes", rules], ["f", "base\n"]])], [rules, "base\n"]);
+    await landed(repo, "main", [commit(base, [["f", "base\ntheirs\n"]])], ["base\ntheirs\n"]);
+    const mine = commit(base, [["f", "base\nmine\n"]]);
+    const parts = [mine, statement, ...["base\nmine\n", rules, "base\n"].map((b) => joined([Uint8Array.of(0), text(b)]))];
+    const response = await call(`${repo}/push/main?commits=1&z=1&stated=1`, { method: "POST", body: frame(parts) });
+    assert.equal(response.status, status, `${why}: ${await response.text()}`);
+  }
+});
+
 test("a union push to a ref started on another ref's commit is merged on that commit's base and rules, not the pusher's word", async () => {
   // Thirty-seventh round: on such a ref the base and the rules the pusher stated were taken as
   // said, though the commit the ref began on says what they were. A base with the other writer's
