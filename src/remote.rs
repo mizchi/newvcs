@@ -2022,6 +2022,22 @@ fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: 
   Ok(false)
 }
 
+/// Put in the index, as the head has them, paths a finishing arrival recorded on the head: with
+/// their time in doubt, so that the next look reads each once more.
+fn index_as_head(ws: &Workspace, paths: &[Change]) -> Result<()> {
+  if paths.is_empty() {
+    return Ok(());
+  }
+  let mut index = ws.load_index();
+  for (path, entry) in paths {
+    match entry {
+      Some(entry) => index.insert(path.clone(), crate::index::Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }),
+      None => index.remove(path),
+    }
+  }
+  index.save()
+}
+
 /// One request for all of a push's commits, as it is sent: they land together or not at all,
 /// checked against everything the ref took since this workspace last looked. Whether it states
 /// paths merged by union goes beside it.
@@ -4488,6 +4504,14 @@ fn arrive_from(
     // round: left out, `before-sync` removed it, and the state it was kept as was refused).
     // Not one at, above or below a path the arrival touches: that one stands on its own, as the
     // writer's on top of what arrives (a file made a directory, its files with it).
+    // Recorded so, they are in the index as the head has them, with their time in doubt: the next
+    // look reads them, and a file taken back after this sync is a change again (seventy-fourth
+    // round: left out of the index, a file made while the sync was cut short and removed after it
+    // was finished stayed in the head, unseen by every look, and the next commit published it).
+    // As is one the head has as the disk does and the index does not, from a run killed between
+    // the head and the index.
+    let mut indexed: Vec<Change> = Vec::new();
+    let from_arrival = edited.len();
     for (path, now, _) in workspace::status(ws, Look::Everywhere)?.0 {
       if !in_view(&ws.prefixes, &path, false)
         || wrote.keys().any(|other| paths_conflict(other, &path))
@@ -4501,15 +4525,20 @@ fn arrive_from(
         Some((mode, bytes)) => {
           let id = crate::store::object_id(Kind::Blob, &bytes);
           if had.is_some_and(|e| e.mode == mode && e.id == id) {
+            indexed.push((path, had));
             continue;
           }
           Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })
         }
-        None if had.is_none() => continue,
+        None if had.is_none() => {
+          indexed.push((path, None));
+          continue;
+        }
         None => None,
       };
       edited.push((path, entry));
     }
+    indexed.extend(edited[from_arrival..].iter().cloned());
     if !edited.is_empty() {
       let id = workspace::carry(store, head, edited, author)?;
       store.durable()?;
@@ -4519,8 +4548,10 @@ fn arrive_from(
       workspace::Standing::moved_head(ws, head, id)?;
       ws.head = Some(id);
       ws.save()?;
+      index_as_head(ws, &indexed)?;
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
     }
+    index_as_head(ws, &indexed)?;
   }
   // A file the arrival writes over or removes that nv may not read was left out of the look, and
   // what it holds is in no state: refused before the first file is written, as a restore refuses

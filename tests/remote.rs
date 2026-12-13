@@ -6452,6 +6452,36 @@ fn a_stop_after_a_push_not_sent_is_settled_like_any() {
   assert!(!run("w1", "$NV git log --format=%s").1.lines().any(|s| s == "w1"), "the commit stopped at is the settled one");
 }
 
+/// Seventy-fourth round: a file made, and one edited, while a sync was cut short; the sync
+/// finished; then both taken back. The finishing sync recorded them in the head and not in the
+/// index, so no look saw them taken back: `nv status` went on listing them, and the next commit
+/// published what the disk no longer had.
+#[test]
+fn what_was_written_while_a_sync_was_cut_short_and_taken_back_after_is_not_published() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for die in ["arrive-noted", "arrive-written"] {
+    let (_root, run) = two_writers(&format!("taken-back-after-finish-{die}"));
+    assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && echo theirs > theirs.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0,
+      0
+    );
+    run("w1", &format!("cp b.txt ../b.keep && NV_DIE_AT={die} $NV sync . >/dev/null 2>&1; echo added > added.txt && echo cut >> b.txt"));
+    let (code, said) = run("w1", "$NV sync . 2>&1");
+    assert_eq!(code, 0, "{die}: {said}");
+    let (code, said) = run("w1", "rm added.txt && cp ../b.keep b.txt && $NV status . 2>/dev/null");
+    assert_eq!(code, 0, "{die}: {said}");
+    assert!(said.trim().is_empty(), "{die}: the files taken back are still listed: {said}");
+    run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+    let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; ls; grep -c '^cut$' b.txt");
+    assert!(!ref_has.contains("added.txt"), "{die}: a file taken back was published: {ref_has}");
+    assert!(ref_has.ends_with("0\n"), "{die}: an edit taken back was published: {ref_has}");
+  }
+}
+
 /// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
 /// changed. Push and sync advised setting the work aside, which was refused while the push was
 /// not heard back from, and that was refused for ever after. A push sends it again and hears.
