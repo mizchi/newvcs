@@ -527,6 +527,9 @@ fn team(args: &[String]) -> Result<()> {
 /// could end with 1 while a stop by a signal was under way).
 fn exit(code: i32) -> ! {
   newvcs::limits::yield_to_a_signal();
+  // What `main` does on its way out, a command that ends here does too (seventy-third round: a
+  // sync that left files with both versions left its empty directory under `.nv/writing`).
+  workspace::writing_finished();
   std::process::exit(code)
 }
 

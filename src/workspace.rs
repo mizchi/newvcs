@@ -6905,6 +6905,10 @@ fn restore_noted(
   stand_on: Option<Id>,
 ) -> Result<Restored> {
   let undoing_sync = matches!(going, Going::Undo(_));
+  // What the swaps set aside and the restore looked at goes once the files are written, as for a
+  // restore to a state (seventy-third round: after `restore pushed` and `before-sync`, it stayed
+  // under `.nv/writing` for good).
+  let _aside = SetAside::hold();
   restore_noted_as(store, ws, target, author, look, going, stand_on).map_err(|e| {
     // Failed once its note was written (a full disk, an I/O error): files may be the state's and
     // others as they were, and a bare error reads as a refusal that did nothing (fifty-sixth

@@ -1358,9 +1358,17 @@ fn push_on(
     if !stands_on(store, ws.base, &landed) && !remade_here(store, ws, &landed) {
       return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &landed)));
     }
-    eprintln!(
-      "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
-    );
+    // Sent again by this command and landed, that is what is said (seventy-third round: a push
+    // cut short before it was sent was sent by the next push, which said an earlier one had landed).
+    if heard_landed && unheard.is_some() {
+      eprintln!(
+        "nv: the last push from here, not heard back from, was sent again and is on the ref, under ids of the server's making: catching up with the ref first (a sync), then pushing what is left"
+      );
+    } else {
+      eprintln!(
+        "nv: the last push from here landed, and did not catch up with the ref: catching up first (a sync), then pushing what is left"
+      );
+    }
     done.synced = sync(store, ws, author)?;
     // The workspace knows that push landed: no undo of this catching-up forgets it.
     pushed_since(ws, &mut done.synced, true);

@@ -4964,6 +4964,41 @@ fn an_untouched_directory_the_ref_makes_a_file_is_not_named_as_changed_after_a_k
   assert_eq!(run("w2", "$NV git status --porcelain").1, "");
 }
 
+/// Found by the seventy-third round (the reviewer of many writers): `restore pushed` and
+/// `restore before-sync` that ended as they should left what they swapped out under
+/// `.nv/writing` for good, and a sync that left files with both versions left its directory
+/// there; and a push cut short before it was sent, then sent by the next push, was said to be an
+/// earlier push that had landed.
+#[test]
+fn commands_that_end_leave_nothing_under_writing_and_a_push_sent_again_says_so() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let writing = "find .nv/writing -mindepth 1 2>/dev/null";
+  // A sync that leaves a file with both versions.
+  let (_root, run) = two_writers("nothing-left-under-writing");
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null 2>&1").0, 1);
+  assert_eq!(run("w2", writing).1, "", "after a sync that left both versions");
+  // `restore before-sync` and `restore pushed`, each over a file edited and not committed.
+  assert_eq!(run("w2", "echo edit > b.txt && $NV restore . before-sync >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w2", writing).1, "", "after `restore before-sync`");
+  assert_eq!(run("w2", "echo again > b.txt && $NV restore . pushed >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w2", writing).1, "", "after `restore pushed`");
+  // A push cut short before it was sent, a sync, and the push that sends it.
+  let (_root, run) = two_writers("push-cut-before-sent");
+  assert_eq!(run("w1", "perl -pi -e 's/^1$/W1/' a.txt && $NV git commit -qam w1 && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "$NV sync . >/dev/null 2>&1").0, 0);
+  let (code, said) = run("w2", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("the last push from here landed"), "{said}");
+  assert_eq!(run("w1", "$NV git pull -q --rebase && cat a.txt").1, "W1\n2\n3\n4\n5\nW2\n");
+}
+
 /// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): a pull that
 /// stopped, settled by taking the other writer's version, could not be gone on from with Git's
 /// verbs: HEAD already had that version, so `git add` staged nothing, and `git rebase --continue`
