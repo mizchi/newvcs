@@ -6496,6 +6496,9 @@ pub struct Restored {
   /// Setting aside finished after an edit made since it was cut short: the state it set aside
   /// when it began, below `kept`, whose files are the edit's on top of what was written.
   pub began_with: Option<Id>,
+  /// Whether it finished one cut short: else what is in `kept` over `began_with` was saved while
+  /// it ran.
+  pub finished_cut: bool,
   /// Finishing one cut short: the paths changed after it was cut short that it had nothing to
   /// write at, left as they are on top of the state (forty-first round: they were not named).
   pub left: Vec<Vec<u8>>,
@@ -7012,7 +7015,7 @@ fn restore_noted_as(
     None => None,
   };
   let to = root_of(store, &target)?;
-  let mut done = Restored { kept, written: 0, removed: 0, began_with: None, left: Vec::new(), unread: Vec::new() };
+  let mut done = Restored { kept, written: 0, removed: 0, began_with: None, finished_cut: false, left: Vec::new(), unread: Vec::new() };
   let mut stuck: Vec<String> = Vec::new();
   let mut unwritten: Vec<String> = Vec::new();
   let mut left_as_was: Vec<Vec<u8>> = Vec::new();
@@ -8159,6 +8162,7 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   if cut.is_none() {
     snapshot(store, ws, author, look)?;
   }
+  let finished_cut = cut.is_some();
   let was = cut.map_or(ws.head, |cut| cut.from).filter(|head| *head != pushed);
   let based = ws.base;
   // The workspace stands on the ref's commit in the same write that says it is at it: killed
@@ -8183,6 +8187,7 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   // it was asked to set aside is the state it began with, and is named too (thirty-sixth round: only
   // a snapshot no output named held an edit not committed).
   done.began_with = was.filter(|was| Some(*was) != kept);
+  done.finished_cut = finished_cut;
   done.finished()
 }
 

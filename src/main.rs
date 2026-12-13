@@ -1721,11 +1721,13 @@ fn run(args: &[String]) -> Result<()> {
             );
           }
           if let Some(id) = done.began_with {
-            println!(
-              "it was cut short and finished after files were edited: that state is the edits on top of what it had written, and what it was asked to set aside is {} (`nv since <dir> {}` lists it)",
-              hex(&id),
-              &hex(&id)[..12]
-            );
+            // Seventy-fifth round: said of files saved while it ran, where nothing was cut short.
+            let how = if done.finished_cut {
+              "it was cut short and finished after files were edited: that state is the edits on top of what it had written"
+            } else {
+              "files were saved while it ran, before it wrote over them: that state has them"
+            };
+            println!("{how}, and what it was asked to set aside is {} (`nv since <dir> {}` lists it)", hex(&id), &hex(&id)[..12]);
           }
           done
         }

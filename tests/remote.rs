@@ -7618,6 +7618,33 @@ fn beside_git_a_git_revert_committed_after_a_restore_wrote_is_not_taken_for_one_
   }
 }
 
+/// Seventy-fifth round: a `git merge --squash` that stops with conflicts, made while `nv restore
+/// . pushed` was writing (it leaves no MERGE_HEAD, only SQUASH_MSG and an index with conflicts).
+/// Bringing Git along to the pushed commit reset that index: the conflicts were gone from Git, the
+/// files with both versions were left as they were, and the commit the user then made of the
+/// squash did not have the side's changes. Git is not brought along while it holds such work.
+#[test]
+fn beside_git_a_squash_merge_stopped_in_a_restores_window_keeps_its_conflicts() {
+  let Some((root, url)) = shared_file("squash-in-restore-window") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && for f in n u; do echo ${{f}}B > $f.txt; done && $NV commit . nb >/dev/null && $NV push . >/dev/null && git switch -q -c side && for f in n u; do echo ${{f}}S > $f.txt; done && git commit -qam side && git switch -q - && for f in n u; do echo ${{f}}K > $f.txt; done && $NV commit . k >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . pushed > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ git merge --squash side >/dev/null 2>&1; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo unmerged=$(git ls-files -u | awk '{{print $4}}' | sort -u | tr '\\n' ' ')"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("unmerged=n.txt u.txt"), "Git's conflicts were taken away: {said}");
+  // Nothing was cut short: what Git wrote in the window was kept as a save, and is said as that.
+  assert!(!said.contains("cut short"), "{said}");
+  assert!(said.contains("saved while it ran"), "{said}");
+  let (code, said) = script(
+    &root,
+    "cd d && for f in $(git diff --name-only --diff-filter=U); do git checkout -q --theirs -- $f && git add $f; done && git commit -qm squashed && echo n=$(git show HEAD:n.txt) u=$(git show HEAD:u.txt)",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("n=nS u=uS"), "the squash commit has the side's changes: {said}");
+}
+
 /// Seventieth round: the same, where what Git does in the restore's window stops without moving
 /// HEAD (a cherry-pick that conflicts, a `merge --no-commit`). The restore wrote its files and
 /// could not bring Git along, and noted nothing: once Git's operation was concluded, the next

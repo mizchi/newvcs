@@ -513,7 +513,10 @@ pub fn locked(root: &Path) -> Result<()> {
 /// are not touched; nv wrote them as it caught up.
 fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<String>> {
   let Some(head) = ws.base else { return Ok(Vec::new()) };
-  if let Some(what) = busy(&ws.root) {
+  // Nor while it holds work no HEAD of its names: a squash merge, a conflict its index holds
+  // unsettled (seventy-fifth round: a `merge --squash` stopped in a restore's window had its
+  // conflicts reset away, and the commit that ended it did not have what it brought).
+  if let Some(what) = bringing_in(&ws.root) {
     return Err(format!("Git is in the middle of {what}: finish or abort it with Git, and Git will be brought along then"));
   }
   // What came from the ref belongs on the branch the workspace publishes from: Git switched to
