@@ -844,10 +844,20 @@ There Git is Git:
   write nobody named is found by the next such look (fifty-fourth round:
   a shell command's write, and one made while the watcher was down,
   were in no state, and `git reset --hard` took them). A `--recorded`
-  command does not look at files nobody reported. What nv does not
-  see is a commit made and undone with Git between two nv commands: HEAD
-  is then where nv left it, and the file is a new file like any other.
-  Nor can a name with a newline be noted.
+  command does not look at files nobody reported. The note outranks the
+  `.gitignore` files: a `!` rule for the file does not make Git track it
+  again, and does not make nv publish it (sixty-sixth round: `*.log` and
+  `!keep.log`, or `!keep.log` alone, and `keep.log` was published by
+  every commit after a write to it). A file Git added and stopped
+  tracking in commits nv takes in at once (no command of nv's that
+  follows Git ran between them; `nv status` only looks) is one too:
+  the commits on Git's first-parent line since the two last agreed are
+  read, 256 at most, for the files they set (sixty-sixth round: it was
+  taken for a new file, and published again). What nv does not see is a
+  commit made and undone with Git between two nv commands, or one on a
+  line HEAD is no longer on (`git reset HEAD~2` and a commit): the file
+  is then a new file like any other. Nor can a name with a newline be
+  noted.
 - **A file Git's index has is tracked, whatever the rules say.** One that
   `git add -f` put there, or a soft reset left there, and that a rule of
   what is left out matches, is looked at as Git's `commit -a` would: a

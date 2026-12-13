@@ -169,6 +169,35 @@ pub fn keep_merged(store: &mut Store, root: &Path, commits: &[Id]) -> Result<usi
   Ok(kept)
 }
 
+/// How many commits of Git's line a follow reads for files Git set and let go of since the two
+/// last agreed: past that, a move is taken in as before, by where the two stand.
+const SET_SINCE_MAX: usize = 256;
+
+/// The files the commits on the first-parent line from `tip` back to `was` set, each as the
+/// newest of them set it: what Git had since the two last agreed. Directories set whole are not
+/// files Git tracks, and are left out. Empty where `was` is not on that line within
+/// `SET_SINCE_MAX` commits.
+fn set_since(store: &mut Store, tip: Id, was: Id) -> Result<std::collections::HashMap<Vec<u8>, Entry>> {
+  let mut set = std::collections::HashMap::new();
+  let mut at = tip;
+  for _ in 0..SET_SINCE_MAX {
+    if at == was {
+      return Ok(set);
+    }
+    let commit = Commit::load(store, &at)?;
+    for (path, entry) in &commit.changes {
+      if let Some(entry) = entry
+        && !entry.is_dir()
+      {
+        set.entry(path.clone()).or_insert(*entry);
+      }
+    }
+    let Some(&parent) = commit.parents.first() else { break };
+    at = parent;
+  }
+  Ok(std::collections::HashMap::new())
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
@@ -903,6 +932,13 @@ pub fn lock_said(root: &Path) -> Option<String> {
   // Killed before Git made a commit, nothing of the publishing reached Git: its commit is built in
   // an index of nv's own (thirty-second round: this said that reconcile brings Git's index up to
   // nv's commit, where none was made).
+  // A step that outlived its command may still be making the commit: what it will have made is
+  // not known yet (sixty-sixth round: this said no commit was made, and the step then made it).
+  if left_lock_commit(root).is_none() && step_still_running(root) {
+    return Some(
+      "Git's index lock (`.git/index.lock`) is one an `nv commit` took: the command is gone, and the step it started is still making the commit. Leave the lock to it: once it is done, `nv check` says what it made, and the next command of nv's takes it in.".into(),
+    );
+  }
   Some(match left_lock_commit(root) {
     None => "Git's index lock (`.git/index.lock`) is one an `nv commit` took and did not let go of: it was killed while it prepared, and no commit was made. Git's index is as it was, and Git refuses to stage until the lock is gone: `nv reconcile .` takes it away, as the next command of nv's that records or publishes does. What nv recorded is kept, for the next `nv commit`.".into(),
     Some(made) => format!(
@@ -1613,11 +1649,26 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // since: written before nv looked, or removed in nv and put back by Git, it is still a file
         // Git stopped tracking (fifty-first round: those were published again).
         let agreed = root_of(store, ws.base)?;
-        let gone: Vec<Vec<u8>> =
+        let mut gone: Vec<Vec<u8>> =
           crate::manifest::diff(store, agreed, to)?.into_iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path).collect();
+        // And one a commit of Git's set since the two last agreed, which Git's commit now does not
+        // have: Git had it, and stopped tracking it, in commits nv takes in at once (sixty-sixth
+        // round: added and untracked with no command of nv's following Git between, it was a
+        // file nv had never seen tracked, and the next `nv commit` published it again).
+        let lately = match (id, was) {
+          (Some(theirs), Some(was)) => set_since(store, theirs, was)?,
+          _ => std::collections::HashMap::new(),
+        };
+        for (path, _) in &lately {
+          let now = to.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))?;
+          let then = agreed.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))?;
+          if now.is_none() && then.is_none() {
+            gone.push(path.clone());
+          }
+        }
         let staged = in_gits_index(&root, &gone)?;
         let gone: Vec<Vec<u8>> = gone.into_iter().filter(|path| !staged.contains(path)).collect();
-        keep_what_git_did_not_have(store, ws, agreed, &gone)?;
+        keep_what_git_did_not_have(store, ws, agreed, &lately, &gone)?;
         let gone_set: std::collections::HashSet<&Vec<u8>> = gone.iter().collect();
         for (path, _) in differ {
           if !gone_set.contains(&path) {
@@ -2501,6 +2552,16 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // make was never brought into the index (round 18).
   let_go_of_index(&dir);
   crate::limits::trace_step(&format!("command: step ended {:?}, made {made:?}", committed.status));
+  // Moved while Git committed, the workspace is not where its commit is looked for: whether Git
+  // made one is for a look where the workspace is now (sixty-sixth round: nv said Git had not,
+  // and that its index was as it was, where Git had committed and its index was the commit's
+  // parent's, so that a `git commit` on that word took back what the commit held).
+  if made.is_none() && workspace::still_held(&meta(&dir, "lock")).is_err() {
+    return Err(format!(
+      "the workspace was moved from {} while Git made the commit: whether Git made it, and how its index stands, is for `nv check` to say where the workspace is now. Leave Git's index lock to it",
+      dir.display()
+    ));
+  }
   if made.is_none() {
     // No commit came, and the step that could have made one has ended: nothing is half done, and
     // a note left here would be read, after a commit of the user's own, as nv's to finish.
@@ -3046,7 +3107,13 @@ pub fn dropped_in_git(ws: &Workspace) -> Result<Vec<Vec<u8>>> {
 /// out from here on, as Git leaves it out, what it holds now would be in no commit and no state,
 /// and a Git command that writes over untracked files would take it (fifty-second round). It is
 /// kept as a state of its own, on the one the workspace stands on, and said; never published.
-fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<Id>, gone: &[Vec<u8>]) -> Result<()> {
+fn keep_what_git_did_not_have(
+  store: &mut Store,
+  ws: &Workspace,
+  agreed: Option<Id>,
+  lately: &std::collections::HashMap<Vec<u8>, Entry>,
+  gone: &[Vec<u8>],
+) -> Result<()> {
   let mut found = Vec::new();
   let mut held = Vec::new();
   for path in gone {
@@ -3054,7 +3121,8 @@ fn keep_what_git_did_not_have(store: &mut Store, ws: &Workspace, agreed: Option<
     let had = match agreed {
       Some(root) => crate::manifest::lookup(store, root, path)?,
       None => None,
-    };
+    }
+    .or_else(|| lately.get(path).copied());
     let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
     if had.is_some_and(|had| had.id == id && had.mode == mode) {
       held.push((path.clone(), (mode, id)));
@@ -3093,7 +3161,11 @@ pub(crate) fn keep_reported_untracked(store: &mut Store, ws: &Workspace, reporte
     None => None,
   };
   let mut found = Vec::new();
-  for path in reported.iter().filter(|path| noted.contains(*path)) {
+  // Each path once, however often it was reported (sixty-sixth round: a write the hook reported
+  // and the walk found again was kept twice in one state, and every plain commit after it
+  // stopped on "a commit says two things of one path").
+  let mut seen = std::collections::HashSet::new();
+  for path in reported.iter().filter(|path| noted.contains(*path) && seen.insert(path.as_slice())) {
     let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path) else { continue };
     let id = crate::store::object_id(crate::store::Kind::Blob, &bytes);
     // What was last kept of it, or else what the state the workspace stands on has of it.
@@ -3431,6 +3503,22 @@ fn handed_step_lock(root: &Path) -> Option<std::fs::File> {
     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
     Some(std::fs::File::from_raw_fd(fd))
   }
+}
+
+/// Whether the step of a publishing is still running: it holds the step's lock, or the Git it
+/// started is alive. Asked without writing anything: the lock file is opened, not made.
+fn step_still_running(root: &Path) -> bool {
+  use std::os::fd::AsRawFd;
+  if let Ok(file) = std::fs::File::options().append(true).open(meta(root, "publishing.lock"))
+    // SAFETY: the descriptor is open for as long as `file` is.
+    && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+  {
+    return true;
+  }
+  std::fs::read_to_string(meta(root, STEPS_GIT))
+    .ok()
+    .and_then(|text| text.trim().parse::<i32>().ok())
+    .is_some_and(|pid| !gone(pid) && steps_git(root, pid))
 }
 
 fn step_lock(root: &Path, wait: bool) -> Option<std::fs::File> {

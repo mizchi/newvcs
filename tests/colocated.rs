@@ -737,6 +737,22 @@ fn a_step_started_and_not_yet_running_is_waited_for() {
   assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
 }
 
+/// Sixty-sixth round: with the command killed and its step still making the commit, `nv check`
+/// said the commit was killed while it prepared and no commit was made; the step then made it.
+#[test]
+fn a_look_while_a_killed_commits_step_still_runs_says_so() {
+  let dir = adopted("step-still-running");
+  let said = ok(
+    &dir,
+    "echo first >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . first >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 $pid; wait $pid 2>/dev/null; $NV check . 2>&1; true",
+  );
+  assert!(!said.contains("no commit was made"), "{said}");
+  assert!(said.contains("still making"), "{said}");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "first");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step");
+}
+
 /// Found by the test above on macOS in CI, with what each publishing said kept: Git 2.56 expires
 /// reflog entries in the background after a commit, and this file's dates are of 2023. HEAD's log
 /// was emptied between the step's look at its length and Git's commit, the commit made was found
@@ -3869,6 +3885,55 @@ fn a_file_git_stopped_tracking_is_not_published_again() {
   }
 }
 
+/// Sixty-sixth round: a file Git added and stopped tracking in two commits nv took in at once (a
+/// look between them, `nv status`, does not follow Git) was a file nv had never seen tracked, and
+/// the next `nv commit` published it again.
+#[test]
+fn a_file_git_added_and_stopped_tracking_since_nv_last_followed_stays_out() {
+  for (case, untrack) in [
+    ("rm-cached", "git rm -q --cached secret && git commit -qm 'stop tracking secret'"),
+    ("rm-cached-then-edited", "git rm -q --cached secret && git commit -qm 'stop tracking secret' && echo token2 > secret"),
+    (
+      "on-a-merge",
+      "git checkout -qb side && echo s > s.txt && git add s.txt && git commit -qm s && git checkout -q main && git rm -q --cached secret && git commit -qm 'stop tracking secret' && git merge -q --no-edit side",
+    ),
+  ] {
+    let dir = adopted(&format!("untracked-unseen-{case}"));
+    ok(&dir, "echo token > secret && git add secret && git commit -qm 'add config' && $NV status . >/dev/null");
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt"));
+    let on_disk = ok(&dir, "cat secret");
+    ok(&dir, "$NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git ls-files secret; git status --porcelain"), "?? secret", "{case}");
+    assert_eq!(ok(&dir, "cat secret"), on_disk, "{case}");
+  }
+}
+
+/// Sixty-sixth round: a `.gitignore` line that says a file is not left out (`!keep.log`) outranked
+/// the note of files Git stopped tracking, and the file was published again by every commit after
+/// a write to it; and a plain commit after the hook reported a write to such a file stopped on "a
+/// commit says two things of one path", publishing nothing.
+#[test]
+fn a_file_git_stopped_tracking_stays_out_whatever_the_rules_say_of_it() {
+  for rules in ["*.log\\n!keep.log\\n", "!keep.log\\n", ""] {
+    for (how, look) in [("record", ""), ("record", "--recorded"), ("snapshot", ""), ("snapshot", "--recorded")] {
+      let case = format!("{}-{how}{look}", rules.len());
+      let dir = adopted(&format!("untracked-negated-{case}"));
+      ok(
+        &dir,
+        &format!("printf '{rules}' > .gitignore && echo k1 > keep.log && git add .gitignore && git add -f keep.log && git commit -qm keep"),
+      );
+      ok(&dir, "$NV reconcile . >/dev/null && git rm -q --cached keep.log && git commit -qm untrack && $NV reconcile . >/dev/null");
+      let report = if how == "record" { "$NV record . keep.log a.txt" } else { "$NV snapshot . >/dev/null" };
+      ok(&dir, &format!("echo k2 > keep.log && echo agent >> a.txt && {report}"));
+      ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+      assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+      assert_eq!(ok(&dir, "git status --porcelain --untracked=all"), "?? keep.log", "{case}");
+      assert_eq!(ok(&dir, "cat keep.log"), "k2", "{case}");
+    }
+  }
+}
+
 /// Fifty-first round: a file Git's index has and its commit does not (`git add -f`, or a soft reset
 /// of the commit that added it), which a rule of what is left out matches, is tracked to Git, and
 /// `git commit -a` takes its edits. nv took it for ignored: an agent's reported write to it was in
@@ -4268,9 +4333,15 @@ fn a_commit_whose_workspace_is_moved_while_its_hook_runs_holds_every_file() {
   let moved = dir.with_file_name("colocated-moved-in-hook-moved");
   let _ = std::fs::remove_dir_all(&moved);
   ok(&dir, &format!("printf '#!/bin/sh\\nmv \"$PWD\" {}\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit", moved.display()));
-  let _ = sh(&dir, "echo four >> a.txt && $NV commit . 'moved meanwhile'");
+  let said = text(&sh(&dir, "echo four >> a.txt && $NV commit . 'moved meanwhile'"));
   assert!(moved.join(".git").exists(), "the hook did not move the workspace");
   assert_eq!(ok(&moved, "git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt", "{}", ok(&moved, "git log --stat --format=%s"));
+  // Sixty-sixth round: Git made the commit where the workspace went, and nv said it had not, and
+  // that Git's index was as it was, where it was at the commit before: a `git commit` the user
+  // made on that word took back the commit's files.
+  assert_eq!(ok(&moved, "git log -1 --format=%s"), "moved meanwhile");
+  assert!(!said.contains("did not make the commit"), "{said}");
+  assert!(said.contains("was moved") && said.contains("nv check"), "{said}");
 }
 
 /// Sixty-fifth round: with a blob replaced (`git replace`), nv took the replacement in as the

@@ -107,11 +107,23 @@ impl Ignores {
   pub fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
     let path = path.as_bstr();
     let basename = path.rfind(b"/").map(|at| at + 1);
+    // A file Git stopped tracking is left out whatever a `.gitignore` says of it: a `!` rule for
+    // it does not make Git track it again (sixty-sixth round: `!keep.log` outranked the note, and
+    // the file was published again).
+    if !is_dir
+      && self
+        .lists
+        .iter()
+        .filter(|rules| rules.files_only)
+        .any(|rules| pattern_matching_relative_path(self.parsed(rules), path, basename, Some(false), self.case).is_some())
+    {
+      return true;
+    }
     self
       .lists
       .iter()
       .rev()
-      .filter(|rules| !(is_dir && rules.files_only))
+      .filter(|rules| !rules.files_only)
       .find_map(|rules| pattern_matching_relative_path(self.parsed(rules), path, basename, Some(is_dir), self.case))
       .is_some_and(|found| !found.pattern.is_negative())
   }
