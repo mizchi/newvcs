@@ -43,6 +43,9 @@ const idOf = (encoded: Uint8Array) => objectId(3, encoded);
 /// (`whole_history_at` in the client).
 /// How many of a candidate's checks its answer shows: the newest.
 export const CHECKS_SHOWN = 1024;
+/// How many landings of one commit, and how many places it was sent on to, provenance lists: the
+/// first of them, with how many there are (sixty-seventh round: 6,000 refs made 2.23 MB of them).
+export const LANDINGS_SHOWN = 64;
 export const STARTS_MAX = 64;
 
 export type May = "read" | "write" | "worker" | "checker" | "supervisor";
@@ -1883,9 +1886,11 @@ export class Repo extends DurableObject<Env> {
     // refs was known by its id as one of them, whichever).
     const [asLanded] = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE landed = ?`, id).toArray();
     const submitted = asLanded ? asLanded.submitted : id;
-    const all = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq`, submitted).toArray();
+    const all = sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq LIMIT ?`, submitted, LANDINGS_SHOWN).toArray();
     const row = asLanded ?? all[0];
     if (!row) return null;
+    const count = (of: ArrayBuffer | Uint8Array) => sql.exec<{ n: number }>("SELECT count(*) AS n FROM provenance WHERE submitted = ?", of).toArray()[0]?.n ?? 0;
+    const next = asLanded ? sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq LIMIT ?`, id, LANDINGS_SHOWN).toArray() : [];
     return {
       submitted: hex(new Uint8Array(row.submitted)),
       landed: hex(new Uint8Array(row.landed)),
@@ -1896,9 +1901,11 @@ export class Repo extends DurableObject<Env> {
       signed: row.signed !== null,
       ...(row.signed !== null ? { commit: hex(new Uint8Array(row.signed)) } : {}),
       landings: all.map((l) => ({ landed: hex(new Uint8Array(l.landed)), ref: l.ref, seq: l.seq, by: l.by, at: l.at })),
+      landingsCount: all.length < LANDINGS_SHOWN ? all.length : count(submitted),
       // A landing that was itself sent on, by a writer that had synced it, and landed as yet
       // another: where it went next (sixty-fourth round: asked of it, only how it came was said).
-      sent: (asLanded ? sql.exec<Row>(`SELECT ${columns} FROM provenance WHERE submitted = ? ORDER BY at, ref, seq`, id).toArray() : []).map((l) => ({
+      sentCount: next.length < LANDINGS_SHOWN ? next.length : count(id),
+      sent: next.map((l) => ({
         landed: hex(new Uint8Array(l.landed)),
         ref: l.ref,
         seq: l.seq,

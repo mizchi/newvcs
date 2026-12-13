@@ -1,5 +1,24 @@
 # TODO
 
+## From the sixty-seventh round
+
+- [ ] Many writers: a fork on the same store and the same branch as its workspace moves the
+  branch under it when it commits; the workspace still says it is on the branch, cannot switch
+  back once it leaves it ("another workspace of this store made them … `nv sync`"), and a push
+  from the other branch points back at the switch it refused. Nothing is lost, and `nv remote
+  <dir> <url> main` on the new branch is a way out; Git refuses one branch in two worktrees,
+  and a fork could take a branch of its own, or be refused the one its workspace is on.
+- [ ] States: `restore --recorded` writes into a workspace checked out inside the workspace (its
+  files listed as not recorded by a plain restore), and a restore to a state without the
+  directory removes such a file in all three modes. Nothing is lost (the edit is in the outer
+  workspace's kept state); a nested workspace's directory should be refused like an untracked one.
+- [ ] States: `nv checkout` makes a workspace inside another one's `.nv`, even inside its store,
+  where `nv fork` refuses any path inside a workspace; `restore '~+1'` and `restore '~01'` are
+  taken as `~1`.
+- [ ] Server, local harness only: an address of about 8 KB, or an absolute-form request target,
+  gets a 500 from miniflare or vite with a stack trace naming local paths, before the key is
+  looked at. Not the Worker's own; worth checking on a deployed Worker.
+
 ## From the sixty-sixth round
 
 - [ ] Snapshots: `nv checkout <store> <id of a snapshot>` stands the checkout on the snapshot as

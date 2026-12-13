@@ -475,7 +475,13 @@ test("a log is answered as it is read, from pages of the history", async () => {
     if (ids.length - from > 8192) assert.ok((calls.get("log") ?? 0) >= 2, "the history is asked for a page at a time");
     assert.ok((returned.get("log") ?? 0) < 1024 * 1024, `log handed back ${returned.get("log")} bytes in one call`);
   }
-  assert.deepEqual(await (await ask("/o/r/log/nothing")).json(), []);
+  // Sixty-seventh round: a ref that does not exist answered 200 `[]` whatever `after` said, where
+  // `since` said 404 and a position past a ref's end is 400.
+  for (const asked of ["log/nothing", "log/nothing?after=5", "log/MAIN", "log/main%2Fx?after=7"]) {
+    const answer = await ask(`/o/r/${asked}`);
+    assert.equal(answer.status, 404, asked);
+    assert.match(String(((await answer.json()) as { error: string }).error), /no such ref/);
+  }
 });
 
 test("an adoption of one large directory holds a few times its bytes, not an object for each entry", async () => {

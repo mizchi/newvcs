@@ -167,7 +167,26 @@ nv wrote is believed unchanged only once its change time is a tick before
 the moment nv had put it in place. A modification time set to the second
 (`touch`, `utime`) on a file system with fine times is judged as Git judges
 it; a change time on the second by chance costs a file read again, nothing
-more.
+more. A file whose change time is within its tick is read again whatever its
+modification time says (sixty-seventh round: a `chmod`, a hard link or nv's
+own fork moved the change time to the second and left the modification time
+old, and an edit of the same size in that second, its modification time put
+back, had all three as a look had noted them).
+
+The same doubt holds for the two other places nv takes a file for what it was
+by what the file system says of it. A restore or a sync that looked at a file
+and then writes over it compares the file with how it stood when looked at;
+a look taken within the file's tick says nothing of what it holds, and the
+file is read again (sixty-seventh round: written in place with the same size
+in the second a restore or a sync looked at it, the edit was written over).
+And Git's index, which Git replaces through `index.lock` so that its inode
+goes back and forth between two numbers: written within its tick, it is not
+known by its inode, size and times. A note that nothing is staged is not
+made of it, and a commit beside Git that read what is staged compares what
+the index holds, not only its stamp, once it has Git's lock (sixty-seventh
+round: two writes in the second nv looked came back as the index nv had read,
+a sync wrote the ref's version over what was staged, and a commit took in
+what was staged while it prepared).
 
 A file nv writes in a restore, a sync or a reset is believed unchanged up to
 the moment it was put in place, not up to the end of the command: an edit

@@ -1903,13 +1903,20 @@ pub fn refuse_another_index(dir: &Path) -> Result<()> {
 const STAGING_MOVED: &str = "\0Git's index changed while nv prepared";
 
 /// Which index file Git has, and where HEAD is: Git writes a new file each time, so another write
-/// is another file, whenever it came.
-type IndexSeen = (u64, u64, i64, i64, i64, i64, Option<String>);
+/// is another file, whenever it came. Written so lately that another write could come back with
+/// the same inode, size and times (`index_in_doubt`), what it holds too.
+type IndexSeen = (u64, u64, i64, i64, i64, i64, Option<String>, Option<[u8; 32]>);
 
-fn index_seen(root: &Path) -> Option<IndexSeen> {
+/// `hold`: whether to say what it holds; `None` where that is for how lately it was written to say.
+fn index_seen(root: &Path, hold: Option<bool>) -> Option<IndexSeen> {
   use std::os::unix::fs::MetadataExt;
-  let meta = std::fs::metadata(root.join(".git").join("index")).ok()?;
-  Some((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), git_head(root).1))
+  let file = root.join(".git").join("index");
+  let meta = std::fs::metadata(&file).ok()?;
+  let holds = hold
+    .unwrap_or_else(|| index_in_doubt(changed_at(&meta), crate::workspace::now_nanos()))
+    .then(|| std::fs::read(&file).ok().map(|bytes| *blake3::hash(&bytes).as_bytes()))
+    .flatten();
+  Some((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), git_head(root).1, holds))
 }
 
 fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<String>> {
@@ -1936,7 +1943,7 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   // What is staged is read before Git's lock is taken, so that the look at the files does not keep
   // the user's Git out; the index read is checked again under the lock (twentieth round: a `git
   // add` between the two went into nv's commit, and the user's staging of it was gone).
-  let seen = index_seen(&ws.root);
+  let seen = index_seen(&ws.root, None);
   let (staged_said, staged_list) = match gits_index(&ws.root) {
     Some(index) if nothing_staged_by_index(store, &ws.root, &index) => (true, Vec::new()),
     _ => staged_in_git(&ws.root)?,
@@ -2036,7 +2043,8 @@ fn commit_once(store: &mut Store, ws: &mut Workspace, author: &str, message: &st
   let fail = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", own.display());
   let mut index_held = hold_index(&dir)?;
   crate::limits::pause_at("index-held");
-  if index_seen(&dir) != seen {
+  // Asked again as it was asked first: what it holds where that was looked at then.
+  if index_seen(&dir, Some(seen.as_ref().is_some_and(|seen| seen.7.is_some()))) != seen {
     drop(index_held);
     return Err(STAGING_MOVED.into());
   }
@@ -2971,14 +2979,27 @@ pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) 
   Ok(paths.iter().map(|path| (path.clone(), found.remove(path).flatten())).collect())
 }
 
+/// When a file last changed in any way, which nobody sets.
+fn changed_at(meta: &std::fs::Metadata) -> u128 {
+  use std::os::unix::fs::MetadataExt;
+  (meta.ctime().max(0) as u128) * 1_000_000_000 + meta.ctime_nsec().max(0) as u128
+}
+
+/// Whether Git's index, last changed at `changed`, may have been written again by `now` with the
+/// same inode, size and times: within 20 ms, and on a file system that keeps whole seconds within
+/// the rest of its tick (sixty-seventh round: two writes in the second nv looked came back as the
+/// index it had read).
+fn index_in_doubt(changed: u128, now: u128) -> bool {
+  crate::workspace::time_in_doubt(changed, now)
+}
+
 /// Git's index file and the commit its HEAD names, as they stand; `None` where either is not to
 /// be relied on (no index, no commit, or an index written within the last tick).
 fn index_stamp(root: &Path) -> Option<String> {
   use std::os::unix::fs::MetadataExt;
   let file = root.join(".git").join("index");
   let meta = std::fs::metadata(&file).ok()?;
-  let written = meta.modified().ok()?;
-  if !std::time::SystemTime::now().duration_since(written).is_ok_and(|since| since >= std::time::Duration::from_millis(20)) {
+  if index_in_doubt(changed_at(&meta), crate::workspace::now_nanos()) {
     return None;
   }
   let (_, head) = git_head(root);
@@ -4726,4 +4747,24 @@ pub fn unadopt(root: &Path) -> Result<String> {
   }
   std::fs::remove_dir_all(root.join(".nv")).map_err(|e| format!("cannot remove {}: {e}", root.join(".nv").display()))?;
   Ok("nv is out of this directory: the files and the Git repository are as they were, and what nv had recorded is gone".into())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Sixty-seventh round: on a file system that keeps whole seconds, Git's index written twice in
+  /// the second nv looked at it came back with the inode, size and times it had, and nv took it
+  /// for the index it had read: a note of nothing staged let a sync write over what was staged,
+  /// and a commit took in what was staged while it prepared. An index written within its tick
+  /// is not known by its stamp.
+  #[test]
+  fn an_index_written_within_its_tick_is_not_known_by_its_stamp() {
+    let second = 1_797_000_000u128 * 1_000_000_000;
+    assert!(index_in_doubt(second, second + 900_000_000));
+    assert!(index_in_doubt(second, second + 2_000_000_000));
+    assert!(!index_in_doubt(second, second + 2_100_000_000));
+    assert!(index_in_doubt(second + 5, second + 5 + 19_000_000));
+    assert!(!index_in_doubt(second + 5, second + 5 + 21_000_000));
+  }
 }

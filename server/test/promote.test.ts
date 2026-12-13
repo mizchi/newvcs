@@ -8,7 +8,7 @@ import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo, SCOPE_REFS, CHECKS_SHOWN } = await import("../src/repo.ts");
+const { Repo, SCOPE_REFS, CHECKS_SHOWN, LANDINGS_SHOWN } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
@@ -630,6 +630,30 @@ test("a commit sent to two refs and put on a newer tip on each is known by its i
   const byFeat = await body(await t.ask(`/o/r/provenance/${onFeat[0]}`, { key: t.worker }));
   assert.equal(byFeat.ref, "feat");
   assert.equal((byFeat.landings as Json[]).length, 2);
+});
+
+test("a commit sent to more refs than are shown lists the first of its landings and says how many there are", async () => {
+  // Sixty-seventh round: provenance listed every landing, 2.23 MB for 6,000 refs, and would pass
+  // the 32 MiB that may cross from the object at some 90,000.
+  const t = await team();
+  const x = text("x\n");
+  const sent = commit(idOf(t.base), [["x", x]], "x");
+  const n = LANDINGS_SHOWN + 3;
+  const landed: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const f = text(`f${i}\n`);
+    const first = commit(idOf(t.base), [[`f${i}`, f]], `feat ${i}`);
+    assert.equal((await t.ask(`/o/r/push/r${i}?after=0`, { method: "POST", body: frame(first, f), key: t.worker })).status, 200);
+    const on = await t.ask(`/o/r/push/r${i}?after=1`, { method: "POST", body: frame(sent, x), key: t.worker });
+    assert.equal(on.status, 200, await on.clone().text());
+    landed.push(((await body(on)).commits as string[])[0]!);
+  }
+  for (const asked of [hex(idOf(sent)), landed[n - 1]!]) {
+    const p = await body(await t.ask(`/o/r/provenance/${asked}`, { key: t.worker }));
+    assert.equal((p.landings as Json[]).length, LANDINGS_SHOWN, asked);
+    assert.equal(p.landingsCount, n, asked);
+    assert.equal(p.landed, asked === landed[n - 1] ? landed[n - 1] : landed[0]);
+  }
 });
 
 test("a commit that landed as another and was then sent on itself names where it went next", async () => {

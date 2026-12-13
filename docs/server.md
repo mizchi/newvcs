@@ -674,8 +674,12 @@ nv team follow ./w w                     # a worker: the events since its cursor
   (`nv team provenance <url> <id>`) answers for either id; a commit that
   landed as it was sent has nothing to answer (404). A commit sent to two
   refs and put on a newer tip on each is known by its id as both:
-  `landings` lists every one, and `nv team provenance` names the others
-  (fifty-sixth round: it gave one and said nothing of the other). A commit that landed as another and was then sent on itself, by a writer that had synced it, and landed again as a third, is answered for with `sent`: where it went next (sixty-fourth round: asked of the second, only how it came was said). The client holds the
+  `landings` lists them, and `nv team provenance` names the others
+  (fifty-sixth round: it gave one and said nothing of the other). It lists
+  the first 64, by when they landed, and `landingsCount` says how many there
+  are; `sent` and `sentCount` likewise (sixty-seventh round: a commit sent to
+  6,000 refs made an answer of 2.23 MB, and at some 90,000 it would pass what
+  may cross from the object). A commit that landed as another and was then sent on itself, by a writer that had synced it, and landed again as a third, is answered for with `sent`: where it went next (sixty-fourth round: asked of the second, only how it came was said). The client holds the
   answer to the id it asked of, and the kept commit to the id it is said to
   have. Only a commit that landed as another is written down, and only one
   that lost a signature keeps its bytes twice; a commit that lands as sent
@@ -1124,7 +1128,9 @@ What the fifteenth round's server reviewer asked to have written down:
   and a push alike: nothing has been there for anyone to have seen.
   Before (thirty-second round), `since` and `log` answered with no
   commits and the ref where it was, and a push with `after=` past the end
-  was taken as if it were at the end. `z` and `stated` are 1 or 0, and
+  was taken as if it were at the end. A ref that does not exist is 404
+  ("no such ref") for `log` as for `since` (sixty-seventh round: `log`
+  answered 200 `[]` whatever `after` said). `z` and `stated` are 1 or 0, and
   anything else is refused (400), where before any value but 1 was 0.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404

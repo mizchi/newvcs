@@ -7367,3 +7367,56 @@ server, on a local server.
   may not. An operation named past its first part (`fetch/objects/extra`) was taken as the
   first; it is "unknown operation" now. What a candidate answers is bounded (the newest 1,024
   checks, and how many there are).
+
+## The sixty-seventh round
+
+Kept to the safe range, on e63b86b, with the same three random testers and an adversary of the
+server, on a local server. Three of the four ran part of their work on a file system that keeps
+whole seconds (ext4 made with 128-byte inodes, loop-mounted), the gap the sixty-sixth round
+opened.
+
+- **Beside Git**, against Git in a twin directory (150 seeds, 11,882 steps, 299 kills, 203
+  restores, 108 of them with a write in the window, and 199 earlier scripts again). On the
+  whole-second file system only, each fixed and checked with the reviewer's script, which lost
+  the work before and keeps it now:
+  - **Work lost inside the range.** nv noted "nothing staged" with Git's index's device, inode,
+    size and times. Git replaces the index through `index.lock`, so its inode goes back and forth
+    between two numbers, and two more writes in the second nv looked gave the very stamp it had
+    noted: a sync, then a push, wrote the ref's version over what the user had staged (3 of 3).
+    An index written within its tick is not noted
+    (`an_index_written_within_its_tick_is_not_known_by_its_stamp`).
+  - **Work lost inside the range.** A commit beside Git checks, once it has Git's lock, that the
+    index is the one it read what is staged from. Two `git update-index` writes in the same
+    second brought back its inode, size and times, and the commit took in contents staged while
+    it prepared, never on disk (8 of 8; the twentieth-round finding again). An index written
+    within its tick is known by what it holds too.
+  - **Work lost inside the range.** A restore or a sync that looked at a file, then had it
+    written in place with the same size in that second, took it as it was looked at: the restore
+    kept the bytes before the edit and wrote over it, and the sync said nothing (3 of 3). A look
+    taken within the file's tick says nothing of what it holds, and the file is read again
+    (`a_moment_taken_within_the_files_tick_does_not_name_what_it_holds`).
+- **Many writers on a local server**, against a model of the lines each writer added (95 seeds,
+  653 writers, about 41,700 commands, 384 kills, 3,451 writes followed at once by an edit of the
+  same size in the same second, 223 forks), on the whole-second file system: no work lost. A
+  fork on the same store and the same branch as its workspace moves the branch under it, and the
+  workspace cannot switch back once it leaves: written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states (about 320 seeds and
+  272,000 commands, 9,600 kills, 23,000 restores, 17,600 checkouts; 73 of the seeds on the
+  whole-second file system):
+  - **Work lost.** On a file system that keeps whole seconds, a `chmod` (even to the same mode),
+    a hard link or nv's own fork moved a file's change time to the second and left its
+    modification time old; a look noted both, and an edit of the same size in that second with
+    its modification time put back had all three as noted. Every look from then on took the
+    file as unchanged, a commit published the bytes before the edit, a restore wrote over it,
+    and reporting the write did not help (5 of 5 looks, 8 of 8 reports, 3 of 3 with a watcher).
+    The sixty-sixth round doubted a file whose modification time fell within its tick; one whose
+    change time does is doubted too
+    (`a_file_changed_in_any_way_within_its_tick_is_read_again`, and the reviewer's five
+    scripts, which lose nothing now).
+  - `restore --recorded` writes into a workspace checked out inside the workspace, `nv checkout`
+    makes one inside a store, and `~+1` is taken as `~1`: written down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not (about 13,500 new requests, and every earlier probe again). `provenance` listed every
+  landing of a commit, 2.23 MB for 6,000 refs and past what may cross from the object at some
+  90,000; it lists the first 64 and says how many there are. `log/<ref>` of a ref that does not
+  exist answered 200 `[]`; it is 404, as `since` is.

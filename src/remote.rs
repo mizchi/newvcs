@@ -4455,7 +4455,11 @@ fn arrive_from(
                    mark: Option<workspace::Moment>,
                    done: &mut Synced|
    -> Result<()> {
-    if let Some((mode, bytes)) = workspace::written_late(&ws.root, path, file, mark) {
+    if let Some((mode, bytes)) = workspace::written_late(&ws.root, path, file, mark)
+      // With no moment that says what it held (one taken within the file's tick), it is read: what
+      // the workspace knew it as is nothing that reached it late.
+      && (mark.is_some() || at(store, head_root, path)?.filter(|e| !e.is_dir()) != Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }))
+    {
       let on = done.written_late_kept.or(before);
       done.written_late_kept = Some(workspace::keep_late(store, ws, author, on, path, mode, &bytes)?);
       let said = String::from_utf8_lossy(path).into_owned();
@@ -4518,7 +4522,7 @@ fn arrive_from(
       keep_late(store, ws, author, &at_path, &file, mark, &mut done)?;
     }
     if !resuming && let Some(file) = workspace::held_open(&ws.root, &path) {
-      let mark = workspace::moment_of(&file);
+      let mark = workspace::settled_moment(&file);
       watching = Some((path.clone(), file, mark));
     }
     // A link made where one of the path's directories stood, since the files were looked at (or

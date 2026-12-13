@@ -478,10 +478,20 @@ fn team(args: &[String]) -> Result<()> {
         let o = |name: &str| other[name].as_str().unwrap_or_default().to_string();
         println!("also on `{}` as {} at position {}, pushed by {}", o("ref"), o("landed"), other["seq"], o("by"));
       }
+      // Only the first of them are listed (sixty-seventh round: every one was, 2.23 MB for 6,000).
+      let more = |count: &str, listed: &str| {
+        found[count].as_u64().unwrap_or(0).saturating_sub(found[listed].as_array().map_or(0, |l| l.len() as u64))
+      };
+      if more("landingsCount", "landings") > 0 {
+        println!("and on {} more refs", more("landingsCount", "landings"));
+      }
       // Itself sent on by a writer that had synced it, it landed again as another.
       for next in found["sent"].as_array().into_iter().flatten() {
         let o = |name: &str| next[name].as_str().unwrap_or_default().to_string();
         println!("sent on to `{}`, landed as {} at position {}, pushed by {}", o("ref"), o("landed"), next["seq"], o("by"));
+      }
+      if more("sentCount", "sent") > 0 {
+        println!("and sent on to {} more", more("sentCount", "sent"));
       }
       if found["signed"].as_bool() == Some(true) {
         println!("its signature was made over the commit as it was submitted:\n{}", s("commit"));

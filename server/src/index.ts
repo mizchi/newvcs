@@ -2053,7 +2053,8 @@ export default {
       }
       if (what === "log") {
         const head = await repo.head(arg);
-        if (!head) return json([]);
+        // As `since` (sixty-seventh round: a ref that does not exist was 200 `[]`, whatever `after` said).
+        if (!head) return json({ error: "no such ref" }, 404);
         if ((after ?? 0) > head.seq) return json({ error: pastTheEnd(head.seq) }, 400);
         return new Response(streamOf(logJson(repo, arg, after ?? 0, head.seq)), { headers: { "content-type": "application/json" } });
       }

@@ -153,7 +153,17 @@ fn indexed(path: &Path, entry: Entry) -> Indexed {
 /// `indexed`, from what the file system said of the file at some moment.
 fn indexed_as(meta: &std::fs::Metadata, entry: Entry) -> Indexed {
   let (mtime, ctime) = (mtime_of(meta), ctime_of(meta));
-  Indexed { entry, size: meta.len(), mtime: if racy(mtime, now_nanos(), coarse(u128::from(ctime))) { 0 } else { mtime }, ctime }
+  Indexed { entry, size: meta.len(), mtime: noted_mtime(mtime, u128::from(ctime), now_nanos()), ctime }
+}
+
+/// The modification time a look notes for a file, or 0 where it is not to be believed: one so
+/// recent that another write could have it too, and, on a file system that keeps whole seconds,
+/// any time of a file that changed in any way within its tick (sixty-seventh round: a `chmod`
+/// moved the ctime to the second and left the mtime old, and an edit of the same size in that
+/// second with its mtime put back had all three as noted).
+fn noted_mtime(mtime: u128, ctime: u128, now: u128) -> u128 {
+  let whole = coarse(ctime);
+  if racy(mtime, now, whole) || (whole && racy(ctime, now, true)) { 0 } else { mtime }
 }
 
 /// `indexed`, for a file read at or after `began` (nanoseconds since 1970): one the file system says
@@ -7235,7 +7245,7 @@ fn restore_noted_as(
     // The file as it stands, held open: a write that reaches it after the last look, and before
     // it is written over or removed, is in it still when that is done, and is kept from it.
     let held = held_open(&ws.root, &path);
-    let mut mark = held.as_ref().and_then(moment_of);
+    let mut mark = held.as_ref().and_then(settled_moment);
     // Finishing one cut short, the index does not say what is at the path (the run cut short may
     // have written it): what is there as this run begins on it is what it looked at.
     let resumed_look = if resuming && link_on_the_way(&ws.root, &path).is_none() {
@@ -7338,7 +7348,7 @@ fn restore_noted_as(
         break;
       }
       let full = ws.root.join(to_path(&path));
-      mark = held.as_ref().and_then(moment_of);
+      mark = held.as_ref().and_then(settled_moment);
       let now = std::fs::symlink_metadata(&full).ok().and_then(|meta| read_content(&full, &meta).ok());
       match now {
         Some((mode, bytes)) if mode != kept.mode || object_id(Kind::Blob, &bytes) != kept.id => {
@@ -9318,6 +9328,26 @@ pub fn moment_of(file: &std::fs::File) -> Option<Moment> {
   file.metadata().ok().map(|meta| moment_in(&meta))
 }
 
+/// A file's `Moment`, where it names what the file holds: not one taken while the file could still
+/// be written again with nothing to tell it by, within `RACY_NANOS` of its last change and, on a
+/// file system that keeps whole seconds, within the rest of its tick (sixty-seventh round: written
+/// in place with the same size in the second a restore or a sync looked at it, it had every time
+/// it had then, and the edit was written over). With none, what the file holds is read again.
+pub fn settled_moment(file: &std::fs::File) -> Option<Moment> {
+  moment_of(file).filter(|moment| settled(*moment, now_nanos()))
+}
+
+fn settled(moment: Moment, now: u128) -> bool {
+  let changed = (moment.3.max(0) as u128) * 1_000_000_000 + moment.4.max(0) as u128;
+  !time_in_doubt(changed, now)
+}
+
+/// Whether something the file system dates `changed` may change again by `now` with nothing to
+/// tell it by: `racy`, judged coarse or fine by the time itself.
+pub(crate) fn time_in_doubt(changed: u128, now: u128) -> bool {
+  racy(changed, now, coarse(changed))
+}
+
 /// The same but for when the file last changed in any way, which a rename of it changes: the
 /// look before the rename compares that too.
 pub fn same_but_renamed(a: Moment, b: Moment) -> bool {
@@ -10870,6 +10900,40 @@ mod tests {
     assert!(!changed_by(second + 6, second + 5));
     assert!(!changed_by(second, second + 400_000_000));
     assert!(changed_by(second, second + COARSE_NANOS));
+  }
+
+  /// Sixty-seventh round: on a file system that keeps whole seconds, a `chmod` (or a hard link, or
+  /// nv's own fork) moved a file's ctime to the second and left its mtime old; a look noted both,
+  /// and an edit of the same size in that second with its mtime put back had all three as noted.
+  /// The edit was in no state, and a commit published the bytes before it. A file whose ctime is
+  /// within its tick is noted as one to read again, whatever its mtime.
+  #[test]
+  fn a_file_changed_in_any_way_within_its_tick_is_read_again() {
+    let second = 1_797_000_000u128 * 1_000_000_000;
+    let old = second - 3_600 * 1_000_000_000;
+    assert_eq!(noted_mtime(old, second, second + 400_000_000), 0);
+    assert_eq!(noted_mtime(old, second, second + COARSE_NANOS + RACY_NANOS), old);
+    // A fine ctime is Git's rule: the mtime is judged as it is.
+    assert_eq!(noted_mtime(old, second + 3, second + 3 + 1_000), old);
+    assert_eq!(noted_mtime(second + 1, second + 3, second + 3 + 1_000), 0);
+  }
+
+  /// Sixty-seventh round: a file looked at, then written in place with the same size in the same
+  /// second, on a file system that keeps whole seconds, had every time it had when it was looked
+  /// at, and a restore or a sync wrote over the edit. A moment taken while the file could still
+  /// change with nothing to tell it by does not say what the file holds.
+  #[test]
+  fn a_moment_taken_within_the_files_tick_does_not_name_what_it_holds() {
+    let second = 1_797_000_000i64;
+    let at = |s: i64, n: i64| -> Moment { (5, s, n, s, n, 0o100644, (1, 2)) };
+    let nanos = |s: i64, n: i64| s as u128 * 1_000_000_000 + n as u128;
+    // Whole seconds: not before the tick is over.
+    assert!(!settled(at(second, 0), nanos(second, 900_000_000)));
+    assert!(!settled(at(second, 0), nanos(second + 1, 999_000_000)));
+    assert!(settled(at(second, 0), nanos(second + 2, RACY_NANOS as i64)));
+    // Fine times: past `RACY_NANOS`.
+    assert!(!settled(at(second, 7), nanos(second, 7 + RACY_NANOS as i64 - 1)));
+    assert!(settled(at(second, 7), nanos(second, 7 + RACY_NANOS as i64)));
   }
 
   /// A review of the pull request: a note of a move written by a build that noted bytes to write

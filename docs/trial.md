@@ -188,7 +188,13 @@ writers, `restore` to a snapshot after a hard reset below what was pushed brough
 writer's removal, and a fork made while its workspace was swapped with another pushed the other's
 work away; and an edit was taken as unchanged on a file system that keeps whole seconds, or
 when made, its time put back, while a restore went on writing other files. All are fixed, and
-the sixty-sixth is not counted as clean.
+the sixty-sixth is not counted as clean. The sixty-seventh lost work four ways, all on a file
+system that keeps whole seconds: Git's index written twice in the second nv looked came back as
+the index nv had read, so that a sync wrote over what was staged and a commit took in what was
+staged while it prepared; a file written in place in the second a restore or a sync looked at it
+was taken as it was looked at; and a file whose change time alone fell on the second was taken as
+unchanged after an edit with its time put back. All are fixed, and the sixty-seventh is not
+counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
