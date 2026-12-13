@@ -210,6 +210,11 @@ The seventy-first lost work twice: a Git merge stopped while `nv restore` wrote,
 next look removed, and a sync that stopped or was undone after a reset below what an earlier
 sync brought, which wrote down a place below that sync and opened a restore past it. Both are
 fixed, and the seventy-first is not counted as clean.
+The seventy-second lost work five times: a later edit of a file a restore wrote in a merge's
+window, a series of Git's (two cherry-picks, `am -3` of two) whose second step stopped while a
+restore or a sync wrote, a restore killed in such a window, a `git rebase` copy of another
+writer's synced commit that took back its revert, and an edit after a settling committed apart
+folded under it. All are fixed, and the seventy-second is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

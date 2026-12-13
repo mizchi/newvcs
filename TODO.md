@@ -1,5 +1,25 @@
 # TODO
 
+## From the seventy-second round
+
+- [ ] Beside Git: while a `restore before-sync` is stopped by a merge of Git's, `nv snapshot` and
+  `nv mark` exit 2, though the documentation says recording goes on.
+- [ ] Beside Git: after a restore killed in a merge's window, `nv check` advises the restore,
+  which refuses; and `nv check` exits 0 in a step while a rebase or bisect is stopped with
+  conflicts.
+- [ ] States: a sync or a push whose writes fail for a full disk part way exits 2 with only the
+  system's reason ("landed ... could not be noted" after files were written), not what to run.
+- [ ] States: a `restore pushed` cut short by a full disk advises `nv restore <dir> <id>`, which
+  refuses.
+- [ ] States: a commit given no message after a conflicted sync cut short says only "a commit
+  needs a message".
+- [ ] Server: an adoption's list of missing files leaves out files below a directory the
+  repository already knows; the push that sets them is then refused 400 (`repro-46.py`).
+- [ ] Server: pins and promotion on a ref not under the `promoted` rule work and are not
+  documented; a pin to an unstarted ref asks for a first push "before it is under a rule"
+  though no rule asked; declarations on a promoted-only ref are taken, and a promotion that
+  lands a declared path does not name it (`repro-47.py`).
+
 ## From the seventy-first round
 
 - [ ] Beside Git: a `git merge --squash` made in a push's catch-up window is unstaged and kept as a

@@ -2382,7 +2382,7 @@ fn a_restore_killed_in_a_window_of_git_s_does_not_revert_what_git_brought_in() {
         "sleep 1; git update-index -q --refresh; NV_PAUSE_AT=restore-placing NV_DIE_AT=restore-swapped $NV restore . k0 2>&1 & nv=$!; sleep 1; {run} >/dev/null 2>&1; wait $nv; true"
       ),
     );
-    ok(&dir, &format!("{conclude}"));
+    ok(&dir, conclude);
     let said = ok(&dir, "$NV commit . after 2>&1; true");
     assert_eq!(
       ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"),

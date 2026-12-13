@@ -7631,3 +7631,62 @@ failures injected at every write of a command.
   ref was put under the `promoted` rule, is answered 403: written down in `TODO.md`.
 
 Work was lost twice, and the seventy-first is not counted as clean.
+
+## The seventy-second round
+
+Kept to the safe range, on 2495983, with the same three random testers and an adversary of the
+server, on a local server, part of it with write failures injected at every write of a command.
+
+- **Beside Git**, against Git in a twin directory and scenarios around each window in which Git
+  acted while nv wrote:
+  - **Work lost inside the range.** A later edit of a file a restore wrote in a merge's window
+    was taken for the restore's and put back as Git's commit had it. What is put back is only
+    what is still as the restore wrote it, read from the file
+    (`a_later_edit_of_a_file_a_restore_wrote_in_a_merge_window_stays`).
+  - **Work lost inside the range.** A series of Git's (`git cherry-pick A B`, `git am -3` of two)
+    whose first step moved HEAD and whose second stopped, in a restore's or a sync's window: the
+    note of what the restore wrote went with the first step, and a sync put a file back as HEAD
+    had it over the version the second step had staged. The note stays while Git is bringing
+    something in, and a file is put back as Git's index has it then
+    (`a_series_of_git_s_stopped_in_a_restore_s_window_keeps_its_change_once_concluded`,
+    `beside_git_a_series_stopped_during_a_sync_keeps_its_change_on_disk`).
+  - **Work lost inside the range.** A restore killed in the window of a cherry-pick or a merge,
+    after it wrote over what Git's move had written and before it noted it, was given up with
+    its file left: the next commit reverted what Git brought in. Given up, what it wrote over
+    Git's move is put back as Git has it, and said
+    (`a_restore_killed_in_a_window_of_git_s_does_not_revert_what_git_brought_in`).
+  - **Work lost inside the range.** A `git rebase` of a line holding another writer's synced
+    commit made it again as one of the workspace's; after the other writer reverted it, the
+    sync took the copy for the workspace's own change and the push took the revert back. Such a
+    copy (the same author, message and changes) is merged from what the ref's commit left, as
+    `git pull --rebase` drops it
+    (`beside_git_a_copy_of_the_ref_s_commit_made_by_a_rebase_does_not_take_back_its_revert`).
+  - `nv push` was not refused while Git's index held a conflict of a `cherry-pick -n` or a
+    `merge --squash`; it is now (`a_push_waits_for_a_conflict_gits_index_holds`).
+- **Many writers on a local server** (6,140 commands, 70 kills, 233 matrix cases, 162 runs on a
+  full disk): no work lost. A sync killed once it had moved its head left a file in
+  `.nv/writing` that nothing removed; the finishing sync removes it, and each command removes
+  the directories it made there as it ends
+  (`a_sync_killed_late_is_finished_with_nothing_left_in_writing`).
+- **Snapshots, restores, checkouts and forks**, against a model of states (about 205,000 commands
+  and 8,000 kills):
+  - **Work lost inside the range.** A settling committed apart with a message, the file edited
+    again and a commit given no message: the edit was folded into the commit held out of and the
+    commit made apart put back on top, so the push published the settled version over the edit.
+    The note of the settling is spent once it is committed apart
+    (`an_edit_after_a_settling_committed_apart_is_not_folded_under_it`).
+  - A link or a directory made where the ref changed a file, while a sync was cut short before
+    it wrote, stood as the writer's without a word, and the next push took the other writer's
+    change back (it is in the ref's history). It stands and is named with the other changes made
+    while the sync was cut short (`a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace`).
+  - A sync cut short and finished after the writer made a directory where the ref brings a file
+    (or made again, under a directory the ref makes a file of, what the cut sync had removed)
+    wrote other files and then stopped on "Is a directory". It refuses first, naming the path,
+    as a sync not cut short does (`a_finishing_sync_names_a_directory_in_the_way_before_it_writes`).
+  - Smaller findings (exit codes and advice after a full disk, a cut `restore pushed`) are written
+    down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not. An adoption's list of missing files leaves out files below a directory the repository
+  already knows: written down in `TODO.md`.
+
+Work was lost five times, and the seventy-second is not counted as clean.

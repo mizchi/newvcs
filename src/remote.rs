@@ -4004,7 +4004,7 @@ fn arrive_from(
     if !found.is_empty() {
       let again = if resuming { "then sync again, which finishes the sync that was cut short" } else { "then sync" };
       return Err(format!(
-        "not tracked here, and where the ref brings a file of its own, or in a directory where it brings one: {}. Nothing was touched.\nnv does not track it (it is left out, by `.gitignore` or Git's exclude file), and the sync would write over it: move it elsewhere, {again}.",
+        "not tracked here, and where the ref brings a file of its own, or in a directory where it brings one: {}. Nothing was touched.\nnv has not recorded it (it is left out, by `.gitignore` or Git's exclude file, or stands where the ref has a file or a directory), and the sync would write over it: move it elsewhere, {again}.",
         found.join(", ")
       ));
     }

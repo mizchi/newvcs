@@ -10412,7 +10412,62 @@ pub fn untracked_under_as(
   };
   let mut found = untracked_in_the_way(store, &ws.root, from, changes, false, true)?;
   if left_out_only {
-    found.retain(|path| crate::ignore::is_ignored(&ws.root, path));
+    // What cannot be taken in as the writer's is in the way all the same, left out or not: a
+    // directory, or what is in it, where a file has to be written, and a file where a directory
+    // has to be made (seventy-second round: the finishing sync wrote other files first, then
+    // stopped on "Is a directory").
+    let writes: std::collections::HashSet<&[u8]> =
+      changes.iter().filter(|(_, entry)| entry.is_some_and(|e| !e.is_dir())).map(|(path, _)| path.as_slice()).collect();
+    let dirs: std::collections::HashSet<&[u8]> = changes
+      .iter()
+      .filter(|(_, entry)| entry.is_some())
+      .flat_map(|(path, _)| path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &path[..at]))
+      .collect();
+    // Where the state left tracks a file, what stands there now is the writer's change to that
+    // file, and the sync takes it in as one and says so (thirteenth round, seventh pass).
+    let mut tracked: std::collections::HashSet<&[u8]> = Default::default();
+    if let Some(root) = from {
+      for path in writes.iter().chain(&dirs) {
+        if crate::manifest::lookup(store, root, path)?.is_some_and(|entry| !entry.is_dir()) {
+          tracked.insert(path);
+        }
+      }
+    }
+    let writes: std::collections::HashSet<&[u8]> = writes.into_iter().filter(|path| !tracked.contains(path)).collect();
+    let dirs: std::collections::HashSet<&[u8]> = dirs.into_iter().filter(|path| !tracked.contains(path)).collect();
+    let structural = |path: &[u8]| {
+      dirs.contains(path)
+        || path.iter().enumerate().any(|(at, b)| *b == b'/' && writes.contains(&path[..at]))
+        || (writes.contains(path) && std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir()))
+    };
+    found.retain(|path| structural(path) || crate::ignore::is_ignored(&ws.root, path));
+    // And a file made again, since the kill, under a directory the ref makes a file of, where the
+    // command cut short had removed what the directory held: it is tracked by the state left, so
+    // not looked for above (seventy-second round: "Is a directory", the other files written).
+    let leaving: std::collections::HashSet<&[u8]> =
+      changes.iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path.as_slice()).collect();
+    for write in &writes {
+      let mut dirs = vec![write.to_vec()];
+      while let Some(dir) = dirs.pop() {
+        if !std::fs::symlink_metadata(ws.root.join(to_path(&dir))).is_ok_and(|meta| meta.is_dir()) {
+          continue;
+        }
+        let Ok(entries) = std::fs::read_dir(ws.root.join(to_path(&dir))) else {
+          found.push(dir);
+          continue;
+        };
+        for entry in entries.flatten() {
+          let below = [dir.as_slice(), b"/", entry.file_name().as_encoded_bytes()].concat();
+          if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            dirs.push(below);
+          } else if !leaving.contains(below.as_slice()) {
+            found.push(below);
+          }
+        }
+      }
+    }
+    found.sort();
+    found.dedup();
   }
   Ok(shown_all(&found))
 }

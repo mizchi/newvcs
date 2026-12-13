@@ -4507,6 +4507,59 @@ fn a_conflict_of_an_edit_not_committed_does_not_stop_at_a_commit() {
   assert!(below.contains("+W2-committed") && !below.contains("+W2\n"), "{below}");
 }
 
+/// Seventy-second round: a sync cut short before it wrote, finished by `nv sync` after the writer
+/// made a directory where the ref brings a file (or a file again where it brings a directory),
+/// wrote other files first and then stopped on the system's error ("Is a directory", "File
+/// exists"). An uncut sync refuses, naming the path, with nothing touched; so does one finishing
+/// another, before it writes the first file.
+#[test]
+fn a_finishing_sync_names_a_directory_in_the_way_before_it_writes() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-noted", "arrive-removed"] {
+    let (root, run) = two_writers(&format!("finish-dir-in-way-{point}"));
+    assert_eq!(run("w1", "mkdir d && echo x > d/x && $NV commit . d >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "$NV sync . >/dev/null").0, 0);
+    assert_eq!(
+      run(
+        "w1",
+        "perl -pi -e 's/^1$/w1/' a.txt && echo theirs > n && rm b.txt && mkdir b.txt && echo in > b.txt/in && rm -r d && echo dfile > d && $NV commit . w1 >/dev/null && $NV push . >/dev/null"
+      )
+      .0,
+      0
+    );
+    run("w2", &format!("NV_NO_WATCH=1 NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; true"));
+    // The writer makes a directory where the ref brings a file, and makes again what the cut
+    // sync had removed where the ref brings a file or a directory.
+    assert_eq!(
+      run(
+        "w2",
+        "mkdir n && echo MINE > n/mine && { [ -e b.txt ] || echo mine > b.txt; } && { [ -e d/x ] || { mkdir -p d && echo MINE-X > d/x; }; }"
+      )
+      .0,
+      0
+    );
+    let (code, said) = run("w2", "NV_NO_WATCH=1 $NV sync .");
+    assert_ne!(code, 0, "{point}: {said}");
+    assert!(said.contains("n/mine") && said.contains("Nothing was touched"), "{point}: {said}");
+    if point == "arrive-removed" {
+      assert!(said.contains("d/x"), "{point}: {said}");
+    }
+    assert_eq!(std::fs::read_to_string(root.join("w2/a.txt")).unwrap(), "1\n2\n3\n4\n5\n6\n", "{point}: {said}");
+    assert_eq!(std::fs::read_to_string(root.join("w2/n/mine")).unwrap(), "MINE\n");
+    // Moved away, the sync finishes.
+    let moved = match point {
+      "arrive-removed" => "mv n ../n-saved && mv d ../d-saved && rm -f b.txt",
+      _ => "mv n ../n-saved",
+    };
+    let (code, said) = run("w2", &format!("{moved} && NV_NO_WATCH=1 $NV sync . && cat n b.txt/in d"));
+    assert_eq!(code, 0, "{point}: {said}");
+    assert!(said.ends_with("theirs\nin\ndfile\n"), "{point}: {said}");
+  }
+}
+
 /// Found by the oracle of `formal/stop`: an edit not committed that meets the ref's change, a
 /// sync killed after its note (before it wrote a file), and another line edited by hand. The sync
 /// finished from its note took the file for one it had left with both versions and the writer
