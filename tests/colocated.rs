@@ -2315,6 +2315,49 @@ fn a_later_edit_of_a_file_a_restore_wrote_in_a_merge_window_stays() {
   }
 }
 
+/// Seventy-second round: in a restore's window Git ran a series of two (`git cherry-pick A B`,
+/// `git am -3` of two patches) whose first step moved HEAD and whose second stopped on another
+/// file, with the restore's file staged clean. The restore's end took the first step in and let
+/// the note of what it wrote go: concluded, Git's commit had the series' version and the disk the
+/// restore's, and the next `nv commit` published the restore's over it.
+#[test]
+fn a_series_of_git_s_stopped_in_a_restore_s_window_keeps_its_change_once_concluded() {
+  for (n, (run, go_on)) in
+    [("git cherry-pick side~1 side", "GIT_EDITOR=true git cherry-pick --continue"), ("git am -3 ../two-$N.patch", "git am --continue")]
+      .iter()
+      .enumerate()
+  {
+    let dir = adopted(&format!("restore-window-series-{n}"));
+    let (run, go_on) = (run.replace("$N", &n.to_string()), go_on.to_string());
+    ok(
+      &dir,
+      &format!(
+        "git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && echo side > a.txt && echo xS > d/x.txt && git commit -qam side-ax && git format-patch -q -2 --stdout side > ../two-{n}.patch && git switch -q main && echo xM > d/x.txt && git commit -qam main-x"
+      ),
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > a.txt && $NV mark . k0 >/dev/null && git checkout -q -- a.txt",
+    );
+    let out = sh(
+      &dir,
+      &format!(
+        "sleep 1; git update-index -q --refresh; NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {run} >/dev/null 2>&1; wait $nv"
+      ),
+    );
+    ok(&dir, &format!("echo xR > d/x.txt && git add d/x.txt && {go_on} >/dev/null 2>&1"));
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "side", "{run}: Git's series did not conclude:\n{}", text(&out));
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(
+      ok(&dir, "git show HEAD:a.txt"),
+      "side",
+      "{run}: the restore's file was published over the series' change:\n{}\n{said}",
+      text(&out)
+    );
+    assert_eq!(ok(&dir, "git show HEAD:n.txt"), "nS", "{run}");
+  }
+}
+
 /// Sixty-ninth round: the user uncommitted Git's last commit (`git reset [--soft] HEAD~1`, which
 /// leaves the files alone) while `nv restore` wrote a state of that commit. The restore put its file
 /// back "as Git's commit has it", which was the commit reset to: neither the restore nor the user had

@@ -1636,12 +1636,22 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // back made nothing, and what it goes back to is older than the restore (sixty-ninth round:
         // after `git reset HEAD~1` in the window, the restore's files were set to the commit reset
         // to, which neither order of the two gives).
-        if let (Some(over), Some(was), Some(theirs)) = (still_as_noted(store, &root, RESTORED, from, &index)?, was, id) {
+        if let (Some(over), Some(was), Some(theirs)) = (still_as_noted(&root, RESTORED), was, id) {
           let met = first_parents_meet(store, was, theirs)?.unwrap_or(was);
           let (agreed, git_has) = (root_of(store, Some(met))?, root_of(store, Some(theirs))?);
-          let moved: std::collections::HashSet<Vec<u8>> =
-            crate::manifest::diff(store, agreed, git_has)?.into_iter().map(|(path, _)| path).filter(|path| over.contains(path)).collect();
-          put_back_as_git_has(store, ws, Some(&moved), from, from, &differ, &mut restored_back)?;
+          // Each as Git's commit has it, whatever nv's index says: the note has already said the
+          // file is as the restore wrote it, and a follow between may have left the index on a
+          // commit of Git's that the file is not (seventy-second round: a series whose first step
+          // moved HEAD and whose next stopped, concluded after the restore).
+          let moved: Vec<crate::manifest::Change> = crate::manifest::diff(store, agreed, git_has)?
+            .into_iter()
+            .filter(|(path, _)| over.contains(path))
+            .map(|(path, _)| {
+              let entry = git_has.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+              Ok((path, entry))
+            })
+            .collect::<Result<_>>()?;
+          put_back_as_git_has(store, ws, None, from, from, &moved, &mut restored_back)?;
         }
         // Whatever Git's move was: a commit on top of that point, or one that took the
         // workspace's own commit back (`git commit --amend`, `git reset HEAD~1`). What the sync
@@ -1665,7 +1675,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // that put the workspace's own commit on the ref's, what `before-sync` goes back to is not
         // below the point the two last agreed, and a commit, an amend or a reset back of Git's
         // was left with A's work reverted on disk, which the next push published).
-        let went_back = still_as_noted(store, &root, WENT_BACK, from, &index)?;
+        let went_back = still_as_noted(&root, WENT_BACK);
         if kept.is_none()
           && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
           && mine != was
@@ -1758,8 +1768,14 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // reviewer of the pull request: Git was brought forward over a reset).
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
-      let _ = std::fs::remove_file(meta(&root, RESTORED));
-      let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+      // Not what a restore noted while Git is still in the middle of what moved HEAD: a series
+      // (`git cherry-pick A B`, `git am` of two) whose first step moved it and whose next stopped
+      // has its move still to come (seventy-second round: the note went with the first step, and
+      // the commit after the series published the restore's file over the second's change).
+      if bringing_in(&root).is_none() {
+        let _ = std::fs::remove_file(meta(&root, RESTORED));
+        let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+      }
       if stands.is_none() {
         let _ = std::fs::remove_file(meta(&root, STANDING));
       }
@@ -4420,33 +4436,29 @@ fn noted_writes(root: &Path, name: &str) -> Option<Noted> {
   )
 }
 
-/// Of what a note names, the paths nv has as the note says they were written (`at`, the workspace
-/// it stands on): not one a writer wrote over since, recorded or not (seventy-second round).
-/// Nor one nv looked at since and found otherwise (`index`): a command that records what it finds
-/// on its way (`nv commit`) has it in its index before it is in a state.
-fn still_as_noted(
-  store: &mut Store,
-  root: &Path,
-  name: &str,
-  at: Option<Id>,
-  index: &workspace::Index,
-) -> Result<Option<std::collections::HashSet<Vec<u8>>>> {
-  let Some(noted) = noted_writes(root, name) else { return Ok(None) };
+/// Of what a note names, the paths whose files hold what the note says was written: not one a
+/// writer wrote over since, recorded or not (seventy-second round). A file is read, not taken
+/// for what nv's head or index has: the noted paths are few.
+fn still_as_noted(root: &Path, name: &str) -> Option<std::collections::HashSet<Vec<u8>>> {
+  let noted = noted_writes(root, name)?;
   let mut kept = std::collections::HashSet::new();
   for (path, wrote) in noted {
+    // What the file holds now is the word: a follow between may have moved nv's head to a commit
+    // of Git's that does not have it (seventy-second round: the first step of a series moved
+    // HEAD, and the restore's file, still as written, was no longer the head's).
     if let Some(wrote) = wrote {
-      let has = match at {
-        Some(at) => crate::manifest::lookup(store, at, &path)?.filter(|e| !e.is_dir()).map(|e| e.id),
-        None => None,
+      let now = match workspace::content_at(root, &path) {
+        Ok(Some((_, bytes))) => Some(crate::store::object_id(crate::store::Kind::Blob, &bytes)),
+        Ok(None) => None,
+        Err(_) => continue,
       };
-      let seen = index.get(&path).map(|known| known.entry.id);
-      if has != wrote || seen.is_some_and(|seen| Some(seen) != wrote) || (seen.is_none() && wrote.is_some()) {
+      if now != wrote {
         continue;
       }
     }
     kept.insert(path);
   }
-  Ok(Some(kept))
+  Some(kept)
 }
 
 fn note_published(root: &Path, before: &str, after: &str) {
