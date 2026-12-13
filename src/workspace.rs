@@ -7371,6 +7371,12 @@ fn restore_noted_as(
   // files were recorded is kept, on top of what was kept, before it goes (twenty-third round: an
   // edit made while a restore ran was written over, and was in no state).
   let mut links_kept: Vec<Vec<u8>> = Vec::new();
+  // Where Git was, once it had moved, just before each file was written: a commit Git had made
+  // by then holds that file as Git made it, not as nv wrote it (seventy-fourth round: a
+  // `git revert HEAD` made in the window, before the restore wrote the file it reverted, was taken
+  // for a commit that took the restore's file in, and the file was put back as the commit
+  // reverted had it). Two small reads a file, and only beside Git.
+  let mut git_before: std::collections::HashMap<Vec<u8>, String> = std::collections::HashMap::new();
   // Every look done, nothing written yet: where a writer's save before the first file is found.
   crate::limits::pause_at(if undo.is_some() { "undo-writing" } else { "restore-writing" });
   for (path, entry) in removals_first(changes) {
@@ -7522,6 +7528,12 @@ fn restore_noted_as(
     let looked = last_kept_entry.or(if resuming { resumed_look } else { index.get(&path).map(|known| known.entry) });
     // The last look at this file done, and nothing written over it yet.
     placing(&ws.root, "restore-placing")?;
+    if !resuming
+      && git_was.is_some()
+      && let Some((_, Some(oid))) = crate::colocated::where_git_is(&ws.root).filter(|now| Some(now) != git_was.as_ref())
+    {
+      git_before.insert(path.clone(), oid);
+    }
     // Whether the file held open is still as it was looked at, all of it: then what the swap sets
     // aside, if it is that file and nothing more reached it, need not be read again.
     let still = held.as_ref().is_some_and(|file| moment_of(file) == mark);
@@ -7680,7 +7692,7 @@ fn restore_noted_as(
         Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| !e.is_dir()),
         None => None,
       };
-      wrote.push((path.clone(), entry.map(|e| e.id)));
+      wrote.push((path.clone(), entry.map(|e| e.id), git_before.remove(path)));
     }
     crate::colocated::note_restored_over(&ws.root, &wrote, !matches!(going, Going::State))?;
   }

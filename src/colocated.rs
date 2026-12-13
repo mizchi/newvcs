@@ -1697,11 +1697,15 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           // (sixty-fourth round: A's work was taken off the ref, from a restore finished after a
           // kill, and from one whose files Git's commit caught part way).
           let (agreed, git_has) = (root_of(store, Some(was))?, root_of(store, Some(theirs))?);
+          // Not one Git's commit had as nv wrote it before nv wrote it: a revert the user made
+          // with Git in the window (`git revert HEAD`), which took nothing in from nv (seventy-fourth
+          // round: put back, the next commit published the change both had taken back).
+          let before = noted_git_before(&root, WENT_BACK);
           let mut taken: Vec<crate::manifest::Change> = Vec::new();
           for (path, entry) in crate::manifest::diff(store, base, agreed)? {
             let wrote = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
             let committed = git_has.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
-            if committed == wrote && workspace::still_as_indexed(ws, &index, &path) {
+            if committed == wrote && workspace::still_as_indexed(ws, &index, &path) && !had_before(store, &before, &path, wrote)? {
               taken.push((path, entry));
             }
           }
@@ -4481,9 +4485,18 @@ const WENT_BACK: &str = "git-went-back-over";
 /// Each path with the content it was written with (none where it was removed), so that a file a
 /// writer wrote over since is told from one still as the restore wrote it (seventy-second round:
 /// kept while Git's merge stayed stopped, the note put back a writer's later edit).
-pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>)], back: bool) -> Result<()> {
-  let text: String =
-    paths.iter().map(|(path, id)| format!("{} {}\n", hex(path), id.as_ref().map_or("-".to_string(), |id| hex(id)))).collect();
+/// And, where Git had moved by the time the file was written, the commit Git was at then.
+pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, Option<String>)], back: bool) -> Result<()> {
+  let text: String = paths
+    .iter()
+    .map(|(path, id, git)| {
+      let id = id.as_ref().map_or("-".to_string(), |id| hex(id));
+      match git {
+        Some(git) => format!("{} {id} {git}\n", hex(path)),
+        None => format!("{} {id}\n", hex(path)),
+      }
+    })
+    .collect();
   crate::write_durable(&meta(root, if back { WENT_BACK } else { RESTORED }), text)
 }
 
@@ -4510,6 +4523,21 @@ fn noted_writes(root: &Path, name: &str) -> Option<Noted> {
   )
 }
 
+/// Of what a note names, the commit of Git's each path was written after, where Git had moved by
+/// then: one that holds the path as it was written had it before nv wrote it, and took nothing in.
+fn noted_git_before(root: &Path, name: &str) -> std::collections::HashMap<Vec<u8>, crate::store::GitOid> {
+  let Ok(text) = std::fs::read_to_string(meta(root, name)) else { return Default::default() };
+  text
+    .lines()
+    .filter_map(|line| {
+      let mut fields = line.split(' ');
+      let path = unhex(fields.next()?)?;
+      let oid = unhex(fields.nth(1)?).and_then(|bytes| crate::store::GitOid::try_from(bytes).ok())?;
+      Some((path, oid))
+    })
+    .collect()
+}
+
 /// Of what a note names, the paths whose files hold what the note says was written: not one a
 /// writer wrote over since, recorded or not (seventy-second round). A file is read, not taken
 /// for what nv's head or index has: the noted paths are few.
@@ -4533,6 +4561,19 @@ fn still_as_noted(root: &Path, name: &str) -> Option<std::collections::HashSet<V
     kept.insert(path);
   }
   Some(kept)
+}
+
+/// Whether the commit of Git's noted as where Git was before nv wrote `path` held it as nv wrote it.
+fn had_before(
+  store: &mut Store,
+  before: &std::collections::HashMap<Vec<u8>, crate::store::GitOid>,
+  path: &[u8],
+  wrote: Option<crate::manifest::Entry>,
+) -> Result<bool> {
+  let Some(oid) = before.get(path) else { return Ok(false) };
+  let Some(id) = store.of_git(oid) else { return Ok(false) };
+  let at = crate::commit::root_of(store, &id)?;
+  Ok(at.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))? == wrote)
 }
 
 fn note_published(root: &Path, before: &str, after: &str) {

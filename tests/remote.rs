@@ -7305,6 +7305,39 @@ fn beside_git_a_git_move_during_before_sync_over_the_workspaces_own_commit_keeps
   }
 }
 
+/// Seventy-fourth round: the same window, where what Git committed in it is a revert the user
+/// made (`git revert HEAD`) before the restore wrote a file. Git's commit had the file as the
+/// restore was to write it before the restore wrote it: it took nothing in from nv. It was put
+/// back as the commit reverted has it, "a revert nobody asked for", and the next `nv commit`
+/// published the change both Git's revert and the restore had taken back.
+#[test]
+fn beside_git_a_git_revert_made_before_a_restore_wrote_is_not_taken_for_one_that_took_in_its_files() {
+  for to in ["pushed", "before-sync"] {
+    let Some((root, url)) = shared_file(&format!("git-revert-mid-{to}")) else { return };
+    // `pushed`: B's own commit k is gone back over and reverted. `before-sync`: A's, which the sync brought.
+    let setup = if to == "pushed" {
+      "echo nB > n.txt && $NV commit . nb >/dev/null && $NV push . >/dev/null && echo nK > n.txt && $NV commit . k >/dev/null"
+    } else {
+      "echo nB > n.txt && $NV commit . nb >/dev/null && $NV push . >/dev/null && cd ../c && $NV sync . >/dev/null && echo nK > n.txt && $NV commit . k >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null"
+    };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && git revert --no-edit HEAD >/dev/null && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo n=$(cat n.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{to}: {said}");
+    assert!(said.contains("n=nB"), "{to}: Git's revert was taken back on disk: {said}");
+    assert!(!said.contains("a revert nobody asked for"), "{to}: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . after2 >/dev/null 2>&1; $NV push . >/dev/null 2>&1)); cd ../c && $NV sync . >/dev/null 2>&1; echo n=$(cat n.txt)",
+    );
+    assert_eq!(code, 0, "{to}: {said}");
+    assert!(said.contains("n=nB"), "{to}: the change gone back over was published again: {said}");
+  }
+}
+
 /// Seventieth round: the same, where what Git does in the restore's window stops without moving
 /// HEAD (a cherry-pick that conflicts, a `merge --no-commit`). The restore wrote its files and
 /// could not bring Git along, and noted nothing: once Git's operation was concluded, the next
