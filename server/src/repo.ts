@@ -177,7 +177,8 @@ export type Scoped = { path: string; by: string; held: string };
 export type PushResult =
   | Landed
   | { status: "conflict"; commit: string; tip: string; paths: string[]; behind: number }
-  | { status: "unknown-base"; tip: string | null };
+  | { status: "unknown-base"; tip: string | null }
+  | { status: "withdrawn" };
 
 /// Who sent a push, and each of its commits as it was sent: what `accept` keeps beside a commit
 /// that lands as another, and asks declarations about.
@@ -296,6 +297,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS withdrawn (ref TEXT NOT NULL, sent BLOB NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -400,6 +402,25 @@ export class Repo extends DurableObject<Env> {
   /// body had come, checked, landed after its key was taken back). `null` is the server's own key.
   private hold(asker: string | null, needs: Need): void {
     if (asker !== null && !enough(this.may(asker), needs)) throw new Error(TAKEN_BACK);
+  }
+
+  /// A push its workspace did not hear back from, asked after by the last commit it sent: whether
+  /// it landed, and where it did not, that it never will, whenever it comes (seventy-fourth round:
+  /// sent again as it was noted, a commit taken back since landed on the ref). In one step with
+  /// every landing, so that a sending still on its way either landed before or is refused after.
+  withdraw(asker: string | null, ref: string, sent: Uint8Array): { landed: true } | { withdrawn: true } {
+    this.schema();
+    return this.ctx.storage.transactionSync(() => {
+      this.hold(asker, "write");
+      const sql = this.ctx.storage.sql;
+      if (sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0) return { landed: true as const };
+      sql.exec("INSERT OR IGNORE INTO withdrawn (ref, sent) VALUES (?, ?)", ref, sent);
+      return { withdrawn: true as const };
+    });
+  }
+
+  private withdrawnPush(ref: string, sent: Uint8Array): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM withdrawn WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0;
   }
 
   /// Whether there was a key under that label to take back.
@@ -679,6 +700,8 @@ export class Repo extends DurableObject<Env> {
       // Landed before, as it was or moved: the same answer again.
       const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
       if (again) return again;
+      // Withdrawn by the workspace that sent it, which never heard back: it does not land.
+      if (this.withdrawnPush(ref, sent)) return { status: "withdrawn" };
 
       // Every one of them is on the ref already, though not from this push: the ref has them.
       if (had === all.length && at) {
@@ -1238,6 +1261,11 @@ export class Repo extends DurableObject<Env> {
         after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
       );
       if (again) return again;
+      // Withdrawn while it was merged: not landed, and not kept aside as the conflict it was.
+      if (this.withdrawnPush(ref, sent)) {
+        this.dropAside(ref, sent);
+        return { status: "withdrawn" as const };
+      }
       const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at || at.seq !== tipSeq) return { moved: true as const };
       this.place(contents);

@@ -151,6 +151,17 @@ before:
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
   that was killed before it heard back repeats the push and goes on.
+- **A push not heard back from can be withdrawn.** Where the writer took
+  its commits back since (a reset past them, an amend, a soft reset and a
+  commit made again), the client does not send them again: it asks
+  `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>`, which
+  answers `{"landed":true}` where the push landed, or `{"withdrawn":true}`,
+  and from then on refuses that push (409, `"status":"withdrawn"`) whenever
+  it comes. Asked in one step with every landing, so that a first sending
+  still on its way either landed before or never lands (seventy-fourth
+  round: sent again as noted, a commit taken back landed on the ref, and
+  the push said it had been refused with nothing sent). A key that may
+  write is needed.
 - **A commit put on a newer tip is put there unsigned**, as Git's rebase
   puts one: its `gpgsig` and `gpgsig-sha256` lines go when its first
   parent changes, and when the server merges a file for it. A signature

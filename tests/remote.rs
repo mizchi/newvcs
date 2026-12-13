@@ -6568,6 +6568,39 @@ fn what_was_written_while_a_sync_was_cut_short_and_taken_back_after_is_not_publi
   }
 }
 
+/// Seventy-fourth round: a push killed before it was sent, and its commit then taken back
+/// (`git reset --hard HEAD~1`, or `--soft` and a commit made again). The next push sent the
+/// unheard push again as it was noted, whatever the writer had done since: the commit taken back
+/// landed on the ref, and the push said it was refused with nothing sent. Taken back, it is not
+/// sent again.
+#[test]
+fn a_push_not_sent_whose_commit_was_taken_back_does_not_publish_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, back) in ["$NV git reset -q --hard HEAD~1", "$NV git reset -q --soft HEAD~1 && perl -pi -e 's/^AA$/AB/' a.txt && $NV git commit -qam remade"]
+    .iter()
+    .enumerate()
+  {
+    let (_root, run) = two_writers(&format!("unsent-taken-back-{n}"));
+    assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+    run("w1", "echo AA >> a.txt && $NV git commit -qam aa && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+    assert_eq!(run("w1", back).0, 0, "{back}");
+    let (code, said) = run("w1", "$NV push . 2>&1");
+    assert_eq!(code, 0, "{back}: {said}");
+    assert!(!said.contains("refused"), "{back}: {said}");
+    let (code, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; cat a.txt; $NV git log --format=%s");
+    assert_eq!(code, 0, "{back}: {ref_has}");
+    assert!(!ref_has.lines().any(|l| l == "AA" || l == "aa"), "{back}: the commit taken back reached the ref: {ref_has}");
+    if n == 1 {
+      assert!(ref_has.lines().any(|l| l == "AB"), "{back}: the commit made again did not land: {ref_has}");
+    }
+    let (_, disk) = run("w1", "$NV sync . >/dev/null 2>&1; cat a.txt");
+    assert!(!disk.lines().any(|l| l == "AA"), "{back}: the commit taken back came back to the writer's disk: {disk}");
+  }
+}
+
 /// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
 /// changed. Push and sync advised setting the work aside, which was refused while the push was
 /// not heard back from, and that was refused for ever after. A push sends it again and hears.

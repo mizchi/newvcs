@@ -1311,7 +1311,23 @@ fn push_on(
   // Not found, it may still land: the same push is sent again, which gets the answer it got, or
   // the one it would have. Refused, it never lands, the first sending neither (fifteenth round:
   // the workspace stayed unsure, and the setting aside a refused sync advised was refused for it).
-  if known && unheard.is_some() {
+  // Not on the line the workspace has now (taken back since: a reset past it, an amend, a soft
+  // reset and a commit made again), it is not sent again as it was noted: the server is asked
+  // whether it landed, and where it did not, to see that it never does, a first sending still on
+  // its way included. Landed, it is sent again below and gets the answer it got (seventy-fourth
+  // round: sent again, the commit taken back landed on the ref, and the push said it had been
+  // refused with nothing sent).
+  if let Some((_, last)) = workspace::unheard_push(ws)
+    && !line_holds(store, ws.base, ws.pushed, last)?
+    && workspace::unheard_own(ws).map_or(Ok(true), |own| line_holds(store, ws.base, ws.pushed, own).map(|held| !held))?
+    && withdrawn(&url, &name, &last)?
+  {
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+    eprintln!(
+      "nv: the last push from here, not heard back from, did not land, and what it sent was taken back here since: it is withdrawn, and never lands; the push goes on with what this workspace has now"
+    );
+  }
+  if known && workspace::unheard_push(ws).is_some() {
     ask_again(store, ws, &url, &name, true, &mut done)?;
     crate::limits::die_at("push-asked-again");
   }
@@ -1379,7 +1395,7 @@ fn push_on(
   if only_unheard {
     // A ref that is not there yet: the push not heard back from was to start it, and is sent
     // again as it was sent.
-    if !known && unheard.is_some() {
+    if !known && workspace::unheard_push(ws).is_some() {
       ask_again(store, ws, &url, &name, false, &mut done)?;
     }
     return Ok(done);
@@ -2020,6 +2036,35 @@ fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: 
     walked += 1;
   }
   Ok(false)
+}
+
+/// Whether `wanted` is on the workspace's line, from `from` down its first parents to `until`. A
+/// line too long to walk is taken as holding it: what may still be the writer's is not withdrawn.
+fn line_holds(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id) -> Result<bool> {
+  let mut at = from;
+  let mut walked = 0;
+  while let Some(id) = at.filter(|id| Some(*id) != until) {
+    if id == wanted || walked >= 10_000 {
+      return Ok(true);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+    walked += 1;
+  }
+  Ok(until == Some(wanted))
+}
+
+/// Asks the server to withdraw a push not heard back from, by the last commit it sent: `true`
+/// where it did not land and now never will, `false` where it landed. A server that does not know
+/// the question is answered as before: the push is sent again.
+fn withdrawn(url: &str, name: &str, last: &Id) -> Result<bool> {
+  let (status, answer) = send(("POST", &format!("{url}/withdraw/{name}?sent={}", hex(last))), None)?;
+  if status == 404 || status == 405 {
+    return Ok(false);
+  }
+  if status != 200 {
+    return Err(not_answered("whether the last push from here, not heard back from, landed", status, &answer));
+  }
+  Ok(json(&answer)?["withdrawn"].as_bool() == Some(true))
 }
 
 /// Put in the index, as the head has them, paths a finishing arrival recorded on the head: with

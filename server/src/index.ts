@@ -28,6 +28,8 @@
 //                                        of paths there and below (and so for a push's answer)
 //   POST /<owner>/<repo>/locate/<ref>         body: commit ids, 32 bytes each, newest first (4,096 at most)
 //                                     -> the first one the ref's history holds, and its position | 404
+//   POST /<owner>/<repo>/withdraw/<ref>?sent=<id>  -> { landed: true } | { withdrawn: true }: a push
+//                                     not heard back from, by its last commit; withdrawn, it never lands
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
 //   GET  /<owner>/<repo>/log/<ref>?after=N    -> ids of the commits since
 //   GET  /<owner>/<repo>/divergent/<ref>      -> pushes kept aside
@@ -1036,7 +1038,7 @@ async function mergeOnServer(
   attested: Attested,
   after: number | null,
   bearer: string | null,
-): Promise<Landed | null> {
+): Promise<Landed | { status: "withdrawn" } | null> {
   for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
     if (attempt > 0) await new Promise((done) => setTimeout(done, Math.random() * 5 * attempt));
     const plan = await repo.unionPlan(ref, chain, attested);
@@ -1099,6 +1101,7 @@ async function mergeOnServer(
     }
     const landed = await repo.landMerged(ref, chain, made, plan.tipSeq, plan.paths.map((p) => p.path), placed, after, bearer, PAGE);
     if ("moved" in landed) continue;
+    if (landed.status === "withdrawn") return { status: "withdrawn" };
     if (landed.status !== "updated" && landed.status !== "rebased") return null;
     return { ...landed, merged: plan.paths.map((p) => p.path) };
   }
@@ -1370,7 +1373,7 @@ export default {
         return json({ policy: arg });
       }
       const writes =
-        (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope")) ||
+        (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope" || what === "withdraw")) ||
         (request.method === "PUT" && what === "objects") ||
         (request.method === "DELETE" && what === "scope");
       const needs: Need = writes
@@ -1432,6 +1435,15 @@ export default {
         if (!id) return json({ error: "a commit is named by its id: 64 lowercase hex digits" }, 400);
         const found = await repo.provenance(unhex(id));
         return found ? json(found) : json({ error: "no commit was sent here as that id and landed as another, nor landed as that id from another" }, 404);
+      }
+      // A push not heard back from, asked after by the last commit it sent (`?sent=<id>`): landed,
+      // or withdrawn so that it never lands. Nothing is read of a body.
+      if (what === "withdraw") {
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+        const sent = hex64(url.searchParams.get("sent"));
+        if (!sent) return json({ error: "`sent` is the id of the last commit the push sent: 64 lowercase hex digits" }, 400);
+        return json(await repo.withdraw(who.admin ? null : who.hash, arg, unhex(sent)));
       }
       if (what === "scope") {
         if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
@@ -1704,9 +1716,10 @@ export default {
           const result = await repo.push(arg, chain, after, placed, bearer, PAGE);
           if (result.status === "conflict" && attested) {
             const merged = await mergeOnServer(env, repo, arg, all.slice(0, count).map((bytes) => bytes.slice()), attested, after, bearer);
+            if (merged?.status === "withdrawn") return json(merged, 409);
             if (merged) return landedAnswer(merged, contents, own);
           }
-          if (result.status === "conflict" || result.status === "unknown-base") return json(result, 409);
+          if (result.status === "conflict" || result.status === "unknown-base" || result.status === "withdrawn") return json(result, 409);
           return landedAnswer(result, contents, own);
         }
         if (what === "locate") {
