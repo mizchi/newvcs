@@ -7890,3 +7890,60 @@ server, on a local server.
     ("a statement of union paths is what nv writes, keys and all, or it is refused").
 
 Work was lost six times, and the seventy-fifth is not counted as clean.
+
+## The seventy-sixth round
+
+Kept to the safe range, on 77d36c8, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **The server, given its address and nothing else**:
+  - A withdrawal named by a middle commit of a push, or of a push the server had rebased onto a
+    newer tip, answered "withdrawn" where the push had landed, or left the rest of the sending
+    able to land. A sending is withdrawn whole, by the ref and the sending, whichever of its
+    commits names it, and a commit that landed as sent or made again is "landed"
+    ("a sending is withdrawn whole, whichever of its commits names it, and landed on a newer tip
+    is landed").
+  - A withdrawal left a push the server had kept aside; it is dropped with it. Contents already
+    in the bucket (those of a push kept aside, large files sent ahead) stay readable, as
+    `docs/server.md` says.
+- **Beside Git**, against Git in a twin directory:
+  - A sync that met Git's lock after it had written its files said "Nothing was touched"; it says
+    the files are as nv has them and that the next `nv commit` brings Git along
+    (`beside_git_a_sync_that_meets_gits_lock_after_writing_does_not_say_nothing_was_touched`).
+  - A save made in the window where nv puts files back as Git's commit has them was kept as a
+    state nothing named; the state is named, with how to write it out
+    (`a_save_made_as_a_file_is_put_back_as_gits_commit_has_it_is_kept_and_named`).
+  - Sync, push and restore told a developer to abort a squash merge, a `cherry-pick -n` or a
+    `stash pop` that had stopped on a conflict, for which Git has no abort; each says what Git
+    has (`a_restore_waits_for_work_git_brought_in_without_a_merge`).
+  - Following the advice to merge a commit nv kept aside, after a `git revert -n` concluded
+    while a push caught up, ends in a merge every sync refuses; that is written down in
+    `docs/limitations.md`.
+- **Many writers**, against a model of the ref:
+  - **Work lost inside the range.** Two pushes to a ref nobody had pushed to yet, the first not
+    heard back from: the second was a new sending, and the first, sent again from a held
+    connection, landed a commit the writer had since taken back. A push to a new ref not heard
+    back from is settled before anything new is sent
+    (`a_push_to_a_new_ref_not_heard_back_from_is_settled_before_a_new_sending`).
+  - The way out of a merge of the ref's commits (a reset to below it) took off the commits made
+    after the merge as well, unsaid; the refusal names them
+    (`the_way_out_of_a_refused_merge_names_the_commits_made_after_it`). What else undoing such a
+    merge gives back is written down in `docs/limitations.md`.
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost inside the range.** A sync cut short, the writer's removal or edit of a file it
+    had brought, the sync that finished it cut short again once it had saved where the workspace
+    stood, and the file put back as the ref had it: the third sync put in the index what the
+    arrival had written, where the workspace had the writer's change. The file was listed as
+    removed while the disk had it, and the next commit and push took the other writer's file off
+    the ref (`a_change_undone_between_two_cut_syncs_is_not_published`).
+  - **Work lost inside the range.** A sync that finished one cut short killed after it saved
+    where the workspace stood and before its index, with an edit taken back in between: the
+    index kept the edit, the workspace did not, and the edit made again had the index's bytes,
+    unseen by every look and never published
+    (`an_edit_made_again_after_a_kill_between_the_head_and_the_index_is_published`).
+    Finishing one cut short now brings the index into line with where the workspace stands
+    before the disk is compared with it.
+  - A file the ref added, put in place by a sync killed before it noted it, and removed by the
+    writer, is put back unsaid; that is written down in `docs/limitations.md`.
+
+Work was lost three times, and the seventy-sixth is not counted as clean.

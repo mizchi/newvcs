@@ -2318,7 +2318,10 @@ fn a_save_made_as_a_file_is_put_back_as_gits_commit_has_it_is_kept_and_named() {
     .find(|word| word.len() == 64)
     .unwrap_or_else(|| panic!("the save is off the disk and no state is named:\n{said}"));
   assert_eq!(
-    ok(&dir, &format!("$NV checkout .nv/store {state} ../put-back-save >/dev/null && cat ../put-back-save/d/x.txt")),
+    ok(
+      &dir,
+      &format!("rm -rf ../put-back-save && $NV checkout .nv/store {state} ../put-back-save >/dev/null && cat ../put-back-save/d/x.txt")
+    ),
     "SAVED",
     "{said}"
   );
@@ -4015,6 +4018,8 @@ fn a_restore_waits_for_work_git_brought_in_without_a_merge() {
     let out = sh(&dir, "$NV restore . before");
     assert!(!out.status.success(), "{name}: {}", text(&out));
     assert!(text(&out).contains("Git"), "{name}: {}", text(&out));
+    // Seventy-sixth round: none of these has an abort, and the way out named is one Git has.
+    assert!(!text(&out).contains("abort") && text(&out).contains("git reset"), "{name}: {}", text(&out));
     assert_eq!(ok(&dir, "git status --porcelain | sort"), before, "{name}");
   }
 }

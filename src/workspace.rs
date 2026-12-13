@@ -6593,7 +6593,8 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
   // commit that ends it would undo, unsaid (forty-eighth round).
   if let Some(what) = crate::colocated::bringing_in(&ws.root) {
     return Err(format!(
-      "Git is in the middle of {what}: going back to a state now would undo, in the next commit, what it brought in. Finish or abort it with Git, then restore"
+      "Git is in the middle of {what}: going back to a state now would undo, in the next commit, what it brought in. To go on, {}; then restore",
+      crate::colocated::how_to_end(what)
     ));
   }
   // A state is somewhere to go back to when it stands on where the workspace is, or on a commit

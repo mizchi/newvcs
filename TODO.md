@@ -1,5 +1,15 @@
 # TODO
 
+## From the seventy-sixth round
+
+- A sync that finishes one cut short and puts back a file the writer removed says "0 files
+  written" beside "Put back as the ref has it": the file put back is not counted.
+- Taking back on the ref what a commit made again in place of one pushed no longer has is said
+  as "taken back, and named" in one place and as "taken back on the ref" in another: one wording.
+- A sync killed after it put a new file in place and before it noted it (see
+  `docs/limitations.md`): note the file before it is placed, and name it where the finishing sync
+  finds it gone.
+
 ## From the seventy-fourth round
 
 - [ ] Beside Git: `git cherry-pick -n` of a range started in the window of `nv push` (or `sync`)

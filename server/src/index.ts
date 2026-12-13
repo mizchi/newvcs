@@ -28,8 +28,9 @@
 //                                        of paths there and below (and so for a push's answer)
 //   POST /<owner>/<repo>/locate/<ref>         body: commit ids, 32 bytes each, newest first (4,096 at most)
 //                                     -> the first one the ref's history holds, and its position | 404
-//   POST /<owner>/<repo>/withdraw/<ref>?sent=<id>  -> { landed: true } | { withdrawn: true }: a push
-//                                     not heard back from, by its last commit; withdrawn, it never lands
+//   POST /<owner>/<repo>/withdraw/<ref>?sent=<id>&sending=<hex>  -> { landed: true } | { withdrawn: true }:
+//                                     a push not heard back from, by one of its commits and the sending
+//                                     the push named; withdrawn, no commit of that sending ever lands
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
 //   GET  /<owner>/<repo>/log/<ref>?after=N    -> ids of the commits since
 //   GET  /<owner>/<repo>/divergent/<ref>      -> pushes kept aside

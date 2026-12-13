@@ -244,6 +244,21 @@ pub fn bringing_in(root: &Path) -> Option<&'static str> {
   })
 }
 
+/// How what `bringing_in` found is ended, in Git's own commands: a squash merge, and a conflict
+/// the index holds with nothing under way (a `git cherry-pick -n`, a `git stash pop`), have no
+/// abort (seventy-sixth round: told to abort a squash, Git answered "There is no merge to abort").
+pub fn how_to_end(what: &str) -> &'static str {
+  match what {
+    "a squash merge" => {
+      "`git commit` concludes it, and `git reset` gives it up (it leaves the files as they are and unstages what is staged)"
+    }
+    "a conflict its index holds unsettled" => {
+      "settle it and `git add` the files (or `git commit` them), or give it up with `git reset` (it leaves the files as they are and unstages what is staged)"
+    }
+    _ => "finish or abort it with Git",
+  }
+}
+
 /// Whether Git is in the middle of something it has to finish itself.
 fn busy(root: &Path) -> Option<&'static str> {
   let dir = root.join(".git");
@@ -1349,7 +1364,8 @@ pub fn refuse_off_branch(ws: &Workspace, what: &str, would: &str) -> Result<()> 
     && let Some(busy) = bringing_in(&ws.root)
   {
     return Err(format!(
-      "{what} is refused, and nothing was touched: Git is in the middle of {busy}. Finish or abort it with Git, then run it again"
+      "{what} is refused, and nothing was touched: Git is in the middle of {busy}: {}; then run it again",
+      how_to_end(busy)
     ));
   }
   if !meta(&ws.root, PUBLISHES_FROM).exists() && on_branch(ws).is_some() {

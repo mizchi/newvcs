@@ -3237,6 +3237,8 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
         write_again_what_arrived(store, ws, author)?;
       }
       index_what_arrived(store, ws)?;
+      let held: std::collections::HashSet<Vec<u8>> = workspace::unsettled(ws).into_iter().map(String::into_bytes).collect();
+      index_follows_head(store, ws, &held)?;
       // Finished, and said as finished (seventy-second round: "nothing else came from the ref"),
       // with what it had found to say.
       let mut done = Synced::default();
@@ -3362,6 +3364,55 @@ fn index_what_arrived(store: &mut Store, ws: &Workspace) -> Result<()> {
     }
   }
   index.save()
+}
+
+/// The index brought into line with where the workspace stands, finishing an arrival a kill cut
+/// short: each path the head has otherwise than the index (or the index has and the head does
+/// not) takes the head's entry, its time in doubt, so that the next look reads the file and
+/// compares it with what the workspace recorded. A run killed after it saved the head and before
+/// the index, or one that put in the index what it wrote where the head has what the writer did
+/// since, left the index saying a file was what the head no longer has: made again as the index
+/// had it, the writer's change was unseen and never committed, and a removal put back was
+/// published as a removal (seventy-sixth round). The paths left with both versions keep what
+/// their arrival gave them. Only a sync finishing one cut short does this, and it looks at every
+/// file already.
+fn index_follows_head(store: &mut Store, ws: &Workspace, keep: &std::collections::HashSet<Vec<u8>>) -> Result<()> {
+  let mut head: std::collections::HashMap<Vec<u8>, Entry> = Default::default();
+  if let Some(root) = match ws.head {
+    Some(id) => crate::commit::root_of(store, &id)?,
+    None => None,
+  } {
+    crate::manifest::walk(store, root, &ws.prefixes, &mut |path, entry| {
+      head.insert(path.to_vec(), entry);
+      Ok(())
+    })?;
+  }
+  let mut index = ws.load_index();
+  let mut changed = false;
+  for (path, known) in index.entries() {
+    if keep.contains(&path) || !in_view(&ws.prefixes, &path, false) {
+      head.remove(&path);
+      continue;
+    }
+    match head.remove(&path) {
+      Some(entry) if entry == known.entry => {}
+      Some(entry) => {
+        index.insert(path, crate::index::Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+        changed = true;
+      }
+      None => {
+        index.remove(&path);
+        changed = true;
+      }
+    }
+  }
+  for (path, entry) in head {
+    if !keep.contains(&path) {
+      index.insert(path, crate::index::Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+      changed = true;
+    }
+  }
+  if changed { index.save() } else { Ok(()) }
 }
 
 /// The header of the state that keeps what was staged of paths a catching-up unstaged.
@@ -3695,6 +3746,9 @@ fn arrive_from(
   if resuming {
     // What the one cut short took out of paths and did not keep is kept first.
     crate::workspace::sweep_writing(&ws.root);
+    // And the index says what the head has, before the disk is compared with it.
+    let held: std::collections::HashSet<Vec<u8>> = workspace::unsettled(ws).into_iter().map(String::into_bytes).collect();
+    index_follows_head(store, ws, &held)?;
   }
   let mut done = Synced::default();
   let Tip { id: tip, seq } = tip;
@@ -3783,7 +3837,7 @@ fn arrive_from(
   if !resuming {
     let theirs_seen: std::collections::HashSet<Id> = refs.iter().copied().collect();
     let unlanded = &mine_since[own_landed.map_or(0, |(_, _, count)| count)..];
-    for own in unlanded {
+    for (at_own, own) in unlanded.iter().enumerate() {
       let parents = Commit::parents_of(store, own)?;
       let mut todo: Vec<Id> = parents.iter().skip(1).copied().collect();
       let mut looked = std::collections::HashSet::new();
@@ -3801,8 +3855,31 @@ fn arrive_from(
           } else {
             format!("`nv git reset --hard {before}`, which keeps what is on disk as a state first")
           };
+          // The commits made after it go with it, and are named (seventy-sixth round: the reset
+          // took one off unsaid, and the push went without it).
+          let mut later = Vec::new();
+          for id in &unlanded[at_own + 1..] {
+            let said = workspace::subject_of(&Commit::load(store, id)?.rest);
+            let oid = crate::git::git_id_of(store, id).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(id));
+            later.push((said, oid));
+          }
+          let after = if later.is_empty() {
+            String::new()
+          } else {
+            let named = later.iter().map(|(said, oid)| format!("\"{said}\" ({})", &oid[..12])).collect::<Vec<_>>().join(", ");
+            if crate::colocated::shared(&ws.root) {
+              let ids = later.iter().map(|(_, oid)| oid.as_str()).collect::<Vec<_>>().join(" ");
+              format!(
+                "\nThe reset takes off the commits made after the merge too: {named}. Make them again once the sync is done: `git cherry-pick {ids}`."
+              )
+            } else {
+              format!(
+                "\nThe reset takes off the commits made after the merge too: {named}. The state it keeps has what they changed: make them again once the sync is done."
+              )
+            }
+          };
           return Err(format!(
-            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge ({undo}), then `nv sync`."
+            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge ({undo}), then `nv sync`.{after}"
           ));
         }
         todo.extend(Commit::parents_of(store, &id)?);
@@ -4734,6 +4811,7 @@ fn arrive_from(
       workspace::Standing::moved_head(ws, head, id)?;
       ws.head = Some(id);
       ws.save()?;
+      crate::limits::die_at("carried-head");
       index_as_head(ws, &indexed)?;
       return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
     }

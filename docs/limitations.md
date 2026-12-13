@@ -137,6 +137,21 @@
   committed, and is named by the sync that finishes ("changed here while the sync was cut
   short"), even when that sync is itself killed and a later one finishes it; a commit of it
   takes the ref's change to the file with the file.
+- A sync killed in the instant after it put a file the ref added in place, and before it noted
+  that it had, leaves no word that it wrote it. A writer who removes that file before the sync
+  is finished gets it back as the ref has it, and the sync that finishes does not name it
+  (seventy-sixth round). Nothing is lost: the file is the ref's, and removed again, it is removed.
+- A merge Git made of commits the ref has (`git pull --no-rebase`, or `git merge` of a commit
+  this workspace pushed and then made again) is refused by sync and push, with a reset to below
+  it as the way out. The reset takes off the commits made after the merge as well: the refusal
+  names them, and they are made again once the sync is done (with `git cherry-pick` beside Git;
+  without Git, by hand from the state the reset keeps). A commit of this workspace's own that it
+  pushed, made again since, and merged back is not kept by undoing the merge: the sync takes it
+  back from the ref, as commits made again in place of one pushed do (seventy-sixth round).
+- Beside Git, a `git revert -n` concluded by Git while a push caught up with the ref: following
+  the advice to merge the commit nv kept aside (`nv-kept-*`) makes a merge of the ref's commits,
+  and every sync and push after it is refused as one, with the reset below it as the way out
+  (seventy-sixth round). Nothing is lost; the way there is longer than it has to be.
 - A sync rebases a series of commits by what each changed, and the ref's change to a file
   meets the series' result for it. A commit that edited a file, followed by one that removed it,
   where the ref removed it too, gives no conflict: the edit is in no commit of the ref (it is in

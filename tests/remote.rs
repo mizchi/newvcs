@@ -6622,6 +6622,62 @@ fn an_edit_undone_after_a_cut_short_sync_was_finished_is_not_published() {
   }
 }
 
+/// Seventy-sixth round: a sync cut short once it had written the ref's new file, the writer's
+/// removal (or edit) of it, the sync that finishes cut short again once it had saved where the
+/// workspace stands, and the file put back as the ref has it. The third sync put in the index what
+/// the arrival had written, where the workspace had the writer's removal: the file was "D" though
+/// the disk had it, and the next commit and push took the other writer's file off the ref.
+#[test]
+fn a_change_undone_between_two_cut_syncs_is_not_published() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for first in ["arrive-written", "arrive-standing"] {
+    for change in ["rm n.txt", "echo MINE >> n.txt"] {
+      let (_root, run) = two_writers(&format!("undone-between-cuts-{first}-{}", change.len()));
+      assert_eq!(run("w2", "echo theirs > n.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+      run(
+        "w1",
+        &format!(
+          "echo mine > c.txt && $NV commit . mine >/dev/null && NV_DIE_AT={first} $NV sync . >/dev/null 2>&1; cp -p n.txt ../n.keep && {change} && NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; rm -f n.txt && cp -p ../n.keep n.txt"
+        ),
+      );
+      let (code, said) = run("w1", "$NV sync . 2>&1 && $NV status .");
+      assert_eq!(code, 0, "{first}/{change}: {said}");
+      assert!(!said.contains("n.txt"), "{first}/{change}: the file put back as the ref has it is listed: {said}");
+      run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+      let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; cat n.txt");
+      assert_eq!(ref_has, "theirs\n", "{first}/{change}: a change taken back was published");
+    }
+  }
+}
+
+/// Seventy-sixth round: a sync cut short twice, the writer's edit made between the two cuts and
+/// taken back after the second, the sync that finishes killed once it had saved where the
+/// workspace stands (the edit taken back) and before its index (which still had the edit), and
+/// the edit made again: it had the index's bytes, was unseen by every look, and never published.
+#[test]
+fn an_edit_made_again_after_a_kill_between_the_head_and_the_index_is_published() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("made-again-head-index");
+  assert_eq!(run("w2", "echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  run(
+    "w1",
+    "echo mine > c.txt && $NV commit . mine >/dev/null && NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; cp -p a.txt ../a.keep && echo MINE >> a.txt && NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; cp -p ../a.keep a.txt && NV_DIE_AT=carried-head $NV sync . >/dev/null 2>&1; echo MINE >> a.txt",
+  );
+  let (code, said) = run("w1", "$NV sync . 2>&1 && $NV status .");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("a.txt"), "the edit made again is not seen: {said}");
+  let (code, said) = run("w1", "$NV commit . again 2>&1 && $NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; tail -1 a.txt");
+  assert_eq!(ref_has, "MINE\n", "the edit made again was not published");
+}
+
 /// Seventy-fourth round: a push killed before it was sent, and its commit then taken back
 /// (`git reset --hard HEAD~1`, or `--soft` and a commit made again). The next push sent the
 /// unheard push again as it was noted, whatever the writer had done since: the commit taken back
@@ -12407,6 +12463,29 @@ fn an_undo_of_a_sync_over_a_file_that_may_not_be_read_is_done_but_for_it() {
   assert_ne!(code, 2, "{said}");
   assert!(!said.contains("cut short"), "{said}");
   assert_eq!(run("w1", "chmod 644 a.txt && cat a.txt").1, "THE-EDIT\n");
+}
+
+/// Seventy-sixth round: a merge refused as one of the ref's commits, with a commit made after it.
+/// The way out the refusal named (a reset to below the merge) took that commit off too, and nothing
+/// said so: it was in no commit after the sync, and the push went without it. The commits the
+/// reset takes off are named, with where they are kept.
+#[test]
+fn the_way_out_of_a_refused_merge_names_the_commits_made_after_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("refused-merge-later-commits");
+  let (code, said) = run(
+    "w1",
+    "echo B1 >> b.txt && $NV commit . 'B1' >/dev/null && $NV push . >/dev/null && t1=$($NV git rev-parse HEAD) && $NV git reset -q --hard HEAD~1 \
+     && echo B2 > c.txt && $NV commit . 'B2' >/dev/null && $NV git merge -q --no-edit $t1 && echo B3 >> a.txt && $NV commit . 'the later one' >/dev/null",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo A1 > d.txt && $NV commit . A1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge") && said.contains("the later one"), "the commit made after the merge is not named: {said}");
 }
 
 /// Fifty-ninth round: beside Git, the ref's commits taken in with Git's own `git pull --no-rebase`
