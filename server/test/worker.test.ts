@@ -874,3 +874,43 @@ test("a push refused once the server has merged it by union is not kept aside", 
     assert.deepEqual(aside, [], `${how}: a refused push is kept aside: ${JSON.stringify(aside)}`);
   }
 });
+
+test("an answer to since with contents inline lets other requests go between its commits", async () => {
+  // Seventy-fourth round: one `since?after=0&inline=1` over commits of 100,000 paths held every
+  // repository's requests for 2.2 s in one stretch, where the same without `inline` let them go
+  // between its pages: each commit was decoded, and each of its changes looked at, at a go.
+  const { ask } = server();
+  const contents = Array.from({ length: 50 }, (_, i) => text(`${i}\n`));
+  let parent: Uint8Array | null = null;
+  for (let k = 0; k < 3; k++) {
+    const files = Array.from({ length: 30_000 }, (_, i): [string, Uint8Array] => [`d${i % 300}/f${k}_${i}`, contents[i % 50]!]);
+    const c = commit(parent, files, `many${k}`);
+    const pushed = await ask(`/o/r/push/main?after=${k}`, { method: "POST", body: frame(c, ...(k === 0 ? contents : [])) });
+    assert.equal(pushed.status, 200, await pushed.clone().text());
+    parent = idOf(c);
+  }
+  let ticks = 0;
+  let ticking = true;
+  const tick = () => {
+    if (!ticking) return;
+    ticks++;
+    setTimeout(tick, 0);
+  };
+  setTimeout(tick, 0);
+  let before: number;
+  try {
+    const asked = await ask("/o/r/since/main?after=0&inline=1048576");
+    assert.equal(asked.status, 200);
+    before = ticks;
+    const answer = new Uint8Array(await asked.arrayBuffer());
+    // The answer reads the commits as they were kept, all of them.
+    const length = new DataView(answer.buffer).getUint32(0, true);
+    const said = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { since: { seq: number }[] };
+    assert.deepEqual(said.since.map((s) => s.seq), [1, 2, 3]);
+    // And the contents the commits name come after it, the fifty of them.
+    assert.ok(answer.length > 4 + length);
+  } finally {
+    ticking = false;
+  }
+  assert.ok(before >= 4, `other work had ${before} turns while the answer was worked out`);
+});

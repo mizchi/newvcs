@@ -86,7 +86,7 @@
 // of them. What a repository may read is what its table says it was given:
 // knowing an id is not having the content.
 
-import { decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, pathOk, refOk, unhex, unsigned } from "./commit.ts";
+import { changesOf, decode, encode, hex, linkOk, MAX_PATH, MODE_LINK, nameText, pathOk, refOk, unhex, unsigned } from "./commit.ts";
 import { pagesOf, RPC_MAX } from "./steps.ts";
 import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, takenBack } from "./body.ts";
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
@@ -680,12 +680,20 @@ async function commitsAnswer(
   const changes: { path: Uint8Array; entry: { mode: number; id: Uint8Array } | null }[][] = [];
   const end = { last: null as Step | null };
   let size = 0;
+  // Decoding is work on the one thread every request here shares: others go between (seventy-
+  // fourth round: commits of 100,000 paths held every repository's requests for 2.2 s at a go).
+  let decoded = 0;
   for await (const step of all(how.first, upto, budget, end)) {
     lengths.push(stepJsonLength(step, isBare(step)));
     if (isBare(step)) continue;
     size += step.bytes.length;
     if (size > how.inlineUpTo) return plain(how.first, how.rest);
-    changes.push(decode(step.bytes).changes);
+    changes.push(changesOf(step.bytes));
+    decoded += step.bytes.length;
+    if (decoded >= YIELD_EVERY) {
+      decoded = 0;
+      await new Promise((done) => setTimeout(done, 0));
+    }
   }
   const { out, direct } = await inlined(repo, changes, how.inline, how.sent, how.under);
   const contents = await readPacked(env, out, true);
@@ -880,6 +888,9 @@ function streamedFrames(head: Uint8Array | null, parts: AsyncIterator<Uint8Array
   return streamOf(frames(), holding);
 }
 
+/// How many changes an answer looks at before it lets other requests go between.
+const CHANGES_BETWEEN_TURNS = 16_384;
+
 /// The contents the commits `since` a position name, to be handed over with them, up to `budget`
 /// bytes as kept: the last version of each path first, newest commit first, and then the versions
 /// between (a workspace beside Git wants those too, for Git's id of each commit). A content kept by
@@ -900,8 +911,10 @@ async function inlined(
   // What the asker sent is not handed back: a push that lands as it was asks the bucket nothing.
   const seen = new Set<string>(sent);
   const paths = new Set<string>();
+  let looked = 0;
   for (const step of [...since].reverse()) {
     for (const change of step) {
+      if (++looked % CHANGES_BETWEEN_TURNS === 0) await new Promise((done) => setTimeout(done, 0));
       const entry = change.entry;
       if (!entry || entry.mode === MODE_DIR || entry.mode === MODE_GITLINK || seen.has(hex(entry.id))) continue;
       const path = hex(change.path);
