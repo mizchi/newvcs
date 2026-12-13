@@ -837,3 +837,40 @@ test("the same push merged by union, sent eight times at once, lands once and ea
   const refs = (await (await ask("/o/r/refs/main")).json()) as { seq: number };
   assert.equal(refs.seq, 3, "the same push landed more than once");
 });
+
+test("a push refused once the server has merged it by union is not kept aside", async () => {
+  // Seventy-fourth round: a chain that clashed only on a union path was kept aside as a conflict
+  // there, then merged, and refused as it landed (a name beside one the ref has in another case,
+  // or the key taken back meanwhile): the answer said refused, and the push stayed kept aside,
+  // its commits and contents readable, as a conflict on a path the server merges.
+  for (const how of ["folded name", "key taken back"]) {
+    const { ask, calls, watch, object } = server();
+    const rules = text("list merge=union\n");
+    const [start, a, m, r] = [text("start\n"), text("start\na\n"), text("start\nm\n"), text("r\n")];
+    const base = commit(null, [[".gitattributes", rules], ["list", start], ["README", r]]);
+    assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start, r) })).status, 200);
+    assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), [["list", a]]), a) })).status, 200);
+    const { key } = (await (await ask("/o/r/keys/w?may=write", { method: "POST" })).json()) as { key: string };
+    const stated = {
+      attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+      union: [{ path: "list", base: { mode: 0o100644, id: hex(blobIdOf(start)) } }],
+    };
+    const u = commit(idOf(base), [["list", m]], "u");
+    const chain = how === "folded name" ? [u, commit(idOf(u), [["readme", r]], "b")] : [u];
+    // Taken back as the merge is about to land: after the push was kept aside as a conflict.
+    let revoked = false;
+    if (how === "key taken back") {
+      watch.crossing = () => {
+        if (revoked || calls.get("landMerged") !== 1) return;
+        revoked = true;
+        void object("o/r").revoke("w");
+      };
+    }
+    const pushed = await ask(`/o/r/push/main?stated=1&commits=${chain.length}`, { method: "POST", body: frame(...chain, text(JSON.stringify(stated)), m, ...(chain.length > 1 ? [r] : [])), key });
+    watch.crossing = null;
+    assert.equal(revoked, how === "key taken back");
+    assert.equal(pushed.status, how === "folded name" ? 400 : 403, `${how}: ${await pushed.clone().text()}`);
+    const aside = (await (await ask("/o/r/divergent/main")).json()) as unknown[];
+    assert.deepEqual(aside, [], `${how}: a refused push is kept aside: ${JSON.stringify(aside)}`);
+  }
+});

@@ -1203,6 +1203,32 @@ export class Repo extends DurableObject<Env> {
         if (!same && !union.has(decoder.decode(c.path))) throw new Error("a merge on the server changed a path that is not merged by union");
       });
     });
+    // Refused as it lands (the key taken back meanwhile, a name the ref has in another spelling),
+    // the push is refused, and not left kept aside as the conflict the merge was for (seventy-
+    // fourth round: answered 403 or 400, it stayed in `divergent`, its commits readable).
+    try {
+      return this.landMergedNow(ref, chain, merged, commits, remade, sent, tipSeq, unionPaths, contents, after, asker, page);
+    } catch (e) {
+      this.ctx.storage.transactionSync(() => this.dropAside(ref, sent));
+      throw e;
+    }
+  }
+
+  private landMergedNow(
+    ref: string,
+    chain: Uint8Array[],
+    merged: Uint8Array[],
+    commits: Commit[],
+    remade: Commit[],
+    sent: Uint8Array,
+    tipSeq: number,
+    unionPaths: string[],
+    contents: Placed[],
+    after: number | null,
+    asker: string | null,
+    page: number,
+  ): PushResult | { moved: true } {
+    const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
       // The same push, sent again while this one was being merged, may have landed first: it is
