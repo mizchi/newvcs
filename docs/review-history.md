@@ -7742,3 +7742,77 @@ server, on a local server.
   id; the answer is now the same both times (`server/test/e2e.ts`).
 
 Work was lost three times, and the seventy-third is not counted as clean.
+
+## The seventy-fourth round
+
+Kept to the safe range, on 2fbfe9b, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory:
+  - **Work lost inside the range.** A `git revert HEAD` made in the window of `restore pushed`
+    or `restore before-sync`, before the restore wrote, was taken for a Git commit that had
+    taken the restored files in; the file was put back as the revert had it, and the next
+    commit published that. Where each file stood in Git before the restore wrote is noted, and
+    a commit of Git's that only had what the earlier one had is not taken for one that took
+    nv's files in (`beside_git_a_git_revert_made_before_a_restore_wrote_is_not_taken_for_one_that_took_in_its_files`).
+  - A push or sync that wrote over a file a stopped `git cherry-pick -n` of a range had staged
+    left Git's `--abort` refused; nothing was lost, and it is written down in `TODO.md`.
+- **Many writers on a local server**:
+  - **Work lost inside the range.** A push killed before it was sent, its commit then taken
+    back (a reset past it, or a soft reset and a commit made again): the next push sent the
+    noted push again as it was, the commit the writer had taken back landed on the ref, and the
+    push said it had been refused with nothing sent. The server now takes a request to withdraw
+    a push not heard back from: it says whether the push landed, and where it did not, refuses
+    it from then on, a sending still on its way included. The client withdraws a push whose
+    commits are no longer on its line, and sends again only one that landed or that it still
+    has (`a_push_not_sent_whose_commit_was_taken_back_does_not_publish_it`, and on the server
+    "a push not heard back from is withdrawn").
+  - `pending` listed the commits a push not heard back from had sent as any not pushed, though
+    they had landed; they are marked as sent by that push
+    (`pending_says_which_commits_a_push_not_heard_back_from_sent`).
+  - `nv publish <dir> extra` printed the whole usage without naming the argument, and `nv
+    publish <dir> --message` with no line made `.nv/checks` and its runner's lock first; both
+    are refused, named, before anything is made
+    (`a_publish_given_wrongly_names_what_and_creates_nothing`).
+  - A push that sent 4,095 commits of history ahead of one of its own named all 4,096 ids on one
+    line; it names the newest eight of its own and how many more
+    (`a_push_put_on_a_newer_tip_names_a_few_of_its_own_commits`).
+- **Snapshots, restores, checkouts and forks**, against a model of states:
+  - **Work lost inside the range.** A change made while a sync was cut short, and undone after
+    the finishing sync, was still listed by `status`, and the next commit published what the
+    disk did not have. The files the finishing sync took back are put in the index as the head
+    has them (`what_was_written_while_a_sync_was_cut_short_and_taken_back_after_is_not_published`).
+  - **Work lost inside the range.** A finishing sync killed again (at `arrive-head`, or in the
+    middle of its writes) forgot what it had found changed here while the first was cut short;
+    the next commit and push took the other writer's change off the ref. What a finishing sync
+    has to say is noted beside the arrival before it writes, and kept until the sync is done
+    (`what_a_finishing_sync_names_is_named_after_it_is_killed_again`).
+  - A link made inside a directory the ref makes a file, while a sync was cut short, had every
+    sync after it fail on "Is a directory". It is taken for the writer's change, named, and
+    stands (`a_link_made_where_the_ref_removes_a_file_while_a_sync_was_cut_short_is_named_and_stands`).
+  - `nv since --recorded` while a restore or a sync was cut short answered as if neither had
+    begun; it looks at every file then
+    (`a_look_given_recorded_while_a_restore_is_cut_short_looks_at_everything`).
+  - A restore cut short twice, finished, left a file the state does not have that was made
+    again between the kills, unnamed: the index it compared against was the one from before the
+    first kill. Files the index knows that are not as the state has them are now looked at too,
+    and named and kept (`a_file_made_again_after_a_restore_was_cut_short_twice_is_named`).
+  - A sync refused over a path did not say how to see what the ref has there; it names
+    `nv fetch` and `nv git show origin/<ref>:<path>`
+    (`a_sync_refused_over_a_path_says_how_to_see_what_the_ref_has`).
+- **The server, given its address and nothing else**:
+  - A push that clashed only on a path merged by union, refused as the merge landed (its key
+    taken back meanwhile, or a name the ref has in another case), was answered 403 or 400 and
+    stayed kept aside, its commits and contents readable. It is no longer kept aside
+    ("a push refused once the server has merged it by union is not kept aside").
+  - `since` with contents inline, over commits of 100,000 paths, held every repository's
+    requests for 2.4 s at a go: each commit was checked again as it was read. Commits the server
+    checked when they came in are read without checking them again, and other requests go
+    between every megabyte of them; another repository's request waited 0.3 s (0.18 s without
+    inline) ("an answer to since with contents inline lets other requests go between its
+    commits").
+  - A statement of union paths with a byte-order mark before it, or with keys nv never writes,
+    `__proto__` among them, was taken; it is refused
+    ("a statement of union paths is what nv writes, keys and all, or it is refused").
+
+Work was lost five times, and the seventy-fourth is not counted as clean.
