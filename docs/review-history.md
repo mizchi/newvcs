@@ -7692,3 +7692,53 @@ server, on a local server, part of it with write failures injected at every writ
   already knows: written down in `TODO.md`.
 
 Work was lost five times, and the seventy-second is not counted as clean.
+
+## The seventy-third round
+
+Kept to the safe range, on 923d2d0, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory (about 960 runs, 231 kills, 2,900 checks):
+  - **Work lost inside the range.** The fix of the seventy-second round for a series of Git's
+    stopped in a restore's window missed `restore before-sync`: with the second step of a
+    cherry-pick or an `am -3` stopped and its version of a file staged, the undo put the file
+    back as Git's commit had it, and the next commit published the file without the picked
+    change. It is put back as Git's index has it
+    (`beside_git_a_series_stopped_during_a_before_sync_keeps_its_change_on_disk`).
+  - A commit given no message after a conflicted sync cut short said only that a commit needs a
+    message; it says the sync was cut short and what finishes it
+    (`a_commit_without_a_message_after_a_cut_sync_says_the_sync_was_cut_short`).
+  - Two smaller findings (an explanation that does not fit, a change left in a state unsaid) are
+    written down in `TODO.md`.
+- **Many writers on a local server** (about 36,000 commands, 261 kills): no work lost.
+  `restore pushed` and `restore before-sync` that ended as they should left what they swapped
+  out under `.nv/writing`; a sync that left files with both versions left its directory there;
+  and a push cut short before it was sent, sent by the next push, was said to be an earlier push
+  that had landed. None is left now, and the push says it sent it again
+  (`commands_that_end_leave_nothing_under_writing_and_a_push_sent_again_says_so`).
+- **Snapshots, restores, checkouts and forks**, against a model of states (about 24,000 commands
+  of the settling tester and 892 kills):
+  - **Work lost inside the range.** Where the ref made a file a link, or pointed a link
+    elsewhere, a removal made after a sync was killed and before the link was written was taken
+    for the writer's, and said nothing of; the next push took the other writer's link off the
+    ref. The ref's link is put back and named, as a file of text is
+    (`a_link_removed_after_a_killed_sync_is_put_back_as_the_ref_has_it`).
+  - **Work lost inside the range.** Where the ref made a link a directory, a link pointed
+    elsewhere after a sync was killed was named as standing, then put aside and the ref's
+    directory written in its place; the next commit published the directory gone while the disk
+    had it. The link stands, nothing is written beyond it, and what is published is what the
+    disk has; where the kill came after the link was removed, the link made again is named
+    before anything is written
+    (`what_stands_where_the_ref_brings_a_directory_after_a_killed_sync_is_kept_or_named_first`).
+  - A file made again where a sync cut short had removed it and the ref brings a directory: the
+    finishing sync wrote other files, then stopped on "File exists", and every sync after it did
+    the same. It is named first, and nothing is written (the same test).
+  - An untouched directory the ref made a file was named as changed here while the sync was cut
+    short, though the ref's file was written
+    (`an_untouched_directory_the_ref_makes_a_file_is_not_named_as_changed_after_a_killed_sync`).
+- **The server, given its address and nothing else** (about 2,300 requests): no data lost and no
+  key reaching what it may not. A push that landed, sent again, got its own commits back with
+  their bytes (107 KB in place of 30 KB for 200 commits), where the first answer named them by
+  id; the answer is now the same both times (`server/test/e2e.ts`).
+
+Work was lost three times, and the seventy-third is not counted as clean.

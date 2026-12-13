@@ -215,6 +215,10 @@ window, a series of Git's (two cherry-picks, `am -3` of two) whose second step s
 restore or a sync wrote, a restore killed in such a window, a `git rebase` copy of another
 writer's synced commit that took back its revert, and an edit after a settling committed apart
 folded under it. All are fixed, and the seventy-second is not counted as clean.
+The seventy-third lost work three times: a `restore before-sync` in the window of a series of
+Git's whose second step had staged a file, a link of the ref's removed after a sync was killed,
+and a link pointed elsewhere after a kill where the ref brought a directory. All are fixed, and
+the seventy-third is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

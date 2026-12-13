@@ -1,5 +1,16 @@
 # TODO
 
+## From the seventy-third round
+
+- [ ] Beside Git: a push made in the window of a series of Git's lands and leaves the branch nv
+  keeps; after `--continue` and `nv commit`, the next push is refused as "pushed and has since
+  made again (an amend, or a reset and a commit)", which is not what happened. One sync puts it
+  right.
+- [ ] Beside Git: after a `restore before-sync` cut short in a cherry-pick's window and the pick
+  continued, the advice given (`git reset --soft <c>`, then `nv restore . before-sync`) writes the
+  file back to before the sync: the picked change leaves the workspace without a word, though it
+  is kept in the state recorded before the undo and in Git's reflog.
+
 ## From the seventy-second round
 
 - [ ] Beside Git: while a `restore before-sync` is stopped by a merge of Git's, `nv snapshot` and
@@ -9,8 +20,6 @@
   conflicts.
 - [ ] States: a sync or a push whose writes fail for a full disk part way exits 2 with only the
   system's reason ("landed ... could not be noted" after files were written), not what to run.
-- [ ] States: a commit given no message after a conflicted sync cut short says only "a commit
-  needs a message".
 - [ ] Server: an adoption's list of missing files leaves out files below a directory the
   repository already knows; the push that sets them is then refused 400 (`repro-46.py`).
 - [ ] Server: pins and promotion on a ref not under the `promoted` rule work and are not
