@@ -10246,10 +10246,16 @@ pub fn switch_plan(store: &mut Store, ws: &Workspace, target: Id, staged: &[Vec<
   };
   let made_a_directory =
     |path: &[u8]| std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir()) && !holds_untracked(path);
+  // A file nothing tracks or stages is not a local change: it is untracked, and refused below in
+  // Git's words for that (seventy-first round: called a local change).
+  let untracked_file =
+    |path: &Vec<u8>, new: &Option<Content>, old: &Option<Entry>| old.is_none() && new.is_some() && !staged.contains(path);
   let in_the_way: Vec<String> = found
     .iter()
     .filter(|(path, new, old)| {
-      !kept.contains(path) && (new.is_some() || not_a_directory(path) || (old.is_some_and(|e| !e.is_dir()) && made_a_directory(path)))
+      !kept.contains(path)
+        && !untracked_file(path, new, old)
+        && (new.is_some() || not_a_directory(path) || (old.is_some_and(|e| !e.is_dir()) && made_a_directory(path)))
     })
     .filter(|(path, new, _)| changes.iter().any(|(p, entry)| p == path && !already(path, new, entry)))
     .map(|(path, _, _)| String::from_utf8_lossy(path).into_owned())

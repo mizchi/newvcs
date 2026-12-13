@@ -9753,11 +9753,22 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
           println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
         }
         // In merge's words, which a checkout's are written in (seventy-first round).
-        let refusal = match refusal.strip_prefix("Your local changes to the following files would be overwritten by checkout:") {
-          Some(paths) => format!(
+        let untracked = (
+          "The following untracked working tree files would be overwritten by checkout:",
+          "\nPlease move or remove them before you switch branches.",
+        );
+        let refusal = if let Some(paths) =
+          refusal.strip_prefix("Your local changes to the following files would be overwritten by checkout:")
+        {
+          format!(
             "Your local changes to the following files would be overwritten by merge:{paths}\nPlease commit your changes or stash them before you merge."
-          ),
-          None => refusal,
+          )
+        } else if let Some(paths) = refusal.strip_prefix(untracked.0).and_then(|rest| rest.strip_suffix(untracked.1)) {
+          format!(
+            "The following untracked working tree files would be overwritten by merge:{paths}\nPlease move or remove them before you merge."
+          )
+        } else {
+          refusal
         };
         return fatal(1, format!("error: {refusal}\nAborting"));
       }

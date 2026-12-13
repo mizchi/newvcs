@@ -10,11 +10,6 @@
 - [ ] Server: a push that landed, sent again after its ref was put under the `promoted` rule, is
   answered 403 ("moves only by promotion") instead of the answer it got; with the rule off the
   repeat gets the first answer (`repro-45.py`).
-- [ ] `nv git checkout` and a fast-forward `nv git merge` (no Git beside it) over a file Git does
-  not track call it a local change ("Your local changes to the following files would be
-  overwritten"), where Git says "The following untracked working tree files would be
-  overwritten … Please move or remove them". Both refuse, with nothing touched.
-- [ ] `nv fetch` after a sync stopped says "fetched 0 commits" where the ref had moved.
 
 ## From the seventieth round
 

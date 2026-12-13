@@ -2252,16 +2252,26 @@ fn run(args: &[String]) -> Result<()> {
           Some(tip) => newvcs::git::git_id_of(&mut store, &tip).map(|oid| hex(&oid)[..12].to_string())?,
           None => "nothing".to_string(),
         };
+        let fetched = if done.commits == 0 {
+          format!("`{name}` moved, its commits already in this store")
+        } else {
+          format!("fetched {commits} of `{name}`")
+        };
         println!(
-          "fetched {commits} of `{name}`: its tip is {} (nv's id; Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
+          "{fetched}: its tip is {} (nv's id; Git id {git}), which Git has once `nv sync` brings it; `origin/{name}` in Git is Git's own remote's. Nothing on disk changed",
           done.tip.map_or("nothing".to_string(), |id| hex(&id)[..12].to_string())
         );
       } else if !args.iter().any(|a| a == "--quiet") {
         let commits = if done.commits == 1 { "1 commit".to_string() } else { format!("{} commits", done.commits) };
         let (tip, was) = (short(&done.tip), short(&done.was));
-        println!(
-          "fetched {commits} of `{name}`: origin/{name} is at {tip} (was {was}); nothing on disk changed, `nv sync` puts the workspace on it"
-        );
+        // Where a sync that stopped brought the commits already, the ref moved all the same: said
+        // so, not "fetched 0 commits" as though it had not (seventy-first round).
+        let fetched = if done.commits == 0 {
+          format!("origin/{name} moved, its commits already in this store")
+        } else {
+          format!("fetched {commits} of `{name}`")
+        };
+        println!("{fetched}: origin/{name} is at {tip} (was {was}); nothing on disk changed, `nv sync` puts the workspace on it");
       }
     }
     "fork" => {

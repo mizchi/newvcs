@@ -3398,6 +3398,11 @@ fn a_stopped_or_undone_sync_does_not_open_a_way_back_past_a_sync() {
     let (code, said) = run("w1", then);
     assert_eq!(code != 0, how != "undone", "{how}: {said}");
     run("w1", "rm -f nd");
+    // A fetch now says where the ref is, which the stop brought already: not "fetched 0 commits"
+    // as though nothing had (seventy-first round).
+    let (code, said) = run("w1", "$NV fetch .");
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(!said.contains("fetched 0"), "{how}: {said}");
     let (code, said) = run("w1", "$NV restore . m0");
     assert_ne!(code, 0, "{how}: a state from before the sync was gone back to: {said}");
     assert_eq!(run("w1", "cat nb.txt").1, "nb\n", "{how}: {said}");
