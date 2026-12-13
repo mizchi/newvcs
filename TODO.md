@@ -1,5 +1,14 @@
 # TODO
 
+## From the seventy-fourth round
+
+- [ ] Beside Git: `git cherry-pick -n` of a range started in the window of `nv push` (or `sync`)
+  has the file it staged merged with the ref's by nv, which then stops with exit 2 because Git is
+  in the middle of a cherry-pick, and says to finish or abort it with Git. `git cherry-pick
+  --abort` then fails ("Entry 'm' not uptodate"), as it does after any edit of a file Git has
+  staged. Nothing is lost (the index keeps Git's staged copy, and `--continue` ends correctly);
+  the advice should say that the abort needs the file put back first.
+
 ## From the seventy-third round
 
 - [ ] Beside Git: a push made in the window of a series of Git's lands and leaves the branch nv
