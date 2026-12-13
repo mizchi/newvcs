@@ -1165,8 +1165,10 @@ fn run(args: &[String]) -> Result<()> {
           )
         });
       }
-      // Refused before anything is recorded: a refused command changes nothing.
+      // Refused before anything is recorded: a refused command changes nothing. What was cut
+      // short is said first: a message would not get the commit past it (seventy-second round).
       if given.is_none() && config.as_ref().is_none_or(|c| c.message.is_none()) {
+        workspace::interrupted(&ws)?;
         return Err("a commit needs a message: give one, or declare a [message] hook in nv.toml to draft one".into());
       }
       let message = if given.is_some() && GATED.get().is_none() {

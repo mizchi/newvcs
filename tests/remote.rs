@@ -4585,6 +4585,24 @@ fn a_restore_pushed_cut_short_by_a_full_disk_names_what_finishes_it() {
   assert!(said.ends_with("3000\n"), "{said}");
 }
 
+/// Seventy-second round: a sync that left a file with both versions, killed once it had written
+/// it, then `nv commit <dir>` with no message (the form that settles a sync's held-out commit):
+/// it asked for a message, and given one said the sync was cut short. That is said first.
+#[test]
+fn a_commit_without_a_message_after_a_cut_sync_says_the_sync_was_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("no-message-after-cut-sync");
+  assert_eq!(run("w1", "perl -pi -e 's/^6$/W1/' a.txt && $NV commit . w1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV commit . w2 >/dev/null").0, 0);
+  run("w2", "NV_NO_WATCH=1 NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "NV_NO_WATCH=1 $NV commit .");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a sync was cut short") && said.contains("`nv sync <dir>` finishes it"), "{said}");
+}
+
 /// Found by the oracle of `formal/stop`: an edit not committed that meets the ref's change, a
 /// sync killed after its note (before it wrote a file), and another line edited by hand. The sync
 /// finished from its note took the file for one it had left with both versions and the writer
@@ -6989,6 +7007,35 @@ fn beside_git_a_series_stopped_during_a_sync_keeps_its_change_on_disk() {
     );
     assert_eq!(code, 0, "{run}: {said}");
     assert!(said.ends_with("\nA1\n2\nm3S\nnS\n"), "{run}: the ref lost a change: {said}");
+  }
+}
+
+/// Seventy-third round: the same series in the window of `nv restore <dir> before-sync`, over a
+/// sync that brought A's change to the file the second step stages. The undoing put the file back
+/// as the first step's commit had it over what the second step staged; concluded, the next commit
+/// published a revert of the series' change.
+#[test]
+fn beside_git_a_series_stopped_during_a_before_sync_keeps_its_change_on_disk() {
+  for (n, (run, go_on)) in
+    [("git cherry-pick side~1 side", "GIT_EDITOR=true git cherry-pick --continue"), ("git am -3 ../two.patch", "git am --continue")]
+      .iter()
+      .enumerate()
+  {
+    let Some((root, url)) = shared_file(&format!("series-mid-before-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && printf '1\\n2\\n3\\n' > m.txt && echo x > x.txt && git add -A && git commit -qm base && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git pull -q ../c main 2>/dev/null; git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && printf '1\\n2\\nm3S\\n' > m.txt && echo xS > x.txt && git commit -qam side-mx && git format-patch -q -2 --stdout side > ../two.patch && git switch -q main && echo xB > x.txt && git commit -qam b-x && $NV status . >/dev/null 2>&1; cd ../c && printf 'A1\\n2\\n3\\n' > m.txt && $NV commit . a1 >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && sleep 1 && git update-index -q --refresh && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../undo.out 2>&1; echo end >> ../undo.out) & ) && sleep 1 && ({run} >/dev/null 2>&1; true) && while ! grep -q '^end$' ../undo.out; do sleep 1; done && echo xR > x.txt && git add x.txt && {go_on} >/dev/null 2>&1 && echo M=$(git show HEAD:m.txt) && echo D=$(cat m.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{run}: {said}");
+    assert!(said.contains("M=A1 2 m3S\n") && said.contains("D=A1 2 m3S\n"), "{run}: the series' change is not on disk: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . fix >/dev/null 2>&1; $NV push . 2>&1)) && cd ../c && $NV sync . >/dev/null 2>&1; cat m.txt n.txt",
+    );
+    assert_eq!(code, 0, "{run}: {said}");
+    assert!(said.ends_with("A1\n2\nm3S\nnS\n"), "{run}: the ref lost a change: {said}");
   }
 }
 

@@ -1685,6 +1685,10 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           && (went_back.is_some() || (holds(store, was, mine)? && holds(store, theirs, was)?))
         {
           let base = root_of(store, ws.base)?;
+          // As Git's index has them where Git is bringing something in (seventy-third round: a
+          // series whose second step stopped with the file staged had it put back as the first
+          // step's commit had it, and the next commit published a revert of the second).
+          let differ = as_gits_index_has(store, &root, differ.clone())?;
           put_back_as_git_has(store, ws, went_back.as_ref(), base, from, &differ, &mut gone_back)?;
           // And the files Git's commit took in as nv had written them: what nv went back over,
           // committed by Git as a revert of what its commit stands on, which nobody asked for.
