@@ -530,7 +530,14 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
       from.as_deref().unwrap_or("<branch>")
     ));
   }
-  locked(&ws.root)?;
+  // Met after nv wrote: the files are as nv has them, and only Git is behind (seventy-sixth round:
+  // a sync, a push's catch-up or a restore that had written its files said nothing was touched).
+  locked(&ws.root).map_err(|e| {
+    e.replace(
+      "Nothing was touched.\nOnce no Git is running here, remove it and try again.",
+      "The files are as nv has them, and Git was not brought along to them.\nOnce no Git is running here (remove the lock if one was stopped and left it), the next `nv commit` brings Git along.",
+    )
+  })?;
   // Git's history holds every version of every file; what came from a server came with the
   // latest only. The rest is fetched before Git is written to.
   crate::remote::fetch_for_export(store, ws)?;
@@ -1852,6 +1859,7 @@ fn put_back_as_git_has(
 ) -> Result<()> {
   let _aside = workspace::SetAside::hold();
   let mut kept: Option<Id> = None;
+  let mut saved: Vec<String> = Vec::new();
   for (path, entry) in differ.iter().filter(|(path, _)| from_server.is_none_or(|from_server| from_server.contains(path))) {
     if entry.is_some_and(|e| e.is_dir()) || workspace::link_on_the_way(&ws.root, path).is_some() {
       continue;
@@ -1883,9 +1891,25 @@ fn put_back_as_git_has(
       let looked = if &rel == path { wrote } else { None };
       if let Some(found) = workspace::set_aside_kept(store, &aside, looked, None)? {
         kept = Some(workspace::keep_found(store, ws, crate::AUTHOR, kept.or(ws.head), &rel, found)?);
+        saved.push(String::from_utf8_lossy(&rel).into_owned());
       }
     }
     said.push(String::from_utf8_lossy(path).into_owned());
+  }
+  // What was saved in the moment nv put a file back is the writer's, and is said with where it
+  // is (seventy-sixth round: kept, the state was named nowhere).
+  if let Some(kept) = kept {
+    let line = format!(
+      "what was saved at {} as nv put the files back as Git's commit has them is kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
+      saved.join(", "),
+      hex(&kept),
+      ws.store.display(),
+      hex(&kept)
+    );
+    eprintln!("nv: {line}");
+    if let Ok(mut all) = SAID.lock() {
+      all.push(line);
+    }
   }
   Ok(())
 }

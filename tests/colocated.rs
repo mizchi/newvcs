@@ -2288,6 +2288,42 @@ fn a_git_merge_stopped_while_a_restore_writes_is_not_reverted() {
   }
 }
 
+/// Seventy-sixth round: what a writer saved over a file in the moment nv put it back as Git's
+/// commit has it was kept as a state, and the state was named nowhere: the save was off the disk,
+/// out of the commit, and nothing said where it was.
+#[test]
+fn a_save_made_as_a_file_is_put_back_as_gits_commit_has_it_is_kept_and_named() {
+  let dir = adopted("restore-window-put-back-save");
+  ok(
+    &dir,
+    "git switch -qc side && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+  );
+  ok(
+    &dir,
+    "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- d/x.txt",
+  );
+  sh(
+    &dir,
+    "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git merge -q --no-ff --no-commit side >/dev/null 2>&1; wait $nv",
+  );
+  ok(&dir, "$NV status . >/dev/null 2>&1; git commit -q --no-edit -m merged");
+  let out =
+    sh(&dir, "NV_PAUSE_AT=place-put $NV commit . after 2>&1 & nv=$!; sleep 1; echo SAVED > d/.x.tmp && mv -f d/.x.tmp d/x.txt; wait $nv");
+  let said = text(&out);
+  if ok(&dir, "cat d/x.txt") == "SAVED" {
+    return;
+  }
+  let state = said
+    .split(|c: char| !c.is_ascii_hexdigit())
+    .find(|word| word.len() == 64)
+    .unwrap_or_else(|| panic!("the save is off the disk and no state is named:\n{said}"));
+  assert_eq!(
+    ok(&dir, &format!("$NV checkout .nv/store {state} ../put-back-save >/dev/null && cat ../put-back-save/d/x.txt")),
+    "SAVED",
+    "{said}"
+  );
+}
+
 /// Seventy-second round: kept while Git's merge stays stopped, the note named the files the
 /// restore wrote, and what a writer wrote over one of them since was put back as Git's commit has
 /// it once the merge was concluded: the writer's edit, recorded or not, was off the disk and not

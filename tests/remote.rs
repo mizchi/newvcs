@@ -7656,6 +7656,25 @@ fn beside_git_a_squash_merge_stopped_in_a_restores_window_keeps_its_conflicts() 
   assert!(said.contains("n=nS u=uS"), "the squash commit has the side's changes: {said}");
 }
 
+/// Seventy-sixth round: a sync that had written its files and then met Git's index lock said
+/// "Nothing was touched". The files are as nv has them, and Git is brought along once the lock is
+/// gone; that is what is said.
+#[test]
+fn beside_git_a_sync_that_meets_gits_lock_after_writing_does_not_say_nothing_was_touched() {
+  let Some((root, url)) = shared_file("sync-meets-lock") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo \"rc $?\" >> ../sync.out) & ) && sleep 1 && touch .git/index.lock && while ! grep -q '^rc ' ../sync.out; do sleep 1; done && cat ../sync.out && echo a=$(cat a.txt) && rm .git/index.lock && $NV commit . >/dev/null 2>&1; echo head=$(git log -1 --format=%s)"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("a=theirs"), "{said}");
+  assert!(!said.contains("Nothing was touched"), "the sync wrote its files: {said}");
+  assert!(said.contains("brings Git along"), "{said}");
+  assert!(said.contains("head=theirs"), "Git was not brought along once the lock was gone: {said}");
+}
+
 /// Seventieth round: the same, where what Git does in the restore's window stops without moving
 /// HEAD (a cherry-pick that conflicts, a `merge --no-commit`). The restore wrote its files and
 /// could not bring Git along, and noted nothing: once Git's operation was concluded, the next
@@ -12746,6 +12765,24 @@ fn a_push_not_heard_back_from_keeps_its_workspace_on_its_ref_but_not_a_fork() {
   assert!(said.contains("fork=0"), "{said}");
   let words: Vec<&str> = said.lines().rev().take(2).map(str::trim).collect();
   assert_eq!(words, ["6", "5"], "the parent's note names its sending, the fork's does not: {said}");
+}
+
+/// A push to a ref not there yet, not heard back from, is not put aside for a new sending: it is
+/// sent again first, and settled, before anything more is sent (seventy-sixth round: the next push
+/// named a new sending in the note, the first was never withdrawn, and arriving after the writer
+/// had taken its commit back and been told it never lands, it landed).
+#[test]
+fn a_push_to_a_new_ref_not_heard_back_from_is_settled_before_a_new_sending() {
+  let Some((root, url)) = shared_file("new-ref-unheard") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && $NV remote . {url} feat >/dev/null 2>&1 && echo AA >> a.txt && $NV commit . AA >/dev/null && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true) && first=$(cat .nv/pushing) && echo AB >> a.txt && $NV commit . AB >/dev/null && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true) && set -- $first && curl -s -X POST -H \"Authorization: Bearer $NV_TOKEN\" \"{url}/withdraw/feat?sent=$2&sending=$6\"; echo"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("\"withdrawn\":true"), "the first sending was left unsettled, and could still land: {said}");
+  assert!(said.contains("\"landed\":true"), "{said}");
 }
 
 /// A workspace that went back below a commit it pushed, and made nothing since, is not told it
