@@ -6884,6 +6884,36 @@ fn beside_git_a_git_amend_or_reset_back_during_a_sync_does_not_make_the_refs_cha
   }
 }
 
+/// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
+/// HEAD and whose second stopped on another file, with a file the ref had changed staged clean.
+/// The sync's end put the file "back as Git's commit has it", HEAD's, over the version the second
+/// step had staged and written: concluded, Git's commit had the change and the disk did not, and
+/// the next commit and push took it off the ref.
+#[test]
+fn beside_git_a_series_stopped_during_a_sync_keeps_its_change_on_disk() {
+  for (n, (run, go_on)) in
+    [("git cherry-pick side~1 side", "GIT_EDITOR=true git cherry-pick --continue"), ("git am -3 ../two.patch", "git am --continue")]
+      .iter()
+      .enumerate()
+  {
+    let Some((root, url)) = shared_file(&format!("series-mid-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && printf '1\\n2\\n3\\n' > m.txt && echo x > x.txt && git add -A && git commit -qm base && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git pull -q ../c main 2>/dev/null; git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && printf '1\\n2\\nm3S\\n' > m.txt && echo xS > x.txt && git commit -qam side-mx && git format-patch -q -2 --stdout side > ../two.patch && git switch -q main && echo xB > x.txt && git commit -qam b-x && $NV status . >/dev/null 2>&1; cd ../c && printf 'A1\\n2\\n3\\n' > m.txt && $NV commit . a1 >/dev/null && $NV push . >/dev/null && cd ../d && sleep 1 && git update-index -q --refresh && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && ({run} >/dev/null 2>&1; true) && while ! grep -q '^end$' ../sync.out; do sleep 1; done && echo xR > x.txt && git add x.txt && {go_on} >/dev/null 2>&1 && echo M=$(git show HEAD:m.txt) && echo D=$(cat m.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{run}: {said}");
+    assert!(said.contains("M=1 2 m3S\n") && said.contains("D=1 2 m3S\n"), "{run}: the series' change is not on disk: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . fix >/dev/null 2>&1; $NV push . 2>&1)) && cd ../c && $NV sync . >/dev/null 2>&1; cat m.txt n.txt",
+    );
+    assert_eq!(code, 0, "{run}: {said}");
+    assert!(said.ends_with("\nA1\n2\nm3S\nnS\n"), "{run}: the ref lost a change: {said}");
+  }
+}
+
 /// Sixty-eighth round: `git reset --hard` made while a sync wrote the ref's files took back an
 /// uncommitted edit the sync had looked at. Nothing was lost, but `nv status` went on listing the
 /// file as changed (`M u`) though it was as the commit had it and `git status` was clean.

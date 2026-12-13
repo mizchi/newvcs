@@ -1651,6 +1651,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
               Ok((path, entry))
             })
             .collect::<Result<_>>()?;
+          let moved = as_gits_index_has(store, &root, moved)?;
           put_back_as_git_has(store, ws, None, from, from, &moved, &mut restored_back)?;
         }
         // Whatever Git's move was: a commit on top of that point, or one that took the
@@ -1661,7 +1662,9 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           && let (Some(was), Some(_)) = (was, id)
         {
           let (agreed, base) = (root_of(store, Some(was))?, root_of(store, ws.base)?);
-          let from_server = crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
+          let from_server: std::collections::HashSet<Vec<u8>> =
+            crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
+          let differ = as_gits_index_has(store, &root, differ.iter().filter(|(path, _)| from_server.contains(path)).cloned().collect())?;
           put_back_as_git_has(store, ws, Some(&from_server), base, from, &differ, &mut put_back)?;
         }
         // A commit Git made on the point the two last agreed, while nv went back from there
@@ -1874,6 +1877,29 @@ fn put_back_as_git_has(
     said.push(String::from_utf8_lossy(path).into_owned());
   }
   Ok(())
+}
+
+/// Files to be put back as Git has them, where Git is in the middle of bringing something in (a
+/// series stopped part way, a merge not concluded): as its index has them, which is what it
+/// commits when it goes on, and not as its HEAD does. One the index holds in conflict is Git's to
+/// settle, and is left as it is (seventy-second round: put back as HEAD had it, a file the second
+/// step of a cherry-pick of two had staged clean lost that step's change on disk, and the commit
+/// after the series published its revert).
+fn as_gits_index_has(store: &mut Store, root: &Path, changes: Vec<crate::manifest::Change>) -> Result<Vec<crate::manifest::Change>> {
+  if changes.is_empty() || bringing_in(root).is_none() {
+    return Ok(changes);
+  }
+  let paths: Vec<Vec<u8>> = changes.iter().map(|(path, _)| path.clone()).collect();
+  let present = in_gits_index(root, &paths)?;
+  let staged = staged_entries_in_git(store, root, &paths)?;
+  Ok(
+    staged
+      .into_iter()
+      .zip(changes)
+      .filter(|((path, entry), _)| entry.is_some() || !present.contains(path))
+      .map(|((path, entry), (_, head))| (path, if head.is_some_and(|e| e.is_dir()) { head } else { entry }))
+      .collect(),
+  )
 }
 
 /// Whether Git's repository has this commit of nv's, by Git's id for it.
