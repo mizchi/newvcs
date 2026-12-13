@@ -8497,12 +8497,13 @@ pub fn complete_settling(
   // Only where the commit made since has the files otherwise than the one held out of them: where
   // it has them as that one does, they were settled to what is there, and nothing was committed
   // apart (thirty-fourth round, F4: so said, and the commit held out of them was pushed empty).
-  if changes.is_empty()
-    && let Some(base) = ws.base.filter(|base| *base != short)
+  // Edited again since (seventy-second round, H): the note is spent all the same, and what changed
+  // is a commit of its own, not one folded into the commit held out of under the one made apart.
+  if let Some(base) = ws.base.filter(|base| *base != short)
     && committed_apart(store, base, short, &paths)?
   {
     set_incomplete(ws, None, &[])?;
-    return Ok(Some((base, Vec::new())));
+    return Ok(changes.is_empty().then_some((base, Vec::new())));
   }
   let other: Vec<String> =
     changes.iter().filter(|(path, _)| !paths.contains(path)).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();

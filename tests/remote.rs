@@ -7640,6 +7640,29 @@ fn a_settling_committed_apart_is_not_completed_again() {
   assert_eq!(run("cd b && $NV git log --format=%s"), "settled with a message\nb edits\na edits\ninit\n");
 }
 
+/// Round 72 (states, H): after the settling was committed apart, the file edited again and a
+/// commit given no message took the note of the settling for one still to do: it put the edit into
+/// the commit held out of, and the commit made apart back on top, so that the head had the file as
+/// settled, the disk as edited, `status` said nothing, and the push published the settled version.
+#[test]
+fn an_edit_after_a_settling_committed_apart_is_not_folded_under_it() {
+  let Some((root, url)) = shared_file("settled-apart-edit") else { return };
+  let nv = env!("CARGO_BIN_EXE_nv");
+  let run = |script: &str| sh(&root, &format!("NV={nv}; URL={url}; {script}"));
+  run(
+    "$NV git init -q -b main a && printf 'l1\\nl2\\nl3\\n' > a/f && echo g > a/g && $NV commit a init >/dev/null && $NV remote a $URL main >/dev/null && $NV push a >/dev/null",
+  );
+  run("$NV clone $URL main b >/dev/null && perl -pi -e 's/l2/A2/' a/f && $NV commit a 'a edits' >/dev/null && $NV push a >/dev/null");
+  run("perl -pi -e 's/l2/B2/' b/f && echo h >> b/g && $NV commit b 'b edits' >/dev/null && ($NV sync b >/dev/null 2>&1 || true)");
+  run("printf 'l1\\nA2\\nB2\\nl3\\n' > b/f && $NV commit b 'settled with a message' >/dev/null");
+  run("echo later > b/f && ($NV commit b >/dev/null 2>&1 || true) && ($NV commit b 'later' >/dev/null 2>&1 || true)");
+  assert_eq!(run("cd b && $NV git show HEAD:f"), "later\n");
+  assert_eq!(run("$NV status b 2>&1 | grep -v '^looked at' || true"), "");
+  assert_eq!(run("cd b && $NV git show 'HEAD~1:f'"), "l1\nA2\nB2\nl3\n");
+  run("$NV push b >/dev/null && $NV sync a >/dev/null");
+  assert_eq!(run("cat a/f"), "later\n");
+}
+
 /// Round 18: the server checked a commit's changes in the order they come, which is the order of
 /// their paths. A rename only in case towards capitals sets `README` before it removes `readme`,
 /// and was refused for a `readme` the same commit removes; and a directory made a file (`a` set,
