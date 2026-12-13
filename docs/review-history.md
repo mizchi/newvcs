@@ -7457,3 +7457,56 @@ server, on a local server, part of it again on a file system that keeps whole se
   not exist answered 200; it is 404, as `log` and `since` are. A push's statement may carry
   contents nothing names, and `events/all` past the end answers with nothing: written down in
   `TODO.md`.
+
+## The sixty-ninth round
+
+Kept to the safe range, on 59cf18d, with the same three random testers and an adversary of the
+server, on a local server, part of it on a file system that keeps whole seconds and part on small
+disks filled while nv wrote.
+
+- **Beside Git**, against Git in a twin directory and scenarios around each window in which Git
+  acted while nv wrote (about 308 scenario runs, 8,000 commands, 244 kills, 1,500 checks against
+  the oracle; the 224 regressions of earlier rounds held):
+  - **Work lost inside the range, twice.** A `git commit --amend` or a `git reset [--soft]
+    HEAD~1` made while a sync or a push wrote the ref's files left the ref's change on disk as the
+    workspace's own, and the next push took another writer's later revert back: following Git's
+    move put back what the sync wrote only where Git's commit stood on the point where the two
+    last agreed, and an amend or a reset back does not. It is put back wherever the workspace kept
+    its own commit
+    (`beside_git_a_git_amend_or_reset_back_during_a_sync_does_not_make_the_refs_change_the_workspaces`).
+    And a Git commit, amend or reset made while `nv restore before-sync` (or `pushed`) went back
+    over the workspace's own commit published a revert of another writer's work with the next
+    `nv commit`: a restore that went back over commits and finds Git moved notes what it wrote
+    (`.nv/git-went-back-over`), and following Git puts those files back as Git's commit has them
+    (`beside_git_a_git_move_during_before_sync_over_the_workspaces_own_commit_keeps_the_refs_work`).
+  - A `git reset [--soft] HEAD~1` made while `nv restore` wrote a state of the commit reset from
+    put the restore's file back "as Git's commit has it", the commit reset to, which neither had
+    written: what is put back is what changed between where the first-parent lines of the two
+    meet and Git's commit, and a move back changes nothing
+    (`a_git_reset_back_made_while_a_restore_writes_keeps_what_the_restore_wrote`).
+  - A `git reset --hard` in a sync's window left `nv status` listing a file Git called clean
+    (the sixty-eighth round's `TODO.md`): a file the sync looked at and left unwritten is looked at
+    again (`beside_git_a_git_reset_hard_during_a_sync_leaves_status_as_the_files_are`).
+- **Many writers on a local server**, against a model of the lines each writer added (92 seeds,
+  630 writers, 44,232 commands, 347 kills, 83 of them the moment the server answered, 1,764
+  pushes landed, 1,017 syncs, 1,243 restores, 196 forks, 3,525 edits in the second a command
+  looked): no work lost, and nothing found.
+- **Snapshots, restores, checkouts and forks**, against a model of states, on small disks filled
+  at random while nv wrote (about 840 seeds, 429,000 commands, 12,000 kills, 34,000 restores):
+  no work lost. A restore cut short half-way by a full disk exited 2, which reads as a refusal
+  that did nothing; it exits 1, as one done but for some files does
+  (`a_restore_cut_short_is_one_that_did_something`). An append that ran out of room left part of
+  a record at the segment's end, and `nv verify` called the store damaged until the next append;
+  the command whose append failed cuts it (`an_append_that_ran_out_of_room_leaves_no_torn_end`).
+  A restore that ran out of room left its own part-written copies, one of which the next command
+  set aside for good as a writer's; they go with the failure
+  (`a_restore_that_ran_out_of_room_leaves_no_copy_of_its_own_behind`). What a killed restore
+  leaves in `.nv/writing`, and how looks fail on a full disk: written down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not (about 40,000 requests to some 500 repositories). A pin from a ref that does not exist
+  answered 409; it is 404. A declaration on a ref nobody had started was outlived by a push that
+  started the same ref in another case; such a ref is refused, as one beside a ref there is. An
+  adoption `from` another repository has it look up every content the directory names in one
+  request: written down in `limitations.md`.
+
+Beside Git lost work, and the sixty-ninth is not counted as clean.

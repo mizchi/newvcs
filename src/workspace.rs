@@ -1124,37 +1124,51 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128, u12
     // written, a file is what it was or what it was to be, never half of it (fifth pass: an undo
     // finished after a kill took a half-written file for an edit, and a build saw empty files).
     let temp = writing_name(root, &dest);
-    if job.direct {
-      use std::io::Write;
-      let bytes = job.bytes.as_deref().ok_or("a file without content")?;
-      let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| fail("write", &temp, e))?;
-      file.write_all(bytes).map_err(|e| fail("write", &temp, e))?;
-    } else {
-      let cached = shared_copy(files_dir, &job.entry.id);
-      if let Some(bytes) = &job.bytes {
-        // Written under another name first: a reader never sees half a file.
-        let made = cached.with_extension(format!("tmp{}-{:?}", std::process::id(), std::thread::current().id()));
-        // Its directory is made when it turns out not to be there, not asked after for every file;
-        // another writer of the store may have made it meanwhile, which is as good (sixtieth
-        // round: the second of two checkouts failed on a directory the first had just made).
-        if let Err(e) = std::fs::write(&made, bytes.as_slice()) {
-          let dir = cached.parent().expect("under files");
-          crate::limits::pause_at("shared-copy-missing");
-          if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(fail("write", &made, e));
+    // What failed part-way (a full disk) takes its own part-written copies with it: left, the
+    // next command took the one in `.nv/writing` for a writer's file and set it aside for good,
+    // and the store's were never removed (sixty-ninth round).
+    let made_it = (|| -> Result<()> {
+      if job.direct {
+        use std::io::Write;
+        let bytes = job.bytes.as_deref().ok_or("a file without content")?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| fail("write", &temp, e))?;
+        file.write_all(bytes).map_err(|e| fail("write", &temp, e))?;
+      } else {
+        let cached = shared_copy(files_dir, &job.entry.id);
+        if let Some(bytes) = &job.bytes {
+          // Written under another name first: a reader never sees half a file.
+          let made = cached.with_extension(format!("tmp{}-{:?}", std::process::id(), std::thread::current().id()));
+          // Its directory is made when it turns out not to be there, not asked after for every file;
+          // another writer of the store may have made it meanwhile, which is as good (sixtieth
+          // round: the second of two checkouts failed on a directory the first had just made).
+          if let Err(e) = std::fs::write(&made, bytes.as_slice()) {
+            let dir = cached.parent().expect("under files");
+            crate::limits::pause_at("shared-copy-missing");
+            if e.kind() != std::io::ErrorKind::NotFound {
+              let _ = std::fs::remove_file(&made);
+              return Err(fail("write", &made, e));
+            }
+            std::fs::create_dir_all(dir).map_err(|e| fail("create", dir, e))?;
+            std::fs::write(&made, bytes.as_slice()).map_err(|e| {
+              let _ = std::fs::remove_file(&made);
+              fail("write", &made, e)
+            })?;
           }
-          std::fs::create_dir_all(dir).map_err(|e| fail("create", dir, e))?;
-          std::fs::write(&made, bytes.as_slice()).map_err(|e| fail("write", &made, e))?;
+          std::fs::rename(&made, &cached).map_err(|e| fail("write", &cached, e))?;
         }
-        std::fs::rename(&made, &cached).map_err(|e| fail("write", &cached, e))?;
+        match &job.ready {
+          Some((ready, bytes)) => copy_ready(ready, bytes, &temp).map_err(|e| fail("write", &dest, e))?,
+          None => clone_file(&cached, &temp).map_err(|e| fail("write", &dest, e))?,
+        }
       }
-      match &job.ready {
-        Some((ready, bytes)) => copy_ready(ready, bytes, &temp).map_err(|e| fail("write", &dest, e))?,
-        None => clone_file(&cached, &temp).map_err(|e| fail("write", &dest, e))?,
+      if job.entry.mode & 0o111 != 0 {
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
       }
-    }
-    if job.entry.mode & 0o111 != 0 {
-      std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(|e| fail("mark executable", &dest, e))?;
+      Ok(())
+    })();
+    if let Err(e) = made_it {
+      let _ = std::fs::remove_file(&temp);
+      return Err(e);
     }
     let put = if SWAPPING.with(std::cell::Cell::get) {
       crate::limits::pause_at("place-put");
@@ -2657,6 +2671,35 @@ fn make_dirs(root: &Path, files: &[(Vec<u8>, Entry)]) -> Result<()> {
   Ok(())
 }
 
+/// The `.nv` of a workspace, or the store, that `target` would be made in, if any: its nearest
+/// directory that is there, as the file system has it, and what is below it as named.
+fn inside_nv_own(target: &Path, store: &Path) -> Option<PathBuf> {
+  let mut there = if target.is_absolute() { target.to_path_buf() } else { std::env::current_dir().ok()?.join(target) };
+  let mut below: Vec<std::ffi::OsString> = Vec::new();
+  let found = loop {
+    if let Ok(real) = std::fs::canonicalize(&there) {
+      break real;
+    }
+    below.push(there.file_name()?.to_os_string());
+    there = there.parent()?.to_path_buf();
+  };
+  let whole: PathBuf = below.iter().rev().fold(found, |path, name| path.join(name));
+  if let Ok(store) = std::fs::canonicalize(store)
+    && whole.starts_with(&store)
+  {
+    return Some(store);
+  }
+  let mut at = PathBuf::new();
+  for part in whole.components() {
+    at.push(part);
+    let named_nv = part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case(META));
+    if named_nv && at != whole && at.is_dir() {
+      return Some(at);
+    }
+  }
+  None
+}
+
 /// Write the files of `commit` under `prefixes` (all of it when empty) to `target`.
 ///
 /// A workspace of everything is cloned in one call from the store's copy of
@@ -2668,6 +2711,15 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   // Nothing is listed, and nothing removed, beyond a link: this is said before the directory is looked into.
   if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
     return Err(format!("{} is a symbolic link: a checkout makes a workspace in a directory, not through a link to one", target.display()));
+  }
+  // Not in a workspace's own directory, nor in the store (sixty-seventh round: a checkout was
+  // made inside another workspace's `.nv`, even inside its store, where a fork is refused).
+  if let Some(within) = inside_nv_own(target, &store.dir) {
+    return Err(format!(
+      "{} is inside {}, which is nv's own: a checkout makes a workspace in a directory of its own. Nothing was made",
+      target.display(),
+      within.display()
+    ));
   }
   // Empty, or with nothing in it but the file an earlier checkout asked the file system about
   // names with, which a kill kept it from removing: that is nobody's file, and goes. It is a
@@ -6819,14 +6871,24 @@ fn restore_noted(
       return e;
     }
     let fields: Vec<&str> = text.split_whitespace().collect();
-    let kept = fields.get(2).filter(|id| id.len() == 64).map(|id| format!(" What was on disk before it is kept as {id}.")).unwrap_or_default();
+    let kept =
+      fields.get(2).filter(|id| id.len() == 64).map(|id| format!(" What was on disk before it is kept as {id}.")).unwrap_or_default();
     let finish = if undoing_sync {
       "`nv restore <dir> before-sync` finishes it".to_string()
     } else {
       format!("`nv restore <dir> {}` finishes it", &hex(&target)[..12])
     };
-    format!("{e}\nThe restore was cut short while it was writing files here: some may be the state's and others as they were. Once what stopped it is put right, {finish}.{kept}")
+    format!("{e}\n{RESTORE_CUT_SHORT}: some may be the state's and others as they were. Once what stopped it is put right, {finish}.{kept}")
   })
+}
+
+/// How a restore that failed once it had begun to write says so.
+pub const RESTORE_CUT_SHORT: &str = "The restore was cut short while it was writing files here";
+
+/// Whether a restore that failed did something first: done but for some files, or cut short
+/// while it wrote. Either exits 1; a refusal that did nothing exits 2.
+pub fn restore_did_something(error: &str) -> bool {
+  error.starts_with("restored, except") || error.contains(RESTORE_CUT_SHORT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6901,6 +6963,8 @@ fn restore_noted_as(
     crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
   // Before anything is written: a directory where a file must go, holding files nv does not track.
   let mut blocking = in_the_way(&ws.root, &changes);
+  // Directories nothing may be made or removed in: recorded or not, said as that.
+  let mut closed_dirs: Vec<Vec<u8>> = Vec::new();
   let mut unlistable: std::collections::HashMap<PathBuf, bool> = Default::default();
   for (path, entry) in &changes {
     let full = ws.root.join(to_path(path));
@@ -6929,7 +6993,7 @@ fn restore_noted_as(
     // A directory that may not be listed or written in, on the way to the file: found now, not
     // half-way through. The nearest one there is the one the file, or the directories it needs,
     // are made in; any above it has to be one that can be gone through.
-    let blocked_before = blocking.len();
+    let blocked_before = blocking.len() + closed_dirs.len();
     let mut on_the_way = full.parent();
     while let Some(dir) = on_the_way.filter(|dir| dir.starts_with(&ws.root) && *dir != ws.root.as_path()) {
       if let Ok(meta) = std::fs::symlink_metadata(dir) {
@@ -6952,13 +7016,13 @@ fn restore_noted_as(
             || !may(libc::W_OK | libc::X_OK)
         });
         if closed {
-          blocking.push(dir.strip_prefix(&ws.root).unwrap_or(dir).as_os_str().as_bytes().to_vec());
+          closed_dirs.push(dir.strip_prefix(&ws.root).unwrap_or(dir).as_os_str().as_bytes().to_vec());
         }
         break;
       }
       on_the_way = dir.parent();
     }
-    if blocking.len() > blocked_before {
+    if blocking.len() + closed_dirs.len() > blocked_before {
       continue;
     }
     let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
@@ -6972,7 +7036,7 @@ fn restore_noted_as(
         match std::fs::read_dir(&dir) {
           Ok(listing) if writable => todo.extend(listing.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path())),
           _ => {
-            blocking.push(dir.strip_prefix(&ws.root).unwrap_or(&dir).as_os_str().as_bytes().to_vec());
+            closed_dirs.push(dir.strip_prefix(&ws.root).unwrap_or(&dir).as_os_str().as_bytes().to_vec());
             break;
           }
         }
@@ -7017,6 +7081,16 @@ fn restore_noted_as(
       .into_iter()
       .filter(|path| !changes.iter().any(|(changed, _)| changed == path)),
   );
+  if blocking.is_empty() && !closed_dirs.is_empty() {
+    closed_dirs.sort();
+    closed_dirs.dedup();
+    return Err(format!(
+      "these directories may not be written in, and the restore has to make or remove something in them: {}\nLet them be written in (`chmod u+w`) and restore again. Nothing was written{}",
+      closed_dirs.iter().map(|path| shown(path)).collect::<Vec<_>>().join(", "),
+      if resuming { "." } else { "; what was on disk and could be recorded, is." }
+    ));
+  }
+  blocking.extend(closed_dirs);
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();
@@ -7539,8 +7613,10 @@ fn restore_noted_as(
   // Git moved while the files were written (a commit made after the last look at Git): what was
   // written is noted for the follow that takes the move in, before anything says the restore is
   // done, and it puts back as Git's commit has them those Git's move changed (sixty-eighth round).
-  if matches!(going, Going::State) && !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
-    crate::colocated::note_restored_over(&ws.root, &written)?;
+  // Going back over commits (`before-sync`, `pushed`), what it wrote is noted as that: the follow
+  // puts it all back as Git's commit has it (sixty-ninth round).
+  if !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
+    crate::colocated::note_restored_over(&ws.root, &written, !matches!(going, Going::State))?;
   }
   ws.log("restore", &target)?;
   if stand_on.is_some() {
@@ -8871,7 +8947,11 @@ pub fn state_named(store: &mut Store, ws: &Workspace, spec: &str) -> Result<Id> 
   let logged: Vec<(String, String)> = ws.operations().into_iter().map(|(_, what, id)| (what, id)).collect();
   // `~N`: N recorded states back from where the workspace is, snapshots and commits alike.
   // The states this workspace recorded, newest first, and behind the oldest of them the commits it was made on.
-  if let Some(back) = spec.strip_prefix('~').and_then(|n| n.parse::<usize>().ok()) {
+  // Digits alone, and no zero before others: `parse` takes `+1` and `01` for 1 (sixty-seventh round).
+  let count = |n: &str| {
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'))).then(|| n.parse::<usize>().ok()).flatten()
+  };
+  if let Some(back) = spec.strip_prefix('~').and_then(count) {
     let states: Vec<&String> = logged.iter().filter(|(what, _)| what == "snapshot" || what == "commit").map(|(_, id)| id).collect();
     if let Some(at) = states.len().checked_sub(back + 1) {
       return parse(states[at]).ok_or_else(|| "the log of operations is damaged".to_string());
@@ -10896,6 +10976,18 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspa
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Sixty-ninth round: a restore cut short half-way by a full disk (the files of directories
+  /// that had become files removed, the state's not yet written) exited 2, which an agent reads as
+  /// a refusal that did nothing. It did something, in part, and says how to finish: 1, as a restore
+  /// done but for some files. A refusal before it wrote is still 2.
+  #[test]
+  fn a_restore_cut_short_is_one_that_did_something() {
+    let cut = format!("cannot write here: No space left on device (os error 28)\n{RESTORE_CUT_SHORT}: some may be the state's");
+    assert!(restore_did_something(&cut));
+    assert!(restore_did_something("restored, except that these could not be written: a.txt"));
+    assert!(!restore_did_something("these directories may not be written in, and the restore has to make or remove something in them: d"));
+  }
 
   /// Sixty-sixth round: on a file system that keeps whole seconds (ext3, ext4 with small inodes,
   /// HFS+, FAT), a time on the second says only that the change was in that tick. A change in

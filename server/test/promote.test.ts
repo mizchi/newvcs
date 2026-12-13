@@ -133,6 +133,14 @@ test("a failed, missing, mismatched or stale-policy check leaves main where it i
   assert.equal(await t.tip("main"), main);
 });
 
+// Sixty-ninth round: a pin from a ref that does not exist answered 409, as if the commit were
+// missing from a ref that does; a ref nobody started is not found, as `log` and `since` say.
+test("a pin from a ref that does not exist is not found", async () => {
+  const t = await team();
+  const r = await t.ask(`/o/r/pin/main?from=nope&commit=${hex(idOf(t.dev[1]!))}&expect=${hex(idOf(t.base))}&policy=${POLICY}`, { method: "POST", key: t.supervisor });
+  assert.equal(r.status, 404, await r.clone().text());
+});
+
 test("a candidate a retired policy made stale stays stale when the policy is approved again", async () => {
   // Fiftieth round: no check was refused while the policy was retired, and once it was approved
   // again a pass recorded meanwhile promoted the candidate.
@@ -338,6 +346,21 @@ test("a push put on a newer tip keeps the id it was sent with beside the id it l
 });
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+// Sixty-ninth round: a declaration on a ref nobody had started (`feat`) was outlived by a push that
+// started `FEAT`, which a file system folding case takes for the same ref: the push was told of no
+// declaration, and `feat` could not be pushed to after. A ref is started beside the refs declared
+// on as it is beside the refs there are.
+test("a ref is not started beside one a declaration holds", async () => {
+  const t = await team();
+  const w2 = (await body(await t.ask(`/o/r/keys/w2?may=worker`, { method: "POST" }))).key as string;
+  assert.equal((await t.ask(`/o/r/scope/feat?ttl=60`, { method: "POST", body: "src", key: t.worker })).status, 200);
+  const c = commit(idOf(t.base), [["src/a", text("x\n")]], "x");
+  const refused = await t.ask("/o/r/push/FEAT?after=0", { method: "POST", body: frame(c, text("x\n")), key: w2 });
+  assert.equal(refused.status, 400, await refused.clone().text());
+  assert.match((await body(refused)).error as string, /declared/);
+  assert.equal((await t.ask(`/o/r/refs/FEAT`)).status, 404);
+});
 
 test("a worker declares the paths it works on; another's overlapping declaration is refused until it is released or lapses", async () => {
   const t = await team();

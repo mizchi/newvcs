@@ -358,7 +358,17 @@
   files: a directory handed over holds at most 4,194,304 files below it
   (`MAX_FILES` in `server/src/tree.ts`), as a push's directories do. One of
   37,000 entries ran past 30 s, without delaying other repositories
-  (sixteenth round).
+  (sixteenth round). Handed `from` another repository, the source is
+  asked for each content the repository lacks, 16,384 ids to a call with
+  others let in between, however many that is: a key that may only read
+  the source has it look up as many ids in one request as the directory
+  names (about 800,000 in four adoptions of 200,000 entries), where a
+  read of it names 4,096 at most. That is what linking a directory is
+  for, and a client hands a linked directory over in one request; four
+  such adoptions at once on `cf dev` took about three times as long as
+  without `from`, and an unrelated repository's `refs` waited 10–12 s
+  against 3.5 s, all of `cf dev`'s objects being in one process
+  (sixty-ninth round).
 - A tree a server stored before the sixteenth round with a link named
   `gi7eba~1` (one of the short names Windows can give `.gitmodules`) is
   no longer decoded: a fetch of a directory that holds it

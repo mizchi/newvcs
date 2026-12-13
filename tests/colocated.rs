@@ -2257,6 +2257,26 @@ fn a_git_commit_made_while_a_restore_writes_is_not_reverted() {
   assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine", "the next commit reverted the user's:\n{}", ok(&dir, "git log --stat"));
 }
 
+/// Sixty-ninth round: the user uncommitted Git's last commit (`git reset [--soft] HEAD~1`, which
+/// leaves the files alone) while `nv restore` wrote a state of that commit. The restore put its file
+/// back "as Git's commit has it", which was the commit reset to: neither the restore nor the user had
+/// written it, and the change the user meant to keep was gone from the files. A move back takes
+/// nothing to put back.
+#[test]
+fn a_git_reset_back_made_while_a_restore_writes_keeps_what_the_restore_wrote() {
+  for mode in ["--mixed", "--soft"] {
+    let dir = adopted(&format!("restore-window-reset-back{mode}"));
+    ok(&dir, "echo n2 > a.txt && $NV commit . c2 >/dev/null 2>&1 && git show HEAD:a.txt");
+    ok(&dir, "$NV mark . k0 >/dev/null && echo edited > a.txt && sleep 1 && git update-index -q --refresh; true");
+    let out =
+      sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git reset -q {mode} HEAD~1; wait $nv"));
+    assert!(out.status.success(), "{mode}: {}", text(&out));
+    assert_eq!(ok(&dir, "cat a.txt"), "n2", "{mode}: the change kept by the reset is gone from the files:\n{}", text(&out));
+    ok(&dir, "git add -A && git commit -qm redo");
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "n2", "{mode}");
+  }
+}
+
 /// Sixty-eighth round, the same with `git commit -a` on a file system that keeps whole seconds:
 /// a file the restore wrote in the tick its index was saved in had times in doubt, was taken for
 /// one changed since, and was left as the restore wrote it over Git's commit. Its times changed

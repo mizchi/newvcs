@@ -198,6 +198,22 @@ fn set_since(store: &mut Store, tip: Id, was: Id) -> Result<std::collections::Ha
   Ok(std::collections::HashMap::new())
 }
 
+/// Where the first-parent lines of `a` and `b` meet, looked for 256 commits back on each.
+fn first_parents_meet(store: &mut Store, a: Id, b: Id) -> Result<Option<Id>> {
+  let line = |store: &mut Store, from: Id| -> Result<Vec<Id>> {
+    let mut line = vec![from];
+    while line.len() < 256 {
+      match Commit::parents_of(store, line.last().expect("not empty"))?.first() {
+        Some(&parent) => line.push(parent),
+        None => break,
+      }
+    }
+    Ok(line)
+  };
+  let of_b: std::collections::HashSet<Id> = line(store, b)?.into_iter().collect();
+  Ok(line(store, a)?.into_iter().find(|id| of_b.contains(id)))
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
@@ -1485,6 +1501,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       let _ = std::fs::remove_file(meta(&root, RESTORED));
+      let _ = std::fs::remove_file(meta(&root, WENT_BACK));
       Ok(None)
     }
     Drift::NvMoved if !move_git => Ok(None),
@@ -1602,15 +1619,23 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // word; what the restore went to is its state, and what was on disk before it is kept.
         // Left, they were a revert of the user's commit, and the next commit published it
         // (sixty-eighth round).
+        // What Git's move made is what its commit has beyond where it and that point meet: a reset
+        // back made nothing, and what it goes back to is older than the restore (sixty-ninth round:
+        // after `git reset HEAD~1` in the window, the restore's files were set to the commit reset
+        // to, which neither order of the two gives).
         if let (Some(over), Some(was), Some(theirs)) = (restored_over(&root), was, id) {
-          let (agreed, git_has) = (root_of(store, Some(was))?, root_of(store, Some(theirs))?);
+          let met = first_parents_meet(store, was, theirs)?.unwrap_or(was);
+          let (agreed, git_has) = (root_of(store, Some(met))?, root_of(store, Some(theirs))?);
           let moved: std::collections::HashSet<Vec<u8>> =
             crate::manifest::diff(store, agreed, git_has)?.into_iter().map(|(path, _)| path).filter(|path| over.contains(path)).collect();
           put_back_as_git_has(store, ws, Some(&moved), from, from, &differ, &mut restored_back)?;
         }
+        // Whatever Git's move was: a commit on top of that point, or one that took the
+        // workspace's own commit back (`git commit --amend`, `git reset HEAD~1`). What the sync
+        // wrote is the ref's either way (sixty-ninth round: after an amend or a reset back it was
+        // left as the workspace's own, and a push took the other writer's revert back).
         if kept.is_some()
-          && let (Some(was), Some(theirs)) = (was, id)
-          && holds(store, theirs, was)?
+          && let (Some(was), Some(_)) = (was, id)
         {
           let (agreed, base) = (root_of(store, Some(was))?, root_of(store, ws.base)?);
           let from_server = crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
@@ -1622,14 +1647,19 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // The files nv wrote, still as it wrote them, are put back as Git's commit has them.
         // Left, they were a revert of what it stands on, as changes of the workspace's own, and
         // the next commit published it (sixty-third round: A's work was taken off the ref).
+        // Known for certain where the restore noted that Git moved while it wrote: then whatever
+        // Git's move was, and whatever the restore went back to (sixty-ninth round: after a sync
+        // that put the workspace's own commit on the ref's, what `before-sync` goes back to is not
+        // below the point the two last agreed, and a commit, an amend or a reset back of Git's
+        // was left with A's work reverted on disk, which the next push published).
+        let went_back = went_back_over(&root);
         if kept.is_none()
           && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
           && mine != was
-          && holds(store, was, mine)?
-          && holds(store, theirs, was)?
+          && (went_back.is_some() || (holds(store, was, mine)? && holds(store, theirs, was)?))
         {
           let base = root_of(store, ws.base)?;
-          put_back_as_git_has(store, ws, None, base, from, &differ, &mut gone_back)?;
+          put_back_as_git_has(store, ws, went_back.as_ref(), base, from, &differ, &mut gone_back)?;
           // And the files Git's commit took in as nv had written them: what nv went back over,
           // committed by Git as a revert of what its commit stands on, which nobody asked for.
           // Still as nv wrote them, they are put back as they were where the two last agreed, a
@@ -1716,6 +1746,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
       let _ = std::fs::remove_file(meta(&root, RESTORED));
+      let _ = std::fs::remove_file(meta(&root, WENT_BACK));
       if stands.is_none() {
         let _ = std::fs::remove_file(meta(&root, STANDING));
       }
@@ -1739,7 +1770,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       }
       if !restored_back.is_empty() {
         back.push_str(&format!(
-          ". Git committed while the restore wrote: what the restore had written over Git's commit is back as Git's commit has it (the state restored to still has it as it was): {}",
+          ". Git moved while the restore wrote: what the restore had written over what Git's move committed is back as Git's commit has it (the state restored to still has it as it was): {}",
           restored_back.join(", ")
         ));
       }
@@ -4337,17 +4368,28 @@ const FOLLOWING: &str = "git-following";
 /// hex to a line: the follow that takes Git's move in puts back those Git's move changed, as it
 /// has them. Removed once the two agree.
 const RESTORED: &str = "git-restored-over";
+const WENT_BACK: &str = "git-went-back-over";
 
 /// Note, before the restore says it is done, the files it wrote while Git moved (sixty-eighth
 /// round: the restore took Git's commit in and left its own files over the commit's, and the next
 /// `nv commit` published a revert of the user's commit that nobody asked for).
-pub(crate) fn note_restored_over(root: &Path, paths: &[Vec<u8>]) -> Result<()> {
+/// What a restore wrote while Git moved. `back` where it went back over commits (`before-sync`,
+/// `pushed`): what it wrote is then a revert of what Git's commit may stand on.
+pub(crate) fn note_restored_over(root: &Path, paths: &[Vec<u8>], back: bool) -> Result<()> {
   let text: String = paths.iter().map(|path| format!("{}\n", hex(path))).collect();
-  crate::write_durable(&meta(root, RESTORED), text)
+  crate::write_durable(&meta(root, if back { WENT_BACK } else { RESTORED }), text)
 }
 
 fn restored_over(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
-  let text = std::fs::read_to_string(meta(root, RESTORED)).ok()?;
+  noted_paths(root, RESTORED)
+}
+
+fn went_back_over(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
+  noted_paths(root, WENT_BACK)
+}
+
+fn noted_paths(root: &Path, name: &str) -> Option<std::collections::HashSet<Vec<u8>>> {
+  let text = std::fs::read_to_string(meta(root, name)).ok()?;
   Some(text.lines().filter_map(unhex).collect())
 }
 

@@ -1,11 +1,20 @@
 # TODO
 
+## From the sixty-ninth round
+
+- [ ] States: a restore killed at `restore-done` leaves the files it wrote over in
+  `.nv/writing/<pid>-0` (their contents are in the store) until a later restore that writes
+  files; status, snapshot, mark, commit and verify leave them.
+- [ ] States: on a full disk, `nv status`, `nv since`, `nv git status` and `nv git diff` print
+  nothing and fail, as they cannot write the index or the Git map; `git status` fails too, but
+  `git diff` prints first and `git --no-optional-locks status` answers.
+- [ ] States: a checkout refused for lack of space leaves the empty directory it made (a retry
+  into it works); a refused fork prints `cp`'s own lines; `nv watch --stop` refuses while a
+  restore is cut short though no watcher runs; on a small disk `store/files` keeps a second
+  copy of each file, so freeing the user's own data does not free the disk.
+
 ## From the sixty-eighth round
 
-- [ ] Beside Git: `git reset --hard` made while a sync or push writes the ref's files leaves
-  `nv status` listing an uncommitted file it reads as changed (`M u`) though it is as the commit
-  has it and `git status` is clean; `nv commit` says "nothing to commit" and clears it. Nothing is
-  lost.
 - [ ] Server: a push's statement (`stated=1`) may list `.gitattributes` at directories no commit
   has, and carry contents for them that nothing names; they are kept and readable through
   `objects/<id>`, landed or refused. Refused pushes and large files already leave unnamed
@@ -13,8 +22,6 @@
 - [ ] Server: `events/all?after=` past the last event answers 200 with nothing, where `since` and
   `log` refuse a position past the end; a pin to a missing target says "push its first one
   before it is under a rule"; labels `w` and `W` are two labels.
-- [ ] States: a plain `restore` stopped by a directory it may not write in (0555) names it as
-  "not recorded … may not read them", the wording the fifty-ninth round found for pushed restores.
 
 ## From the sixty-seventh round
 
@@ -28,9 +35,6 @@
   files listed as not recorded by a plain restore), and a restore to a state without the
   directory removes such a file in all three modes. Nothing is lost (the edit is in the outer
   workspace's kept state); a nested workspace's directory should be refused like an untracked one.
-- [ ] States: `nv checkout` makes a workspace inside another one's `.nv`, even inside its store,
-  where `nv fork` refuses any path inside a workspace; `restore '~+1'` and `restore '~01'` are
-  taken as `~1`.
 - [ ] Server, local harness only: an address of about 8 KB, or an absolute-form request target,
   gets a 500 from miniflare or vite with a stack trace naming local paths, before the key is
   looked at. Not the Worker's own; worth checking on a deployed Worker.

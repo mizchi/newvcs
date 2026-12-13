@@ -6691,6 +6691,50 @@ fn beside_git_a_git_commit_during_a_sync_does_not_make_the_refs_change_the_works
   assert!(said.contains("w.txt") && said.contains("z.txt"), "{said}");
 }
 
+/// Sixty-ninth round: the same, with Git's commit made by taking back the workspace's own commit
+/// (`git commit --amend`, `git reset --soft HEAD~1`, `git reset HEAD~1`) rather than on top of it.
+/// The files the sync wrote of the server's were put back only where Git's commit held the commit
+/// the two last agreed on: here they stayed as the workspace's own, and the other writer's revert
+/// was taken back by the next push.
+#[test]
+fn beside_git_a_git_amend_or_reset_back_during_a_sync_does_not_make_the_refs_change_the_workspaces() {
+  for (n, op) in ["git commit -q --amend -m amended", "git reset -q --soft HEAD~1", "git reset -q HEAD~1"].iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-back-mid-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine > x.txt && $NV commit . mine >/dev/null && (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1 &) && sleep 1 && {op} && sleep 3 && cat ../sync.out && echo a=$(cat a.txt) && echo status=[$(git status --short --untracked-files=no | tr '\\n' ' ')]"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(!said.contains(" M a.txt") && said.contains("a=one"), "{op}: the ref's change is left as the workspace's: {said}");
+    let (code, said) = script(
+      &root,
+      "cd c && echo one > a.txt && echo again >> a.txt && $NV commit . revert >/dev/null && $NV push . >/dev/null && cd ../d && echo w > w.txt && git add -A && $NV commit . w >/dev/null && ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV push . 2>&1)) && cd ../c && $NV sync . >/dev/null 2>&1; cat a.txt; ls",
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(said.starts_with("one\nagain\n"), "{op}: the revert was taken back: {said}");
+    assert!(said.contains("w.txt") && said.contains("x.txt"), "{op}: {said}");
+  }
+}
+
+/// Sixty-eighth round: `git reset --hard` made while a sync wrote the ref's files took back an
+/// uncommitted edit the sync had looked at. Nothing was lost, but `nv status` went on listing the
+/// file as changed (`M u`) though it was as the commit had it and `git status` was clean.
+#[test]
+fn beside_git_a_git_reset_hard_during_a_sync_leaves_status_as_the_files_are() {
+  let Some((root, url)) = shared_file("git-reset-hard-mid-sync") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine >> shared.txt && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && git reset -q --hard && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && echo git=[$(git status --short | tr '\\n' ' ')] && echo nv=[$($NV status . 2>&1 | tr '\\n' ' ')]"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("git=[]"), "{said}");
+  assert!(!said.split("nv=[").nth(1).unwrap_or("").contains("shared.txt"), "nv status lists a file as it is in the commit: {said}");
+}
+
 /// Sixty-second round: what is put back as Git's commit has it is only what the sync wrote of the
 /// server's. An edit of the workspace's own, not committed, of a file the ref never touched, was
 /// put back too, and was then in no state anything named.
@@ -6737,6 +6781,37 @@ fn beside_git_a_git_commit_during_a_restore_does_not_revert_what_it_stands_on() 
       "{to}: the files were left a revert of what Git's commit stands on: {said}"
     );
     assert!(said.contains("what nv had written is back as Git's commit has it"), "{to}: {said}");
+  }
+}
+
+/// Sixty-ninth round: the same, where the workspace had a commit of its own that the sync put on
+/// the ref's. What `before-sync` goes back to is then not below the point the two last agreed,
+/// and nothing was put back: a commit, an amend or a reset back of Git's in the restore's window
+/// left A's work reverted on disk, and the next commit and push took it off the ref.
+#[test]
+fn beside_git_a_git_move_during_before_sync_over_the_workspaces_own_commit_keeps_the_refs_work() {
+  let ops = [
+    "echo u2 > u.txt && git add u.txt && git commit -q -m mid -- u.txt",
+    "git commit -q --amend -m amended",
+    "git reset -q --soft HEAD~1",
+    "git reset -q HEAD~1",
+  ];
+  for (n, op) in ops.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-move-mid-before-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo nB > n.txt && git add n.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {op} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo a=$(cat a.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(said.contains("a=theirs"), "{op}: A's work was left reverted on disk: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && git add -A && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . after2 >/dev/null 2>&1; $NV push . >/dev/null 2>&1)); cd ../c && $NV sync . >/dev/null 2>&1; cat a.txt",
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert_eq!(said.lines().next(), Some("theirs"), "{op}: A's work was taken off the ref: {said}");
   }
 }
 

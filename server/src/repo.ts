@@ -643,6 +643,15 @@ export class Repo extends DurableObject<Env> {
           const why = refBeside(ref, other);
           if (why) throw new Error(why);
         }
+        // Nor beside a ref nobody has started but a declaration holds: the declaration would hold
+        // nothing that ref's pushes do (sixty-ninth round: `FEAT` started beside a declared `feat`).
+        const declared = sql
+          .exec<{ ref: string }>("SELECT DISTINCT ref FROM scopes WHERE ref != ? AND active + ttl * 1000 >= ?", ref, Date.now())
+          .toArray();
+        for (const { ref: other } of declared) {
+          const why = refBeside(ref, other);
+          if (why) throw new Error(`${why} (\`${other}\` is declared on, and has no commit yet)`);
+        }
       }
       // Started on a commit one of the repository's refs holds, it holds what that commit holds,
       // and is checked against it from its first push on (round 31: `readme` landed beside
@@ -1715,6 +1724,8 @@ export class Repo extends DurableObject<Env> {
       const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at) return refusal(409, this.unstarted(ref));
       if (hex(new Uint8Array(at.tip)) !== expect) return refusal(409, `\`${ref}\` is at ${hex(new Uint8Array(at.tip))}, not at the ${expect} expected`);
+      // A source nobody started is not found, as `log` and `since` say (sixty-ninth round: 409).
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", source).toArray().length === 0) return refusal(404, `there is no ref \`${source}\` here to pin a candidate from`);
       const to = this.seqOn(source, unhexId(commit));
       if (to === null) return refusal(409, `${commit} is not on \`${source}\``);
       const from = this.seqOn(source, unhexId(expect));

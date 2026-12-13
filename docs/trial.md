@@ -198,6 +198,10 @@ counted as clean.
 The sixty-eighth lost work once, beside Git: a Git commit made while `nv restore` wrote the
 files of a state was reverted by the next `nv commit`, which published the state's files over
 it. It is fixed, and the sixty-eighth is not counted as clean.
+The sixty-ninth lost work twice, beside Git: an amend or a reset back made while a sync wrote left
+the ref's change as the workspace's own, and a Git move made while `restore before-sync` went back
+over the workspace's own commit published a revert of another writer's work. Both are fixed, and
+the sixty-ninth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

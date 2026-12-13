@@ -1292,6 +1292,47 @@ fn a_marker_at_the_end_of_a_crlf_line_is_a_marker() {
   ok(&dir, "printf '<<<<<<< yours truly\\r\\n>>>>>>> theirs too\\r\\n' > a.txt && $NV commit . text");
 }
 
+/// Sixty-ninth round: a snapshot that ran out of room while it appended to the store (a full disk;
+/// here a limit on the size of a file) left part of a record at the segment's end, and
+/// `nv verify` called the store damaged until the next command that appended cut it. The command
+/// whose append failed cuts back to the last whole record before it says so.
+#[test]
+fn an_append_that_ran_out_of_room_leaves_no_torn_end() {
+  let dir = workspace("append-out-of-room");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  let segment = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  let limit = segment / 1024 + 64;
+  ok(&dir, "head -c 400000 /dev/urandom > big.bin");
+  let (code, said) = code_of(&dir, &format!("trap '' XFSZ; ulimit -f {limit}; $NV snapshot ."));
+  assert_ne!(code, 0, "{said}");
+  let after = std::fs::metadata(dir.join(".nv/store/objects.seg")).unwrap().len();
+  assert_eq!(after, segment, "the segment keeps part of a record: {said}");
+  let (code, said) = code_of(&dir, "$NV verify .nv/store");
+  assert_eq!(code, 0, "the store is called damaged: {said}");
+  ok(&dir, "$NV snapshot . >/dev/null");
+}
+
+/// Sixty-ninth round: a restore that ran out of room while it wrote a file (a full disk; here a
+/// limit on the size of a file) left its own part-written copies, in `.nv/writing` and in the
+/// store's files. The next command set the first aside for good as what "may be what a writer put
+/// there", and nothing ever removed the others.
+#[test]
+fn a_restore_that_ran_out_of_room_leaves_no_copy_of_its_own_behind() {
+  let dir = workspace("restore-out-of-room");
+  ok(&dir, "head -c 300000 /dev/zero > big && $NV mark . k >/dev/null && rm big && echo a2 > a.txt && $NV snapshot . >/dev/null");
+  let (code, said) = code_of(&dir, "trap '' XFSZ; ulimit -f 200; $NV restore . k");
+  assert_eq!(code, 1, "{said}");
+  assert_eq!(
+    ok(&dir, "find .nv/store/files .nv/writing -type f -name '*tmp*' 2>/dev/null; find .nv/writing -type f 2>/dev/null"),
+    "",
+    "{said}"
+  );
+  let (code, said) = code_of(&dir, "$NV restore . k");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("stopped while it wrote") && !said.contains("aside"), "{said}");
+  assert_eq!(ok(&dir, "wc -c < big").trim(), "300000");
+}
+
 /// What a command found and could not write is not an answer given. A write that failed was
 /// not looked at once what is said went through one place: a listing sent to a disk that was
 /// full ended as if it had been written, where it had ended in a panic before (a reviewer of
@@ -1473,6 +1514,12 @@ fn a_command_given_wrongly_says_what_was_wrong_and_does_nothing() {
   ok(&dir, "$NV restore . '~2' >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt"), "a1");
   assert!(!sh_with(&dir, "$NV restore . '~40'", "").status.success());
+  // A count is written as digits alone (sixty-seventh round: `~+1` and `~01` were taken as `~1`).
+  for spec in ["~+1", "~01", "~ 1", "~1 "] {
+    let out = sh_with(&dir, &format!("$NV restore . '{spec}'"), "");
+    assert!(!out.status.success(), "{spec}");
+    assert_eq!(ok(&dir, "cat a.txt"), "a1", "{spec}");
+  }
   // After `--`, a message may begin with `-` (mizchi/newvcs#14).
   ok(&dir, "echo a4 > a.txt && $NV commit . -- -x >/dev/null");
   assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "-x");
@@ -1517,6 +1564,9 @@ fn going_back_is_refused_whole_where_a_file_could_not_be_removed() {
   ok(&dir, "chmod 755 ro");
   // A directory nothing can be removed from is found before anything is written: named, and nothing done.
   assert!(!out.status.success() && text(&out).contains("ro"), "{}", text(&out));
+  // Said as what it is: a directory nothing may be removed from, not a file nv did not record
+  // (sixty-eighth round).
+  assert!(text(&out).contains("may not be written in") && !text(&out).contains("not recorded"), "{}", text(&out));
   assert_eq!(ok(&dir, "cat a.txt; $NV status . --unrecorded 2>/dev/null"), "a2");
   ok(&dir, "$NV restore . g >/dev/null");
   assert_eq!(ok(&dir, "cat a.txt; ls"), "a1\na.txt\nb.txt\nd");
@@ -2748,6 +2798,24 @@ fn a_checkout_of_part_of_a_tree_takes_its_commit_by_id() {
   assert_eq!(code, 0, "{said}");
   assert_eq!(ok(&part, "cat a/f"), "1");
   let _ = std::fs::remove_dir_all(&part);
+}
+
+/// Sixty-seventh round: `nv checkout` made a workspace inside another one's `.nv`, even inside its
+/// store, where `nv fork` refuses any path inside a workspace. A workspace's `.nv` is nv's own,
+/// and a checkout there is refused before anything is made.
+#[test]
+fn a_checkout_is_not_made_inside_a_workspaces_own_directory() {
+  let dir = workspace("checkout-in-nv");
+  ok(&dir, "echo 1 > f");
+  let commit = id_of(&ok(&dir, "$NV commit . first"));
+  for target in [".nv/inner", ".nv/store/inner", ".nv/store/x/y"] {
+    let (code, said) = code_of(&dir, &format!("$NV checkout .nv/store {commit} {target} 2>&1"));
+    assert_ne!(code, 0, "{target}: {said}");
+    assert!(said.contains(".nv"), "{target}: {said}");
+    assert!(!dir.join(target).exists(), "{target}");
+  }
+  assert!(!dir.join(".nv/store/x").exists());
+  assert_eq!(ok(&dir, "$NV status ."), "");
 }
 
 /// Fifteenth round: a file edited with its size and time put back, which only the time it last

@@ -910,7 +910,13 @@ impl Store {
           self.segment.set_len(self.flushed).map_err(|e| format!("cannot cut the segment's torn end: {e}"))?;
           self.unread = 0;
         }
-        self.segment.write_all(&self.pending).map_err(|e| format!("cannot write the segment: {e}"))?;
+        if let Err(e) = self.segment.write_all(&self.pending) {
+          // Part of a record written (a full disk): cut back to the last whole one while the
+          // segment is still held, or every look until the next append calls the store damaged
+          // (sixty-ninth round). What failed is said either way.
+          let cut = self.segment.set_len(self.flushed).map_err(|e| format!(" (and its torn end could not be cut: {e})")).err();
+          return Err(format!("cannot write the segment: {e}{}", cut.unwrap_or_default()));
+        }
         self.flushed += self.pending.len() as u64;
         self.pending.clear();
         // What a large object took is given back, not kept for the small ones that follow.
@@ -923,12 +929,18 @@ impl Store {
       // segment's are: a record cut short would put every one after it out of step.
       if !self.pending_gits.is_empty() {
         cut_to_whole(&self.git_log, GIT_RECORD).map_err(|e| format!("cannot cut the git map's torn end: {e}"))?;
-        self.git_log.write_all(&self.pending_gits).map_err(|e| format!("cannot write the git map: {e}"))?;
+        if let Err(e) = self.git_log.write_all(&self.pending_gits) {
+          let _ = cut_to_whole(&self.git_log, GIT_RECORD);
+          return Err(format!("cannot write the git map: {e}"));
+        }
         self.pending_gits.clear();
       }
       if !self.pending_roots.is_empty() {
         cut_to_whole(&self.roots_log, ROOT_RECORD).map_err(|e| format!("cannot cut the roots map's torn end: {e}"))?;
-        self.roots_log.write_all(&self.pending_roots).map_err(|e| format!("cannot write the roots map: {e}"))?;
+        if let Err(e) = self.roots_log.write_all(&self.pending_roots) {
+          let _ = cut_to_whole(&self.roots_log, ROOT_RECORD);
+          return Err(format!("cannot write the roots map: {e}"));
+        }
         self.pending_roots.clear();
       }
       Ok(())

@@ -4687,6 +4687,12 @@ fn arrive_from(
                 placed.add(path.clone(), result?);
                 note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
                 set_aside(store, ws, author, displaced, open, &path, Some(ours), &mut done)?;
+              } else if let Some(ours) = ours {
+                // Nothing written: the file is as it was read, unless something wrote it since
+                // (sixty-eighth round: a `git reset --hard` in this window, and `nv status` went
+                // on reading what the look had found). Its times are not vouched for: the next
+                // look reads it.
+                index.insert(path.clone(), crate::index::Indexed { entry: ours, size: 0, mtime: 0, ctime: 0 });
               }
               if Some(entry) != new {
                 pending.push((path.clone(), Some(entry)));

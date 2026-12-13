@@ -3028,7 +3028,8 @@ fn main() -> ExitCode {
     // Git's push says it was refused with 1, as its other failures to do what was asked.
     // A restore that went through but for some files did what it was asked, in part: 1, as a
     // sync that left files to settle, not the 2 of a refusal that did nothing (fiftieth round).
-    Err(e) if args[0] == "restore" && e.starts_with("restored, except") => {
+    // So did one cut short half-way, by a full disk say (sixty-ninth round).
+    Err(e) if args[0] == "restore" && workspace::restore_did_something(&e) => {
       eprintln!("{e}");
       ExitCode::from(1)
     }
