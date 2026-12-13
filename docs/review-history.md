@@ -7579,3 +7579,54 @@ failures injected at every write of a command.
   the 409 does not say why: written down in `server.md`.
 
 Work was lost four times, and the seventieth is not counted as clean.
+
+## The seventy-first round
+
+Kept to the safe range, on 2992552, with the same three random testers and an adversary of the
+server, on a local server, part of it on small disks filled while nv wrote and part with write
+failures injected at every write of a command.
+
+- **Beside Git**, against Git in a twin directory and scenarios around each window in which Git
+  acted while nv wrote (280 runs of the stopped-operation matrix, 25 seeds of 631 commands with
+  46 kills of nv and 32 of Git, 12 seeds of 360 steps with 148 kills; the 233 regressions of
+  earlier rounds held):
+  - **Work lost inside the range.** A `git merge --no-commit`, `git merge --squash` or
+    `git am -3` that stopped while `nv restore` wrote the files of a state lost the note of what
+    the restore wrote over: the next look found Git and nv in step and removed it, and the next
+    `nv commit` reverted the merged side. The note stays while Git is in the middle of a merge
+    (`a_git_merge_stopped_while_a_restore_writes_is_not_reverted`).
+  - A `git merge --squash` in a push's catch-up window leaves `.git/SQUASH_MSG`, and `nv check`
+    advises a `before-sync` that refuses: written down in `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added (76 seeds,
+  454 writers, about 29,500 commands, 244 kills, 1,355 pushes of which 1,324 landed, 745 syncs,
+  855 restores, 110 forks, and about 330 scenario runs):
+  - **Work lost inside the range.** After a sync, a `nv git reset --soft` below the synced commit
+    and a commit, a sync that stopped (a file that cannot be merged, an untracked file in the
+    way), a `nv publish` whose push was refused and whose catch-up stopped, or a sync undone
+    with `before-sync` wrote down the place it had found on the ref, below the earlier sync;
+    `nv restore` to a state from before that sync went ahead, and the next push took the other
+    writer's work off the ref. The seventieth round's fix covered only the push's own save:
+    a snapshot the sync records, its note for `before-sync` and a catch-up after a refused
+    push each wrote the lower place too. While a sync or a push works from a place found
+    below where the workspace last saw the ref, what is written down is where it last saw it
+    (`a_stopped_or_undone_sync_does_not_open_a_way_back_past_a_sync`).
+- **Snapshots, restores, checkouts and forks**, against a model of states (393 sweeps that fail
+  a command at each of its writes, 8,308 faulted runs with 3,838 kills and 3,215 disk fills at
+  44 die points; 328 seeds of two writers on one store with failures injected, 194,492 commands
+  and 5,143 kills; 250 seeds of forks on full disks; 80 seeds of a watcher killed): no work lost.
+  - `nv restore <dir> before-sync` after a sync killed between keeping where the workspace stood
+    and standing where it went said the catching-up was undone already. It finishes the sync
+    first, and says so
+    (`before_sync_after_a_sync_killed_once_it_kept_where_it_stood_says_the_sync_was_cut_short`).
+  - A sync that ran out of room once it had begun to write exited 2 with the system's reason,
+    as a refusal that did nothing would. It says it was cut short and that `nv sync` finishes
+    it, and exits 1 (`a_sync_that_fails_after_writing_says_it_was_cut_short`).
+  - `nv git merge` that only moves the branch forward, over a change not committed, said
+    checkout's words: case 188. An untracked file in the way of a checkout or such a merge is
+    called a local change: written down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not (about 17,500 requests to some 35 repositories; a fuzzer of stale candidates with 162
+  retirements and 55 promotions, and one of keys). A push that landed, sent again after its
+  ref was put under the `promoted` rule, is answered 403: written down in `TODO.md`.
+
+Work was lost twice, and the seventy-first is not counted as clean.

@@ -206,6 +206,10 @@ The seventieth lost work four times: a Git operation stopped during `restore bef
 concluded later, a restore past a sync opened by a refused push, an `nv git` look cut short
 between the index and the workspace file, and an append on a full disk that cut what another
 workspace on the store had written. All are fixed, and the seventieth is not counted as clean.
+The seventy-first lost work twice: a Git merge stopped while `nv restore` wrote, whose note the
+next look removed, and a sync that stopped or was undone after a reset below what an earlier
+sync brought, which wrote down a place below that sync and opened a restore past it. Both are
+fixed, and the seventy-first is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 
