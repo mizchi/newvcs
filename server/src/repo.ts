@@ -298,6 +298,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS withdrawn_sendings (ref TEXT NOT NULL, sent BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, sent, sending)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS withdrawn_by_sending ON withdrawn_sendings (ref, sending);
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -429,17 +430,25 @@ export class Repo extends DurableObject<Env> {
       // fifth round: a commit in the middle of a push that landed was answered withdrawn).
       if (sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0) return { landed: true as const };
       if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, sent).toArray().length > 0) return { landed: true as const };
+      // Or made again on a newer tip, under another id (seventy-sixth round: a commit of a push
+      // that landed rebased was answered withdrawn).
+      if (sql.exec("SELECT 1 FROM provenance WHERE submitted = ? AND ref = ?", sent, ref).toArray().length > 0) return { landed: true as const };
       sql.exec("INSERT OR IGNORE INTO withdrawn_sendings (ref, sent, sending) VALUES (?, ?, ?)", ref, sent, sending);
+      // Refused as a conflict and kept aside, its answer lost: taken back, it is not kept aside
+      // either (seventy-sixth round: its commits stayed readable as a conflict of the ref's).
+      this.dropAside(ref, sent);
       return { withdrawn: true as const };
     });
   }
 
   /// Whether a sending was withdrawn: asked before what it carries goes into the bucket, and again
-  /// as it would land. A push that names no sending is never withdrawn.
-  withdrawnPush(ref: string, sent: Uint8Array, sending: Uint8Array | null): boolean {
+  /// as it would land. A push that names no sending is never withdrawn. The whole sending, by
+  /// whichever of its commits it was withdrawn (seventy-sixth round: withdrawn by a commit in its
+  /// middle, it landed).
+  withdrawnPush(ref: string, sending: Uint8Array | null): boolean {
     if (sending === null) return false;
     this.schema();
-    return this.ctx.storage.sql.exec("SELECT 1 FROM withdrawn_sendings WHERE ref = ? AND sent = ? AND sending = ?", ref, sent, sending).toArray().length > 0;
+    return this.ctx.storage.sql.exec("SELECT 1 FROM withdrawn_sendings WHERE ref = ? AND sending = ?", ref, sending).toArray().length > 0;
   }
 
   /// Whether there was a key under that label to take back.
@@ -665,7 +674,7 @@ export class Repo extends DurableObject<Env> {
       // Withdrawn by the workspace that sent it, which never heard back: it does not land, and
       // what it carried is not the repository's (seventy-fifth round: it was, readable by id).
       // The same sending landed before is answered as it was, below; withdrawn, it never landed.
-      if (this.withdrawnPush(ref, sent, sending)) return { status: "withdrawn" };
+      if (this.withdrawnPush(ref, sending)) return { status: "withdrawn" };
       // The contents are in the bucket already. Whatever becomes of the commits, the repository has them.
       this.place(contents);
       if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
@@ -1293,7 +1302,7 @@ export class Repo extends DurableObject<Env> {
       );
       if (again) return again;
       // Withdrawn while it was merged: not landed, and not kept aside as the conflict it was.
-      if (this.withdrawnPush(ref, sent, sending)) {
+      if (this.withdrawnPush(ref, sending)) {
         this.dropAside(ref, sent);
         return { status: "withdrawn" as const };
       }

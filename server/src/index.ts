@@ -1724,7 +1724,7 @@ export default {
           }
           // A sending withdrawn before it came is refused before anything of it is written
           // (seventy-fifth round: its contents went into the bucket, and were readable).
-          if (await repo.withdrawnPush(arg, idOf(all[count - 1]!), sending)) return json({ status: "withdrawn" }, 409);
+          if (await repo.withdrawnPush(arg, sending)) return json({ status: "withdrawn" }, 409);
           // All of them go into the bucket as one object, each as it came: last, once nothing
           // else here can refuse the push.
           const placed: Placed[] = [];

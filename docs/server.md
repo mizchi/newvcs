@@ -159,9 +159,17 @@ before:
   newer tip, the client does not send them again: it asks
   `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>&sending=<its name>`,
   with no body, which answers `{"landed":true}` where any push landed that
-  commit, or `{"withdrawn":true}`, and from then on refuses that sending
-  (409, `"status":"withdrawn"`) whenever it comes, before anything of it is
-  written to the bucket. Asked in one step with every landing, so that a
+  commit, as it was sent or made again on a newer tip, or
+  `{"withdrawn":true}`, and from then on refuses that sending, all of it,
+  whichever of its commits named it (409, `"status":"withdrawn"`), whenever
+  it comes, before anything of it is written to the bucket. A push of it
+  that was refused as a conflict and kept aside is not kept aside any more
+  (seventy-sixth round: withdrawn by a commit in its middle, a sending still
+  landed; a commit of a push landed on a newer tip was answered withdrawn;
+  and a push kept aside stayed readable as a conflict of the ref's). What
+  it carried that is in the bucket already stays readable by id: the
+  contents of a push kept aside, and a file of 1 MB or more, which the
+  client sends on its own ahead of the push. Asked in one step with every landing, so that a
   first sending still on its way either landed before or never lands
   (seventy-fourth round: sent again as noted, a commit taken back landed on
   the ref, and the push said it had been refused with nothing sent). Only

@@ -959,6 +959,53 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`)).status, 405);
 });
 
+test("a sending is withdrawn whole, whichever of its commits names it, and landed on a newer tip is landed", async () => {
+  // Seventy-sixth round: withdrawn by a commit in its middle, a sending still landed, its first
+  // commit on the ref under a 200; and a push made again on a newer tip, asked after by a commit
+  // of it as it was sent, was answered withdrawn and its sending refused nothing after.
+  const { ask } = server();
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const withdraw = async (id: Uint8Array, by: string) => {
+    const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}`, { method: "POST" });
+    return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean } };
+  };
+  const tip = async () => ((await (await ask("/o/r/refs/main")).json()) as { tip: string }).tip;
+  const start = text("start\n");
+  const base = commit(null, [["a", start]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, start) })).status, 200);
+  // Withdrawn by its first commit before it came: none of it lands.
+  const [n1, n2] = [text("n1\n"), text("n2\n")];
+  const m1 = commit(idOf(base), [["n", n1]], "m1");
+  const m2 = commit(idOf(m1), [["n", n2]], "m2");
+  assert.deepEqual(await withdraw(idOf(m1), sending(1)), { status: 200, body: { withdrawn: true } });
+  const late = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(1)}`, { method: "POST", body: frame(m1, m2, n1, n2) });
+  assert.equal(late.status, 409, await late.clone().text());
+  assert.equal(((await late.json()) as { status: string }).status, "withdrawn");
+  assert.equal(await tip(), hex(idOf(base)));
+  // Another writer moves the ref; a push of two commits lands on its tip, made again.
+  const q = text("q\n");
+  assert.equal((await ask(`/o/r/push/main?after=1&sending=${sending(2)}`, { method: "POST", body: frame(commit(idOf(base), [["q", q]], "q"), q) })).status, 200);
+  const [p1, p2] = [text("p1\n"), text("p2\n")];
+  const k1 = commit(idOf(base), [["p", p1]], "k1");
+  const k2 = commit(idOf(k1), [["p", p2]], "k2");
+  const moved = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(3)}`, { method: "POST", body: frame(k1, k2, p1, p2) });
+  assert.equal(moved.status, 200, await moved.clone().text());
+  assert.equal(((await moved.json()) as { status: string }).status, "rebased");
+  const now = await tip();
+  for (const sent of [k1, k2]) assert.deepEqual(await withdraw(idOf(sent), sending(3)), { status: 200, body: { landed: true } }, "landed on a newer tip");
+  const again = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(3)}`, { method: "POST", body: frame(k1, k2, p1, p2) });
+  assert.equal(again.status, 200, "the same sending again gets the answer it got");
+  assert.equal(await tip(), now);
+  // Refused as a conflict and kept aside, then withdrawn: not kept aside any more.
+  const clash = commit(idOf(base), [["q", text("mine\n")]], "clash");
+  const refused = await ask(`/o/r/push/main?after=1&sending=${sending(4)}`, { method: "POST", body: frame(clash, text("mine\n")) });
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(((await (await ask("/o/r/divergent/main")).json()) as unknown[]).length, 1);
+  assert.deepEqual(await withdraw(idOf(clash), sending(4)), { status: 200, body: { withdrawn: true } });
+  assert.deepEqual(await (await ask("/o/r/divergent/main")).json(), []);
+  assert.equal((await ask(`/o/r/commits/${hex(idOf(clash))}`)).status, 404);
+});
+
 test("an answer to since with contents inline lets other requests go between its commits", async () => {
   // Seventy-fourth round: one `since?after=0&inline=1` over commits of 100,000 paths held every
   // repository's requests for 2.2 s in one stretch, where the same without `inline` let them go
