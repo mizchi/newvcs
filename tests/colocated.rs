@@ -2358,6 +2358,43 @@ fn a_series_of_git_s_stopped_in_a_restore_s_window_keeps_its_change_once_conclud
   }
 }
 
+/// Seventy-second round: a restore killed in the window of a cherry-pick or a merge of Git's, after
+/// it wrote a file over the one Git's move had written and before it noted what it wrote. Given
+/// up once Git had moved, its file stayed over Git's, and the next `nv commit` published a revert
+/// of the change Git brought in, which neither order of the two gives.
+#[test]
+fn a_restore_killed_in_a_window_of_git_s_does_not_revert_what_git_brought_in() {
+  for (n, (run, conclude)) in
+    [("git cherry-pick side", "true"), ("git merge -q --no-ff --no-commit side", "git commit -q --no-edit")].iter().enumerate()
+  {
+    let dir = adopted(&format!("restore-killed-window-{n}"));
+    ok(
+      &dir,
+      "git switch -qc side && echo side > a.txt && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > a.txt && echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- a.txt d/x.txt",
+    );
+    let out = sh(
+      &dir,
+      &format!(
+        "sleep 1; git update-index -q --refresh; NV_PAUSE_AT=restore-placing NV_DIE_AT=restore-swapped $NV restore . k0 2>&1 & nv=$!; sleep 1; {run} >/dev/null 2>&1; wait $nv; true"
+      ),
+    );
+    ok(&dir, &format!("{conclude}"));
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(
+      ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"),
+      "side\nside",
+      "{run}: what Git brought in was reverted:\n{}\n{said}\n{}",
+      text(&out),
+      ok(&dir, "git log --stat -3")
+    );
+    assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "side\nside", "{run}: {said}");
+  }
+}
+
 /// Sixty-ninth round: the user uncommitted Git's last commit (`git reset [--soft] HEAD~1`, which
 /// leaves the files alone) while `nv restore` wrote a state of that commit. The restore put its file
 /// back "as Git's commit has it", which was the commit reset to: neither the restore nor the user had

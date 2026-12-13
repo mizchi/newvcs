@@ -6841,7 +6841,7 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
 /// asked to finish it gives it up: finishing it would write the state's files over what Git's
 /// move did, and waiting for that restore stopped every snapshot, commit and mark, and the
 /// watcher, with advice that only gave it up (thirty-first round). Said, and recording goes on.
-fn given_up_once_git_moved(store: &Store, ws: &Workspace) -> Result<()> {
+fn given_up_once_git_moved(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   if !crate::colocated::shared(&ws.root) {
     return Ok(());
   }
@@ -6853,9 +6853,19 @@ fn given_up_once_git_moved(store: &Store, ws: &Workspace) -> Result<()> {
 }
 
 /// Give up a restore cut short beside Git, Git having moved since it began, and say so.
-fn given_up_after_git(store: &Store, ws: &Workspace, cut: &CutShort) -> Result<String> {
+fn given_up_after_git(store: &mut Store, ws: &mut Workspace, cut: &CutShort) -> Result<String> {
+  let back = match cut.began_on {
+    Some(began_on) if !cut.aside => crate::colocated::put_back_over_a_cut_restore(store, ws, began_on, cut.target, cut.from)?,
+    _ => Vec::new(),
+  };
   give_up_restore(ws)?;
-  let kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
+  let mut kept = cut.from.map_or(String::new(), |id| format!(" What was on disk when it began is kept as {}.", hex(&id)));
+  if !back.is_empty() {
+    kept.push_str(&format!(
+      " What it had written over what Git's move changed is back as Git has it (the state still has it as it was): {}.",
+      back.join(", ")
+    ));
+  }
   // Its files are still to be had, in a directory of their own (thirteenth round, third pass).
   Ok(format!(
     "a restore to {} was cut short, and Git has moved since (a commit, a reset, a pull, a merge, another branch): finishing it would write the state's files over what Git's move did. It is given up, and the files are as it and Git left them.{kept}\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",

@@ -1879,6 +1879,50 @@ fn put_back_as_git_has(
   Ok(())
 }
 
+/// A restore cut short, given up once Git moved: the files it wrote that Git's move changed, still
+/// as it wrote them, are put back as Git has them, as they are where a restore Git moved under
+/// lived to its end. Git's move is the later word; the state the restore went to still has them
+/// as it had them. Left, they were a revert of Git's move, and the next commit published it
+/// (seventy-second round: a restore killed in the window of a cherry-pick or a merge).
+pub fn put_back_over_a_cut_restore(
+  store: &mut Store,
+  ws: &mut Workspace,
+  began_on: Option<Id>,
+  target: Id,
+  from: Option<Id>,
+) -> Result<Vec<String>> {
+  let mut said = Vec::new();
+  if !shared(&ws.root) || began_on == ws.base {
+    return Ok(said);
+  }
+  let tree = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let (agreed, git_has, wrote, was) = (tree(store, began_on)?, tree(store, ws.base)?, tree(store, Some(target))?, tree(store, from)?);
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    Ok(root.map_or(Ok(None), |root| crate::manifest::lookup(store, root, path))?.filter(|e| !e.is_dir()))
+  };
+  let mut changes: Vec<crate::manifest::Change> = Vec::new();
+  for (path, entry) in crate::manifest::diff(store, agreed, git_has)? {
+    if entry.is_some_and(|e| e.is_dir()) {
+      continue;
+    }
+    let Some(written) = at(store, wrote, &path)? else { continue };
+    if Some(written) == entry || at(store, was, &path)? == Some(written) {
+      continue;
+    }
+    let still = matches!(workspace::content_at(&ws.root, &path), Ok(Some((mode, bytes)))
+      if mode == written.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == written.id);
+    if still {
+      changes.push((path, entry));
+    }
+  }
+  let changes = as_gits_index_has(store, &ws.root, changes)?;
+  put_back_as_git_has(store, ws, None, wrote, wrote, &changes, &mut said)?;
+  for path in &said {
+    let _ = ws.record(path.as_bytes());
+  }
+  Ok(said)
+}
+
 /// Files to be put back as Git has them, where Git is in the middle of bringing something in (a
 /// series stopped part way, a merge not concluded): as its index has them, which is what it
 /// commits when it goes on, and not as its HEAD does. One the index holds in conflict is Git's to
