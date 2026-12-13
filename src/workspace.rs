@@ -10398,17 +10398,19 @@ pub fn blocked(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<
 /// stands where `changes` would write a file or make a directory: a file it leaves out (one Git
 /// is told to leave out, say). To be asked before the first of them is written.
 pub fn untracked_under(store: &mut Store, ws: &Workspace, head: Option<Id>, changes: &[Change]) -> Result<Vec<String>> {
-  untracked_under_as(store, ws, head, changes, false)
+  untracked_under_as(store, ws, head, changes, false, &Default::default())
 }
 
 /// `untracked_under`, and with `left_out_only` only what the rules leave out: for a command that
 /// finishes one cut short, which takes in what else it finds as the writer's (it took no snapshot).
+/// `removed` is what the command cut short removed already: what stands there now was put there since.
 pub fn untracked_under_as(
   store: &mut Store,
   ws: &Workspace,
   head: Option<Id>,
   changes: &[Change],
   left_out_only: bool,
+  removed: &std::collections::HashSet<Vec<u8>>,
 ) -> Result<Vec<String>> {
   let from = match head {
     Some(head) => root_of(store, &head)?,
@@ -10428,10 +10430,16 @@ pub fn untracked_under_as(
       .flat_map(|(path, _)| path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &path[..at]))
       .collect();
     // Where the state left tracks a file, what stands there now is the writer's change to that
-    // file, and the sync takes it in as one and says so (thirteenth round, seventh pass).
+    // file, and the sync takes it in as one and says so (thirteenth round, seventh pass). Not one
+    // the command cut short had removed: a file made there since stands where the ref has a
+    // directory, as one never tracked does (seventy-third round, D: the finishing sync wrote other
+    // files first, then stopped on "File exists", and every sync after it did the same).
     let mut tracked: std::collections::HashSet<&[u8]> = Default::default();
     if let Some(root) = from {
       for path in writes.iter().chain(&dirs) {
+        if removed.contains(*path) {
+          continue;
+        }
         if crate::manifest::lookup(store, root, path)?.is_some_and(|entry| !entry.is_dir()) {
           tracked.insert(path);
         }
@@ -10445,6 +10453,13 @@ pub fn untracked_under_as(
         || (writes.contains(path) && std::fs::symlink_metadata(ws.root.join(to_path(path))).is_ok_and(|meta| meta.is_dir()))
     };
     found.retain(|path| structural(path) || crate::ignore::is_ignored(&ws.root, path));
+    // A file or a link where a directory has to be made, which the look above takes for the
+    // tracked file it replaced.
+    for dir in &dirs {
+      if std::fs::symlink_metadata(ws.root.join(to_path(dir))).is_ok_and(|meta| !meta.is_dir()) {
+        found.push(dir.to_vec());
+      }
+    }
     // And a file made again, since the kill, under a directory the ref makes a file of, where the
     // command cut short had removed what the directory held: it is tracked by the state left, so
     // not looked for above (seventy-second round: "Is a directory", the other files written).

@@ -4000,7 +4000,12 @@ fn arrive_from(
     } else {
       theirs_files.clone()
     };
-    let found = workspace::untracked_under_as(store, ws, ws.head, &to_check, resuming)?;
+    let removed: std::collections::HashSet<Vec<u8>> = if resuming {
+      arrived(ws).into_iter().filter(|(_, entry)| entry.is_none()).map(|(path, _)| path).collect()
+    } else {
+      Default::default()
+    };
+    let found = workspace::untracked_under_as(store, ws, ws.head, &to_check, resuming, &removed)?;
     if !found.is_empty() {
       let again = if resuming { "then sync again, which finishes the sync that was cut short" } else { "then sync" };
       return Err(format!(
@@ -4443,9 +4448,12 @@ fn arrive_from(
         // where a sync not cut short refuses the same). A removal is said where it is put back.
         let link = disk.as_ref().map(|(mode, bytes)| (*mode, Some(crate::store::object_id(Kind::Blob, bytes))));
         let dir = disk.is_none() && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_ok_and(|m| m.is_dir());
+        // A directory the workspace had there is not one made since: what is in it is looked at
+        // path by path, as what the ref removes (seventy-third round, B: an untouched directory
+        // the ref made a file was named as changed here, and the ref's file was written all the same).
         let stands = match link {
           Some(link) => link != was && link != target,
-          None => dir && target.1.is_some(),
+          None => dir && target.1.is_some() && !at(store, head_root, path)?.is_some_and(|e| e.is_dir()),
         };
         if stands && target != was && !done.stood_over.contains(&name(path)) {
           done.stood_over.push(name(path));
@@ -4646,9 +4654,17 @@ fn arrive_from(
     // since a kill): the writer's, and nothing is written beyond it or removed to make way for
     // what arrives. Left as it is, a change not committed on top of the ref's, and said
     // (fifty-seventh round: the link was taken away, and was in no state).
+    // A link the workspace had, pointed elsewhere since a kill, is as much the writer's (seventy-
+    // third round, C: taken for the link the arrival removes, it was put aside, the ref's directory
+    // written in its place, and the next push removed that directory from the ref).
     if let Some(link) = workspace::link_on_the_way(&ws.root, &path) {
       let rel = link.strip_prefix(&ws.root).unwrap_or(&link).as_os_str().as_encoded_bytes().to_vec();
-      if at(store, head_root, &rel)?.is_none_or(|e| e.mode != crate::manifest::MODE_LINK) {
+      let had = at(store, head_root, &rel)?.filter(|e| e.mode == crate::manifest::MODE_LINK);
+      let as_had = had.is_some_and(|had| {
+        workspace::content_at(&ws.root, &rel)
+          .is_ok_and(|disk| disk.is_some_and(|(mode, bytes)| mode == had.mode && crate::store::object_id(Kind::Blob, &bytes) == had.id))
+      });
+      if !as_had {
         outcome.remove(&path);
         index.remove(&path);
         if new.is_some() {
@@ -4846,9 +4862,11 @@ fn arrive_from(
             // writer's word, the next commit took another writer's change off the ref, and nothing
             // said so (thirty-sixth round). Removing it again is the writer's, knowing what it holds.
             // Only where nothing stands at the path: a directory or a link put there is the writer's.
+            // A link the ref made or pointed elsewhere is put back as a file is (seventy-third round,
+            // A: taken for the writer's removal, the next push took the other writer's link off the ref).
             None
               if ours.is_none()
-                && wanted.is_some_and(|w| Some(w) != on_disk && w.mode != crate::manifest::MODE_LINK)
+                && wanted.is_some_and(|w| Some(w) != on_disk)
                 && std::fs::symlink_metadata(ws.root.join(workspace::to_path(&path)))
                   .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {

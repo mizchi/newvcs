@@ -4851,6 +4851,119 @@ fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
   }
 }
 
+/// Found by the seventy-third round (the reviewer of states): where the ref made a file a link, or
+/// pointed a link elsewhere, a removal made after a sync was killed and before the link was
+/// written was taken for the writer's own, and said nothing of: the next push took the other
+/// writer's link off the ref. As for a file of text, the ref's link is put back, and named.
+#[test]
+fn a_link_removed_after_a_killed_sync_is_put_back_as_the_ref_has_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-noted", "arrive-removed"] {
+    for (n, (before, theirs)) in
+      [("", "rm b.txt && ln -s a.txt b.txt"), ("rm b.txt && ln -s a.txt b.txt", "ln -sfn c b.txt")].into_iter().enumerate()
+    {
+      let (_root, run) = two_writers(&format!("link-removed-after-kill-{point}-{n}"));
+      if !before.is_empty() {
+        assert_eq!(run("w1", &format!("{before} && $NV git add -A && $NV git commit -qm link && $NV git push -q")).0, 0);
+        assert_eq!(run("w2", "$NV git pull -q --rebase").0, 0);
+      }
+      assert_eq!(run("w1", &format!("{theirs} && $NV git add -A && $NV git commit -qm w1 && $NV git push -q")).0, 0);
+      assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+      run("w2", &format!("NV_DIE_AT={point} $NV git pull --rebase >/dev/null 2>&1; true"));
+      assert_eq!(run("w2", "rm b.txt").0, 0);
+      let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+      assert_eq!(code, 0, "{point}, {theirs}: {said}");
+      assert!(said.contains("b.txt"), "{point}, {theirs}: the link put back is named: {said}");
+      let want = if n == 0 { "a.txt\n" } else { "c\n" };
+      assert_eq!(run("w2", "readlink b.txt").1, want, "{point}, {theirs}: {said}");
+      assert_eq!(run("w2", "$NV git status --porcelain").1, "", "{point}, {theirs}");
+      let (code, said) = run("w2", "$NV git push -q 2>&1");
+      assert_eq!(code, 0, "{point}, {theirs}: {said}");
+      assert_eq!(run("w1", "$NV git pull -q --rebase && readlink b.txt").1, want, "{point}, {theirs}: the ref keeps the link");
+    }
+  }
+}
+
+/// Found by the seventy-third round (the reviewer of states), C: where the ref made a link a
+/// directory, a link pointed elsewhere after a sync was killed, before the directory was written,
+/// was named as standing and then put aside, the ref's directory written in its place; the next
+/// commit published the directory gone, while the disk had it. The link stands, the ref's
+/// directory is in the commit, and the disk and what is published agree. And D: where the ref made
+/// a file a directory and the sync was killed after it removed the file, a file made there again
+/// wedged the workspace on "File exists" after other files were written. It is named first, and
+/// nothing is written.
+#[test]
+fn what_stands_where_the_ref_brings_a_directory_after_a_killed_sync_is_kept_or_named_first() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  // C: the link pointed elsewhere before the arrival removed it.
+  let (_root, run) = two_writers("link-repointed-over-ref-dir");
+  assert_eq!(run("w1", "rm b.txt && ln -s a.txt b.txt && $NV git add -A && $NV git commit -qm link && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV git pull -q --rebase").0, 0);
+  let dir = "rm b.txt && mkdir b.txt && echo in > b.txt/in && perl -pi -e 's/^1$/W1/' a.txt && $NV git add -A && $NV git commit -qm w1 && $NV git push -q";
+  assert_eq!(run("w1", dir).0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "rm b.txt && ln -s nowhere b.txt").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("changed here while the sync was cut short") && said.contains("b.txt"), "{said}");
+  assert_eq!(run("w2", "readlink b.txt").1, "nowhere\n", "{said}");
+  assert_eq!(run("w2", "$NV git show HEAD:b.txt/in").1, "in\n", "the ref's directory is in the commit");
+  assert!(run("w2", "$NV git status --porcelain").1.contains("b.txt"), "the writer's link stands, not committed");
+  let (code, said) = run("w2", "$NV git add -A && $NV git commit -qm mine && $NV git push -q 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV git pull -q --rebase && readlink b.txt").1, "nowhere\n", "what was published is what the disk had");
+  // D: a file made again where the arrival removed one, and the ref brings a directory.
+  for again in ["echo mine > b.txt", "ln -s nowhere b.txt"] {
+    let (_root, run) = two_writers(&format!("file-again-over-ref-dir-{}", again.len()));
+    let dir = "rm b.txt && mkdir b.txt && echo in > b.txt/in && perl -pi -e 's/^1$/W1/' a.txt && $NV git add -A && $NV git commit -qm w1 && $NV git push -q";
+    assert_eq!(run("w1", dir).0, 0);
+    assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+    run("w2", "NV_DIE_AT=arrive-removed $NV git pull --rebase >/dev/null 2>&1; true");
+    assert_eq!(run("w2", "test -e b.txt || test -L b.txt").0, 1, "the arrival removed the file before it was killed");
+    assert_eq!(run("w2", again).0, 0);
+    let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+    assert_ne!(code, 0, "{again}: {said}");
+    assert!(said.contains("b.txt") && said.contains("Nothing was touched"), "{again}: {said}");
+    assert!(!run("w2", "cat a.txt").1.contains("W1"), "{again}: nothing was written");
+    assert_eq!(run("w2", "mv b.txt ../moved-b").0, 0);
+    let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+    assert_eq!(code, 0, "{again}: {said}");
+    assert_eq!(run("w2", "cat b.txt/in").1, "in\n", "{again}");
+    assert!(run("w2", "cat a.txt").1.contains("W1"), "{again}");
+    let (code, said) = run("w2", "$NV git push -q 2>&1");
+    assert_eq!(code, 0, "{again}: {said}");
+  }
+}
+
+/// Found by the seventy-third round (the reviewer of states), B: where the ref made a directory a
+/// file, a sync killed before it wrote and finished with nothing touched said the directory was
+/// changed here and left as it was on disk, and wrote the ref's file in its place all the same.
+#[test]
+fn an_untouched_directory_the_ref_makes_a_file_is_not_named_as_changed_after_a_killed_sync() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("untouched-dir-made-file");
+  assert_eq!(run("w1", "mkdir -p v/w && echo x > v/w/x && $NV git add -A && $NV git commit -qm dir && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "$NV git pull -q --rebase").0, 0);
+  assert_eq!(run("w1", "rm -r v && echo file > v && $NV git add -A && $NV git commit -qm file && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("changed here while the sync was cut short"), "{said}");
+  assert_eq!(run("w2", "cat v").1, "file\n", "{said}");
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+}
+
 /// Found by the seventh pass of the thirteenth round (the reviewer of `nv git`): a pull that
 /// stopped, settled by taking the other writer's version, could not be gone on from with Git's
 /// verbs: HEAD already had that version, so `git add` staged nothing, and `git rebase --continue`
