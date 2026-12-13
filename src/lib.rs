@@ -222,7 +222,11 @@ pub fn ref_name_ok(name: &str) -> bool {
 pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
   let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
   let temp = temporary_for(path);
-  std::fs::write(&temp, bytes).map_err(fail)?;
+  // What could not be written whole is not left beside the file (seventieth round).
+  std::fs::write(&temp, bytes).map_err(|e| {
+    let _ = std::fs::remove_file(&temp);
+    fail(e)
+  })?;
   crate::limits::die_at("write-whole");
   if let Err(e) = workspace::still_held(path) {
     let _ = std::fs::remove_file(&temp);
@@ -287,6 +291,24 @@ mod tests {
     assert_eq!(super::hex(&all), wanted);
     assert_eq!(super::unhex(&wanted), Some(all));
     assert_eq!(super::hex(&[]), "");
+  }
+
+  /// A file replaced whole whose new bytes could not be written (a full disk, here a device that
+  /// is always full) leaves nothing of its own beside it: what it began is removed with the
+  /// failure (seventieth round: a mark left an empty `.nv/marks/.<name>.tmp<pid>`).
+  #[test]
+  fn a_whole_write_that_fails_leaves_no_copy_of_its_own() {
+    if !std::path::Path::new("/dev/full").exists() {
+      return;
+    }
+    let dir = super::test_dir("whole-write-fails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m2");
+    let temp = super::temporary_for(&path);
+    std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
+    assert!(super::write_whole(&path, "some bytes").is_err());
+    assert!(std::fs::symlink_metadata(&temp).is_err(), "left {}", temp.display());
+    assert!(!path.exists());
   }
 
   /// A time is one word that sorts as it reads, on both sides of a leap day and of 1970.

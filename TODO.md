@@ -10,9 +10,8 @@
   `nv git commit`, a restore that recorded the disk) exits 2 or 128 with only the system's
   reason; a failed `nv git commit -a` leaves its files staged, where Git would not.
 - [ ] States: a checkout that runs out of room leaves `.nv/store/trees/<id>.tmp<pid>/` until the
-  next checkout or fork; a mark whose file could not be written leaves an empty
-  `.nv/marks/.<name>.tmp<pid>`; `nv verify` run while others append can report damage that is
-  gone on the next run.
+  next checkout or fork; `nv verify` run while others append can report damage that is gone on
+  the next run.
 
 ## From the sixty-ninth round
 

@@ -7570,8 +7570,9 @@ failures injected at every write of a command.
   - A command that ran out of room after its work was done (a snapshot, a commit, `nv git
     commit`, a restore) exits 2 with the system's reason; a failed `nv git commit -a` leaves its
     files staged; a checkout that ran out of room leaves its copy of the tree in the store's
-    cache until the next checkout; a mark leaves an empty `.nv/marks/.<name>.tmp<pid>`: written
-    down in `TODO.md`.
+    cache until the next checkout: written down in `TODO.md`. A mark whose file could not be
+    written left an empty `.nv/marks/.<name>.tmp<pid>`; a file replaced whole removes what it
+    began with the failure (`a_whole_write_that_fails_leaves_no_copy_of_its_own`).
 - **The server, given its address and nothing else**: no data lost and no key reaching what it
   may not (about 51,000 requests to some 170 repositories; 177 promotions raced by up to twelve
   threads). A `merge=union` path is not merged where its `.gitattributes` is over 256 KiB, and
