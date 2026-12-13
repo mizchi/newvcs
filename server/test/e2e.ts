@@ -169,6 +169,14 @@ const get = async (path: string) => (await fetch(`${server}/${path}`)).json();
   const dan = commit(moved.commit, ["d.txt"], "dan");
   const taken = await push(name, "main", dan);
   assert.deepEqual([(await push(name, "main", dan)).commit, ((await get(`${name}/refs/main`)) as { seq: number }).seq], [taken.commit, 5]);
+  // Sent again, the commits it sent come back by their ids alone, as the first answer has them
+  // (seventy-third round: the answer to a push sent again carried every one of them, bytes and all).
+  const sentAfter = async () => {
+    const response = await fetch(`${server}/${name}/push/main?after=4&commits=1`, { method: "POST", body: frame(dan, ...(contents.get(dan) ?? [])) });
+    const answer = (await response.json()) as { since?: { id: string; bytes?: string }[] };
+    return (answer.since ?? []).filter((step) => step.id === taken.commit).map((step) => step.bytes !== undefined);
+  };
+  assert.deepEqual(await sentAfter(), [false]);
 
   // A ref started by several commits holds all of them, and where they started from.
   const s1 = commit(root.commit, ["s1.txt"], "start 1");

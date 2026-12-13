@@ -648,6 +648,8 @@ async function commitsAnswer(
     inline: number | null;
     /// Contents the asker sent, which are not handed back.
     sent: Set<string>;
+    /// Commits the asker sent, wherever they are among the ref's: written without their bytes.
+    has?: Set<string>;
     under: string[];
     /// The most bytes of commits with which contents still go along: past it, the answer is JSON.
     inlineUpTo: number;
@@ -656,7 +658,7 @@ async function commitsAnswer(
   // Each closure takes what it needs, and nothing more is held while the answer waits to be read.
   const { after, upto, budget } = how;
   const known = how.known.map((k) => ({ seq: k.seq, id: k.id, bytes: new Uint8Array() }));
-  const bare = new Set(known.map((k) => k.id));
+  const bare = new Set([...known.map((k) => k.id), ...(how.has ?? [])]);
   const isBare = (step: Step) => bare.has(step.id);
   // The repository's commits as far as they go, and then those the asker has.
   async function* all(first: Step[] | null, until: number, most: number, end: { last: Step | null }): AsyncGenerator<Step> {
@@ -1264,6 +1266,9 @@ export default {
         rest: () => rest,
         inline,
         sent: new Set(sent.map((c) => hex(c.id))),
+        // Sent again, the answer is the one the push got: what the pusher sent goes by its id
+        // alone, wherever the ref has it (seventy-third round: each came back with its bytes).
+        has: again ? own : undefined,
         under,
         inlineUpTo: RPC_MAX,
       });
